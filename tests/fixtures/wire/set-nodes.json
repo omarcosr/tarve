@@ -1,0 +1,27 @@
+{
+  "type": "setNodes",
+  "nodes": [
+    {
+      "id": "text-0",
+      "style": {
+        "foreground": "#00ff00",
+        "opacity": 0.5,
+        "width": "25%",
+        "transform": {
+          "rotate": 45
+        }
+      }
+    },
+    {
+      "id": "text-1",
+      "text": "Clicks: 2 — é"
+    },
+    {
+      "id": "title",
+      "style": {
+        "display": "none"
+      },
+      "text": "Hidden"
+    }
+  ]
+}

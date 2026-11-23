@@ -2,7 +2,7 @@ import { NATIVE_ABI_VERSION, type SceneDocument, type NativeCommand, type Native
 import { openLibrary, setStartedLibrary } from "./binding";
 import { nativePath } from "#tarve/runtime";
 import { createConnection, type Socket } from "node:net";
-import { PACK, PackWriter } from "../app/node-sets";
+import { WireWriter, encodeCommand, encodeDocument } from "./wire";
 
 export interface NativeBridge {
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void;
@@ -106,6 +106,11 @@ export function documentJson(document: SceneDocument): string {
   return '{"styles":' + JSON.stringify(styles) + "," + json.slice(1);
 }
 
+/** Whether `TARVE_WIRE=json` asks the bridge for JSON instead of wire frames (native reads both). */
+export function jsonWireRequested(): boolean {
+  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.TARVE_WIRE === "json";
+}
+
 export function drainNativeEvents(
   initialBuffer: Uint8Array<ArrayBufferLike>,
   poll: (buffer: Uint8Array<ArrayBufferLike>, capacity: number) => number,
@@ -124,7 +129,11 @@ export function drainNativeEvents(
 
 const pauseCell = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
 let canPause = !!pauseCell;
-/** Sleeps ~0.2 ms between polls of a synchronous request; spins where Atomics.wait is unavailable. */
+/**
+ * Sleeps ~0.2 ms between polls of a synchronous request, only where the library cannot block
+ * until an event arrives (tarve_wait_event_ready: Android's remote bridge); spins where
+ * Atomics.wait is unavailable. Bounded by the request's timeout; never runs while idle.
+ */
 function pause(): void {
   if (!canPause) return;
   try { Atomics.wait(pauseCell!, 0, 0, 0.2); } catch { canPause = false; }
@@ -137,7 +146,9 @@ export class BunFfiBridge implements NativeBridge {
   private readonly decoder = new TextDecoder();
   private readonly encoder = new TextEncoder();
   private sendBuffer = new Uint8Array(4096);
-  private packWriter?: PackWriter;
+  private wire?: WireWriter;
+  /** `TARVE_WIRE=json`: send JSON instead of wire frames (native reads both), for debugging. */
+  private readonly json = jsonWireRequested();
   private closed = false;
   private eventTransportFailed = false;
   /** Events polled while a synchronous request waited: delivered before newer ones. */
@@ -214,11 +225,18 @@ export class BunFfiBridge implements NativeBridge {
         const now = performance.now();
         if (now >= deadline) return undefined;
         // A layout answers within a few milliseconds: spin first, as a sleep can last a whole timer tick.
-        if (now - started > 4) pause();
+        if (now - started > 4) this.waitForEvent(deadline - now);
       }
     } finally {
       this.scheduleBacklog();
     }
+  }
+
+  /** Blocks until native queues an event (woken by the push itself) or `ms` passes. */
+  private waitForEvent(ms: number): void {
+    const symbols = this.library!.symbols;
+    if (!symbols.tarve_wait_event_ready) return pause();
+    if (symbols.tarve_wait_event_ready(Math.max(1, Math.ceil(ms))) < 0) throw this.error();
   }
 
   private eventPipeName(): string {
@@ -319,10 +337,11 @@ export class BunFfiBridge implements NativeBridge {
     this.prewarmed = undefined;
     setStartedLibrary(path);
     assertNativeAbiVersion(this.library.symbols.tarve_abi_version());
-    const payload = new TextEncoder().encode(documentJson(document));
+    const payload = this.json ? new TextEncoder().encode(documentJson(document)) : encodeDocument(document, (this.wire ??= new WireWriter())).frame();
     if (this.library.symbols.tarve_start(payload, payload.length) !== 0) {
       throw this.error();
     }
+    this.wire?.release();
     try {
       this.connectEventWake(onEvent);
     } catch (error) {
@@ -340,12 +359,11 @@ export class BunFfiBridge implements NativeBridge {
   send(command: NativeCommand): void {
     if (this.closed) throw new Error("Native window is closed");
     if (!this.library) throw new Error("Bridge not started");
-    // A signal flush writes itself packed: no JSON is built, encoded or parsed for it.
-    const pack = (command as { [PACK]?: (out: PackWriter) => void })[PACK];
-    if (pack) {
-      const out = (this.packWriter ??= new PackWriter());
-      pack.call(command, out);
+    if (!this.json) {
+      // One frame buffer reused for every command (native copies what it needs during the call).
+      const out = encodeCommand(command, (this.wire ??= new WireWriter()));
       if (this.library.symbols.tarve_send(out.bytes, out.length) !== 0) throw this.error();
+      out.release();
       return;
     }
     const json = JSON.stringify(command);

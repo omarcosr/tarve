@@ -79,7 +79,8 @@ async function pruneDevelopmentLibraries(directory: string, artifact: { name: st
       await rm(join(directory, entry));
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EBUSY" && code !== "EPERM" && code !== "ENOENT") throw error;
+      // Bun on Windows reports a DLL still mapped by a running app as EFAULT (or EACCES).
+      if (code !== "EBUSY" && code !== "EPERM" && code !== "ENOENT" && code !== "EFAULT" && code !== "EACCES") throw error;
     }
   }
 }

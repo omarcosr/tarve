@@ -7,6 +7,7 @@ import { nativePath } from "#tarve/runtime";
 import type { Plugin } from "esbuild";
 import { fileImportAttributes } from "./esbuild-file-imports";
 import { frameworkPlugins } from "./framework-plugins";
+import { runtimeHost } from "./src/host";
 
 /**
  * The app bundle lives in a temp directory, so modules that locate files next to
@@ -105,7 +106,7 @@ process.on("disconnect", () => process.exit(0));
 }
 /** The Node.js executable for Node apps, also when the CLI itself runs under Bun. */
 export function nodeExecutable(): string {
-  return process.versions.bun ? (Bun.which("node") ?? "node") : process.execPath;
+  return runtimeHost().which("node") ?? "node";
 }
 export async function runNode(entrypoint: string, execArgv: string[] = []): Promise<number> {
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-run-"));

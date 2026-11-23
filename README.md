@@ -849,6 +849,8 @@ On WSLg, Tarve prefers winit's X11 backend when `DISPLAY` is available; native L
 
 Building Tarve from source, the test and smoke-test gates, and the release process are documented in [CONTRIBUTING.md](https://github.com/omarcosr/tarve/blob/main/CONTRIBUTING.md). Project notes: [production readiness](https://github.com/omarcosr/tarve/blob/main/PRODUCTION.md), [performance measurements](https://github.com/omarcosr/tarve/blob/main/PERFORMANCE.md), [release process](https://github.com/omarcosr/tarve/blob/main/RELEASE.md).
 
+Related repositories: [tarve-website](https://github.com/omarcosr/tarve-website) (the tarve.dev documentation site; clone it inside a core checkout as `website/`) and [tarve-media](https://github.com/omarcosr/tarve-media) (launch film). Layout: [docs/repo-layout.md](https://github.com/omarcosr/tarve/blob/main/docs/repo-layout.md).
+
 ## Current scope
 
 Tarve is pre-1.0 and currently targets **Windows x64 and Linux x64**, with Android (arm64, x86_64) APKs and App Bundles from `tarve build --target android`. The current application bootstrap model uses one native app/window lifetime per process; multi-window support is not yet part of the public runtime model.

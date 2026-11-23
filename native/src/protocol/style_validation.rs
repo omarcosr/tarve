@@ -25,26 +25,48 @@ pub(crate) fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
     }
 }
 
-pub(super) const NUMERIC_MOTION_PROPERTIES: &[&str] = &[
-    "width", "height", "top", "right", "bottom", "left", "opacity", "radius",
-];
-pub(super) const MOTION_PROPERTIES: &[&str] = &[
-    "width",
-    "height",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "opacity",
-    "radius",
-    "background",
-    "foreground",
-    "borderColor",
-    "boxShadow",
-    "textShadow",
-    "transform",
-    "glass",
-];
+/// An `Enum` style key's value: absent, or a string the schema lists for it. `place` names the
+/// state style it sits in (`hover`, …) for the error.
+pub(super) fn validate_enum(
+    key: StyleKey,
+    value: Option<&Value>,
+    id: &str,
+    place: Option<&str>,
+) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let name = key.name();
+    let place = place
+        .map(|place| format!(" in {place}"))
+        .unwrap_or_default();
+    let Some(value) = value.as_str() else {
+        return Err(format!("{name} must be a string{place} on {id}"));
+    };
+    if !key.accepts(value) {
+        return Err(format!("Invalid {name}{place} on {id}: {value}"));
+    }
+    Ok(())
+}
+
+/// `textDecoration` in the style and in its `hover`, `focus`, `focusVisible`, `active` and
+/// `disabled` states.
+pub(super) fn validate_text_decoration(node: &Node) -> Result<(), String> {
+    let key = StyleKey::TextDecoration;
+    validate_enum(key, node.style.get_key(key), &node.id, Some("style"))?;
+    for state in [
+        StyleKey::Hover,
+        StyleKey::Focus,
+        StyleKey::FocusVisible,
+        StyleKey::Active,
+        StyleKey::Disabled,
+    ] {
+        if let Some(style) = node.style.get_key(state) {
+            validate_enum(key, style.get(key.name()), &node.id, Some(state.name()))?;
+        }
+    }
+    Ok(())
+}
 
 /// One `positionTryFallbacks` option: mirror across the containing block on
 /// the block (vertical) and/or inline (horizontal) axis, as CSS `flip-block`
@@ -94,7 +116,7 @@ pub(crate) fn position_try_fallbacks(value: &Value) -> Result<Vec<PositionTry>, 
 }
 
 pub(super) fn validate_position_try(node: &Node) -> Result<(), String> {
-    match node.style.get("positionTryFallbacks") {
+    match node.style.get_key(StyleKey::PositionTryFallbacks) {
         Some(value) => position_try_fallbacks(value)
             .map(drop)
             .map_err(|error| format!("{error} on {}", node.id)),
@@ -103,7 +125,7 @@ pub(super) fn validate_position_try(node: &Node) -> Result<(), String> {
 }
 
 pub(super) fn validate_motion(node: &Node) -> Result<(), String> {
-    if let Some(value) = node.style.get("transition") {
+    if let Some(value) = node.style.get_key(StyleKey::Transition) {
         let Some(transitions) = value.as_object() else {
             return Err(format!("transition must be an object on {}", node.id));
         };
@@ -151,10 +173,7 @@ pub(super) fn validate_motion(node: &Node) -> Result<(), String> {
                         node.id
                     ));
                 };
-                if !matches!(
-                    easing,
-                    "linear" | "ease" | "easeIn" | "easeOut" | "easeInOut" | "spring"
-                ) {
+                if !MOTION_EASINGS.contains(&easing) {
                     return Err(format!(
                         "Unsupported transition easing on {}: {easing}",
                         node.id

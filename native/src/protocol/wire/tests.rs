@@ -1,0 +1,750 @@
+//! Round trips through a reference encoder (the TypeScript one's rules, in Rust), random trees,
+//! corrupt frames, the cross-language golden frames and the key table `wire.ts` shares.
+use super::*;
+use serde_json::json;
+use std::collections::HashMap;
+
+/// Writes frames as `wire.ts` does, from a command's JSON.
+#[derive(Default)]
+struct Writer {
+    out: Vec<u8>,
+    strings: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+impl Writer {
+    fn frame(write: impl FnOnce(&mut Self)) -> Vec<u8> {
+        let mut writer = Writer {
+            out: vec![0; HEADER],
+            ..Default::default()
+        };
+        write(&mut writer);
+        let body = (writer.out.len() - HEADER) as u32;
+        writer.out[..4].copy_from_slice(&MAGIC);
+        writer.out[4..6].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        writer.out[8..12].copy_from_slice(&body.to_le_bytes());
+        writer.out[12..16].copy_from_slice(&(writer.strings.len() as u32).to_le_bytes());
+        let strings = std::mem::take(&mut writer.strings);
+        for string in strings {
+            writer.varint(string.len() as u32);
+            writer.out.extend_from_slice(string.as_bytes());
+        }
+        writer.out
+    }
+
+    fn varint(&mut self, mut value: u32) {
+        while value >= 0x80 {
+            self.out.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        self.out.push(value as u8);
+    }
+
+    fn str(&mut self, text: &str) {
+        let index = match self.index.get(text) {
+            Some(&index) => index,
+            None => {
+                let index = self.strings.len() as u32;
+                self.strings.push(text.to_owned());
+                self.index.insert(text.to_owned(), index);
+                index
+            }
+        };
+        self.varint(index);
+    }
+
+    fn key(&mut self, name: &str) -> Option<StyleKey> {
+        match StyleKey::from_name(name) {
+            Some(key) => {
+                self.varint(key as u32 + 1);
+                Some(key)
+            }
+            None => {
+                self.varint(0);
+                self.str(name);
+                None
+            }
+        }
+    }
+
+    fn value(&mut self, value: &Value, key: Option<StyleKey>) {
+        match value {
+            Value::Null => self.out.push(tag::NULL),
+            Value::Bool(false) => self.out.push(tag::FALSE),
+            Value::Bool(true) => self.out.push(tag::TRUE),
+            Value::Number(number) => {
+                if let Some(int) = number.as_i64().and_then(|int| i32::try_from(int).ok()) {
+                    self.out.push(tag::INT);
+                    self.varint(((int << 1) ^ (int >> 31)) as u32);
+                } else {
+                    let float = number.as_f64().unwrap_or(f64::NAN);
+                    if f64::from(float as f32) == float {
+                        self.out.push(tag::F32);
+                        self.out.extend_from_slice(&(float as f32).to_le_bytes());
+                    } else {
+                        self.out.push(tag::F64);
+                        self.out.extend_from_slice(&float.to_le_bytes());
+                    }
+                }
+            }
+            Value::String(text) => {
+                let hex = text.len() == 7 || text.len() == 9;
+                if hex
+                    && text.starts_with('#')
+                    && text[1..]
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    self.out
+                        .push(if text.len() == 7 { tag::RGB } else { tag::RGBA });
+                    for at in (1..text.len()).step_by(2) {
+                        self.out
+                            .push(u8::from_str_radix(&text[at..at + 2], 16).unwrap());
+                    }
+                } else if let Some(index) =
+                    key.and_then(|key| key.values().iter().position(|value| value == text))
+                {
+                    self.out.push(tag::ENUM);
+                    self.out.push(index as u8);
+                } else {
+                    self.out.push(tag::STRING);
+                    self.str(text);
+                }
+            }
+            Value::Array(values) => {
+                self.out.push(tag::ARRAY);
+                self.varint(values.len() as u32);
+                for value in values {
+                    self.value(value, key);
+                }
+            }
+            Value::Object(map) => {
+                self.out.push(tag::OBJECT);
+                self.varint(map.len() as u32);
+                for (name, value) in map {
+                    let key = self.key(name);
+                    self.value(value, key);
+                }
+            }
+        }
+    }
+
+    fn op(&mut self, code: u8, write: impl FnOnce(&mut Self)) {
+        self.out.push(code);
+        let at = self.out.len();
+        self.out.extend_from_slice(&[0; 4]);
+        write(self);
+        let length = (self.out.len() - at - 4) as u32;
+        self.out[at..at + 4].copy_from_slice(&length.to_le_bytes());
+    }
+
+    /// A tree section: the style table's offset, the nodes, the table (equal styles once).
+    fn tree(&mut self, write: impl FnOnce(&mut Self, &mut Vec<Value>)) {
+        let start = self.out.len();
+        self.out.extend_from_slice(&[0; 4]);
+        let mut styles = Vec::new();
+        write(self, &mut styles);
+        let offset = (self.out.len() - start) as u32;
+        self.out[start..start + 4].copy_from_slice(&offset.to_le_bytes());
+        self.varint(styles.len() as u32);
+        for style in &styles {
+            self.value(style, None);
+        }
+    }
+
+    fn node(&mut self, node: &Value, styles: &mut Vec<Value>) {
+        self.str(node["id"].as_str().unwrap());
+        self.str(node["kind"].as_str().unwrap());
+        match &node["style"] {
+            Value::Null => self.varint(0),
+            style => {
+                let index = styles
+                    .iter()
+                    .position(|known| known == style)
+                    .unwrap_or_else(|| {
+                        styles.push(style.clone());
+                        styles.len() - 1
+                    });
+                self.varint(index as u32 + 1);
+            }
+        }
+        let props: Vec<_> = node
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "id" | "kind" | "style" | "children"))
+            .collect();
+        self.out.push(props.len() as u8);
+        for (name, value) in props {
+            match NODE_PROPS.iter().position(|prop| prop == name) {
+                Some(prop) => self.out.push(prop as u8),
+                None => {
+                    self.out.push(UNKNOWN_PROP);
+                    self.str(name);
+                }
+            }
+            self.value(value, None);
+        }
+        let children = node["children"].as_array().map_or(&[][..], Vec::as_slice);
+        self.varint(children.len() as u32);
+        for child in children {
+            self.node(child, styles);
+        }
+    }
+
+    fn document(&mut self, document: &Value) {
+        let mut meta = document.as_object().unwrap().clone();
+        let root = meta.remove("root").unwrap();
+        self.value(&Value::Object(meta), None);
+        self.tree(|writer, styles| writer.node(&root, styles));
+    }
+
+    fn command(&mut self, command: &Value) {
+        match command["type"].as_str().unwrap() {
+            "update" => self.op(op::UPDATE, |writer| {
+                writer.tree(|writer, styles| writer.node(&command["root"], styles))
+            }),
+            "patch" => self.op(op::PATCH, |writer| {
+                writer.tree(|writer, styles| {
+                    let nodes = command["nodes"].as_array().unwrap();
+                    writer.varint(nodes.len() as u32);
+                    for node in nodes {
+                        writer.node(node, styles);
+                    }
+                })
+            }),
+            "mutate" => self.op(op::MUTATE, |writer| {
+                writer.tree(|writer, styles| {
+                    let mutations = command["mutations"].as_array().unwrap();
+                    writer.varint(mutations.len() as u32);
+                    for mutation in mutations {
+                        match mutation["type"].as_str().unwrap() {
+                            "create" | "patch" => {
+                                writer.out.push(if mutation["type"] == "create" {
+                                    mutation::CREATE
+                                } else {
+                                    mutation::PATCH
+                                });
+                                writer.node(&mutation["node"], styles);
+                            }
+                            "children" => {
+                                writer.out.push(mutation::CHILDREN);
+                                writer.str(mutation["id"].as_str().unwrap());
+                                let children = mutation["children"].as_array().unwrap();
+                                writer.varint(children.len() as u32);
+                                for child in children {
+                                    writer.str(child.as_str().unwrap());
+                                }
+                            }
+                            _ => {
+                                writer.out.push(mutation::REMOVE);
+                                writer.str(mutation["id"].as_str().unwrap());
+                            }
+                        }
+                    }
+                })
+            }),
+            "setNodes" => self.op(op::SET_NODES, |writer| {
+                let nodes = command["nodes"].as_array().unwrap();
+                writer.varint(nodes.len() as u32);
+                for set in nodes {
+                    writer.str(set["id"].as_str().unwrap());
+                    let style = set["style"].as_object();
+                    let text = set["text"].as_str();
+                    writer.out.push(
+                        if style.is_some() { SET_STYLE } else { 0 }
+                            | if text.is_some() { SET_TEXT } else { 0 },
+                    );
+                    if let Some(style) = style {
+                        writer.varint(style.len() as u32);
+                        for (name, value) in style {
+                            let key = writer.key(name);
+                            writer.value(value, key);
+                        }
+                    }
+                    if let Some(text) = text {
+                        writer.str(text);
+                    }
+                }
+            }),
+            "toWindow" => self.op(op::TO_WINDOW, |writer| {
+                writer.str(command["window"].as_str().unwrap());
+                writer.command(&command["command"]);
+            }),
+            "openWindow" => self.op(op::OPEN_WINDOW, |writer| {
+                writer.str(command["window"].as_str().unwrap());
+                writer.document(&command["document"]);
+            }),
+            _ => self.op(op::JSON, |writer| writer.str(&command.to_string())),
+        }
+    }
+}
+
+fn encode_command(command: &Value) -> Vec<u8> {
+    Writer::frame(|writer| writer.command(command))
+}
+
+fn encode_document(document: &Value) -> Vec<u8> {
+    Writer::frame(|writer| writer.op(op::DOCUMENT, |writer| writer.document(document)))
+}
+
+/// The command as JSON reads it, and as its frame does.
+fn assert_round_trip(command: &Value) {
+    let bytes = encode_command(command);
+    let expected =
+        Command::from_json(command.to_string().as_bytes()).map_err(|error| error.to_string());
+    let (actual, expected) = (
+        format!("{:?}", decode_command(&bytes)),
+        format!("{expected:?}"),
+    );
+    if actual != expected {
+        let at = actual
+            .bytes()
+            .zip(expected.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let window = |text: &str| {
+            text.get(at.saturating_sub(120)..(at + 120).min(text.len()))
+                .unwrap_or(text)
+                .to_owned()
+        };
+        panic!(
+            "frame and JSON differ\nframe: …{}…\njson:  …{}…\n{command}",
+            window(&actual),
+            window(&expected)
+        );
+    }
+}
+
+fn window() -> Value {
+    json!({ "title": "Wire", "width": 640, "height": 480, "minWidth": 200, "minHeight": 150, "background": "#101418" })
+}
+
+fn sample_node() -> Value {
+    json!({
+        "id": "a", "kind": "text",
+        "style": { "width": 4, "opacity": 0.5, "lineHeight": 1.3, "background": "#ff8800", "foreground": "#FFF",
+                   "borderColor": "#11223344", "display": "flex", "cursor": "pointer", "position": "center",
+                   "hover": { "background": "#000000", "borderStyle": "dashed" }, "custom": [1, "two", null],
+                   "padding": { "top": 1, "left": -2.25 }, "zIndex": -3, "big": 4_000_000_000_i64, "tiny": 1e-12 },
+        "children": [],
+        "text": "Héllo 漢字 🙂", "disabled": true, "value": null, "labelledBy": ["x", "y"], "maxLines": 3,
+        "scrollSpeed": 1.75, "focusable": false, "motionFrom": { "opacity": 0 }, "unknownField": { "ignored": true },
+        "control": { "role": "checkbox", "checked": true }, "runs": [{ "start": 0, "end": 2, "style": { "fontWeight": 700 } }]
+    })
+}
+
+#[test]
+fn commands_read_as_their_json_does() {
+    let node = sample_node();
+    let root = json!({ "id": "root", "kind": "window", "style": { "background": "#fff" }, "children": [node, { "id": "b", "kind": "view" }] });
+    for command in [
+        json!({ "type": "update", "root": root }),
+        json!({ "type": "patch", "nodes": [node, { "id": "c", "kind": "button", "style": node["style"] }] }),
+        json!({ "type": "mutate", "mutations": [
+            { "type": "create", "node": node }, { "type": "patch", "node": { "id": "b", "kind": "view", "style": {} } },
+            { "type": "children", "id": "root", "children": ["a", "b"] }, { "type": "remove", "id": "z" }
+        ] }),
+        json!({ "type": "setNodes", "nodes": [
+            { "id": "a", "style": { "background": "#ff0000", "opacity": 1, "shadow": { "blur": 2.5 } } },
+            { "id": "a", "style": { "width": "50%" } }, { "id": "é", "text": "Clicks: 2" }, { "id": "x" }
+        ] }),
+        json!({ "type": "toWindow", "window": "settings", "command": { "type": "patch", "nodes": [node] } }),
+        json!({ "type": "toWindow", "window": "settings", "command": { "type": "close" } }),
+        json!({ "type": "openWindow", "window": "w2", "document": { "version": crate::protocol::VERSION, "renderer": "cpu", "window": window(), "root": root } }),
+        json!({ "type": "windowTitle", "title": "New title" }),
+        json!({ "type": "close" }),
+    ] {
+        assert_round_trip(&command);
+    }
+}
+
+#[test]
+fn a_set_with_style_and_text_is_one_record() {
+    let bytes = encode_command(&json!({ "type": "setNodes", "nodes": [
+        { "id": "a", "style": { "background": "#ff0000", "opacity": 0.25 }, "text": "x" }
+    ] }));
+    let Command::SetNodes { nodes } = decode_command(&bytes).unwrap() else {
+        panic!("not a setNodes");
+    };
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].text.as_deref(), Some("x"));
+    assert_eq!(
+        Value::Object(nodes[0].style.clone().unwrap()),
+        json!({ "background": "#ff0000", "opacity": 0.25 })
+    );
+}
+
+#[test]
+fn documents_read_as_their_json_does() {
+    let document = json!({
+        "version": crate::protocol::VERSION, "renderer": "auto", "fonts": ["AAEC"], "keyboardEvents": true,
+        "window": window(),
+        "root": { "id": "root", "kind": "window", "style": { "background": "#fff" }, "children": [sample_node()] }
+    });
+    let expected: Document = serde_json::from_value(document.clone()).unwrap();
+    let actual = decode_document(&encode_document(&document)).unwrap();
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    // A command frame is not a document, and the other way round.
+    assert!(decode_document(&encode_command(&json!({ "type": "close" }))).is_err());
+    assert!(decode_command(&encode_document(&document)).is_err());
+}
+
+/// xorshift64*: the same random trees on every run.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+    fn text(&mut self) -> String {
+        let parts = [
+            "a", "Row ", "é", "漢", "🙂", "\"q\"", "\\", "\n", "0", " ", "#fff", "row",
+        ];
+        (0..self.below(6)).map(|_| *self.pick(&parts)).collect()
+    }
+    fn number(&mut self) -> Value {
+        match self.below(6) {
+            0 => json!(self.below(2000) as i64 - 1000),
+            // `number`: a whole one as JS writes it (`312`, never `312.0`).
+            1 => number(self.below(64) as f64 / 8.0 + 0.125),
+            // Decimals JSON's text gives back exactly (serde_json parses without
+            // `float_roundtrip`: a 17-digit float may come back a bit off, a frame's never does).
+            2 => number(self.below(100_000) as f64 / 100.0),
+            3 => json!(-((self.next() >> 20) as i64)),
+            4 => json!(self.next() >> 40),
+            _ => json!(0),
+        }
+    }
+    fn value(&mut self, depth: usize) -> Value {
+        match self.below(if depth > 2 { 5 } else { 7 }) {
+            0 => Value::Null,
+            1 => json!(self.chance(50)),
+            2 => self.number(),
+            3 => json!(self.text()),
+            4 => json!(format!("#{:06x}", self.next() as u32 & 0xff_ffff)),
+            5 => Value::Array((0..self.below(4)).map(|_| self.value(depth + 1)).collect()),
+            _ => self.style(depth + 1),
+        }
+    }
+    fn style(&mut self, depth: usize) -> Value {
+        let mut style = Map::new();
+        for _ in 0..self.below(6) {
+            let def = self.pick(STYLE_SCHEMA);
+            let value = if !def.values.is_empty() && self.chance(70) {
+                json!(self.pick(def.values))
+            } else {
+                self.value(depth)
+            };
+            let name = if self.chance(10) {
+                "customKey".to_owned()
+            } else {
+                def.name.to_owned()
+            };
+            style.insert(name, value);
+        }
+        Value::Object(style)
+    }
+    fn node(&mut self, ids: &mut usize, depth: usize, shared: &[Value]) -> Value {
+        *ids += 1;
+        let mut node = json!({ "id": format!("n{ids}"), "kind": self.pick(&["view", "row", "column", "text", "button", "input"]) });
+        if self.chance(80) {
+            node["style"] = if self.chance(50) {
+                self.pick(shared).clone()
+            } else {
+                self.style(0)
+            };
+        }
+        if self.chance(50) {
+            node["text"] = json!(self.text());
+        }
+        if self.chance(20) {
+            node["disabled"] = json!(self.chance(50));
+        }
+        if self.chance(20) {
+            node["value"] = if self.chance(30) {
+                Value::Null
+            } else {
+                json!(self.text())
+            };
+        }
+        if self.chance(10) {
+            node["labelledBy"] = json!([self.text(), "x"]);
+        }
+        if self.chance(10) {
+            node["scrollSpeed"] = self.number();
+        }
+        if self.chance(10) {
+            node["motionFrom"] = json!({ "opacity": 0.5, "width": 10 });
+        }
+        if self.chance(10) {
+            node["somethingNew"] = self.value(0);
+        }
+        if depth < 4 {
+            let children: Vec<Value> = (0..self.below(4))
+                .map(|_| self.node(ids, depth + 1, shared))
+                .collect();
+            node["children"] = Value::Array(children);
+        }
+        node
+    }
+}
+
+#[test]
+fn random_trees_round_trip() {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    for round in 0..300 {
+        let shared: Vec<Value> = (0..3).map(|_| random.style(0)).collect();
+        let mut ids = 0;
+        let command = match round % 4 {
+            0 => {
+                let mut root = random.node(&mut ids, 0, &shared);
+                root["kind"] = json!("window");
+                json!({ "type": "update", "root": root })
+            }
+            1 => {
+                let nodes: Vec<Value> = (0..random.below(5))
+                    .map(|_| {
+                        let mut node = random.node(&mut ids, 4, &shared);
+                        node.as_object_mut().unwrap().remove("children");
+                        node
+                    })
+                    .collect();
+                json!({ "type": "patch", "nodes": nodes })
+            }
+            2 => json!({ "type": "mutate", "mutations": [
+                { "type": "create", "node": random.node(&mut ids, 3, &shared) },
+                { "type": "children", "id": "n1", "children": ["n2", random.text()] },
+                { "type": "remove", "id": "n9" }
+            ] }),
+            _ => {
+                let nodes: Vec<Value> = (0..random.below(6))
+                    .map(|index| {
+                        let mut set = json!({ "id": format!("n{}", index / 2) });
+                        if random.chance(70) {
+                            set["style"] = random.style(0);
+                        }
+                        if random.chance(40) {
+                            set["text"] = json!(random.text());
+                        }
+                        set
+                    })
+                    .collect();
+                json!({ "type": "setNodes", "nodes": nodes })
+            }
+        };
+        assert_round_trip(&command);
+    }
+}
+
+#[test]
+fn corrupt_frames_are_errors_not_panics() {
+    let command = json!({ "type": "update", "root": { "id": "root", "kind": "window", "style": { "width": 1.5 }, "children": [sample_node()] } });
+    let bytes = encode_command(&command);
+    assert!(decode_command(&bytes).is_ok());
+    for length in 0..bytes.len() {
+        assert!(
+            decode_command(&bytes[..length]).is_err(),
+            "truncated at {length}"
+        );
+    }
+    let mut random = Random(42);
+    for _ in 0..5000 {
+        let mut broken = bytes.clone();
+        for _ in 0..1 + random.below(3) {
+            let at = random.below(broken.len());
+            broken[at] = random.next() as u8;
+        }
+        let _ = decode_command(&broken);
+        let _ = decode_document(&broken);
+    }
+    // A newer frame is refused by name.
+    let mut newer = bytes.clone();
+    newer[4] = 2;
+    assert!(
+        decode_command(&newer)
+            .unwrap_err()
+            .contains("Wire version mismatch")
+    );
+    assert!(decode_command(br#"{"type":"close"}"#).is_err());
+}
+
+#[test]
+fn deep_trees_stop_at_the_nesting_limit() {
+    let mut node = json!({ "id": "leaf", "kind": "view" });
+    for depth in 0..300 {
+        node = json!({ "id": format!("d{depth}"), "kind": "view", "children": [node] });
+    }
+    let error =
+        decode_command(&encode_command(&json!({ "type": "update", "root": node }))).unwrap_err();
+    assert!(error.contains("depth"), "{error}");
+}
+
+fn fixtures() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/wire")
+}
+
+/// The frames `wire.ts` wrote for the fixtures (`packages/core/src/bridge/wire.test.ts`) read as
+/// the fixtures' JSON does: the two sides agree byte for byte.
+#[test]
+fn typescript_golden_frames_read_as_their_json_does() {
+    let mut checked = 0;
+    for entry in std::fs::read_dir(fixtures()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("bin") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let json = std::fs::read(path.with_extension("json")).unwrap();
+        let (actual, expected) = if command_op(&bytes) == Some(op::DOCUMENT) {
+            (
+                format!("{:?}", decode_document(&bytes)),
+                format!(
+                    "{:?}",
+                    serde_json::from_slice::<Document>(&json).map_err(|error| error.to_string())
+                ),
+            )
+        } else {
+            (
+                format!("{:?}", decode_command(&bytes)),
+                format!(
+                    "{:?}",
+                    Command::from_json(&json).map_err(|error| error.to_string())
+                ),
+            )
+        };
+        assert!(actual.starts_with("Ok("), "{}: {actual}", path.display());
+        assert_eq!(actual, expected, "{}", path.display());
+        checked += 1;
+    }
+    assert!(
+        checked >= 4,
+        "golden frames missing in {}",
+        fixtures().display()
+    );
+}
+
+fn render_wire_keys() -> String {
+    let mut out = String::from(
+        "// Generated from native/src/protocol/schema.rs and native/src/protocol/wire.rs by\n\
+         // `TARVE_UPDATE_WIRE_KEYS=1 cargo test --manifest-path native/Cargo.toml wire_keys`.\n\
+         // Do not edit: the native test `wire_keys_match_the_typescript_encoder` fails when it drifts.\n\n\
+         /** Style keys by wire id minus one (`StyleKey`), with an enum key's accepted strings. */\n\
+         export const STYLE_KEYS: readonly (readonly [name: string, values?: readonly string[]])[] = [\n",
+    );
+    for def in STYLE_SCHEMA {
+        if def.values.is_empty() {
+            out.push_str(&format!("  [{:?}],\n", def.name));
+        } else {
+            let values: Vec<String> = def
+                .values
+                .iter()
+                .map(|value| format!("{value:?}"))
+                .collect();
+            out.push_str(&format!("  [{:?}, [{}]],\n", def.name, values.join(", ")));
+        }
+    }
+    out.push_str("];\n\n/** Node fields by wire id (`NODE_PROPS`). */\nexport const NODE_PROPS: readonly string[] = [\n");
+    for prop in NODE_PROPS {
+        out.push_str(&format!("  {prop:?},\n"));
+    }
+    out.push_str("];\n");
+    out
+}
+
+#[test]
+fn wire_keys_match_the_typescript_encoder() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../packages/core/src/bridge/wire-keys.ts");
+    let expected = render_wire_keys();
+    if std::env::var_os("TARVE_UPDATE_WIRE_KEYS").is_some() {
+        std::fs::write(&path, &expected).unwrap();
+    }
+    let actual = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    assert!(
+        actual == expected,
+        "{} is stale: run TARVE_UPDATE_WIRE_KEYS=1 cargo test --manifest-path native/Cargo.toml wire_keys",
+        path.display()
+    );
+    assert!(NODE_PROPS.len() < usize::from(UNKNOWN_PROP));
+}
+
+/// `cargo test --release wire_decode_speed -- --ignored --nocapture`: a 2,000-row first render
+/// read from JSON (with its style table, as `documentJson` writes it) and from a frame.
+#[test]
+#[ignore]
+fn wire_decode_speed() {
+    let row_style =
+        json!({ "height": 36, "shrink": 0, "direction": "row", "gap": 12, "align": "center" });
+    let text_style = json!({ "flex": 1, "fontSize": 14, "foreground": "#e6e6e6" });
+    let button_style = json!({ "padding": { "top": 4, "right": 10, "bottom": 4, "left": 10 }, "radius": 6, "background": "#2b6cb0", "cursor": "pointer", "hover": { "background": "#3182ce" } });
+    let rows: Vec<Value> = (0..2000)
+        .map(|index| json!({ "id": format!("r{index}"), "kind": "row", "style": row_style, "children": [
+            { "id": format!("t{index}"), "kind": "text", "style": text_style, "text": format!("Record {index}: native layout and text") },
+            { "id": format!("b{index}"), "kind": "button", "style": button_style, "text": "Open", "focusable": true }
+        ] }))
+        .collect();
+    let document = json!({ "version": crate::protocol::VERSION, "renderer": "auto", "window": window(),
+        "root": { "id": "root", "kind": "window", "style": { "background": "#101418" }, "children": [
+            { "id": "list", "kind": "scroll", "style": { "flex": 1 }, "children": rows } ] } });
+    let styles = [
+        json!({ "background": "#101418" }),
+        json!({ "flex": 1 }),
+        row_style,
+        text_style,
+        button_style,
+    ];
+    let mut with_table = document.to_string();
+    for (index, style) in styles.iter().enumerate() {
+        with_table =
+            with_table.replace(&format!("\"style\":{style}"), &format!("\"style\":{index}"));
+    }
+    let json_text = format!(
+        "{{\"styles\":{},{}",
+        Value::Array(styles.to_vec()),
+        &with_table[1..]
+    );
+    let frame = encode_document(&document);
+    let time = |read: &dyn Fn()| {
+        let mut samples: Vec<f64> = (0..15)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                read();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    };
+    let json_ms = time(&|| drop(serde_json::from_str::<Document>(&json_text).unwrap()));
+    let wire_ms = time(&|| drop(decode_document(&frame).unwrap()));
+    // A signal-sized patch, the per-frame case: ns per read.
+    let patch = json!({ "type": "patch", "nodes": [{ "id": "revision", "kind": "text",
+        "style": { "fontSize": 14, "foreground": "#e6e6e6", "flex": 1 }, "children": [], "text": "Revision 41" }] });
+    let (patch_json, patch_frame) = (patch.to_string(), encode_command(&patch));
+    let per_read = |read: &dyn Fn()| time(&|| (0..10_000).for_each(|_| read())) * 100.0;
+    let patch_json_ns = per_read(&|| drop(Command::from_json(patch_json.as_bytes()).unwrap()));
+    let patch_wire_ns = per_read(&|| drop(decode_command(&patch_frame).unwrap()));
+    println!(
+        "{{\"patchJsonParseNs\":{patch_json_ns:.0},\"patchWireDecodeNs\":{patch_wire_ns:.0}}}"
+    );
+    println!(
+        "{{\"nodes\":6002,\"jsonBytes\":{},\"wireBytes\":{},\"jsonParseMs\":{json_ms:.2},\"wireDecodeMs\":{wire_ms:.2}}}",
+        json_text.len(),
+        frame.len()
+    );
+}

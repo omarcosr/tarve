@@ -11,6 +11,7 @@ import { generateUpdateKeys, release } from "./updates-build";
 import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
 import { ANDROID_TARGETS, isAndroidTarget } from "./android-build";
 import { existsSync, writeFileSync } from "node:fs";
+import { runtimeHost } from "./src/host";
 
 const COMMANDS = ["run", "dev", "build"] as const;
 const KEY_FILE = "tarve-update.key";
@@ -195,7 +196,7 @@ async function main(): Promise<number> {
   if (txiki && command !== "build") throw new Error("--runtime txiki is only supported by tarve build.");
   const runtime = txiki ? "txiki" : selectRuntime(values.runtime);
   // Bun apps need Bun: when bunx or `bun run` started this CLI under Node, hand over to Bun.
-  if (runtime === "bun" && !process.versions.bun) {
+  if (runtime === "bun" && runtimeHost().kind !== "bun") {
     return forward("bun", [process.argv[1]!, ...process.argv.slice(2), "--runtime", "bun"]);
   }
   if (command === "build") {
@@ -262,7 +263,7 @@ async function packageCommand(input: string | undefined, count: number, values: 
   const source = /\.[cm]?[jt]sx?$/i.test(input);
   // The installer (--format setup) is itself a Tarve app, built like the app: on Bun when Bun runs tarve.
   const runtime = string("runtime") === "txiki" ? "txiki" : selectRuntime(string("runtime"));
-  if (runtime === "bun" && !process.versions.bun && (source || formats?.includes("setup"))) {
+  if (runtime === "bun" && runtimeHost().kind !== "bun" && (source || formats?.includes("setup"))) {
     return forward("bun", [process.argv[1]!, ...process.argv.slice(2), "--runtime", "bun"]);
   }
   const print = (artifact: { format: string; path: string; note?: string }) => {

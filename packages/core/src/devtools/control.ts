@@ -3,6 +3,7 @@ import type { AppHandle } from "../app";
 import { settle } from "../app/automation";
 import type { NativeCommand, NativeEvent, NativeNode } from "../protocol";
 import { isInspectorId } from "./inspector";
+import { runtimeHost } from "../host";
 
 /**
  * Remote control of a running app for development tools (`@tarve/mcp`): when `TARVE_CONTROL`
@@ -129,7 +130,7 @@ function open(address: string): Link {
       type: "hello",
       token: globalThis.process?.env?.[CONTROL_TOKEN_ENV] ?? "",
       pid: globalThis.process?.pid,
-      runtime: globalThis.process?.versions?.bun ? "bun" : "tjs" in globalThis ? "txiki" : globalThis.process?.versions?.node ? "node" : "other",
+      runtime: devtoolsRuntime(),
     });
   });
   // The tool went away: the app keeps running without it.
@@ -190,4 +191,11 @@ export function attachControl(address: string, target: ControlTarget): void {
     if (registry[CONTROL_KEY] === current) registry[CONTROL_KEY] = undefined;
   };
   void target.app.closed.then(closed, closed);
+}
+/** The runtime the hello names: the Android QuickJS host reports as txiki.js, a runtime without a version as "other". */
+function devtoolsRuntime(): string {
+  const host = runtimeHost();
+  if (host.kind === "quickjs") return "txiki";
+  if (host.kind === "node" && !host.version) return "other";
+  return host.kind;
 }

@@ -499,7 +499,7 @@ fn install<'js>(
         })?,
     )?;
 
-    // node:zlib: zlib and gzip streams (PNG, archives), as txiki.js gets them (src/zlib.rs).
+    // node:zlib: zlib and gzip streams (PNG, archives), as txiki.js gets them (crates/tarve-zlib).
     host.set(
         "zlib",
         Function::new(

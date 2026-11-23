@@ -2,17 +2,16 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { openPluginLibrary, type FfiSymbols } from "./ffi";
+import { createTxikiHost, replaceRuntimeHost } from "../host";
 
 describe("txiki.js FFI arguments", () => {
   // tjs:ffi as the txiki.js prelude exposes it: a fake that records what each call receives.
   const calls: Record<string, unknown[][]> = {};
   const opened: Record<string, { args: string[]; returns: string }>[] = [];
   const created = new Map<string, unknown>();
-  const globals = globalThis as Record<string, unknown>;
-  const saved = { ffi: globals.__tarveTxikiFfi, tjs: globals.tjs };
-  globals.__tarveTxikiFfi = {
-    dlopen(_path: string, definitions: Record<string, { args: string[]; returns: string }>) {
-      opened.push(definitions);
+  const previous = replaceRuntimeHost(createTxikiHost({
+    dlopen(_path, definitions) {
+      opened.push(definitions as Record<string, { args: string[]; returns: string }>);
       const symbols = Object.fromEntries(Object.keys(definitions).map(name => {
         const record = function (...args: unknown[]) { (calls[name] ??= []).push(args); return 0; };
         created.set(name, record);
@@ -20,13 +19,8 @@ describe("txiki.js FFI arguments", () => {
       }));
       return { symbols, close() {} };
     },
-  };
-  globals.tjs = { version: "26.0.0" };
-  afterAll(() => {
-    globals.__tarveTxikiFfi = saved.ffi;
-    if (saved.tjs === undefined) delete globals.tjs;
-    else globals.tjs = saved.tjs;
-  });
+  }, { version: "26.0.0" }));
+  afterAll(() => { replaceRuntimeHost(previous); });
   const open = <const S extends FfiSymbols>(symbols: S) => openPluginLibrary("fake", symbols).symbols;
 
   test("i64, u64 and ptr pass as numbers, null as 0; other arguments pass untouched", () => {

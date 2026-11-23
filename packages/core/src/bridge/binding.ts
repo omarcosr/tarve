@@ -1,5 +1,5 @@
-import { createRequire } from "node:module";
 import { nativePath } from "#tarve/runtime";
+import { runtimeHost } from "../host";
 import { remoteLibrary } from "./remote";
 
 /**
@@ -10,7 +10,7 @@ import { remoteLibrary } from "./remote";
 const keepOpen: unknown[] = [];
 
 
-type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_event" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_media_session_control?(action: number, appId: Uint8Array, length: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number };
+type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_event" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_wait_event_ready?(timeoutMs: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_media_session_control?(action: number, appId: Uint8Array, length: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number };
 
 type NativeLibrary = { symbols: NativeSymbols; close(): void };
 
@@ -27,11 +27,9 @@ export function surfacePresentSymbol(): SurfacePresent {
   if (!startedPath) throw new Error("surface present: the app has not started");
   const definitions = { tarve_surface_present: { args: ["u64", "ptr", "u32", "u32", "u32", "u32"], returns: "i32" } } as const;
   type Opened = { symbols: { tarve_surface_present: SurfacePresent } };
-  const txikiFfi = (globalThis as { __tarveTxikiFfi?: { dlopen(path: string, symbols: typeof definitions): Opened } }).__tarveTxikiFfi;
-  let opened: Opened;
-  if (txikiFfi) opened = txikiFfi.dlopen(startedPath, definitions);
-  else if (process.versions.bun) opened = (createRequire(import.meta.url)("bun:ffi") as typeof import("bun:ffi")).dlopen(startedPath, definitions) as unknown as Opened;
-  else throw new Error("surface present needs Bun or txiki.js FFI; native producers call tarve_surface_present directly");
+  const openRaw = runtimeHost().ffi.openRaw;
+  if (!openRaw) throw new Error("surface present needs Bun or txiki.js FFI; native producers call tarve_surface_present directly");
+  const opened = openRaw(startedPath, definitions) as unknown as Opened;
   keepOpen.push(opened);
   surfacePresent = opened.symbols.tarve_surface_present;
   return surfacePresent;
@@ -69,21 +67,9 @@ export function pluginEmitAddress(): bigint {
   if (libraryInAnotherProcess()) {
     throw new Error("plugin events need the QuickJS runtime on Android: with --runtime bun the native library runs in another process");
   }
-  const definitions = { tarve_plugin_emit_address: { args: [], returns: "u64" } } as const;
-  type Opened = { symbols: { tarve_plugin_emit_address(): bigint | number } };
-  const require = createRequire(import.meta.url);
-  const txikiFfi = (globalThis as { __tarveTxikiFfi?: { dlopen(path: string, symbols: typeof definitions): Opened } }).__tarveTxikiFfi;
-  let address: bigint | number;
-  if (txikiFfi || process.versions.bun) {
-    const opened = txikiFfi ? txikiFfi.dlopen(path, definitions) : (require("bun:ffi") as typeof import("bun:ffi")).dlopen(path, definitions) as unknown as Opened;
-    keepOpen.push(opened);
-    address = opened.symbols.tarve_plugin_emit_address();
-  } else {
-    const { dlopen } = require("node:ffi") as { dlopen(path: string, definitions: Record<string, { arguments: string[]; return: string }>): { functions: { tarve_plugin_emit_address(): bigint | number } } };
-    const opened = dlopen(path, { tarve_plugin_emit_address: { arguments: [], return: "uint64" } });
-    keepOpen.push(opened);
-    address = opened.functions.tarve_plugin_emit_address();
-  }
+  const opened = runtimeHost().ffi.open(path, { tarve_plugin_emit_address: { args: [], returns: "u64" } });
+  keepOpen.push(opened);
+  const address = (opened.symbols as { tarve_plugin_emit_address(): bigint | number }).tarve_plugin_emit_address();
   emitAddress = BigInt(address);
   return emitAddress;
 }
@@ -107,18 +93,15 @@ export function surfaceGlSymbols(): SurfaceGlSymbols {
     tarve_surface_gl_proc_address_fn: { args: [], returns: "u64" },
   } as const;
   type Opened = { symbols: SurfaceGlSymbols };
-  const txikiFfi = (globalThis as { __tarveTxikiFfi?: { dlopen(path: string, symbols: typeof definitions): Opened } }).__tarveTxikiFfi;
-  let opened: Opened;
-  if (txikiFfi) opened = txikiFfi.dlopen(startedPath, definitions);
-  else if (process.versions.bun) opened = (createRequire(import.meta.url)("bun:ffi") as typeof import("bun:ffi")).dlopen(startedPath, definitions) as unknown as Opened;
-  else throw new Error("surface GL needs Bun or txiki.js FFI; native producers call tarve_surface_gl_* directly");
+  const openRaw = runtimeHost().ffi.openRaw;
+  if (!openRaw) throw new Error("surface GL needs Bun or txiki.js FFI; native producers call tarve_surface_gl_* directly");
+  const opened = openRaw(startedPath, definitions) as unknown as Opened;
   keepOpen.push(opened);
   surfaceGl = opened.symbols;
   return surfaceGl;
 }
 
 export function openLibrary(path: string): NativeLibrary {
-  const require = createRequire(import.meta.url);
   const definitions = {
     tarve_abi_version: { args: [], returns: "u32" },
     tarve_start: { args: ["buffer", "u32"], returns: "i32" },
@@ -130,6 +113,7 @@ export function openLibrary(path: string): NativeLibrary {
     tarve_join: { args: [], returns: "i32" },
     tarve_allow_foreground: { args: ["u32"], returns: "i32" },
     tarve_prewarm: { args: ["u32"], returns: "i32" },
+    tarve_wait_event_ready: { args: ["u32"], returns: "i32" },
     tarve_media_sessions: { args: ["buffer", "u32"], returns: "i32" },
     tarve_media_session_control: { args: ["u32", "buffer", "u32"], returns: "i32" },
     tarve_fatal_dialog: { args: ["buffer", "u32", "buffer", "u32"], returns: "i32" },
@@ -139,27 +123,9 @@ export function openLibrary(path: string): NativeLibrary {
   if (Number.isInteger(remoteFd) && remoteFd >= 0) {
     return remoteLibrary(remoteFd);
   }
-  // txiki.js: the executable's prelude exposes tjs:ffi, whose dlopen matches bun:ffi.
-  const txikiFfi = (globalThis as { __tarveTxikiFfi?: { dlopen(path: string, symbols: typeof definitions): NativeLibrary } }).__tarveTxikiFfi;
-  if (txikiFfi) return txikiFfi.dlopen(path, definitions);
-  if (process.versions.bun) {
-    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
-    return dlopen(path, definitions) as NativeLibrary;
+  const host = runtimeHost();
+  if (!host.ffi.backend) {
+    throw new Error(`Tarve requires Bun or Node.js 26.10+ with node:ffi (found Node.js ${host.version ?? "unknown"})`);
   }
-  const [major = 0, minor = 0] = (process.versions.node ?? "").split(".").map(Number);
-  if (major < 26 || (major === 26 && minor < 10)) {
-    throw new Error(`Tarve requires Bun or Node.js 26.10+ with node:ffi (found Node.js ${process.versions.node ?? "unknown"})`);
-  }
-  const { dlopen } = require("node:ffi") as {
-    dlopen: (path: string, definitions: Record<string, { arguments: string[]; return: string }>) => {
-      functions: NativeSymbols;
-      lib: { close(): void };
-    };
-  };
-  const signatures = Object.fromEntries(Object.entries(definitions).map(([name, signature]) => [name, {
-    arguments: signature.args.map(type => type === "buffer" ? "buffer" : type === "u32" ? "uint32" : "int32"),
-    return: signature.returns === "u32" ? "uint32" : "int32",
-  }]));
-  const library = dlopen(path, signatures);
-  return { symbols: library.functions, close: () => library.lib.close() };
+  return host.ffi.open(path, definitions) as NativeLibrary;
 }

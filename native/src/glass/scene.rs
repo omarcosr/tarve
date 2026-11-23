@@ -452,35 +452,35 @@ impl PaintTarget for GlassScene {
     }
 }
 
-/// Paints `tree` into a Vello scene with its glass. `seen` remembers whether the last frame
-/// had glass: only then is the frame probed first (a frame that finds glass unannounced is
-/// painted again).
+/// Paints `tree` into a Vello scene with its glass, from its display items. `seen` remembers
+/// whether the last frame had glass. Without, each item is encoded as it is made; with (or when
+/// glass turns up unannounced, painting the frame again), the frame is recorded once, its glass
+/// found in the list and the scene encoded from it.
 pub(crate) fn paint_scene(
     tree: &mut crate::tree::Tree,
     scale: f64,
     size: (u32, u32),
     seen: &mut bool,
 ) -> (Scene, Option<GlassFrame>) {
+    use crate::paint::display_list::{ItemList, stream};
     // TARVE_GLASS=0 (Android: `setprop debug.tarve.glass 0`) paints glass as its tint only.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| std::env::var_os("TARVE_GLASS").is_some_and(|v| v == "0"));
-    let plan = if *seen && !off {
-        let paints = tree.paints;
-        let mut probe = GlassProbe::default();
-        tree.paint(scale, &mut probe);
-        tree.paints = paints;
-        *seen = !probe.calls.is_empty();
-        super::plan(&probe.calls, size, super::gpu_scale(scale))
-    } else {
-        None
-    };
-    let probed = *seen;
-    let mut target = GlassScene::new(plan);
-    tree.paint(scale, &mut target);
-    if target.calls > 0 && !probed && !off {
-        *seen = true;
-        return paint_scene(tree, scale, size, seen);
+    if !*seen || off {
+        let mut target = GlassScene::new(None);
+        tree.paint(scale, &mut stream(&mut target));
+        if target.calls == 0 || off {
+            *seen = target.calls > 0;
+            return target.finish();
+        }
     }
-    *seen = target.calls > 0;
+    let mut recorder = ItemList::recorder();
+    tree.paint(scale, &mut recorder);
+    let list = recorder.finish();
+    let mut probe = GlassProbe::default();
+    list.replay_into(&mut probe);
+    *seen = !probe.calls.is_empty();
+    let mut target = GlassScene::new(super::plan(&probe.calls, size, super::gpu_scale(scale)));
+    list.replay_into(&mut target);
     target.finish()
 }

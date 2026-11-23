@@ -1,3 +1,5 @@
+import { runtimeHost } from "../host";
+
 /**
  * The C ABI over a socket: a Bun app on Android runs as a child of the activity, which keeps the
  * window and calls the native library for it (native/src/android/bun_host.rs). Each call is a
@@ -15,19 +17,7 @@ export interface RemoteIo {
   write(source: Uint8Array, offset: number, length: number): number;
 }
 
-/**
- * node:fs at run time, not as an import: QuickJS builds (txiki.js, Android) bundle this file
- * too, and their fs shims have no readSync/writeSync. Only Bun on Android reaches it.
- */
-function fdIo(fd: number): RemoteIo {
-  const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
-  return {
-    read: (target, offset, length) => fs.readSync(fd, target, offset, length, null),
-    write: (source, offset, length) => fs.writeSync(fd, source, offset, length),
-  };
-}
-
-export function remoteLibrary(fd: number, io: RemoteIo = fdIo(fd)): { symbols: Symbols; close(): void } {
+export function remoteLibrary(fd: number, io: RemoteIo = runtimeHost().blockingFd(fd)): { symbols: Symbols; close(): void } {
   const header = new Uint8Array(8);
   const headerView = new DataView(header.buffer);
   function readExactly(target: Uint8Array): void {

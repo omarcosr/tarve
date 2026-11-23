@@ -14,6 +14,7 @@ import { NATIVE_COMPATIBILITY_MANIFEST_NAME, assertNativeRuntimeCompatible, read
 import { assertNodeVersion, targetNodeExecutable } from "./node-target";
 import { pluginNativeModule, pluginNativesForBuild } from "./plugins-build";
 import type { PackHostConfig } from "./src/pack-host";
+import { runtimeHost } from "./src/host";
 
 export interface NodeBuildOptions extends BuildOptions {
   /** Node.js 26.10+ executable used to build the SEA. Defaults to the installed Node. */
@@ -25,7 +26,7 @@ export async function buildNode(options: NodeBuildOptions, packHost?: PackHostCo
   const target = options.target ?? hostBuildTarget();
   if (!target) throw new Error(`Unsupported Node.js build host: ${process.platform}-${process.arch}`);
   const config = targetConfig(target);
-  const node = options.nodeExecutable ?? (process.versions.bun ? Bun.which("node") ?? "node" : process.execPath);
+  const node = options.nodeExecutable ?? (runtimeHost().which("node") ?? "node");
   const version = execFileSync(node, ["--version"], { encoding: "utf8" }).trim();
   const match = /^v(\d+)\.(\d+)\./.exec(version);
   if (!match || Number(match[1]) < 26 || (Number(match[1]) === 26 && Number(match[2]) < 10)) {

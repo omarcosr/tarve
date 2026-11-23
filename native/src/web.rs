@@ -27,7 +27,7 @@ pub fn register_font(bytes: Vec<u8>, generics: &str) {
 }
 
 /// A zlib-wrapped deflate stream of `data` at `level` (0–9): @tarve/headless's PNG encoder,
-/// the same miniz_oxide the native library gives txiki.js and Android (src/zlib.rs).
+/// the same miniz_oxide the native library gives txiki.js and Android (crates/tarve-zlib).
 #[wasm_bindgen]
 pub fn deflate(data: &[u8], level: u8) -> Vec<u8> {
     crate::zlib::deflate(data, level)

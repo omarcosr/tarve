@@ -53,7 +53,7 @@ export function reconciliationCommand(previous: CompiledTree, next: CompiledTree
 
 /**
  * `reconciliationCommand`, with the nodes whose text alone changed (a list rendered again with
- * new labels) split off as the packed `setNodes` signals use: no node or style per text, and
+ * new labels) split off as the `setNodes` op signals use: no node or style per text, and
  * native sets each text in place. Sent before `command`.
  */
 export function reconciliationCommands(previous: CompiledTree, next: CompiledTree): { command: NativeCommand | undefined; texts: NodeSetsCommand | undefined } {

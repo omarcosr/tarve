@@ -5,9 +5,9 @@
  * A full collection once a second while that lasts keeps it near the still size, for a
  * pause of a few milliseconds on the app's thread (native keeps drawing meanwhile).
  */
-import { createRequire } from "node:module";
+import { runtimeHost } from "../host";
 
-const gc: ((sync: boolean) => void) | undefined = (globalThis as { Bun?: { gc?: (sync: boolean) => void } }).Bun?.gc;
+const gc: ((sync: boolean) => void) | undefined = runtimeHost().pacedGc;
 /** Values set since the last collection, and when it ran. */
 let pending = 0;
 let lastCollect = 0;
@@ -33,21 +33,6 @@ export function noteFlushedValues(values: number): void {
   }, 0);
 }
 
-let nodeGc: (() => void) | null | undefined;
-/** V8's full collection on Node, exposed at run time; null where the host has none (txiki.js, QuickJS). */
-function v8Gc(): (() => void) | null {
-  if (nodeGc !== undefined) return nodeGc;
-  nodeGc = null;
-  if (!process.versions?.node || process.versions.bun) return nodeGc;
-  try {
-    const require = createRequire(import.meta.url);
-    (require("node:v8") as typeof import("node:v8")).setFlagsFromString("--expose-gc");
-    const collect: unknown = (require("node:vm") as typeof import("node:vm")).runInNewContext("gc");
-    if (typeof collect === "function") nodeGc = collect as () => void;
-  } catch {}
-  return nodeGc;
-}
-
 let backgroundScheduled = false;
 /**
  * A window went to the background: a full collection while nothing can be seen takes the
@@ -56,7 +41,7 @@ let backgroundScheduled = false;
  */
 export function collectInBackground(release: () => void): void {
   if (backgroundScheduled) return;
-  const collect = gc ? () => gc(true) : v8Gc();
+  const collect = runtimeHost().fullGc();
   if (!collect) return;
   backgroundScheduled = true;
   // After the events delivered with this one, outside their dispatch.

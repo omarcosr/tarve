@@ -1,0 +1,27 @@
+{
+  "type": "openWindow",
+  "window": "settings",
+  "document": {
+    "version": 64,
+    "renderer": "cpu",
+    "window": {
+      "title": "Settings",
+      "width": 640,
+      "height": 480,
+      "minWidth": 200,
+      "minHeight": 150,
+      "background": "#101418",
+      "decorations": false,
+      "position": "center",
+      "level": "alwaysOnTop"
+    },
+    "root": {
+      "id": "root",
+      "kind": "window",
+      "style": {
+        "background": "#ffffff"
+      },
+      "children": []
+    }
+  }
+}

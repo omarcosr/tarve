@@ -14,6 +14,7 @@ import { executableInfo, type PackageArtifact, type PackageOptions } from "./pac
 import { installFolderName, parseInstallerConfig, type SetupManifest } from "./setup/manifest";
 import type { BuildOptions } from "./build";
 import { addOverlay } from "./src/exe-overlay";
+import { runtimeHost } from "./src/host";
 
 export interface SetupPackageOptions extends PackageOptions {
   /** Runtime of the installer executable (default: the one `tarve` runs on; txiki for the smallest installer). */
@@ -154,7 +155,7 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
       targetExecutable: options.targetExecutable,
       nativeFeatures: options.nativeFeatures ?? "core",
       smol: options.smol,
-      trim: options.trim ?? ((options.runtime ?? "bun") === "bun" && !!process.versions.bun && bunBuildSupports("--trim")),
+      trim: options.trim ?? ((options.runtime ?? "bun") === "bun" && runtimeHost().kind === "bun" && bunBuildSupports("--trim")),
     };
     const built = await build(buildOptions);
     // The app rides as an overlay after the wizard's own runtime image; the installed

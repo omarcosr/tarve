@@ -24,44 +24,44 @@
     },
     "packages/core": {
       "name": "@tarve/core-internal",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "dependencies": {
         "@tarve/protocol": "workspace:*",
       },
     },
     "packages/create-tarve": {
       "name": "create-tarve",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "bin": {
         "create-tarve": "./index.js",
       },
     },
     "packages/headless": {
       "name": "@tarve/headless",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "peerDependencies": {
-        "@tarve/core": "^0.13.7",
+        "@tarve/core": "^0.13.8",
       },
     },
     "packages/mcp": {
       "name": "@tarve/mcp",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "bin": {
         "tarve-mcp": "./dist/cli.js",
       },
       "peerDependencies": {
-        "@tarve/core": "^0.13.7",
+        "@tarve/core": "^0.13.8",
       },
     },
     "packages/protocol": {
       "name": "@tarve/protocol",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
     },
     "packages/react-icons": {
       "name": "@tarve/react-icons",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "peerDependencies": {
-        "@tarve/core": "^0.13.7",
+        "@tarve/core": "^0.13.8",
       },
       "optionalPeers": [
         "@tarve/core",
@@ -69,27 +69,27 @@
     },
     "packages/router": {
       "name": "@tarve/router",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "peerDependencies": {
-        "@tarve/core": "^0.13.7",
+        "@tarve/core": "^0.13.8",
       },
     },
     "packages/svelte": {
       "name": "@tarve/svelte",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "dependencies": {
         "svelte": "^5.57.2",
       },
       "peerDependencies": {
-        "@tarve/core": "^0.13.7",
+        "@tarve/core": "^0.13.8",
       },
     },
     "packages/test": {
       "name": "@tarve/test",
-      "version": "0.13.8",
+      "version": "0.14.0-alpha",
       "peerDependencies": {
-        "@tarve/core": "^0.13.7",
-        "@tarve/headless": "^0.13.7",
+        "@tarve/core": "^0.13.8",
+        "@tarve/headless": "^0.13.8",
       },
     },
   },
@@ -158,7 +158,7 @@
 
     "@tailwindcss/node": ["@tailwindcss/node@4.3.3", "", { "dependencies": { "@jridgewell/remapping": "^2.3.5", "enhanced-resolve": "^5.24.1", "jiti": "^2.7.0", "lightningcss": "1.32.0", "magic-string": "^0.30.21", "source-map-js": "^1.2.1", "tailwindcss": "4.3.3" } }, "sha512-/T8IKEsf9VTU6tLjgC7+sv2mOPtQxzE2jMw7u4Tt40Tx+QSZxpzh95/H6cMKoja9XuW7iMdLJYBB0o9G1CaAgg=="],
 
-    "@tarve/core": ["@tarve/core@0.13.7", "", { "dependencies": { "esbuild": "0.25.0", "resedit": "3.1.0" }, "os": [ "linux", "win32", ], "cpu": "x64", "bin": { "tarve": "dist/npm/cli.js" } }, "sha512-i+ZLRbPLHI/CHUP+LU1gUFzCUY010qwndKf7GCLqdyrwTAaBRzkEKDeJU/53xBPBpn3Yu1C4qZbO7mlh5aomyg=="],
+    "@tarve/core": ["@tarve/core@0.13.8", "", { "dependencies": { "esbuild": "0.25.0", "resedit": "3.1.0" }, "os": [ "linux", "win32", ], "cpu": "x64", "bin": { "tarve": "dist/npm/cli.js" } }, "sha512-cOxhblNU6IE/ayf6zTbaNBsUwx/AF6GPLVEd4aOdXqe6+rIn/+zi9Rjh6OuHbTuRsqGmSphCdjz4R8XZxHDbIQ=="],
 
     "@tarve/core-internal": ["@tarve/core-internal@workspace:packages/core"],
 

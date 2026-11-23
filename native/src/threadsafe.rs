@@ -395,6 +395,9 @@ pub(crate) fn com_release(object: u64) -> Result<u32, String> {
     Ok(release(object as usize as *mut ComObject))
 }
 
+#[cfg(all(test, any(target_os = "windows", unix)))]
+mod idle_tests;
+
 /// The queue and the slots are process-wide: tests that poll it take turns.
 #[cfg(test)]
 pub(crate) fn test_turn() -> std::sync::MutexGuard<'static, ()> {

@@ -15,6 +15,7 @@ import { discoverPlugins, findPackageRoot, PLUGIN_API_VERSION, readPluginManifes
 import { openPluginLibrary, PluginFfiUnsupportedError, type FfiSymbols, type PluginLibrary } from "./ffi";
 import { hostPluginTarget, PLUGIN_TARGETS, type PluginTarget } from "./targets";
 import { pluginEmitAddress } from "../bridge/binding";
+import { runtimeHost } from "../host";
 
 export { PLUGIN_API_VERSION } from "./discovery";
 
@@ -394,8 +395,7 @@ function defaultManifest(plugin: TarvePlugin): PluginManifest | undefined {
     const manifest = directory ? readPluginManifest(directory) : undefined;
     if (manifest?.name === plugin.name) return manifest;
   }
-  const bunMain = typeof Bun !== "undefined" ? Bun.main : undefined;
-  const roots = [process.env.TARVE_ENTRY, bunMain, process.argv[1]].filter((root): root is string => !!root).map(root => dirname(resolve(root)));
+  const roots = [process.env.TARVE_ENTRY, runtimeHost().mainPath, process.argv[1]].filter((root): root is string => !!root).map(root => dirname(resolve(root)));
   for (const root of [...roots, process.cwd()]) {
     const found = discoverPlugins({ root }).plugins.find(manifest => manifest.name === plugin.name);
     if (found) return found;

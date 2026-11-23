@@ -4025,8 +4025,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "tarve-downmix"
+version = "0.1.0"
+dependencies = [
+ "rodio",
+]
+
+[[package]]
+name = "tarve-stretch"
+version = "0.1.0"
+
+[[package]]
+name = "tarve-syntax"
+version = "0.1.0"
+dependencies = [
+ "lru",
+ "syntect",
+ "two-face",
+]
+
+[[package]]
+name = "tarve-zlib"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
 name = "tarve_native"
-version = "0.13.8"
+version = "0.14.0-alpha"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -4045,7 +4072,6 @@ dependencies = [
  "lyon_tessellation",
  "md-5",
  "mimalloc",
- "miniz_oxide 0.8.9",
  "ndk",
  "ndk-context",
  "notify-rust",
@@ -4064,9 +4090,11 @@ dependencies = [
  "sha2",
  "softbuffer",
  "swash",
- "syntect",
  "taffy",
- "two-face",
+ "tarve-downmix",
+ "tarve-stretch",
+ "tarve-syntax",
+ "tarve-zlib",
  "unicode-segmentation",
  "unicode-width",
  "ureq",

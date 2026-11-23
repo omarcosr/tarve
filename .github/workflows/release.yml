@@ -7,7 +7,8 @@ on:
 
 permissions:
   contents: write
-  actions: read
+  # write: dispatches ci.yml when the tagged commit has no CI run (ci.yml path filters).
+  actions: write
 
 concurrency:
   group: tarve-release-${{ github.ref }}
@@ -32,6 +33,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           deadline=$(( $(date +%s) + 40 * 60 ))
+          # ci.yml skips pushes that only touch bench/, go/ or docs
+          # (docs/repo-layout.md), so a tagged commit may have no run: start one on the tag.
+          total=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId --jq 'length')
+          if [ "$total" = "0" ]; then
+            echo "No CI run for $GITHUB_SHA; dispatching ci.yml on $GITHUB_REF_NAME."
+            gh workflow run ci.yml --ref "$GITHUB_REF_NAME"
+            # `gh workflow run` returns no run id and GitHub has no event for "run listed", so
+            # poll briefly (6 s, at most 2 min) like the wait loop below.
+            for _ in $(seq 1 20); do
+              total=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId --jq 'length')
+              if [ "$total" != "0" ]; then break; fi
+              sleep 6
+            done
+          fi
           while true; do
             id=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId,status,conclusion \
               --jq '[.[] | select(.status == "completed" and .conclusion == "success")][0].databaseId // empty')
@@ -312,65 +327,23 @@ jobs:
             npm publish "${tarball}" --access public --provenance --tag "${dist_tag}"
           done
 
-  # The site documents the version just published: deploy it from the tagged sources.
-  # Needs the CLOUDFLARE_API_TOKEN secret (Workers edit) on the "site" environment;
-  # without it the job warns and stops, the release itself is not affected.
+  # The site lives in omarcosr/tarve-website (docs/repo-layout.md); its deploy.yml builds it
+  # against this tag. Starting it needs a WEBSITE_DISPATCH_TOKEN secret (fine-grained token with
+  # Contents: write on omarcosr/tarve-website); without it the job warns, the release is not affected.
   site-deploy:
     name: Deploy tarve.dev
     needs: npm-publish
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: site
-    permissions:
-      contents: read
+    timeout-minutes: 5
+    permissions: {}
 
     steps:
-      - name: Check Cloudflare credentials
-        id: credentials
+      - name: Dispatch the website deploy
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
         run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
-            echo "::warning::CLOUDFLARE_API_TOKEN is not configured for the site environment: deploy tarve.dev by hand (cd website && bun run deploy)."
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::warning::WEBSITE_DISPATCH_TOKEN is not configured: run deploy.yml in omarcosr/tarve-website by hand with core-ref=${GITHUB_REF_NAME}."
+            exit 0
           fi
-
-      - name: Checkout
-        if: steps.credentials.outputs.deploy == 'true'
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        if: steps.credentials.outputs.deploy == 'true'
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.5"
-
-      - name: Setup Rust
-        if: steps.credentials.outputs.deploy == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown
-
-      # The site's playgrounds run the WebAssembly runtime.
-      - name: Install wasm-bindgen
-        if: steps.credentials.outputs.deploy == 'true'
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
-
-      - name: Install dependencies
-        if: steps.credentials.outputs.deploy == 'true'
-        run: |
-          bun install --frozen-lockfile
-          cd website && bun install --frozen-lockfile
-
-      - name: Build and deploy
-        if: steps.credentials.outputs.deploy == 'true'
-        working-directory: website
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          bun run build:cf
-          bunx wrangler deploy
+          gh api repos/omarcosr/tarve-website/dispatches -f event_type=tarve-release -f "client_payload[ref]=${GITHUB_REF_NAME}"

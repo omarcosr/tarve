@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Data, NtExecutable, NtExecutableResource, Resource } from "resedit";
+import { numericWindowsVersion } from "./windows-version";
 
 export interface WindowsExecutableInfo {
   name: string;
@@ -14,14 +15,6 @@ export interface WindowsExecutableInfo {
 
 const IMAGE_SUBSYSTEM_WINDOWS_GUI = 2;
 
-/** Windows numeric versions have four 16-bit parts; "1.2.3-beta.4" becomes 1.2.3.0. */
-function numericVersion(version: string): [number, number, number, number] {
-  const parts = version.split(/[.+-]/).slice(0, 4).map(part => Number.parseInt(part, 10));
-  return [0, 1, 2, 3].map(index => {
-    const value = parts[index];
-    return Number.isInteger(value) && value! >= 0 && value! <= 0xffff ? value! : 0;
-  }) as [number, number, number, number];
-}
 
 /**
  * Give a Node.js single-executable app the identity `bun build --compile` gives a
@@ -34,7 +27,7 @@ export function brandWindowsExecutable(path: string, info: WindowsExecutableInfo
   const versionInfo = Resource.VersionInfo.fromEntries(resources.entries)[0] ?? Resource.VersionInfo.createEmpty();
   const languages = versionInfo.getAllLanguagesForStringValues();
   if (languages.length === 0) languages.push({ lang: 1033, codepage: 1200 });
-  const [major, minor, patch, revision] = numericVersion(info.version);
+  const [major, minor, patch, revision] = numericWindowsVersion(info.version);
   const text = `${major}.${minor}.${patch}.${revision}`;
   for (const language of languages) {
     for (const key of ["CompanyName", "LegalCopyright", "LegalTrademarks", "Comments", "PrivateBuild", "SpecialBuild"]) {

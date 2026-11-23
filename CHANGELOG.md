@@ -2,6 +2,12 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte` and `@tarve/mcp` are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## 0.14.0-alpha — unreleased
+
+### Changed (breaking)
+
+- Native ABI 11: the FFI bridge sends documents and commands to native as binary wire frames instead of JSON (`packages/core/src/bridge/wire.ts`, read by `native/src/protocol/wire.rs`): a versioned header, one length-prefixed op, a string table per frame, style keys as their schema ids (`wire-keys.ts`, generated from `native/src/protocol/schema.rs`), enum values as a byte, `#rrggbb` colours as three bytes, numbers as varints/f32/f64 and node styles as a table per op. A 2,000-row first render is 0.6 MB → 0.35 MB, written 4× faster in JS and read ~2× faster by native; a signal-sized patch reads in 0.7 µs instead of 1.2 µs. The packed `setNodes` format (`PACK`/`PackWriter`) is gone: signal flushes write a `setNodes` op, one record per run of sets of a node. Native still reads JSON (Go, the threadsafe bridge, debugging); `TARVE_WIRE=json` makes the Bun/Node bridge send JSON, and `decodeWire` turns a frame back into its command for devtools.
+
 ## 0.13.8 — 2026-11-23
 
 ### Changed

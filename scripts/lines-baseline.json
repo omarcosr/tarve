@@ -19,7 +19,6 @@
   "native/src/surface_gl.rs": 1164,
   "native/src/surface.rs": 1187,
   "native/src/svg.rs": 633,
-  "native/src/syntax.rs": 668,
   "native/src/tests.rs": 8291,
   "native/src/tests/input_and_scroll.rs": 1173,
   "native/src/text.rs": 3338,

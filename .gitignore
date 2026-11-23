@@ -37,4 +37,7 @@ Thumbs.db
 .env
 .env.*
 .worktrees/
+# Satellite repos cloned inside a core checkout (docs/repo-layout.md)
+/website/
+/media/
 /examples/bench

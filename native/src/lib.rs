@@ -37,8 +37,10 @@ mod d3d11_overlay;
 mod desktop_widget;
 #[cfg(not(target_arch = "wasm32"))]
 mod device;
-#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
-mod downmix;
+// Split-out leaf crates (crates/README.md), aliased so `crate::<name>` paths stay as they were.
+// Only the Windows video reader folds surround sound; Linux audio goes through rodio.
+#[cfg(all(target_os = "windows", feature = "media"))]
+use tarve_downmix as downmix;
 #[cfg(target_os = "windows")]
 mod dwm;
 mod environment;
@@ -83,13 +85,13 @@ mod startup_bench;
 #[cfg(not(target_arch = "wasm32"))]
 mod stats;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
-mod stretch;
+use tarve_stretch as stretch;
 #[cfg(not(target_arch = "wasm32"))]
 mod surface;
 #[cfg(all(target_os = "linux", feature = "vello-gpu"))]
 mod surface_gl;
 mod svg;
-mod syntax;
+use tarve_syntax as syntax;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -107,7 +109,7 @@ mod window_ext;
 mod web;
 #[cfg(target_os = "linux")]
 mod x11_state;
-mod zlib;
+use tarve_zlib as zlib;
 
 #[cfg(all(test, not(feature = "mimalloc")))]
 pub(crate) mod counting_alloc {

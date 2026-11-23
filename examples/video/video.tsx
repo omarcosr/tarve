@@ -1,8 +1,8 @@
 // <video>: the platform decoder plays picture and sound; in a visible window the
 // picture is its own composition layer, so playback repaints no UI.
 import { Column, Row, Text, View, Window, render } from "@tarve/core";
-// Embedded in the executable by `bun run build:video`; extracted once on first launch.
-// import film from "../../media/launch-video/tarve-launch.mp4" with { type: "file" };
+// A local file can be embedded in the executable by `bun run build:video` (extracted once on first
+// launch): import film from "./film.mp4" with { type: "file" };
 
 const film = "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/1080/Big_Buck_Bunny_1080_10s_30MB.mp4";
 

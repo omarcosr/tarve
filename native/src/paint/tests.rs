@@ -159,6 +159,139 @@ fn cpu_image_cache_replaces_changed_pixels_and_evicts_unused_keys() {
     assert!(!images.contains_key("unused"));
 }
 
+/// The display list one frame of `root` (laid out at `width`×`height`) records at `scale`.
+fn record_tree(
+    tree: &mut crate::tree::Tree,
+    width: f32,
+    height: f32,
+    scale: f64,
+    previous: Option<&crate::cpu_display::DisplayList>,
+) -> crate::cpu_display::DisplayList {
+    tree.compute(width, height).unwrap();
+    let mut images = HashMap::new();
+    let mut recorder = crate::cpu_display::CpuRecorder::after(&mut images, previous);
+    tree.paint(scale, &mut recorder);
+    recorder.finish()
+}
+
+fn tree_of(root: serde_json::Value) -> crate::tree::Tree {
+    crate::tree::Tree::new(serde_json::from_value(root).unwrap())
+}
+
+/// Boxes, a uniform and a per-side border, an outer and an inset shadow, a clipped and
+/// faded group and a gradient: the frame's paint as text, no pixels involved.
+fn boxes() -> serde_json::Value {
+    serde_json::json!({"id":"root","kind":"window","style":{"background":"#ffffff"},"children":[
+        {"id":"card","kind":"view","style":{"position":"absolute","left":10,"top":10,"width":100,"height":60,
+            "background":"#ff0000","radius":8,"borderWidth":2,"borderColor":"#0000ff",
+            "boxShadow":[{"y":4,"blur":8,"color":"#00000040"}]},"children":[]},
+        {"id":"sides","kind":"view","style":{"position":"absolute","left":130,"top":10,"width":50,"height":40,
+            "background":"#00ff00","borderWidth":{"top":1,"right":2,"bottom":3,"left":4},"borderColor":"#000000",
+            "boxShadow":[{"blur":4,"color":"#ff000080","inset":true}]},"children":[]},
+        {"id":"group","kind":"view","style":{"position":"absolute","left":10,"top":90,"width":80,"height":40,
+            "overflow":"hidden","opacity":0.5,"radius":6},"children":[
+            {"id":"bar","kind":"view","style":{"width":120,"height":40,
+                "background":{"type":"linear","angle":90,"stops":[
+                    {"color":"#ffd27a","offset":0},{"color":"#ffb02e","offset":1}]}},"children":[]}
+        ]}
+    ]})
+}
+
+/// The outer shadow is clipped to outside the card (an even-odd ring); the uniform border
+/// is a stroke, the per-side one an even-odd ring fill; the faded group clips its child.
+const BOXES_AT_1: &str = "\
+fill rrect(0,0 200x150 r 0) #ffffffff
+clip evenodd path(2 subpaths bbox -3,1 126x86 els 14) [2]
+  shadow rect(10,14 100x60) r 8 sigma 4 #00000040 area(-3,1 126x86)
+pop
+fill rrect(10,10 100x60 r 8) #ff0000ff
+stroke path(bbox 11,11 98x58 els 9) #0000ffff w 2
+fill rrect(130,10 50x40 r 0) #00ff00ff
+clip nonzero path(bbox 134,11 44x36 els 9) [2]
+  shadow inset rect(134,11 44x36) r 0 sigma 2 #ff000080 area(134,11 44x36)
+pop
+fill path(2 subpaths bbox 130,10 50x40 els 18) #000000ff evenodd
+opacity 0.5 rect(0,0 200x150) [4]
+  clip nonzero path(bbox 10,90 80x40 els 9) [2]
+    fill rrect(10,90 120x40 r 0) linear-gradient(#ffd27aff 0, #ffb02eff 1)
+  pop
+pop
+";
+
+#[test]
+fn display_list_snapshot_records_boxes_borders_shadows_clips_and_gradients() {
+    let list = record_tree(&mut tree_of(boxes()), 200.0, 150.0, 1.0, None);
+    let snapshot = list.snapshot();
+    assert_eq!(snapshot, BOXES_AT_1, "display list changed:\n{snapshot}");
+}
+
+/// Two fresh trees, and a frame reusing the spans of the one before it, record the same
+/// list: retained painting is checked against a full repaint item by item.
+#[test]
+fn display_list_is_deterministic_and_retained_frames_match_fresh_ones() {
+    let mut tree = tree_of(boxes());
+    let first = record_tree(&mut tree, 200.0, 150.0, 1.5, None);
+    tree.dirty.paint = true;
+    let retained = record_tree(&mut tree, 200.0, 150.0, 1.5, Some(&first));
+    let fresh = record_tree(&mut tree_of(boxes()), 200.0, 150.0, 1.5, None);
+    assert!(first.len() > 0);
+    assert_eq!(first.snapshot(), fresh.snapshot());
+    assert_eq!(retained.snapshot(), fresh.snapshot());
+}
+
+/// Text records a glyph run in the text colour, and a CSS filter an image of the
+/// filtered subtree. Glyph ids and advances depend on the system font, so only the run's
+/// shape is asserted.
+#[test]
+fn display_list_records_glyph_runs_and_filters_as_images() {
+    let list = record_tree(
+        &mut tree_of(
+            serde_json::json!({"id":"root","kind":"window","style":{},"children":[
+                {"id":"label","kind":"text","text":"Hi","style":{"fontSize":20,"foreground":"#123456"},"children":[]},
+                {"id":"blurred","kind":"view","style":{"width":40,"height":20,"background":"#00ff00",
+                    "filter":{"dropShadow":{"x":2,"y":2,"blur":4,"color":"#000000"}}},"children":[]}
+            ]}),
+        ),
+        120.0,
+        80.0,
+        1.0,
+        None,
+    );
+    let snapshot = list.snapshot();
+    let glyphs = snapshot
+        .lines()
+        .find(|line| line.trim_start().starts_with("glyphs "))
+        .unwrap_or_else(|| panic!("no glyph run:\n{snapshot}"));
+    assert!(glyphs.contains("size 20 x #123456ff"), "{glyphs}");
+    assert!(glyphs.starts_with("glyphs 2 "), "{glyphs}");
+    assert!(
+        snapshot
+            .lines()
+            .any(|line| line.trim_start().starts_with("image ")),
+        "a filtered subtree paints as an image:\n{snapshot}"
+    );
+}
+
+/// The CPU renderer rasterizes from the list: replaying it paints what the items say.
+#[test]
+fn replaying_the_display_list_paints_its_items() {
+    let list = record_tree(&mut tree_of(boxes()), 200.0, 150.0, 1.0, None);
+    let mut context = RenderContext::new(200, 150);
+    let mut resources = Resources::new();
+    list.replay(
+        &mut context,
+        &mut resources,
+        Rect::new(0.0, 0.0, 200.0, 150.0),
+        None,
+    );
+    context.flush();
+    let mut pixmap = Pixmap::new(200, 150);
+    context.render(&mut pixmap, &mut resources);
+    let at = |x: usize, y: usize| pixmap.data()[y * 200 + x].to_u8_array();
+    assert_eq!(at(60, 40), [255, 0, 0, 255], "card background");
+    assert_eq!(at(150, 140), [255, 255, 255, 255], "window background");
+}
+
 #[test]
 fn cpu_target_rasterizes_default_ui_digits_at_stats_weights() {
     for weight in [400.0, 500.0, 650.0] {

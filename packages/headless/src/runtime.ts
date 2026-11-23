@@ -21,7 +21,7 @@ export interface WebTreeHandle {
   free(): void;
 }
 
-/** zlib streams from the WebAssembly runtime (native/src/zlib.rs): the PNG encoder's, on every engine. */
+/** zlib streams from the WebAssembly runtime (native/crates/tarve-zlib): the PNG encoder's, on every engine. */
 export interface HeadlessZlib {
   /** A zlib-wrapped deflate stream of `data` at `level` (0–9). */
   deflate(data: Uint8Array, level: number): Uint8Array;

@@ -303,7 +303,8 @@ impl Events {
             queue.push_back((std::time::Instant::now(), event.to_string().into_bytes()));
             was_empty
         };
-        self.wake.notify_one();
+        // Every waiter (tarve_wait_event, tarve_wait_event_ready) sees the push; none waits on a timer.
+        self.wake.notify_all();
         #[cfg(target_os = "android")]
         crate::android::notify_host();
         if should_wake {
@@ -312,6 +313,17 @@ impl Events {
                 .unwrap_or_else(|p| p.into_inner())
                 .signal();
         }
+    }
+
+    /// Blocks until an event is queued or `timeout` passes, without taking it: true when one is.
+    /// Woken by [`Events::push`] itself, so it never waits out a sleep between checks.
+    fn wait_ready(&self, timeout: std::time::Duration) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let (queue, _) = self
+            .wake
+            .wait_timeout_while(queue, timeout, |queue| queue.is_empty())
+            .unwrap_or_else(|p| p.into_inner());
+        !queue.is_empty()
     }
 
     fn wake_pipe_name(&self) -> String {
@@ -336,7 +348,7 @@ struct Host {
 }
 static HOST: OnceLock<Mutex<Option<Host>>> = OnceLock::new();
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 fn host() -> &'static Mutex<Option<Host>> {
     HOST.get_or_init(|| Mutex::new(None))
 }
@@ -541,7 +553,12 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
     crate::stats::mark_started();
     crate::text::prewarm();
     guard(|| {
-        let document: Document = unsafe { read_json(ptr, len)? };
+        let bytes = unsafe { input_bytes(ptr, len)? };
+        let document: Document = if protocol::wire::is_frame(bytes) {
+            protocol::wire::decode_document(bytes)?
+        } else {
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?
+        };
         validate_document(&document)?;
         let mut state = host().lock().map_err(|e| e.to_string())?;
         if state.is_some() {
@@ -628,11 +645,16 @@ pub unsafe extern "C" fn tarve_event_pipe_name(ptr: *mut u8, capacity: u32) -> i
 pub unsafe extern "C" fn tarve_send(ptr: *const u8, len: u32) -> i32 {
     guard(|| {
         let bytes = unsafe { input_bytes(ptr, len)? };
-        // A leading 1 is a packed `setNodes` (JSON starts with `{`).
-        let command = if bytes.first() == Some(&1) {
-            Command::PackedSets(bytes.to_vec())
-        } else {
-            Command::from_json(bytes).map_err(|e| e.to_string())?
+        // A wire frame (`protocol::wire`), or JSON (it starts with `{`): the fallback for
+        // debugging and for hosts that write JSON. A signal flush's `setNodes` is read on the
+        // window's thread, which applies and frees it.
+        let command = match protocol::wire::command_op(bytes) {
+            Some(protocol::wire::op::SET_NODES) => {
+                protocol::wire::check_frame(bytes)?;
+                Command::PackedSets(bytes.to_vec())
+            }
+            Some(_) => protocol::wire::decode_command(bytes)?,
+            None => Command::from_json(bytes).map_err(|e| e.to_string())?,
         };
         validate_command(&command, false)?;
         let state = host().lock().map_err(|e| e.to_string())?;
@@ -677,6 +699,26 @@ pub unsafe extern "C" fn tarve_wait_event(ptr: *mut u8, capacity: u32) -> i32 {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
         }
         Ok(data.len() as i32)
+    })
+}
+
+/// Blocks the calling thread until an event is queued or `timeout_ms` passes, without taking it
+/// (tarve_poll_event does): 1 when one is queued, 0 on timeout, -1 with tarve_last_error set.
+/// A synchronous request (requestSync in packages/core/src/bridge/index.ts) waits here once its
+/// answer is late, woken by the push itself instead of sleeping between polls.
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_wait_event_ready(timeout_ms: u32) -> i32 {
+    guard(|| {
+        let events = host()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .ok_or("App not started")?
+            .events
+            .clone();
+        Ok(i32::from(events.wait_ready(
+            std::time::Duration::from_millis(timeout_ms.into()),
+        )))
     })
 }
 
@@ -744,6 +786,9 @@ pub extern "C" fn tarve_join() -> i32 {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests;
+
+#[cfg(all(test, any(target_os = "windows", unix)))]
+pub(crate) mod idle_tests;
 
 #[cfg(all(test, unix))]
 mod unix_tests {

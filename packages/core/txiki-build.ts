@@ -15,6 +15,7 @@ import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { pluginNativeModule, pluginNativesForBuild } from "./plugins-build";
 import type { PackHostConfig } from "./src/pack-host";
+import { runtimeHost } from "./src/host";
 
 export interface TxikiBuildOptions extends BuildOptions {
   /** txiki.js (tjs) used to compile the bundle. Defaults to TARVE_TXIKI, then `tjs` on PATH. */
@@ -36,7 +37,7 @@ const UNAVAILABLE = "tarve-txiki-unavailable:";
 export interface EmbeddedFile { name: string; data: Uint8Array; gzip: boolean }
 
 function findTxiki(explicit?: string): string {
-  const candidate = explicit ?? process.env.TARVE_TXIKI ?? (process.versions.bun ? Bun.which("tjs") : undefined) ?? "tjs";
+  const candidate = explicit ?? process.env.TARVE_TXIKI ?? runtimeHost().which("tjs") ?? "tjs";
   try {
     execFileSync(candidate, ["--version"], { stdio: "pipe" });
   } catch {

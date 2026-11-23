@@ -81,6 +81,8 @@ let library: PluginLibrary<typeof SYMBOLS> | undefined;
 const open = new Map<number, Open>();
 let nextId = 1;
 let socket: Socket | undefined;
+/** The one pending reconnect after the wake pipe failed (see listen); cleared once nothing is open. */
+let reconnect: ReturnType<typeof setTimeout> | undefined;
 let pollBuffer = new Uint8Array(64 * 1024);
 
 function native(): PluginLibrary<typeof SYMBOLS>["symbols"] {
@@ -120,13 +122,20 @@ function listen(): void {
     if (socket !== current) return;
     socket = undefined;
     console.error("[tarve] threadsafeCallback wake pipe failed", error);
-    // Calls keep arriving: reconnect to a new pipe while callbacks are open.
-    if (open.size) setTimeout(() => { if (open.size) listen(); }, 100);
+    // Calls keep arriving: reconnect to a new pipe while callbacks are open. One retry timer,
+    // armed only after a failure (never while idle): the pipe that would announce readiness is
+    // the one that just failed, so there is no event to wait on instead.
+    if (open.size) reconnect ??= setTimeout(() => { reconnect = undefined; if (open.size) listen(); }, 100);
   });
 }
 
 function stopListening(): void {
-  if (open.size || !socket) return;
+  if (open.size) return;
+  if (reconnect) {
+    clearTimeout(reconnect);
+    reconnect = undefined;
+  }
+  if (!socket) return;
   const current = socket;
   socket = undefined;
   // Calls that arrived before the last close still run.

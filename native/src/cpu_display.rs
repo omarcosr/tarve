@@ -10,13 +10,14 @@ use std::{
 
 use vello::{
     kurbo::{Affine, BezPath, PathEl, Rect, Shape, Stroke, Vec2},
-    peniko::{Color, Fill, FontData, Gradient, ImageData},
+    peniko::{Color, Fill, FontData, ImageData},
 };
 use vello_cpu::{
     Image as CpuImage, ImageSource as CpuImageSource, Pixmap, RenderContext, Resources,
 };
 
 use crate::glass::{GlassCall, GlassPlan};
+use crate::paint::display_list::{self, DisplayItem, ItemPaint, ItemShape};
 mod glyph_blit;
 mod replay;
 mod scroll;
@@ -28,38 +29,15 @@ use crate::paint::{
     CpuCachedImage, GlassParams, PaintGlyph, PaintGradient, PaintTarget, cached_cpu_pixmap,
 };
 
-enum Paint {
-    Solid(Color),
-    Gradient(Gradient, Affine),
-}
-
-/// What a fill covers: boxes (nearly every fill) kept as they are, other shapes as paths.
-/// A rounded box's path is ~400 bytes and costs a flattening to build: kept as a box, the
-/// list is smaller and records faster.
-enum FillShape {
-    Rect(Rect),
-    RoundedRect(vello::kurbo::RoundedRect),
-    Path(BezPath),
-}
-
-impl FillShape {
-    fn of<S: Shape>(shape: &S) -> Self {
-        if let Some(rect) = shape.as_rect() {
-            FillShape::Rect(rect)
-        } else if let Some(rounded) = shape.as_rounded_rect() {
-            FillShape::RoundedRect(rounded)
-        } else {
-            FillShape::Path(shape.to_path(0.1))
-        }
-    }
-
+/// Hashing for damage and span reuse (the shape itself lives in `paint::display_list`).
+impl ItemShape {
     fn hash(&self, hasher: &mut DefaultHasher) {
         match self {
-            FillShape::Rect(rect) => {
+            ItemShape::Rect(rect) => {
                 0u8.hash(hasher);
                 hash_rect(hasher, *rect);
             }
-            FillShape::RoundedRect(rounded) => {
+            ItemShape::RoundedRect(rounded) => {
                 1u8.hash(hasher);
                 hash_rect(hasher, rounded.rect());
                 let radii = rounded.radii();
@@ -72,79 +50,28 @@ impl FillShape {
                     value.to_bits().hash(hasher);
                 }
             }
-            FillShape::Path(path) => {
+            ItemShape::Path(path) => {
                 2u8.hash(hasher);
                 hash_path(hasher, path);
+            }
+            ItemShape::Circle(circle) => {
+                3u8.hash(hasher);
+                for value in [circle.center.x, circle.center.y, circle.radius] {
+                    value.to_bits().hash(hasher);
+                }
+            }
+            ItemShape::Line(line) => {
+                4u8.hash(hasher);
+                for value in [line.p0.x, line.p0.y, line.p1.x, line.p1.y] {
+                    value.to_bits().hash(hasher);
+                }
             }
         }
     }
 }
 
-enum Op {
-    Fill {
-        rule: Fill,
-        transform: Affine,
-        paint: Paint,
-        path: FillShape,
-    },
-    Stroke {
-        stroke: Stroke,
-        transform: Affine,
-        color: Color,
-        path: BezPath,
-    },
-    Shadow {
-        transform: Affine,
-        area: Rect,
-        rect: Rect,
-        color: Color,
-        radius: f64,
-        std_dev: f64,
-        invert: bool,
-    },
-    /// `close`: how many ops after this one its `Pop` is (relative, so a recorded span
-    /// can be reused at another position of the next frame).
-    PushClip {
-        rule: Fill,
-        transform: Affine,
-        path: BezPath,
-        close: usize,
-    },
-    PushOpacity {
-        alpha: f32,
-        transform: Affine,
-        path: BezPath,
-        close: usize,
-    },
-    /// A layer composited with DestIn: what it draws masks the group under it.
-    PushMask {
-        transform: Affine,
-        path: BezPath,
-        close: usize,
-    },
-    Pop,
-    Image {
-        transform: Affine,
-        pixmap: Arc<Pixmap>,
-        width: u32,
-        height: u32,
-    },
-    /// A glass box of the frame.
-    Glass {
-        call: GlassCall,
-    },
-    Glyphs {
-        font: FontData,
-        size: f32,
-        coords: Vec<i16>,
-        transform: Affine,
-        color: Color,
-        glyphs: Vec<PaintGlyph>,
-    },
-}
-
 struct Recorded {
-    op: Op,
+    op: DisplayItem<'static>,
     hash: u64,
     /// `hash` without the scroll of the outermost scroll container the op is in (see
     /// `ScrollGroup`): equal for content that only scrolled. `hash` elsewhere.
@@ -190,6 +117,17 @@ impl DisplayList {
     /// Recorded commands.
     pub(crate) fn len(&self) -> usize {
         self.ops.len()
+    }
+
+    /// The frame's items in paint order.
+    pub(crate) fn items(&self) -> impl Iterator<Item = &DisplayItem<'static>> {
+        self.ops.iter().map(|recorded| &recorded.op)
+    }
+
+    /// The items as stable text, one per line (see `paint::display_list`): what tests
+    /// assert and `TARVE_DUMP_DISPLAY_LIST` prints.
+    pub(crate) fn snapshot(&self) -> String {
+        display_list::snapshot(self.items())
     }
 }
 
@@ -356,7 +294,7 @@ impl<'a> CpuRecorder<'a> {
         )
     }
 
-    fn push(&mut self, op: Op, hasher: DefaultHasher, bounds: Rect) {
+    fn push(&mut self, op: DisplayItem<'static>, hasher: DefaultHasher, bounds: Rect) {
         let content = hasher.finish();
         let hash = match self.scrolls.first() {
             Some(outer) => {
@@ -386,7 +324,7 @@ impl<'a> CpuRecorder<'a> {
         let first_glass = self
             .ops
             .iter()
-            .position(|op| matches!(op.op, Op::Glass { .. }))
+            .position(|op| matches!(op.op, DisplayItem::Glass { .. }))
             .unwrap_or(self.ops.len());
         DisplayList {
             ops: self.ops,
@@ -397,9 +335,9 @@ impl<'a> CpuRecorder<'a> {
         }
     }
 
-    fn push_layer(&mut self, op: Op, hasher: DefaultHasher, bounds: Rect) {
+    fn push_layer(&mut self, op: DisplayItem<'static>, hasher: DefaultHasher, bounds: Rect) {
         let alpha = match &op {
-            Op::PushOpacity { alpha, .. } => *alpha,
+            DisplayItem::PushOpacity { alpha, .. } => *alpha,
             _ => 1.0,
         };
         self.opacity
@@ -412,7 +350,7 @@ impl<'a> CpuRecorder<'a> {
 impl PaintTarget for CpuRecorder<'_> {
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S) {
         let (transform, hashed) = self.mapped(transform);
-        let path = FillShape::of(shape);
+        let path = ItemShape::of(shape);
         let mut hasher = DefaultHasher::new();
         (0u8, fill as u8).hash(&mut hasher);
         hash_affine(&mut hasher, hashed);
@@ -420,10 +358,10 @@ impl PaintTarget for CpuRecorder<'_> {
         path.hash(&mut hasher);
         let bounds = device(transform, shape.bounding_box());
         self.push(
-            Op::Fill {
+            DisplayItem::Fill {
                 rule: fill,
                 transform,
-                paint: Paint::Solid(color),
+                paint: ItemPaint::Solid(color),
                 path,
             },
             hasher,
@@ -433,7 +371,7 @@ impl PaintTarget for CpuRecorder<'_> {
 
     fn fill_gradient<S: Shape>(&mut self, transform: Affine, gradient: &PaintGradient, shape: &S) {
         let (transform, hashed) = self.mapped(transform);
-        let path = FillShape::of(shape);
+        let path = ItemShape::of(shape);
         let (brush, brush_transform) = gradient.brush();
         let mut hasher = DefaultHasher::new();
         1u8.hash(&mut hasher);
@@ -442,10 +380,10 @@ impl PaintTarget for CpuRecorder<'_> {
         path.hash(&mut hasher);
         let bounds = device(transform, shape.bounding_box());
         self.push(
-            Op::Fill {
+            DisplayItem::Fill {
                 rule: Fill::NonZero,
                 transform,
-                paint: Paint::Gradient(brush, brush_transform),
+                paint: ItemPaint::Gradient(brush, brush_transform),
                 path,
             },
             hasher,
@@ -466,11 +404,11 @@ impl PaintTarget for CpuRecorder<'_> {
         let reach = stroke.width * stroke.miter_limit.max(1.0) / 2.0 + 1.0;
         let bounds = device(transform, shape.bounding_box().inflate(reach, reach));
         self.push(
-            Op::Stroke {
+            DisplayItem::Stroke {
                 stroke: stroke.clone(),
                 transform,
                 color,
-                path,
+                path: ItemShape::Path(path),
             },
             hasher,
             bounds,
@@ -486,10 +424,10 @@ impl PaintTarget for CpuRecorder<'_> {
         hash_path(&mut hasher, &path);
         let bounds = device(transform, shape.bounding_box());
         self.push_layer(
-            Op::PushClip {
+            DisplayItem::PushClip {
                 rule: fill,
                 transform,
-                path,
+                path: ItemShape::Path(path),
                 close: 0,
             },
             hasher,
@@ -508,10 +446,10 @@ impl PaintTarget for CpuRecorder<'_> {
         hash_path(&mut hasher, &path);
         let bounds = device(transform, shape.bounding_box());
         self.push_layer(
-            Op::PushOpacity {
+            DisplayItem::PushOpacity {
                 alpha,
                 transform,
-                path,
+                path: ItemShape::Path(path),
                 close: 0,
             },
             hasher,
@@ -532,7 +470,7 @@ impl PaintTarget for CpuRecorder<'_> {
         hash_path(&mut hasher, &path);
         let bounds = device(stored, rect);
         self.push_layer(
-            Op::PushMask {
+            DisplayItem::PushMask {
                 transform: stored,
                 path,
                 close: 0,
@@ -557,14 +495,14 @@ impl PaintTarget for CpuRecorder<'_> {
         let layer = Arc::get_mut(&mut self.ops[start]).expect("an open layer is not shared");
         layer.bounds = extent;
         match &mut layer.op {
-            Op::PushClip { close: end, .. }
-            | Op::PushOpacity { close: end, .. }
-            | Op::PushMask { close: end, .. } => *end = close,
+            DisplayItem::PushClip { close: end, .. }
+            | DisplayItem::PushOpacity { close: end, .. }
+            | DisplayItem::PushMask { close: end, .. } => *end = close,
             _ => {}
         }
         let mut hasher = DefaultHasher::new();
         5u8.hash(&mut hasher);
-        self.push(Op::Pop, hasher, Rect::ZERO);
+        self.push(DisplayItem::Pop, hasher, Rect::ZERO);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -588,7 +526,7 @@ impl PaintTarget for CpuRecorder<'_> {
         (radius.to_bits(), std_dev.to_bits(), invert).hash(&mut hasher);
         let bounds = device(transform, area);
         self.push(
-            Op::Shadow {
+            DisplayItem::Shadow {
                 transform,
                 area,
                 rect,
@@ -691,7 +629,7 @@ impl PaintTarget for CpuRecorder<'_> {
             Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)),
         );
         self.push(
-            Op::Image {
+            DisplayItem::Image {
                 transform,
                 pixmap,
                 width: image.width,
@@ -721,7 +659,7 @@ impl PaintTarget for CpuRecorder<'_> {
         format!("{call:?}").hash(&mut hasher);
         self.glass.push(call);
         // A glass box shows what lies around it: it changes wherever its backdrop can.
-        self.push(Op::Glass { call }, hasher, call.reach());
+        self.push(DisplayItem::Glass { call }, hasher, call.reach());
     }
 
     fn draw_glyphs(
@@ -762,13 +700,13 @@ impl PaintTarget for CpuRecorder<'_> {
         let local = Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size);
         let bounds = device(transform, local);
         self.push(
-            Op::Glyphs {
-                font: font.clone(),
+            DisplayItem::Glyphs {
+                font: std::borrow::Cow::Owned(font.clone()),
                 size: font_size,
-                coords: normalized_coords.to_vec(),
+                coords: std::borrow::Cow::Owned(normalized_coords.to_vec()),
                 transform,
                 color,
-                glyphs: glyphs.to_vec(),
+                glyphs: std::borrow::Cow::Owned(glyphs.to_vec()),
             },
             hasher,
             bounds,
@@ -974,7 +912,8 @@ pub(crate) fn damage(previous: &DisplayList, next: &DisplayList) -> Option<Rect>
     };
     if let Some(mut under) = reaches.take() {
         for op in &next.ops {
-            if matches!(op.op, Op::Glass { .. }) && op.bounds.intersect(under).area() > 0.0 {
+            if matches!(op.op, DisplayItem::Glass { .. }) && op.bounds.intersect(under).area() > 0.0
+            {
                 under = under.union(op.bounds);
                 region = region.map(|all| all.union(op.bounds));
             }

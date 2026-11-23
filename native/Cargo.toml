@@ -1,6 +1,6 @@
 [package]
 name = "tarve_native"
-version = "0.13.8"
+version = "0.14.0-alpha"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -15,13 +15,13 @@ default = ["mimalloc", "fxhash", "vello-gpu", "syntax", "markdown", "net", "medi
 # Vello over wgpu (DX12/Vulkan/Metal). Windows renders on D3D11 without it.
 vello-gpu = ["vello/wgpu", "vello/wgpu_default"]
 # <Code>, <Diff> and Markdown code fences: syntect grammars.
-syntax = ["dep:syntect", "dep:two-face"]
+syntax = ["tarve-syntax/highlight"]
 # <Markdown>: CommonMark + GFM parsing.
 markdown = ["dep:comrak"]
 # https:// images and media: ureq over rustls.
 net = ["dep:ureq"]
 # <audio> and <video> sound: rodio decoders and the WASAPI/ALSA output.
-media = ["dep:rodio"]
+media = ["dep:rodio", "dep:tarve-downmix", "dep:tarve-stretch"]
 mimalloc = ["dep:mimalloc"]
 fxhash = ["dep:rustc-hash"]
 # Prototype host (examples/qjs_host.rs): Tarve on an embedded QuickJS-ng, no Bun/Node/txiki.
@@ -46,11 +46,13 @@ resvg = { version = "=0.48.1", default-features = false }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 bytemuck = "=1.25.0"
-lru = { version = "0.18.5", default-features = false }
+lru.workspace = true
 rustc-hash = { version = "2", optional = true }
-# Synchronous zlib (src/zlib.rs): node:zlib deflateSync/inflateSync on txiki.js and Android,
-# and @tarve/headless's PNG encoder. Already in the tree through the png crate.
-miniz_oxide = "0.8"
+# Synchronous zlib and gzip (crates/tarve-zlib): node:zlib's *Sync calls on txiki.js and Android,
+# and @tarve/headless's PNG encoder.
+tarve-zlib.workspace = true
+# <Code>, <Diff> and Markdown highlighting; its grammars come with the "syntax" feature.
+tarve-syntax.workspace = true
 rquickjs = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -58,10 +60,11 @@ winit = "0.30.12"
 pollster = "0.4"
 softbuffer = "=0.4.8"
 mimalloc = { version = "0.1", default-features = false, optional = true }
-syntect = { version = "=5.3.0", default-features = false, features = ["regex-onig"], optional = true }
-two-face = { version = "=0.5.2", default-features = false, features = ["syntect-onig"], optional = true }
 # <audio>/<video> sound: WASAPI on Windows, ALSA on Linux; MP3, WAV, FLAC, Ogg Vorbis and AAC in MP4, all pure Rust.
-rodio = { version = "=0.22.2", default-features = false, features = ["playback", "mp3", "wav", "flac", "vorbis", "mp4"], optional = true }
+rodio = { workspace = true, features = ["playback", "mp3", "wav", "flac", "vorbis", "mp4"], optional = true }
+# Surround folded to stereo (the Windows video reader) and pitch-preserving playback rate.
+tarve-downmix = { workspace = true, optional = true }
+tarve-stretch = { workspace = true, optional = true }
 # <audio src="https://…">: range-request streaming over rustls (no system TLS library).
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 
@@ -97,10 +100,8 @@ accesskit_android = { version = "=0.8.0", features = ["embedded-dex"] }
 vello_cpu = { version = "=0.4.0", default-features = false, features = ["multithreading"] }
 rayon = "=1.12.0"
 
-# Browser build (bun run build:web): no windowing, clipboard or C regex engine.
+# Browser build (bun run build:web): no windowing, clipboard or C regex engine (crates/tarve-syntax).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-syntect = { version = "=5.3.0", default-features = false, features = ["regex-fancy"], optional = true }
-two-face = { version = "=0.5.2", default-features = false, features = ["syntect-fancy"], optional = true }
 wasm-bindgen = "=0.2.129"
 
 [target.'cfg(windows)'.dependencies]
@@ -136,6 +137,32 @@ mimalloc = { version = "0.1", default-features = false, optional = true, feature
 # `<surface>` TarveGL (src/surface_gl.rs): Vulkan images exported to GL; both already in wgpu's tree.
 ash = "0.38"
 khronos-egl = { version = "6", features = ["dynamic"] }
+
+# tarve_native and the crates split out of it (crates/README.md). A plain `cargo build`/`test`/
+# `clippy` here covers all of them; scripts build tarve_native's library from this manifest.
+[workspace]
+members = [".", "crates/*"]
+default-members = [".", "crates/*"]
+# Patched dependencies ([patch.crates-io] below), not members.
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Dependencies shared by more than one member: one version, each member adds its features.
+[workspace.dependencies]
+tarve-downmix = { path = "crates/tarve-downmix" }
+tarve-stretch = { path = "crates/tarve-stretch" }
+tarve-syntax = { path = "crates/tarve-syntax" }
+tarve-zlib = { path = "crates/tarve-zlib" }
+lru = { version = "0.18.5", default-features = false }
+# Already in the tree through the png crate.
+miniz_oxide = "0.8"
+rodio = { version = "=0.22.2", default-features = false }
+syntect = { version = "=5.3.0", default-features = false }
+two-face = { version = "=0.5.2", default-features = false }
 
 # Upstream accesskit_windows 0.35.0 does not expose AccessKit Invalid through
 # UIA_IsDataValidForFormPropertyId, so keep the Windows provider patch local.

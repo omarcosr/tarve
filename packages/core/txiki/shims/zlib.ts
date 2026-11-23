@@ -2,7 +2,7 @@
  * node:zlib's synchronous zlib and gzip streams on txiki.js (PNG reading and writing, archives).
  * txiki.js only has the async CompressionStream; the executable's native library (embedded in
  * every txiki.js build, extracted by the prelude) does it with miniz_oxide, as the Android host
- * does (native/src/zlib.rs, tarve_zlib_* in native/src/bridge/entry_points.rs).
+ * does (native/crates/tarve-zlib, tarve_zlib_* in native/src/bridge/entry_points.rs).
  */
 import { dlopen } from "tjs:ffi";
 import { nativePath } from "../runtime";

@@ -1,0 +1,685 @@
+//! The binary wire format of commands from JS: `packages/core/src/bridge/wire.ts` writes it,
+//! this module reads it into the same `Command`, `Document` and `Node` values JSON gives.
+//!
+//! A frame, little-endian:
+//!
+//! | offset    | size | field                                                            |
+//! |-----------|------|------------------------------------------------------------------|
+//! | 0         | 4    | magic `TVWB`                                                     |
+//! | 4         | 2    | `WIRE_VERSION`                                                   |
+//! | 6         | 2    | flags, 0                                                         |
+//! | 8         | 4    | body length in bytes                                             |
+//! | 12        | 4    | string count                                                     |
+//! | 16        | body | one op: its code (`op`), its payload's length (u32), the payload |
+//! | 16 + body | rest | the string table: per string its UTF-8 length (varint), its bytes |
+//!
+//! Strings (ids, kinds, text, keys outside the schema) are varint indexes into the frame's
+//! string table. A value is a `tag` byte and its data. An object key is a style key id plus one
+//! (`schema::STYLE_SCHEMA`, the same ids `wire-keys.ts` lists), or 0 and a string index; an
+//! `ENUM` value is the index of one of that key's accepted strings. Node styles are a table per
+//! op, after its nodes (the encoder meets them on the way): the op's tree section starts with
+//! the table's offset (u32), and nodes name their style by index plus one (0: none). A node's
+//! fields besides id, kind, style and children are a count (u8), then per field its id in
+//! `NODE_PROPS` (255: a name outside it, ignored like an unknown JSON field) and its value.
+//! Varints are unsigned LEB128, at most five bytes.
+//!
+//! Native still reads JSON (a frame never starts with `{`): the JSON fallback for debugging,
+//! devtools and hosts that write JSON (Go, the threadsafe bridge).
+use super::schema::{STYLE_SCHEMA, StyleKey};
+use super::{Command, Document, Node, NodeSet, NodeStyle, TreeMutation};
+use serde_json::{Map, Value};
+
+pub const MAGIC: [u8; 4] = *b"TVWB";
+pub const WIRE_VERSION: u16 = 1;
+const HEADER: usize = 16;
+/// Nesting a frame may carry: nodes and values deeper than this are refused before the stack
+/// is at risk (`validate` refuses trees deeper than 128 anyway).
+const MAX_DEPTH: u32 = 256;
+
+/// Op codes.
+pub mod op {
+    pub const DOCUMENT: u8 = 1;
+    pub const UPDATE: u8 = 2;
+    pub const PATCH: u8 = 3;
+    pub const MUTATE: u8 = 4;
+    pub const SET_NODES: u8 = 5;
+    pub const TO_WINDOW: u8 = 6;
+    pub const OPEN_WINDOW: u8 = 7;
+    /// Any other command, as its JSON text (a string index): rare, small and varied.
+    pub const JSON: u8 = 8;
+}
+
+/// Value tags.
+pub mod tag {
+    pub const NULL: u8 = 0;
+    pub const FALSE: u8 = 1;
+    pub const TRUE: u8 = 2;
+    /// A whole number in i32 range, zigzag varint.
+    pub const INT: u8 = 3;
+    /// A fraction f32 holds exactly.
+    pub const F32: u8 = 4;
+    pub const F64: u8 = 5;
+    pub const STRING: u8 = 6;
+    /// A `#rrggbb` colour (lowercase), three bytes.
+    pub const RGB: u8 = 7;
+    /// A `#rrggbbaa` colour (lowercase), four bytes.
+    pub const RGBA: u8 = 8;
+    /// One of the enclosing key's accepted strings (`StyleKey::values`), u8 index.
+    pub const ENUM: u8 = 9;
+    /// A varint count, then the values (under the enclosing key).
+    pub const ARRAY: u8 = 10;
+    /// A varint count, then keys and values.
+    pub const OBJECT: u8 = 11;
+}
+
+/// Tree mutation kinds of a `MUTATE` op.
+pub mod mutation {
+    pub const CREATE: u8 = 1;
+    pub const PATCH: u8 = 2;
+    pub const CHILDREN: u8 = 3;
+    pub const REMOVE: u8 = 4;
+}
+
+/// A node field outside `NODE_PROPS`: its name (string index) and value follow.
+pub const UNKNOWN_PROP: u8 = 255;
+/// Flags of a `SET_NODES` record: style values follow, text follows.
+pub const SET_STYLE: u8 = 1;
+pub const SET_TEXT: u8 = 2;
+
+fn de<T: serde::de::DeserializeOwned>(value: Value, name: &str) -> Result<T, String> {
+    T::deserialize(value).map_err(|error| format!("Invalid {name}: {error}"))
+}
+
+macro_rules! node_props {
+    ($($name:literal => $field:ident),* $(,)?) => {
+        /// The node fields a frame names by id (their index), as JSON names them; `set_prop`
+        /// reads them by index, the tests write `wire-keys.ts` from this list.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub const NODE_PROPS: &[&str] = &[$($name),*];
+
+        /// Sets the field of id `prop` as JSON would (`serde` checks the value's type).
+        fn set_prop(node: &mut Node, prop: u8, value: Value) -> Result<(), String> {
+            let mut index = 0u8;
+            $(
+                if prop == index {
+                    node.$field = de(value, $name)?;
+                    return Ok(());
+                }
+                index += 1;
+            )*
+            let _ = index;
+            Err(format!("Unknown node property {prop}"))
+        }
+    };
+}
+
+node_props! {
+    "text" => text,
+    "runs" => runs,
+    "source" => source,
+    "language" => language,
+    "path" => path,
+    "oldText" => old_text,
+    "newText" => new_text,
+    "showLineNumbers" => show_line_numbers,
+    "syntaxTheme" => syntax_theme,
+    "wordDiff" => word_diff,
+    "collapsedPaths" => collapsed_paths,
+    "maxLines" => max_lines,
+    "highlight" => highlight,
+    "src" => src,
+    "image" => image,
+    "fit" => fit,
+    "native" => native,
+    "svg" => svg,
+    "disabled" => disabled,
+    "value" => value,
+    "placeholder" => placeholder,
+    "inputType" => input_type,
+    "submitOnEnter" => submit_on_enter,
+    "readOnly" => read_only,
+    "maxLength" => max_length,
+    "scrollSpeed" => scroll_speed,
+    "scrollOrientation" => scroll_orientation,
+    "followTail" => follow_tail,
+    "virtualList" => virtual_list,
+    "control" => control,
+    "modal" => modal,
+    "portal" => portal,
+    "dismissOnOutside" => dismiss_on_outside,
+    "labelledBy" => labelled_by,
+    "closeIntercept" => close_intercept,
+    "focusable" => focusable,
+    "rovingGroup" => roving_group,
+    "dragRegion" => drag_region,
+    "draggable" => draggable,
+    "dropTarget" => drop_target,
+    "fileDropTarget" => file_drop_target,
+    "reportSize" => report_size,
+    "longPress" => long_press,
+    "pinch" => pinch,
+    "reportPointer" => report_pointer,
+    "windowAction" => window_action,
+    "motionFrom" => motion_from,
+}
+
+/// A node with every field at the default its JSON would get when absent.
+fn blank_node(id: String, kind: String, style: NodeStyle) -> Node {
+    Node {
+        id,
+        kind,
+        style,
+        children: Vec::new(),
+        text: String::new(),
+        source: String::new(),
+        language: String::new(),
+        path: String::new(),
+        show_line_numbers: false,
+        syntax_theme: Value::Null,
+        word_diff: super::default_true(),
+        collapsed_paths: Vec::new(),
+        max_lines: None,
+        old_text: None,
+        new_text: None,
+        highlight: None,
+        rich: None,
+        runs: Value::Null,
+        src: String::new(),
+        image: None,
+        fit: String::new(),
+        native: false,
+        svg: String::new(),
+        disabled: false,
+        value: None,
+        placeholder: String::new(),
+        input_type: super::default_input_type(),
+        submit_on_enter: false,
+        read_only: false,
+        max_length: None,
+        scroll_speed: super::default_scroll_speed(),
+        scroll_orientation: super::default_scroll_orientation(),
+        follow_tail: false,
+        virtual_list: None,
+        control: None,
+        modal: false,
+        portal: false,
+        dismiss_on_outside: false,
+        labelled_by: Vec::new(),
+        close_intercept: false,
+        focusable: super::default_true(),
+        roving_group: String::new(),
+        drag_region: false,
+        draggable: false,
+        drop_target: false,
+        file_drop_target: false,
+        report_size: false,
+        long_press: false,
+        pinch: false,
+        report_pointer: false,
+        window_action: String::new(),
+        motion_from: Value::Null,
+    }
+}
+
+/// Whether `bytes` is a wire frame (JSON starts with `{`).
+pub fn is_frame(bytes: &[u8]) -> bool {
+    bytes.starts_with(&MAGIC)
+}
+
+/// The op code of a frame's command, without reading it.
+pub fn command_op(bytes: &[u8]) -> Option<u8> {
+    if is_frame(bytes) {
+        bytes.get(HEADER).copied()
+    } else {
+        None
+    }
+}
+
+/// Checks a frame's header and string table without reading its command: what `tarve_send`
+/// does for a command it leaves to the window's thread.
+pub fn check_frame(bytes: &[u8]) -> Result<(), String> {
+    Reader::frame(bytes).map(drop)
+}
+
+/// Reads a frame's command.
+pub fn decode_command(bytes: &[u8]) -> Result<Command, String> {
+    let mut reader = Reader::frame(bytes)?;
+    let command = reader.command(0)?;
+    reader.finish()?;
+    Ok(command)
+}
+
+/// Reads a frame's document (`tarve_start`).
+pub fn decode_document(bytes: &[u8]) -> Result<Document, String> {
+    let mut reader = Reader::frame(bytes)?;
+    let (code, end) = reader.op_header()?;
+    if code != op::DOCUMENT {
+        return Err(format!("Expected a document, got wire op {code}"));
+    }
+    let document = reader.document()?;
+    reader.expect_at(end)?;
+    reader.finish()?;
+    Ok(document)
+}
+
+fn truncated() -> String {
+    "Wire frame is truncated".into()
+}
+
+/// A whole number as JSON gives it (an integer); anything else as a float.
+fn number(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 9.0e18 {
+        Value::from(value as i64)
+    } else {
+        serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
+    }
+}
+
+fn hex_colour(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(1 + bytes.len() * 2);
+    text.push('#');
+    for byte in bytes {
+        text.push(DIGITS[usize::from(byte >> 4)] as char);
+        text.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    text
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    /// Where the current section ends (the body, before the string table).
+    end: usize,
+    strings: Vec<&'a str>,
+}
+
+impl<'a> Reader<'a> {
+    fn frame(bytes: &'a [u8]) -> Result<Self, String> {
+        if bytes.len() < HEADER || !is_frame(bytes) {
+            return Err("Not a Tarve wire frame".into());
+        }
+        let u32_at = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version != WIRE_VERSION {
+            return Err(format!(
+                "Wire version mismatch: expected {WIRE_VERSION}, got {version}. Rebuild the library."
+            ));
+        }
+        let body = u32_at(8) as usize;
+        let count = u32_at(12) as usize;
+        let end = HEADER
+            .checked_add(body)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(truncated)?;
+        let mut table = Reader {
+            bytes,
+            at: end,
+            end: bytes.len(),
+            strings: Vec::new(),
+        };
+        if count > bytes.len() - end {
+            return Err(truncated());
+        }
+        let mut strings = Vec::with_capacity(count);
+        for _ in 0..count {
+            let length = table.varint()? as usize;
+            let raw = table.take(length)?;
+            strings.push(
+                std::str::from_utf8(raw).map_err(|_| "Wire string is not UTF-8".to_string())?,
+            );
+        }
+        if table.at != bytes.len() {
+            return Err("Wire frame has bytes after its string table".into());
+        }
+        Ok(Reader {
+            bytes,
+            at: HEADER,
+            end,
+            strings,
+        })
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        self.expect_at(self.end)
+    }
+
+    fn expect_at(&self, end: usize) -> Result<(), String> {
+        if self.at == end {
+            Ok(())
+        } else {
+            Err("Wire op length does not match its payload".into())
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, count: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .at
+            .checked_add(count)
+            .filter(|&end| end <= self.end)
+            .ok_or_else(truncated)?;
+        let slice = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn u8(&mut self) -> Result<u8, String> {
+        if self.at >= self.end {
+            return Err(truncated());
+        }
+        let byte = self.bytes[self.at];
+        self.at += 1;
+        Ok(byte)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().map_err(|_| truncated())?,
+        ))
+    }
+
+    #[inline]
+    fn varint(&mut self) -> Result<u32, String> {
+        let mut value = 0u32;
+        for shift in [0, 7, 14, 21, 28] {
+            let byte = self.u8()?;
+            if shift == 28 && byte > 0x0f {
+                return Err("Wire varint overflows u32".into());
+            }
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err("Wire varint overflows u32".into())
+    }
+
+    /// A count of items at least `min_size` bytes each: more than the bytes left is refused
+    /// before anything is allocated for them.
+    fn count(&mut self, min_size: usize) -> Result<usize, String> {
+        let count = self.varint()? as usize;
+        if count.saturating_mul(min_size) > self.end - self.at {
+            return Err(truncated());
+        }
+        Ok(count)
+    }
+
+    #[inline]
+    fn str(&mut self) -> Result<&'a str, String> {
+        let index = self.varint()? as usize;
+        self.strings
+            .get(index)
+            .copied()
+            .ok_or_else(|| format!("Wire string {index} is not in the string table"))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        Ok(self.str()?.to_owned())
+    }
+
+    /// An object key: its name, and its style key when the schema has it.
+    #[inline]
+    fn key(&mut self) -> Result<(&'a str, Option<StyleKey>), String> {
+        match self.varint()? {
+            0 => Ok((self.str()?, None)),
+            id => STYLE_SCHEMA
+                .get(id as usize - 1)
+                .map(|def| (def.name, Some(def.key)))
+                .ok_or_else(|| format!("Unknown style key id {id}")),
+        }
+    }
+
+    fn value(&mut self, key: Option<StyleKey>, depth: u32) -> Result<Value, String> {
+        if depth > MAX_DEPTH {
+            return Err("Wire value exceeds the nesting limit".into());
+        }
+        Ok(match self.u8()? {
+            tag::NULL => Value::Null,
+            tag::FALSE => Value::Bool(false),
+            tag::TRUE => Value::Bool(true),
+            tag::INT => {
+                let zigzag = self.varint()?;
+                Value::from(i64::from((zigzag >> 1) as i32 ^ -((zigzag & 1) as i32)))
+            }
+            tag::F32 => number(f64::from(f32::from_le_bytes(
+                self.take(4)?.try_into().map_err(|_| truncated())?,
+            ))),
+            tag::F64 => number(f64::from_le_bytes(
+                self.take(8)?.try_into().map_err(|_| truncated())?,
+            )),
+            tag::STRING => Value::String(self.string()?),
+            tag::RGB => Value::String(hex_colour(self.take(3)?)),
+            tag::RGBA => Value::String(hex_colour(self.take(4)?)),
+            tag::ENUM => {
+                let index = self.u8()?;
+                let value = key
+                    .and_then(|key| key.values().get(usize::from(index)))
+                    .ok_or_else(|| {
+                        format!("Wire enum value {index} is outside its key's values")
+                    })?;
+                Value::String((*value).to_owned())
+            }
+            tag::ARRAY => {
+                let count = self.count(1)?;
+                let mut values = Vec::with_capacity(count);
+                for _ in 0..count {
+                    values.push(self.value(key, depth + 1)?);
+                }
+                Value::Array(values)
+            }
+            tag::OBJECT => Value::Object(self.object(depth)?),
+            other => return Err(format!("Unknown wire value tag {other}")),
+        })
+    }
+
+    fn object(&mut self, depth: u32) -> Result<Map<String, Value>, String> {
+        let count = self.count(2)?;
+        let mut map = Map::new();
+        for _ in 0..count {
+            let (name, key) = self.key()?;
+            let value = self.value(key, depth + 1)?;
+            map.insert(name.to_owned(), value);
+        }
+        Ok(map)
+    }
+
+    /// An op's code and where its payload ends.
+    fn op_header(&mut self) -> Result<(u8, usize), String> {
+        let code = self.u8()?;
+        let length = self.u32()? as usize;
+        let end = self
+            .at
+            .checked_add(length)
+            .filter(|&end| end <= self.end)
+            .ok_or_else(truncated)?;
+        Ok((code, end))
+    }
+
+    fn command(&mut self, depth: u32) -> Result<Command, String> {
+        if depth > 2 {
+            return Err("Wire commands nest too deep".into());
+        }
+        let (code, end) = self.op_header()?;
+        let command = match code {
+            op::UPDATE => self.tree(|reader, styles| {
+                Ok(Command::Update {
+                    root: Box::new(reader.node(styles, 0)?),
+                })
+            })?,
+            op::PATCH => self.tree(|reader, styles| {
+                let count = reader.count(4)?;
+                let mut nodes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    nodes.push(reader.node(styles, 0)?);
+                }
+                Ok(Command::Patch { nodes })
+            })?,
+            op::MUTATE => self.tree(|reader, styles| {
+                let count = reader.count(2)?;
+                let mut mutations = Vec::with_capacity(count);
+                for _ in 0..count {
+                    mutations.push(match reader.u8()? {
+                        mutation::CREATE => TreeMutation::Create {
+                            node: Box::new(reader.node(styles, 0)?),
+                        },
+                        mutation::PATCH => TreeMutation::Patch {
+                            node: Box::new(reader.node(styles, 0)?),
+                        },
+                        mutation::CHILDREN => {
+                            let id = reader.string()?;
+                            let count = reader.count(1)?;
+                            let mut children = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                children.push(reader.string()?);
+                            }
+                            TreeMutation::Children { id, children }
+                        }
+                        mutation::REMOVE => TreeMutation::Remove {
+                            id: reader.string()?,
+                        },
+                        other => return Err(format!("Unknown wire mutation {other}")),
+                    });
+                }
+                Ok(Command::Mutate { mutations })
+            })?,
+            op::SET_NODES => self.set_nodes()?,
+            op::TO_WINDOW => {
+                let window = self.string()?;
+                let command = Box::new(self.command(depth + 1)?);
+                Command::ToWindow { window, command }
+            }
+            op::OPEN_WINDOW => {
+                let window = self.string()?;
+                let document = Box::new(self.document()?);
+                Command::OpenWindow { window, document }
+            }
+            op::JSON => {
+                Command::from_json(self.str()?.as_bytes()).map_err(|error| error.to_string())?
+            }
+            op::DOCUMENT => return Err("A document is not a command".into()),
+            other => return Err(format!("Unknown wire op {other}")),
+        };
+        self.expect_at(end)?;
+        Ok(command)
+    }
+
+    /// A tree section: the offset of its style table (u32, from the section's start), what
+    /// `read` reads, then the style table.
+    fn tree<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self, &[NodeStyle]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let start = self.at;
+        let table = start
+            .checked_add(self.u32()? as usize)
+            .filter(|&table| table >= self.at && table <= self.end)
+            .ok_or_else(truncated)?;
+        let content = self.at;
+        self.at = table;
+        let count = self.count(1)?;
+        let mut styles = Vec::with_capacity(count);
+        for _ in 0..count {
+            styles.push(NodeStyle::new(self.value(None, 0)?));
+        }
+        let after = self.at;
+        self.at = content;
+        let saved_end = self.end;
+        self.end = table;
+        let value = read(self, &styles);
+        self.end = saved_end;
+        let value = value?;
+        self.expect_at(table)?;
+        self.at = after;
+        Ok(value)
+    }
+
+    fn node(&mut self, styles: &[NodeStyle], depth: u32) -> Result<Node, String> {
+        if depth > MAX_DEPTH {
+            return Err("UI tree exceeds size/depth limit".into());
+        }
+        let id = self.string()?;
+        let kind = self.string()?;
+        let style = match self.varint()? {
+            0 => NodeStyle::default(),
+            index => styles
+                .get(index as usize - 1)
+                .cloned()
+                .ok_or_else(|| format!("style {} is not in the frame's style table", index - 1))?,
+        };
+        let mut node = blank_node(id, kind, style);
+        for _ in 0..self.u8()? {
+            let prop = self.u8()?;
+            if prop == UNKNOWN_PROP {
+                self.str()?;
+                self.value(None, depth)?;
+                continue;
+            }
+            let value = self.value(None, depth)?;
+            set_prop(&mut node, prop, value)?;
+        }
+        let count = self.count(4)?;
+        node.children.reserve_exact(count);
+        for _ in 0..count {
+            node.children.push(self.node(styles, depth + 1)?);
+        }
+        Ok(node)
+    }
+
+    fn document(&mut self) -> Result<Document, String> {
+        let Value::Object(mut meta) = self.value(None, 0)? else {
+            return Err("A wire document starts with its fields".into());
+        };
+        // `root` comes after, in binary: a placeholder lets serde read the rest as JSON does.
+        meta.insert(
+            "root".into(),
+            serde_json::json!({ "id": "", "kind": "view" }),
+        );
+        let mut document = de::<Document>(Value::Object(meta), "document")?;
+        document.root = self.tree(|reader, styles| reader.node(styles, 0))?;
+        Ok(document)
+    }
+
+    /// Records of a node id, flags (`SET_STYLE`, `SET_TEXT`), style keys and values, text. The
+    /// encoder merges a node's sets in a row into one record.
+    fn set_nodes(&mut self) -> Result<Command, String> {
+        let count = self.count(2)?;
+        let mut nodes: Vec<NodeSet> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = self.str()?;
+            let flags = self.u8()?;
+            if flags & !(SET_STYLE | SET_TEXT) != 0 {
+                return Err(format!("Unknown wire node set flags {flags}"));
+            }
+            let mut set = NodeSet {
+                id: id.to_owned(),
+                style: None,
+                text: None,
+            };
+            if flags & SET_STYLE != 0 {
+                let entries = self.count(2)?;
+                let mut style = Map::new();
+                for _ in 0..entries {
+                    let (name, key) = self.key()?;
+                    let value = self.value(key, 0)?;
+                    style.insert(name.to_owned(), value);
+                }
+                set.style = Some(style);
+            }
+            if flags & SET_TEXT != 0 {
+                set.text = Some(self.string()?);
+            }
+            nodes.push(set);
+        }
+        if nodes.len() > 20_000 || nodes.iter().any(|node| node.id.is_empty()) {
+            return Err("A node update needs ids, at most 20000".into());
+        }
+        Ok(Command::SetNodes { nodes })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -11,6 +11,7 @@
  */
 import type * as Ast from "typescript/unstable/ast";
 import type * as Is from "typescript/unstable/ast/is";
+import { runtimeHost } from "./src/host";
 
 type Node = Ast.Node;
 type Expression = Ast.Expression;
@@ -56,7 +57,7 @@ async function loadParser(): Promise<Parser> {
   // Node (and Bun on Windows, through a named pipe) exposes; elsewhere the
   // asynchronous one talks JSON-RPC over the child's streams.
   // TARVE_TSGO_ASYNC=1 picks the asynchronous API anywhere (tests).
-  if ((process.platform === "win32" || typeof Bun === "undefined") && process.env.TARVE_TSGO_ASYNC !== "1") {
+  if ((process.platform === "win32" || runtimeHost().kind !== "bun") && process.env.TARVE_TSGO_ASYNC !== "1") {
     const sync = await import("typescript/unstable/sync");
     const api = new sync.API(options);
     return {

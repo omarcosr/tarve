@@ -17,7 +17,7 @@ app.onEvent(event => { if (event.type === "error") errors.push(event.message); }
 await app.ready;
 
 const tray = app.tray({
-  icon: new URL("../website/public/previews/Icon.png", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
+  icon: new URL("./assets/tray-icon.png", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
   tooltip: "Tarve smoke",
   onClick: () => seen.push("click"),
   onDoubleClick: () => seen.push("secondary"),

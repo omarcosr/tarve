@@ -3306,7 +3306,7 @@ impl ApplicationHandler<Command> for App {
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         let command = match command {
-            Command::PackedSets(bytes) => match Command::from_packed_sets(&bytes) {
+            Command::PackedSets(bytes) => match crate::protocol::wire::decode_command(&bytes) {
                 Ok(command) => command,
                 Err(message) => {
                     self.events.push(error(message));

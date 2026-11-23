@@ -4,6 +4,7 @@ import { nativePath } from "#tarve/runtime";
 import { runtimeAppMetadata, type RuntimeAppMetadata } from "./app-metadata";
 import { openLibrary } from "./bridge/binding";
 import { appConfigDirectory } from "./window-state";
+import { runtimeHost } from "./host";
 
 let reported = false;
 
@@ -66,11 +67,7 @@ export function fatalDialogText(error: Error, metadata: RuntimeAppMetadata, log:
 }
 
 function runtimeName(): string {
-  const versions = process.versions as Record<string, string | undefined>;
-  if (versions.bun) return `Bun ${versions.bun}`;
-  const tjs = (globalThis as { tjs?: { version?: string } }).tjs;
-  if (tjs) return `txiki.js ${tjs.version ?? ""}`.trim();
-  return `Node.js ${versions.node ?? "unknown"}`;
+      return runtimeHost().label;
 }
 
 /** Through the native library, so Bun, Node.js and txiki.js show the same dialog. */

@@ -1,0 +1,18 @@
+{
+  "type": "toWindow",
+  "window": "settings",
+  "command": {
+    "type": "patch",
+    "nodes": [
+      {
+        "id": "text-0",
+        "kind": "text",
+        "style": {
+          "fontSize": 12
+        },
+        "children": [],
+        "text": "Other window"
+      }
+    ]
+  }
+}

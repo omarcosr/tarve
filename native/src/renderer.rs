@@ -1,5 +1,5 @@
 #[cfg(target_os = "windows")]
-use crate::d3d11::{D3d11Error, D3d11Graphics, D3d11PaintTarget};
+use crate::d3d11::{D3d11Error, D3d11Graphics};
 use crate::{
     cpu_display::{
         CpuRecorder, DisplayList, ScrollBlit, ShadowCache, damage, merge_regions, scroll_damage,
@@ -819,6 +819,9 @@ impl CpuGraphics {
             paint(&mut recorder);
             recorder.finish()
         };
+        if crate::paint::display_list::dump_requested() {
+            eprintln!("[display-list] frame {width}x{height} @{scale}\n{}", list.snapshot());
+        }
         let changed = match &self.list {
             Some(previous) if !resized => match scroll_damage(previous, &list) {
                 // Scrolled containers move the pixels drawn before; what an earlier prepare
@@ -1300,7 +1303,7 @@ impl Graphics {
         &mut self,
         width: u32,
         height: u32,
-        paint: impl FnOnce(&mut D3d11PaintTarget<'_>),
+        paint: impl FnOnce(&mut crate::d3d11::D3d11Items<'_, '_>),
     ) -> Result<bool, RenderError> {
         let GraphicsImpl::D3d11(graphics) = &mut self.backend else {
             return Ok(false);

@@ -1,0 +1,10 @@
+[package]
+name = "tarve-downmix"
+version = "0.1.0"
+description = "Surround sound folded to stereo or mono (ITU-R BS.775) as a rodio Source"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rodio.workspace = true

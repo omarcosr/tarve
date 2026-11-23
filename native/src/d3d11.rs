@@ -710,6 +710,11 @@ pub(crate) struct D3d11Graphics {
     prepared: bool,
 }
 
+/// What the painter paints a D3D11 frame into: display items, each encoded by the batcher.
+pub(crate) type D3d11Items<'t, 'g> = crate::paint::display_list::ItemWriter<
+    crate::paint::display_list::Encoder<'t, D3d11PaintTarget<'g>>,
+>;
+
 pub(crate) struct D3d11PaintTarget<'a> {
     graphics: &'a mut D3d11Graphics,
     layers: Vec<D3d11PaintLayer>,
@@ -931,7 +936,7 @@ impl D3d11Graphics {
         &mut self,
         width: u32,
         height: u32,
-        paint: impl FnOnce(&mut D3d11PaintTarget<'_>),
+        paint: impl FnOnce(&mut D3d11Items<'_, '_>),
     ) -> Result<(), D3d11Error> {
         if width == 0 || height == 0 {
             return Err(D3d11Error::FatalGpu(
@@ -999,7 +1004,9 @@ impl D3d11Graphics {
             suppressed_clips: 0,
             opacity: 1.0,
         };
-        paint(&mut target);
+        // The painter's calls become display items, and the batcher paints each as it comes.
+        // It keeps last frame's geometry itself: the painter skips the subtrees it holds.
+        paint(&mut crate::paint::display_list::stream(&mut target));
         // Before the vertices go to the GPU: a draw of this frame must see the fused quads.
         self.merge_glass();
         self.sync_overlays();

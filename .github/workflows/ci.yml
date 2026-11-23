@@ -1,9 +1,23 @@
 name: CI
 
 on:
+  # Core CI skips commits that only touch the benchmarks, the Go port or docs
+  # (docs/repo-layout.md). A tag whose commit had no CI run gets one from release.yml.
   push:
     branches: ["main", "master"]
+    paths:
+      - "**"
+      - "!bench/**"
+      - "!go/**"
+      - "!docs/**"
+      - "!reports/**"
   pull_request:
+    paths:
+      - "**"
+      - "!bench/**"
+      - "!go/**"
+      - "!docs/**"
+      - "!reports/**"
   workflow_dispatch:
 
 concurrency:

@@ -1017,6 +1017,8 @@ impl PaintTarget for CpuPaintTarget<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod display_list;
 mod filter;
 #[cfg(test)]
 mod tests;

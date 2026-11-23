@@ -1,0 +1,169 @@
+// Every smoke and parity scenario the test runner (scripts/test-runner.ts) knows about.
+// Each one is the bare script (no `bun run build:native &&` prefix): the runner builds the
+// native library and sets up the examples once for the whole selection instead.
+//
+// Tags in OPT_IN_TAGS (manual, android) are left out unless asked for by tag or --only:
+// they need a person, an emulator or a device.
+
+export type HostPlatform = "win32" | "linux" | "darwin";
+
+export interface Scenario {
+  name: string;
+  /** argv; a leading "bun" runs with the current Bun executable. */
+  command: string[];
+  tags: string[];
+  /** Runs `bun run build:native` first (once per run). */
+  needsNative: boolean;
+  /** Runs `bun run setup:examples` first (once per run). */
+  needsExamples: boolean;
+  /** Hosts it runs on; undefined means every desktop host. */
+  platforms?: HostPlatform[];
+  /** Further root package scripts it needs first (run once per run, in registry order). */
+  setup?: string[];
+  /**
+   * Drives the real keyboard or mouse (keybd_event, SendInput, a cursor drag), which only
+   * reaches a foreground window: skipped while TARVE_BACKGROUND is on (the default), like
+   * `bun run verify` does for smoke:accessibility. Run with TARVE_BACKGROUND=0 to include it.
+   */
+  foreground?: boolean;
+  /** Environment set for this scenario only, over the runner's (e.g. TARVE_BACKGROUND=0). */
+  env?: Record<string, string>;
+  /** The root package.json script with the same scenario, when there is one. */
+  script?: string;
+  timeoutMs?: number;
+  /** A failure already known (and why): reported as KNOWN-FAIL, it does not fail the run. */
+  knownFailure?: string;
+}
+
+export const OPT_IN_TAGS = ["manual", "android"] as const;
+export const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+/** Scenarios tagged slow (runtime builds, packaging, the txiki apps) get longer. */
+export const SLOW_TIMEOUT_MS = 40 * 60_000;
+
+export function timeoutFor(scenario: Scenario): number {
+  return scenario.timeoutMs ?? (scenario.tags.includes("slow") ? SLOW_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+}
+
+type Options = Partial<Omit<Scenario, "name" | "command" | "tags">>;
+
+const WIN: HostPlatform[] = ["win32"];
+const ON_SCREEN = { TARVE_BACKGROUND: "0" };
+
+function bun(name: string, file: string, tags: string[], options: Options & { args?: string[] } = {}): Scenario {
+  const { args = [], ...rest } = options;
+  const windowsOnly = rest.platforms?.length === 1 && rest.platforms[0] === "win32";
+  return {
+    name,
+    command: ["bun", file, ...args],
+    tags: windowsOnly && !tags.includes("windows-only") ? [...tags, "windows-only"] : tags,
+    needsNative: rest.needsNative ?? true,
+    needsExamples: rest.needsExamples ?? false,
+    ...rest,
+  };
+}
+
+const ex = { needsExamples: true } as const;
+const plain = { needsNative: false } as const;
+
+export const SCENARIOS: Scenario[] = [
+  // UI and widgets
+  bun("smoke", "scripts/smoke.ts", ["ui", "examples"], { ...ex, script: "smoke" }),
+  bun("controls", "scripts/smoke-controls.ts", ["ui", "controls", "examples"], { ...ex, script: "smoke:controls" }),
+  bun("virtual-list", "scripts/smoke-virtual-list.ts", ["ui", "layout", "examples"], { ...ex, script: "smoke:virtual-list" }),
+  bun("diff-example", "scripts/smoke-diff-example.ts", ["ui", "examples"], ex),
+  bun("studio", "scripts/smoke-studio.tsx", ["ui", "examples"], { ...ex, script: "smoke:studio" }),
+  bun("slider", "scripts/smoke-slider.tsx", ["ui", "controls"], { script: "smoke:slider" }),
+  bun("motion", "scripts/smoke-motion.tsx", ["ui", "motion"], { script: "smoke:motion" }),
+  // Text
+  bun("rich-content", "scripts/smoke-rich-content.ts", ["text", "ui"], { script: "smoke:rich-content" }),
+  bun("input-align", "scripts/smoke-input-align.tsx", ["text", "input"], { script: "smoke:input-align" }),
+  bun("editor", "scripts/smoke-editor.tsx", ["text", "input"], { script: "smoke:editor" }),
+  bun("text", "scripts/smoke-text.tsx", ["text", "examples"], { ...ex, script: "smoke:text" }),
+  bun("html", "scripts/smoke-html.tsx", ["text", "html", "examples"], { ...ex, script: "smoke:html" }),
+  // Rendering, frames and parity
+  bun("steady-frames", "scripts/smoke-steady-frames.tsx", ["render", "perf"], { script: "smoke:steady-frames" }),
+  bun("idle", "scripts/smoke-idle.tsx", ["render", "perf"], { script: "smoke:idle" }),
+  bun("renderer-parity", "scripts/renderer-parity.tsx", ["render", "parity"], { script: "test:renderer-parity" }),
+  bun("css-layout", "scripts/css-layout-parity.ts", ["layout", "parity"], { ...ex, args: ["check"], script: "test:css-layout" }),
+  bun("canvas", "scripts/canvas-parity.ts", ["canvas", "parity"], { ...ex, args: ["check"], script: "test:canvas" }),
+  bun("remote-image", "scripts/smoke-remote-image.tsx", ["image", "network"], { script: "smoke:remote-image" }),
+  // Glass
+  bun("glass", "scripts/smoke-glass.tsx", ["glass", "render"], { script: "smoke:glass" }),
+  bun("glass-reuse", "scripts/smoke-glass-reuse.tsx", ["glass", "render"], { script: "smoke:glass-reuse" }),
+  bun("translucent", "scripts/smoke-translucent.tsx", ["glass", "window"], { platforms: WIN, script: "smoke:translucent" }),
+  // Windows and window chrome
+  bun("windows", "scripts/smoke-windows.tsx", ["window"], { script: "smoke:windows" }),
+  bun("hidden", "scripts/smoke-hidden.tsx", ["window"], { script: "smoke:hidden" }),
+  bun("minimized", "scripts/smoke-minimized.tsx", ["window"], { script: "smoke:minimized" }),
+  bun("minimized-frameless", "scripts/smoke-minimized.tsx", ["window"], { args: ["--frameless"], script: "smoke:minimized" }),
+  // Reads the real window rect after Win32 moves: a background (off-screen) window has none.
+  bun("window-state", "scripts/smoke-window-state.tsx", ["window"], { platforms: WIN, env: ON_SCREEN, script: "smoke:window-state" }),
+  bun("menu-bar", "scripts/smoke-menu-bar.tsx", ["window", "os-input"], {
+    platforms: WIN, foreground: true, script: "smoke:menu-bar",
+    knownFailure: "drawn menu: Alt+F then Enter does not run File > Open (smoke-menu-bar.tsx:121); fails the same on f2ba19d",
+  }),
+  bun("app-icon", "scripts/smoke-app-icon.tsx", ["window"], { platforms: WIN, script: "smoke:app-icon" }),
+  bun("file-drop", "scripts/smoke-file-drop.tsx", ["window", "input", "os-input"], { platforms: WIN, foreground: true, script: "smoke:file-drop" }),
+  // Checks the primary window is brought to the front, which a background window never is.
+  bun("single-instance", "scripts/smoke-single-instance.tsx", ["window", "runtime"], { env: ON_SCREEN, script: "smoke:single-instance" }),
+  bun("fatal-dialog", "scripts/smoke-fatal-dialog.ts", ["window", "runtime", "slow"], { ...plain, script: "smoke:fatal-dialog" }),
+  {
+    name: "accessibility",
+    command: ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/smoke-accessibility.ps1"],
+    tags: ["accessibility", "os-input", "windows-only", "slow"],
+    needsNative: true, needsExamples: false, platforms: WIN, foreground: true, script: "smoke:accessibility",
+  },
+  // Tray and notifications
+  bun("tray", "scripts/smoke-tray.tsx", ["tray"], { script: "smoke:tray" }),
+  bun("notify", "scripts/smoke-notify.tsx", ["tray", "notify"], { script: "smoke:notify" }),
+  // Video, audio and surfaces (ffmpeg on PATH makes the clips)
+  bun("video", "scripts/smoke-video.tsx", ["video", "ffmpeg", "slow"], { script: "smoke:video" }),
+  bun("video-layers", "scripts/smoke-video-layers.tsx", ["video", "ffmpeg"], { platforms: WIN, script: "smoke:video-layers" }),
+  bun("video-formats", "scripts/smoke-video-formats.tsx", ["video", "ffmpeg"], { script: "smoke:video-formats" }),
+  bun("video-idle", "scripts/smoke-video-idle.tsx", ["video", "ffmpeg", "slow"], { platforms: WIN }),
+  bun("video-offscreen", "scripts/smoke-video-offscreen.tsx", ["video", "ffmpeg", "slow"], { platforms: WIN }),
+  bun("video-remote", "scripts/smoke-video-remote.tsx", ["video", "ffmpeg", "network"]),
+  bun("video-short-audio", "scripts/smoke-video-short-audio.tsx", ["video", "audio", "ffmpeg"]),
+  bun("video-url", "scripts/smoke-video-url.tsx", ["video", "ffmpeg", "network"]),
+  bun("media", "scripts/smoke-media.tsx", ["video", "audio"], { script: "smoke:media" }),
+  bun("surface", "scripts/smoke-surface.tsx", ["video", "surface"], { platforms: WIN, script: "smoke:surface" }),
+  bun("surface-mpv", "scripts/smoke-surface-mpv.tsx", ["video", "surface", "slow"], { platforms: ["win32", "linux"], script: "smoke:surface-mpv" }),
+  // Devtools and MCP
+  bun("devtools", "scripts/smoke-devtools.ts", ["devtools", "slow"], { script: "smoke:devtools" }),
+  bun("inspector", "scripts/smoke-inspector.ts", ["devtools"]),
+  bun("mcp", "scripts/smoke-mcp.ts", ["mcp", "runtime"], { script: "smoke:mcp" }),
+  bun("mcp-node", "scripts/smoke-mcp.ts", ["mcp", "runtime", "node"], { args: ["--node"], script: "smoke:mcp:node" }),
+  bun("mcp-txiki", "scripts/smoke-mcp.ts", ["mcp", "runtime", "txiki", "slow"], { ...plain, args: ["--txiki"], script: "smoke:mcp:txiki" }),
+  // Runtimes and FFI
+  bun("txiki-shims", "scripts/smoke-txiki-shims.ts", ["runtime", "txiki"], { ...plain, script: "smoke:txiki-shims" }),
+  bun("pointer-function", "scripts/smoke-pointer-function.ts", ["runtime", "ffi"], { ...plain, script: "smoke:pointer-function" }),
+  bun("threadsafe", "scripts/smoke-threadsafe.ts", ["runtime", "ffi"], { ...plain, script: "smoke:threadsafe" }),
+  bun("message-window", "scripts/smoke-message-window.ts", ["runtime", "ffi"], { ...plain, script: "smoke:message-window" }),
+  bun("headless-runtimes", "scripts/smoke-headless-runtimes.ts", ["runtime", "headless", "txiki", "node", "slow"], { setup: ["build:wasm"], script: "smoke:headless-runtimes" }),
+  bun("txiki-apps", "scripts/smoke-txiki-apps.ts", ["runtime", "txiki", "examples", "slow"], { ...ex, timeoutMs: 90 * 60_000, script: "smoke:txiki-apps" }),
+  bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
+  bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),
+  bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
+  // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
+  bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
+  bun("exe-txiki", "scripts/smoke-exe.ts", ["package", "txiki", "slow"], { ...plain, args: ["--runtime", "txiki"], script: "smoke:exe:txiki" }),
+  bun("update", "scripts/smoke-update.ts", ["package", "slow"], { ...plain, script: "smoke:update" }),
+  bun("pack", "scripts/smoke-pack.ts", ["package", "slow"], { ...plain, script: "smoke:pack" }),
+  bun("package", "scripts/smoke-package.ts", ["package", "slow"], { ...plain, script: "smoke:package" }),
+  bun("node-package", "scripts/smoke-node-package.ts", ["package", "node", "slow"], plain),
+  bun("node-cli-package", "scripts/smoke-node-cli-package.ts", ["package", "node", "slow"], { ...plain, script: "smoke:node-cli-package" }),
+  // Manual: needs a person in front of the machine
+  bun("device-real", "scripts/smoke-device-real.tsx", ["device", "manual"]),
+  // Android (an emulator or device on adb; same steps as .github/workflows/android.yml)
+  bun("android-native", "scripts/build-android.ts", ["android", "slow"], { ...plain, args: ["--abi", "x86_64"] }),
+  bun("android-ci-build", "packages/core/cli.ts", ["android", "slow"], {
+    ...plain, args: ["build", "scripts/smoke-android-ci.tsx", "--target", "android-x64", "--name", "CiSmoke", "--app-id", "dev.tarve.cismoke", "--outfile", "dist/CiSmoke.apk"],
+  }),
+  { name: "android-ci", command: ["bash", "scripts/android-ci-smoke.sh"], tags: ["android", "slow"], needsNative: false, needsExamples: false },
+  bun("android-apis", "packages/core/cli.ts", ["android", "manual"], {
+    ...plain, args: ["build", "scripts/smoke-android-apis.tsx", "--target", "android-x64", "--name", "ApiSmoke", "--app-id", "dev.tarve.apismoke", "--protocol", "myapp", "--outfile", "dist/ApiSmoke.apk"],
+  }),
+  bun("android-bun", "packages/core/cli.ts", ["android", "manual"], {
+    ...plain, args: ["build", "scripts/android-bun-smoke.tsx", "--target", "android-x64", "--runtime", "bun", "--permission", "CAMERA"],
+  }),
+];

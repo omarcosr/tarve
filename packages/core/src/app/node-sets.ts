@@ -1,70 +1,12 @@
 import type { NativeNodeSet } from "../protocol";
-
-/**
- * A command that writes itself as packed bytes (`NodeSetsCommand`): the FFI bridge sends
- * them instead of JSON. Native reads a leading byte 1 as this format (JSON starts with `{`).
- */
-export const PACK: unique symbol = Symbol.for("tarve.pack") as never;
-
-/** A growable byte buffer the packed commands are written into, reused from send to send. */
-export class PackWriter {
-  bytes = new Uint8Array(65536);
-  view = new DataView(this.bytes.buffer);
-  length = 0;
-  private readonly encoder = new TextEncoder();
-
-  reset(): void {
-    this.length = 0;
-    // A buffer grown for one large flush is not kept around.
-    if (this.bytes.length > 4 * 1048576) this.grow(0, 65536);
-  }
-
-  private grow(extra: number, size = 0): void {
-    const next = new Uint8Array(Math.max(size, this.length + extra, this.bytes.length * 2));
-    next.set(this.bytes.subarray(0, this.length));
-    this.bytes = next;
-    this.view = new DataView(next.buffer);
-  }
-
-  u8(value: number): void {
-    if (this.length + 1 > this.bytes.length) this.grow(1);
-    this.bytes[this.length++] = value;
-  }
-
-  f64(value: number): void {
-    if (this.length + 8 > this.bytes.length) this.grow(8);
-    this.view.setFloat64(this.length, value, true);
-    this.length += 8;
-  }
-
-  /** A string as UTF-8 after its byte length (u32): ASCII byte by byte, the rest encoded. */
-  string(text: string): void {
-    const max = text.length * 3 + 4;
-    if (this.length + max > this.bytes.length) this.grow(max);
-    const start = this.length + 4;
-    let at = start;
-    const bytes = this.bytes;
-    let index = 0;
-    for (; index < text.length; index++) {
-      const code = text.charCodeAt(index);
-      if (code >= 0x80) break;
-      bytes[at++] = code;
-    }
-    if (index < text.length) at += this.encoder.encodeInto(text.slice(index), bytes.subarray(at)).written;
-    this.view.setUint32(this.length, at - start, true);
-    this.length = at;
-  }
-}
-
-/** Record kinds of the packed `setNodes` (see `Command::from_packed_sets`). */
-const STYLE_STRING = 1, STYLE_NUMBER = 2, STYLE_JSON = 3, TEXT = 4;
+import { OP, WIRE, type WireWriter } from "../bridge/wire";
 
 /**
  * The `setNodes` command a signal flush sends: per set the node's id and its new style
- * values or text, kept in flat lists. The FFI bridge sends it packed (`PACK`): no object,
- * string or JSON per node is made for it. A node set twice in one flush is in it twice;
- * the later value of a key wins, as native applies the sets in order. `nodes` (tests,
- * bridges that serialize JSON) is built from the same lists when read.
+ * values or text, kept in flat lists. The FFI bridge writes it straight into a wire frame
+ * (`WIRE`): no object, string or JSON per node is made for it. A node set twice in one flush is
+ * in it twice; the later value of a key wins, as native applies the sets in order. `nodes`
+ * (tests, bridges that serialize JSON) is built from the same lists when read.
  */
 export class NodeSetsCommand {
   readonly type = "setNodes" as const;
@@ -116,39 +58,47 @@ export class NodeSetsCommand {
     });
   }
 
-  /** Writes the command packed: a 1, then per value a kind, the id, the key and the value. */
-  [PACK](out: PackWriter): void {
-    out.reset();
-    out.u8(1);
-    const value = (kind: number, id: string, key: string, data: unknown) => {
-      if (kind === STYLE_STRING || kind === STYLE_NUMBER || kind === STYLE_JSON) {
-        out.u8(kind);
-        out.string(id);
-        out.string(key);
-        if (kind === STYLE_STRING) out.string(data as string);
-        else if (kind === STYLE_NUMBER) out.f64(data as number);
-        else out.string(JSON.stringify(data) ?? "null");
+  /**
+   * Writes the command as a `setNodes` op: one record per run of sets of one node (a signal
+   * that moves several style keys of a node is one record), its keys in order (a repeated key's
+   * later value wins) and its last text.
+   */
+  [WIRE](out: WireWriter): void {
+    const ids = this.#ids, keys = this.#keys, values = this.#values, styles = this.#styles, texts = this.#texts;
+    const start = out.beginOp(OP.SET_NODES);
+    let records = 0;
+    for (let index = 0; index < ids.length; index++) if (index === 0 || ids[index] !== ids[index - 1]) records++;
+    out.varint(records);
+    for (let first = 0; first < ids.length;) {
+      const id = ids[first]!;
+      let end = first + 1;
+      while (end < ids.length && ids[end] === id) end++;
+      let entries = 0;
+      let text: string | undefined;
+      for (let index = first; index < end; index++) {
+        if (keys[index] !== undefined) entries++;
+        else if (styles[index]) for (const _ in styles[index]) entries++;
+        if (texts[index] !== undefined) text = texts[index];
       }
-    };
-    const kindOf = (data: unknown) =>
-      typeof data === "string" ? STYLE_STRING : typeof data === "number" && Number.isFinite(data) ? STYLE_NUMBER : STYLE_JSON;
-    for (let index = 0; index < this.#ids.length; index++) {
-      const id = this.#ids[index]!;
-      const key = this.#keys[index];
-      if (key !== undefined) {
-        const data = this.#values[index];
-        value(kindOf(data), id, key, data);
-        continue;
+      const styled = entries > 0 || styles.slice(first, end).some(Boolean);
+      out.str(id, false);
+      out.u8((styled ? 1 : 0) | (text !== undefined ? 2 : 0));
+      if (styled) {
+        out.varint(entries);
+        for (let index = first; index < end; index++) {
+          const key = keys[index];
+          if (key !== undefined) {
+            out.styleEntry(key, values[index]);
+            continue;
+          }
+          const style = styles[index];
+          if (style) for (const name in style) out.styleEntry(name, style[name]);
+        }
       }
-      const style = this.#styles[index];
-      if (style) for (const name in style) value(kindOf(style[name]), id, name, style[name]);
-      const text = this.#texts[index];
-      if (text !== undefined) {
-        out.u8(TEXT);
-        out.string(id);
-        out.string(text);
-      }
+      if (text !== undefined) out.str(text, false);
+      first = end;
     }
+    out.endOp(start);
   }
 
   toJSON(): { type: "setNodes"; nodes: NativeNodeSet[] } {

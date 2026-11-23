@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { nativePath } from "#tarve/runtime";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { prebundleForBun } from "./bun-prebundle";
+import { windowsVersionText } from "./windows-version";
 import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
 import { bundleExecutableName, macAppPath, writeMacAppBundle } from "./macos-bundle";
 import type { NativeFeature } from "./native-features";
@@ -239,7 +240,8 @@ export async function build(options: BuildOptions): Promise<string> {
           windows: {
             hideConsole: true,
             title: name,
-            version: metadata.version ?? packageMetadata.version,
+            // Bun rejects prerelease tags ("0.14.0-alpha") in the Windows version resource.
+            ...((metadata.version ?? packageMetadata.version) ? { version: windowsVersionText((metadata.version ?? packageMetadata.version)!) } : {}),
             description: metadata.description ?? `${name} — native Tarve application`,
             ...(metadata.publisher ? { publisher: metadata.publisher } : {}),
             ...(metadata.copyright ? { copyright: metadata.copyright } : {}),

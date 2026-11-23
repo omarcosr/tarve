@@ -6,7 +6,19 @@ name: macOS
 on:
   push:
     branches: ["main", "master"]
+    paths:
+      - "**"
+      - "!bench/**"
+      - "!go/**"
+      - "!docs/**"
+      - "!reports/**"
   pull_request:
+    paths:
+      - "**"
+      - "!bench/**"
+      - "!go/**"
+      - "!docs/**"
+      - "!reports/**"
   workflow_dispatch:
 
 concurrency:

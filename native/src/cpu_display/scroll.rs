@@ -199,7 +199,7 @@ fn box_like(transform: Affine, path: &BezPath) -> bool {
 fn movable(list: &DisplayList, group: &ScrollGroup, rect: Rect) -> bool {
     if list.ops[group.ops.clone()]
         .iter()
-        .any(|op| matches!(op.op, Op::Glass { .. }))
+        .any(|op| matches!(op.op, DisplayItem::Glass { .. }))
     {
         return false;
     }
@@ -211,37 +211,37 @@ fn movable(list: &DisplayList, group: &ScrollGroup, rect: Rect) -> bool {
             continue;
         }
         // A layer that clips everything it holds away from the rect draws nothing there.
-        if let Op::PushClip {
+        if let DisplayItem::PushClip {
             transform,
             path,
             close,
             ..
         }
-        | Op::PushOpacity {
+        | DisplayItem::PushOpacity {
             transform,
             path,
             close,
             ..
         } = &recorded.op
             && index + close < group.ops.end
-            && !overlaps((*transform * path.clone()).bounding_box(), rect)
+            && !overlaps((*transform * path.bez().into_owned()).bounding_box(), rect)
         {
             index += close + 1;
             continue;
         }
         let ok = match &recorded.op {
-            Op::Pop => true,
+            DisplayItem::Pop => true,
             // A clip, or a uniform fade, over the whole rect: what it holds is checked op
             // by op after it.
-            Op::PushClip {
+            DisplayItem::PushClip {
                 transform, path, ..
             }
-            | Op::PushOpacity {
+            | DisplayItem::PushOpacity {
                 transform, path, ..
-            } => contains(covered_box(*transform, path), rect),
+            } => contains(covered_box(*transform, &path.bez()), rect),
             // A border around the content (a frameless window's edge) inks only along
             // its path: nothing inside, farther than the line reaches.
-            Op::Stroke {
+            DisplayItem::Stroke {
                 stroke,
                 transform,
                 path,
@@ -252,36 +252,43 @@ fn movable(list: &DisplayList, group: &ScrollGroup, rect: Rect) -> bool {
                 // Joins of a path along its box spike outward only: inward a line reaches
                 // half its width, and pixels it does not cover get no coverage.
                 let reach = stroke.width / 2.0 * scale;
-                let inside = covered_box(*transform, path).inflate(-reach, -reach);
-                box_like(*transform, path)
+                let path = path.bez();
+                let inside = covered_box(*transform, &path).inflate(-reach, -reach);
+                box_like(*transform, &path)
                     && inside.width() > 0.0
                     && inside.height() > 0.0
                     && contains(inside, rect)
             }
-            Op::Fill {
+            DisplayItem::Fill {
                 transform,
-                paint: Paint::Solid(_),
+                paint: ItemPaint::Solid(_),
                 path,
                 ..
             } => {
                 let exact = match path {
-                    FillShape::Rect(local) => transform.transform_rect_bbox(*local),
-                    FillShape::RoundedRect(rounded) => {
+                    ItemShape::Rect(local) => transform.transform_rect_bbox(*local),
+                    ItemShape::RoundedRect(rounded) => {
                         transform.transform_rect_bbox(rounded.rect())
                     }
-                    FillShape::Path(path) => (*transform * path.clone()).bounding_box(),
+                    ItemShape::Path(path) => (*transform * path.clone()).bounding_box(),
+                    shape @ (ItemShape::Circle(_) | ItemShape::Line(_)) => {
+                        transform.transform_rect_bbox(shape.bounding_box())
+                    }
                 };
                 let covered = match path {
-                    FillShape::Rect(_)
+                    ItemShape::Rect(_)
                         if transform.as_coeffs()[1] == 0.0 && transform.as_coeffs()[2] == 0.0 =>
                     {
                         exact
                     }
-                    FillShape::Rect(local) => covered_box(*transform, &local.to_path(0.1)),
-                    FillShape::RoundedRect(rounded) => {
+                    ItemShape::Rect(local) => covered_box(*transform, &local.to_path(0.1)),
+                    ItemShape::RoundedRect(rounded) => {
                         covered_box(*transform, &rounded.to_path(0.1))
                     }
-                    FillShape::Path(path) => covered_box(*transform, path),
+                    ItemShape::Path(path) => covered_box(*transform, path),
+                    shape @ (ItemShape::Circle(_) | ItemShape::Line(_)) => {
+                        covered_box(*transform, &shape.to_path(0.1))
+                    }
                 };
                 !overlaps(exact, rect) || contains(covered, rect)
             }
@@ -299,7 +306,10 @@ fn movable(list: &DisplayList, group: &ScrollGroup, rect: Rect) -> bool {
 fn draws(op: &Recorded) -> bool {
     !matches!(
         op.op,
-        Op::PushClip { .. } | Op::PushOpacity { .. } | Op::PushMask { .. } | Op::Pop
+        DisplayItem::PushClip { .. }
+            | DisplayItem::PushOpacity { .. }
+            | DisplayItem::PushMask { .. }
+            | DisplayItem::Pop
     )
 }
 

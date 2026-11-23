@@ -1,4 +1,4 @@
-/** node:zlib's synchronous zlib and gzip streams on Android (miniz_oxide in the runtime, native/src/zlib.rs). */
+/** node:zlib's synchronous zlib and gzip streams on Android (miniz_oxide in the runtime, native/crates/tarve-zlib). */
 import { Buffer } from "../../txiki/shims/buffer";
 import { host } from "../host";
 

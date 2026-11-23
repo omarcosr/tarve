@@ -56,11 +56,11 @@ impl DisplayList {
         let paints = self.ops[range.clone()].iter().any(|op| {
             !matches!(
                 op.op,
-                Op::PushClip { .. }
-                    | Op::PushOpacity { .. }
-                    | Op::PushMask { .. }
-                    | Op::Pop
-                    | Op::Glass { .. }
+                DisplayItem::PushClip { .. }
+                    | DisplayItem::PushOpacity { .. }
+                    | DisplayItem::PushMask { .. }
+                    | DisplayItem::Pop
+                    | DisplayItem::Glass { .. }
             ) && op.bounds.intersect(frame).area() > 0.0
         });
         if !paints {
@@ -119,15 +119,15 @@ impl DisplayList {
             let recorded = &self.ops[index];
             let visible = recorded.bounds.intersect(region).area() > 0.0;
             match &recorded.op {
-                Op::PushClip { close, .. }
-                | Op::PushOpacity { close, .. }
-                | Op::PushMask { close, .. }
+                DisplayItem::PushClip { close, .. }
+                | DisplayItem::PushOpacity { close, .. }
+                | DisplayItem::PushMask { close, .. }
                     if index + *close < range.start || !visible =>
                 {
                     index += close + 1;
                     continue;
                 }
-                Op::PushClip {
+                DisplayItem::PushClip {
                     rule,
                     transform,
                     path,
@@ -135,10 +135,10 @@ impl DisplayList {
                 } => {
                     context.set_fill_rule(*rule);
                     context.set_transform(origin * *transform);
-                    context.push_clip_layer(path);
+                    context.push_clip_layer(&path.bez());
                     depth += 1;
                 }
-                Op::PushOpacity {
+                DisplayItem::PushOpacity {
                     alpha,
                     transform,
                     path,
@@ -146,10 +146,10 @@ impl DisplayList {
                 } => {
                     context.set_fill_rule(Fill::NonZero);
                     context.set_transform(origin * *transform);
-                    context.push_layer(Some(path), None, Some(*alpha), None, None);
+                    context.push_layer(Some(&path.bez()), None, Some(*alpha), None, None);
                     depth += 1;
                 }
-                Op::PushMask {
+                DisplayItem::PushMask {
                     transform, path, ..
                 } => {
                     context.set_fill_rule(Fill::NonZero);
@@ -170,7 +170,7 @@ impl DisplayList {
             }
             let visible = recorded.bounds.intersect(region).area() > 0.0;
             match &recorded.op {
-                Op::PushClip {
+                DisplayItem::PushClip {
                     rule,
                     transform,
                     path,
@@ -182,10 +182,10 @@ impl DisplayList {
                     }
                     context.set_fill_rule(*rule);
                     context.set_transform(origin * *transform);
-                    context.push_clip_layer(path);
+                    context.push_clip_layer(&path.bez());
                     depth += 1;
                 }
-                Op::PushOpacity {
+                DisplayItem::PushOpacity {
                     alpha,
                     transform,
                     path,
@@ -197,10 +197,10 @@ impl DisplayList {
                     }
                     context.set_fill_rule(Fill::NonZero);
                     context.set_transform(origin * *transform);
-                    context.push_layer(Some(path), None, Some(*alpha), None, None);
+                    context.push_layer(Some(&path.bez()), None, Some(*alpha), None, None);
                     depth += 1;
                 }
-                Op::PushMask {
+                DisplayItem::PushMask {
                     transform,
                     path,
                     close,
@@ -214,17 +214,17 @@ impl DisplayList {
                     context.push_layer(Some(path), Some(mask_blend()), None, None, None);
                     depth += 1;
                 }
-                Op::Pop => {
+                DisplayItem::Pop => {
                     context.pop_layer();
                     depth = depth.saturating_sub(1);
                 }
-                Op::Glass { call, .. } => {
+                DisplayItem::Glass { call, .. } => {
                     if !glass_composited {
                         draw_glass_tint(context, origin, call);
                     }
                 }
                 _ if !visible => {}
-                Op::Fill {
+                DisplayItem::Fill {
                     rule,
                     transform,
                     paint,
@@ -233,20 +233,28 @@ impl DisplayList {
                     context.set_fill_rule(*rule);
                     context.set_transform(origin * *transform);
                     match paint {
-                        Paint::Solid(color) => context.set_paint(*color),
-                        Paint::Gradient(gradient, brush) => {
+                        ItemPaint::Solid(color) => context.set_paint(*color),
+                        ItemPaint::Gradient(gradient, brush) => {
                             context.set_paint(gradient.clone());
                             context.set_paint_transform(*brush);
                         }
+                        ItemPaint::Css(gradient) => {
+                            let (gradient, brush) = gradient.brush();
+                            context.set_paint(gradient);
+                            context.set_paint_transform(brush);
+                        }
                     }
                     match path {
-                        FillShape::Rect(rect) => context.fill_rect(rect),
-                        FillShape::RoundedRect(rounded) => context.fill_path(&rounded.to_path(0.1)),
-                        FillShape::Path(path) => context.fill_path(path),
+                        ItemShape::Rect(rect) => context.fill_rect(rect),
+                        ItemShape::RoundedRect(rounded) => context.fill_path(&rounded.to_path(0.1)),
+                        ItemShape::Path(path) => context.fill_path(path),
+                        shape @ (ItemShape::Circle(_) | ItemShape::Line(_)) => {
+                            context.fill_path(&shape.to_path(0.1));
+                        }
                     }
                     context.set_paint_transform(Affine::IDENTITY);
                 }
-                Op::Stroke {
+                DisplayItem::Stroke {
                     stroke,
                     transform,
                     color,
@@ -255,9 +263,9 @@ impl DisplayList {
                     context.set_stroke(stroke.clone());
                     context.set_transform(origin * *transform);
                     context.set_paint(*color);
-                    context.stroke_path(path);
+                    context.stroke_path(&path.bez());
                 }
-                Op::Shadow {
+                DisplayItem::Shadow {
                     transform,
                     area,
                     rect,
@@ -333,7 +341,7 @@ impl DisplayList {
                     );
                     context.pop_layer();
                 }
-                Op::Image {
+                DisplayItem::Image {
                     transform,
                     pixmap,
                     width,
@@ -346,7 +354,7 @@ impl DisplayList {
                     });
                     context.fill_rect(&Rect::new(0.0, 0.0, f64::from(*width), f64::from(*height)));
                 }
-                Op::Glyphs {
+                DisplayItem::Glyphs {
                     font,
                     size,
                     coords,
@@ -367,6 +375,18 @@ impl DisplayList {
                             y: hinted_baseline(*transform, glyph.y),
                         }));
                 }
+                // GPU lists only (`GpuRecorder`); the CPU recorder lowers or converts these.
+                DisplayItem::Ring { .. }
+                | DisplayItem::SharpInset { .. }
+                | DisplayItem::OuterShadow { .. }
+                | DisplayItem::PushGradientMask { .. }
+                | DisplayItem::DrawImage { .. }
+                | DisplayItem::Video { .. }
+                | DisplayItem::Surface { .. }
+                | DisplayItem::GlassBox { .. }
+                | DisplayItem::CacheBegin { .. }
+                | DisplayItem::CacheEnd
+                | DisplayItem::CacheTaint => {}
             }
             index += 1;
         }
@@ -461,13 +481,13 @@ mod tests {
         let font = FontData::new(vello::peniko::Blob::new(Arc::new(bytes)), 0);
         let list = DisplayList {
             ops: vec![Arc::new(Recorded {
-                op: Op::Glyphs {
-                    font,
+                op: DisplayItem::Glyphs {
+                    font: std::borrow::Cow::Owned(font),
                     size: 20.0,
-                    coords: Vec::new(),
+                    coords: std::borrow::Cow::Owned(Vec::new()),
                     transform: Affine::IDENTITY,
                     color: Color::BLACK,
-                    glyphs,
+                    glyphs: std::borrow::Cow::Owned(glyphs),
                 },
                 hash: 0,
                 content: 0,

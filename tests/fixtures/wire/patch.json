@@ -1,0 +1,26 @@
+{
+  "type": "patch",
+  "nodes": [
+    {
+      "id": "text-1",
+      "kind": "text",
+      "style": {
+        "flex": 1,
+        "fontSize": 14,
+        "foreground": "#ff8800"
+      },
+      "children": [],
+      "text": "Changed"
+    },
+    {
+      "id": "button-1",
+      "kind": "button",
+      "style": {},
+      "children": [],
+      "disabled": true,
+      "somethingNew": {
+        "ignored": 1
+      }
+    }
+  ]
+}

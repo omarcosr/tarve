@@ -1,0 +1,10 @@
+[package]
+name = "tarve-zlib"
+version = "0.1.0"
+description = "Synchronous zlib and gzip streams (node:zlib *Sync for txiki.js and Android, PNG encoding)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+miniz_oxide.workspace = true

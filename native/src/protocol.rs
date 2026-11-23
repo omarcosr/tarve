@@ -7,9 +7,13 @@ pub(crate) mod notifications;
 pub(crate) mod requests;
 pub use requests::FileDialogOptions;
 mod errors;
+pub(crate) mod schema;
 mod style_table;
 mod style_validation;
+pub mod wire;
 pub use errors::{error, fatal_error, nonfatal_error};
+pub(crate) use schema::StyleKey;
+use schema::{MOTION_EASINGS, MOTION_PROPERTIES, NUMERIC_MOTION_PROPERTIES, STATE_STYLE_KEYS};
 #[cfg(test)]
 pub(crate) use style_table::clear_style_table;
 use style_table::{install_style_table, intern_style, root_then_clear};
@@ -226,6 +230,16 @@ impl NodeStyle {
             return None;
         }
         self.0.get(key)
+    }
+
+    /// `get` by interned key: the filter bits are precomputed (`schema::STYLE_KEY_BITS`).
+    #[inline]
+    pub fn get_key(&self, key: StyleKey) -> Option<&Value> {
+        let bits = key.bits();
+        if self.1 & bits != bits {
+            return None;
+        }
+        self.0.get(key.name())
     }
 }
 
@@ -765,70 +779,6 @@ pub struct NodeSet {
 }
 
 impl Command {
-    /// Parses a `setNodes` the JS bridge wrote packed (`NodeSetsCommand` in
-    /// packages/core/src/app/node-sets.ts): a 1, then records of a kind byte (1 style string,
-    /// 2 style number, 3 style JSON, 4 text), the node id, and the style key and value or the
-    /// text. Strings are UTF-8 after their u32 little-endian byte length, numbers f64. Sets of
-    /// one node in a row merge into one.
-    pub fn from_packed_sets(bytes: &[u8]) -> Result<Command, String> {
-        struct Reader<'a>(&'a [u8]);
-        impl<'a> Reader<'a> {
-            fn take(&mut self, count: usize) -> Result<&'a [u8], String> {
-                if self.0.len() < count {
-                    return Err("Packed node update is truncated".into());
-                }
-                let (head, rest) = self.0.split_at(count);
-                self.0 = rest;
-                Ok(head)
-            }
-            fn string(&mut self) -> Result<&'a str, String> {
-                let length = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
-                std::str::from_utf8(self.take(length)?)
-                    .map_err(|_| "Packed node update has invalid UTF-8".to_string())
-            }
-        }
-        let mut reader = Reader(bytes.get(1..).ok_or("Empty packed node update")?);
-        let mut nodes: Vec<NodeSet> = Vec::new();
-        while !reader.0.is_empty() {
-            let kind = reader.take(1)?[0];
-            let id = reader.string()?;
-            if nodes.last().is_none_or(|last| last.id != id) {
-                nodes.push(NodeSet {
-                    id: id.to_string(),
-                    style: None,
-                    text: None,
-                });
-            }
-            let set = nodes.last_mut().expect("pushed above");
-            if kind == 4 {
-                set.text = Some(reader.string()?.to_string());
-                continue;
-            }
-            let key = reader.string()?.to_string();
-            let value = match kind {
-                1 => Value::String(reader.string()?.to_string()),
-                2 => {
-                    let number = f64::from_le_bytes(reader.take(8)?.try_into().unwrap());
-                    // As JSON would give it: a whole number is an integer.
-                    if number.fract() == 0.0 && number.abs() < 9.0e15 {
-                        Value::from(number as i64)
-                    } else {
-                        serde_json::Number::from_f64(number).map_or(Value::Null, Value::Number)
-                    }
-                }
-                3 => serde_json::from_str(reader.string()?).map_err(|error| error.to_string())?,
-                _ => return Err(format!("Unknown packed node update record {kind}")),
-            };
-            set.style
-                .get_or_insert_with(Default::default)
-                .insert(key, value);
-        }
-        if nodes.len() > 20_000 || nodes.iter().any(|node| node.id.is_empty()) {
-            return Err("A node update needs ids, at most 20000".into());
-        }
-        Ok(Command::SetNodes { nodes })
-    }
-
     /// Parses a command. An internally tagged enum buffers the whole input into serde's
     /// `Content` tree before it reads a field; an update (`patch`, `mutate`, `update`), the
     /// command sent every frame and the largest by far, names its type first (JS writes it so)
@@ -889,8 +839,8 @@ pub enum Command {
     SetNodes {
         nodes: Vec<NodeSet>,
     },
-    /// A packed `setNodes` as the bridge received it, parsed on the window's thread
-    /// (`from_packed_sets`): the sets are made and dropped by the thread that applies them,
+    /// A `setNodes` wire frame as the bridge received it, read on the window's thread
+    /// (`wire::decode_command`): the sets are made and dropped by the thread that applies them,
     /// so none of the allocator's pages is shared between the app's thread and the window's
     /// (frees from another thread left a frame's worth of pages committed each time).
     #[serde(skip)]
@@ -1106,45 +1056,19 @@ impl From<accesskit_winit::Event> for Command {
 
 pub fn validate(root: &Node) -> Result<(), String> {
     fn validate_style(n: &Node) -> Result<(), String> {
-        if let Some(value) = n.style.get("textAlign") {
-            let Some(value) = value.as_str() else {
-                return Err(format!("textAlign must be a string on {}", n.id));
-            };
-            if !matches!(
-                value,
-                "start" | "center" | "end" | "justify" | "left" | "right" | "match-parent"
-            ) {
-                return Err(format!("Invalid textAlign on {}: {value}", n.id));
-            }
-        }
-        if let Some(value) = n.style.get("userSelect") {
-            let Some(value) = value.as_str() else {
-                return Err(format!("userSelect must be a string on {}", n.id));
-            };
-            if !matches!(value, "auto" | "text" | "none" | "all") {
-                return Err(format!("Invalid userSelect on {}: {value}", n.id));
-            }
-        }
-        for (name, style) in [("style", &*n.style)].into_iter().chain(
-            ["hover", "focus", "focusVisible", "active", "disabled"]
-                .into_iter()
-                .filter_map(|name| n.style.get(name).map(|style| (name, style))),
-        ) {
-            if let Some(value) = style.get("textDecoration") {
-                let Some(value) = value.as_str() else {
-                    return Err(format!(
-                        "textDecoration must be a string in {name} on {}",
-                        n.id
-                    ));
-                };
-                if !matches!(value, "none" | "underline" | "overline" | "line-through") {
-                    return Err(format!(
-                        "Invalid textDecoration in {name} on {}: {value}",
-                        n.id
-                    ));
-                }
-            }
-        }
+        validate_enum(
+            StyleKey::TextAlign,
+            n.style.get_key(StyleKey::TextAlign),
+            &n.id,
+            None,
+        )?;
+        validate_enum(
+            StyleKey::UserSelect,
+            n.style.get_key(StyleKey::UserSelect),
+            &n.id,
+            None,
+        )?;
+        validate_text_decoration(n)?;
         validate_motion(n)?;
         validate_position_try(n)?;
         Ok(())
@@ -1268,34 +1192,13 @@ pub fn validate_patch(nodes: &[Node]) -> Result<(), String> {
         validate_control(node)?;
         validate_motion(node)?;
         validate_position_try(node)?;
-        if let Some(value) = node.style.get("userSelect") {
-            let Some(value) = value.as_str() else {
-                return Err(format!("userSelect must be a string on {}", node.id));
-            };
-            if !matches!(value, "auto" | "text" | "none" | "all") {
-                return Err(format!("Invalid userSelect on {}: {value}", node.id));
-            }
-        }
-        for (name, style) in [("style", &*node.style)].into_iter().chain(
-            ["hover", "focus", "focusVisible", "active", "disabled"]
-                .into_iter()
-                .filter_map(|name| node.style.get(name).map(|style| (name, style))),
-        ) {
-            if let Some(value) = style.get("textDecoration") {
-                let Some(value) = value.as_str() else {
-                    return Err(format!(
-                        "textDecoration must be a string in {name} on {}",
-                        node.id
-                    ));
-                };
-                if !matches!(value, "none" | "underline" | "overline" | "line-through") {
-                    return Err(format!(
-                        "Invalid textDecoration in {name} on {}: {value}",
-                        node.id
-                    ));
-                }
-            }
-        }
+        validate_enum(
+            StyleKey::UserSelect,
+            node.style.get_key(StyleKey::UserSelect),
+            &node.id,
+            None,
+        )?;
+        validate_text_decoration(node)?;
         if node.id.is_empty() || !ids.insert(&node.id) || !node.children.is_empty() {
             return Err("A property patch must have unique IDs and no children".into());
         }
@@ -1350,13 +1253,15 @@ pub fn validate_file_dialog(mode: &str, options: &FileDialogOptions) -> Result<(
 fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
     let length = |value: &Value| value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
     for key in [
-        "trackInset",
-        "thumbSize",
-        "thumbWidth",
-        "thumbHeight",
-        "thumbRadius",
-        "thumbBorderWidth",
-    ] {
+        StyleKey::TrackInset,
+        StyleKey::ThumbSize,
+        StyleKey::ThumbWidth,
+        StyleKey::ThumbHeight,
+        StyleKey::ThumbRadius,
+        StyleKey::ThumbBorderWidth,
+    ]
+    .map(StyleKey::name)
+    {
         if let Some(value) = style.get(key)
             && !value.is_null()
             && !length(value)
@@ -1389,7 +1294,13 @@ fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
             "trackRadius on {id} must be a number >= 0 or {{ topLeft?, topRight?, bottomRight?, bottomLeft? }}"
         ));
     }
-    for key in ["trackBackground", "thumbColor", "thumbBorderColor"] {
+    for key in [
+        StyleKey::TrackBackground,
+        StyleKey::ThumbColor,
+        StyleKey::ThumbBorderColor,
+    ]
+    .map(StyleKey::name)
+    {
         if let Some(value) = style.get(key)
             && !value.is_null()
             && !value.is_string()
@@ -1477,17 +1388,9 @@ fn validate_control(node: &Node) -> Result<(), String> {
     {
         return Err(format!("Unsupported input type: {}", node.input_type));
     }
-    let state_styles = [
-        "hover",
-        "active",
-        "focus",
-        "focusVisible",
-        "disabled",
-        "groupHover",
-        "focusWithin",
-    ]
-    .iter()
-    .filter_map(|state| node.style.get(state));
+    let state_styles = STATE_STYLE_KEYS
+        .iter()
+        .filter_map(|state| node.style.get_key(*state));
     let styles: Vec<&Value> = std::iter::once(&*node.style).chain(state_styles).collect();
     for transform in styles.iter().filter_map(|style| style.get("transform")) {
         let valid = transform.as_object().is_some_and(|transform| {

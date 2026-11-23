@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { createRequire } from "node:module";
+import { runtimeHost } from "./host";
 
 const materialized = new Map<string, string>();
 
@@ -14,9 +14,8 @@ export function nativeAssetPath(source: string): string {
   if (normalized.startsWith("/$bunfs/") || /^[a-z]:\/~BUN\//i.test(normalized)) {
     return materializeAsset(path, basename(path));
   }
-  if (typeof Bun === "undefined" && path.startsWith(import.meta.dirname + (process.platform === "win32" ? "\\" : "/"))) {
-    const { isSea } = createRequire(import.meta.url)("node:sea") as typeof import("node:sea");
-    if (isSea()) return materializeAsset(path, basename(path));
+  if (path.startsWith(import.meta.dirname + (process.platform === "win32" ? "\\" : "/")) && runtimeHost().isSingleExecutable()) {
+    return materializeAsset(path, basename(path));
   }
   return path;
 }
@@ -75,8 +74,9 @@ export function materializeAsset(source: string, filename: string, digest?: Asse
 
 /** Only Bun executables embed zstd assets (packages/core/build.ts). */
 function zstdDecompress(bytes: Uint8Array): Uint8Array {
-  if (typeof Bun === "undefined") throw new Error("A zstd-compressed embedded asset needs the Bun runtime.");
-  return Bun.zstdDecompressSync(bytes);
+  const decompress = runtimeHost().zstdDecompressSync;
+  if (!decompress) throw new Error("A zstd-compressed embedded asset needs the Bun runtime.");
+  return decompress(bytes);
 }
 
 function sizeOf(path: string): number | undefined {
@@ -88,7 +88,8 @@ function sizeOf(path: string): number | undefined {
  * `tarve run|dev`, else the script Node started.
  */
 function sourceRoot(source: string): string {
-  if (typeof Bun !== "undefined") return dirname(Bun.main);
+  const main = runtimeHost().mainPath;
+  if (main !== undefined) return dirname(main);
   const roots = [import.meta.dirname, process.env.TARVE_ENTRY && dirname(process.env.TARVE_ENTRY), process.argv[1] && dirname(resolve(process.argv[1]))]
     .filter((root): root is string => !!root);
   return roots.find(root => existsSync(resolve(root, source))) ?? roots[0]!;

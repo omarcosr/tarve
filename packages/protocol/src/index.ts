@@ -1,7 +1,9 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
-export const NATIVE_ABI_VERSION = 10;
+export const NATIVE_ABI_VERSION = 11;
 export const PROTOCOL_VERSION = 64;
 export * from "./values";
+import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
+export type { StyleKey, StateStyleKey, RunStyleKey } from "./generated/style-keys";
 import type { Length, NodeKind, Insets, Margins, CornerRadius, OutlineStyle, BorderStyle, TextShadow, Transform, BoxShadow, Gradient, UserSelect, TextDecoration, SyntaxTheme, TextHighlight } from "./values";
 export type Renderer = "auto" | "gpu" | "cpu";
 /** Numeric properties: usable in `motionFrom` and AnimatePresence enter/exit values. */
@@ -163,6 +165,8 @@ export interface Style extends StateStyle {
   cursor?: "auto" | "none" | "default" | "pointer" | "text" | "vertical-text" | "move" | "grab" | "grabbing" | "not-allowed" | "no-drop" | "wait" | "progress" | "help" | "crosshair" | "copy" | "alias" | "context-menu" | "cell" | "zoom-in" | "zoom-out" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nesw-resize" | "nwse-resize" | "all-scroll";
   /** Grid row tracks as a CSS track list (`"auto 1fr"`); rows are implicit when omitted. */
   rows?: number | string;
+  /** CSS `grid-auto-rows` / `grid-auto-columns`: the size of implicit tracks (`30`, `"30px"`, `"minmax(0, 1fr)"`, `"auto"`). */
+  autoRows?: number | string; autoColumns?: number | string;
   zIndex?: number;
   /**
    * CSS `position-try-fallbacks` for a `portal` root: `"none"` or a comma-separated list of options,
@@ -215,6 +219,8 @@ export interface Style extends StateStyle {
   /** Markdown surfaces. Each colour falls back to the active theme when unset. */
   markdownCodeColor?: string; markdownQuoteColor?: string;
   markdownLinkColor?: string; markdownInlineCodeColor?: string; markdownMutedColor?: string;
+  /** Muted markdown text (quotes, muted runs) when `markdownQuoteColor` / `markdownMutedColor` are unset. */
+  mutedForeground?: string;
   /** Diff row colours. Omit a background key to paint no layer at all. */
   diffHeaderBackground?: string; diffHeaderForeground?: string;
   diffNoticeBackground?: string; diffNoticeForeground?: string;
@@ -257,6 +263,23 @@ export interface Style extends StateStyle {
    */
   strokeWidth?: number; pointerEvents?: "auto" | "block" | "delegate" | "none"; userSelect?: UserSelect;
 }
+type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Holds<T extends true> = T;
+type EnumKey = keyof typeof STYLE_ENUMS;
+/**
+ * Drift guard against native/src/protocol/schema.rs (through generated/style-keys.ts): this fails to
+ * compile when `Style`, `StateStyle`, a text run's style, an enum key's values or the motion unions
+ * differ from the Rust schema. Add a key to the schema, run `bun scripts/generate-protocol.ts`, then here.
+ */
+export type ProtocolSchemaInSync = [
+  Holds<Same<keyof Style, (typeof STYLE_KEYS)[number]>>,
+  Holds<Same<keyof StateStyle, (typeof STATE_STYLE_KEYS)[number]>>,
+  Holds<Same<Exclude<keyof TextRun["style"], keyof Style>, (typeof RUN_STYLE_KEYS)[number]>>,
+  Holds<{ [K in EnumKey]: Same<NonNullable<Style[K]>, (typeof STYLE_ENUMS)[K][number]> }[EnumKey]>,
+  Holds<Same<NumericMotionProperty, (typeof NUMERIC_MOTION_PROPERTIES)[number]>>,
+  Holds<Same<MotionProperty, (typeof MOTION_PROPERTIES)[number]>>,
+  Holds<Same<MotionEasing, (typeof MOTION_EASINGS)[number]>>,
+];
 export interface Control {
   role: "button" | "link" | "checkbox" | "switch" | "radio" | "radiogroup" | "tab" | "tablist" | "navigation" | "menuitem" | "tree" | "treeitem" | "grid" | "row" | "toggle" | "togglegroup" | "slider" | "progress" | "virtualList" | "select" | "group" | "field" | "alert" | "status" | "label" | "option" | "otpSlot";
   label?: string; checked?: boolean; selected?: boolean; expanded?: boolean; group?: string;

@@ -290,9 +290,11 @@ impl DisplayList {
         let mut depth = 0_usize;
         for (index, recorded) in self.ops.iter().enumerate() {
             match &recorded.op {
-                Op::PushClip { .. } | Op::PushOpacity { .. } | Op::PushMask { .. } => depth += 1,
-                Op::Pop => depth = depth.saturating_sub(1),
-                Op::Glyphs {
+                DisplayItem::PushClip { .. }
+                | DisplayItem::PushOpacity { .. }
+                | DisplayItem::PushMask { .. } => depth += 1,
+                DisplayItem::Pop => depth = depth.saturating_sub(1),
+                DisplayItem::Glyphs {
                     font,
                     size,
                     coords,
@@ -307,7 +309,7 @@ impl DisplayList {
                     let mut run = Vec::with_capacity(glyphs.len());
                     let mut ink = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
                     let mut ok = true;
-                    for glyph in glyphs {
+                    for glyph in glyphs.iter() {
                         let x = e + a * f64::from(glyph.x);
                         let y = (d * f64::from(glyph.y) + f).round();
                         let mut whole = x.floor();
@@ -353,7 +355,7 @@ impl DisplayList {
                 placed[index] = None;
             }
             match &recorded.op {
-                Op::PushClip { .. } | Op::Pop => {}
+                DisplayItem::PushClip { .. } | DisplayItem::Pop => {}
                 _ => {
                     let bounds = recorded.bounds.intersect(region);
                     if bounds.area() > 0.0 {
@@ -378,7 +380,7 @@ impl DisplayList {
 pub(super) fn grow_to_glyph_runs(list: &DisplayList, rects: &mut Vec<Rect>) {
     let touched = rects.clone();
     for op in &list.ops {
-        if matches!(op.op, Op::Glyphs { .. })
+        if matches!(op.op, DisplayItem::Glyphs { .. })
             && touched
                 .iter()
                 .any(|rect| rect.intersect(op.bounds).area() > 0.0)
