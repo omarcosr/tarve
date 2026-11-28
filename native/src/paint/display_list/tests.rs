@@ -160,7 +160,9 @@ impl PaintTarget for CallLog {
         self.line(format_args!("surface {id} {transform:?} {size:?}"));
     }
     fn window_backdrop(&mut self, transform: Affine, rect: Rect, radius: f64) {
-        self.line(format_args!("window backdrop {transform:?} {rect:?} {radius}"));
+        self.line(format_args!(
+            "window backdrop {transform:?} {rect:?} {radius}"
+        ));
     }
     fn glass(
         &mut self,

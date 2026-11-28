@@ -110,7 +110,12 @@ fn a_press_inside_a_focusable_control_focuses_that_ancestor() {
 
 #[test]
 fn a_focus_target_takes_focus_from_a_press_and_tab_without_clicking() {
-    let mut surface = node("terminal", "surface", json!({"width":200,"height":60}), vec![]);
+    let mut surface = node(
+        "terminal",
+        "surface",
+        json!({"width":200,"height":60}),
+        vec![],
+    );
     surface.focus_target = true;
     surface.report_keys = true;
     // Termio's pane: a non-focusable pressable around the surface keeps its click.
@@ -134,12 +139,21 @@ fn a_focus_target_takes_focus_from_a_press_and_tab_without_clicking() {
     tree.key("ShiftTab");
     assert_eq!(tree.focused.as_deref(), Some("field"));
     tree.key("Tab");
-    assert_eq!(tree.focused.as_deref(), Some("terminal"), "in the Tab order");
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("terminal"),
+        "in the Tab order"
+    );
 }
 
 #[test]
 fn a_focusable_surface_inside_a_focusable_pressable_takes_focus_and_the_pressable_clicks() {
-    let mut surface = node("terminal", "surface", json!({"width":200,"height":60}), vec![]);
+    let mut surface = node(
+        "terminal",
+        "surface",
+        json!({"width":200,"height":60}),
+        vec![],
+    );
     surface.focus_target = true;
     let pane = node(
         "pane",
@@ -156,7 +170,12 @@ fn a_focusable_surface_inside_a_focusable_pressable_takes_focus_and_the_pressabl
 
 #[test]
 fn keep_focus_on_a_focusable_control_leaves_focus_where_it_is() {
-    let mut bold = node("bold", "pressable", json!({"width":200,"height":30}), vec![]);
+    let mut bold = node(
+        "bold",
+        "pressable",
+        json!({"width":200,"height":30}),
+        vec![],
+    );
     bold.keep_focus = true;
     let mut tree = focused_tree(vec![field(), bold]);
     let events = press(&mut tree, "bold");
@@ -195,7 +214,12 @@ fn a_focusable_surface_over_a_sibling_pressable_takes_focus_and_the_pressable_cl
             vec![],
         );
         select.focusable = focusable;
-        let mut surface = node("terminal", "surface", json!({"width":200,"height":60}), vec![]);
+        let mut surface = node(
+            "terminal",
+            "surface",
+            json!({"width":200,"height":60}),
+            vec![],
+        );
         surface.focus_target = true;
         let row = node(
             "row",
@@ -205,7 +229,10 @@ fn a_focusable_surface_over_a_sibling_pressable_takes_focus_and_the_pressable_cl
         );
         let mut tree = focused_tree(vec![field(), row]);
         let events = press(&mut tree, "terminal");
-        assert!(events.contains(&json!({"type":"click", "id":"select"})), "{focusable}");
+        assert!(
+            events.contains(&json!({"type":"click", "id":"select"})),
+            "{focusable}"
+        );
         assert_eq!(tree.focused.as_deref(), Some("terminal"), "{focusable}");
     }
 }
@@ -228,14 +255,27 @@ fn a_badge_overflowing_its_control_onto_a_neighbour_leaves_focus_to_the_pressed_
         json!({"position":"absolute","top":-6,"left":-6,"width":12,"height":12}),
         vec![],
     );
-    let owner = node("a", "pressable", json!({"width":100,"height":30}), vec![badge]);
-    let row = node("row", "row", json!({"width":200,"height":30}), vec![neighbour, owner]);
+    let owner = node(
+        "a",
+        "pressable",
+        json!({"width":100,"height":30}),
+        vec![badge],
+    );
+    let row = node(
+        "row",
+        "row",
+        json!({"width":200,"height":30}),
+        vec![neighbour, owner],
+    );
     let mut tree = focused_tree(vec![field(), row]);
     tree.compute(400.0, 400.0).unwrap();
     let a = tree.entries["a"].rect;
     let (x, y) = (a.x0 - 3.0, a.y0 + 2.0);
     let b = tree.entries["b"].rect;
-    assert!(b.x0 < x && x < b.x1 && b.y0 < y && y < b.y1, "the point is on B");
+    assert!(
+        b.x0 < x && x < b.x1 && b.y0 < y && y < b.y1,
+        "the point is on B"
+    );
     let events = press_at(&mut tree, x, y);
     assert_eq!(
         tree.hover_path().last().map(String::as_str),
@@ -257,8 +297,18 @@ fn a_portal_pass_through_area_does_not_hand_focus_to_its_logical_ancestors() {
         vec![],
     );
     lane.portal = true;
-    let list_row = node("list-row", "pressable", json!({"width":200,"height":30}), vec![lane]);
-    let below = node("below", "pressable", json!({"width":200,"height":30}), vec![]);
+    let list_row = node(
+        "list-row",
+        "pressable",
+        json!({"width":200,"height":30}),
+        vec![lane],
+    );
+    let below = node(
+        "below",
+        "pressable",
+        json!({"width":200,"height":30}),
+        vec![],
+    );
     let mut tree = focused_tree(vec![field(), list_row, below]);
     tree.compute(400.0, 400.0).unwrap();
     assert_eq!(tree.entries["tip-lane"].rect, tree.entries["below"].rect);
@@ -292,12 +342,19 @@ fn a_press_on_a_modal_panel_clears_focus_without_refocusing_its_first_control() 
     let mut tree = Tree::new(root(vec![]));
     tree.update(fields(""));
     tree.compute(400.0, 400.0).unwrap();
-    assert_eq!(tree.focused.as_deref(), Some("first"), "an opening modal focuses its first control");
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("first"),
+        "an opening modal focuses its first control"
+    );
     tree.focus("second");
     press(&mut tree, "panel");
     assert_eq!(tree.focused, None);
     tree.update(fields("x"));
-    assert_eq!(tree.focused, None, "a patch does not refocus the first control");
+    assert_eq!(
+        tree.focused, None,
+        "a patch does not refocus the first control"
+    );
     tree.focus("second");
     tree.release_focus();
     tree.update(fields("y"));

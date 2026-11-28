@@ -631,7 +631,8 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
     }
 
     fn window_backdrop(&mut self, transform: Affine, rect: Rect, radius: f64) {
-        self.inner.window_backdrop(self.map(transform), rect, radius);
+        self.inner
+            .window_backdrop(self.map(transform), rect, radius);
     }
 
     fn glass(

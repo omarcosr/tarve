@@ -77,7 +77,11 @@ fn window_commands_and_options_parse() {
     ));
     assert!(matches!(
         Command::from_json(br#"{"type":"windowBackdrop","backdrop":"transparent"}"#).unwrap(),
-        Command::WindowBackdrop { backdrop: crate::protocol::WindowBackdrop::Transparent, tint: None, keep_inactive: false }
+        Command::WindowBackdrop {
+            backdrop: crate::protocol::WindowBackdrop::Transparent,
+            tint: None,
+            keep_inactive: false
+        }
     ));
     assert!(matches!(
         Command::from_json(br#"{"type":"screens","requestId":"r"}"#).unwrap(),
@@ -103,7 +107,11 @@ fn window_commands_and_options_parse() {
     ))
     .unwrap();
     assert_eq!(
-        (bar.chrome, bar.backdrop_tint.as_deref(), bar.backdrop_keep_inactive),
+        (
+            bar.chrome,
+            bar.backdrop_tint.as_deref(),
+            bar.backdrop_keep_inactive
+        ),
         (WindowChrome::RoundSmall, Some("#20202080"), true)
     );
     assert!(!plain.backdrop_keep_inactive && plain.backdrop_tint.is_none());

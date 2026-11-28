@@ -213,8 +213,7 @@ pub(super) enum Accent {
 #[cfg(target_os = "windows")]
 pub(super) fn clear_backdrop(hwnd: *mut std::ffi::c_void, decorations: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea,
-        DwmSetWindowAttribute,
+        DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::UI::Controls::MARGINS;
     const DWMWA_MICA_EFFECT: u32 = 1029;
@@ -298,7 +297,11 @@ pub(super) fn accent_blur(
         Accent::Blur => (ACCENT_ENABLE_BLURBEHIND, 0, 0),
         // A fully clear gradient leaves acrylic unblurred on some builds: the
         // faintest alpha keeps the blur, and the window background tints it.
-        Accent::Acrylic => (ACCENT_ENABLE_ACRYLICBLURBEHIND, 0, tint.unwrap_or(0x0100_0000)),
+        Accent::Acrylic => (
+            ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            0,
+            tint.unwrap_or(0x0100_0000),
+        ),
     };
     unsafe {
         let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());

@@ -820,7 +820,10 @@ impl CpuGraphics {
             recorder.finish()
         };
         if crate::paint::display_list::dump_requested() {
-            eprintln!("[display-list] frame {width}x{height} @{scale}\n{}", list.snapshot());
+            eprintln!(
+                "[display-list] frame {width}x{height} @{scale}\n{}",
+                list.snapshot()
+            );
         }
         let changed = match &self.list {
             Some(previous) if !resized => match scroll_damage(previous, &list) {

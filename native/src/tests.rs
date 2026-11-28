@@ -6595,7 +6595,12 @@ fn a_window_backdrop_box_places_the_system_blur_under_its_rounded_box() {
             json!({"width": 100, "height": 40, "radius": 12, "windowBackdrop": "blur", "background": "#ffffff1a"}),
             vec![],
         ),
-        node("plain", "view", json!({"width": 100, "height": 40, "windowBackdrop": "none"}), vec![]),
+        node(
+            "plain",
+            "view",
+            json!({"width": 100, "height": 40, "windowBackdrop": "none"}),
+            vec![],
+        ),
     ]);
     assert_eq!(recorder.window_backdrops.len(), 1);
     let (rect, radius) = recorder.window_backdrops[0];

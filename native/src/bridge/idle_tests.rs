@@ -38,7 +38,9 @@ pub(crate) fn pending(client: &std::fs::File) -> u32 {
 #[cfg(unix)]
 pub(crate) fn connect(name: &str) -> std::os::unix::net::UnixStream {
     let client = std::os::unix::net::UnixStream::connect(name).expect("connect wake socket client");
-    client.set_nonblocking(true).expect("nonblocking wake socket client");
+    client
+        .set_nonblocking(true)
+        .expect("nonblocking wake socket client");
     client
 }
 
@@ -85,5 +87,9 @@ fn waiting_for_an_event_times_out_when_idle_and_wakes_on_the_push() {
         events.wait_ready(Duration::from_secs(10)),
         "an event already queued answers at once"
     );
-    assert_eq!(events.queue.lock().unwrap().len(), 1, "waiting takes nothing");
+    assert_eq!(
+        events.queue.lock().unwrap().len(),
+        1,
+        "waiting takes nothing"
+    );
 }

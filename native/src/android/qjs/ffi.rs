@@ -85,9 +85,7 @@ fn open<'js>(
                 ));
             }
             let function = match signature {
-                Ok(signature) => {
-                    bind(&ctx, &library, address as usize, signature, symbol.clone())?
-                }
+                Ok(signature) => bind(&ctx, &library, address as usize, signature, symbol.clone())?,
                 // Only an export that exists (found above) but whose prototype this
                 // architecture cannot call in registers is deferred: it fails when called, not
                 // the whole library, since a caller may declare an export it only uses on

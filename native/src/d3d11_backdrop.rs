@@ -15,8 +15,8 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
-    DispatcherQueueOptions, RO_INIT_SINGLETHREADED, RoInitialize,
+    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
+    RO_INIT_SINGLETHREADED, RoInitialize,
 };
 use windows::core::Interface;
 use windows_numerics::{Vector2, Vector3};
@@ -62,7 +62,9 @@ fn geometric_clip(
     geometry: &CompositionRoundedRectangleGeometry,
 ) -> windows::core::Result<CompositionClip> {
     let geometry: CompositionGeometry = geometry.cast()?;
-    compositor.CreateGeometricClipWithGeometry(&geometry)?.cast()
+    compositor
+        .CreateGeometricClipWithGeometry(&geometry)?
+        .cast()
 }
 
 impl HostBackdrop {

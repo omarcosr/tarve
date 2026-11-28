@@ -1656,9 +1656,7 @@ impl App {
         let clear = border.trim().len() == 9 && border.trim().ends_with("00");
         if let Err(chrome_error) = configure_custom_window_chrome(
             window,
-            (!clear).then(|| {
-                opaque_border_rgb(&border, &self.root_color("background", "#ffffff"))
-            }),
+            (!clear).then(|| opaque_border_rgb(&border, &self.root_color("background", "#ffffff"))),
             if self.window_chrome_suppressed() {
                 crate::protocol::WindowChrome::None
             } else {
