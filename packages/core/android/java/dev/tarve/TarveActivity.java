@@ -68,6 +68,23 @@ public class TarveActivity extends NativeActivity {
         return super.dispatchKeyEvent(event);
     }
 
+    /**
+     * NativeActivity's onDestroy waits for android_main to return, and the runtime's event loop
+     * never does while the app runs (winit has one per process). A destroy the app did not ask for
+     * (a relaunch for a change the manifest cannot claim: an overlay, a new install or a theme
+     * changing the asset paths) would block this thread for good, an ANR. The app restarts in a
+     * fresh process instead, as a re-created activity does (native/src/android.rs restart_process);
+     * a finishing activity (the app closed, its task removed) just ends the process.
+     */
+    @Override protected void onDestroy() {
+        if (!isFinishing()) {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (launch != null) startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            Log.w("tarve", "activity destroyed while the app runs; restarting");
+        }
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);

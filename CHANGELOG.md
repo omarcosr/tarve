@@ -29,6 +29,7 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 - A `Window backdrop` changed while the app runs reaches the window (`windowBackdrop` command, core and Go): it was dropped, so turning `blur` into `transparent` left the blur on. DWM's previous material is taken off first. An opaque window still cannot become see-through, nor the reverse (an error event says so).
 - Go: `Window` passes `chrome` to the window (it was dropped, so `chrome: "none"` kept the system corners and border).
+- Android: an activity the system destroys while the app runs restarts the app in a fresh process. Before, the UI thread hung for good (an ANR): NativeActivity waits for the native loop to return, and it never does. This happens on a relaunch for a change the manifest cannot claim, such as an overlay or theme changing the asset paths, which also comes right after an install.
 
 ## 0.13.8 — 2026-11-23
 
