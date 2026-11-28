@@ -22,8 +22,8 @@ import (
 
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
 const (
-	ProtocolVersion  = 64
-	NativeABIVersion = 11
+	ProtocolVersion  = 65
+	NativeABIVersion = 12
 )
 
 // AppIdentity names the app in media controls, notifications and the taskbar (Windows AppUserModelID).
@@ -916,6 +916,15 @@ func (a *App) Close() {
 	a.closing = true
 }
 func (a *App) Focus(id string) { a.sendAfterRender(S{"type": "focus", "id": id}) }
+
+// Blur clears keyboard focus (DOM blur()); given an id, only when that node has it.
+func (a *App) Blur(id ...string) {
+	c := S{"type": "blur"}
+	if len(id) > 0 {
+		c["id"] = id[0]
+	}
+	a.sendAfterRender(c)
+}
 
 // ScrollToItem scrolls a VirtualList to item index (offset px from its top).
 func (a *App) ScrollToItem(id string, index int, offset float64, smooth bool) {

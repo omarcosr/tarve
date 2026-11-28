@@ -67,10 +67,19 @@ export async function createNativeCompatibilityManifest(
   root: string,
   packageVersion: string,
 ): Promise<NativeCompatibilityManifest> {
-  const [rustProtocol, rustBridge] = await Promise.all([
+  const [rustProtocol, rustBridge, goApp] = await Promise.all([
     readFile(join(root, "native", "src", "protocol.rs"), "utf8"),
     readFile(join(root, "native", "src", "bridge.rs"), "utf8"),
+    readFile(join(root, "go", "tarve", "app.go"), "utf8"),
   ]);
+  // The Go runtime loads the same library and speaks the same protocol.
+  const goProtocolVersion = Number(goApp.match(/\bProtocolVersion\s*=\s*(\d+)/)?.[1]);
+  const goAbiVersion = Number(goApp.match(/\bNativeABIVersion\s*=\s*(\d+)/)?.[1]);
+  if (goProtocolVersion !== PROTOCOL_VERSION || goAbiVersion !== NATIVE_ABI_VERSION) {
+    throw new Error(
+      `Tarve Go runtime source mismatch: TypeScript protocol ${PROTOCOL_VERSION}/ABI ${NATIVE_ABI_VERSION}, Go protocol ${goProtocolVersion}/ABI ${goAbiVersion}`,
+    );
+  }
   const rustProtocolVersion = Number(rustProtocol.match(/pub const VERSION: u32 = (\d+);/)?.[1]);
   const rustAbiVersion = Number(rustBridge.match(/pub const ABI_VERSION: u32 = (\d+);/)?.[1]);
   if (rustProtocolVersion !== PROTOCOL_VERSION) {

@@ -84,27 +84,40 @@ export function pointerFunction<const S extends FfiSymbol>(address: number | big
   validateSymbols({ pointerFunction: signature });
   const target = toAddress(address);
   const ffi = ownFfi();
-  const call = callFrame(target, signature, `pointerFunction(0x${target.toString(16)})`, ffi.tarve_ffi_check);
-  return ((...values: unknown[]): unknown => {
-    const passed = call.write(values);
-    const status = ffi.tarve_ffi_call(call.frame, passed[0]!, passed[1]!, passed[2]!, passed[3]!);
-    if (status === NULL_FUNCTION) throw new Error(`${call.name}: null function address`);
-    if (status !== 0) throw new Error(`${call.name}: tarve_ffi_call refused the call (status ${status})`);
-    return call.read(call.view.getBigUint64(8, true));
-  }) as PointerFunction<S>;
+  return callFrame(target, signature, `pointerFunction(0x${target.toString(16)})`, ffi.tarve_ffi_check, ffi.tarve_ffi_call, false)
+    .call as PointerFunction<S>;
 }
 
-/** A `tarve_ffi_call` frame bound to one function: `write` fills it (the buffers to pass), `read` decodes a result slot. */
+/** How a frame is handed to native: tarve_ffi_call's (or tarve_ffi_call_async's) five arguments. */
+export type FrameInvoke = (frame: Uint8Array, buffer0: ArrayBufferView, buffer1: ArrayBufferView, buffer2: ArrayBufferView, buffer3: ArrayBufferView) => number;
+
+/** Bytes an async frame carries after its argument kinds: queue (u32), call id (u32), callback address (u64). */
+const ASYNC_TRAILER = 16;
+
+/** A `tarve_ffi_call` frame bound to one function: `call` fills it and invokes native, `read` decodes a result slot. */
 export interface CallFrame {
   readonly name: string;
   readonly frame: Uint8Array;
   readonly view: DataView;
-  write(values: unknown[]): ArrayBufferView[];
-  read(bits: bigint): unknown;
+  /** Where an async frame's trailer starts (after the argument kinds). */
+  readonly trailer: number;
+  /**
+   * Writes the arguments into the frame and passes it, with the buffers it names (the frame in
+   * unused places), to the frame's `invoke`. A sync frame returns the decoded result (throwing on a
+   * refused call), an async one invoke's status.
+   */
+  call(...values: unknown[]): unknown;
+  /** Decodes the result slot at `offset` of `view` (a sync frame's own is at 8). */
+  read(view: DataView, offset: number): unknown;
 }
 
-/** Checks `signature` with `check` (tarve_ffi_check) and binds a frame for `target`. */
-export function callFrame(target: bigint, signature: FfiSymbol, name: string, check: (frame: Uint8Array) => number): CallFrame {
+/**
+ * Checks `signature` with `check` (tarve_ffi_check) and binds a frame for `target` that `invoke`
+ * hands to native: tarve_ffi_call, or for an `async` frame (one with the trailer
+ * tarve_ffi_call_async reads) a function that queues it. One `invoke` per frame keeps a sync call as
+ * fast as a closure written for it.
+ */
+export function callFrame(target: bigint, signature: FfiSymbol, name: string, check: (frame: Uint8Array) => number, invoke: FrameInvoke, async: boolean): CallFrame {
   const args = [...signature.args];
   const returns = signature.returns ?? "void";
   const buffers = args.filter(type => type === "buffer").length;
@@ -112,7 +125,7 @@ export function callFrame(target: bigint, signature: FfiSymbol, name: string, ch
     throw new PluginFfiUnsupportedError(`${name}: ${buffers} buffer arguments; at most ${MAX_POINTER_BUFFERS} (pass further memory as ptr)`);
   }
   if (args.length > 255) throw new PluginFfiUnsupportedError(`${name}: ${args.length} arguments; ${platformLimits()}`);
-  const frame = new Uint8Array(HEADER + 9 * args.length);
+  const frame = new Uint8Array(HEADER + 9 * args.length + (async ? ASYNC_TRAILER : 0));
   const view = new DataView(frame.buffer);
   view.setBigUint64(0, target, true);
   frame[16] = KIND_CODES[returns];
@@ -123,8 +136,16 @@ export function callFrame(target: bigint, signature: FfiSymbol, name: string, ch
     throw new PluginFfiUnsupportedError(`${name}: (${args.join(", ")}) => ${returns} cannot be called by address here; ${platformLimits()}`);
   }
   if (checked !== 0) throw new Error(`${name}: tarve_ffi_check refused the signature (status ${checked})`);
-  const bits = new DataView(new ArrayBuffer(8));
-  const write = (values: unknown[]): ArrayBufferView[] => {
+  const read = (slot: DataView, offset: number): unknown => {
+    switch (returns) {
+      case "void": return undefined;
+      case "bool": return slot.getFloat64(offset, true) !== 0;
+      case "i64": return slot.getBigInt64(offset, true);
+      case "u64": case "ptr": return slot.getBigUint64(offset, true);
+      default: return slot.getFloat64(offset, true);
+    }
+  };
+  const call = (...values: unknown[]): unknown => {
     const passed: ArrayBufferView[] = [frame, frame, frame, frame];
     let next = 0;
     for (let index = 0; index < args.length; index++) {
@@ -149,17 +170,11 @@ export function callFrame(target: bigint, signature: FfiSymbol, name: string, ch
         view.setBigUint64(at, integer(value, name, index), true);
       }
     }
-    return passed;
+    const status = invoke(frame, passed[0]!, passed[1]!, passed[2]!, passed[3]!);
+    if (async) return status;
+    if (status === NULL_FUNCTION) throw new Error(`${name}: null function address`);
+    if (status !== 0) throw new Error(`${name}: tarve_ffi_call refused the call (status ${status})`);
+    return read(view, 8);
   };
-  const read = (result: bigint): unknown => {
-    bits.setBigUint64(0, result, true);
-    switch (returns) {
-      case "void": return undefined;
-      case "bool": return bits.getFloat64(0, true) !== 0;
-      case "i64": return bits.getBigInt64(0, true);
-      case "u64": case "ptr": return bits.getBigUint64(0, true);
-      default: return bits.getFloat64(0, true);
-    }
-  };
-  return { name, frame, view, write, read };
+  return { name, frame, view, trailer: HEADER + 9 * args.length, call, read };
 }

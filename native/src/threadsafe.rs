@@ -127,7 +127,7 @@ fn dispatch_plain(slot: &Slot, args: [u64; ARGS]) -> u64 {
         }
         _ => &[],
     };
-    push(record(id, args, copied, 0));
+    push(record(id, args, copied, 0), true);
     returns
 }
 
@@ -153,9 +153,20 @@ pub(crate) fn slot_of(address: u64) -> Option<usize> {
 /// Queues a call of callback slot `index` from Rust (a native producer such as
 /// native/src/message_window.rs) with `bytes` as its copied data, of any length up to
 /// [`MAX_COPY`] (longer is cut): the same record, queue, order and wake-up as a call through its
-/// entry. False when the slot is not open.
+/// entry. False when the slot is not open or the queue was full and the record was dropped.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn post(index: usize, args: [u64; ARGS], bytes: &[u8]) -> bool {
+    post_record(index, args, bytes, true)
+}
+
+/// [`post`] for the one record a waiting caller needs (an async call's end): queued even when
+/// the queue is full, since dropping it would leave that caller waiting forever. Its sender
+/// queued the work behind it one call at a time, so this cannot grow the queue without bound.
+pub(crate) fn post_reply(index: usize, args: [u64; ARGS]) -> bool {
+    post_record(index, args, &[], false)
+}
+
+fn post_record(index: usize, args: [u64; ARGS], bytes: &[u8], bounded: bool) -> bool {
     let Some(slot) = TABLE.get(index) else {
         return false;
     };
@@ -163,21 +174,18 @@ pub(crate) fn post(index: usize, args: [u64; ARGS], bytes: &[u8]) -> bool {
     if slot.state.load(Ordering::Acquire) != ACTIVE {
         return false;
     }
-    push(record(
-        id,
-        args,
-        &bytes[..bytes.len().min(MAX_COPY as usize)],
-        0,
-    ));
-    true
+    push(
+        record(id, args, &bytes[..bytes.len().min(MAX_COPY as usize)], 0),
+        bounded,
+    )
 }
 
-/// Queues a record: false when the queue was full and it was dropped (and counted).
-fn push(record: Vec<u8>) -> bool {
+/// Queues a record: false when the queue was full (`bounded`) and it was dropped (and counted).
+fn push(record: Vec<u8>, bounded: bool) -> bool {
     let calls = calls();
     let was_empty = {
         let mut queue = calls.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if queue.len() >= MAX_QUEUED {
+        if bounded && queue.len() >= MAX_QUEUED {
             calls.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -547,6 +555,31 @@ mod tests {
             (7, MAX_COPY as usize),
             "cut to MAX_COPY"
         );
+    }
+
+    #[test]
+    fn a_full_queue_drops_posts_but_not_replies() {
+        let _turn = serial();
+        let address = create(7006, 0, NO_COPY, 0).unwrap();
+        let index = slot_of(address).unwrap();
+        while post(index, [0; ARGS], &[]) {}
+        take_dropped();
+        assert!(!post(index, [1, 0, 0, 0, 0, 0], &[]), "post reports the drop");
+        assert!(post_reply(index, [2, 0, 0, 0, 0, 0]), "a reply is queued anyway");
+        assert!(close(address));
+        let mut out = vec![0u8; 64 * 1024];
+        let mut last = None;
+        loop {
+            let written = poll(&mut out).unwrap();
+            if written == 0 {
+                break;
+            }
+            if let Some(record) = records(&out[..written]).into_iter().rfind(|record| record.0 == 7006) {
+                last = Some(record.1[0]);
+            }
+        }
+        assert_eq!(last, Some(2));
+        assert_eq!(take_dropped(), 1);
     }
 
     #[test]

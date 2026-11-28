@@ -97,7 +97,7 @@ pub(super) fn dispatch(slot: &Slot, args: [u64; ARGS]) -> u64 {
                 unsafe { encode(&mut payload, &mut held, arg, kind, len, value) };
             }
         }
-        if !push(record(id, args, &payload, TAGGED)) {
+        if !push(record(id, args, &payload, TAGGED), true) {
             for object in held {
                 // SAFETY: the reference this call took.
                 unsafe { vtable_call(object, 2) };

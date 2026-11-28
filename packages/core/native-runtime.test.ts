@@ -9,7 +9,7 @@ import {
   writeNativeRuntimeManifest,
   type NativeCompatibilityManifest,
 } from "./native-runtime";
-import { PROTOCOL_VERSION } from "../protocol/src/index";
+import { NATIVE_ABI_VERSION, PROTOCOL_VERSION } from "../protocol/src/index";
 
 const temporary: string[] = [];
 
@@ -105,8 +105,30 @@ describe("native runtime compatibility manifests", () => {
     await writeFile(join(root, "native", "Cargo.lock"), "version = 4\n");
     await writeFile(join(root, "native", "src", "protocol.rs"), "pub const VERSION: u32 = 41;\n");
     await writeFile(join(root, "native", "src", "bridge.rs"), "pub const ABI_VERSION: u32 = 5;\n");
+    await mkdir(join(root, "go", "tarve"), { recursive: true });
+    await writeFile(join(root, "go", "tarve", "app.go"), goConstants(PROTOCOL_VERSION, NATIVE_ABI_VERSION));
     await expect(createNativeCompatibilityManifest(root, "1.2.3")).rejects.toThrow(
       `TypeScript=${PROTOCOL_VERSION}, Rust=41`,
     );
   });
+
+  test("compatibility metadata refuses a Go runtime on another protocol or ABI", async () => {
+    const root = await mkdtemp(join(tmpdir(), "tarve-source-"));
+    temporary.push(root);
+    await mkdir(join(root, "native", "src"), { recursive: true });
+    await mkdir(join(root, "go", "tarve"), { recursive: true });
+    await writeFile(join(root, "native", "src", "protocol.rs"), `pub const VERSION: u32 = ${PROTOCOL_VERSION};\n`);
+    await writeFile(join(root, "native", "src", "bridge.rs"), `pub const ABI_VERSION: u32 = ${NATIVE_ABI_VERSION};\n`);
+    await writeFile(join(root, "go", "tarve", "app.go"), goConstants(PROTOCOL_VERSION, NATIVE_ABI_VERSION - 1));
+    await expect(createNativeCompatibilityManifest(root, "1.2.3")).rejects.toThrow(`Go protocol ${PROTOCOL_VERSION}/ABI ${NATIVE_ABI_VERSION - 1}`);
+  });
+
+  test("this checkout's TypeScript, Rust and Go agree on the protocol and ABI", async () => {
+    const manifest = await createNativeCompatibilityManifest(join(import.meta.dir, "..", ".."), "0.0.0");
+    expect([manifest.protocolVersion, manifest.nativeAbiVersion]).toEqual([PROTOCOL_VERSION, NATIVE_ABI_VERSION]);
+  });
 });
+
+function goConstants(protocol: number, abi: number): string {
+  return `package tarve\n\nconst (\n\tProtocolVersion  = ${protocol}\n\tNativeABIVersion = ${abi}\n)\n`;
+}

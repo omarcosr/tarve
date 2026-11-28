@@ -1,51 +1,65 @@
 // `async: true` plugin symbols: the call runs on a native worker thread and the JavaScript thread
 // gets a Promise, the same way on Bun, Node.js, txiki.js and Android's QuickJS. Tarve's library
-// reads the frame at once (tarve_ffi_call_async, native/src/bridge/entry_points.rs), runs the call on
-// the library's own worker thread (its async calls run in order, one at a time) and posts the result
-// to a threadsafe callback (native/src/threadsafe.rs), which wakes this thread.
+// opens the plugin library once more for a queue (tarve_ffi_queue_open, native/src/bridge/entry_points.rs:
+// the same loaded copy, one more reference, released on close), reads each call's frame at once
+// (tarve_ffi_call_async), runs the call on the queue's worker thread (its async calls run in order,
+// one at a time) and posts the result to a threadsafe callback (native/src/threadsafe.rs), which
+// wakes this thread.
 import { threadsafeNative, threadsafeRecordCallback, type ThreadsafeCallback } from "../threadsafe";
-import { callFrame } from "./pointer";
+import { callFrame, type FrameInvoke } from "./pointer";
 import { registerAsyncCalls, type FfiSymbol } from "./ffi";
 
 interface Pending {
   /** The buffers the call reads or writes: kept reachable until it ends. */
   readonly keep: readonly ArrayBufferView[];
-  readonly settle: (bits: bigint) => void;
+  readonly settle: (status: bigint, bits: bigint) => void;
 }
 
 const pending = new Map<number, Pending>();
 let nextCall = 1;
-let nextQueue = 1;
 let completion: ThreadsafeCallback | undefined;
 
 function completions(): ThreadsafeCallback {
-  completion ??= threadsafeRecordCallback(([id, , bits]) => {
+  completion ??= threadsafeRecordCallback(([id, status, bits]) => {
     const call = pending.get(Number(id));
     if (!call) return;
     pending.delete(Number(id));
-    call.settle(bits!);
-    // An open callback keeps the process alive: close it once nothing is in flight.
-    if (!pending.size) setTimeout(() => {
-      if (pending.size || !completion) return;
-      completion.close();
-      completion = undefined;
-    }, 0);
+    call.settle(BigInt.asIntN(64, status!), bits!);
+    releaseWhenIdle();
   });
   return completion;
+}
+
+/** Whether the completion callback is open (it keeps the process alive while it is). */
+export function asyncCallbackOpen(): boolean {
+  return completion !== undefined;
+}
+
+/** An open callback keeps the process alive: close it once nothing is in flight. */
+function releaseWhenIdle(): void {
+  if (pending.size) return;
+  setTimeout(() => {
+    if (pending.size || !completion) return;
+    completion.close();
+    completion = undefined;
+  }, 0);
 }
 
 const cString = (text: string) => new TextEncoder().encode(`${text}\0`);
 
 /** One library's async calls: its worker queue, and the close that waits for calls in flight. */
 export interface AsyncQueue {
-  bind(path: string, name: string, symbol: FfiSymbol, owner: string): (...args: unknown[]) => Promise<unknown>;
+  bind(name: string, symbol: FfiSymbol): (...args: unknown[]) => Promise<unknown>;
   /** Runs `closeLibrary` (and ends the worker) once no call is in flight; new calls reject from now on. */
   close(closeLibrary: () => void): void;
 }
 
-export function asyncQueue(): AsyncQueue {
+/** Opens a queue for the library at `path` (already open with the runtime's FFI). */
+export function asyncQueue(path: string, owner: string): AsyncQueue {
   const native = threadsafeNative();
-  const queue = nextQueue++;
+  // Native ids are process-wide: two copies of this module (two bundles, a Worker) never share a queue.
+  const queue = native.tarve_ffi_queue_open(cString(path));
+  if (queue === 0) throw new Error(`${owner}: could not load native library ${path} for async calls`);
   let inFlight = 0;
   let closing: (() => void) | undefined;
   const finish = () => {
@@ -54,29 +68,55 @@ export function asyncQueue(): AsyncQueue {
     closing();
   };
   return {
-    bind(path, name, symbol, owner) {
+    bind(name, symbol) {
       const label = `${owner}: ${name}`;
-      const address = BigInt(native.tarve_ffi_symbol(cString(path), cString(name)));
+      const address = BigInt(native.tarve_ffi_queue_symbol(queue, cString(name)));
       if (address === 0n) throw new Error(`${label}: symbol not found in ${path}`);
-      const call = callFrame(address, symbol, label, native.tarve_ffi_check);
-      return (...values) => {
-        if (closing) return Promise.reject(new Error(`${label}: the library is closed`));
-        let passed: ArrayBufferView[];
-        try { passed = call.write(values); } catch (error) { return Promise.reject(error); }
+      // The call being queued: `queued` registers it once its buffers are known.
+      let current: { id: number; settle: Pending["settle"] } | undefined;
+      const queued: FrameInvoke = (frame, buffer0, buffer1, buffer2, buffer3) => {
+        const keep = [buffer0, buffer1, buffer2, buffer3];
         // V8 keeps small typed arrays inside its heap, where a collection may move them: reading
         // `.buffer` moves the bytes to a fixed backing store first (a no-op elsewhere).
-        for (const buffer of passed) void buffer.buffer;
+        for (const buffer of keep) void buffer.buffer;
+        pending.set(current!.id, { keep, settle: current!.settle });
+        inFlight++;
+        return native.tarve_ffi_call_async(frame, buffer0, buffer1, buffer2, buffer3);
+      };
+      const { view, trailer, call, read } = callFrame(address, symbol, label, native.tarve_ffi_check, queued, true);
+      view.setUint32(trailer, queue, true);
+      const result = new DataView(new ArrayBuffer(8));
+      return (...values) => {
+        if (closing) return Promise.reject(new Error(`${label}: the library is closed`));
         const id = nextCall++;
         if (nextCall > 0xffffffff) nextCall = 1;
         return new Promise((resolve, reject) => {
           const callback = completions();
-          pending.set(id, { keep: passed, settle: bits => { inFlight--; resolve(call.read(bits)); finish(); } });
-          inFlight++;
-          const status = native.tarve_ffi_call_async(call.frame, passed[0]!, passed[1]!, passed[2]!, passed[3]!, queue, callback.pointer, id);
+          view.setUint32(trailer + 4, id, true);
+          view.setBigUint64(trailer + 8, callback.pointer, true);
+          const settle = (status: bigint, bits: bigint) => {
+            inFlight--;
+            if (status === 0n) {
+              result.setBigUint64(0, bits, true);
+              resolve(read(result, 0));
+            } else reject(new Error(`${label}: the call failed on its worker thread (status ${status})`));
+            finish();
+          };
+          current = { id, settle };
+          let status: number;
+          try {
+            status = call(...values) as number;
+          } catch (error) {
+            reject(error);
+            releaseWhenIdle();
+            return;
+          }
           if (status !== 0) {
             pending.delete(id);
             inFlight--;
             reject(new Error(`${label}: tarve_ffi_call_async refused the call (status ${status})`));
+            releaseWhenIdle();
+            finish();
           }
         });
       };

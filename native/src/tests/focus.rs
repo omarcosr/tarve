@@ -138,6 +138,84 @@ fn a_focus_target_takes_focus_from_a_press_and_tab_without_clicking() {
 }
 
 #[test]
+fn a_focusable_surface_inside_a_focusable_pressable_takes_focus_and_the_pressable_clicks() {
+    let mut surface = node("terminal", "surface", json!({"width":200,"height":60}), vec![]);
+    surface.focus_target = true;
+    let pane = node(
+        "pane",
+        "pressable",
+        json!({"width":200,"height":60}),
+        vec![surface],
+    );
+    let mut tree = focused_tree(vec![field(), pane]);
+    let events = press(&mut tree, "terminal");
+    assert!(events.contains(&json!({"type":"blur", "id":"field"})));
+    assert!(events.contains(&json!({"type":"click", "id":"pane"})));
+    assert_eq!(tree.focused.as_deref(), Some("terminal"));
+}
+
+#[test]
+fn keep_focus_on_a_focusable_control_leaves_focus_where_it_is() {
+    let mut bold = node("bold", "pressable", json!({"width":200,"height":30}), vec![]);
+    bold.keep_focus = true;
+    let mut tree = focused_tree(vec![field(), bold]);
+    let events = press(&mut tree, "bold");
+    assert!(events.contains(&json!({"type":"click", "id":"bold"})));
+    assert_eq!(tree.focused.as_deref(), Some("field"));
+}
+
+#[test]
+fn a_decoration_painted_over_the_pressed_node_does_not_skip_its_keep_focus() {
+    let mut toolbar = plain_button("bold", vec![]);
+    toolbar.keep_focus = true;
+    // Above the toolbar in paint order, outside it: what is under the pointer, not what is pressed.
+    let shine = node(
+        "shine",
+        "view",
+        json!({"position":"absolute","top":30,"left":0,"width":200,"height":30}),
+        vec![],
+    );
+    let mut tree = focused_tree(vec![field(), toolbar, shine]);
+    tree.compute(400.0, 400.0).unwrap();
+    assert_eq!(tree.entries["shine"].rect, tree.entries["bold"].rect);
+    let events = press(&mut tree, "bold");
+    assert!(events.contains(&json!({"type":"click", "id":"bold"})));
+    assert_eq!(tree.focused.as_deref(), Some("field"));
+}
+
+#[test]
+fn a_press_on_a_modal_panel_clears_focus_without_refocusing_its_first_control() {
+    let fields = |second_value: &str| {
+        let mut first = node("first", "input", json!({"width":200,"height":30}), vec![]);
+        first.value = Some(String::new());
+        let mut second = node("second", "input", json!({"width":200,"height":30}), vec![]);
+        second.value = Some(second_value.into());
+        let panel = node("panel", "view", json!({"width":200,"height":60}), vec![]);
+        let mut dialog = node(
+            "dialog",
+            "column",
+            json!({"width":300,"height":200}),
+            vec![first, second, panel],
+        );
+        dialog.modal = true;
+        root(vec![dialog])
+    };
+    let mut tree = Tree::new(root(vec![]));
+    tree.update(fields(""));
+    tree.compute(400.0, 400.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("first"), "an opening modal focuses its first control");
+    tree.focus("second");
+    press(&mut tree, "panel");
+    assert_eq!(tree.focused, None);
+    tree.update(fields("x"));
+    assert_eq!(tree.focused, None, "a patch does not refocus the first control");
+    tree.focus("second");
+    tree.release_focus();
+    tree.update(fields("y"));
+    assert_eq!(tree.focused, None, "nor after app.blur()");
+}
+
+#[test]
 fn escape_names_the_focused_node_and_fields_report_keys() {
     let mut reporting = field();
     reporting.report_keys = true;

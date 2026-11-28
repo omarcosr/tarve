@@ -724,7 +724,10 @@ export function compileTree(
     if (p.onPointerMove || p.onPointerLeave) node.reportPointer = true;
     // `focusable` on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
     // the app, and Enter/Space are no clicks.
-    if (p.focusable === true && FOCUS_TARGET_KINDS.has(nativeType)) node.focusTarget = true;
+    if (p.focusable === true && FOCUS_TARGET_KINDS.has(nativeType)) {
+      node.focusTarget = true;
+      if (p.autoFocus === true && !p.disabled) autoFocus.push(id);
+    }
     if (p.onKeyDown && (nativeType === "input" || nativeType === "textarea" || node.focusTarget)) node.reportKeys = true;
     if (p.keepFocus === true) node.keepFocus = true;
     if (p.showLineNumbers !== undefined) node.showLineNumbers = p.showLineNumbers;

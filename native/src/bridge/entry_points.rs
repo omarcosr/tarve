@@ -647,13 +647,65 @@ fn ffi_result_bits(kind: crate::foreign_call::Kind, raw: u64) -> u64 {
     }
 }
 
-/// `tarve_ffi_call` on a native thread (`async` plugin symbols, packages/core/src/plugins/async-call.ts):
-/// the frame and buffers are read now, the call runs on the worker thread of `queue` (one per
-/// library: its calls run in order, one at a time), and its end is posted to the threadsafe
-/// callback at `callback` as a record whose arguments are `call_id`, the status (0, or -3 for a
-/// null address) and the result slot's bits. Every buffer must stay valid until then: the caller
-/// keeps it alive. Returns 0 once queued, a negative status as tarve_ffi_check does, or -4 when
-/// `callback` is no open threadsafe callback.
+/// Async call statuses, returned by tarve_ffi_call_async or posted with a call's result.
+#[cfg(not(target_arch = "wasm32"))]
+mod async_status {
+    /// The completion callback is no open threadsafe callback.
+    pub(super) const NO_CALLBACK: i32 = -4;
+    /// The queue is not open (never opened, or closed).
+    pub(super) const NO_QUEUE: i32 = -5;
+    /// The queue's worker thread could not be started.
+    pub(super) const NO_WORKER: i32 = -6;
+    /// Posted: the call panicked on the worker thread (its result is meaningless).
+    pub(super) const PANICKED: i32 = -7;
+}
+
+/// Loads the library at `path` (NUL-terminated UTF-8) for async calls: a queue, one per library
+/// and process-wide unique, whose worker thread runs its calls in order, one at a time, and which
+/// keeps the library loaded until tarve_ffi_queue_close. 0 when the library does not load.
+///
+/// # Safety
+/// `path` is null or a NUL-terminated string.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_ffi_queue_open(path: *const u8) -> u32 {
+    if path.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller passes a NUL-terminated string.
+    let path = unsafe { std::ffi::CStr::from_ptr(path.cast()) };
+    crate::foreign_call::open_queue(path).unwrap_or(0)
+}
+
+/// The address of `symbol` (NUL-terminated) in the library of `queue`: 0 when either is missing.
+///
+/// # Safety
+/// `symbol` is null or a NUL-terminated string.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_ffi_queue_symbol(queue: u32, symbol: *const u8) -> u64 {
+    if symbol.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller passes a NUL-terminated string.
+    let symbol = unsafe { std::ffi::CStr::from_ptr(symbol.cast()) };
+    crate::foreign_call::queue_symbol(queue, symbol).unwrap_or(0) as u64
+}
+
+/// Bytes after a frame's argument kinds that tarve_ffi_call_async reads: the queue (u32), the
+/// call id (u32) and the threadsafe callback's address (u64).
+#[cfg(not(target_arch = "wasm32"))]
+const FFI_ASYNC_TRAILER: usize = 16;
+
+/// `tarve_ffi_call` on a native thread (`async` plugin symbols, packages/core/src/plugins/async-call.ts).
+/// The frame carries FFI_ASYNC_TRAILER more bytes after its argument kinds: the queue, a call id
+/// and the threadsafe callback to post the end to (kept out of the arguments so that every
+/// runtime's FFI can call this with five, as tarve_ffi_call). The frame and buffers are read now,
+/// the call runs on the queue's worker thread after the calls queued before it, and its end is
+/// posted to the callback as a record whose arguments are the call id, the status (0, or -7 when
+/// the call panicked) and the result slot's bits. Every buffer must stay valid until then: the
+/// caller keeps it alive. Returns 0 once queued, a negative status as tarve_ffi_check does (-3 for
+/// a null address), or one of async_status's.
 ///
 /// # Safety
 /// As tarve_ffi_call, for the length of the call on the worker thread.
@@ -665,54 +717,51 @@ pub unsafe extern "C" fn tarve_ffi_call_async(
     buffer1: *mut u8,
     buffer2: *mut u8,
     buffer3: *mut u8,
-    queue: u32,
-    callback: u64,
-    call_id: u32,
 ) -> i32 {
-    let Some(slot) = crate::threadsafe::slot_of(callback) else {
-        return -4;
-    };
     let (address, signature, raw) =
         match unsafe { ffi_arguments(frame, [buffer0, buffer1, buffer2, buffer3]) } {
             Ok(found) => found,
             Err(status) => return status,
         };
-    crate::foreign_call::run_queued(
-        queue,
-        Box::new(move || {
+    // SAFETY: ffi_arguments read a well-formed frame; its trailer follows the n argument kinds.
+    let trailer = unsafe {
+        std::slice::from_raw_parts(frame.add(FFI_HEADER + 9 * signature.args.len()), FFI_ASYNC_TRAILER)
+    };
+    let queue = u32::from_le_bytes(trailer[0..4].try_into().expect("4 bytes"));
+    let call_id = u32::from_le_bytes(trailer[4..8].try_into().expect("4 bytes"));
+    let callback = u64::from_le_bytes(trailer[8..16].try_into().expect("8 bytes"));
+    let Some(slot) = crate::threadsafe::slot_of(callback) else {
+        return async_status::NO_CALLBACK;
+    };
+    let job = Box::new(move || {
+        let returns = signature.returns;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: as tarve_ffi_call; the JavaScript caller keeps the buffers alive.
-            let result = unsafe { crate::foreign_call::call(address, &signature, &raw) };
-            let bits = ffi_result_bits(signature.returns, result);
-            crate::threadsafe::post(slot, [u64::from(call_id), 0, bits, 0, 0, 0], &[]);
-        }),
-    );
-    ffi_status::OK
+            unsafe { crate::foreign_call::call(address, &signature, &raw) }
+        }));
+        let (status, bits) = match outcome {
+            Ok(result) => (ffi_status::OK, ffi_result_bits(returns, result)),
+            Err(_) => (async_status::PANICKED, 0),
+        };
+        crate::threadsafe::post_reply(slot, [u64::from(call_id), status as u64, bits, 0, 0, 0]);
+    });
+    match crate::foreign_call::run_queued(queue, job) {
+        Ok(()) => ffi_status::OK,
+        Err(crate::foreign_call::QueueError::Closed) => async_status::NO_QUEUE,
+        Err(crate::foreign_call::QueueError::NoWorker) => async_status::NO_WORKER,
+    }
 }
 
-/// Ends the worker thread of `queue` once the calls queued on it have run. 0.
+/// Closes `queue`: its worker thread runs what is queued and ends, then the queue's reference to
+/// its library is released. 0, or -5 when it was not open.
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn tarve_ffi_queue_close(queue: u32) -> i32 {
-    crate::foreign_call::close_queue(queue);
-    0
-}
-
-/// The address of `symbol` (NUL-terminated) in the library at `path` (NUL-terminated UTF-8),
-/// loading it if needed (it stays loaded): 0 when either is missing. Async plugin symbols call by it.
-#[cfg(not(target_arch = "wasm32"))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tarve_ffi_symbol(path: *const u8, symbol: *const u8) -> u64 {
-    if path.is_null() || symbol.is_null() {
-        return 0;
+    if crate::foreign_call::close_queue(queue) {
+        ffi_status::OK
+    } else {
+        async_status::NO_QUEUE
     }
-    // SAFETY: the caller passes NUL-terminated strings for this call.
-    let (path, symbol) = unsafe {
-        (
-            std::ffi::CStr::from_ptr(path.cast()),
-            std::ffi::CStr::from_ptr(symbol.cast()),
-        )
-    };
-    crate::foreign_call::symbol_address(path, symbol).unwrap_or(0) as u64
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -879,18 +928,25 @@ mod ffi_tests {
         const U8: u8 = 3;
         let _turn = crate::threadsafe::test_turn();
         let callback = crate::threadsafe::create(8101, 0, u32::MAX, 0).unwrap();
+        let queue = unsafe { tarve_ffi_queue_open(C_LIBRARY.as_ptr().cast()) };
+        assert_ne!(queue, 0);
         let mut first = vec![0_u8; 4];
         let mut second = vec![0_u8; 2];
         let null = std::ptr::null_mut();
         let started = std::time::Instant::now();
         for (id, buffer, value) in [(1_u32, &mut first, 7_u64), (2, &mut second, 9)] {
-            let mut frame = frame(
-                slow_fill as *const () as usize,
-                U32,
-                &[(BUFFER, 0), (U32, buffer.len() as u64), (U8, value)],
+            let mut frame = async_frame(
+                frame(
+                    slow_fill as *const () as usize,
+                    U32,
+                    &[(BUFFER, 0), (U32, buffer.len() as u64), (U8, value)],
+                ),
+                queue,
+                id,
+                callback,
             );
             let status = unsafe {
-                tarve_ffi_call_async(frame.as_mut_ptr(), buffer.as_mut_ptr(), null, null, null, 77, callback, id)
+                tarve_ffi_call_async(frame.as_mut_ptr(), buffer.as_mut_ptr(), null, null, null)
             };
             assert_eq!(status, ffi_status::OK);
         }
@@ -917,21 +973,83 @@ mod ffi_tests {
             "in call order, with the result slot's bits"
         );
         assert_eq!((first, second), (vec![7; 4], vec![9; 2]));
+        let negative = negative as *const () as usize;
         assert_eq!(
-            unsafe { tarve_ffi_call_async(frame(0, I64, &[]).as_mut_ptr(), null, null, null, null, 77, 1, 3) },
-            -4,
+            unsafe { tarve_ffi_call_async(async_frame(frame(negative, I64, &[]), queue, 3, 1).as_mut_ptr(), null, null, null, null) },
+            async_status::NO_CALLBACK,
             "no threadsafe callback there"
         );
-        assert_eq!(tarve_ffi_queue_close(77), 0);
+        assert_eq!(
+            unsafe { tarve_ffi_call_async(async_frame(frame(0, I64, &[]), queue, 3, callback).as_mut_ptr(), null, null, null, null) },
+            ffi_status::NULL_FUNCTION
+        );
+        assert_eq!(tarve_ffi_queue_close(queue), ffi_status::OK);
+        assert_eq!(
+            unsafe { tarve_ffi_call_async(async_frame(frame(negative, I64, &[]), queue, 4, callback).as_mut_ptr(), null, null, null, null) },
+            async_status::NO_QUEUE,
+            "a closed queue takes no calls"
+        );
+        assert_eq!(tarve_ffi_queue_close(queue), async_status::NO_QUEUE);
         crate::threadsafe::close(callback);
     }
 
+    /// A C library every test host has.
+    const C_LIBRARY: &std::ffi::CStr = if cfg!(windows) {
+        c"kernel32.dll"
+    } else if cfg!(target_os = "macos") {
+        c"libSystem.B.dylib"
+    } else if cfg!(target_os = "android") {
+        c"libc.so"
+    } else {
+        c"libc.so.6"
+    };
+
+    /// An async frame: `frame` with the queue, call id and callback after its kinds.
+    fn async_frame(mut frame: Vec<u8>, queue: u32, id: u32, callback: u64) -> Vec<u8> {
+        frame.extend_from_slice(&queue.to_le_bytes());
+        frame.extend_from_slice(&id.to_le_bytes());
+        frame.extend_from_slice(&callback.to_le_bytes());
+        frame
+    }
+
     #[test]
-    fn symbols_resolve_by_library_path() {
-        let path = if cfg!(windows) { c"kernel32.dll" } else { c"libc.so.6" };
+    fn queues_are_unique_per_open_and_resolve_symbols_in_their_library() {
+        let first = unsafe { tarve_ffi_queue_open(C_LIBRARY.as_ptr().cast()) };
+        let second = unsafe { tarve_ffi_queue_open(C_LIBRARY.as_ptr().cast()) };
+        assert!(first != 0 && second != 0 && first != second, "one queue per open");
         let name = if cfg!(windows) { c"GetTickCount" } else { c"strlen" };
-        assert_ne!(unsafe { tarve_ffi_symbol(path.as_ptr().cast(), name.as_ptr().cast()) }, 0);
-        assert_eq!(unsafe { tarve_ffi_symbol(path.as_ptr().cast(), c"no_such_symbol_here".as_ptr().cast()) }, 0);
+        assert_ne!(unsafe { tarve_ffi_queue_symbol(first, name.as_ptr().cast()) }, 0);
+        assert_eq!(unsafe { tarve_ffi_queue_symbol(first, c"no_such_symbol_here".as_ptr().cast()) }, 0);
+        assert_eq!(unsafe { tarve_ffi_queue_open(c"no_such_library_here".as_ptr().cast()) }, 0);
+        assert_eq!(tarve_ffi_queue_close(first), ffi_status::OK);
+        assert_eq!(unsafe { tarve_ffi_queue_symbol(first, name.as_ptr().cast()) }, 0, "closed");
+        assert_ne!(unsafe { tarve_ffi_queue_symbol(second, name.as_ptr().cast()) }, 0, "the other stays open");
+        assert_eq!(tarve_ffi_queue_close(second), ffi_status::OK);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_a_queue_unloads_its_library_once_its_worker_ends() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let _turn = crate::threadsafe::test_turn();
+        let wide: Vec<u16> = "hid.dll\0".encode_utf16().collect();
+        let loaded = || !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null();
+        assert!(!loaded(), "the test process does not load hid.dll itself");
+        let callback = crate::threadsafe::create(8102, 0, u32::MAX, 0).unwrap();
+        let queue = unsafe { tarve_ffi_queue_open(c"hid.dll".as_ptr().cast()) };
+        assert!(queue != 0 && loaded());
+        let null = std::ptr::null_mut();
+        let mut call = async_frame(frame(negative as *const () as usize, I64, &[]), queue, 1, callback);
+        assert_eq!(unsafe { tarve_ffi_call_async(call.as_mut_ptr(), null, null, null, null) }, ffi_status::OK);
+        assert_eq!(tarve_ffi_queue_close(queue), ffi_status::OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while loaded() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!loaded(), "released after the worker ran its last call");
+        crate::threadsafe::close(callback);
+        let mut out = vec![0_u8; 4096];
+        while crate::threadsafe::poll(&mut out).unwrap() != 0 {}
     }
 }
 

@@ -52,7 +52,8 @@ const MAX_COPY = 64 * 1024;
 const RECORD_HEADER = 8 + THREADSAFE_MAX_ARGS * 8;
 const NO_COPY = 0xffffffff;
 
-const SYMBOLS = {
+/** Tarve's library entry points this module and its users bind (the Android prelude test reads them). */
+export const SYMBOLS = {
   tarve_threadsafe_pipe_name: { args: ["buffer", "u32"], returns: "i32" },
   tarve_threadsafe_callback: { args: ["u32", "u64", "u32", "u32"], returns: "u64" },
   tarve_threadsafe_callback_args: { args: ["u32", "u64", "buffer", "u32"], returns: "u64" },
@@ -65,9 +66,10 @@ const SYMBOLS = {
   tarve_last_error: { args: ["buffer", "u32"], returns: "i32" },
   // Async plugin symbols (./plugins/async-call.ts) post their results to a callback of this instance.
   tarve_ffi_check: { args: ["buffer"], returns: "i32" },
-  tarve_ffi_call_async: { args: ["buffer", "buffer", "buffer", "buffer", "buffer", "u32", "u64", "u32"], returns: "i32" },
+  tarve_ffi_call_async: { args: ["buffer", "buffer", "buffer", "buffer", "buffer"], returns: "i32" },
+  tarve_ffi_queue_open: { args: ["buffer"], returns: "u32" },
+  tarve_ffi_queue_symbol: { args: ["u32", "buffer"], returns: "u64" },
   tarve_ffi_queue_close: { args: ["u32"], returns: "i32" },
-  tarve_ffi_symbol: { args: ["buffer", "buffer"], returns: "u64" },
   // messageWindow (./message-window.ts) queues into this library's callbacks: it must bind the same
   // instance (a Node.js single executable app loads each dlopen of its embedded library anew).
   tarve_message_window_open: { args: ["buffer", "u32", "u64"], returns: "u64" },

@@ -1835,6 +1835,8 @@ pub struct Tree {
     ime: Option<ImeComposition>,
     ime_blocked: Option<ImeBlock>,
     modal_focus_returns: Vec<(String, Option<String>)>,
+    /// The active modal the last pruning saw: one newly open takes first focus once.
+    pruned_modal: Option<String>,
     pub layouts: u64,
     /// The window size of the last full layout; a layout within boundaries keeps it.
     laid_out_size: Option<(f32, f32)>,
@@ -2146,6 +2148,7 @@ impl Tree {
             ime: None,
             ime_blocked: None,
             modal_focus_returns: Vec::new(),
+            pruned_modal: None,
             layouts: 0,
             laid_out_size: None,
             paint_changed: HashSet::default(),
@@ -6866,6 +6869,11 @@ impl Tree {
         if !keep_hovered {
             self.hovered = None;
         }
+        // A modal's first control takes focus when the modal opens or the focused node is gone,
+        // not when focus was cleared on purpose inside it (a press on the panel, `app.blur()`).
+        let modal_opened = modal != self.pruned_modal;
+        self.pruned_modal = modal.clone();
+        let lost = self.focused.is_some();
         if !keep_focused {
             // Moving focus into a modal keeps the input modality: a mouse-opened
             // dialog must not paint a keyboard ring on its first control.
@@ -6877,6 +6885,7 @@ impl Tree {
             self.selection_anchor = None;
             self.text_dragging = false;
             if modal.is_some()
+                && (lost || modal_opened)
                 && let Some(id) = self.focus_order().into_iter().next()
             {
                 let _ = self.focus_with_visibility(&id, keyboard);
@@ -7414,24 +7423,27 @@ impl Tree {
         self.sync_virtual_focus();
         blurred
     }
-    /// Where a press that reaches no node able to take focus sends keyboard focus, as a DOM
-    /// `mousedown` does: to the nearest node around the pressed point that takes it, else nowhere.
+    /// Where a press (on anything but a text field) sends keyboard focus, as a DOM `mousedown`
+    /// does: walking up from the deepest pressed node, the first that takes focus, else nowhere.
     /// A drag region (a title bar) or a `keepFocus` node on the way leaves it where it is.
+    /// The walk starts inside the pressed node: a decorative node painted above it but outside
+    /// it is not what was pressed.
     fn press_focus(&self, hovered: Option<&str>) -> PressFocus {
         let modal = self.active_modal();
-        let mut current = self
-            .hover_path()
-            .pop()
-            .or_else(|| hovered.map(str::to_string));
+        let path = self.hover_path();
+        let mut current = match hovered {
+            Some(hovered) if !path.iter().any(|id| id == hovered) => Some(hovered.to_string()),
+            _ => path.last().cloned(),
+        };
         while let Some(id) = current {
             let Some(entry) = self.entries.get(&id) else {
                 break;
             };
-            if self.takes_focus_in(&id, modal) {
-                return PressFocus::Focus(id);
-            }
             if entry.node.keep_focus || entry.node.drag_region {
                 return PressFocus::Keep;
+            }
+            if self.takes_focus_in(&id, modal) {
+                return PressFocus::Focus(id);
             }
             current = entry.parent.clone();
         }
@@ -7504,15 +7516,11 @@ impl Tree {
             .hovered
             .as_deref()
             .is_some_and(|id| matches!(self.entries[id].node.kind.as_str(), "input" | "textarea"));
-        if let Some(id) = self
-            .hovered
-            .clone()
-            .filter(|id| hovered_field || self.takes_focus(id))
-        {
+        if let Some(id) = self.hovered.clone().filter(|_| hovered_field) {
             if let Some(blurred) = self.focus_with_visibility(&id, false) {
                 events.push(json!({"type":"blur", "id":blurred}));
             }
-            if hovered_field {
+            {
                 if self.ime_target() == Some(id.as_str()) {
                     self.ime_cancel();
                 }
@@ -7538,12 +7546,11 @@ impl Tree {
                         }
                     }
                 }
-            } else {
-                self.text_dragging = false;
             }
         } else {
-            // Nothing here takes focus itself: as in the DOM, it moves to the nearest ancestor
-            // that does, or leaves (typing no longer reaches a field the user pressed away from).
+            // As in the DOM, focus moves to the deepest pressed node that takes it (a focusable
+            // surface inside a Pressable, else the Pressable), or leaves (typing no longer reaches
+            // a field the user pressed away from).
             self.text_dragging = false;
             let blurred = match self.press_focus(self.hovered.as_deref()) {
                 PressFocus::Focus(id) => self.focus_with_visibility(&id, false),

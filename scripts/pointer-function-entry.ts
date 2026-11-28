@@ -71,7 +71,7 @@ check("unsupported is typed", () => {
 });
 
 // `async: true` library symbols: same call path, run on a native worker thread.
-const crt = openPluginLibrary(process.platform === "win32" ? "ucrtbase.dll" : "libc.so.6", {
+const crt = openPluginLibrary(process.platform === "win32" ? "ucrtbase.dll" : process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
   memset: { args: ["buffer", "i32", "u64"], returns: "ptr", async: true },
   strlen: { args: ["buffer"], returns: "u64", async: true },
 });

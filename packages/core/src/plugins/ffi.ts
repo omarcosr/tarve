@@ -10,8 +10,8 @@ import type { AsyncQueue } from "./async-call";
  * `async` symbols' queue maker, registered by ./async-call.ts (imported by @tarve/core's entry): this
  * module stays free of the threadsafe-callback and bridge modules it needs.
  */
-let asyncQueue: (() => AsyncQueue) | undefined;
-export function registerAsyncCalls(create: () => AsyncQueue): void {
+let asyncQueue: ((path: string, owner: string) => AsyncQueue) | undefined;
+export function registerAsyncCalls(create: (path: string, owner: string) => AsyncQueue): void {
   asyncQueue = create;
 }
 
@@ -67,10 +67,14 @@ export type ArgValues<A extends readonly FfiType[]> = { -readonly [K in keyof A]
 
 /** The JavaScript functions a symbol declaration gives. */
 export type FfiFunctions<S extends FfiSymbols> = {
-  readonly [K in keyof S]: S[K] extends { readonly async: true }
-    ? (...args: ArgValues<S[K]["args"]>) => Promise<AsyncReturnValue<S[K]["returns"]>>
-    : (...args: ArgValues<S[K]["args"]>) => ReturnValue<S[K]["returns"]>;
+  readonly [K in keyof S]: S[K] extends { readonly async: true } ? AsyncFunction<S[K]>
+    : S[K] extends { readonly async: false } ? SyncFunction<S[K]>
+    // `async` known only at run time (a `boolean`): either.
+    : S[K] extends { readonly async: boolean } ? AsyncFunction<S[K]> | SyncFunction<S[K]>
+    : SyncFunction<S[K]>;
 };
+type AsyncFunction<S extends FfiSymbol> = (...args: ArgValues<S["args"]>) => Promise<AsyncReturnValue<S["returns"]>>;
+type SyncFunction<S extends FfiSymbol> = (...args: ArgValues<S["args"]>) => ReturnValue<S["returns"]>;
 
 export interface PluginLibrary<S extends FfiSymbols> {
   /** Absolute path of the opened library. */
@@ -131,11 +135,12 @@ export function openPluginLibrary<const S extends FfiSymbols>(path: string, symb
       if (asyncNames.length) {
         try {
           if (!asyncQueue) throw new Error(`${owner}: async symbols need @tarve/core's entry module (plugins/async-call.ts) loaded`);
-          const created = asyncQueue();
+          const created = asyncQueue(path, owner);
           queue = created;
-          bound = { ...library.symbols, ...Object.fromEntries(asyncNames.map(name => [name, created.bind(path, name, symbols[name]!, owner)])) };
+          bound = { ...library.symbols, ...Object.fromEntries(asyncNames.map(name => [name, created.bind(name, symbols[name]!)])) };
         } catch (error) {
-          library.close();
+          if (queue) queue.close(() => library.close());
+          else library.close();
           throw error;
         }
       }

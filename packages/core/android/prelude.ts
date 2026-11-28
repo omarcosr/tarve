@@ -10,6 +10,7 @@ import { installIntl } from "../txiki/intl";
 import { Buffer } from "../txiki/shims/buffer";
 import { host } from "./host";
 import { WAKE_PIPE, wakeSockets } from "./shims/net";
+import { androidFfi } from "./ffi";
 
 const globals = globalThis as Record<string, any>;
 
@@ -67,14 +68,7 @@ const symbols = {
   tarve_ffi_check: (frame: Uint8Array) => own().tarve_ffi_check(frame),
   tarve_ffi_call: (frame: Uint8Array, ...buffers: ArrayBufferView[]) => own().tarve_ffi_call(frame, ...buffers),
 };
-// Tarve's own library is the runtime the activity loaded: its symbols are the host calls above.
-// Any other library (a plugin's ctx.loadLibrary) goes through the host's FFI.
-globals.__tarveTxikiFfi = {
-  dlopen(path: string, definitions: Parameters<typeof host.dlopen>[1]) {
-    if (path.replace(/^.*[\\/]/, "") === globals.__tarveNativePath) return { symbols, close() {} };
-    return host.dlopen(path, definitions);
-  },
-};
+globals.__tarveTxikiFfi = androidFfi(host, globals.__tarveNativePath, symbols);
 // The loop calls this when the runtime queues events: the bridge's wake socket fires.
 globals.__tarveWake = () => {
   for (const socket of [...wakeSockets]) socket.wake();

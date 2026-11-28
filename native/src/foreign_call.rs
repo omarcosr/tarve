@@ -185,82 +185,175 @@ pub(crate) unsafe fn call(address: usize, signature: &Signature, raw: &[u64]) ->
     unsafe { abi::call(address, signature, raw) }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
-
-/// The worker thread of each queue (one per plugin library with async symbols).
-fn queues() -> &'static std::sync::Mutex<std::collections::HashMap<u32, std::sync::mpsc::Sender<Job>>> {
-    static QUEUES: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<u32, std::sync::mpsc::Sender<Job>>>,
-    > = std::sync::OnceLock::new();
-    QUEUES.get_or_init(Default::default)
-}
-
-/// Runs `job` on the worker thread of `queue`, after the jobs queued before it (started on first use).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn run_queued(queue: u32, job: Job) {
-    let mut queues = queues().lock().unwrap_or_else(|p| p.into_inner());
-    let sender = queues.entry(queue).or_insert_with(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name(format!("tarve-ffi-{queue}"))
-            .spawn(move || {
-                for job in receiver {
-                    job();
-                }
-            })
-            .expect("spawn the FFI worker thread");
-        sender
-    });
-    // The worker only stops once its sender is dropped (close_queue), so this cannot fail.
-    let _ = sender.send(job);
-}
+pub(crate) use queue::{close_queue, open_queue, queue_symbol, run_queued, QueueError};
 
-/// Lets the worker of `queue` finish what is queued and end.
+/// Async plugin calls (bridge::entry_points::tarve_ffi_call_async): one queue per plugin library
+/// with async symbols, holding that library loaded and running its calls on one worker thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn close_queue(queue: u32) {
-    queues()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&queue);
-}
+mod queue {
+    use std::collections::HashMap;
+    use std::ffi::CStr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-/// The address of `symbol` in the library at `path`, loading it if needed (never unloaded).
-#[cfg(target_os = "windows")]
-pub(crate) fn symbol_address(path: &std::ffi::CStr, symbol: &std::ffi::CStr) -> Option<usize> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    let wide: Vec<u16> = path
-        .to_str()
-        .ok()?
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: NUL-terminated strings; a missing library or symbol is null.
-    unsafe {
-        let module = LoadLibraryW(wide.as_ptr());
-        if module.is_null() {
-            return None;
-        }
-        GetProcAddress(module, symbol.as_ptr().cast()).map(|function| function as usize)
-    }
-}
+    pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
-/// The address of `symbol` in the library at `path`, loading it if needed (never unloaded).
-#[cfg(all(unix, not(target_arch = "wasm32")))]
-pub(crate) fn symbol_address(path: &std::ffi::CStr, symbol: &std::ffi::CStr) -> Option<usize> {
-    use std::ffi::{c_char, c_int, c_void};
-    unsafe extern "C" {
-        fn dlopen(path: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    /// Why a job could not be queued.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum QueueError {
+        /// No open queue has that id.
+        Closed,
+        /// Its worker thread could not be started.
+        NoWorker,
     }
-    const RTLD_NOW: c_int = 2;
-    // SAFETY: NUL-terminated strings; a missing library or symbol is null.
-    unsafe {
-        let handle = dlopen(path.as_ptr(), RTLD_NOW);
-        if handle.is_null() {
-            return None;
+
+    /// A library loaded for a queue, unloaded once the queue is closed and its worker has ended.
+    struct Library(usize);
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            // SAFETY: the handle open_library returned, released once.
+            unsafe { free_library(self.0) };
         }
-        let address = dlsym(handle, symbol.as_ptr()) as usize;
+    }
+
+    struct Queue {
+        library: Arc<Library>,
+        worker: Option<Sender<Job>>,
+    }
+
+    fn queues() -> &'static Mutex<HashMap<u32, Queue>> {
+        static QUEUES: OnceLock<Mutex<HashMap<u32, Queue>>> = OnceLock::new();
+        QUEUES.get_or_init(Default::default)
+    }
+
+    /// Process-wide, so that two copies of the JavaScript side (two bundles, workers) never share one.
+    static NEXT_QUEUE: AtomicU32 = AtomicU32::new(1);
+
+    /// Loads the library at `path` for a new queue: its id, or None when it does not load. The
+    /// runtime's FFI has the same path open already, so this takes another reference to that copy.
+    pub(crate) fn open_queue(path: &CStr) -> Option<u32> {
+        let handle = open_library(path)?;
+        let library = Arc::new(Library(handle));
+        let mut queues = queues().lock().unwrap_or_else(|p| p.into_inner());
+        let id = loop {
+            let id = NEXT_QUEUE.fetch_add(1, Ordering::Relaxed);
+            if id != 0 && !queues.contains_key(&id) {
+                break id;
+            }
+        };
+        queues.insert(
+            id,
+            Queue {
+                library,
+                worker: None,
+            },
+        );
+        Some(id)
+    }
+
+    /// The address of `name` in the library of `queue`, or None.
+    pub(crate) fn queue_symbol(queue: u32, name: &CStr) -> Option<usize> {
+        let queues = queues().lock().unwrap_or_else(|p| p.into_inner());
+        let library = &queues.get(&queue)?.library;
+        // SAFETY: a live handle and a NUL-terminated name.
+        let address = unsafe { library_symbol(library.0, name) };
         (address != 0).then_some(address)
+    }
+
+    /// Runs `job` on the worker thread of `queue`, after the jobs queued before it (started on first use).
+    pub(crate) fn run_queued(queue: u32, job: Job) -> Result<(), QueueError> {
+        let mut queues = queues().lock().unwrap_or_else(|p| p.into_inner());
+        let entry = queues.get_mut(&queue).ok_or(QueueError::Closed)?;
+        if entry.worker.is_none() {
+            let (sender, receiver) = channel::<Job>();
+            // The worker keeps the library loaded until its last job has run.
+            let library = Arc::clone(&entry.library);
+            std::thread::Builder::new()
+                .name(format!("tarve-ffi-{queue}"))
+                .spawn(move || {
+                    let _library = library;
+                    for job in receiver {
+                        job();
+                    }
+                })
+                .map_err(|_| QueueError::NoWorker)?;
+            entry.worker = Some(sender);
+        }
+        let sent = entry.worker.as_ref().is_some_and(|worker| worker.send(job).is_ok());
+        if !sent {
+            // Its worker is gone: the next call starts another.
+            entry.worker = None;
+            return Err(QueueError::NoWorker);
+        }
+        Ok(())
+    }
+
+    /// Closes `queue`: its worker finishes what is queued and ends, then the library is released.
+    pub(crate) fn close_queue(queue: u32) -> bool {
+        queues()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&queue)
+            .is_some()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn open_library(path: &CStr) -> Option<usize> {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let wide: Vec<u16> = path
+            .to_str()
+            .ok()?
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: a NUL-terminated path; a missing library is null.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        (!module.is_null()).then_some(module as usize)
+    }
+
+    #[cfg(target_os = "windows")]
+    unsafe fn library_symbol(handle: usize, name: &CStr) -> usize {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        // SAFETY: the caller's live handle; a missing symbol is None.
+        unsafe { GetProcAddress(handle as _, name.as_ptr().cast()) }
+            .map_or(0, |function| function as usize)
+    }
+
+    #[cfg(target_os = "windows")]
+    unsafe fn free_library(handle: usize) {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        // SAFETY: the caller's handle, released once.
+        unsafe { FreeLibrary(handle as _) };
+    }
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn dlopen(path: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+        fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        fn dlclose(handle: *mut std::ffi::c_void) -> std::ffi::c_int;
+    }
+
+    #[cfg(unix)]
+    fn open_library(path: &CStr) -> Option<usize> {
+        const RTLD_NOW: std::ffi::c_int = 2;
+        // SAFETY: a NUL-terminated path; a missing library is null.
+        let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+        (!handle.is_null()).then_some(handle as usize)
+    }
+
+    #[cfg(unix)]
+    unsafe fn library_symbol(handle: usize, name: &CStr) -> usize {
+        // SAFETY: the caller's live handle and a NUL-terminated name.
+        unsafe { dlsym(handle as _, name.as_ptr()) as usize }
+    }
+
+    #[cfg(unix)]
+    unsafe fn free_library(handle: usize) {
+        // SAFETY: the caller's handle, released once.
+        unsafe { dlclose(handle as _) };
     }
 }
 

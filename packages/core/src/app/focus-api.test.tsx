@@ -6,6 +6,7 @@ import { Modal } from "../components/modal";
 import { Input, Pressable, Text, TextArea, View, Window } from "../components";
 import { Surface } from "../surface";
 import { compileTree } from "../reconciler";
+import { Combobox } from "../popups";
 
 class FocusBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -68,4 +69,19 @@ test("onKeyDown on fields and focusable surfaces asks native for keys; focusable
   expect(tree.nodes.get("bold")).toMatchObject({ keepFocus: true });
   expect(tree.nodes.get("bold")!.focusTarget).toBeUndefined();
   expect(tree.nodes.get("bold")!.reportKeys).toBeUndefined();
+});
+
+test("autoFocus focuses a focusable surface or view, not a plain one", () => {
+  const tree = compileTree(<Window>
+    <Surface id="terminal" focusable autoFocus />
+    <View id="plain" autoFocus />
+  </Window>);
+  expect(tree.autoFocus).toEqual(["terminal"]);
+});
+
+test("a press on the Combobox popup leaves focus in its search field", () => {
+  const tree = compileTree(<Window>
+    <Combobox id="fruit" open query="" options={[{ value: "a", label: "Apple" }]} />
+  </Window>);
+  expect(tree.nodes.get("fruit-content")!.keepFocus).toBe(true);
 });

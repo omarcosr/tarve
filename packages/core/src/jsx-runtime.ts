@@ -93,7 +93,7 @@ export interface BaseProps {
 }
 /** Focus and key callbacks of a node that can hold keyboard focus. */
 export interface FocusProps {
-  /** It took keyboard focus (press, Tab, `app.focus`, autoFocus). */
+  /** It took keyboard focus (a press, Tab, `app.focus`, or `autoFocus` where the component takes it). */
   onFocus?: () => void;
   /** It lost keyboard focus. */
   onBlur?: () => void;

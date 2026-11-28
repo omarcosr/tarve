@@ -24,8 +24,15 @@ export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTa
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   /** On a View, Row or Column: takes keyboard focus without click activation (see `Surface` `focusable`). */
   focusable?: boolean;
-  /** Focus this control when it first appears (HTML `autofocus`); interactive views only (Pressable). */
+  /** Focus it when it first appears (HTML `autofocus`): a Pressable, or a View, Row or Column with `focusable`. */
   autoFocus?: boolean;
+  /**
+   * With `focusable`: Escape pressed while it has focus (it keeps focus; overlays' onEscape does not run).
+   * Without it, an overlay's close: the topmost open node's `onEscape` runs on Escape (Modal, Combobox, Command).
+   */
+  onEscape?: () => void;
+  /** With `focusable`: each named key pressed while it has focus, after Tarve handled it. */
+  onKeyDown?: (key: string) => void;
 }
 
 /** Internal helper shared by the primitive container components. */

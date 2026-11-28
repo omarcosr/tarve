@@ -51,6 +51,8 @@ export interface SurfaceProps extends BaseProps, FocusProps {
    * it takes focus away from a text field. `focusable` does the same on a View, Row or Column.
    */
   focusable?: boolean;
+  /** With `focusable`: focus it when it first appears (HTML `autofocus`). */
+  autoFocus?: boolean;
   /** Linux on X11: an `X11Window` child the producer draws into instead of frames (faster; above the UI). */
   native?: boolean;
 }

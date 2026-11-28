@@ -564,6 +564,8 @@ export function Combobox({
                 portal: true,
                 dismissOnOutside: true,
                 onOutsideClick: () => setOpen(false),
+                // A press on the popup's padding, search icon or empty text leaves focus in the search field.
+                keepFocus: true,
                 gap: 4,
                 style: popupSurface("bottom", { width: "100%", margin: { top: 4 }, ...contentStyle }),
                 children: [
