@@ -383,6 +383,7 @@ impl DisplayList {
                 | DisplayItem::DrawImage { .. }
                 | DisplayItem::Video { .. }
                 | DisplayItem::Surface { .. }
+                | DisplayItem::WindowBackdrop { .. }
                 | DisplayItem::GlassBox { .. }
                 | DisplayItem::CacheBegin { .. }
                 | DisplayItem::CacheEnd

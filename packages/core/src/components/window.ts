@@ -1,4 +1,4 @@
-import type { DesktopWidget, WindowActivation, WindowBackdrop, WindowChrome, WindowLevel, WindowPosition } from "../protocol";
+import type { DesktopWidget, WindowActivation, WindowBackdrop, WindowBackdropOptions, WindowChrome, WindowLevel, WindowPosition } from "../protocol";
 import type { VNode } from "../jsx-runtime";
 import { theme, type ThemeDefinition } from "../theme";
 import { container, type ViewProps } from "./layout";
@@ -33,8 +33,11 @@ export interface WindowProps extends ViewProps {
   frameless?: boolean;
   /**
    * What a `frameless` window keeps of the system frame on Windows 11: `"system"` (default) the
-   * rounded corners and the 1 px border (the root's `borderColor`), `"none"` square corners and no
-   * border, for shapes the app draws itself (a dock, a pill, an overlay). Set when the window opens.
+   * rounded corners and the 1 px border (the root's `borderColor`), `"roundSmall"` that border
+   * with the small (4 px) corners of menus and flyouts, `"none"` square corners and no border,
+   * for shapes the app draws itself (a dock, a pill, an overlay). A fully clear root
+   * `borderColor` (`"#00000000"`) keeps the corners without the border. The system corners also
+   * clip the backdrop; with `"none"` it fills the whole rectangle. Set when the window opens.
    */
   chrome?: WindowChrome;
   /**
@@ -60,7 +63,8 @@ export interface WindowProps extends ViewProps {
    * `blur` blurs them (Acrylic on Windows, the system blur on macOS and KDE), `mica`
    * and `acrylic` are the Windows 11 materials (`blur` elsewhere). The window
    * background defaults to transparent; give it (or any box) an alpha colour to tint.
-   * Set when the window opens. Where the system or renderer has no alpha (Vello/DX12 on
+   * Whether the window is see-through is set when it opens; between see-through backdrops
+   * (`transparent`, `blur`, `mica`, `acrylic`) it can change while the app runs. Where the system or renderer has no alpha (Vello/DX12 on
    * Windows, X11 without a compositor, the CPU renderer on Wayland and macOS) the window
    * is opaque, its background drawn without alpha. Mica tints the desktop wallpaper, not
    * the windows behind; `blur` and `acrylic` blur those. As for the system's own
@@ -69,8 +73,13 @@ export interface WindowProps extends ViewProps {
    * (`app.inspect().transparencyEffects`; `app.onEvent` gets a `transparencyEffects` event
    * when it changes). The material is light or dark after the window background's
    * lightness (the app theme), not the system theme.
+   *
+   * The object form adds the Windows settings: `{ material: "acrylic", keepWhenInactive: true }`
+   * keeps Acrylic translucent while inactive (a bar or dock with `activation="never"` is never
+   * active, so plain `acrylic` or `mica` would stay solid), and `tint` tints that acrylic
+   * (see `WindowBackdropOptions`).
    */
-  backdrop?: WindowBackdrop;
+  backdrop?: WindowBackdrop | WindowBackdropOptions;
   theme?: ThemeDefinition;
   onCloseRequest?: (event: WindowCloseRequestEvent) => void;
 }
@@ -81,10 +90,11 @@ export interface WindowCloseRequestEvent {
 }
 
 export function Window(props: WindowProps): VNode {
+  const material = typeof props.backdrop === "object" ? props.backdrop?.material : props.backdrop;
   return container("window", {
     ...props,
     // A see-through window starts clear, in the theme's background colour: where alpha cannot
     // reach the compositor, the renderer paints it opaque.
-    style: { background: props.backdrop && props.backdrop !== "none" ? `${theme.colors.background}/0` : theme.colors.background, ...props.style },
+    style: { background: material && material !== "none" ? `${theme.colors.background}/0` : theme.colors.background, ...props.style },
   });
 }

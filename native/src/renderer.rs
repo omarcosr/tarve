@@ -1281,6 +1281,16 @@ impl Graphics {
         }
     }
 
+    /// Windows "Transparency effects" changed (see-through windows).
+    pub(crate) fn set_transparency_effects(&mut self, enabled: bool) {
+        #[cfg(target_os = "windows")]
+        if let GraphicsImpl::D3d11(graphics) = &mut self.backend {
+            graphics.set_transparency_effects(enabled);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = enabled;
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn set_video_views(&mut self, views: Vec<(String, crate::d3d11::VideoView)>) {
         if let GraphicsImpl::D3d11(graphics) = &mut self.backend {

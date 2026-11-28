@@ -417,6 +417,10 @@ pub(crate) trait PaintTarget {
     /// A `<surface>` of `size` (in the space `transform` maps): renderers that compose
     /// a producer's swap chain under the UI (D3D11) cut a hole for it; others paint nothing.
     fn draw_surface(&mut self, _id: &str, _transform: Affine, _size: (f64, f64)) {}
+    /// `windowBackdrop`: the windows behind, blurred by the system compositor, under `rect`
+    /// with `radius` corners. Renderers that compose under the UI (D3D11 on a see-through
+    /// window) place it there; others paint nothing.
+    fn window_backdrop(&mut self, _transform: Affine, _rect: Rect, _radius: f64) {}
     /// Liquid glass over `rect`: what was painted under it shows through blurred and
     /// bent at the rounded edge, under `tint`. Targets without a backdrop paint the tint.
     fn glass(
@@ -624,6 +628,10 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
 
     fn draw_surface(&mut self, id: &str, transform: Affine, size: (f64, f64)) {
         self.inner.draw_surface(id, self.map(transform), size);
+    }
+
+    fn window_backdrop(&mut self, transform: Affine, rect: Rect, radius: f64) {
+        self.inner.window_backdrop(self.map(transform), rect, radius);
     }
 
     fn glass(

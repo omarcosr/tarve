@@ -324,6 +324,12 @@ pub(crate) enum DisplayItem<'a> {
         transform: Affine,
         size: (f64, f64),
     },
+    /// A `windowBackdrop` box (GPU lists): D3D11 places the system's blur under it.
+    WindowBackdrop {
+        transform: Affine,
+        rect: Rect,
+        radius: f64,
+    },
     /// A glass box of the frame, composited (CPU lists).
     Glass {
         call: GlassCall,
@@ -528,6 +534,15 @@ impl DisplayItem<'_> {
                 transform,
                 size,
             },
+            DisplayItem::WindowBackdrop {
+                transform,
+                rect,
+                radius,
+            } => DisplayItem::WindowBackdrop {
+                transform,
+                rect,
+                radius,
+            },
             DisplayItem::Glass { call } => DisplayItem::Glass { call },
             DisplayItem::GlassBox {
                 transform,
@@ -726,6 +741,11 @@ pub(crate) fn encode<P: PaintTarget>(
             transform,
             size,
         } => target.draw_surface(id, *transform, *size),
+        DisplayItem::WindowBackdrop {
+            transform,
+            rect,
+            radius,
+        } => target.window_backdrop(*transform, *rect, *radius),
         DisplayItem::GlassBox {
             transform,
             rect,
@@ -935,6 +955,14 @@ impl<O: ItemOut> PaintTarget for ItemWriter<O> {
             id: Cow::Borrowed(id),
             transform,
             size,
+        });
+    }
+
+    fn window_backdrop(&mut self, transform: Affine, rect: Rect, radius: f64) {
+        self.0.item(DisplayItem::WindowBackdrop {
+            transform,
+            rect,
+            radius,
         });
     }
 
@@ -1511,6 +1539,17 @@ impl fmt::Debug for DisplayItem<'_> {
                 "surface {id:?} {}x{}{}",
                 N(size.0),
                 N(size.1),
+                At(*transform)
+            ),
+            DisplayItem::WindowBackdrop {
+                transform,
+                rect,
+                radius,
+            } => write!(
+                f,
+                "window backdrop rect({}) r {}{}",
+                R(*rect),
+                N(*radius),
                 At(*transform)
             ),
             DisplayItem::GlassBox {

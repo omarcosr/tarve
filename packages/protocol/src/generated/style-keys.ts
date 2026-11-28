@@ -162,6 +162,7 @@ export const STYLE_KEYS = [
   "motionReduce",
   "motionSafe",
   "dark",
+  "windowBackdrop",
 ] as const;
 export type StyleKey = (typeof STYLE_KEYS)[number];
 
@@ -397,6 +398,7 @@ export const STYLE_KEY_KINDS = {
   motionSafe: "style",
   dark: "style",
   baselineShift: "number",
+  windowBackdrop: "enum",
 } as const;
 
 /** The accepted strings of each enum key. */
@@ -425,6 +427,7 @@ export const STYLE_ENUMS = {
   userSelect: ["auto", "text", "none", "all"],
   scrollbarWidth: ["auto", "thin", "none"],
   pointerEvents: ["auto", "block", "delegate", "none"],
+  windowBackdrop: ["none", "blur"],
 } as const;
 
 /** Properties `motionFrom` and AnimatePresence enter/exit values take. */

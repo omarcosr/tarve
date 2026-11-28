@@ -81,5 +81,13 @@ export function windowOptionCommands(previous: WindowOptions, next: WindowOption
   if ((previous.level ?? "normal") !== (next.level ?? "normal")) commands.push({ type: "windowLevel", level: next.level ?? "normal" });
   if ((previous.opacity ?? 1) !== (next.opacity ?? 1)) commands.push({ type: "windowOpacity", opacity: next.opacity ?? 1 });
   if (previous.title !== next.title) commands.push({ type: "windowTitle", title: next.title });
+  if ((previous.backdrop ?? "none") !== (next.backdrop ?? "none") || previous.backdropTint !== next.backdropTint
+    || !!previous.backdropKeepInactive !== !!next.backdropKeepInactive) {
+    commands.push({
+      type: "windowBackdrop", backdrop: next.backdrop ?? "none",
+      ...(next.backdropTint !== undefined ? { tint: next.backdropTint } : {}),
+      ...(next.backdropKeepInactive ? { keepInactive: true } : {}),
+    });
+  }
   return commands;
 }

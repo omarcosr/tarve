@@ -441,13 +441,14 @@ pub(crate) fn opaque_border_rgb(border: &str, background: &str) -> u32 {
 #[cfg(target_os = "windows")]
 fn configure_custom_window_chrome(
     window: &Window,
-    border: u32,
-    suppressed: bool,
+    border: Option<u32>,
+    chrome: crate::protocol::WindowChrome,
 ) -> Result<(), String> {
+    use crate::protocol::WindowChrome;
     use std::{ffi::c_void, mem::size_of};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-        DWMWCP_ROUND, DwmSetWindowAttribute,
+        DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -456,17 +457,17 @@ fn configure_custom_window_chrome(
         return Err("Expected a Win32 window handle".into());
     };
     let hwnd = handle.hwnd.get() as *mut c_void;
-    let corner = if suppressed {
-        DWMWCP_DONOTROUND
-    } else {
-        DWMWCP_ROUND
+    let corner = match chrome {
+        WindowChrome::System => DWMWCP_ROUND,
+        WindowChrome::RoundSmall => DWMWCP_ROUNDSMALL,
+        WindowChrome::None => DWMWCP_DONOTROUND,
     };
     // COLORREF is 0x00BBGGRR.
-    let rgb = border;
-    let border_color = if suppressed {
-        DWMWA_COLOR_NONE
-    } else {
-        ((rgb & 0xff) << 16) | (rgb & 0x00ff00) | ((rgb >> 16) & 0xff)
+    let border_color = match border {
+        Some(rgb) if chrome != WindowChrome::None => {
+            ((rgb & 0xff) << 16) | (rgb & 0x00ff00) | ((rgb >> 16) & 0xff)
+        }
+        _ => DWMWA_COLOR_NONE,
     };
     // Both attributes are Windows 11 (build 22000+): older builds answer
     // E_INVALIDARG and keep square corners and the default border. Each is set
@@ -514,22 +515,32 @@ pub(crate) fn dwm_attribute_unsupported(result: i32) -> bool {
 }
 
 /// What shows behind a blurred backdrop: `blur` the accent blur of the windows
-/// behind (Windows 10 and 11, also while inactive); `mica`/`acrylic` the system
-/// materials (Windows 11 22H2+; Mica's first attribute on 21H2), else the accent
-/// blur. DWM draws them under the window's transparent pixels, and solid while the
-/// user has transparency effects off (the materials also while inactive).
+/// behind (Windows 10 and 11, also while inactive); `acrylic` kept while inactive
+/// the accent acrylic; `mica`/`acrylic` the system materials (Windows 11 22H2+;
+/// Mica's first attribute on 21H2), else the accent blur. DWM draws them under the
+/// window's transparent pixels, and solid while the user has transparency effects
+/// off (the system materials also while inactive). `opening`: the window is not shown
+/// yet; otherwise the material it has is taken off first.
 #[cfg(target_os = "windows")]
 fn apply_window_backdrop(
     window: &Window,
-    backdrop: crate::protocol::WindowBackdrop,
-    decorations: bool,
+    options: &crate::protocol::WindowOptions,
+    opening: bool,
 ) -> Result<(), String> {
+    use crate::protocol::WindowBackdrop;
     use std::ffi::c_void;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    if !backdrop.blurred() {
+    let backdrop = options.backdrop;
+    if opening && !backdrop.blurred() {
         return Ok(());
     }
+    let tint = match options.backdrop_tint.as_deref() {
+        Some(color) => {
+            Some(accent_tint(color).ok_or_else(|| format!("invalid backdrop tint {color:?}"))?)
+        }
+        None => None,
+    };
     let handle = window.window_handle().map_err(|error| error.to_string())?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return Err("Expected a Win32 window handle".into());
@@ -541,17 +552,39 @@ fn apply_window_backdrop(
     // DWM draws Mica and Acrylic solid, as it does for the system's own windows.
     // DWM draws no material during the window-open animation (~250 ms of the
     // desktop showing through): skip it; `resumed` turns transitions back on once shown.
-    set_dwm_transitions(hwnd, false);
-    // Acrylic fades in from a lighter tint for ~230 ms once shown; keep the window
-    // cloaked (composed but not on screen) until the fade is over.
-    if backdrop == crate::protocol::WindowBackdrop::Acrylic {
+    if opening {
+        set_dwm_transitions(hwnd, false);
+    } else {
+        // DWM keeps a material until it is switched off: the next one (or none) would
+        // otherwise draw over the old blur.
+        clear_backdrop(hwnd, options.decorations);
+        if !backdrop.blurred() {
+            return Ok(());
+        }
+    }
+    let accent = match backdrop {
+        WindowBackdrop::Blur => Some(Accent::Blur),
+        WindowBackdrop::Acrylic if options.backdrop_keep_inactive => Some(Accent::Acrylic),
+        _ => None,
+    };
+    let accent_failed = match accent {
+        Some(accent) => match accent_blur(hwnd, accent, tint) {
+            Ok(()) => return Ok(()),
+            Err(error) => Some(error),
+        },
+        None => None,
+    };
+    // The system Acrylic fades in from a lighter tint for ~230 ms once shown; keep
+    // the window cloaked (composed but not on screen) until the fade is over.
+    if opening && backdrop == WindowBackdrop::Acrylic {
         cloak_while_material_settles(hwnd);
     }
-    if backdrop == crate::protocol::WindowBackdrop::Blur && accent_blur(hwnd).is_ok() {
-        return Ok(());
+    apply_system_backdrop(hwnd, backdrop, options.decorations)?;
+    match accent_failed {
+        // Drawn, but by the system material, which turns solid while inactive.
+        Some(error) => Err(format!("{error}; using the system material instead")),
+        None => Ok(()),
     }
-    apply_system_backdrop(hwnd, backdrop, decorations);
-    Ok(())
 }
 
 /// Relative luminance (0–1) of `#rgb`/`#rrggbb`/`#rrggbbaa`, as the reconciler's `dark` test.
@@ -765,7 +798,11 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
 fn install_dpi_scaled_size(_: &Window, _: bool) {}
 
 #[cfg(not(target_os = "windows"))]
-fn configure_custom_window_chrome(_: &Window, _: u32, _: bool) -> Result<(), String> {
+fn configure_custom_window_chrome(
+    _: &Window,
+    _: Option<u32>,
+    _: crate::protocol::WindowChrome,
+) -> Result<(), String> {
     Ok(())
 }
 
@@ -1614,14 +1651,19 @@ impl App {
         let Some(window) = &self.window else {
             return;
         };
+        let border = self.root_color("borderColor", "#e4e4e7");
+        // A fully clear `borderColor` drops the system border and keeps its corners.
+        let clear = border.trim().len() == 9 && border.trim().ends_with("00");
         if let Err(chrome_error) = configure_custom_window_chrome(
             window,
-            opaque_border_rgb(
-                &self.root_color("borderColor", "#e4e4e7"),
-                &self.root_color("background", "#ffffff"),
-            ),
-            self.window_chrome_suppressed()
-                || self.document.window.chrome == crate::protocol::WindowChrome::None,
+            (!clear).then(|| {
+                opaque_border_rgb(&border, &self.root_color("background", "#ffffff"))
+            }),
+            if self.window_chrome_suppressed() {
+                crate::protocol::WindowChrome::None
+            } else {
+                self.document.window.chrome
+            },
         ) {
             self.events.push(crate::protocol::nonfatal_error(format!(
                 "Custom window chrome: {chrome_error}"
@@ -2380,11 +2422,7 @@ impl App {
                     .map_err(|error| error.to_string())?,
             );
             app.memory_stages.record("window");
-            if let Err(message) = apply_window_backdrop(
-                &window,
-                app.document.window.backdrop,
-                app.document.window.decorations,
-            ) {
+            if let Err(message) = apply_window_backdrop(&window, &app.document.window, true) {
                 app.events.push(crate::protocol::nonfatal_error(format!(
                     "window backdrop: {message}"
                 )));
@@ -2572,18 +2610,29 @@ impl App {
             self.events.push(event);
         }
     }
-    /// Reports a change of Windows "Transparency effects" while the window has a
-    /// material backdrop (`transparencyEffects` event).
+    /// Follows Windows "Transparency effects" while the window is see-through: reported for a
+    /// material backdrop (`transparencyEffects` event), and given to the renderer, whose
+    /// `windowBackdrop` blur DWM would draw solid black while they are off.
     fn sync_transparency_effects(&mut self) {
         let generation = SETTINGS_GENERATION.with(std::cell::Cell::get);
-        if !self.document.window.backdrop.blurred() || self.settings_seen == generation {
+        if !self.document.window.backdrop.transparent() || self.settings_seen == generation {
             return;
         }
         self.settings_seen = generation;
         let enabled = transparency_effects_enabled();
         if self.transparency_effects.replace(enabled) != Some(enabled) {
-            self.events
-                .push(json!({"type": "transparencyEffects", "enabled": enabled}));
+            if self.document.window.backdrop.blurred() {
+                self.events
+                    .push(json!({"type": "transparencyEffects", "enabled": enabled}));
+            }
+            if let GraphicsState::Ready(graphics) = &mut self.graphics {
+                graphics.set_transparency_effects(enabled);
+            }
+            // The renderer lists the boxes while painting: a frame that paints again.
+            self.tree.dirty.paint = true;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
     fn present(&mut self, content_changed: bool) -> Result<PresentResult, RenderError> {
@@ -3488,6 +3537,37 @@ impl ApplicationHandler<Command> for App {
                 {
                     self.events
                         .push(error(format!("window opacity: {message}")));
+                }
+            }
+            Command::WindowBackdrop {
+                backdrop,
+                tint,
+                keep_inactive,
+            } => {
+                // Whether the window composes alpha (its renderer, its redirection surface)
+                // is fixed when it is created.
+                if backdrop.transparent() != self.document.window.backdrop.transparent() {
+                    self.events.push(error(
+                        "window backdrop: an opaque window cannot become see-through, nor the reverse; set it when the window opens",
+                    ));
+                } else {
+                    let options = &mut self.document.window;
+                    options.backdrop = backdrop;
+                    options.backdrop_tint = tint;
+                    options.backdrop_keep_inactive = keep_inactive;
+                    // The new material takes the window's light or dark appearance again.
+                    self.backdrop_dark = None;
+                    if let Some(window) = &self.window {
+                        #[cfg(not(target_os = "windows"))]
+                        window.set_blur(backdrop.blurred());
+                        if let Err(message) =
+                            apply_window_backdrop(window, &self.document.window, false)
+                        {
+                            self.events
+                                .push(error(format!("window backdrop: {message}")));
+                        }
+                        window.request_redraw();
+                    }
                 }
             }
             Command::AppBar {

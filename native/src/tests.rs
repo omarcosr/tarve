@@ -6059,6 +6059,7 @@ struct PaintRecorder {
     shadows: Vec<RecordedShadow>,
     gradients: Vec<(crate::paint::PaintGradient, vello::kurbo::Rect)>,
     images: Vec<(String, u64, u32, u32, vello::kurbo::Affine)>,
+    window_backdrops: Vec<(vello::kurbo::Rect, f64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -6072,6 +6073,15 @@ struct RecordedShadow {
 }
 
 impl crate::paint::PaintTarget for PaintRecorder {
+    fn window_backdrop(
+        &mut self,
+        transform: vello::kurbo::Affine,
+        rect: vello::kurbo::Rect,
+        radius: f64,
+    ) {
+        self.window_backdrops
+            .push((transform.transform_rect_bbox(rect), radius));
+    }
     fn fill<S: vello::kurbo::Shape>(
         &mut self,
         _: vello::peniko::Fill,
@@ -6567,6 +6577,22 @@ fn box_rect(recorder: &PaintRecorder) -> vello::kurbo::Rect {
         .find(|(color, _)| *color == white)
         .map(|(_, rect)| *rect)
         .expect("background fill")
+}
+
+#[test]
+fn a_window_backdrop_box_places_the_system_blur_under_its_rounded_box() {
+    let recorder = painted(vec![
+        node(
+            "pill",
+            "view",
+            json!({"width": 100, "height": 40, "radius": 12, "windowBackdrop": "blur", "background": "#ffffff1a"}),
+            vec![],
+        ),
+        node("plain", "view", json!({"width": 100, "height": 40, "windowBackdrop": "none"}), vec![]),
+    ]);
+    assert_eq!(recorder.window_backdrops.len(), 1);
+    let (rect, radius) = recorder.window_backdrops[0];
+    assert_eq!((rect.width(), rect.height(), radius), (100.0, 40.0, 12.0));
 }
 
 #[test]

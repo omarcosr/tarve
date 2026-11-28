@@ -71,6 +71,15 @@ fn window_commands_and_options_parse() {
         }
     ));
     assert!(matches!(
+        Command::from_json(br##"{"type":"windowBackdrop","backdrop":"acrylic","tint":"#20202080","keepInactive":true}"##).unwrap(),
+        Command::WindowBackdrop { backdrop: crate::protocol::WindowBackdrop::Acrylic, tint: Some(tint), keep_inactive: true }
+            if tint == "#20202080"
+    ));
+    assert!(matches!(
+        Command::from_json(br#"{"type":"windowBackdrop","backdrop":"transparent"}"#).unwrap(),
+        Command::WindowBackdrop { backdrop: crate::protocol::WindowBackdrop::Transparent, tint: None, keep_inactive: false }
+    ));
+    assert!(matches!(
         Command::from_json(br#"{"type":"screens","requestId":"r"}"#).unwrap(),
         Command::Screens { request_id } if request_id == "r"
     ));
@@ -89,4 +98,21 @@ fn window_commands_and_options_parse() {
         (custom.chrome, custom.opacity, custom.visible),
         (WindowChrome::None, Some(0.25), false)
     );
+    let bar: WindowOptions = serde_json::from_str(&format!(
+        r##"{{{base},"chrome":"roundSmall","backdrop":"acrylic","backdropTint":"#20202080","backdropKeepInactive":true}}"##
+    ))
+    .unwrap();
+    assert_eq!(
+        (bar.chrome, bar.backdrop_tint.as_deref(), bar.backdrop_keep_inactive),
+        (WindowChrome::RoundSmall, Some("#20202080"), true)
+    );
+    assert!(!plain.backdrop_keep_inactive && plain.backdrop_tint.is_none());
+}
+
+#[test]
+fn backdrop_tint_is_accent_abgr() {
+    use crate::runtime::accent_tint;
+    assert_eq!(accent_tint("#11223380"), Some(0x8033_2211));
+    assert_eq!(accent_tint("#123"), Some(0xff33_2211));
+    assert_eq!(accent_tint("red"), None);
 }

@@ -272,6 +272,8 @@ style_schema! {
     Dark "dark" Folded Style,
     // Text runs
     BaselineShift "baselineShift" Run Number,
+    // Appended: wire ids of the keys above stay as they were.
+    WindowBackdrop "windowBackdrop" Node Enum("none", "blur"),
 }
 
 /// Properties `motionFrom` and AnimatePresence enter/exit values take (numbers).

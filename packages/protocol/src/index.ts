@@ -262,6 +262,15 @@ export interface Style extends StateStyle {
    * children without their own value fall through too, a child with `auto` takes the pointer again.
    */
   strokeWidth?: number; pointerEvents?: "auto" | "block" | "delegate" | "none"; userSelect?: UserSelect;
+  /**
+   * `blur`: the windows behind this window, blurred by the system compositor (Windows 11, the
+   * host backdrop of WinUI's Acrylic), under the box only, clipped to its corners (the largest
+   * `radius`) with antialiased edges, also while the window is inactive. Its `background` tints it.
+   * While Windows "Transparency effects" is off the box shows its background alone (the system
+   * would draw the blur solid black). Needs a see-through window (`Window backdrop` other than `none`) drawn by D3D11; elsewhere the
+   * box shows only its background.
+   */
+  windowBackdrop?: "none" | "blur";
 }
 type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Holds<T extends true> = T;
@@ -395,6 +404,10 @@ export interface WindowOptions {
   desktopWidget?: DesktopWidget;
   /** What shows through where the window is translucent; omitted for an opaque window. */
   backdrop?: WindowBackdrop;
+  /** Windows: `#rrggbbaa` tint of `acrylic` with `backdropKeepInactive`. */
+  backdropTint?: string;
+  /** Windows: `acrylic` stays translucent while the window is inactive. */
+  backdropKeepInactive?: boolean;
   /** Opens maximized; `width`/`height`/`position` are then the bounds it restores to. */
   maximized?: boolean;
   /** Report the restored bounds and maximized state as `windowState` events. */
@@ -409,14 +422,29 @@ export interface WindowOptions {
  * while "Transparency effects" is off.
  */
 export type WindowBackdrop = "none" | "transparent" | "blur" | "mica" | "acrylic";
+/**
+ * A backdrop with its Windows settings. `keepWhenInactive` keeps `acrylic` translucent while the
+ * window is inactive (the accent acrylic the taskbar uses), as a bar, dock or overlay that never
+ * activates needs: the system material would stay solid there. `tint` (any colour, alpha
+ * included) tints that acrylic under the window's own pixels; `blur` is tinted by an alpha window
+ * background, and the system Mica and Acrylic choose their own tint. The radius of the blur is
+ * the system's.
+ */
+export interface WindowBackdropOptions {
+  material: WindowBackdrop;
+  tint?: string;
+  keepWhenInactive?: boolean;
+}
 export interface DesktopWidget { columns: number; rows: number }
 /** Stacking: `alwaysOnBottom` keeps the window under every other one, like a desktop widget. */
 export type WindowLevel = "normal" | "alwaysOnTop" | "alwaysOnBottom";
 /**
  * The frame a frameless window keeps from the system: `system` (default) the Windows 11 rounded
- * corners and 1 px border (in the root's `borderColor`), `none` square corners and no border.
+ * corners and 1 px border (in the root's `borderColor`), `roundSmall` the same border with the
+ * small (4 px) corners of menus and flyouts, `none` square corners and no border. A fully clear
+ * `borderColor` keeps the corners without the border.
  */
-export type WindowChrome = "system" | "none";
+export type WindowChrome = "system" | "roundSmall" | "none";
 /**
  * How a window takes the foreground: `normal` on show and click; `never` never (a dock, a menu,
  * an overlay: the app the user works in keeps the keyboard); `whileEditing` like `never`, but a
@@ -504,6 +532,8 @@ export type NativeCommand =
   | { type: "windowBounds"; x?: number; y?: number; width?: number; height?: number; physical?: boolean }
   /** The whole window's opacity, 0–1 (Windows: a layered window; Linux X11: _NET_WM_WINDOW_OPACITY). */
   | { type: "windowOpacity"; opacity: number }
+  /** Another see-through backdrop for the open window; an opaque window cannot become see-through, nor the reverse. */
+  | { type: "windowBackdrop"; backdrop: WindowBackdrop; tint?: string; keepInactive?: boolean }
   /**
    * Windows: makes the window an application desktop toolbar (AppBar) docked to `edge`, `size` logical px
    * thick, with the screen space reserved so maximized windows stop at it; `edge: null` releases it.

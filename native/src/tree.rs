@@ -5438,6 +5438,9 @@ impl Tree {
         for shadow in shadows.iter().rev().filter(|shadow| !shadow.inset) {
             paint_outer_shadow(target, transform, rect, radius, shape, shadow);
         }
+        if node.style.get("windowBackdrop").and_then(|value| value.as_str()) == Some("blur") {
+            target.window_backdrop(transform, rect, radius);
+        }
         let background = animated.get("background").map_or_else(
             || background_vector(visual_value(&node, "background", state)),
             |values| values.to_vec(),

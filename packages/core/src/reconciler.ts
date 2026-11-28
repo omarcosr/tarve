@@ -551,7 +551,7 @@ export function compileTree(
         background: resolveStyleString("background", p.style?.background ?? theme.colors.background, selectedTheme),
         decorations: !p.frameless, resizable: p.resizable ?? true, position: p.position ?? "center", debug,
           visible: visible && p.visible !== false };
-        if (p.chrome === "none") windowOptions.chrome = "none";
+        if (p.chrome === "none" || p.chrome === "roundSmall") windowOptions.chrome = p.chrome;
         if (p.opacity !== undefined) {
           if (typeof p.opacity !== "number" || !Number.isFinite(p.opacity)) throw new RangeError("Window opacity must be a number from 0 to 1");
           if (p.opacity < 1) windowOptions.opacity = Math.max(0, p.opacity);
@@ -560,7 +560,18 @@ export function compileTree(
       if (p.maximized) windowOptions.maximized = true;
       if (p.skipTaskbar) windowOptions.skipTaskbar = true;
       if (p.activation === "never" || p.activation === "whileEditing") windowOptions.activation = p.activation;
-      if (p.backdrop && p.backdrop !== "none") windowOptions.backdrop = p.backdrop;
+      const backdrop = typeof p.backdrop === "object" && p.backdrop !== null ? p.backdrop : { material: p.backdrop };
+      if (backdrop.material && backdrop.material !== "none") windowOptions.backdrop = backdrop.material;
+      if (backdrop.keepWhenInactive) {
+        if (backdrop.material !== "acrylic") throw new RangeError(`Window backdrop keepWhenInactive needs material "acrylic" (blur always stays; mica cannot)`);
+        windowOptions.backdropKeepInactive = true;
+      }
+      if (backdrop.tint !== undefined) {
+        if (!(backdrop.material === "acrylic" && backdrop.keepWhenInactive)) {
+          throw new RangeError(`Window backdrop tint applies to "acrylic" with keepWhenInactive; tint "blur" with an alpha window background, and the system Mica and Acrylic choose their own`);
+        }
+        windowOptions.backdropTint = resolveStyleString("background", backdrop.tint, selectedTheme);
+      }
       if (p.desktopWidget) {
         const { columns, rows } = p.desktopWidget;
         if (![columns, rows].every(n => Number.isInteger(n) && n >= 1 && n <= 16)) {

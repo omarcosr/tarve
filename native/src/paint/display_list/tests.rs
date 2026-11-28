@@ -159,6 +159,9 @@ impl PaintTarget for CallLog {
     fn draw_surface(&mut self, id: &str, transform: Affine, size: (f64, f64)) {
         self.line(format_args!("surface {id} {transform:?} {size:?}"));
     }
+    fn window_backdrop(&mut self, transform: Affine, rect: Rect, radius: f64) {
+        self.line(format_args!("window backdrop {transform:?} {rect:?} {radius}"));
+    }
     fn glass(
         &mut self,
         transform: Affine,
@@ -272,6 +275,7 @@ fn paint_everything<P: PaintTarget>(target: &mut P) {
     };
     target.draw_video("clip", &frame, at);
     target.draw_surface("view", at, (40.0, 30.0));
+    target.window_backdrop(at, Rect::new(2.0, 4.0, 52.0, 16.0), 6.0);
     let glass = GlassParams {
         blur: 12.0,
         saturate: 1.5,

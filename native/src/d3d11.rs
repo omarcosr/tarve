@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{HashMap, HashSet};
 use std::{ffi::c_void, mem::size_of, ptr, sync::Arc};
 
+use crate::d3d11_backdrop::{BackdropBox, HostBackdrop};
 use crate::d3d11_overlay::{Composition, LayerFormat, LayerTarget, OverlayPlacement};
 use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, LineCap, LineJoin,
@@ -672,6 +673,13 @@ pub(crate) struct D3d11Graphics {
     composition: Option<Composition>,
     /// DirectComposition is unavailable here: videos stay in the UI frame.
     composition_failed: bool,
+    /// `windowBackdrop` boxes of this frame, and the system blur placed under them.
+    backdrop_requests: Vec<BackdropBox>,
+    host_backdrop: Option<HostBackdrop>,
+    host_backdrop_failed: bool,
+    /// Windows "Transparency effects": while off, DWM draws the host backdrop solid black,
+    /// so the boxes show their background alone.
+    transparency_effects: bool,
     /// Videos this frame could show as layers, and the ones drawn as holes for them.
     overlay_requests: Vec<OverlayRequest>,
     punched: HashSet<String>,
@@ -901,6 +909,10 @@ impl D3d11Graphics {
             factory,
             composition: None,
             composition_failed: false,
+            backdrop_requests: Vec::new(),
+            host_backdrop: None,
+            host_backdrop_failed: false,
+            transparency_effects: crate::runtime::transparency_effects_enabled(),
             overlay_requests: Vec::new(),
             punched: HashSet::default(),
             surface_chains: HashMap::default(),
@@ -980,6 +992,7 @@ impl D3d11Graphics {
         self.used_images.clear();
         self.overlay_requests.clear();
         self.surface_requests.clear();
+        self.backdrop_requests.clear();
         if self.glyph_atlas_exhausted {
             self.tile_hashes.clear();
             self.glyphs.clear();
@@ -1010,6 +1023,7 @@ impl D3d11Graphics {
         // Before the vertices go to the GPU: a draw of this frame must see the fused quads.
         self.merge_glass();
         self.sync_overlays();
+        self.sync_window_backdrops();
         let images = self.images.len();
         self.images
             .retain(|key, _| self.used_images.contains(key) || self.pinned_images.contains(key));
@@ -1156,6 +1170,37 @@ impl D3d11Graphics {
         if self.punched != previous {
             self.tile_hashes.clear();
         }
+    }
+
+    /// The system blur under this frame's `windowBackdrop` boxes. A see-through window is
+    /// already in composition: its UI target sits above the one the blur goes in.
+    fn sync_window_backdrops(&mut self) {
+        let mut boxes = std::mem::take(&mut self.backdrop_requests);
+        if !self.transparency_effects {
+            boxes.clear();
+        }
+        if self.host_backdrop.is_none() {
+            if boxes.is_empty() || self.host_backdrop_failed || self.composition.is_none() {
+                return;
+            }
+            match HostBackdrop::new(self.hwnd) {
+                Ok(host) => self.host_backdrop = Some(host),
+                Err(error) => {
+                    self.overlay_error = Some(format!("window backdrop unavailable: {error}"));
+                    self.host_backdrop_failed = true;
+                    return;
+                }
+            }
+        }
+        if let Some(host) = &mut self.host_backdrop
+            && let Err(error) = host.update(&boxes)
+        {
+            self.overlay_error = Some(format!("window backdrop: {error}"));
+        }
+    }
+
+    pub(crate) fn set_transparency_effects(&mut self, enabled: bool) {
+        self.transparency_effects = enabled;
     }
 
     /// From the window's own swap chain to a composition one (with alpha), shown
@@ -4812,6 +4857,38 @@ impl PaintTarget for D3d11PaintTarget<'_> {
             mode,
             TextureRef::Video(view, frame.generation, Arc::from(id)),
         );
+    }
+
+    fn window_backdrop(&mut self, transform: Affine, rect: vello::kurbo::Rect, radius: f64) {
+        // Painted every frame (not from a retained span): the boxes are this frame's list.
+        self.cache_taint();
+        if self.suppressed_clips > 0 || !self.graphics.transparent {
+            return;
+        }
+        let stencil = self.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                D3d11PaintLayer::Clip(Some(_)) | D3d11PaintLayer::AnalyticClip(_, Some(_))
+            )
+        });
+        // Axis-aligned, under at most a rounded rectangle clip, as composition layers are; the
+        // box's opacity goes to its sprite.
+        let Some(placement) = overlay_placement(
+            transform * Affine::translate((rect.x0, rect.y0)),
+            rect.width(),
+            rect.height(),
+            &self.graphics.clip,
+            1.0,
+            stencil,
+        ) else {
+            return;
+        };
+        let scale = transform.as_coeffs()[0];
+        self.graphics.backdrop_requests.push(BackdropBox {
+            placement,
+            radius: (radius * scale) as f32,
+            opacity: self.opacity,
+        });
     }
 
     fn draw_surface(&mut self, id: &str, transform: Affine, size: (f64, f64)) {

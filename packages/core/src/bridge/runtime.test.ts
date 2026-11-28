@@ -1,8 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { developmentLibrary } from "./runtime";
+import { developmentLibrary, newestLibrary } from "./runtime";
+
+test("a packaged runtime built after the debug one is loaded instead of it", () => {
+  const directory = manifest({});
+  const debug = join(directory, "debug.dll"), packaged = join(directory, "packaged.dll");
+  writeFileSync(debug, ""); writeFileSync(packaged, "");
+  utimesSync(debug, new Date(2026, 10, 23), new Date(2026, 10, 23));
+  utimesSync(packaged, new Date(2026, 10, 28), new Date(2026, 10, 28));
+  expect(newestLibrary(debug, packaged)).toBe(packaged);
+  utimesSync(debug, new Date(2026, 10, 29), new Date(2026, 10, 29));
+  expect(newestLibrary(debug, packaged)).toBe(debug);
+  expect(newestLibrary(undefined, packaged)).toBe(packaged);
+});
 
 const directories: string[] = [];
 

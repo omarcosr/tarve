@@ -92,7 +92,11 @@ func (e *CloseRequest) DefaultPrevented() bool { return e.defaultPrevented }
 func Window(p Props, kids ...Child) *VNode {
 	p = props(p, kids)
 	bg := T.Background
-	if b := str(p, "backdrop"); b != "" && b != "none" {
+	b := str(p, "backdrop")
+	if m, ok := asMap(p["backdrop"]); ok {
+		b, _ = m["material"].(string)
+	}
+	if b != "" && b != "none" {
 		bg = T.Background + "/0"
 	}
 	p["style"] = merge(S{"background": bg}, styleOf(p))

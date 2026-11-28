@@ -32,6 +32,8 @@ mod cpu_display;
 #[cfg(target_os = "windows")]
 mod d3d11;
 #[cfg(target_os = "windows")]
+mod d3d11_backdrop;
+#[cfg(target_os = "windows")]
 mod d3d11_overlay;
 #[cfg(target_os = "windows")]
 mod desktop_widget;

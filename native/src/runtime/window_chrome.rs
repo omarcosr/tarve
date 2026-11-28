@@ -112,13 +112,13 @@ pub(super) fn set_backdrop_dark(_: &Window, _: bool) {}
 
 /// Windows' "Transparency effects" setting; DWM draws every material solid while it is off.
 #[cfg(not(target_os = "windows"))]
-pub(super) fn transparency_effects_enabled() -> bool {
+pub(crate) fn transparency_effects_enabled() -> bool {
     true
 }
 
 /// Windows' "Transparency effects" setting; DWM draws every material solid while it is off.
 #[cfg(target_os = "windows")]
-pub(super) fn transparency_effects_enabled() -> bool {
+pub(crate) fn transparency_effects_enabled() -> bool {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     let key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
         .encode_utf16()
@@ -145,7 +145,7 @@ pub(super) fn apply_system_backdrop(
     hwnd: *mut std::ffi::c_void,
     backdrop: crate::protocol::WindowBackdrop,
     decorations: bool,
-) {
+) -> Result<(), String> {
     use crate::protocol::WindowBackdrop;
     use std::ffi::c_void;
     use windows_sys::Win32::Graphics::Dwm::{
@@ -177,7 +177,7 @@ pub(super) fn apply_system_backdrop(
             size_of_val(&kind) as u32,
         ) >= 0
         {
-            return;
+            return Ok(());
         }
         const DWMWA_MICA_EFFECT: u32 = 1029;
         let on: i32 = 1;
@@ -189,16 +189,87 @@ pub(super) fn apply_system_backdrop(
                 size_of::<i32>() as u32,
             ) >= 0
         {
-            return;
+            return Ok(());
         }
     }
-    let _ = accent_blur(hwnd);
+    accent_blur(hwnd, Accent::Blur, None)
+        .map_err(|error| format!("no system material on this Windows version ({error})"))
 }
 
-/// The undocumented accent policy the shell's flyouts use: the windows behind,
-/// blurred, under the window's transparent pixels.
+/// The accent policy's materials: the plain blur of the shell's flyouts, or acrylic
+/// (blur, tint and noise), which, unlike the system materials, stays while the
+/// window is inactive.
 #[cfg(target_os = "windows")]
-pub(super) fn accent_blur(hwnd: *mut std::ffi::c_void) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Accent {
+    Off,
+    Blur,
+    Acrylic,
+}
+
+/// Takes off every material `apply_window_backdrop` may have set: the accent policy,
+/// the system backdrop, Mica's first attribute and, on a framed window, the frame
+/// spread over the client area.
+#[cfg(target_os = "windows")]
+pub(super) fn clear_backdrop(hwnd: *mut std::ffi::c_void, decorations: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea,
+        DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    const DWMWA_MICA_EFFECT: u32 = 1029;
+    let _ = accent_blur(hwnd, Accent::Off, None);
+    let none = DWMSBT_NONE;
+    let off: i32 = 0;
+    // Attributes this Windows build lacks answer E_INVALIDARG: nothing to take off.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&none as *const _) as *const std::ffi::c_void,
+            size_of_val(&none) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_MICA_EFFECT,
+            (&off as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        if decorations {
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
+    }
+}
+
+/// A backdrop tint (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) as the accent policy's
+/// gradient colour, 0xAABBGGRR.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn accent_tint(color: &str) -> Option<u32> {
+    let hex = color.trim().strip_prefix('#')?;
+    let full: String = match hex.len() {
+        3 | 4 => hex.chars().flat_map(|c| [c, c]).collect(),
+        6 | 8 => hex.to_string(),
+        _ => return None,
+    };
+    let channel = |i: usize| u32::from_str_radix(full.get(i..i + 2)?, 16).ok();
+    let alpha = if full.len() == 8 { channel(6)? } else { 0xff };
+    Some((alpha << 24) | (channel(4)? << 16) | (channel(2)? << 8) | channel(0)?)
+}
+
+/// The undocumented accent policy the shell's flyouts and taskbar use: the windows
+/// behind, blurred, under the window's transparent pixels, tinted with `tint`.
+#[cfg(target_os = "windows")]
+pub(super) fn accent_blur(
+    hwnd: *mut std::ffi::c_void,
+    accent: Accent,
+    tint: Option<u32>,
+) -> Result<(), String> {
     use std::ffi::c_void;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     #[repr(C)]
@@ -217,7 +288,18 @@ pub(super) fn accent_blur(hwnd: *mut std::ffi::c_void) -> Result<(), String> {
     type SetWindowCompositionAttribute =
         unsafe extern "system" fn(*mut c_void, *mut CompositionData) -> i32;
     const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
     const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+    // The blur takes no tint: with its gradient flag, Windows 11 draws a near-black
+    // opaque layer whatever the colour. The window's own translucent pixels tint it.
+    let (state, flags, gradient) = match accent {
+        Accent::Off => (ACCENT_DISABLED, 0, 0),
+        Accent::Blur => (ACCENT_ENABLE_BLURBEHIND, 0, 0),
+        // A fully clear gradient leaves acrylic unblurred on some builds: the
+        // faintest alpha keeps the blur, and the window background tints it.
+        Accent::Acrylic => (ACCENT_ENABLE_ACRYLICBLURBEHIND, 0, tint.unwrap_or(0x0100_0000)),
+    };
     unsafe {
         let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
         let Some(set) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast())
@@ -226,9 +308,9 @@ pub(super) fn accent_blur(hwnd: *mut std::ffi::c_void) -> Result<(), String> {
         };
         let set: SetWindowCompositionAttribute = std::mem::transmute(set);
         let mut policy = AccentPolicy {
-            state: ACCENT_ENABLE_BLURBEHIND,
-            flags: 0,
-            gradient: 0,
+            state,
+            flags,
+            gradient,
             animation: 0,
         };
         let mut data = CompositionData {
@@ -246,7 +328,7 @@ pub(super) fn accent_blur(hwnd: *mut std::ffi::c_void) -> Result<(), String> {
 #[cfg(not(target_os = "windows"))]
 pub(super) fn apply_window_backdrop(
     _: &Window,
-    _: crate::protocol::WindowBackdrop,
+    _: &crate::protocol::WindowOptions,
     _: bool,
 ) -> Result<(), String> {
     Ok(())

@@ -6,6 +6,7 @@ import { Slider } from "./controls";
 import { Button, Column, Diff, Input, ScrollArea, Text, Window, TextArea } from "./components";
 import { InputOTP } from "./form-controls";
 import { TitleBar } from "./components/titlebar";
+import type { WindowProps } from "./components/window";
 import { Svg } from "./components/svg";
 import { VirtualList } from "./virtual-list";
 import type { ComponentAdapter } from "./component-adapter";
@@ -56,6 +57,23 @@ describe("controlled native reconciliation", () => {
     app.update();
     await Promise.resolve();
     expect(bridge.commands.filter(command => command.type === "windowLevel")).toEqual([{ type: "windowLevel", level: "normal" }]);
+    app.close();
+  });
+
+  test("a backdrop changed by a render reaches the open window", async () => {
+    const bridge = new FakeBridge();
+    let backdrop: WindowProps["backdrop"] = "blur";
+    const app = createApp(() => <Window frameless backdrop={backdrop}><Text>x</Text></Window>, { bridge });
+    await app.ready;
+    bridge.commands.length = 0;
+    backdrop = "transparent";
+    app.update();
+    await Promise.resolve();
+    expect(bridge.commands.filter(command => command.type === "windowBackdrop")).toEqual([{ type: "windowBackdrop", backdrop: "transparent" }]);
+    backdrop = { material: "acrylic", keepWhenInactive: true, tint: "#20202080" };
+    app.update();
+    await Promise.resolve();
+    expect(bridge.commands.at(-1)).toEqual({ type: "windowBackdrop", backdrop: "acrylic", tint: "#20202080", keepInactive: true });
     app.close();
   });
 

@@ -8,6 +8,18 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 - Native ABI 11: the FFI bridge sends documents and commands to native as binary wire frames instead of JSON (`packages/core/src/bridge/wire.ts`, read by `native/src/protocol/wire.rs`): a versioned header, one length-prefixed op, a string table per frame, style keys as their schema ids (`wire-keys.ts`, generated from `native/src/protocol/schema.rs`), enum values as a byte, `#rrggbb` colours as three bytes, numbers as varints/f32/f64 and node styles as a table per op. A 2,000-row first render is 0.6 MB → 0.35 MB, written 4× faster in JS and read ~2× faster by native; a signal-sized patch reads in 0.7 µs instead of 1.2 µs. The packed `setNodes` format (`PACK`/`PackWriter`) is gone: signal flushes write a `setNodes` op, one record per run of sets of a node. Native still reads JSON (Go, the threadsafe bridge, debugging); `TARVE_WIRE=json` makes the Bun/Node bridge send JSON, and `decodeWire` turns a frame back into its command for devtools.
 
+### Added
+
+- `Window backdrop={{ material, tint, keepWhenInactive }}` (Windows): `keepWhenInactive` keeps `acrylic` translucent while the window is inactive (the accent acrylic the taskbar uses), so bars, docks and overlays with `activation="never"`, which are never active, no longer show the solid system material; `tint` tints that acrylic (`blur` takes its tint from an alpha window background: Windows 11 draws the accent blur's own tint as a near-black layer). Also in Go. When the accent material fails and the system material is drawn instead, an error event says so.
+- `windowBackdrop: "blur"` style (Windows 11, D3D11, see-through windows): the windows behind the window, blurred by the system compositor (the host backdrop of WinUI's Acrylic), under that box only, clipped to its corners (the largest `radius`) with antialiased edges and inside the rounded clip around it; it stays while the window is inactive, and the box's `background` tints it. While Windows "Transparency effects" is off the box shows its background alone, instead of the solid black DWM draws for the host backdrop then. A box of any radius in a larger window (a dock's pill) blurs only itself. A Windows.UI.Composition target under the UI's DirectComposition one holds it. Elsewhere the box shows its background only. Example: `examples/window-backdrop`.
+- `Window chrome="roundSmall"`: the system border with the small (4 px) corners of menus and flyouts. A fully clear root `borderColor` keeps the system corners (and the backdrop clipped to them) without the border.
+- In a checkout used as a package, the native runtime built last (`native/bin` or `native/<platform>`) is loaded; the debug build always won before, even when older than the packaged one.
+
+### Fixed
+
+- A `Window backdrop` changed while the app runs reaches the window (`windowBackdrop` command, core and Go): it was dropped, so turning `blur` into `transparent` left the blur on. DWM's previous material is taken off first. An opaque window still cannot become see-through, nor the reverse (an error event says so).
+- Go: `Window` passes `chrome` to the window (it was dropped, so `chrome: "none"` kept the system corners and border).
+
 ## 0.13.8 — 2026-11-23
 
 ### Changed

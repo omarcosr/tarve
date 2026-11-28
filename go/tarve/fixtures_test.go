@@ -88,6 +88,11 @@ var fixtures = map[string]func() Child{
 			TextArea(Props{"value": "line\r\nnext", "placeholder": "type", "submitOnEnter": true}),
 			Link(Props{"href": "https://example.com", "style": S{"fontSize": 18}}, "Docs"))
 	},
+	"bar": func() Child {
+		return Window(Props{"title": "bar", "width": 800, "height": 48, "frameless": true, "chrome": "roundSmall",
+			"backdrop": S{"material": "acrylic", "keepWhenInactive": true, "tint": "#20202080"}},
+			Text(nil, "bar"))
+	},
 	"audio": func() Child {
 		return Window(Props{"title": "audio", "width": 800, "height": 600},
 			Audio(Props{"id": "player", "src": "https://example.com/a.mp3", "controls": true, "muted": true, "ariaLabel": "Song", "style": S{"width": 400}}),
@@ -144,7 +149,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "glass", "audio", "biglist", "controls"} {
+	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "biglist", "controls"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

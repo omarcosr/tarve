@@ -662,6 +662,14 @@ describe("native TSX protocol", () => {
     const plain = compileTree(<Window><Text>App</Text></Window>).document.window;
     expect("level" in plain || "skipTaskbar" in plain || "desktopWidget" in plain || "backdrop" in plain || "activation" in plain).toBe(false);
   });
+  test("Window backdrop options keep acrylic while inactive, tint the accent material and pick small corners", () => {
+    const bar = compileTree(<Window frameless chrome="roundSmall" backdrop={{ material: "acrylic", keepWhenInactive: true, tint: "rgba(32, 32, 32, 0.5)" }}><Text>x</Text></Window>).document;
+    expect(bar.window).toMatchObject({ chrome: "roundSmall", backdrop: "acrylic", backdropKeepInactive: true, backdropTint: "#20202080" });
+    expect(bar.root.style.background).toMatch(/00$/);
+    expect(() => compileTree(<Window backdrop={{ material: "blur", tint: "#ff000033" }}><Text>x</Text></Window>)).toThrow(RangeError);
+    expect(() => compileTree(<Window backdrop={{ material: "mica", keepWhenInactive: true }}><Text>x</Text></Window>)).toThrow(RangeError);
+    expect(() => compileTree(<Window backdrop={{ material: "acrylic", tint: "#000" }}><Text>x</Text></Window>)).toThrow(RangeError);
+  });
   test("Window activation reaches the native window only when it is not normal", () => {
     expect(compileTree(<Window activation="whileEditing"><Text>x</Text></Window>).document.window.activation).toBe("whileEditing");
     expect(compileTree(<Window activation="never"><Text>x</Text></Window>).document.window.activation).toBe("never");

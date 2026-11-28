@@ -74,6 +74,11 @@ export const fixtures: Record<string, () => unknown> = {
       <Link href="https://example.com" style={{ fontSize: 18 }}>Docs</Link>
     </Window>
   ),
+  bar: () => (
+    <Window title="bar" width={800} height={48} frameless chrome="roundSmall" backdrop={{ material: "acrylic", keepWhenInactive: true, tint: "#20202080" }}>
+      <Text>bar</Text>
+    </Window>
+  ),
   audio: () => (
     <Window title="audio" width={800} height={600}>
       <audio id="player" src="https://example.com/a.mp3" controls muted ariaLabel="Song" style={{ width: 400 }} />

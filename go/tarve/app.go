@@ -586,6 +586,23 @@ func (a *App) renderQueued() {
 	if a.committed.Window["title"] != next.Window["title"] {
 		a.sendInternal(S{"type": "windowTitle", "title": next.Window["title"]})
 	}
+	backdrop := func(w S) any {
+		if b, ok := w["backdrop"]; ok {
+			return b
+		}
+		return "none"
+	}
+	if backdrop(a.committed.Window) != backdrop(next.Window) || a.committed.Window["backdropTint"] != next.Window["backdropTint"] ||
+		truthy(a.committed.Window["backdropKeepInactive"]) != truthy(next.Window["backdropKeepInactive"]) {
+		command := S{"type": "windowBackdrop", "backdrop": backdrop(next.Window)}
+		if tint, ok := next.Window["backdropTint"]; ok {
+			command["tint"] = tint
+		}
+		if truthy(next.Window["backdropKeepInactive"]) {
+			command["keepInactive"] = true
+		}
+		a.sendInternal(command)
+	}
 	a.committed, a.observed = next, nextObserved
 	a.syncMedia()
 	a.Timings = append(a.Timings, t)

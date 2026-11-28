@@ -664,8 +664,29 @@ func (c *compiler) windowOptions(p Props, style S) {
 	if a := str(p, "activation"); a == "never" || a == "whileEditing" {
 		c.window["activation"] = a
 	}
-	if b := str(p, "backdrop"); b != "" && b != "none" {
-		c.window["backdrop"] = b
+	if ch := str(p, "chrome"); ch == "none" || ch == "roundSmall" {
+		c.window["chrome"] = ch
+	}
+	backdrop, ok := asMap(p["backdrop"])
+	if !ok {
+		backdrop = map[string]any{"material": p["backdrop"]}
+	}
+	material, _ := backdrop["material"].(string)
+	if material != "" && material != "none" {
+		c.window["backdrop"] = material
+	}
+	keep := truthy(backdrop["keepWhenInactive"])
+	if keep {
+		if material != "acrylic" {
+			panic(`tarve: Window backdrop keepWhenInactive needs material "acrylic" (blur always stays; mica cannot)`)
+		}
+		c.window["backdropKeepInactive"] = true
+	}
+	if tint, ok := backdrop["tint"].(string); ok {
+		if !(material == "acrylic" && keep) {
+			panic(`tarve: Window backdrop tint applies to "acrylic" with keepWhenInactive; tint "blur" with an alpha window background, and the system Mica and Acrylic choose their own`)
+		}
+		c.window["backdropTint"] = resolveStyleString("background", tint, c.theme)
 	}
 }
 

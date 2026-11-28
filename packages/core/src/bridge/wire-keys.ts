@@ -164,6 +164,7 @@ export const STYLE_KEYS: readonly (readonly [name: string, values?: readonly str
   ["motionSafe"],
   ["dark"],
   ["baselineShift"],
+  ["windowBackdrop", ["none", "blur"]],
 ];
 
 /** Node fields by wire id (`NODE_PROPS`). */

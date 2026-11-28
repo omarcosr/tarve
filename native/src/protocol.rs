@@ -559,6 +559,14 @@ pub struct WindowOptions {
     /// What shows through where the window's frame is translucent.
     #[serde(default)]
     pub backdrop: WindowBackdrop,
+    /// Windows: the tint (`#rrggbbaa`) of the accent material Tarve sets itself
+    /// (`blur`, and `acrylic` kept while inactive).
+    #[serde(default)]
+    pub backdrop_tint: Option<String>,
+    /// Windows: `acrylic` stays translucent while the window is inactive (the accent
+    /// acrylic), as a bar that never activates needs.
+    #[serde(default)]
+    pub backdrop_keep_inactive: bool,
     /// Opens maximized (a restored window state); `width`/`height`/`position` are then
     /// its restored bounds.
     #[serde(default)]
@@ -580,6 +588,8 @@ pub struct WindowOptions {
 pub enum WindowChrome {
     #[default]
     System,
+    /// The system border with the small (4 px) corner radius of menus and flyouts.
+    RoundSmall,
     None,
 }
 
@@ -876,6 +886,15 @@ pub enum Command {
     },
     WindowOpacity {
         opacity: f64,
+    },
+    /// Another see-through backdrop for the open window (`transparent`, `blur`, `mica`,
+    /// `acrylic`); an opaque window cannot become see-through, nor the reverse.
+    WindowBackdrop {
+        backdrop: WindowBackdrop,
+        #[serde(default)]
+        tint: Option<String>,
+        #[serde(default, rename = "keepInactive")]
+        keep_inactive: bool,
     },
     /// Windows: dock the window as an AppBar on `edge` (`None` releases it).
     AppBar {
