@@ -160,7 +160,11 @@ export function callFrame(target: bigint, signature: FfiSymbol, name: string, ch
       } else if (type === "buffer") {
         if (value === null || value === undefined) view.setBigUint64(at, NULL_BUFFER, true);
         else if (!ArrayBuffer.isView(value)) throw new TypeError(`${name}: argument ${index} is not a TypedArray, DataView or Buffer`);
-        else {
+        // A detached buffer's address is null: the callee would write through it. Its views have
+        // byteLength 0, so the common case reads nothing more.
+        else if (value.byteLength === 0 && (value.buffer as { detached?: boolean }).detached) {
+          throw new TypeError(`${name}: argument ${index} is a view of a detached ArrayBuffer`);
+        } else {
           passed[next] = value;
           view.setBigUint64(at, BigInt(next++), true);
         }

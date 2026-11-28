@@ -184,6 +184,33 @@ fn a_decoration_painted_over_the_pressed_node_does_not_skip_its_keep_focus() {
 }
 
 #[test]
+fn a_focusable_surface_over_a_sibling_pressable_takes_focus_and_the_pressable_clicks() {
+    // <Row relative><Pressable absolute inset onClick={select}/><Surface focusable/></Row>:
+    // hit testing passes through the surface to the Pressable under it.
+    for focusable in [false, true] {
+        let mut select = node(
+            "select",
+            "pressable",
+            json!({"position":"absolute","top":0,"left":0,"right":0,"bottom":0}),
+            vec![],
+        );
+        select.focusable = focusable;
+        let mut surface = node("terminal", "surface", json!({"width":200,"height":60}), vec![]);
+        surface.focus_target = true;
+        let row = node(
+            "row",
+            "row",
+            json!({"position":"relative","width":200,"height":60}),
+            vec![select, surface],
+        );
+        let mut tree = focused_tree(vec![field(), row]);
+        let events = press(&mut tree, "terminal");
+        assert!(events.contains(&json!({"type":"click", "id":"select"})), "{focusable}");
+        assert_eq!(tree.focused.as_deref(), Some("terminal"), "{focusable}");
+    }
+}
+
+#[test]
 fn a_press_on_a_modal_panel_clears_focus_without_refocusing_its_first_control() {
     let fields = |second_value: &str| {
         let mut first = node("first", "input", json!({"width":200,"height":30}), vec![]);

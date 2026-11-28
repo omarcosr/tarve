@@ -65,8 +65,16 @@ const EMPTY: Slot = Slot {
 };
 static TABLE: [Slot; SLOTS] = [EMPTY; SLOTS];
 
+/// Queued records, in call order; `true` marks a reply ([`post_reply`]).
+#[derive(Default)]
+struct Queue {
+    records: VecDeque<(Vec<u8>, bool)>,
+    /// Replies among `records`: they do not count against [`MAX_QUEUED`].
+    replies: usize,
+}
+
 struct Calls {
-    queue: Mutex<VecDeque<Vec<u8>>>,
+    queue: Mutex<Queue>,
     wake: Mutex<Option<WakePipe>>,
     dropped: AtomicU64,
 }
@@ -74,7 +82,7 @@ struct Calls {
 fn calls() -> &'static Calls {
     static CALLS: OnceLock<Calls> = OnceLock::new();
     CALLS.get_or_init(|| Calls {
-        queue: Mutex::new(VecDeque::new()),
+        queue: Mutex::new(Queue::default()),
         wake: Mutex::new(None),
         dropped: AtomicU64::new(0),
     })
@@ -127,7 +135,7 @@ fn dispatch_plain(slot: &Slot, args: [u64; ARGS]) -> u64 {
         }
         _ => &[],
     };
-    push(record(id, args, copied, 0), true);
+    push(record(id, args, copied, 0), false);
     returns
 }
 
@@ -156,17 +164,18 @@ pub(crate) fn slot_of(address: u64) -> Option<usize> {
 /// entry. False when the slot is not open or the queue was full and the record was dropped.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn post(index: usize, args: [u64; ARGS], bytes: &[u8]) -> bool {
-    post_record(index, args, bytes, true)
+    post_record(index, args, bytes, false)
 }
 
 /// [`post`] for the one record a waiting caller needs (an async call's end): queued even when
-/// the queue is full, since dropping it would leave that caller waiting forever. Its sender
-/// queued the work behind it one call at a time, so this cannot grow the queue without bound.
+/// the queue is full, since dropping it would leave that caller waiting forever. Replies are
+/// bounded only by the async calls JavaScript keeps in flight, so they are counted apart: a
+/// burst of them never makes the bounded producers' posts drop.
 pub(crate) fn post_reply(index: usize, args: [u64; ARGS]) -> bool {
-    post_record(index, args, &[], false)
+    post_record(index, args, &[], true)
 }
 
-fn post_record(index: usize, args: [u64; ARGS], bytes: &[u8], bounded: bool) -> bool {
+fn post_record(index: usize, args: [u64; ARGS], bytes: &[u8], reply: bool) -> bool {
     let Some(slot) = TABLE.get(index) else {
         return false;
     };
@@ -176,21 +185,23 @@ fn post_record(index: usize, args: [u64; ARGS], bytes: &[u8], bounded: bool) -> 
     }
     push(
         record(id, args, &bytes[..bytes.len().min(MAX_COPY as usize)], 0),
-        bounded,
+        reply,
     )
 }
 
-/// Queues a record: false when the queue was full (`bounded`) and it was dropped (and counted).
-fn push(record: Vec<u8>, bounded: bool) -> bool {
+/// Queues a record: false when [`MAX_QUEUED`] other records wait already (a `reply` always
+/// queues) and it was dropped (and counted).
+fn push(record: Vec<u8>, reply: bool) -> bool {
     let calls = calls();
     let was_empty = {
         let mut queue = calls.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if bounded && queue.len() >= MAX_QUEUED {
+        if !reply && queue.records.len() - queue.replies >= MAX_QUEUED {
             calls.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let was_empty = queue.is_empty();
-        queue.push_back(record);
+        let was_empty = queue.records.is_empty();
+        queue.records.push_back((record, reply));
+        queue.replies += reply as usize;
         was_empty
     };
     // Android's QuickJS host wakes JavaScript through its loop (__tarveWake), not a socket.
@@ -302,7 +313,7 @@ pub(crate) fn close(address: u64) -> bool {
 pub(crate) fn poll(out: &mut [u8]) -> Result<usize, usize> {
     let mut queue = calls().queue.lock().unwrap_or_else(|p| p.into_inner());
     let mut written = 0;
-    while let Some(record) = queue.front() {
+    while let Some((record, reply)) = queue.records.front() {
         if written + record.len() > out.len() {
             if written == 0 {
                 return Err(record.len());
@@ -311,7 +322,8 @@ pub(crate) fn poll(out: &mut [u8]) -> Result<usize, usize> {
         }
         out[written..written + record.len()].copy_from_slice(record);
         written += record.len();
-        queue.pop_front();
+        queue.replies -= *reply as usize;
+        queue.records.pop_front();
     }
     Ok(written)
 }
@@ -580,6 +592,36 @@ mod tests {
         }
         assert_eq!(last, Some(2));
         assert_eq!(take_dropped(), 1);
+    }
+
+    #[test]
+    fn replies_beyond_the_limit_leave_room_for_bounded_posts() {
+        let _turn = serial();
+        let address = create(7007, 0, NO_COPY, 0).unwrap();
+        let index = slot_of(address).unwrap();
+        // More async calls in flight than the queue holds, all ending before JavaScript polls.
+        for _ in 0..MAX_QUEUED + 10 {
+            assert!(post_reply(index, [0; ARGS]));
+        }
+        take_dropped();
+        assert!(post(index, [1, 0, 0, 0, 0, 0], &[]), "a bounded post still fits");
+        assert!(close(address));
+        let mut out = vec![0u8; 1024 * 1024];
+        let mut seen = 0;
+        let mut posted = false;
+        loop {
+            let written = poll(&mut out).unwrap();
+            if written == 0 {
+                break;
+            }
+            for record in records(&out[..written]).into_iter().filter(|record| record.0 == 7007) {
+                seen += 1;
+                posted |= record.1[0] == 1;
+            }
+        }
+        assert_eq!((seen, posted), (MAX_QUEUED + 11, true));
+        assert_eq!(take_dropped(), 0);
+        assert_eq!(calls().queue.lock().unwrap().replies, 0, "polled replies leave the count");
     }
 
     #[test]

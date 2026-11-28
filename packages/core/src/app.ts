@@ -20,7 +20,7 @@ import { createMenuBarController, withMenuBar, type MenuBarItem, type MenuBarOpt
 import { onToastsChange, withToasts } from "./toast";
 import { onStoreChange, trackStoreReads, type StoreReads } from "./store";
 import { AppMenuBar, menuBarState } from "./menu-bar";
-import { withRenderScope } from "./render-scope";
+import { takeFocusRequest, withRenderScope } from "./render-scope";
 export type { MenuBarItem, MenuBarOptions } from "./app/menu-bar";
 
 const APP_MENU_BAR_ID = "tarve-menubar";
@@ -869,6 +869,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       last = id;
     }
     // Several appeared together: the last one in document order wins, as in a browser.
+    // A component's focus request (made by the handler behind this commit) comes after them.
+    const requested = takeFocusRequest(renderScope);
+    if (requested !== undefined && committed.nodes.has(requested)) last = requested;
     if (last !== undefined) sendInternal({ type: "focus", id: last }, { source: "bridge", event: "autoFocus", targetId: last });
   }
 

@@ -59,6 +59,16 @@ describe.skipIf(!hasNative)("pointerFunction", () => {
     expect(Math.sign(memcmp(text("abc"), text("abd"), 3))).toBe(-1);
   });
 
+  test("refuses a view of a detached ArrayBuffer instead of passing a null address", () => {
+    const memset = pointerFunction(address("c", "memset"), { args: ["buffer", "i32", "u64"], returns: "ptr" });
+    const buffer = new ArrayBuffer(8);
+    const bytes = new Uint8Array(buffer);
+    buffer.transfer();
+    expect(() => memset(bytes, 0x2a, 8n)).toThrow(TypeError);
+    expect(() => memset(bytes, 0x2a, 8n)).toThrow("detached");
+    expect(typeof memset(new Uint8Array(0), 0, 0n)).toBe("bigint");
+  });
+
   test("refuses what it cannot call before the first call", () => {
     const strlen = address("c", "strlen");
     expect(() => pointerFunction(0, { args: [] })).toThrow(TypeError);

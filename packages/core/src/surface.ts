@@ -53,6 +53,13 @@ export interface SurfaceProps extends BaseProps, FocusProps {
   focusable?: boolean;
   /** With `focusable`: focus it when it first appears (HTML `autofocus`). */
   autoFocus?: boolean;
+  /**
+   * With `focusable`: Escape pressed while it has focus (it keeps focus; overlays' onEscape does not run).
+   * Without it, an overlay's close: the topmost open node's `onEscape` runs on Escape.
+   */
+  onEscape?: () => void;
+  /** With `focusable`: each named key pressed while it has focus, after Tarve handled it. */
+  onKeyDown?: (key: string) => void;
   /** Linux on X11: an `X11Window` child the producer draws into instead of frames (faster; above the UI). */
   native?: boolean;
 }

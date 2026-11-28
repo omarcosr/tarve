@@ -4,7 +4,7 @@
 //! The library is opened with the app's linker namespace, so a bare `libplugin.so`
 //! resolves to the copy `tarve build` packed in the APK's lib/<abi>/.
 
-use crate::foreign_call::{self, Kind, Returned, Signature};
+use crate::foreign_call::{self, Kind, Returned, Signature, SignatureError};
 use rquickjs::function::Rest;
 use rquickjs::{ArrayBuffer, BigInt, Ctx, Exception, Function, Object, Value};
 use std::cell::Cell;
@@ -84,10 +84,20 @@ fn open<'js>(
                     &format!("{path}: symbol {symbol} not found: {}", dl_error()),
                 ));
             }
-            symbols.set(
-                symbol.as_str(),
-                bind(&ctx, &library, address as usize, signature, symbol.clone())?,
-            )?;
+            let function = match signature {
+                Ok(signature) => {
+                    bind(&ctx, &library, address as usize, signature, symbol.clone())?
+                }
+                // A prototype this architecture cannot call fails when called, not the whole
+                // library: a caller may declare an export it only uses on another platform.
+                Err(message) => {
+                    let message = format!("{symbol}: {message}");
+                    Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+                        Err::<(), _>(Exception::throw_type(&ctx, &message))
+                    })?
+                }
+            };
+            symbols.set(symbol.as_str(), function)?;
         }
         Ok(())
     })();
@@ -102,11 +112,12 @@ fn open<'js>(
     Ok(opened)
 }
 
+/// The declared prototype; inside, an error when this architecture cannot call it.
 fn signature<'js>(
     ctx: &Ctx<'js>,
     symbol: &str,
     definition: &Object<'js>,
-) -> rquickjs::Result<Signature> {
+) -> rquickjs::Result<Result<Signature, String>> {
     let kind = |name: &str| {
         Kind::parse(name).ok_or_else(|| {
             Exception::throw_type(ctx, &format!("{symbol}: unsupported FFI type {name}"))
@@ -122,8 +133,11 @@ fn signature<'js>(
         Some(name) => kind(&name)?,
         None => Kind::Void,
     };
-    Signature::new(args, returns)
-        .map_err(|message| Exception::throw_type(ctx, &format!("{symbol}: {message}")))
+    match Signature::new(args, returns) {
+        Ok(signature) => Ok(Ok(signature)),
+        Err(SignatureError::Unsupported(message)) => Ok(Err(message)),
+        Err(error) => Err(Exception::throw_type(ctx, &format!("{symbol}: {error}"))),
+    }
 }
 
 fn bind<'js>(

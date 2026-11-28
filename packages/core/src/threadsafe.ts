@@ -92,8 +92,18 @@ let socket: Socket | undefined;
 let reconnect: ReturnType<typeof setTimeout> | undefined;
 let pollBuffer = new Uint8Array(64 * 1024);
 
+/**
+ * The entry points bound on `platform`: messageWindow's only on Windows (stubs elsewhere), and
+ * `tarve_message_window_set_reply` takes 7 integer arguments, more than x86-64 Android's host FFI
+ * passes in registers.
+ */
+export function ownSymbols(platform: string = process.platform): Partial<typeof SYMBOLS> {
+  if (platform === "win32") return SYMBOLS;
+  return Object.fromEntries(Object.entries(SYMBOLS).filter(([name]) => !name.startsWith("tarve_message_window_")));
+}
+
 function native(): PluginLibrary<typeof SYMBOLS>["symbols"] {
-  library ??= openPluginLibrary(ownLibraryPath("threadsafeCallback"), SYMBOLS, "threadsafeCallback");
+  library ??= openPluginLibrary(ownLibraryPath("threadsafeCallback"), ownSymbols() as typeof SYMBOLS, "threadsafeCallback");
   return library.symbols;
 }
 

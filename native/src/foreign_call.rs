@@ -293,11 +293,13 @@ mod queue {
 
     /// Closes `queue`: its worker finishes what is queued and ends, then the library is released.
     pub(crate) fn close_queue(queue: u32) -> bool {
-        queues()
+        let removed = queues()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&queue)
-            .is_some()
+            .remove(&queue);
+        // Dropped after the lock: it may hold the last reference to the library, and unloading
+        // runs its detach code (DllMain), which must not wait on other queues' opens and calls.
+        removed.is_some()
     }
 
     #[cfg(target_os = "windows")]

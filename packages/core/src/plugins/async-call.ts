@@ -107,6 +107,11 @@ export function asyncQueue(path: string, owner: string): AsyncQueue {
           try {
             status = call(...values) as number;
           } catch (error) {
+            // Thrown before `queued` (a bad argument) or by the native call itself after it.
+            if (pending.delete(id)) {
+              inFlight--;
+              finish();
+            }
             reject(error);
             releaseWhenIdle();
             return;

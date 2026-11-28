@@ -79,9 +79,23 @@ test("autoFocus focuses a focusable surface or view, not a plain one", () => {
   expect(tree.autoFocus).toEqual(["terminal"]);
 });
 
-test("a press on the Combobox popup leaves focus in its search field", () => {
-  const tree = compileTree(<Window>
-    <Combobox id="fruit" open query="" options={[{ value: "a", label: "Apple" }]} />
-  </Window>);
-  expect(tree.nodes.get("fruit-content")!.keepFocus).toBe(true);
+test("choosing a Combobox option gives focus back to its trigger once the popup closes", async () => {
+  const bridge = new FocusBridge();
+  let open = true;
+  let value: string | undefined;
+  const app = createApp(() => (
+    <Window>
+      <Combobox id="fruit" open={open} query="" value={value} options={[{ value: "a", label: "Apple" }]}
+        onOpenChange={next => { open = next; }} onValueChange={next => { value = next; }} />
+    </Window>
+  ), { bridge });
+  await app.ready;
+  bridge.emit({ type: "click", id: "fruit-option-a" });
+  await tick();
+  expect(value).toBe("a");
+  const patch = bridge.commands.findLastIndex(command => command.type !== "focus");
+  const focus = bridge.commands.findIndex(command => command.type === "focus");
+  expect(bridge.commands.filter(command => command.type === "focus")).toEqual([{ type: "focus", id: "fruit-trigger" }]);
+  expect(focus).toBeGreaterThan(patch);
+  app.close();
 });

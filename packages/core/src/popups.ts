@@ -2,7 +2,7 @@ import type { Control, Style } from "./protocol";
 import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
 import { Button, Column, Icon, Pressable, Row, Scroll, Text, Input, View, type IconName } from "./components";
 import { theme } from "./theme";
-import { scopedState } from "./render-scope";
+import { currentRenderScope, requestFocus, scopedState } from "./render-scope";
 
 const c = theme.colors;
 export const POPUP_Z_INDEX = 1000;
@@ -520,9 +520,12 @@ export function Combobox({
   const setOpen = (next: boolean) => {
     if (!disabled) onOpenChange?.(next);
   };
+  const scope = currentRenderScope();
   const choose = (next: string) => {
     onValueChange?.(next);
     setOpen(false);
+    // The chosen option leaves with the popup: focus goes back to the trigger, as a Select keeps it.
+    requestFocus(scope, `${id}-trigger`);
   };
   return jsx(View, {
     id,

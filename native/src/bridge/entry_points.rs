@@ -660,8 +660,9 @@ mod async_status {
     pub(super) const PANICKED: i32 = -7;
 }
 
-/// Loads the library at `path` (NUL-terminated UTF-8) for async calls: a queue, one per library
-/// and process-wide unique, whose worker thread runs its calls in order, one at a time, and which
+/// Loads the library at `path` (NUL-terminated UTF-8) for async calls: a new queue per call
+/// (opening the same library twice gives two queues, each holding its own reference to it),
+/// process-wide unique, whose worker thread runs its calls in order, one at a time, and which
 /// keeps the library loaded until tarve_ffi_queue_close. 0 when the library does not load.
 ///
 /// # Safety

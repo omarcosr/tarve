@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { openPluginLibrary, type PluginLibrary } from "./ffi";
-import { asyncCallbackOpen } from "./async-call";
+import { asyncCallbackOpen, asyncQueue } from "./async-call";
 import { nativePath } from "../bridge/runtime";
+import { threadsafeNative } from "../threadsafe";
 
 // Async symbols call through tarve_native, as pointerFunction does (see pointer.test.ts).
 const hasNative = (() => { try { nativePath(); return true; } catch { return false; } })();
@@ -71,5 +72,34 @@ describe.skipIf(!hasNative)("async plugin symbols", () => {
     await tick();
     expect(asyncCallbackOpen()).toBe(false);
     lib.close();
+  });
+
+  test("a view of a detached ArrayBuffer is refused with a TypeError, not passed as null", async () => {
+    const lib = openPluginLibrary(crt, { memset: { args: ["buffer", "i32", "u64"], returns: "ptr", async: true } });
+    const buffer = new ArrayBuffer(8);
+    const bytes = new Uint8Array(buffer);
+    buffer.transfer();
+    const refused = lib.symbols.memset(bytes, 0x2a, 8n);
+    await expect(refused).rejects.toThrow(TypeError);
+    await expect(lib.symbols.memset(bytes, 0x2a, 8n)).rejects.toThrow("detached");
+    lib.close();
+  });
+
+  test("a call whose native entry throws once it is queued is not left in flight", async () => {
+    const native = threadsafeNative() as Record<string, unknown>;
+    const queue = asyncQueue(crt, "test");
+    const strlen = queue.bind("strlen", { args: ["buffer"], returns: "u64", async: true });
+    const real = native.tarve_ffi_call_async;
+    native.tarve_ffi_call_async = () => { throw new Error("native threw"); };
+    try {
+      await expect(strlen(text("x"))).rejects.toThrow("native threw");
+    } finally {
+      native.tarve_ffi_call_async = real;
+    }
+    let unloaded = false;
+    queue.close(() => { unloaded = true; });
+    expect(unloaded).toBe(true);
+    await tick();
+    expect(asyncCallbackOpen()).toBe(false);
   });
 });

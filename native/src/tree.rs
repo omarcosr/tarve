@@ -1835,8 +1835,6 @@ pub struct Tree {
     ime: Option<ImeComposition>,
     ime_blocked: Option<ImeBlock>,
     modal_focus_returns: Vec<(String, Option<String>)>,
-    /// The active modal the last pruning saw: one newly open takes first focus once.
-    pruned_modal: Option<String>,
     pub layouts: u64,
     /// The window size of the last full layout; a layout within boundaries keeps it.
     laid_out_size: Option<(f32, f32)>,
@@ -2148,7 +2146,6 @@ impl Tree {
             ime: None,
             ime_blocked: None,
             modal_focus_returns: Vec::new(),
-            pruned_modal: None,
             layouts: 0,
             laid_out_size: None,
             paint_changed: HashSet::default(),
@@ -2526,9 +2523,10 @@ impl Tree {
         });
         self.prune_images();
         self.prune_svgs();
-        let restore_focus = self.modal_focus_transition(previous_modal, previous_focus);
+        let (modal_changed, restore_focus) =
+            self.modal_focus_transition(previous_modal, previous_focus);
         let keyboard = self.focus_visible;
-        self.prune_interaction();
+        self.prune_interaction(modal_changed);
         if let Some(id) = restore_focus {
             self.focus_with_visibility(&id, keyboard);
         }
@@ -2913,9 +2911,10 @@ impl Tree {
         }
         self.prune_images();
         self.prune_svgs();
-        let restore_focus = self.modal_focus_transition(previous_modal, previous_focus);
+        let (modal_changed, restore_focus) =
+            self.modal_focus_transition(previous_modal, previous_focus);
         let keyboard = self.focus_visible;
-        self.prune_interaction();
+        self.prune_interaction(modal_changed);
         if let Some(id) = restore_focus {
             self.focus_with_visibility(&id, keyboard);
         }
@@ -3268,9 +3267,10 @@ impl Tree {
         });
         self.prune_images();
         self.prune_svgs();
-        let restore_focus = self.modal_focus_transition(previous_modal, previous_focus);
+        let (modal_changed, restore_focus) =
+            self.modal_focus_transition(previous_modal, previous_focus);
         let keyboard = self.focus_visible;
-        self.prune_interaction();
+        self.prune_interaction(modal_changed);
         if let Some(id) = restore_focus {
             self.focus_with_visibility(&id, keyboard);
         }
@@ -3278,14 +3278,15 @@ impl Tree {
         Ok(())
     }
 
+    /// Whether the active modal changed, and the node to give focus back to.
     fn modal_focus_transition(
         &mut self,
         previous_modal: Option<String>,
         previous_focus: Option<String>,
-    ) -> Option<String> {
+    ) -> (bool, Option<String>) {
         let next_modal = self.active_modal().map(str::to_string);
         if previous_modal == next_modal {
-            return None;
+            return (false, None);
         }
 
         let valid_return = |id: &str| self.entries.contains_key(id);
@@ -3297,11 +3298,14 @@ impl Tree {
                     .position(|(modal, _)| modal == &next)
                 {
                     let closed = self.modal_focus_returns.split_off(position + 1);
-                    return closed
-                        .into_iter()
-                        .rev()
-                        .filter_map(|(_, focus)| focus)
-                        .find(|id| valid_return(id));
+                    return (
+                        true,
+                        closed
+                            .into_iter()
+                            .rev()
+                            .filter_map(|(_, focus)| focus)
+                            .find(|id| valid_return(id)),
+                    );
                 }
 
                 let fallback = previous_focus.filter(|id| valid_return(id)).or_else(|| {
@@ -3318,15 +3322,18 @@ impl Tree {
                         .is_some_and(|entry| entry.node.modal)
                 });
                 self.modal_focus_returns.push((next, fallback));
-                None
+                (true, None)
             }
             None => {
                 let closed = std::mem::take(&mut self.modal_focus_returns);
-                closed
-                    .into_iter()
-                    .rev()
-                    .filter_map(|(_, focus)| focus)
-                    .find(|id| valid_return(id))
+                (
+                    true,
+                    closed
+                        .into_iter()
+                        .rev()
+                        .filter_map(|(_, focus)| focus)
+                        .find(|id| valid_return(id)),
+                )
             }
         }
     }
@@ -6834,7 +6841,8 @@ impl Tree {
     pub fn focus(&mut self, id: &str) -> Option<String> {
         self.focus_with_visibility(id, true)
     }
-    fn prune_interaction(&mut self) {
+    /// `modal_changed`: the update opened, closed or switched the active modal.
+    fn prune_interaction(&mut self, modal_changed: bool) {
         self.edit_history.retain(|id, _| {
             self.entries
                 .get(id)
@@ -6871,8 +6879,6 @@ impl Tree {
         }
         // A modal's first control takes focus when the modal opens or the focused node is gone,
         // not when focus was cleared on purpose inside it (a press on the panel, `app.blur()`).
-        let modal_opened = modal != self.pruned_modal;
-        self.pruned_modal = modal.clone();
         let lost = self.focused.is_some();
         if !keep_focused {
             // Moving focus into a modal keeps the input modality: a mouse-opened
@@ -6885,7 +6891,7 @@ impl Tree {
             self.selection_anchor = None;
             self.text_dragging = false;
             if modal.is_some()
-                && (lost || modal_opened)
+                && (lost || modal_changed)
                 && let Some(id) = self.focus_order().into_iter().next()
             {
                 let _ = self.focus_with_visibility(&id, keyboard);
@@ -7426,26 +7432,42 @@ impl Tree {
     /// Where a press (on anything but a text field) sends keyboard focus, as a DOM `mousedown`
     /// does: walking up from the deepest pressed node, the first that takes focus, else nowhere.
     /// A drag region (a title bar) or a `keepFocus` node on the way leaves it where it is.
-    /// The walk starts inside the pressed node: a decorative node painted above it but outside
-    /// it is not what was pressed.
+    /// Hit testing passes through what is no control, so the pressed node (`hovered`) may lie
+    /// under the deepest node at the pointer rather than around it: a focusable surface over a
+    /// sibling Pressable, a decoration over a toolbar. Then the deepest node's own branch, up
+    /// to the ancestor it shares with the pressed node, decides first, then the pressed node's.
     fn press_focus(&self, hovered: Option<&str>) -> PressFocus {
         let modal = self.active_modal();
-        let path = self.hover_path();
-        let mut current = match hovered {
-            Some(hovered) if !path.iter().any(|id| id == hovered) => Some(hovered.to_string()),
-            _ => path.last().cloned(),
-        };
-        while let Some(id) = current {
-            let Some(entry) = self.entries.get(&id) else {
-                break;
-            };
+        let decide = |id: &str| {
+            let entry = self.entries.get(id)?;
             if entry.node.keep_focus || entry.node.drag_region {
-                return PressFocus::Keep;
+                Some(PressFocus::Keep)
+            } else if self.takes_focus_in(id, modal) {
+                Some(PressFocus::Focus(id.to_string()))
+            } else {
+                None
             }
-            if self.takes_focus_in(&id, modal) {
-                return PressFocus::Focus(id);
+        };
+        let parent = |id: &str| self.entries.get(id).and_then(|entry| entry.parent.clone());
+        let mut current = self.hover_path().pop();
+        if let Some(hovered) = hovered {
+            let mut shared = vec![hovered.to_string()];
+            while let Some(next) = parent(shared.last().expect("starts with hovered")) {
+                shared.push(next);
             }
-            current = entry.parent.clone();
+            while let Some(id) = current.as_deref().filter(|id| !shared.iter().any(|s| s == id)) {
+                if let Some(answer) = decide(id) {
+                    return answer;
+                }
+                current = parent(id);
+            }
+            current = Some(hovered.to_string());
+        }
+        while let Some(id) = current {
+            if let Some(answer) = decide(&id) {
+                return answer;
+            }
+            current = parent(&id);
         }
         PressFocus::Release
     }

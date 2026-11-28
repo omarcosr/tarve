@@ -50,6 +50,25 @@ export function scopedState<T>(key: symbol, create: () => T, scope: object = act
   return value;
 }
 
+const FOCUS_REQUEST = Symbol("tarve.focusRequest");
+const focusRequest = (scope: object) => scopedState(FOCUS_REQUEST, () => ({ id: undefined as string | undefined }), scope);
+
+/**
+ * A component's `app.focus`: the app rendering `scope` focuses `id` after its next commit (a
+ * Combobox giving focus back to its trigger as its popup closes). The latest request wins.
+ */
+export function requestFocus(scope: object, id: string): void {
+  focusRequest(scope).id = id;
+}
+
+/** The pending focus request of `scope`, now taken. */
+export function takeFocusRequest(scope: object): string | undefined {
+  const request = focusRequest(scope);
+  const id = request.id;
+  request.id = undefined;
+  return id;
+}
+
 /** Forgets every scoped state of a scope (tests). */
 export function resetScopedState(scope: object = activeRenderScope): void {
   scopedStores.delete(scope);
