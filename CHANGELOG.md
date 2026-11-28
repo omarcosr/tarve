@@ -2,7 +2,7 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte` and `@tarve/mcp` are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
-## 0.14.0-alpha — unreleased
+## 0.14.0-alpha — 2026-11-29
 
 ### Changed (breaking)
 
