@@ -99,3 +99,37 @@ test("choosing a Combobox option gives focus back to its trigger once the popup 
   expect(focus).toBeGreaterThan(patch);
   app.close();
 });
+
+test("a Combobox focus request dies with a render that throws, not moving focus on a later commit", async () => {
+  const bridge = new FocusBridge();
+  const errors: string[] = [];
+  let open = true;
+  let value: string | undefined;
+  let failNext = false;
+  let other = 0;
+  const app = createApp(() => {
+    if (failNext) {
+      failNext = false;
+      throw new Error("render failed");
+    }
+    return (
+      <Window>
+        <Combobox id="fruit" open={open} query="" value={value} options={[{ value: "a", label: "Apple" }]}
+          onOpenChange={next => { open = next; }} onValueChange={next => { value = next; failNext = true; }} />
+        <Pressable id="other" onClick={() => { other++; }}><Text>{`Other ${other}`}</Text></Pressable>
+      </Window>
+    );
+  }, { bridge, onError: event => errors.push(String((event.error as Error).message)) });
+  await app.ready;
+  bridge.emit({ type: "click", id: "fruit-option-a" });
+  await tick();
+  expect(errors).toEqual(["render failed"]);
+  const before = bridge.commands.length;
+  bridge.emit({ type: "click", id: "other" });
+  await tick();
+  expect(other).toBe(1);
+  expect(bridge.commands.length).toBeGreaterThan(before);
+  expect(errors).toEqual(["render failed"]);
+  expect(bridge.commands.filter(command => command.type === "focus")).toEqual([]);
+  app.close();
+});

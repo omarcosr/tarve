@@ -6383,6 +6383,16 @@ impl Tree {
 
     /// Root-to-leaf ids of the deepest node under the pointer, whatever its kind.
     pub(crate) fn hover_path(&self) -> Vec<String> {
+        self.hover_path_marked()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// [`Self::hover_path`], each id with whether its own rect (after offsets and transforms)
+    /// contains the pointer: an ancestor is on the path also when only an overflowing descendant
+    /// is under it. The path starts at the root, or at the portal root whose layer was hit.
+    fn hover_path_marked(&self) -> Vec<(String, bool)> {
         if !self.entries.contains_key(&self.root) {
             return Vec::new();
         }
@@ -6410,7 +6420,7 @@ impl Tree {
         clip: BoxRect,
         mouse: vello::kurbo::Point,
         muted: bool,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<(String, bool)>> {
         let entry = self.entries.get(id)?;
         let (mouse, clip) = match self.node_transform(id, offset) {
             Some(transform) => {
@@ -6446,11 +6456,11 @@ impl Tree {
                 mouse,
                 muted,
             ) {
-                path.insert(0, id.to_string());
+                path.insert(0, (id.to_string(), rect.contains(mouse)));
                 return Some(path);
             }
         }
-        (!muted && rect.contains(mouse)).then(|| vec![id.to_string()])
+        (!muted && rect.contains(mouse)).then(|| vec![(id.to_string(), true)])
     }
 
     fn hit_root(&self, scroll_only: bool) -> Option<String> {
@@ -7436,6 +7446,9 @@ impl Tree {
     /// under the deepest node at the pointer rather than around it: a focusable surface over a
     /// sibling Pressable, a decoration over a toolbar. Then the deepest node's own branch, up
     /// to the ancestor it shares with the pressed node, decides first, then the pressed node's.
+    /// On that branch only nodes whose own rect holds the pointer decide (not the Pressable an
+    /// overflowing badge belongs to), and it ends at its layer's portal root (a pass-through
+    /// tooltip lane does not hand the press to its owner's row).
     fn press_focus(&self, hovered: Option<&str>) -> PressFocus {
         let modal = self.active_modal();
         let decide = |id: &str| {
@@ -7449,17 +7462,20 @@ impl Tree {
             }
         };
         let parent = |id: &str| self.entries.get(id).and_then(|entry| entry.parent.clone());
-        let mut current = self.hover_path().pop();
+        let path = self.hover_path_marked();
+        let mut current = path.last().map(|(id, _)| id.clone());
         if let Some(hovered) = hovered {
             let mut shared = vec![hovered.to_string()];
             while let Some(next) = parent(shared.last().expect("starts with hovered")) {
                 shared.push(next);
             }
-            while let Some(id) = current.as_deref().filter(|id| !shared.iter().any(|s| s == id)) {
-                if let Some(answer) = decide(id) {
+            for (id, under) in path.iter().rev() {
+                if shared.contains(id) {
+                    break;
+                }
+                if let Some(answer) = under.then(|| decide(id)).flatten() {
                     return answer;
                 }
-                current = parent(id);
             }
             current = Some(hovered.to_string());
         }

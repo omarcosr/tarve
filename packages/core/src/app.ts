@@ -535,6 +535,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** Renders the queued update and sends its patch. */
   function renderQueued(): void {
     queued = false;
+    // The focus request of the handler behind this render: applied only if it commits, so a
+    // render that throws does not leave it for a later, unrelated commit.
+    const requestedFocus = takeFocusRequest(renderScope);
     if (ended || closing || !committed || !observed) return;
     const updateStarted = performance.now();
 
@@ -587,7 +590,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     committed = next;
     observed = nextObserved;
     syncBindings(next);
-    syncMedia();
+    syncMedia(requestedFocus);
     jsStats.update.push(performance.now() - updateStarted);
   }
 
@@ -852,14 +855,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
   let systemMediaAction: SystemMediaSession["onAction"];
 
-  function syncMedia(): void {
+  function syncMedia(requested?: string): void {
     if (!ended && committed) syncLoadedMedia(committed);
-    syncAutoFocus();
+    syncAutoFocus(requested);
   }
 
   /** `autoFocus` controls already focused, kept while their node stays in the tree. */
   const autoFocused = new Set<string>();
-  function syncAutoFocus(): void {
+  function syncAutoFocus(requested: string | undefined): void {
     if (ended || !committed) return;
     for (const id of autoFocused) if (!committed.nodes.has(id)) autoFocused.delete(id);
     let last: string | undefined;
@@ -870,7 +873,6 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     }
     // Several appeared together: the last one in document order wins, as in a browser.
     // A component's focus request (made by the handler behind this commit) comes after them.
-    const requested = takeFocusRequest(renderScope);
     if (requested !== undefined && committed.nodes.has(requested)) last = requested;
     if (last !== undefined) sendInternal({ type: "focus", id: last }, { source: "bridge", event: "autoFocus", targetId: last });
   }

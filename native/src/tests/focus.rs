@@ -210,6 +210,68 @@ fn a_focusable_surface_over_a_sibling_pressable_takes_focus_and_the_pressable_cl
     }
 }
 
+fn press_at(tree: &mut Tree, x: f64, y: f64) -> Vec<serde_json::Value> {
+    tree.pointer_move(x, y);
+    let mut events = tree.pointer_down();
+    events.extend(tree.pointer_up());
+    events.extend(tree.take_interaction_events());
+    events
+}
+
+#[test]
+fn a_badge_overflowing_its_control_onto_a_neighbour_leaves_focus_to_the_pressed_neighbour() {
+    let neighbour = node("b", "pressable", json!({"width":100,"height":30}), vec![]);
+    // Pressable A's badge (top:-6, left:-6) is painted over B's right edge.
+    let badge = node(
+        "badge",
+        "view",
+        json!({"position":"absolute","top":-6,"left":-6,"width":12,"height":12}),
+        vec![],
+    );
+    let owner = node("a", "pressable", json!({"width":100,"height":30}), vec![badge]);
+    let row = node("row", "row", json!({"width":200,"height":30}), vec![neighbour, owner]);
+    let mut tree = focused_tree(vec![field(), row]);
+    tree.compute(400.0, 400.0).unwrap();
+    let a = tree.entries["a"].rect;
+    let (x, y) = (a.x0 - 3.0, a.y0 + 2.0);
+    let b = tree.entries["b"].rect;
+    assert!(b.x0 < x && x < b.x1 && b.y0 < y && y < b.y1, "the point is on B");
+    let events = press_at(&mut tree, x, y);
+    assert_eq!(
+        tree.hover_path().last().map(String::as_str),
+        Some("badge"),
+        "the badge is the deepest node at the pointer"
+    );
+    assert!(events.contains(&json!({"type":"click", "id":"b"})));
+    assert_eq!(tree.focused.as_deref(), Some("b"));
+}
+
+#[test]
+fn a_portal_pass_through_area_does_not_hand_focus_to_its_logical_ancestors() {
+    // A controlled-open tooltip's lane, a portal declared inside a focusable list row, painted
+    // over the Pressable below that row.
+    let mut lane = node(
+        "tip-lane",
+        "view",
+        json!({"position":"absolute","top":30,"left":0,"width":200,"height":30,"pointerEvents":"auto"}),
+        vec![],
+    );
+    lane.portal = true;
+    let list_row = node("list-row", "pressable", json!({"width":200,"height":30}), vec![lane]);
+    let below = node("below", "pressable", json!({"width":200,"height":30}), vec![]);
+    let mut tree = focused_tree(vec![field(), list_row, below]);
+    tree.compute(400.0, 400.0).unwrap();
+    assert_eq!(tree.entries["tip-lane"].rect, tree.entries["below"].rect);
+    let events = press(&mut tree, "below");
+    assert_eq!(
+        tree.hover_path(),
+        vec!["tip-lane".to_string()],
+        "the lane is the deepest node at the pointer"
+    );
+    assert!(events.contains(&json!({"type":"click", "id":"below"})));
+    assert_eq!(tree.focused.as_deref(), Some("below"));
+}
+
 #[test]
 fn a_press_on_a_modal_panel_clears_focus_without_refocusing_its_first_control() {
     let fields = |second_value: &str| {

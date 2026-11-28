@@ -88,8 +88,10 @@ fn open<'js>(
                 Ok(signature) => {
                     bind(&ctx, &library, address as usize, signature, symbol.clone())?
                 }
-                // A prototype this architecture cannot call fails when called, not the whole
-                // library: a caller may declare an export it only uses on another platform.
+                // Only an export that exists (found above) but whose prototype this
+                // architecture cannot call in registers is deferred: it fails when called, not
+                // the whole library, since a caller may declare an export it only uses on
+                // another platform. A missing export still fails the dlopen.
                 Err(message) => {
                     let message = format!("{symbol}: {message}");
                     Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
