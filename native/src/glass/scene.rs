@@ -456,6 +456,7 @@ impl PaintTarget for GlassScene {
 /// whether the last frame had glass. Without, each item is encoded as it is made; with (or when
 /// glass turns up unannounced, painting the frame again), the frame is recorded once, its glass
 /// found in the list and the scene encoded from it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn paint_scene(
     tree: &mut crate::tree::Tree,
     scale: f64,

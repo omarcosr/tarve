@@ -14,7 +14,9 @@ use vello::peniko::Color;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod cpu;
 mod scene;
-pub(crate) use scene::{GlassFrame, paint_scene};
+pub(crate) use scene::GlassFrame;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use scene::paint_scene;
 
 /// Shapes one merged surface fuses (as the D3D11 renderer).
 pub(crate) const MAX_SHAPES: usize = 8;

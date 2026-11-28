@@ -366,7 +366,7 @@ pub(crate) fn guard(f: impl FnOnce() -> Result<i32, String>) -> i32 {
     }
 }
 const MAX_JSON_INPUT_BYTES: u32 = 128 * 1024 * 1024;
-
+#[cfg(any(target_os = "windows", test))]
 unsafe fn read_json<T: serde::de::DeserializeOwned>(ptr: *const u8, len: u32) -> Result<T, String> {
     let bytes = unsafe { input_bytes(ptr, len)? };
     serde_json::from_slice(bytes).map_err(|e| e.to_string())

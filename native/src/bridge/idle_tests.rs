@@ -44,13 +44,16 @@ pub(crate) fn connect(name: &str) -> std::os::unix::net::UnixStream {
     client
 }
 
+/// Takes at most one wake byte off the socket (`UnixStream::peek` is unstable): each test asks
+/// once per wake it expects.
 #[cfg(unix)]
-pub(crate) fn pending(client: &std::os::unix::net::UnixStream) -> u32 {
+pub(crate) fn pending(mut client: &std::os::unix::net::UnixStream) -> u32 {
+    use std::io::Read;
     let mut byte = [0u8; 1];
-    match client.peek(&mut byte) {
+    match client.read(&mut byte) {
         Ok(read) => read as u32,
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => 0,
-        Err(error) => panic!("peek wake socket: {error}"),
+        Err(error) => panic!("read wake socket: {error}"),
     }
 }
 
