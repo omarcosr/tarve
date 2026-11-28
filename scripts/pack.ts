@@ -10,6 +10,9 @@ const dist = join(root, "dist");
 const stage = join(dist, ".pack");
 /** `files` entries a pack may go without. */
 const OPTIONAL = new Set(["native/android"]);
+/** `--local` (pack:local) packs the host's own runtime only: package:local builds no other OS's. */
+const local = process.argv.includes("--local");
+const otherHostRuntimes = new Set(["native/win32-x64", "native/linux-x64"]);
 
 const PUBLISHED_FIELDS = [
   "name", "version", "description", "license", "keywords", "homepage", "repository", "bugs",
@@ -28,7 +31,7 @@ try {
   for (const entry of manifest.files) {
     const source = join(root, entry);
     // The Android runtime is built on a machine with the NDK; CI and release packs may lack it.
-    if (!existsSync(source) && OPTIONAL.has(entry)) {
+    if (!existsSync(source) && (OPTIONAL.has(entry) || (local && otherHostRuntimes.has(entry)))) {
       console.warn(`pack: ${entry} not built, packed without it`);
       continue;
     }

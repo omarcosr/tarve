@@ -5,6 +5,7 @@
 // (tarve_ffi_call_async), runs the call on the queue's worker thread (its async calls run in order,
 // one at a time) and posts the result to a threadsafe callback (native/src/threadsafe.rs), which
 // wakes this thread.
+import { ownLibraryPath } from "../bridge/binding";
 import { threadsafeNative, threadsafeRecordCallback, type ThreadsafeCallback } from "../threadsafe";
 import { callFrame, type FrameInvoke } from "./pointer";
 import { registerAsyncCalls, type FfiSymbol } from "./ffi";
@@ -56,6 +57,8 @@ export interface AsyncQueue {
 
 /** Opens a queue for the library at `path` (already open with the runtime's FFI). */
 export function asyncQueue(path: string, owner: string): AsyncQueue {
+  // Bun on Android: names this feature in the error, not the threadsafe callbacks it is built on.
+  ownLibraryPath(`${owner}: async symbols`);
   const native = threadsafeNative();
   // Native ids are process-wide: two copies of this module (two bundles, a Worker) never share a queue.
   const queue = native.tarve_ffi_queue_open(cString(path));

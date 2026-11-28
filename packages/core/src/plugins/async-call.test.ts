@@ -46,6 +46,18 @@ describe.skipIf(!hasNative)("async plugin symbols", () => {
     await expect(lib.symbols.strlen(text("x"))).rejects.toThrow("closed");
   });
 
+  test("Bun on Android, whose native library is in another process, refuses them naming async symbols", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "android" });
+    process.env.TARVE_ANDROID_BRIDGE_FD = "3";
+    try {
+      expect(() => asyncQueue(crt, "plugin")).toThrow("plugin: async symbols needs the QuickJS runtime on Android");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      delete process.env.TARVE_ANDROID_BRIDGE_FD;
+    }
+  });
+
   test("a missing symbol fails when the library opens", () => {
     expect(() => openPluginLibrary(crt, { no_such_symbol_here: { args: [], async: true } })).toThrow();
   });

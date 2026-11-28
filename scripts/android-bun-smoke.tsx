@@ -2,7 +2,7 @@
 //   bunx tarve build scripts/android-bun-smoke.tsx --target android-x64 --runtime bun --permission CAMERA
 // install, launch, and read `adb logcat -s tarve`: the app logs one "android-bun-smoke" JSON line
 // (Bun APIs inside the app sandbox, the bridge round trip, notify and permissions), then closes.
-import { Button, Column, Text, Window, createApp } from "@tarve/core";
+import { Button, Column, Text, Window, createApp, openPluginLibrary, threadsafeCallback } from "@tarve/core";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 
@@ -46,6 +46,10 @@ await check("worker", async () => {
 });
 await check("layout", () => app.layout(["status"])?.status?.width ?? null);
 await check("checkPermissions", () => app.checkPermissions(["CAMERA"]));
+// Async plugin symbols and threadsafe callbacks need Tarve's native library in this process: a clear error, no crash.
+await check("syncSymbol", () => openPluginLibrary("libc.so", { abs: { args: ["i32"], returns: "i32" } }).symbols.abs(-3));
+await check("asyncSymbol", () => openPluginLibrary("libc.so", { strlen: { args: ["buffer"], returns: "u64", async: true } }) && "opened");
+await check("threadsafeCallback", () => threadsafeCallback(() => {}, { args: [] }) && "created");
 await check("notify", () => { app.notify({ title: "Tarve on Bun", body: "Sent from a Bun app on Android" }); return true; });
 status = "done";
 app.update();
