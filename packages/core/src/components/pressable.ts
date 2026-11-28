@@ -18,6 +18,8 @@ export interface PressableProps extends ViewProps, DraggableProps {
   onEscape?: () => void;
   onKeyDown?: (key: string) => void;
   onBlur?: () => void;
+  /** It took keyboard focus. */
+  onFocus?: () => void;
   modal?: boolean;
 }
 

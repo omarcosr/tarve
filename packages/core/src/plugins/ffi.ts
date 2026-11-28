@@ -4,6 +4,16 @@
 // The Go runtime has no JavaScript and loads no plugins. Anything else fails with
 // PluginFfiUnsupportedError rather than a cryptic module-not-found error.
 import { HostFfiUnavailableError, runtimeHost, type FfiBackend, type HostLibrary } from "../host/index.ts";
+import type { AsyncQueue } from "./async-call";
+
+/**
+ * `async` symbols' queue maker, registered by ./async-call.ts (imported by @tarve/core's entry): this
+ * module stays free of the threadsafe-callback and bridge modules it needs.
+ */
+let asyncQueue: (() => AsyncQueue) | undefined;
+export function registerAsyncCalls(create: () => AsyncQueue): void {
+  asyncQueue = create;
+}
 
 export type { FfiBackend };
 
@@ -21,6 +31,13 @@ export interface FfiSymbol {
   readonly args: readonly FfiType[];
   /** Default: "void". */
   readonly returns?: FfiType;
+  /**
+   * Runs each call on a native worker thread of the library (its async calls run in order, one at
+   * a time) and returns a Promise, so a slow call does not freeze the UI. Buffer arguments are kept
+   * alive until the call ends; do not change them meanwhile. i64/u64/ptr results come back as
+   * BigInt. Up to 4 buffer arguments; stack arguments as `pointerFunction`.
+   */
+  readonly async?: boolean;
 }
 
 export type FfiSymbols = Readonly<Record<string, FfiSymbol>>;
@@ -39,11 +56,20 @@ type ReturnValue<T> =
   T extends "buffer" ? never :
   number;
 
+/** What an `async` symbol's Promise resolves to: 64-bit integers and addresses always as BigInt. */
+type AsyncReturnValue<T> =
+  T extends "void" | undefined ? void :
+  T extends "bool" ? boolean :
+  T extends "i64" | "u64" | "ptr" ? bigint :
+  number;
+
 export type ArgValues<A extends readonly FfiType[]> = { -readonly [K in keyof A]: ArgValue<A[K]> };
 
 /** The JavaScript functions a symbol declaration gives. */
 export type FfiFunctions<S extends FfiSymbols> = {
-  readonly [K in keyof S]: (...args: ArgValues<S[K]["args"]>) => ReturnValue<S[K]["returns"]>;
+  readonly [K in keyof S]: S[K] extends { readonly async: true }
+    ? (...args: ArgValues<S[K]["args"]>) => Promise<AsyncReturnValue<S[K]["returns"]>>
+    : (...args: ArgValues<S[K]["args"]>) => ReturnValue<S[K]["returns"]>;
 };
 
 export interface PluginLibrary<S extends FfiSymbols> {
@@ -75,6 +101,7 @@ export function validateSymbols(symbols: FfiSymbols): void {
     if (symbol.returns !== undefined && !RETURN_TYPES.has(symbol.returns)) {
       throw new TypeError(`Native symbol ${name}: unsupported return type ${String(symbol.returns)}`);
     }
+    if (symbol.async !== undefined && typeof symbol.async !== "boolean") throw new TypeError(`Native symbol ${name}: async must be a boolean`);
   }
 }
 
@@ -98,15 +125,31 @@ export function openPluginLibrary<const S extends FfiSymbols>(path: string, symb
         if (error instanceof HostFfiUnavailableError) throw new PluginFfiUnsupportedError(`${owner}: ${error.message}.`);
         throw new Error(`${owner}: could not load native library ${path}: ${(error as Error).message}`, { cause: error });
       }
+      const asyncNames = Object.keys(symbols).filter(name => symbols[name]!.async);
+      let queue: AsyncQueue | undefined;
+      let bound = library.symbols;
+      if (asyncNames.length) {
+        try {
+          if (!asyncQueue) throw new Error(`${owner}: async symbols need @tarve/core's entry module (plugins/async-call.ts) loaded`);
+          const created = asyncQueue();
+          queue = created;
+          bound = { ...library.symbols, ...Object.fromEntries(asyncNames.map(name => [name, created.bind(path, name, symbols[name]!, owner)])) };
+        } catch (error) {
+          library.close();
+          throw error;
+        }
+      }
       let closed = false;
       return {
         path,
         ffi: ffi.backend,
-        symbols: library.symbols as FfiFunctions<S>,
+        symbols: bound as FfiFunctions<S>,
         close() {
           if (closed) return;
           closed = true;
-          library.close();
+          // Async calls in flight run to their end before the library goes away.
+          if (queue) queue.close(() => library.close());
+          else library.close();
         },
       };
 }

@@ -161,6 +161,9 @@ node_props! {
     "reportPointer" => report_pointer,
     "windowAction" => window_action,
     "motionFrom" => motion_from,
+    "keepFocus" => keep_focus,
+    "focusTarget" => focus_target,
+    "reportKeys" => report_keys,
 }
 
 /// A node with every field at the default its JSON would get when absent.
@@ -218,6 +221,9 @@ fn blank_node(id: String, kind: String, style: NodeStyle) -> Node {
         report_pointer: false,
         window_action: String::new(),
         motion_from: Value::Null,
+        keep_focus: false,
+        focus_target: false,
+        report_keys: false,
     }
 }
 

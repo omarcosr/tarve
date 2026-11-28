@@ -14,6 +14,7 @@ use crate::{
 use base64::Engine as _;
 mod baseline;
 mod deferred_layout;
+mod focus;
 mod gestures;
 mod input_and_scroll;
 mod layout_bench;
@@ -2305,7 +2306,10 @@ fn variable_virtual_list_reports_focused_row_key_and_clears_it_on_blur() {
     let _ = tree.focus("focused-editor");
     assert_eq!(
         tree.take_interaction_events(),
-        vec![json!({"type":"virtualListFocus","id":"focused-list","key":"s:row"})]
+        vec![
+            json!({"type":"focus","id":"focused-editor"}),
+            json!({"type":"virtualListFocus","id":"focused-list","key":"s:row"})
+        ]
     );
 
     assert_eq!(tree.blur().as_deref(), Some("focused-editor"));
@@ -2471,7 +2475,10 @@ fn variable_virtual_list_parked_editor_retains_focus_value_and_caret_and_leaves_
     );
     assert_eq!(
         tree.take_interaction_events(),
-        vec![json!({"type":"virtualListFocus","id":"parking-list","key":null})]
+        vec![
+            json!({"type":"focus","id":"parking-next"}),
+            json!({"type":"virtualListFocus","id":"parking-list","key":null})
+        ]
     );
 }
 

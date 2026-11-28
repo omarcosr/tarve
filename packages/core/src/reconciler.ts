@@ -57,6 +57,8 @@ export interface CompiledTree {
 }
 const kinds = new Set(["window", "titlebar", "view", "row", "column", "text", "markdown", "code", "diff", "button", "image", "svg", "scroll", "input", "textarea", "pressable", "slider", "splitter", "video", "surface"]);
 const interactiveKinds = new Set(["button", "input", "textarea", "pressable", "slider", "splitter"]);
+/** Kinds `focusable` turns into a focus target. */
+const FOCUS_TARGET_KINDS = new Set(["view", "row", "column", "surface"]);
 
 function focusOutlineOverrides(style: NonNullable<NativeNode["style"]["focus"]> | undefined) {
   if (!style) return {};
@@ -720,6 +722,11 @@ export function compileTree(
     if (p.onLongPress) node.longPress = true;
     if (p.onPinch) node.pinch = true;
     if (p.onPointerMove || p.onPointerLeave) node.reportPointer = true;
+    // `focusable` on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
+    // the app, and Enter/Space are no clicks.
+    if (p.focusable === true && FOCUS_TARGET_KINDS.has(nativeType)) node.focusTarget = true;
+    if (p.onKeyDown && (nativeType === "input" || nativeType === "textarea" || node.focusTarget)) node.reportKeys = true;
+    if (p.keepFocus === true) node.keepFocus = true;
     if (p.showLineNumbers !== undefined) node.showLineNumbers = p.showLineNumbers;
     if (p.wordDiff !== undefined) node.wordDiff = p.wordDiff;
     if (p.collapsedPaths !== undefined) node.collapsedPaths = [...p.collapsedPaths];

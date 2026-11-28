@@ -84,6 +84,23 @@ export interface BaseProps {
   onPointerMove?: (point: { x: number; y: number }) => void;
   /** The pointer left this node and its children (DOM `pointerleave`). */
   onPointerLeave?: () => void;
+  /**
+   * A press on this node, or on anything inside it that cannot take focus, leaves keyboard focus
+   * where it is (DOM `preventDefault()` on `mousedown`): an editor toolbar that must not take the
+   * caret away. Without it such a press clears focus, as in the DOM; title bars keep it anyway.
+   */
+  keepFocus?: boolean;
+}
+/** Focus and key callbacks of a node that can hold keyboard focus. */
+export interface FocusProps {
+  /** It took keyboard focus (press, Tab, `app.focus`, autoFocus). */
+  onFocus?: () => void;
+  /** It lost keyboard focus. */
+  onBlur?: () => void;
+  /** Escape pressed while it has focus; it keeps focus (call `app.blur()` to let go). Overlays' onEscape does not run. */
+  onEscape?: () => void;
+  /** Each named key (Enter, Escape, Tab, arrows, Backspace…) pressed while it has focus, after Tarve handled it. Typed text goes to onChange. */
+  onKeyDown?: (key: string) => void;
 }
 export type IntrinsicStateStyle = StateStyle & {
   backgroundColor?: string;

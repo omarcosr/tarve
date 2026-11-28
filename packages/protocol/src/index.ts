@@ -1,6 +1,6 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
-export const NATIVE_ABI_VERSION = 11;
-export const PROTOCOL_VERSION = 64;
+export const NATIVE_ABI_VERSION = 12;
+export const PROTOCOL_VERSION = 65;
 export * from "./values";
 import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
 export type { StyleKey, StateStyleKey, RunStyleKey } from "./generated/style-keys";
@@ -367,6 +367,12 @@ export interface NativeNode {
   pinch?: boolean;
   /** Native sends `pointerMove` events with the pointer's position inside the node while it is over it. */
   reportPointer?: boolean;
+  /** A press on it (or inside it, on what cannot take focus) leaves keyboard focus where it is. */
+  keepFocus?: boolean;
+  /** A non-control node (surface, view) that takes keyboard focus without click activation. */
+  focusTarget?: boolean;
+  /** Emit `key` events for every key handled while it has focus. */
+  reportKeys?: boolean;
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   /** Optional initial numeric values used only when the native node is first mounted. */
   motionFrom?: MotionValues;
@@ -554,6 +560,8 @@ export type NativeCommand =
   | { type: "frameOverlay"; enabled: boolean }
   | { type: "frameRate"; maxFps: number | null }
   | { type: "focus"; id: string }
+  /** Clears keyboard focus; with `id`, only when that node has it. */
+  | { type: "blur"; id?: string }
   | { type: "capturePointer"; id: string | null }
   | { type: "scrollToItem"; id: string; index: number; offset?: number; smooth?: boolean }
   /** A scroll area's offsets, applied after the next layout; a missing axis stays, offsets clamp to the end. */
@@ -666,7 +674,8 @@ export type NativeEvent =
   /** Windows "Transparency effects" changed while the window has a `mica`, `acrylic` or `blur` backdrop. */
   | { type: "transparencyEffects"; enabled: boolean }
   | { type: "media"; id: string; event: "loadedmetadata" | "canplay" | "waiting" | "progress" | "audiotracks" | "texttracks" | "cuechange" | "play" | "pause" | "timeupdate" | "seeking" | "seeked" | "ended" | "error"; time?: number; duration?: number | null; paused?: boolean; message?: string; code?: MediaErrorCode; /** End (s) of the buffered range holding the current time. */ buffered?: number; /** `loadedmetadata`: the served file's name (after redirects). */ filename?: string; /** `audiotracks`: the media's audio streams; `playable: false` has no decoder here. */ audioTracks?: { id: number; label: string; language: string; enabled: boolean; codec?: string; playable?: boolean }[]; /** `texttracks`: subtitle streams in the file. */ textTracks?: { id: number; label: string; language: string; enabled: boolean }[]; /** `cuechange`: the subtitle text shown now. */ cueText?: string; videoWidth?: number; videoHeight?: number }
-  | { type: "escape" }
+  /** Escape Tarve did not use; `target` is the focused node. */
+  | { type: "escape"; target?: string | null }
   | { type: "click"; id: string }
   | { type: "context"; id: string; x: number; y: number }
   | { type: "longPress"; id: string }
@@ -719,6 +728,7 @@ export type NativeEvent =
   | { type: "pointer"; phase: "down" | "up" | "wheel"; id: string | null; x: number; y: number; button?: number; deltaX?: number; deltaY?: number; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
   | { type: "keyboard"; phase: "down" | "up"; id: string | null; key: string; code: string; repeat: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
   | { type: "blur"; id: string }
+  | { type: "focus"; id: string }
   /** An `image` node's source failed to load or decode. */
   | { type: "imageError"; id: string; src: string; message: string }
   | { type: "shortcut"; shortcut: string }

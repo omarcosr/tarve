@@ -3862,6 +3862,14 @@ impl ApplicationHandler<Command> for App {
                 }
                 accessibility_changed = true;
             }
+            Command::Blur { id } => {
+                if (id.is_none() || self.tree.focused == id)
+                    && let Some(blurred) = self.tree.release_focus()
+                {
+                    self.events.push(json!({"type":"blur", "id":blurred}));
+                    accessibility_changed = true;
+                }
+            }
             Command::CapturePointer { id } => {
                 for event in self.tree.capture_pointer(id) {
                     self.events.push(event);
@@ -4096,9 +4104,7 @@ impl ApplicationHandler<Command> for App {
                         .tree
                         .wheel_2d(delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0)),
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
-                    "key" if text.as_deref() == Some("Escape") => {
-                        vec![json!({"type":"escape"})]
-                    }
+                    "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
                     "key" => self.tree.key(text.as_deref().unwrap_or("")),
                     _ => vec![],
                 };
@@ -4547,12 +4553,7 @@ impl ApplicationHandler<Command> for App {
                         "End"
                     }),
                     Key::Named(NamedKey::Escape) => {
-                        let handled = self.tree.key("Escape");
-                        if handled.is_empty() {
-                            events.push(json!({"type":"escape"}));
-                        } else {
-                            events.extend(handled);
-                        }
+                        events.extend(self.tree.escape());
                         None
                     }
                     Key::Character(value)

@@ -1,8 +1,8 @@
 import type { Style } from "../protocol";
 import { markPure } from "../memo";
-import { jsx, type BaseProps, type BindableChild, type DropTargetProps, type FileDropTargetProps, type Reactive, type VNode } from "../jsx-runtime";
+import { jsx, type BaseProps, type BindableChild, type DropTargetProps, type FileDropTargetProps, type FocusProps, type Reactive, type VNode } from "../jsx-runtime";
 
-export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps {
+export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps, FocusProps {
   /** Values may be signals: setting one restyles this box without a render. */
   style?: Reactive<Style>;
   children?: BindableChild;
@@ -22,6 +22,7 @@ export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTa
   onOutsideClick?: () => void;
   dragRegion?: boolean;
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
+  /** On a View, Row or Column: takes keyboard focus without click activation (see `Surface` `focusable`). */
   focusable?: boolean;
   /** Focus this control when it first appears (HTML `autofocus`); interactive views only (Pressable). */
   autoFocus?: boolean;

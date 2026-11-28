@@ -103,7 +103,8 @@ Não implementado (documentado; avisos emitidos):
 
 1. **Plugins nativos dentro do runtime Rust** (registrar elementos/renderização customizados, receber eventos do loop nativo) exigem uma extensão do C ABI em `native/src/bridge.rs` (ex.: `tarve_register_plugin(vtable)` + bump de `ABI_VERSION`) e um comando de protocolo genérico `{ type: "plugin", plugin, method, payload, requestId }` com evento `pluginResult` (bump de `PROTOCOL_VERSION` em `packages/protocol/src/index.ts` e `native/src/protocol.rs`). Fora do escopo por regra (sem editar `native/src`). Hoje a lib do plugin roda no processo JS via FFI, separada do runtime.
 2. Callbacks nativo→JS (ponteiros de função) não são expostos: `bun:ffi` tem `JSCallback`, `node:ffi` tem `function`, mas a semântica de thread difere; proposta para a API 1.x: `ctx.callback(signature, fn)` só na thread JS.
-3. Retornos `cstring`/structs não estão no conjunto de tipos (usar `buffer` + comprimento).
+3. Chamadas assíncronas: implementadas. Um símbolo com `async: true` roda em uma thread nativa por biblioteca (`tarve_ffi_call_async`, fila FIFO) e devolve Promise; o resultado volta pela fila de threadsafe callbacks. Bun, Node e txiki verificados (`smoke:pointer-function`); Android/QuickJS implementado (threadsafe acorda o loop do host) mas não compilado aqui (sem NDK).
+4. Retornos `cstring`/structs não estão no conjunto de tipos (usar `buffer` + comprimento).
 4. Android: embutimento no APK pendente (ver acima); Bun no Android com bridge remoto (`TARVE_ANDROID_BRIDGE_FD`) carregaria a lib no processo Bun, não na activity.
 5. `loadPlugins()` usa `import()` dinâmico: serve para dev/ferramentas; apps compilados devem importar plugins estaticamente.
 

@@ -3,6 +3,7 @@
 import { writeFileSync } from "node:fs";
 import { openPluginLibrary, PluginFfiUnsupportedError } from "../packages/core/src/plugins/ffi";
 import { pointerFunction } from "../packages/core/src/plugins/pointer";
+import "../packages/core/src/plugins/async-call";
 
 const text = (value: string) => new TextEncoder().encode(`${value}\0`);
 
@@ -68,5 +69,21 @@ check("unsupported is typed", () => {
     return error instanceof PluginFfiUnsupportedError;
   }
 });
+
+// `async: true` library symbols: same call path, run on a native worker thread.
+const crt = openPluginLibrary(process.platform === "win32" ? "ucrtbase.dll" : "libc.so.6", {
+  memset: { args: ["buffer", "i32", "u64"], returns: "ptr", async: true },
+  strlen: { args: ["buffer"], returns: "u64", async: true },
+});
+try {
+  const bytes = new Uint8Array(6);
+  const start = await crt.symbols.memset(bytes.subarray(1), 0x2a, 4n);
+  results["async buffer"] = [typeof start, ...bytes];
+  results["async in order"] = (await Promise.all(["a", "tarve", "async"].map(value => crt.symbols.strlen(text(value))))).map(String);
+} catch (error) {
+  results["async"] = `${(error as Error).name}: ${(error as Error).message}`;
+}
+crt.close();
+results["async after close"] = await crt.symbols.strlen(text("x")).then(() => "resolved", () => "rejected");
 
 writeFileSync(process.argv.at(-1)!, JSON.stringify(results));

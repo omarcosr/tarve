@@ -956,6 +956,13 @@ enum SelectableTextHit {
     Text(String),
 }
 
+/// What a press on something that cannot take focus does with keyboard focus.
+enum PressFocus {
+    Focus(String),
+    Keep,
+    Release,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UserSelectMode {
     None,
@@ -6639,12 +6646,13 @@ impl Tree {
     }
 
     fn interactive(&self, id: &str) -> bool {
-        let Some(target) = self.entries.get(id) else {
-            return false;
-        };
-        if !target.node.interactive() {
-            return false;
-        }
+        self.entries
+            .get(id)
+            .is_some_and(|target| target.node.interactive())
+            && self.enabled_chain(id)
+    }
+    /// No node from `id` up to the root is disabled or `display: none`.
+    fn enabled_chain(&self, id: &str) -> bool {
         let mut current = Some(id);
         while let Some(current_id) = current {
             let Some(entry) = self.entries.get(current_id) else {
@@ -6656,6 +6664,19 @@ impl Tree {
             current = entry.parent.as_deref();
         }
         true
+    }
+    /// Whether `id` can hold keyboard focus now: a control or focus target, enabled and shown up
+    /// to the root, and inside the active modal if there is one.
+    fn takes_focus(&self, id: &str) -> bool {
+        self.takes_focus_in(id, self.active_modal())
+    }
+    /// `takes_focus` with the active modal looked up once by the caller.
+    fn takes_focus_in(&self, id: &str, modal: Option<&str>) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.node.takes_focus())
+            && self.enabled_chain(id)
+            && modal.is_none_or(|modal| self.is_descendant_of(id, modal))
     }
     fn accessibility_interactive(&self, id: &str) -> bool {
         !self.is_virtual_parked(id)
@@ -6686,11 +6707,7 @@ impl Tree {
         let modal = self.active_modal();
         let mut group_choice = HashMap::<String, String>::default();
         for id in &self.order {
-            if !self.interactive(id)
-                || self.is_virtual_parked(id)
-                || !self.entries[id].node.focusable
-                || modal.is_some_and(|modal| !self.is_descendant_of(id, modal))
-            {
+            if !self.takes_focus_in(id, modal) || self.is_virtual_parked(id) {
                 continue;
             }
             if let Some(group) = self.roving_group(id) {
@@ -6718,10 +6735,8 @@ impl Tree {
         self.order
             .iter()
             .filter(|id| {
-                self.interactive(id)
+                self.takes_focus_in(id, modal)
                     && !self.is_virtual_parked(id)
-                    && self.entries[*id].node.focusable
-                    && modal.is_none_or(|modal| self.is_descendant_of(id, modal))
                     && self
                         .roving_group(id)
                         .is_none_or(|group| group_choice.get(group) == Some(*id))
@@ -6741,11 +6756,7 @@ impl Tree {
 
     fn focus_with_visibility(&mut self, id: &str, visible: bool) -> Option<String> {
         self.vertical_goal = None;
-        let modal = self.active_modal();
-        if !self.interactive(id)
-            || !self.entries[id].node.focusable
-            || modal.is_some_and(|modal| !self.is_descendant_of(id, modal))
-        {
+        if !self.takes_focus(id) {
             return None;
         }
         self.set_focus_visible(visible);
@@ -6753,6 +6764,8 @@ impl Tree {
         if self.focused.as_deref() != Some(id) {
             self.ime_cancel();
             blurred = self.focused.replace(id.to_string());
+            self.pending_interaction_events
+                .push(json!({"type":"focus", "id":id}));
             self.selection_anchor = None;
             self.text_dragging = false;
             self.static_selection = None;
@@ -6829,13 +6842,10 @@ impl Tree {
             .as_deref()
             .is_some_and(|id| self.interactive(id));
         let modal = self.active_modal().map(str::to_string);
-        let keep_focused = self.focused.as_deref().is_some_and(|id| {
-            self.interactive(id)
-                && self.entries[id].node.focusable
-                && modal
-                    .as_deref()
-                    .is_none_or(|modal| self.is_descendant_of(id, modal))
-        });
+        let keep_focused = self
+            .focused
+            .as_deref()
+            .is_some_and(|id| self.takes_focus_in(id, modal.as_deref()));
         let keep_pressed = self
             .pressed
             .as_deref()
@@ -7388,6 +7398,56 @@ impl Tree {
         self.sync_virtual_focus();
         blurred
     }
+    /// Clears keyboard focus alone (DOM `blur()`, a press on something that cannot take focus):
+    /// a press in progress keeps its click. The node that had it, if any.
+    pub fn release_focus(&mut self) -> Option<String> {
+        self.focused.as_ref()?;
+        self.vertical_goal = None;
+        self.text_dragging = false;
+        self.ime_cancel();
+        let blurred = self.focused.take();
+        self.focus_visible = false;
+        self.caret = 0;
+        self.selection_anchor = None;
+        self.dirty.paint = true;
+        self.dirty.full_paint = true;
+        self.sync_virtual_focus();
+        blurred
+    }
+    /// Where a press that reaches no node able to take focus sends keyboard focus, as a DOM
+    /// `mousedown` does: to the nearest node around the pressed point that takes it, else nowhere.
+    /// A drag region (a title bar) or a `keepFocus` node on the way leaves it where it is.
+    fn press_focus(&self, hovered: Option<&str>) -> PressFocus {
+        let modal = self.active_modal();
+        let mut current = self
+            .hover_path()
+            .pop()
+            .or_else(|| hovered.map(str::to_string));
+        while let Some(id) = current {
+            let Some(entry) = self.entries.get(&id) else {
+                break;
+            };
+            if self.takes_focus_in(&id, modal) {
+                return PressFocus::Focus(id);
+            }
+            if entry.node.keep_focus || entry.node.drag_region {
+                return PressFocus::Keep;
+            }
+            current = entry.parent.clone();
+        }
+        PressFocus::Release
+    }
+    /// Escape: Tarve's own use of it (cancelling a drag, closing a select), else an `escape`
+    /// event for the app, naming the focused node (`target`) so that a focused field's own
+    /// `onEscape` takes it before the topmost overlay's.
+    pub fn escape(&mut self) -> Vec<Value> {
+        let handled = self.key("Escape");
+        if handled.is_empty() {
+            vec![json!({"type":"escape", "target":self.focused})]
+        } else {
+            handled
+        }
+    }
     pub fn pointer_down(&mut self) -> Vec<Value> {
         self.vertical_goal = None;
         self.pointer_drag = None;
@@ -7440,11 +7500,19 @@ impl Tree {
             });
         self.long_press_down();
         let mut events = vec![];
-        if let Some(id) = self.hovered.clone() {
+        let hovered_field = self
+            .hovered
+            .as_deref()
+            .is_some_and(|id| matches!(self.entries[id].node.kind.as_str(), "input" | "textarea"));
+        if let Some(id) = self
+            .hovered
+            .clone()
+            .filter(|id| hovered_field || self.takes_focus(id))
+        {
             if let Some(blurred) = self.focus_with_visibility(&id, false) {
                 events.push(json!({"type":"blur", "id":blurred}));
             }
-            if matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea") {
+            if hovered_field {
                 if self.ime_target() == Some(id.as_str()) {
                     self.ime_cancel();
                 }
@@ -7474,15 +7542,19 @@ impl Tree {
                 self.text_dragging = false;
             }
         } else {
-            if let Some(blurred) = self.blur() {
+            // Nothing here takes focus itself: as in the DOM, it moves to the nearest ancestor
+            // that does, or leaves (typing no longer reaches a field the user pressed away from).
+            self.text_dragging = false;
+            let blurred = match self.press_focus(self.hovered.as_deref()) {
+                PressFocus::Focus(id) => self.focus_with_visibility(&id, false),
+                PressFocus::Keep => None,
+                PressFocus::Release => self.release_focus(),
+            };
+            if let Some(blurred) = blurred {
                 events.push(json!({"type":"blur", "id":blurred}));
             }
         }
-        let hovered_editable = self
-            .hovered
-            .as_deref()
-            .is_some_and(|id| matches!(self.entries[id].node.kind.as_str(), "input" | "textarea"));
-        if hovered_editable {
+        if hovered_field {
             self.static_selection = None;
             self.static_text_dragging = false;
         } else if let Some(id) = selectable_text.as_deref() {
@@ -8279,6 +8351,15 @@ impl Tree {
         self.static_selected_text()
     }
     pub fn key(&mut self, key: &str) -> Vec<Value> {
+        // `onKeyDown` of a focused field or focus target: queued, so it follows what the key did.
+        if let Some(id) = self.focused.as_deref().filter(|id| {
+            self.entries
+                .get(*id)
+                .is_some_and(|entry| entry.node.report_keys)
+        }) {
+            self.pending_interaction_events
+                .push(json!({"type":"key", "id":id, "key":key}));
+        }
         if !matches!(
             key,
             "ArrowUp" | "ArrowDown" | "ShiftArrowUp" | "ShiftArrowDown"

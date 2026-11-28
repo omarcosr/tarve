@@ -204,7 +204,7 @@ impl AccessibilityTree {
                     && !node.modal
                     && node.labelled_by.is_empty()
                     && node.text.is_empty()
-                    && !(node.focusable && node.interactive())
+                    && !node.takes_focus()
                     && !referenced.contains(id)
             })
             .collect()
@@ -763,7 +763,7 @@ impl AccessibilityTree {
             }
 
             if !Self::effectively_disabled(tree, native_id) {
-                if tarve_node.focusable && tarve_node.interactive() {
+                if tarve_node.takes_focus() {
                     node.add_action(Action::Focus);
                 }
                 let invokable = tarve_node.kind == "button"

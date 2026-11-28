@@ -199,7 +199,7 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
     if (!highlight && !state.picking) return;
     const container: NativeNode = state.picking
       ? {
-        id: INSPECTOR_CAPTURE_ID, kind: "pressable", focusable: false, reportPointer: true,
+        id: INSPECTOR_CAPTURE_ID, kind: "pressable", focusable: false, keepFocus: true, reportPointer: true,
         style: { position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: 2_000_000_000, cursor: "crosshair", background: "#3b82f60d" },
         children: highlight ? [highlight] : [],
       }

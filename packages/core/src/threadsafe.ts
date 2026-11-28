@@ -63,6 +63,11 @@ const SYMBOLS = {
   tarve_com_object: { args: ["buffer", "u32", "buffer", "u32"], returns: "u64" },
   tarve_com_release: { args: ["u64"], returns: "i32" },
   tarve_last_error: { args: ["buffer", "u32"], returns: "i32" },
+  // Async plugin symbols (./plugins/async-call.ts) post their results to a callback of this instance.
+  tarve_ffi_check: { args: ["buffer"], returns: "i32" },
+  tarve_ffi_call_async: { args: ["buffer", "buffer", "buffer", "buffer", "buffer", "u32", "u64", "u32"], returns: "i32" },
+  tarve_ffi_queue_close: { args: ["u32"], returns: "i32" },
+  tarve_ffi_symbol: { args: ["buffer", "buffer"], returns: "u64" },
   // messageWindow (./message-window.ts) queues into this library's callbacks: it must bind the same
   // instance (a Node.js single executable app loads each dlopen of its embedded library anew).
   tarve_message_window_open: { args: ["buffer", "u32", "u64"], returns: "u64" },

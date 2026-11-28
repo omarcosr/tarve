@@ -185,6 +185,85 @@ pub(crate) unsafe fn call(address: usize, signature: &Signature, raw: &[u64]) ->
     unsafe { abi::call(address, signature, raw) }
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The worker thread of each queue (one per plugin library with async symbols).
+fn queues() -> &'static std::sync::Mutex<std::collections::HashMap<u32, std::sync::mpsc::Sender<Job>>> {
+    static QUEUES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u32, std::sync::mpsc::Sender<Job>>>,
+    > = std::sync::OnceLock::new();
+    QUEUES.get_or_init(Default::default)
+}
+
+/// Runs `job` on the worker thread of `queue`, after the jobs queued before it (started on first use).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_queued(queue: u32, job: Job) {
+    let mut queues = queues().lock().unwrap_or_else(|p| p.into_inner());
+    let sender = queues.entry(queue).or_insert_with(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name(format!("tarve-ffi-{queue}"))
+            .spawn(move || {
+                for job in receiver {
+                    job();
+                }
+            })
+            .expect("spawn the FFI worker thread");
+        sender
+    });
+    // The worker only stops once its sender is dropped (close_queue), so this cannot fail.
+    let _ = sender.send(job);
+}
+
+/// Lets the worker of `queue` finish what is queued and end.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn close_queue(queue: u32) {
+    queues()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&queue);
+}
+
+/// The address of `symbol` in the library at `path`, loading it if needed (never unloaded).
+#[cfg(target_os = "windows")]
+pub(crate) fn symbol_address(path: &std::ffi::CStr, symbol: &std::ffi::CStr) -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let wide: Vec<u16> = path
+        .to_str()
+        .ok()?
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: NUL-terminated strings; a missing library or symbol is null.
+    unsafe {
+        let module = LoadLibraryW(wide.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        GetProcAddress(module, symbol.as_ptr().cast()).map(|function| function as usize)
+    }
+}
+
+/// The address of `symbol` in the library at `path`, loading it if needed (never unloaded).
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) fn symbol_address(path: &std::ffi::CStr, symbol: &std::ffi::CStr) -> Option<usize> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const RTLD_NOW: c_int = 2;
+    // SAFETY: NUL-terminated strings; a missing library or symbol is null.
+    unsafe {
+        let handle = dlopen(path.as_ptr(), RTLD_NOW);
+        if handle.is_null() {
+            return None;
+        }
+        let address = dlsym(handle, symbol.as_ptr()) as usize;
+        (address != 0).then_some(address)
+    }
+}
+
 /// Two register files (AAPCS64, System V): arguments must fit in registers.
 #[cfg(any(
     target_arch = "aarch64",

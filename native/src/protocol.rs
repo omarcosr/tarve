@@ -20,7 +20,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 #[allow(unused_imports)]
 pub(crate) use style_validation::*;
 
-pub const VERSION: u32 = 64;
+pub const VERSION: u32 = 65;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -425,6 +425,18 @@ pub struct Node {
     pub window_action: String,
     #[serde(default)]
     pub motion_from: Value,
+    /// A press on it, or on anything inside it that cannot take focus, leaves keyboard focus
+    /// where it is (DOM `preventDefault()` on `mousedown`), as a drag region does.
+    #[serde(default)]
+    pub keep_focus: bool,
+    /// A node that is no control (a `<surface>`, a view) takes keyboard focus like one: from a
+    /// press, Tab and `focus`, without click activation on Enter/Space.
+    #[serde(default)]
+    pub focus_target: bool,
+    /// Emit a `key` event for every key Tarve handles while it has focus (`onKeyDown` on a text
+    /// field or a focus target), after its own handling of the key.
+    #[serde(default)]
+    pub report_keys: bool,
 }
 
 fn default_true() -> bool {
@@ -468,6 +480,10 @@ impl Node {
                 self.kind.as_str(),
                 "button" | "input" | "textarea" | "pressable" | "slider" | "splitter"
             )
+    }
+    /// Whether the node itself can hold keyboard focus (ancestors and modals aside).
+    pub fn takes_focus(&self) -> bool {
+        !self.disabled && (self.focus_target || (self.focusable && self.interactive()))
     }
     pub fn text_value(&self) -> &str {
         if matches!(self.kind.as_str(), "input" | "textarea") {
@@ -979,6 +995,10 @@ pub enum Command {
     },
     Focus {
         id: String,
+    },
+    /// Clears keyboard focus (DOM `blur()`): only from `id` when one is given.
+    Blur {
+        id: Option<String>,
     },
     /// DOM `setPointerCapture` (an id) and `releasePointerCapture` (`null`).
     CapturePointer {

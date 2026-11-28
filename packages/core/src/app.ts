@@ -61,6 +61,12 @@ const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", 
 // handling an event through this slot, as DOM elements reach their document.
 const ACTIVE_APP_KEY = Symbol.for("tarve.activeApp");
 
+/** A node whose `onEscape` means "Escape while I have focus" (a text field, a focus target), not an overlay's close. */
+function focusEscape(tree: CompiledTree, id: string): boolean {
+  const node = tree.nodes.get(id);
+  return node !== undefined && (node.kind === "input" || node.kind === "textarea" || node.focusTarget === true);
+}
+
 function envFlag(name: string): boolean {
   return typeof process !== "undefined" && process.env?.[name] === "1";
 }
@@ -195,7 +201,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let backOrder = 0;
   /** The topmost open overlay's close (Modal, Sheet, Popover, CommandPalette set onEscape). */
   function topEscape(tree: CompiledTree): [string, () => void] | undefined {
-    const item = [...tree.handlers.entries()].reverse().find(([, handlers]) => handlers.onEscape);
+    const item = [...tree.handlers.entries()].reverse().find(([id, handlers]) => handlers.onEscape && !focusEscape(tree, id));
     return item ? [item[0], item[1].onEscape!] : undefined;
   }
   /** Runs onBack listeners until one returns true. */
@@ -701,10 +707,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     }
 
     if (!ended && committed && observed && event.type === "escape") {
-      const item = [...committed.handlers.entries()].reverse().find(([, handlers]) => handlers.onEscape);
-      const handler = item?.[1].onEscape;
-      if (handler) {
-        if (invokeHandler("escape", item?.[0], handler)) update();
+      // A focused field's (or focus target's) own onEscape takes it first; else the topmost overlay.
+      const target = event.target ?? undefined;
+      const own = target !== undefined && focusEscape(committed, target) ? committed.handlers.get(target)?.onEscape : undefined;
+      const item = own ? [target!, own] as const : topEscape(committed);
+      if (item) {
+        if (invokeHandler("escape", item[0], item[1])) update();
       } else runBackHandlers(true);
     }
 
@@ -952,6 +960,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     focus(id: string): void {
       if (!ended) sendAfterRender({ type: "focus", id });
+    },
+    blur(id?: string): void {
+      if (!ended) sendAfterRender(id === undefined ? { type: "blur" } : { type: "blur", id });
     },
     capturePointer(id: string | null): void {
       if (!ended) sendAfterRender({ type: "capturePointer", id });

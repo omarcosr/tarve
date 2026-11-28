@@ -245,7 +245,13 @@ export interface AppHandle {
    * stay with the first window. Closing the first window closes every other one.
    */
   openWindow(view: () => VNode, options?: OpenWindowOptions): AppHandle;
+  /** Gives node `id` keyboard focus; ignored when it cannot take focus or does not exist. */
   focus(id: string): void;
+  /**
+   * DOM `blur()`: clears keyboard focus, so typing no longer reaches a text field. With `id`, only
+   * when that node has focus (`app.blur("search")`). The node that had focus gets `onBlur`.
+   */
+  blur(id?: string): void;
   /**
    * DOM `setPointerCapture`: pointer moves report to node `id` alone (`onPointerMove`), outside its
    * box too, and presses name it, until `capturePointer(null)` releases it. A drag needs it.

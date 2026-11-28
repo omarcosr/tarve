@@ -13,6 +13,8 @@ import { nativeAssetPath } from "../embedded-assets";
 import type { NativeCommand, NativeEvent } from "../protocol";
 import { discoverPlugins, findPackageRoot, PLUGIN_API_VERSION, readPluginManifest, type DiscoverPluginsOptions, type PluginManifest } from "./discovery";
 import { openPluginLibrary, PluginFfiUnsupportedError, type FfiSymbols, type PluginLibrary } from "./ffi";
+// Registers `async` symbol support with openPluginLibrary.
+import "./async-call";
 import { hostPluginTarget, PLUGIN_TARGETS, type PluginTarget } from "./targets";
 import { pluginEmitAddress } from "../bridge/binding";
 import { runtimeHost } from "../host";

@@ -1,4 +1,4 @@
-import { jsx, type BaseProps, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type FocusProps, type VNode } from "./jsx-runtime";
 import type { NativeCommand, NativeSurfaceEvent } from "./protocol";
 import { surfaceGlSymbols, surfacePresentSymbol } from "./bridge/binding";
 
@@ -43,8 +43,14 @@ export interface SurfaceEvent {
   message?: string;
 }
 
-export interface SurfaceProps extends BaseProps {
+export interface SurfaceProps extends BaseProps, FocusProps {
   onSurface?: (event: SurfaceEvent) => void;
+  /**
+   * Takes keyboard focus (a press, Tab, `app.focus`) without being a button: Enter and Space are no
+   * clicks and no focus ring is drawn by default; keys reach `onKeyDown` and `keyboardEvents`. Focusing
+   * it takes focus away from a text field. `focusable` does the same on a View, Row or Column.
+   */
+  focusable?: boolean;
   /** Linux on X11: an `X11Window` child the producer draws into instead of frames (faster; above the UI). */
   native?: boolean;
 }

@@ -585,15 +585,30 @@ pub unsafe extern "C" fn tarve_ffi_call(
     buffer2: *mut u8,
     buffer3: *mut u8,
 ) -> i32 {
-    use crate::foreign_call::{self, Kind, Returned};
-    let (address, signature) = match unsafe { ffi_frame(frame) } {
-        Ok(found) => found,
-        Err(status) => return status,
-    };
+    let (address, signature, raw) =
+        match unsafe { ffi_arguments(frame, [buffer0, buffer1, buffer2, buffer3]) } {
+            Ok(found) => found,
+            Err(status) => return status,
+        };
+    // SAFETY: the caller vouches for the address, its signature and the pointers it is handed.
+    let result = unsafe { crate::foreign_call::call(address, &signature, &raw) };
+    let out = ffi_result_bits(signature.returns, result);
+    // SAFETY: bytes 8..16 of the frame.
+    unsafe { frame.add(8).cast::<u64>().write_unaligned(out) };
+    ffi_status::OK
+}
+
+/// The address, signature and register values a frame describes, buffers resolved.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn ffi_arguments(
+    frame: *mut u8,
+    buffers: [*mut u8; 4],
+) -> Result<(usize, crate::foreign_call::Signature, Vec<u64>), i32> {
+    use crate::foreign_call::{self, Kind};
+    let (address, signature) = unsafe { ffi_frame(frame) }?;
     if address == 0 {
-        return ffi_status::NULL_FUNCTION;
+        return Err(ffi_status::NULL_FUNCTION);
     }
-    let buffers = [buffer0, buffer1, buffer2, buffer3];
     let mut raw = Vec::with_capacity(signature.args.len());
     for (index, &kind) in signature.args.iter().enumerate() {
         // SAFETY: slot `index` of the frame's n argument slots.
@@ -610,24 +625,94 @@ pub unsafe extern "C" fn tarve_ffi_call(
                 .and_then(|slot| buffers.get(slot))
             {
                 Some(buffer) => *buffer as u64,
-                None => return ffi_status::INVALID,
+                None => return Err(ffi_status::INVALID),
             },
             kind if kind.is_float() => foreign_call::float(kind, f64::from_bits(bits)),
             kind => foreign_call::integer(kind, bits as i64),
         });
     }
-    // SAFETY: the caller vouches for the address, its signature and the pointers it is handed.
-    let result = unsafe { foreign_call::call(address, &signature, &raw) };
-    let out = match foreign_call::returned(signature.returns, result) {
+    Ok((address, signature, raw))
+}
+
+/// A returned register as a frame's result slot holds it (see tarve_ffi_call).
+#[cfg(not(target_arch = "wasm32"))]
+fn ffi_result_bits(kind: crate::foreign_call::Kind, raw: u64) -> u64 {
+    use crate::foreign_call::Returned;
+    match crate::foreign_call::returned(kind, raw) {
         Returned::Void => 0,
         Returned::Bool(value) => f64::from(u8::from(value)).to_bits(),
         Returned::Number(value) => value.to_bits(),
         Returned::Signed(value) => value as u64,
         Returned::Unsigned(value) => value,
+    }
+}
+
+/// `tarve_ffi_call` on a native thread (`async` plugin symbols, packages/core/src/plugins/async-call.ts):
+/// the frame and buffers are read now, the call runs on the worker thread of `queue` (one per
+/// library: its calls run in order, one at a time), and its end is posted to the threadsafe
+/// callback at `callback` as a record whose arguments are `call_id`, the status (0, or -3 for a
+/// null address) and the result slot's bits. Every buffer must stay valid until then: the caller
+/// keeps it alive. Returns 0 once queued, a negative status as tarve_ffi_check does, or -4 when
+/// `callback` is no open threadsafe callback.
+///
+/// # Safety
+/// As tarve_ffi_call, for the length of the call on the worker thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_ffi_call_async(
+    frame: *mut u8,
+    buffer0: *mut u8,
+    buffer1: *mut u8,
+    buffer2: *mut u8,
+    buffer3: *mut u8,
+    queue: u32,
+    callback: u64,
+    call_id: u32,
+) -> i32 {
+    let Some(slot) = crate::threadsafe::slot_of(callback) else {
+        return -4;
     };
-    // SAFETY: bytes 8..16 of the frame.
-    unsafe { frame.add(8).cast::<u64>().write_unaligned(out) };
+    let (address, signature, raw) =
+        match unsafe { ffi_arguments(frame, [buffer0, buffer1, buffer2, buffer3]) } {
+            Ok(found) => found,
+            Err(status) => return status,
+        };
+    crate::foreign_call::run_queued(
+        queue,
+        Box::new(move || {
+            // SAFETY: as tarve_ffi_call; the JavaScript caller keeps the buffers alive.
+            let result = unsafe { crate::foreign_call::call(address, &signature, &raw) };
+            let bits = ffi_result_bits(signature.returns, result);
+            crate::threadsafe::post(slot, [u64::from(call_id), 0, bits, 0, 0, 0], &[]);
+        }),
+    );
     ffi_status::OK
+}
+
+/// Ends the worker thread of `queue` once the calls queued on it have run. 0.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_ffi_queue_close(queue: u32) -> i32 {
+    crate::foreign_call::close_queue(queue);
+    0
+}
+
+/// The address of `symbol` (NUL-terminated) in the library at `path` (NUL-terminated UTF-8),
+/// loading it if needed (it stays loaded): 0 when either is missing. Async plugin symbols call by it.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_ffi_symbol(path: *const u8, symbol: *const u8) -> u64 {
+    if path.is_null() || symbol.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller passes NUL-terminated strings for this call.
+    let (path, symbol) = unsafe {
+        (
+            std::ffi::CStr::from_ptr(path.cast()),
+            std::ffi::CStr::from_ptr(symbol.cast()),
+        )
+    };
+    crate::foreign_call::symbol_address(path, symbol).unwrap_or(0) as u64
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -780,6 +865,73 @@ mod ffi_tests {
             unsafe { tarve_ffi_check(too_many.as_ptr()) },
             ffi_status::UNSUPPORTED
         );
+    }
+
+    extern "C" fn slow_fill(bytes: *mut u8, length: u32, value: u8) -> u32 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // SAFETY: the test keeps `length` writable bytes alive until the call is posted.
+        unsafe { std::slice::from_raw_parts_mut(bytes, length as usize) }.fill(value);
+        length * 2
+    }
+
+    #[test]
+    fn async_calls_run_in_order_off_the_caller_and_post_their_results() {
+        const U8: u8 = 3;
+        let _turn = crate::threadsafe::test_turn();
+        let callback = crate::threadsafe::create(8101, 0, u32::MAX, 0).unwrap();
+        let mut first = vec![0_u8; 4];
+        let mut second = vec![0_u8; 2];
+        let null = std::ptr::null_mut();
+        let started = std::time::Instant::now();
+        for (id, buffer, value) in [(1_u32, &mut first, 7_u64), (2, &mut second, 9)] {
+            let mut frame = frame(
+                slow_fill as *const () as usize,
+                U32,
+                &[(BUFFER, 0), (U32, buffer.len() as u64), (U8, value)],
+            );
+            let status = unsafe {
+                tarve_ffi_call_async(frame.as_mut_ptr(), buffer.as_mut_ptr(), null, null, null, 77, callback, id)
+            };
+            assert_eq!(status, ffi_status::OK);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(40), "the caller does not wait");
+        let mut records = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while records.len() < 2 && std::time::Instant::now() < deadline {
+            let mut out = vec![0_u8; 4096];
+            let written = crate::threadsafe::poll(&mut out).unwrap();
+            for record in out[..written].chunks(crate::threadsafe::RECORD_HEADER) {
+                let id = u32::from_le_bytes(record[0..4].try_into().unwrap());
+                let args: Vec<u64> = (0..3)
+                    .map(|index| u64::from_le_bytes(record[8 + index * 8..16 + index * 8].try_into().unwrap()))
+                    .collect();
+                if id == 8101 {
+                    records.push(args);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            records,
+            vec![vec![1, 0, 8.0_f64.to_bits()], vec![2, 0, 4.0_f64.to_bits()]],
+            "in call order, with the result slot's bits"
+        );
+        assert_eq!((first, second), (vec![7; 4], vec![9; 2]));
+        assert_eq!(
+            unsafe { tarve_ffi_call_async(frame(0, I64, &[]).as_mut_ptr(), null, null, null, null, 77, 1, 3) },
+            -4,
+            "no threadsafe callback there"
+        );
+        assert_eq!(tarve_ffi_queue_close(77), 0);
+        crate::threadsafe::close(callback);
+    }
+
+    #[test]
+    fn symbols_resolve_by_library_path() {
+        let path = if cfg!(windows) { c"kernel32.dll" } else { c"libc.so.6" };
+        let name = if cfg!(windows) { c"GetTickCount" } else { c"strlen" };
+        assert_ne!(unsafe { tarve_ffi_symbol(path.as_ptr().cast(), name.as_ptr().cast()) }, 0);
+        assert_eq!(unsafe { tarve_ffi_symbol(path.as_ptr().cast(), c"no_such_symbol_here".as_ptr().cast()) }, 0);
     }
 }
 

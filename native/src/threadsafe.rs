@@ -185,6 +185,9 @@ fn push(record: Vec<u8>) -> bool {
         queue.push_back(record);
         was_empty
     };
+    // Android's QuickJS host wakes JavaScript through its loop (__tarveWake), not a socket.
+    #[cfg(target_os = "android")]
+    crate::android::notify_host();
     if was_empty
         && let Some(wake) = calls
             .wake
@@ -200,10 +203,18 @@ fn push(record: Vec<u8>) -> bool {
 /// A new wake pipe (the previous one closes): JavaScript connects to its name and drains the
 /// queue whenever a byte arrives, and once right after connecting.
 pub(crate) fn pipe_name() -> Result<String, String> {
-    let pipe = WakePipe::new()?;
-    let name = pipe.name().to_owned();
-    *calls().wake.lock().unwrap_or_else(|p| p.into_inner()) = Some(pipe);
-    Ok(name)
+    // The name packages/core/android/shims/net.ts answers on every host wake (see push).
+    #[cfg(target_os = "android")]
+    {
+        Ok("tarve-android-wake".into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let pipe = WakePipe::new()?;
+        let name = pipe.name().to_owned();
+        *calls().wake.lock().unwrap_or_else(|p| p.into_inner()) = Some(pipe);
+        Ok(name)
+    }
 }
 
 /// Opens a slot for callback `id`: the entry's address. `copy_arg` is the argument whose

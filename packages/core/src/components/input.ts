@@ -1,10 +1,10 @@
-import { _nativeJsx, type BaseProps, type VNode } from "../jsx-runtime";
+import { _nativeJsx, type BaseProps, type FocusProps, type VNode } from "../jsx-runtime";
 import { theme } from "../theme";
 import { glassControl, glassWash, resolveGlass, type GlassProp } from "./glass";
 
 export type InputType = "text" | "password" | "email" | "number" | "search" | "tel" | "url";
 
-export interface InputProps extends BaseProps {
+export interface InputProps extends BaseProps, FocusProps {
   type?: InputType;
   value?: string;
   placeholder?: string;
@@ -70,7 +70,7 @@ export function Input({ type = "text", value, glass, style, ...props }: InputPro
   });
 }
 
-export interface TextAreaProps extends BaseProps {
+export interface TextAreaProps extends BaseProps, FocusProps {
   value?: string;
   placeholder?: string;
   disabled?: boolean;
