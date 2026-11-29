@@ -78,11 +78,22 @@ function replaceBunWorkspaceVersion(source: string, workspace: string, version: 
   const marker = '"' + workspace + '"';
   const start = source.indexOf(marker);
   if (start < 0) throw new Error(workspace + " is missing from bun.lock");
-  const head = source.slice(0, start);
-  const tail = source.slice(start);
+  let end = source.indexOf("{", start);
+  if (end < 0) throw new Error(workspace + " entry is malformed in bun.lock");
+  let depth = 0;
+  do {
+    if (source[end] === "{") depth++;
+    else if (source[end] === "}") depth--;
+    end++;
+  } while (depth > 0 && end < source.length);
   const pattern = /("version"\s*:\s*")[^"]+(")/;
-  if (!pattern.test(tail)) throw new Error(workspace + " version is missing from bun.lock");
-  return head + tail.replace(pattern, `$1${version}$2`);
+  const entry = source.slice(start, end);
+  if (!pattern.test(entry)) throw new Error(workspace + " version is missing from bun.lock");
+  const updated = entry
+    .replace(pattern, `$1${version}$2`)
+    .replace(/("peerDependencies"\s*:\s*\{)([^}]*)/, (_, open: string, peers: string) =>
+      open + peers.replace(/("@tarve\/(?:core|headless)"\s*:\s*")[^"]*(")/g, `$1^${version}$2`));
+  return source.slice(0, start) + updated + source.slice(end);
 }
 
 export function assertValidSemver(version: string): void {

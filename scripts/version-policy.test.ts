@@ -46,4 +46,21 @@ describe("product version policy", () => {
     expect((await Bun.file(join(root, "packages/mcp/package.json")).json()).peerDependencies["@tarve/core"]).toBe("^2.0.0-beta.1");
     expect((await Bun.file(join(root, "packages/create-tarve/package.json")).json()).version).toBe("2.0.0-beta.1");
   });
+
+  test("keeps the Tarve peer ranges in bun.lock equal to the manifests", async () => {
+    const root = await fixture();
+    const lockPath = join(root, "bun.lock");
+    const lock = JSON.parse(await Bun.file(lockPath).text());
+    lock.workspaces["packages/svelte"].dependencies = { svelte: "^5.0.0" };
+    lock.workspaces["packages/svelte"].peerDependencies = { "@tarve/core": "^1.2.3" };
+    lock.workspaces["packages/test"].peerDependencies = { "@tarve/core": "^1.2.3", "@tarve/headless": "^1.2.3" };
+    await Bun.write(lockPath, JSON.stringify(lock, null, 2));
+    await setProductVersion(root, "2.0.0");
+    const workspaces = JSON.parse(await Bun.file(lockPath).text()).workspaces;
+    for (const workspace of ["packages/svelte", "packages/test"]) {
+      const manifest = await Bun.file(join(root, workspace, "package.json")).json();
+      expect(workspaces[workspace].peerDependencies).toEqual(manifest.peerDependencies);
+    }
+    expect(workspaces["packages/svelte"].dependencies).toEqual({ svelte: "^5.0.0" });
+  });
 });
