@@ -2,6 +2,14 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte` and `@tarve/mcp` are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## 0.14.0 — 2026-11-29
+
+The stable release of 0.14.0-alpha, with the same runtime: the changes are listed under 0.14.0-alpha below. The packages move from the `next` npm dist-tag to `latest`.
+
+### Fixed
+
+- `bun run version:set` also updates the `@tarve/core` and `@tarve/headless` peer ranges of the workspaces in `bun.lock`; they stayed at the previous release, which `bun install --frozen-lockfile` rejects on newer Bun.
+
 ## 0.14.0-alpha — 2026-11-29
 
 ### Changed (breaking)
