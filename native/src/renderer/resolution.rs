@@ -34,12 +34,14 @@ pub(super) fn cpu_render_settings(pixels: usize) -> vello_cpu::RenderSettings {
     settings.num_threads = std::env::var("TARVE_CPU_THREADS")
         .ok()
         .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(if cfg!(target_os = "android") {
-            available.min(4)
-        } else if pixels > HELPERS_FROM_PIXELS {
-            available.min(2)
-        } else {
-            0
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "android") {
+                available.min(4)
+            } else if pixels > HELPERS_FROM_PIXELS {
+                available.min(2)
+            } else {
+                0
+            }
         });
     settings
 }

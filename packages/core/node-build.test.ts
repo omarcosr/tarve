@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativePath } from "./src/bridge/runtime";
 import { buildNode } from "./node-build";
 import { encodePng } from "./src/png";
+import { hostBuildTarget, targetConfig } from "./targets";
 import { NtExecutable, NtExecutableResource, Resource } from "resedit";
 
 const node = Bun.which("node");
@@ -13,9 +15,9 @@ const version = node ? spawnSync(node, ["--version"], { encoding: "utf8" }).stdo
 const supported = /^v(?:2[7-9]|[3-9]\d)\.|^v26\.(?:1\d|[2-9]\d)\./.test(version);
 
 /** Runs the built app; a failure shows how long it ran and what it printed. */
-function runApp(outfile: string): string {
+function runApp(outfile: string, env?: NodeJS.ProcessEnv): string {
   const started = performance.now();
-  const result = spawnSync(outfile, { encoding: "utf8", timeout: 30_000 });
+  const result = spawnSync(outfile, { encoding: "utf8", timeout: 30_000, env });
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
   if (!result.stdout?.includes("tarve-node-ready")) {
     throw new Error(`App did not report ready after ${seconds}s (status ${result.status}, signal ${result.signal}, ${result.error?.message ?? "no spawn error"})\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
@@ -36,7 +38,13 @@ test.skipIf(!supported)("Node SEA runs the same native TSX app without Bun", asy
       nativeLibrary: library,
       nodeExecutable: node ?? undefined,
     });
-    expect(runApp(outfile)).toContain("tarve-node-ready");
+    // The library loads from the asset cache, not from a temporary copy that is rescanned on every launch.
+    const temp = join(directory, "temp");
+    mkdirSync(temp);
+    expect(runApp(outfile, { ...process.env, TEMP: temp, TMP: temp, XDG_CACHE_HOME: temp })).toContain("tarve-node-ready");
+    const sha256 = createHash("sha256").update(readFileSync(library)).digest("hex");
+    const cache = process.platform === "win32" ? join(temp, "tarve-assets") : join(temp, "tarve", "assets");
+    expect(existsSync(join(cache, sha256, targetConfig(hostBuildTarget()!).nativeName))).toBe(true);
     // Rebuilding over an existing executable succeeds, as with Bun builds.
     // with every metadata field, and an icon.
     const icon = join(directory, "icon.png");

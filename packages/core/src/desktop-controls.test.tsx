@@ -62,4 +62,59 @@ describe("desktop controls", () => {
     expect(inert.nodes.get("inert-grid-row-1")?.control).toEqual({ role: "row", label: "Row 1", group: "inert-grid" });
     expect(inert.nodes.get("inert-grid-row-1")?.rovingGroup).toBe("inert-grid");
   });
+
+  test("DataGrid orders rows mutated in place as a sort of the rows in source order, for any comparator", () => {
+    type Item = { id: number; score?: number };
+    const comparators: [string, (a: Item, b: Item) => number][] = [
+      ["difference", (a, b) => a.score! - b.score!],
+      ["sign only", (a, b) => a.score! > b.score! ? 1 : -1],
+      ["boolean", (a, b) => Number(a.score! > b.score!)],
+    ];
+    for (const [, compare] of comparators) {
+      for (const direction of ["asc", "desc"] as const) {
+        const rows: Item[] = [2, 1, 1].map((score, id) => ({ id, score }));
+        const order = (offset: number) => {
+          const tree = compileTree(<Window><DataGrid id="grid" rows={rows} rowKey={row => row.id} height={400} rowHeight={40}
+            offset={offset} sort={{ column: "score", direction }} columns={[{ key: "score", header: "Score", sortable: true, compare }]} /></Window>);
+          return [...tree.nodes.keys()].filter(id => /^grid-row-\d+$/.test(id)).map(id => Number(id.slice("grid-row-".length)));
+        };
+        const sign = direction === "asc" ? 1 : -1;
+        const expected = () => [...rows].sort((a, b) => sign * compare(a, b)).map(row => row.id);
+        expect(order(0)).toEqual(expected());
+        expect(order(10)).toEqual(expected());
+        rows[1]!.score = undefined;
+        expect(order(10)).toEqual(expected());
+        rows[2]!.score = 0;
+        expect(order(0)).toEqual(expected());
+      }
+    }
+  });
+
+  test("DataGrid shows rows mutated in place in sort and filter order", () => {
+    type Item = { id: number; name: string };
+    const rows: Item[] = ["item10", "Item2", "beta", "item1", "Alpha"].map((name, id) => ({ id, name }));
+    const order = (filter: string, byValue: boolean) => {
+      const tree = compileTree(<Window><DataGrid id="grid" rows={rows} rowKey={row => row.id} height={400} rowHeight={40}
+        filter={filter} sort={{ column: "name", direction: "asc" }} columns={[
+          byValue
+            ? { key: "name", header: "Name", sortable: true, value: (row: Item) => row.name }
+            : { key: "name", header: "Name", sortable: true, compare: (a: Item, b: Item) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) },
+        ]} /></Window>);
+      return [...tree.nodes.keys()].filter(id => /^grid-row-\d+$/.test(id))
+        .map(id => rows.find(row => row.id === Number(id.slice("grid-row-".length)))!.name);
+    };
+    for (const byValue of [true, false]) {
+      rows.splice(0, rows.length, ...["item10", "Item2", "beta", "item1", "Alpha"].map((name, id) => ({ id, name })));
+      for (let pass = 0; pass < 3; pass++) expect(order("", byValue)).toEqual(["Alpha", "beta", "item1", "Item2", "item10"]);
+      rows[2]!.name = "zeta";
+      expect(order("", byValue)).toEqual(["Alpha", "item1", "Item2", "item10", "zeta"]);
+      rows[0] = { id: 7, name: "aardvark" };
+      expect(order("", byValue)).toEqual(["aardvark", "Alpha", "item1", "Item2", "zeta"]);
+      rows[1]!.id = 8;
+      expect(order("", byValue)).toEqual(["aardvark", "Alpha", "item1", "Item2", "zeta"]);
+      expect(order("item", byValue)).toEqual(["item1", "Item2"]);
+      rows[4]!.name = "item0";
+      expect(order("item", byValue)).toEqual(["item0", "item1", "Item2"]);
+    }
+  });
 });

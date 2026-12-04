@@ -20,7 +20,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 #[allow(unused_imports)]
 pub(crate) use style_validation::*;
 
-pub const VERSION: u32 = 65;
+pub const VERSION: u32 = 66;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -211,6 +211,11 @@ impl NodeStyle {
             return;
         };
         for (key, value) in values {
+            // A key the style holds (a moving box's `left`, every frame) keeps its String.
+            if let Some(slot) = map.get_mut(key.as_str()) {
+                *slot = value.clone();
+                continue;
+            }
             self.1 |= style_key_bits(key);
             map.insert(key.clone(), value.clone());
         }
@@ -976,11 +981,12 @@ pub enum Command {
     /// A producer handed a `<surface>` a new swap chain: show it.
     #[serde(skip)]
     SurfaceWake,
+    /// Image workers finished decodes waiting to be taken.
     #[serde(skip)]
-    RemoteImage {
-        url: String,
-        result: Result<crate::tree::DecodedImage, String>,
-    },
+    ImagesReady,
+    /// The Markdown and code worker finished parses waiting to be taken.
+    #[serde(skip)]
+    RichReady,
     #[serde(skip)]
     TrayEvent {
         event: serde_json::Value,
@@ -992,6 +998,11 @@ pub enum Command {
     FrameRate {
         #[serde(rename = "maxFps")]
         max_fps: Option<f64>,
+    },
+    /// `requestAnimationFrame` callbacks wait: every frame emits `frame`, and frames keep
+    /// coming at the display's rate while nothing changes.
+    FrameCallbacks {
+        enabled: bool,
     },
     Focus {
         id: String,

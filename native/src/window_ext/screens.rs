@@ -69,6 +69,7 @@ pub(crate) fn screens_change(event_loop: &ActiveEventLoop) -> Option<Value> {
         return None;
     }
     *last = Some(screens.clone());
+    drop(last);
     Some(json!({"type": "screensChange", "screens": screens}))
 }
 

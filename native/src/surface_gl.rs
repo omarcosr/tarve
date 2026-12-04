@@ -971,6 +971,7 @@ fn with_context<T>(f: impl FnOnce(&mut Context) -> Result<T, String>) -> Result<
 fn report(result: Result<i32, String>) -> i32 {
     match result {
         Ok(code) => code,
+        #[expect(clippy::print_stderr, reason = "failure notice to the app's console")]
         Err(message) => {
             eprintln!("[tarve] surface GL: {message}");
             -3
@@ -1140,6 +1141,7 @@ pub extern "C" fn tarve_surface_gl_end(handle: u64) -> i32 {
         }
         match context.fence() {
             Ok(fence) => slot.wait_for(fence, id),
+            #[expect(clippy::print_stderr, reason = "fallback notice to the app's console")]
             Err(error) => {
                 // No fence: wait here instead.
                 eprintln!("[tarve] surface GL: {error}");
@@ -1158,6 +1160,7 @@ mod tests {
     fn a_gl_context_reports_its_device() {
         match super::Context::new().and_then(|context| context.uuids()) {
             Ok((device, _)) => assert_ne!(device, [0; 16]),
+            #[expect(clippy::print_stderr, reason = "tells why the test skipped")]
             Err(error) => eprintln!("no GL here: {error}"),
         }
     }

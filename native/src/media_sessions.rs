@@ -331,6 +331,11 @@ mod watcher {
         SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "held until the watch thread reports, so a concurrent start or stop never sees \
+                  a half-started watch"
+    )]
     pub(super) fn start(callback: u64) -> Result<(), String> {
         let mut watch = WATCH.lock().unwrap_or_else(|p| p.into_inner());
         CALLBACK.store(callback, Ordering::Release);

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { metadataOverrides, smolExecArgv, type BuildOptions } from "./build";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { NATIVE_COMPATIBILITY_MANIFEST_NAME, assertNativeRuntimeCompatible, readNativeCompatibilityManifest, createNativeCompatibilityManifest } from "./native-runtime";
 import { assertNodeVersion, targetNodeExecutable } from "./node-target";
-import { pluginNativeModule, pluginNativesForBuild } from "./plugins-build";
+import { pluginNativeRuntimeLines, pluginNativesForBuild } from "./plugins-build";
 import type { PackHostConfig } from "./src/pack-host";
 import { runtimeHost } from "./src/host";
 
@@ -59,7 +60,9 @@ export async function buildNode(options: NodeBuildOptions, packHost?: PackHostCo
       executable = await targetNodeExecutable(target, version.slice(1));
     }
     // Plugins' native libraries ride along as SEA assets, registered in #tarve/runtime.
-    const plugins = pluginNativeModule(pluginNativesForBuild(options.entrypoint, target).embeds, fileURLToPath(import.meta.resolve("#tarve/assets")));
+    const plugins = pluginNativeRuntimeLines(pluginNativesForBuild(options.entrypoint, target).embeds, "embedded").join("\n");
+    const libraryBytes = readFileSync(library);
+    const libraryDigest = { sha256: createHash("sha256").update(libraryBytes).digest("hex"), size: libraryBytes.byteLength };
     // Build-time tools load lazily and stay external, so an app that imports
     // @tarve/core/build (e.g. Studio) still starts inside a Node single executable.
     const { build: bundle } = await import("esbuild");
@@ -94,7 +97,15 @@ export async function buildNode(options: NodeBuildOptions, packHost?: PackHostCo
           }
           build.onResolve({ filter: /^#tarve\/runtime$/ }, () => ({ path: "native-runtime", namespace: "tarve-node" }));
           build.onLoad({ filter: /.*/, namespace: "tarve-node" }, () => ({
-            contents: `import { join } from "node:path"; export function nativePath() { return join(import.meta.dirname, ${JSON.stringify(config.nativeName)}); }\n${plugins}`,
+            // node:ffi loads a library inside the SEA's virtual file system from a fresh temporary
+            // copy, which antivirus scans again on every launch; the asset cache file is scanned once.
+            contents: [
+              `import { join } from "node:path";`,
+              `import { materializeAsset } from ${JSON.stringify(fileURLToPath(import.meta.resolve("#tarve/assets")))};`,
+              `const digest = ${JSON.stringify(libraryDigest)};`,
+              `export function nativePath() { return materializeAsset(join(import.meta.dirname, ${JSON.stringify(config.nativeName)}), ${JSON.stringify(config.nativeName)}, digest); }`,
+              plugins,
+            ].join("\n"),
             loader: "js",
               resolveDir: root,
           }));

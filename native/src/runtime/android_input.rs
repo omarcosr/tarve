@@ -85,6 +85,7 @@ impl App {
             crate::android::perf_hint::workload_increase();
         }
         let (dx, dy) = *shift;
+        drop(shift);
         touch.location.x += dx;
         touch.location.y += dy;
         touch

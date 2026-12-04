@@ -44,6 +44,9 @@ export class HeadlessBridge implements NativeBridge {
   private onEvent?: (event: NativeEvent) => void;
   private flushQueued = false;
   private tickTimer?: ReturnType<typeof setTimeout>;
+  /** Emits `frame` at 60 Hz while `requestAnimationFrame` callbacks wait (`frameCallbacks`). */
+  private frameTimer?: ReturnType<typeof setInterval>;
+  private frames = 0;
   private readonly epoch = performance.now();
   private closed = false;
   /** Bumped by every command and every delivered event, so `settle` can tell when work stops. */
@@ -110,6 +113,17 @@ export class HeadlessBridge implements NativeBridge {
         queueMicrotask(() => this.onEvent?.({ type: "closed" }));
         return;
       case "cancelCloseRequest":
+        return;
+      case "frameCallbacks":
+        clearInterval(this.frameTimer);
+        this.frameTimer = undefined;
+        if (command.enabled) {
+          this.frameTimer = setInterval(() => {
+            this.flush();
+            if (!this.closed) this.onEvent?.({ type: "frame", frames: ++this.frames });
+          }, 1000 / 60);
+          (this.frameTimer as { unref?: () => void }).unref?.();
+        }
         return;
       case "capture":
         this.captureTo(command.path, command.requestId);
@@ -247,6 +261,7 @@ export class HeadlessBridge implements NativeBridge {
   private dispose(): void {
     this.closed = true;
     clearTimeout(this.tickTimer);
+    clearInterval(this.frameTimer);
     this.tree?.free();
     this.tree = undefined;
   }

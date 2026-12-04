@@ -1,0 +1,4 @@
+[install]
+# Same as the repository's bunfig.toml (Bun reads the one in the directory it installs in): versions
+# published less than 7 days ago (in seconds) are skipped when Bun resolves.
+minimumReleaseAge = 604800

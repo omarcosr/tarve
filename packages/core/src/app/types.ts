@@ -432,5 +432,16 @@ export interface AppHandle {
   setFrameOverlay(enabled: boolean): void;
   /** Animation frames per second; `null` follows the display's refresh rate. Motion keeps its speed. */
   setMaxFps(fps: number | null): void;
+  /**
+   * Calls `callback` once, as this window's next frame starts (the browser's
+   * `requestAnimationFrame`): on the display's vsync, at its refresh rate, with the time
+   * (`performance.now()`) all of that frame's callbacks share. Changes made in it (signals,
+   * renders) are drawn in the frame after; request again from the callback to animate. No
+   * frames come while the window is hidden or minimized. Returns the handle
+   * `cancelAnimationFrame` takes.
+   */
+  requestAnimationFrame(callback: (time: number) => void): number;
+  /** Cancels a `requestAnimationFrame` callback that has not run yet. */
+  cancelAnimationFrame(handle: number): void;
 }
 

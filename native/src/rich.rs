@@ -612,6 +612,15 @@ pub fn code(code: &str, language: Option<&str>, path: Option<&str>) -> RichConte
 }
 
 impl RichContent {
+    /// Text without any styling.
+    pub fn plain() -> Self {
+        Self::Text {
+            spans: Vec::new(),
+            task_markers: Vec::new(),
+            blocks: Vec::new(),
+        }
+    }
+
     fn map_task_markers(
         &self,
         text: &str,
@@ -1435,3 +1444,4 @@ fn assign_ranges(rows: &mut [DiffRow]) {
 }
 #[cfg(test)]
 mod tests;
+pub(crate) mod worker;

@@ -13,7 +13,7 @@ pub(super) struct IconFrame {
 /// Renders a shell icon frame on an image worker (see `remote_image`).
 pub(crate) fn decode_icon_frame(path: &str, size: u32) -> Result<DecodedImage, String> {
     let (width, height, rgba) = crate::exe_icon::load_sized(path, size)?;
-    rgba_image_data(width, height, rgba, true).map(DecodedImage)
+    rgba_image_data(width, height, rgba, true).map(DecodedImage::full)
 }
 
 /// The loaded `size` frame of the icon at `src`; queues its request the first time.
@@ -76,7 +76,7 @@ impl Tree {
         let Some((size, src)) = crate::exe_icon::parse_frame_request(url) else {
             return;
         };
-        if let Ok(DecodedImage(image)) = result
+        if let Ok(DecodedImage { image, .. }) = result
             && let Some(frame) = self
                 .icon_frames
                 .get_mut(src)

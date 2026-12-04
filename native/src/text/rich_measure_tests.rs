@@ -606,3 +606,69 @@ fn chunked_code_paints_the_visible_glyphs_and_numbers_of_one_layout() {
         );
     }
 }
+
+/// The family and glyph of each glyph of `text`, shaped with the Han fallback of `locale`
+/// (none: the system's own).
+#[cfg(windows)]
+fn han_glyphs(locale: Option<&str>, text: &str) -> Vec<(Option<String>, u32)> {
+    let mut engine = TextEngine::new();
+    engine.fonts = app_fonts::context();
+    prefer_han_fallback(
+        &mut engine.fonts,
+        locale.map(|tag| Language::parse(tag).unwrap()),
+    );
+    let node: Node = serde_json::from_value(serde_json::json!({
+        "id": "han", "kind": "text", "text": text, "style": {}
+    }))
+    .unwrap();
+    engine.prepare(&node);
+    let mut layout = (*engine.layouts["han"]).clone();
+    layout.break_all_lines(None);
+    let mut glyphs = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+                let font = run.run().font();
+                let family = swash::FontRef::from_index(font.data.data(), font.index as usize)
+                    .and_then(|font| {
+                        font.localized_strings()
+                            .find_by_id(swash::StringId::Family, None)
+                            .map(|name| name.to_string())
+                    });
+                glyphs.extend(run.glyphs().map(|glyph| (family.clone(), glyph.id)));
+            }
+        }
+    }
+    glyphs
+}
+
+/// Windows ships a Japanese, a Korean, a Traditional and a Simplified Chinese UI font, each with
+/// its own forms of the Han characters the languages share.
+#[cfg(windows)]
+#[test]
+fn han_text_falls_back_to_the_font_of_the_ui_locale() {
+    let families: Vec<_> = ["ja-JP", "ko-KR", "zh-TW", "zh-CN"]
+        .into_iter()
+        .map(|locale| han_glyphs(Some(locale), "直角")[0].0.clone())
+        .collect();
+    assert!(families.iter().all(Option::is_some), "{families:?}");
+    for (index, family) in families.iter().enumerate() {
+        assert!(
+            !families[index + 1..].contains(family),
+            "one font for two languages: {families:?}"
+        );
+    }
+}
+
+/// Malgun Gothic, the Korean fallback, lacks Japanese-only kanji such as 駅: the system's own
+/// Han fallback still draws them.
+#[cfg(windows)]
+#[test]
+fn han_characters_the_locale_font_lacks_fall_back_to_the_system_font() {
+    let korean = han_glyphs(Some("ko-KR"), "駅");
+    assert!(
+        korean.iter().all(|(_, glyph)| *glyph != 0),
+        "no missing glyph: {korean:?}"
+    );
+    assert_eq!(korean, han_glyphs(None, "駅"));
+}

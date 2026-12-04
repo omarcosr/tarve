@@ -55,6 +55,7 @@ mod foreign_call;
 mod glass;
 #[cfg(target_os = "windows")]
 mod gpu_timer;
+mod image_loader;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media;
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "media")))]
@@ -72,6 +73,9 @@ mod paint;
 #[cfg(target_os = "windows")]
 mod profiler;
 mod protocol;
+// Public for examples/qjs_host.rs, which times it.
+#[cfg(any(target_os = "android", feature = "qjs-prototype"))]
+pub mod qjs_sets;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote_image;
 #[cfg(not(target_arch = "wasm32"))]
@@ -194,6 +198,7 @@ pub(crate) mod alloc_trace {
         read
     }
 
+    #[expect(clippy::print_stderr, reason = "TARVE_ALLOC_TRACE reports to stderr")]
     fn report(size: usize) {
         let _ = INSIDE.try_with(|inside| {
             if inside.replace(true) {

@@ -13,7 +13,7 @@ import type { NativeCommand, NativeNode, SceneDocument, TreeMutation } from "../
 import { NODE_PROPS, STYLE_KEYS } from "./wire-keys";
 
 export const WIRE_MAGIC = 0x42575654; // "TVWB" read little-endian
-export const WIRE_VERSION = 1;
+export const WIRE_VERSION = 2;
 const HEADER = 16;
 
 export const OP = { DOCUMENT: 1, UPDATE: 2, PATCH: 3, MUTATE: 4, SET_NODES: 5, TO_WINDOW: 6, OPEN_WINDOW: 7, JSON: 8 } as const;
@@ -21,6 +21,12 @@ const NULL = 0, FALSE = 1, TRUE = 2, INT = 3, F32 = 4, F64 = 5, STRING = 6, RGB 
 const CREATE = 1, PATCH = 2, CHILDREN = 3, REMOVE = 4;
 const UNKNOWN_PROP = 255;
 const SET_STYLE = 1, SET_TEXT = 2;
+/** `setNodes` modes: records name nodes by handle; native forgets its handles first. */
+const SETS_HANDLES = 1, SETS_RESET = 2;
+/** Ids a writer keeps handles for before it starts over: native keeps as many. */
+const MAX_HANDLES = 65536;
+/** Keys of a `setNodes` shape at most. */
+const MAX_SHAPE = 8;
 
 /** Key name to wire id (schema index + 1). */
 const KEY_ID = new Map<string, number>(STYLE_KEYS.map(([name], index) => [name, index + 1]));
@@ -28,6 +34,9 @@ const KEY_ID = new Map<string, number>(STYLE_KEYS.map(([name], index) => [name, 
 const ENUM_INDEX: (Map<string, number> | undefined)[] = [undefined, ...STYLE_KEYS.map(([, values]) => values && new Map(values.map((value, index) => [value, index])))];
 const PROP_ID = new Map<string, number>(NODE_PROPS.map((name, index) => [name, index]));
 const TEXT_PROP = PROP_ID.get("text")!;
+
+/** A `setNodes` set of a whole style and/or a text (`NodeSetsCommand.add`). */
+export type NodeSetPart = { style: Record<string, unknown> | undefined; text: string | undefined };
 
 /** A command that writes itself (`NodeSetsCommand`): no plain object is built for it. */
 export const WIRE: unique symbol = Symbol.for("tarve.wire") as never;
@@ -46,6 +55,26 @@ export class WireWriter {
   private stringIndex = new Map<string, number>();
   private styles: unknown[] = [];
   private styleIndex = new Map<object, number>();
+  /**
+   * Table entries (length byte and UTF-8) of short strings written lately: an animation sends
+   * the same node ids every frame, and copying their bytes beats encoding them again in JS.
+   * `older` holds the generation before `recent`, so only strings still in use stay.
+   */
+  private recent = new Map<string, Uint8Array>();
+  private older = new Map<string, Uint8Array>();
+  /**
+   * Node handles of `setNodes`: native learns an id once (in the frame that first sets it) and
+   * reads a number for it from then on (`NodeHandles` in `native/src/protocol/wire.rs`).
+   */
+  private handles = new Map<string, number>();
+  private resetHandles = true;
+  /** A frame is being written: still true at the next `begin` when writing it threw. */
+  private open = false;
+  /** Depth inside `toWindow`: native reads those right away on the app's thread, not in order
+   * with the window's `setNodes`, so they name nodes by id. */
+  private nested = 0;
+  private shapeKeys: string[] = [];
+  private shapeIds: number[] = [];
 
   /** The frame's bytes (a view of the reused buffer). */
   frame(): Uint8Array {
@@ -58,14 +87,30 @@ export class WireWriter {
   }
 
   begin(): void {
+    // The last frame threw while being written and was never sent: the handles it gave out are
+    // unknown to native.
+    if (this.open) this.forgetHandles();
+    this.open = true;
+    this.nested = 0;
     this.length = HEADER;
     if (this.strings.length) this.strings.length = 0;
     if (this.stringIndex.size) this.stringIndex.clear();
   }
 
+  /** Native did not take the last frame (or starts afresh): the next `setNodes` declares every id again. */
+  forgetHandles(): void {
+    this.handles.clear();
+    this.resetHandles = true;
+  }
+
   end(): void {
+    this.open = false;
     const body = this.length - HEADER;
     for (const text of this.strings) this.text(text);
+    if (this.recent.size > 2 * this.strings.length + 1024) {
+      this.older = this.recent;
+      this.recent = new Map();
+    }
     const view = this.view;
     view.setUint32(0, WIRE_MAGIC, true);
     view.setUint16(4, WIRE_VERSION, true);
@@ -125,6 +170,17 @@ export class WireWriter {
   private text(text: string): void {
     const count = text.length;
     if (count < 43) {
+      let cached = this.recent.get(text);
+      if (cached === undefined) {
+        cached = this.older.get(text);
+        if (cached !== undefined) this.recent.set(text, cached);
+      }
+      if (cached !== undefined) {
+        this.ensure(cached.length);
+        this.bytes.set(cached, this.length);
+        this.length += cached.length;
+        return;
+      }
       // At most 126 bytes: a one-byte length.
       this.ensure(1 + count * 3);
       const bytes = this.bytes;
@@ -139,6 +195,7 @@ export class WireWriter {
       if (index < count) at += this.encoder.encodeInto(text.slice(index), bytes.subarray(at)).written;
       bytes[lengthAt] = at - lengthAt - 1;
       this.length = at;
+      this.recent.set(text, bytes.slice(lengthAt, at));
       return;
     }
     // A five-byte length, padded (LEB128 reads it the same).
@@ -167,10 +224,11 @@ export class WireWriter {
   value(value: unknown, keyId: number, shared = true): void {
     switch (typeof value) {
       case "number":
-        if (Number.isInteger(value) && value >= -0x80000000 && value <= 0x7fffffff) {
+        // `(value | 0) === value`: an integer in the i32 range; `value - value` is NaN for NaN and ±Infinity.
+        if ((value | 0) === value) {
           this.u8(INT);
           this.varint(((value << 1) ^ (value >> 31)) >>> 0);
-        } else if (!Number.isFinite(value)) {
+        } else if (value - value !== 0) {
           this.u8(NULL);
         } else if (Math.fround(value) === value) {
           this.ensure(5);
@@ -337,6 +395,163 @@ export class WireWriter {
     if (text !== undefined) this.str(text, false);
   }
 
+  /**
+   * A `setNodes` op from a `NodeSetsCommand`'s parallel lists (a key and its value, or no key
+   * and a `NodeSetPart`): one record per run of sets of one
+   * node (a signal that moves several style keys of a node is one record), its keys in order (a
+   * repeated key's later value wins) and its last text. A number under a schema key, the common
+   * animated value, is written here without a call per byte.
+   */
+  setNodes(ids: string[], keys: (string | undefined)[], values: unknown[], records: number): void {
+    const start = this.beginOp(OP.SET_NODES);
+    const count = ids.length;
+    this.varint(records);
+    const handles = this.nested === 0 ? this.handles : undefined;
+    const shapeKeys = this.shapeKeys, shapeIds = this.shapeIds;
+    let shape = 0;
+    if (handles) {
+      if (handles.size > MAX_HANDLES) this.forgetHandles();
+      this.u8(SETS_HANDLES | (this.resetHandles ? SETS_RESET : 0));
+      this.resetHandles = false;
+      // The shape: the first record's keys when its values are finite numbers. A record of the
+      // same keys and such values is its handle and the values, as f64.
+      const firstId = ids[0];
+      for (; shape < count && ids[shape] === firstId; shape++) {
+        const key = keys[shape], value = values[shape];
+        const keyId = key === undefined ? undefined : KEY_ID.get(key);
+        if (shape === MAX_SHAPE || keyId === undefined || keyId >= 0x80 || typeof value !== "number" || value - value !== 0) {
+          shape = 0;
+          break;
+        }
+        shapeKeys[shape] = key!;
+        shapeIds[shape] = keyId;
+      }
+      this.u8(shape);
+      for (let index = 0; index < shape; index++) this.u8(shapeIds[index]!);
+    } else {
+      this.u8(0);
+    }
+    // The last key's schema id: an animation alternates few keys, each looked up once a run.
+    let lastKey: string | undefined, lastKeyId: number | undefined;
+    let previousKey: string | undefined, previousKeyId: number | undefined;
+    for (let first = 0; first < count;) {
+      const id = ids[first]!;
+      let end = first + 1;
+      while (end < count && ids[end] === id) end++;
+      if (handles) {
+        let handle = handles.get(id);
+        const fresh = handle === undefined;
+        if (fresh) {
+          handle = handles.size;
+          handles.set(id, handle);
+        }
+        let shaped = shape !== 0 && end - first === shape;
+        for (let index = 0; shaped && index < shape; index++) {
+          const value = values[first + index];
+          shaped = keys[first + index] === shapeKeys[index] && typeof value === "number" && value - value === 0;
+        }
+        // Handle, shaped and fresh bits: handles stay under MAX_HANDLES + 20000, so in 32 bits.
+        let header = (handle! << 2) | (shaped ? 2 : 0) | (fresh ? 1 : 0);
+        if (this.length + 5 > this.bytes.length) this.ensure(5);
+        const bytes = this.bytes;
+        let at = this.length;
+        for (; header >= 0x80; header >>>= 7) bytes[at++] = (header & 0x7f) | 0x80;
+        bytes[at++] = header;
+        this.length = at;
+        // A new id: its text once, the handle from then on.
+        if (fresh) this.str(id, false);
+        if (shaped) {
+          if (this.length + 8 * shape > this.bytes.length) this.ensure(8 * shape);
+          const view = this.view;
+          at = this.length;
+          for (let index = first; index < end; index++, at += 8) view.setFloat64(at, values[index] as number, true);
+          this.length = at;
+          first = end;
+          continue;
+        }
+      }
+      let entries = 0;
+      let styled = false;
+      let text: string | undefined;
+      for (let index = first; index < end; index++) {
+        if (keys[index] !== undefined) {
+          entries++;
+          continue;
+        }
+        const part = values[index] as NodeSetPart;
+        if (part.style) {
+          styled = true;
+          for (const _ in part.style) entries++;
+        }
+        if (part.text !== undefined) text = part.text;
+      }
+      if (entries > 0) styled = true;
+      // The id (an unshared table string) unless a handle named it, the flags and the entry
+      // count: at most 11 bytes.
+      if (this.length + 11 > this.bytes.length) this.ensure(11);
+      const bytes = this.bytes;
+      let at = this.length;
+      let varint: number;
+      if (!handles) {
+        varint = this.strings.push(id) - 1;
+        for (; varint >= 0x80; varint >>>= 7) bytes[at++] = (varint & 0x7f) | 0x80;
+        bytes[at++] = varint;
+      }
+      bytes[at++] = (styled ? SET_STYLE : 0) | (text !== undefined ? SET_TEXT : 0);
+      if (styled) {
+        for (varint = entries; varint >= 0x80; varint >>>= 7) bytes[at++] = (varint & 0x7f) | 0x80;
+        bytes[at++] = varint;
+      }
+      this.length = at;
+      if (styled) {
+        for (let index = first; index < end; index++) {
+          const key = keys[index];
+          if (key === undefined) {
+            const style = (values[index] as NodeSetPart).style;
+            if (style) for (const name in style) this.styleEntry(name, style[name]);
+            continue;
+          }
+          const value = values[index];
+          let keyId: number | undefined;
+          if (key === lastKey) keyId = lastKeyId;
+          else if (key === previousKey) {
+            keyId = previousKeyId;
+            previousKey = lastKey;
+            previousKeyId = lastKeyId;
+            lastKey = key;
+            lastKeyId = keyId;
+          } else {
+            keyId = KEY_ID.get(key);
+            previousKey = lastKey;
+            previousKeyId = lastKeyId;
+            lastKey = key;
+            lastKeyId = keyId;
+          }
+          // A finite fraction under a one-byte key id: key, F32 or F64 tag and the value.
+          if (keyId !== undefined && keyId < 0x80 && typeof value === "number" && (value | 0) !== value && value - value === 0) {
+            if (this.length + 10 > this.bytes.length) this.ensure(10);
+            const at = this.length;
+            this.bytes[at] = keyId;
+            if (Math.fround(value) === value) {
+              this.bytes[at + 1] = F32;
+              this.view.setFloat32(at + 2, value, true);
+              this.length = at + 6;
+            } else {
+              this.bytes[at + 1] = F64;
+              this.view.setFloat64(at + 2, value, true);
+              this.length = at + 10;
+            }
+            continue;
+          }
+          this.styleEntry(key, value);
+        }
+      }
+      if (text !== undefined) this.str(text, false);
+      first = end;
+    }
+    this.endOp(start);
+  }
+
   /** One style key and value of a `setNodes` record. A value JSON would drop is null here, as
    * the packed format sent it: native clears the key. */
   styleEntry(name: string, value: unknown): void {
@@ -377,6 +592,7 @@ export class WireWriter {
       case "setNodes": {
         const start = this.beginOp(OP.SET_NODES);
         this.varint(command.nodes.length);
+        this.u8(0);
         for (const set of command.nodes) this.setRecord(set.id, set.style, set.text);
         this.endOp(start);
         return;
@@ -384,7 +600,9 @@ export class WireWriter {
       case "toWindow": {
         const start = this.beginOp(OP.TO_WINDOW);
         this.str(command.window);
+        this.nested++;
         this.command(command.command);
+        this.nested--;
         this.endOp(start);
         return;
       }
@@ -445,6 +663,8 @@ export function encodeCommand(command: NativeCommand, out = new WireWriter()): W
 
 /** Writes a document's frame (`tarve_start`) into `out` and returns it. */
 export function encodeDocument(document: SceneDocument, out = new WireWriter()): WireWriter {
+  // A started native has no handles yet.
+  out.forgetHandles();
   out.begin();
   const start = out.beginOp(OP.DOCUMENT);
   out.document(document);
@@ -455,9 +675,10 @@ export function encodeDocument(document: SceneDocument, out = new WireWriter()):
 
 /**
  * Reads a frame back into the command (or document) whose JSON native would read the same:
- * devtools and tests look at frames with it. Not on the send path.
+ * devtools and tests look at frames with it. Not on the send path. `handles` are the node ids
+ * earlier frames of the same writer declared, which a `setNodes` reads and adds to.
  */
-export function decodeWire(frame: Uint8Array): NativeCommand | SceneDocument {
+export function decodeWire(frame: Uint8Array, handles: string[] = []): NativeCommand | SceneDocument {
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
   if (frame.length < HEADER || view.getUint32(0, true) !== WIRE_MAGIC) throw new Error("Not a Tarve wire frame");
   const version = view.getUint16(4, true);
@@ -589,11 +810,46 @@ export function decodeWire(frame: Uint8Array): NativeCommand | SceneDocument {
           })),
         };
         break;
-      case OP.SET_NODES:
+      case OP.SET_NODES: {
+        const count = varint();
+        const mode = u8();
+        if (mode & ~(SETS_HANDLES | SETS_RESET)) throw new Error(`Unknown wire node set mode ${mode}`);
+        if (mode & SETS_RESET) handles.length = 0;
+        const shape = mode & SETS_HANDLES ? Array.from({ length: u8() }, () => {
+          const entry = STYLE_KEYS[u8() - 1];
+          if (!entry) throw new Error("Unknown style key in a wire node set shape");
+          return entry[0];
+        }) : [];
         result = {
           type: "setNodes",
-          nodes: Array.from({ length: varint() }, () => {
-            const set: { id: string; style?: Record<string, unknown>; text?: string } = { id: str() };
+          nodes: Array.from({ length: count }, () => {
+            let id: string | undefined;
+            let shaped = false;
+            if (mode & SETS_HANDLES) {
+              const header = varint();
+              const handle = Math.floor(header / 4);
+              if (header & 1) {
+                if (handle !== handles.length) throw new Error("Wire node handle out of order");
+                handles.push(str());
+              }
+              id = handles[handle];
+              if (id === undefined) throw new Error(`Unknown wire node handle ${handle}`);
+              shaped = (header & 2) !== 0;
+            } else {
+              id = str();
+            }
+            const set: { id: string; style?: Record<string, unknown>; text?: string } = { id };
+            if (shaped) {
+              set.style = {};
+              for (const name of shape) {
+                if (at + 8 > bodyEnd) throw new Error("Wire frame is truncated");
+                const number = view.getFloat64(at, true);
+                at += 8;
+                // Native reads -0 as JSON gives it: 0.
+                set.style[name] = number === 0 ? 0 : number;
+              }
+              return set;
+            }
             const flags = u8();
             if (flags & SET_STYLE) set.style = object();
             if (flags & SET_TEXT) set.text = str();
@@ -601,6 +857,7 @@ export function decodeWire(frame: Uint8Array): NativeCommand | SceneDocument {
           }),
         };
         break;
+      }
       case OP.TO_WINDOW: result = { type: "toWindow", window: str(), command: command() as NativeCommand }; break;
       case OP.OPEN_WINDOW: result = { type: "openWindow", window: str(), document: document() }; break;
       case OP.JSON: result = JSON.parse(str()) as NativeCommand; break;

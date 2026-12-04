@@ -1234,13 +1234,17 @@ impl App {
             proxy: event_proxy.clone(),
             window: events.window.clone(),
         };
-        let remote_images = crate::remote_image::RemoteImages::new(command_proxy.clone());
         // The tree owns the nodes from here on; move the children instead of
         // deep-cloning the whole document (~11 ms for 6,000 nodes).
         let tree = Tree::new(Node {
             children: std::mem::take(&mut document.root.children),
             ..document.root.clone()
         });
+        let remote_images = remote_image::image_workers(&tree, &command_proxy);
+        let rich_wake = std::sync::Mutex::new(command_proxy.clone());
+        tree.set_rich_notify(Arc::new(move || {
+            rich_wake.lock().unwrap().send(Command::RichReady);
+        }));
         memory_stages.record("tree");
         let videos = {
             // Engines report from their own threads: each report wakes the loop once.
@@ -1253,7 +1257,7 @@ impl App {
         };
         let surfaces = {
             // Producers hand swap chains over from their own threads.
-            let proxy = std::sync::Mutex::new(command_proxy.clone());
+            let proxy = std::sync::Mutex::new(command_proxy);
             crate::surface::Surfaces::new(move || {
                 if let Ok(proxy) = proxy.lock() {
                     proxy.send(Command::SurfaceWake);
@@ -1272,6 +1276,7 @@ impl App {
             menu_bar: None,
             parked: false,
             iconic: false,
+            minimized_collected: false,
             presence: crate::power::Presence::new(),
             document,
             events,
@@ -1287,6 +1292,7 @@ impl App {
             presentation_retry_at: None,
             input_hold: None,
             long_press_at: None,
+            pointer_held: false,
             memory_dirty: std::cell::Cell::new(false),
             trim_at: std::cell::Cell::new(None),
             startup_trim_pending: std::cell::Cell::new(true),
@@ -1314,6 +1320,9 @@ impl App {
             accessibility_pending: false,
             accessibility_after_frame: false,
             updated_since_frame: false,
+            frame_callbacks: false,
+            frame_callbacks_at: None,
+            node_handles: crate::protocol::wire::NodeHandles::default(),
             last_accessibility_sync: Instant::now(),
             accessibility_interval: ACCESSIBILITY_INTERVAL,
             memory_stages,
@@ -1459,6 +1468,8 @@ struct App {
     /// Minimized: the GPU device, swap chain and textures are given back as when
     /// parked, but the window stays in the taskbar. Restored on the next resize.
     iconic: bool,
+    /// Minimized without `lowPower`: the JS heap was already asked to collect once.
+    minimized_collected: bool,
     /// Counts this window for process-wide EcoQoS (`crate::power`).
     presence: crate::power::Presence,
     /// Frames were painted since free memory was last released.
@@ -1484,6 +1495,8 @@ struct App {
     input_hold: Option<Instant>,
     /// When the current press becomes a long press (`Tree::fire_long_press`).
     long_press_at: Option<Instant>,
+    /// The OS's left-button press is down: its release has not reached the window.
+    pointer_held: bool,
     motion_epoch: Instant,
     motion_test_clock: bool,
     graphics_recovery_episodes: usize,
@@ -1519,6 +1532,12 @@ struct App {
     accessibility_after_frame: bool,
     /// An app update arrived since the last `frame` event.
     updated_since_frame: bool,
+    /// `requestAnimationFrame` callbacks wait (`frameCallbacks`): every frame emits `frame`.
+    frame_callbacks: bool,
+    /// Off Android: when the next frame for those callbacks is due if no update draws first.
+    frame_callbacks_at: Option<Instant>,
+    /// Node ids the app's `setNodes` frames named by handle (`wire::decode_sets`).
+    node_handles: crate::protocol::wire::NodeHandles,
     last_accessibility_sync: Instant,
     /// How long app updates wait between accessibility updates (`sync_accessibility`).
     accessibility_interval: Duration,
@@ -1881,6 +1900,23 @@ impl App {
             request_frame(window);
         }
     }
+    /// Frames keep coming while `requestAnimationFrame` callbacks wait, though nothing changed:
+    /// on Android at the next vsync, elsewhere one animation frame after this one started (an
+    /// update draws sooner, and a present that waits for vsync paces those).
+    fn schedule_frame_callbacks(&mut self, frame_started: Instant) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = frame_started;
+            if let Some(window) = &self.window {
+                request_frame(window);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let interval = Duration::from_secs_f64(self.tree.motion_frame_ms() / 1000.0);
+            self.frame_callbacks_at = Some(frame_started + interval);
+        }
+    }
     fn emit_motion_events(&mut self) {
         let events = self.tree.take_motion_events();
         self.emit(events);
@@ -1950,6 +1986,7 @@ impl App {
     }
     /// Gives free allocator pages back (and, when the app opted in, the working set).
     fn release_memory(&self) {
+        self.tree.release_rich_memory();
         crate::release_free_memory();
         if self.trim_delay().is_some() {
             crate::trim_working_set();
@@ -1962,8 +1999,9 @@ impl App {
     fn request_background_collection(&mut self) {
         self.events.push(json!({"type": "background"}));
     }
-    /// Gives the GPU device, swap chain, textures and scene back.
+    /// Gives the GPU device, swap chain, textures, scene and decoded local images back.
     fn release_graphics(&mut self) {
+        self.tree.free_decoded_images();
         let state = std::mem::replace(&mut self.graphics, GraphicsState::Fatal);
         self.graphics = match state {
             GraphicsState::Ready(graphics) => {
@@ -1977,6 +2015,7 @@ impl App {
         #[cfg(target_os = "windows")]
         self.videos.attach_renderer(None);
         self.scene = vello::Scene::new();
+        self.tree.scene_cache = Default::default();
         self.glass = None;
         self.presentation_retry_at = None;
     }
@@ -1987,8 +2026,13 @@ impl App {
             return;
         }
         // Restoring builds the device again (tens of ms, then the first frame);
-        // only `lowPower` apps trade that for the memory.
+        // only `lowPower` apps trade that for the memory. A JS collection rebuilds nothing on
+        // restore, so every app gets one per minimize.
         if !self.document.low_power {
+            if !self.minimized_collected {
+                self.minimized_collected = true;
+                self.request_background_collection();
+            }
             return;
         }
         self.iconic = true;
@@ -1999,6 +2043,7 @@ impl App {
         self.sync_control_flow(event_loop);
     }
     fn deiconify(&mut self) {
+        self.minimized_collected = false;
         if !self.iconic {
             return;
         }
@@ -2200,6 +2245,9 @@ impl App {
             .filter(|deadline| *deadline > now);
         let hold_at = self.input_deadline(now);
         let motion_at = self.motion_deadline(now);
+        let frame_callbacks_at = self
+            .frame_callbacks_at
+            .filter(|_| self.frame_callbacks && !self.parked && !self.minimized());
         let media_at = self.media.deadline();
         #[cfg(target_os = "android")]
         let media_at = media_at
@@ -2224,6 +2272,7 @@ impl App {
             present_at,
             hold_at,
             motion_at,
+            frame_callbacks_at,
             media_at,
             video_at,
             startup_trim_at,
@@ -2807,8 +2856,7 @@ impl App {
                 }
             }
         }
-        let requests = self.tree.take_remote_image_requests();
-        self.remote_images.request(requests);
+        self.request_images();
         for message in self.tree.warnings.drain(..) {
             self.events.push(error(message));
         }
@@ -2848,19 +2896,23 @@ impl App {
             return;
         }
         let frame_started = Instant::now();
-        // `frame` (debug builds of the window, the scene's requestAnimationFrame) goes out as
-        // a frame with new content starts, as a browser runs its callbacks while a frame is
-        // drawn and presented: the app's next changes are ready for the frame after it.
-        if self.document.window.debug
-            && (self.updated_since_frame
-                || self.tree.dirty.paint
-                || self.tree.dirty.layout
-                || self.tree.dirty.text)
+        // `frame` goes out as a frame starts, as a browser runs its requestAnimationFrame
+        // callbacks while a frame is drawn and presented: the app's next changes are ready for
+        // the frame after it. Debug windows also get it for every frame with new content.
+        if (self.frame_callbacks
+            || (self.document.window.debug
+                && (self.updated_since_frame
+                    || self.tree.dirty.paint
+                    || self.tree.dirty.layout
+                    || self.tree.dirty.text)))
             && let GraphicsState::Ready(graphics) = &self.graphics
         {
             self.updated_since_frame = false;
             let frames = graphics.frames() + 1;
             self.events.push(json!({"type":"frame", "frames":frames}));
+        }
+        if self.frame_callbacks {
+            self.schedule_frame_callbacks(frame_started);
         }
         self.advance_live_motion();
         // Offscreen text changes may wait until this frame is presented (see below).
@@ -3353,13 +3405,15 @@ impl ApplicationHandler<Command> for App {
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         let command = match command {
-            Command::PackedSets(bytes) => match crate::protocol::wire::decode_command(&bytes) {
-                Ok(command) => command,
-                Err(message) => {
-                    self.events.push(error(message));
-                    return;
+            Command::PackedSets(bytes) => {
+                match crate::protocol::wire::decode_sets(&bytes, &mut self.node_handles) {
+                    Ok(command) => command,
+                    Err(message) => {
+                        self.events.push(error(message));
+                        return;
+                    }
                 }
-            },
+            }
             command => command,
         };
         let mut accessibility_changed = false;
@@ -3491,8 +3545,8 @@ impl ApplicationHandler<Command> for App {
                         let scale = window.scale_factor();
                         let position = if physical {
                             PhysicalPosition::new(
-                                x.unwrap_or(f64::from(current.x)),
-                                y.unwrap_or(f64::from(current.y)),
+                                x.unwrap_or_else(|| f64::from(current.x)),
+                                y.unwrap_or_else(|| f64::from(current.y)),
                             )
                         } else {
                             let logical = current.to_logical::<f64>(scale);
@@ -3513,8 +3567,8 @@ impl ApplicationHandler<Command> for App {
                         let current = window.inner_size();
                         let size = if physical {
                             winit::dpi::PhysicalSize::new(
-                                width.unwrap_or(f64::from(current.width)),
-                                height.unwrap_or(f64::from(current.height)),
+                                width.unwrap_or_else(|| f64::from(current.width)),
+                                height.unwrap_or_else(|| f64::from(current.height)),
                             )
                         } else {
                             let logical = current.to_logical::<f64>(scale);
@@ -3815,7 +3869,13 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Notify(request) => self.notify(request),
             Command::ScheduleNotification(request) => self.schedule_notification(request),
-            Command::RemoteImage { url, result } => self.finish_remote_image(url, result),
+            Command::ImagesReady => self.images_ready(),
+            // Assistive technology hears of it as of an update (`take_rich_landed`).
+            Command::RichReady => {
+                if self.tree.collect_rich() {
+                    self.redraw();
+                }
+            }
             Command::TrayEvent { event } => {
                 if event["type"] == "trayRecreate" {
                     #[cfg(target_os = "windows")]
@@ -3848,6 +3908,13 @@ impl ApplicationHandler<Command> for App {
                     .min(1000.0);
                 self.tree.set_motion_frame_ms(1000.0 / fps);
                 self.sync_control_flow(event_loop);
+            }
+            Command::FrameCallbacks { enabled } => {
+                self.frame_callbacks = enabled;
+                self.frame_callbacks_at = None;
+                if enabled && let Some(window) = &self.window {
+                    request_frame(window);
+                }
             }
             Command::FrameOverlay { enabled } => {
                 if self.tree.set_frame_overlay(enabled) {
@@ -4192,7 +4259,17 @@ impl ApplicationHandler<Command> for App {
         if present_due {
             self.presentation_retry_at = None;
         }
+        let frame_callbacks_due = self.frame_callbacks
+            && !self.parked
+            && !self.minimized()
+            && self.frame_callbacks_at.is_some_and(|at| at <= now);
+        if frame_callbacks_due {
+            self.frame_callbacks_at = None;
+        }
         self.tick_input_deadlines(now);
+        if self.end_press_if_capture_lost() {
+            self.redraw();
+        }
         let media_events = self.media.tick(now);
         self.emit(media_events);
         self.sync_file_drag();
@@ -4204,12 +4281,17 @@ impl ApplicationHandler<Command> for App {
         }
         let gpu_redraw = self.poll_gpu_check();
         self.sync_accessibility_if_no_frame_comes();
+        // Rich content landed (in a frame or from the worker): like an app update, at most every
+        // accessibility interval.
+        if self.tree.take_rich_landed() {
+            self.accessibility_pending = true;
+        }
         if self.accessibility_pending
             && self.last_accessibility_sync.elapsed() >= self.accessibility_interval
         {
             self.sync_accessibility();
         }
-        if (present_due || recovery_due || motion_due || gpu_redraw)
+        if (present_due || recovery_due || motion_due || gpu_redraw || frame_callbacks_due)
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -4280,6 +4362,8 @@ impl ApplicationHandler<Command> for App {
             };
             dom_events.push(self.dom_pointer_event(phase, json!({ "button": button })));
         }
+        // A press whose release went to another window ends before this event.
+        self.end_press_if_capture_lost();
         match event {
             WindowEvent::CloseRequested => self.request_close(event_loop),
             WindowEvent::Moved(_) => self.sync_window_state(),
@@ -4374,6 +4458,15 @@ impl ApplicationHandler<Command> for App {
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
+                // The move shows the button up: its release went elsewhere.
+                if self.pointer_held
+                    && self
+                        .window
+                        .as_deref()
+                        .is_some_and(activation::moved_with_left_up)
+                {
+                    self.end_lost_press();
+                }
                 let scale = self.window.as_ref().unwrap().scale_factor();
                 events = self.tree_pointer_move(position.x / scale, position.y / scale);
                 let dragged = events
@@ -4418,6 +4511,7 @@ impl ApplicationHandler<Command> for App {
                     // After a window move loop (or a DPI change) Windows may skip the move
                     // before the next press: stale hover would miss the TitleBar drag.
                     events = self.sync_pointer_from_os();
+                    self.begin_os_press();
                     events.extend(self.tree_pointer_down());
                     self.reopen_ime_on_focused_press();
                     self.titlebar_pressed();
@@ -4425,6 +4519,7 @@ impl ApplicationHandler<Command> for App {
                     // The release hit-tests where the pointer is too: a leave or a missed move
                     // since the press must not lose the click.
                     events = self.sync_pointer_from_os();
+                    self.pointer_held = false;
                     events.extend(self.tree_pointer_up());
                     self.handle_window_actions(event_loop, &events);
                 }

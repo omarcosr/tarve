@@ -20,6 +20,7 @@ fn load(dir: &str, name: &str) -> serde_json::Value {
 
 #[test]
 #[ignore = "benchmark: needs TARVE_LAYOUT_BENCH"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
 fn layout_bench() {
     let Ok(dir) = std::env::var("TARVE_LAYOUT_BENCH") else {
         return;
@@ -108,6 +109,10 @@ fn layout_bench() {
 #[cfg(not(feature = "mimalloc"))]
 #[test]
 #[ignore = "memory probe: needs TARVE_LAYOUT_BENCH"]
+#[expect(
+    clippy::print_stdout,
+    reason = "manual probe: its output is the result"
+)]
 fn layout_memory() {
     use crate::counting_alloc::LIVE;
     use std::sync::atomic::Ordering;

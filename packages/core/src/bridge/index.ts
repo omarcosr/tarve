@@ -3,6 +3,7 @@ import { openLibrary, setStartedLibrary } from "./binding";
 import { nativePath } from "#tarve/runtime";
 import { createConnection, type Socket } from "node:net";
 import { WireWriter, encodeCommand, encodeDocument } from "./wire";
+import { NodeSetsCommand } from "../app/node-sets";
 
 export interface NativeBridge {
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void;
@@ -360,9 +361,18 @@ export class BunFfiBridge implements NativeBridge {
     if (this.closed) throw new Error("Native window is closed");
     if (!this.library) throw new Error("Bridge not started");
     if (!this.json) {
+      const sendSets = this.library.symbols.tarve_send_sets;
+      if (sendSets && command instanceof NodeSetsCommand) {
+        const code = sendSets(command.ids, command.keys, command.values);
+        if (code === 0) return;
+        if (code < 0) throw this.error();
+      }
       // One frame buffer reused for every command (native copies what it needs during the call).
       const out = encodeCommand(command, (this.wire ??= new WireWriter()));
-      if (this.library.symbols.tarve_send(out.bytes, out.length) !== 0) throw this.error();
+      if (this.library.symbols.tarve_send(out.bytes, out.length) !== 0) {
+        out.forgetHandles();
+        throw this.error();
+      }
       out.release();
       return;
     }

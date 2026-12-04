@@ -33,6 +33,9 @@ function load() {
       _wrmdir: { args: ["buffer"], returns: "i32" },
       _waccess: { args: ["buffer", "i32"], returns: "i32" },
       _fseeki64: { args: ["ptr", "i64", "i32"], returns: "i32" },
+      fflush: { args: ["ptr"], returns: "i32" },
+      _fileno: { args: ["ptr"], returns: "i32" },
+      _commit: { args: ["i32"], returns: "i32" },
     }).symbols;
     const kernel = dlopen("kernel32.dll", {
       MoveFileExW: { args: ["buffer", "buffer", "u32"], returns: "i32" },
@@ -51,6 +54,7 @@ function load() {
       create: (path: string, mode: string, _permissions: number) => c._wfopen(wide(path), wide(mode)),
       close: c.fclose, read: c.fread, write: c.fwrite,
       seek: (file: unknown, position: number) => c._fseeki64(file, position, 0),
+      sync: (file: unknown) => c.fflush(file) === 0 ? c._commit(c._fileno(file)) : -1,
       // _waccess knows F_OK, W_OK and R_OK; X_OK is F_OK on Windows, as in libuv.
       access: (path: string, mode: number) => c._waccess(wide(path), mode & 6),
       // struct _stat64: st_mode is a u16 at 6, st_size an i64 at 24, st_mtime an i64 at 40.
@@ -106,6 +110,9 @@ function load() {
     open: { args: ["string", "i32", "u32"], returns: "i32" },
     fdopen: { args: ["i32", "string"], returns: "ptr" },
     close: { args: ["i32"], returns: "i32" },
+    fflush: { args: ["ptr"], returns: "i32" },
+    fileno: { args: ["ptr"], returns: "i32" },
+    fsync: { args: ["i32"], returns: "i32" },
   }).symbols;
   const utf8 = new TextDecoder();
   return {
@@ -120,6 +127,7 @@ function load() {
       return file;
     },
     seek: (file: unknown, position: number) => c.fseeko(file, position, 0),
+    sync: (file: unknown) => c.fflush(file) === 0 ? c.fsync(c.fileno(file)) : -1,
     access: c.access,
     // x86-64 glibc struct stat: st_mode is a u32 at 24, st_size an i64 at 48, st_mtime an i64 at 88.
     stat(path: string) {
@@ -233,6 +241,11 @@ export function writeFileSync(path: string, data: string | Uint8Array, options?:
   }
 }
 
+/** No owner or link bits here; the asset cache's temporary root is checked by the prelude (tjs.lstat). */
+export function lstatSync(path: string): never {
+  throw failure("ENOSYS", "lstat", path);
+}
+
 export function mkdirSync(path: string, options?: { recursive?: boolean }): void {
   if (options?.recursive) {
     const stat = crt().stat(path);
@@ -343,6 +356,10 @@ export function writeSync(fd: number, data: string | Uint8Array, offset = 0, len
   return written;
 }
 
+export function fsyncSync(fd: number): void {
+  if (crt().sync(fileOf(fd)) !== 0) throw Object.assign(new Error(`EIO: fsync ${fd}`), { code: "EIO" });
+}
+
 /** Copies in 1 MiB chunks; the copy gets the source's permission bits, as with libuv. */
 export function copyFileSync(from: string, to: string, mode = 0): void {
   const source = statSync(from);
@@ -436,6 +453,6 @@ export function createWriteStream(path: string, options?: { flags?: string; mode
 }
 
 export default {
-  accessSync, chmodSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync,
+  accessSync, chmodSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync, WriteStream,
 };

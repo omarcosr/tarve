@@ -5,7 +5,11 @@
 //! leaves the keyboard with the app in use. A `whileEditing` window drops the style while an
 //! editable Input or TextArea has focus: the click that focused it activates the window, which
 //! then receives typing; on blur the style comes back and the foreground returns to the window
-//! that had it. Nothing runs for `normal` windows. Elsewhere the window only opens inactive.
+//! that had it. None of that runs for `normal` windows. Elsewhere the window only opens inactive.
+//!
+//! The same subclass, on every window (Windows), sees what winit does not report: another window
+//! taking the mouse capture during a press (a move loop, a menu, another app), and a mouse move
+//! with the left button already up. Either means the press's release went elsewhere.
 use crate::protocol::WindowActivation;
 use winit::window::Window;
 
@@ -34,9 +38,10 @@ mod platform {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetForegroundWindow, GetPropW, GetWindowLongPtrW, IsWindow, IsWindowVisible,
-        MA_NOACTIVATE, RemovePropW, STYLESTRUCT, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
-        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN,
-        WM_STYLECHANGING, WM_XBUTTONDOWN, WS_EX_NOACTIVATE,
+        MA_NOACTIVATE, PostMessageW, RemovePropW, STYLESTRUCT, SetForegroundWindow, SetPropW,
+        SetWindowLongPtrW, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_STYLECHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_NOACTIVATE,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -62,12 +67,22 @@ mod platform {
         0,
     ];
     const WM_POINTERDOWN: u32 = 0x0246;
+    /// `WM_MOUSEMOVE`'s flag for the left button down.
+    const MK_LBUTTON: usize = 0x0001;
     /// How recent a press must be for a field's focus to count as the user's click.
     const PRESS_WINDOW_MS: u32 = 1000;
 
     /// Per window, owned by the subclass (its reference data) and freed with the window.
     pub(super) struct State {
+        /// A `never` or `whileEditing` window: the subclass keeps its non-activating style.
+        manages_activation: bool,
         no_activate: Cell<bool>,
+        /// Handling a button release, during which winit releases the capture itself.
+        releasing: Cell<bool>,
+        /// Another window took the capture since `take_capture_lost` last looked.
+        capture_lost: Cell<bool>,
+        /// The last mouse move had the left button up.
+        moved_with_left_up: Cell<bool>,
         /// `GetTickCount` of the last button press in the window.
         last_press: Cell<Option<u32>>,
         /// The window that had the foreground before the window took it for typing.
@@ -110,7 +125,7 @@ mod platform {
         let state = unsafe { &*(data as *const State) };
         match message {
             // winit rewrites the extended style whenever its window state changes.
-            WM_STYLECHANGING if wparam as i32 == GWL_EXSTYLE => {
+            WM_STYLECHANGING if wparam as i32 == GWL_EXSTYLE && state.manages_activation => {
                 let styles = lparam as *mut STYLESTRUCT;
                 unsafe {
                     (*styles).styleNew = with_style((*styles).styleNew, state.no_activate.get())
@@ -120,6 +135,18 @@ mod platform {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_POINTERDOWN => {
                 state.last_press.set(Some(unsafe { GetTickCount() }));
             }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                state.releasing.set(true);
+                let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+                state.releasing.set(false);
+                return result;
+            }
+            WM_CAPTURECHANGED if lparam as HWND != hwnd && !state.releasing.get() => {
+                state.capture_lost.set(true);
+                // Wakes the event loop: the runtime looks before it waits again.
+                unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+            }
+            WM_MOUSEMOVE => state.moved_with_left_up.set(wparam & MK_LBUTTON == 0),
             WM_NCDESTROY => unsafe {
                 RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS_ID);
                 RemovePropW(hwnd, STATE_PROP.as_ptr());
@@ -131,11 +158,16 @@ mod platform {
     }
 
     pub(super) fn install_hwnd(hwnd: HWND, mode: WindowActivation) {
-        if mode == WindowActivation::Normal || state(hwnd).is_some() {
+        if state(hwnd).is_some() {
             return;
         }
+        let manages_activation = mode != WindowActivation::Normal;
         let state = Box::into_raw(Box::new(State {
-            no_activate: Cell::new(true),
+            manages_activation,
+            no_activate: Cell::new(manages_activation),
+            releasing: Cell::new(false),
+            capture_lost: Cell::new(false),
+            moved_with_left_up: Cell::new(false),
             last_press: Cell::new(None),
             previous: Cell::new(std::ptr::null_mut()),
         }));
@@ -144,7 +176,17 @@ mod platform {
             return;
         }
         unsafe { SetPropW(hwnd, STATE_PROP.as_ptr(), state.cast()) };
-        set_style(hwnd, true);
+        if manages_activation {
+            set_style(hwnd, true);
+        }
+    }
+
+    pub(super) fn take_capture_lost_hwnd(hwnd: HWND) -> bool {
+        state(hwnd).is_some_and(|state| state.capture_lost.replace(false))
+    }
+
+    pub(super) fn moved_with_left_up_hwnd(hwnd: HWND) -> bool {
+        state(hwnd).is_some_and(|state| state.moved_with_left_up.get())
     }
 
     pub(super) fn state<'a>(hwnd: HWND) -> Option<&'a State> {
@@ -193,16 +235,42 @@ mod platform {
     }
 }
 
-/// Makes a `never`/`whileEditing` window non-activating; call once, after creation.
+/// Makes a `never`/`whileEditing` window non-activating, and watches every window's presses
+/// (`take_capture_lost`, `moved_with_left_up`); call once, after creation.
 pub(super) fn install(window: &Window, mode: WindowActivation) {
     #[cfg(target_os = "windows")]
-    if mode != WindowActivation::Normal
-        && let Some(hwnd) = platform::hwnd(window)
-    {
+    if let Some(hwnd) = platform::hwnd(window) {
         platform::install_hwnd(hwnd, mode);
     }
     #[cfg(not(target_os = "windows"))]
     let _ = (window, mode);
+}
+
+/// Whether another window took the mouse capture from this one since the last call: a press
+/// in progress lost its release (Windows; false elsewhere).
+pub(super) fn take_capture_lost(window: &Window) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        platform::hwnd(window).is_some_and(platform::take_capture_lost_hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+/// Whether the window's last mouse move had the left button up (Windows; false elsewhere).
+pub(super) fn moved_with_left_up(window: &Window) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        platform::hwnd(window).is_some_and(platform::moved_with_left_up_hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        false
+    }
 }
 
 /// An editable field gained (`editing`) or lost focus: a `whileEditing` window becomes
@@ -362,6 +430,78 @@ mod tests {
             assert!(plain_activated, "an ordinary window activates when shown");
             assert_ne!(active, never);
             assert_ne!(active_again, never);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_capture_taken_by_another_window_loses_the_press_and_its_own_release_does_not() {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WM_LBUTTONUP, WM_MOUSEMOVE, WS_POPUP,
+        };
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetCapture(hwnd: HWND) -> HWND;
+            fn ReleaseCapture() -> i32;
+        }
+        /// As winit does: a button release releases the capture.
+        unsafe extern "system" fn releases_on_button_up(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            if message == WM_LBUTTONUP {
+                unsafe { ReleaseCapture() };
+            }
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let create = || unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let (window, other) = (create(), create());
+        unsafe { SetWindowSubclass(window, Some(releases_on_button_up), 1, 0) };
+        platform::install_hwnd(window, WindowActivation::Normal);
+        unsafe {
+            SetCapture(window);
+            SetCapture(window);
+            let kept = platform::take_capture_lost_hwnd(window);
+            SetCapture(other);
+            let taken = platform::take_capture_lost_hwnd(window);
+            let taken_again = platform::take_capture_lost_hwnd(window);
+            SetCapture(window);
+            SendMessageW(window, WM_LBUTTONUP, 0, 0);
+            let released = platform::take_capture_lost_hwnd(window);
+            SendMessageW(window, WM_MOUSEMOVE, 0x0001, 0);
+            let held = platform::moved_with_left_up_hwnd(window);
+            SendMessageW(window, WM_MOUSEMOVE, 0, 0);
+            let up = platform::moved_with_left_up_hwnd(window);
+            ReleaseCapture();
+            DestroyWindow(window);
+            DestroyWindow(other);
+            assert!(!kept, "capturing again keeps the capture");
+            assert!(taken, "another window took the capture");
+            assert!(!taken_again, "reported once");
+            assert!(!released, "the release's own capture change loses nothing");
+            assert!(!held && up);
         }
     }
 

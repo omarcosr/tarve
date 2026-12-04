@@ -78,6 +78,84 @@ pub(super) fn pointer_drag_waits_for_the_threshold_and_a_short_press_still_click
 }
 
 #[test]
+fn pointer_drag_starts_past_the_system_drag_distance() {
+    let started = |events: Vec<serde_json::Value>| events.iter().any(|e| e["type"] == "dragStart");
+    let mut tree = drag_fixture(false);
+    tree.set_drag_threshold(10.0);
+    tree.pointer_move(10.0, 10.0);
+    tree.pointer_down();
+    assert!(
+        !started(tree.pointer_move(16.0, 16.0)),
+        "8.5 px of a 10 px drag distance"
+    );
+    assert!(started(tree.pointer_move(18.0, 18.0)));
+}
+
+#[test]
+fn a_press_whose_release_went_elsewhere_leaves_nothing_armed() {
+    let card: Node = serde_json::from_value(json!({
+        "id": "card", "kind": "pressable", "draggable": true, "children": [],
+        "style": {"width": 60, "height": 40, "background": "#111111", "active": {"background": "#22c55e"}}
+    }))
+    .unwrap();
+    let mut tree = Tree::new(root(vec![card]));
+    tree.compute(400.0, 200.0).unwrap();
+    let background = |tree: &Tree| tree.resolved_visual_string("card", "background", "#00000000");
+    tree.pointer_move(10.0, 10.0);
+    tree.pointer_down();
+    tree.pointer_move(12.0, 11.0);
+    assert_eq!(background(&tree), "#22c55e");
+    assert!(
+        tree.cancel_press().is_empty(),
+        "a drag short of its threshold ends silently"
+    );
+    assert_eq!(background(&tree), "#111111", ":active ends");
+    assert!(
+        tree.pointer_move(100.0, 10.0)
+            .iter()
+            .all(|event| event["type"] != "dragStart"),
+        "the pending drag is gone"
+    );
+    assert!(tree.pointer_up().is_empty(), "nothing clicks");
+
+    let mut tree = drag_fixture(false);
+    tree.pointer_move(10.0, 10.0);
+    tree.pointer_down();
+    tree.pointer_move(200.0, 50.0);
+    assert_eq!(
+        tree.cancel_press(),
+        vec![json!({"type":"dragCancel", "id":"card"})]
+    );
+
+    let text: String = (0..200).map(|line| format!("line {line}\n")).collect();
+    let editor: Node = serde_json::from_value(json!({
+        "id":"root","kind":"window","children":[
+            {"id":"editor","kind":"textarea","value":text,"style":{"width":200,"height":100},"children":[]}
+        ]
+    }))
+    .unwrap();
+    let mut tree = Tree::new(editor);
+    tree.compute(240.0, 120.0).unwrap();
+    tree.pointer_move(196.0, 20.0);
+    tree.pointer_down();
+    tree.cancel_press();
+    tree.pointer_move(50.0, 60.0);
+    assert!(
+        !tree.pointer_on_scrollbar(),
+        "the scrollbar thumb no longer follows"
+    );
+    tree.pointer_move(20.0, 10.0);
+    tree.pointer_down();
+    tree.cancel_press();
+    tree.pointer_move(150.0, 60.0);
+    assert_eq!(
+        tree.selected_text(),
+        None,
+        "the selection no longer follows"
+    );
+}
+
+#[test]
 pub(super) fn pointer_drag_reports_the_innermost_target_and_drops_without_clicking() {
     let mut tree = drag_fixture(false);
     tree.pointer_move(10.0, 10.0);
@@ -201,13 +279,13 @@ pub(super) fn pointer_delegate_sends_presses_on_a_group_to_its_field_and_shares_
 
 #[test]
 pub(super) fn motion_clock_runs_on_a_fixed_grid_at_the_requested_rate() {
-    let spinner = node(
-        "spinner",
-        "view",
-        json!({"width":20,"height":20,"spin":1000}),
-        vec![],
-    );
-    let mut tree = Tree::new(root(vec![spinner]));
+    let fading: Node = serde_json::from_value(json!({
+        "id":"fading", "kind":"view", "children":[],
+        "style":{"width":20, "height":20, "opacity":1, "transition":{"opacity":{"duration":1000, "easing":"linear"}}},
+        "motionFrom":{"opacity":0}
+    }))
+    .unwrap();
+    let mut tree = Tree::new(root(vec![fading]));
     tree.compute(100.0, 100.0).unwrap();
     tree.advance_motion(0.0);
     assert_eq!(tree.next_clock_tick_ms(), Some(1000.0 / 60.0));
@@ -231,6 +309,10 @@ pub(super) fn motion_clock_runs_on_a_fixed_grid_at_the_requested_rate() {
 #[cfg(not(feature = "mimalloc"))]
 #[test]
 #[ignore = "memory probe: cargo test --no-default-features memory_per_node -- --ignored --nocapture"]
+#[expect(
+    clippy::print_stderr,
+    reason = "manual probe: its output is the result"
+)]
 pub(super) fn memory_per_node() {
     use crate::counting_alloc::LIVE;
     use std::sync::atomic::Ordering;
@@ -749,6 +831,7 @@ pub(super) fn a_follow_tail_text_area_keeps_its_end_in_view_as_the_value_grows()
 
 #[test]
 #[ignore = "benchmark: cargo test --lib bench_text_area_append -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
 pub(super) fn bench_text_area_append() {
     let doc = |value: &str| -> Node {
         serde_json::from_value(json!({"id":"root","kind":"window","children":[
@@ -952,6 +1035,7 @@ pub(super) fn appending_to_a_chunked_text_area_shapes_only_its_end() {
 
 #[test]
 #[ignore = "benchmark: cargo test --lib bench_rich_append -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
 pub(super) fn bench_rich_append() {
     fn time(
         label: &str,

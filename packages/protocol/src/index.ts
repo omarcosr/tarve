@@ -1,6 +1,6 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
 export const NATIVE_ABI_VERSION = 12;
-export const PROTOCOL_VERSION = 65;
+export const PROTOCOL_VERSION = 66;
 export * from "./values";
 import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
 export type { StyleKey, StateStyleKey, RunStyleKey } from "./generated/style-keys";
@@ -559,6 +559,8 @@ export type NativeCommand =
   | { type: "surface"; id: string; action: "detach" }
   | { type: "frameOverlay"; enabled: boolean }
   | { type: "frameRate"; maxFps: number | null }
+  /** `requestAnimationFrame` callbacks wait (`enabled`): every frame emits `frame`, and frames keep coming at the display's rate. */
+  | { type: "frameCallbacks"; enabled: boolean }
   | { type: "focus"; id: string }
   /** Clears keyboard focus; with `id`, only when that node has it. */
   | { type: "blur"; id?: string }
@@ -641,6 +643,8 @@ export interface NativeStats {
   phases: Record<"apply" | "layout" | "paint" | "present" | "frame" | "gpu" | "eventWait", PhaseSummary> | null;
   /** Memory after each startup stage (start, tree, window, graphics, firstFrame) and now. */
   memory: { stages: (MemoryReading & { label: string })[]; current: MemoryReading | null } | null;
+  /** Image pixels held decoded (not those only a GPU texture holds) and encoded image bytes kept for a sharper decode; absent in the browser build. */
+  images?: { decodedMb: number; encodedMb: number };
 }
 export interface NativeSurfaceEvent { type: "surface"; id: string; event: "ready" | "resize" | "destroyed" | "unsupported"; width: number; height: number; scale: number; handle?: string; handleType?: "ISwapChainPanelNative" | "TarveGL" | "TarveFrames" | "X11Window"; /** Why an `unsupported` surface could not be made. */ message?: string }
 export type NativeEvent =
@@ -663,7 +667,7 @@ export type NativeEvent =
   /** The monitors changed (Windows: one added or removed, resolution, scale, work area). */
   | { type: "screensChange"; screens: ScreenInfo[] }
   | { type: "closeRequest" }
-  /** The window was hidden (or minimized under `lowPower`) and gave its renderer back: the app collects its JS garbage, then sends `releaseMemory`. */
+  /** The window was hidden or minimized (once per minimize; the renderer is given back only when hidden or under `lowPower`): the app collects its JS garbage, then sends `releaseMemory`. */
   | { type: "background" }
   | { type: "tray"; action: "click" | "doubleClick" }
   | { type: "systemMedia"; action: "play" | "pause" | "next" | "previous" | "seek"; time?: number }

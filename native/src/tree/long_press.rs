@@ -63,6 +63,31 @@ impl Tree {
         self.long_press.pending = None;
         self.long_press.pressed.take().is_some()
     }
+    /// The press ended without its release reaching the window (another window took the mouse
+    /// capture, or a move shows the button already up): nothing it armed stays armed. A drag
+    /// past its threshold is cancelled; nothing clicks, `:active` ends, and a selection dragged
+    /// so far stays as a release would leave it.
+    pub fn cancel_press(&mut self) -> Vec<Value> {
+        let events = self.cancel_pointer_drag();
+        self.long_press.pressed = None;
+        self.scroll_drag = None;
+        self.text_dragging = false;
+        self.static_text_dragging = false;
+        if self.selection_anchor == Some(self.caret) {
+            self.selection_anchor = None;
+        }
+        if self.static_selected_text().is_none() {
+            self.static_selection = None;
+        }
+        self.pressed_link = None;
+        self.pressed_diff_row = None;
+        self.pointer_capture = None;
+        if self.pressed.take().is_some() {
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        }
+        events
+    }
     /// Abandons an in-flight pointer drag (Escape, focus loss, source removed).
     /// A drag that never crossed the threshold ends silently.
     pub fn cancel_pointer_drag(&mut self) -> Vec<Value> {

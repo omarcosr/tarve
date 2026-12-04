@@ -55,6 +55,8 @@ impl App {
         for message in self.tree.warnings.drain(..) {
             self.events.push(error(message));
         }
+        // What landed with that layout is in this update.
+        self.tree.take_rich_landed();
         if let Some(accessibility) = self.accessibility.as_mut() {
             accessibility.sync(&mut self.tree, &self.document.window.title, scale);
         }

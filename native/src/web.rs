@@ -55,6 +55,10 @@ pub struct WebTree {
     frames: u64,
     /// Clock time of each frame painted in the last second, for `inspect().fps`.
     frame_times: std::collections::VecDeque<f64>,
+    /// Remote image URLs painted and not finished yet, each requested once.
+    remote_requested: std::collections::HashSet<String>,
+    /// Those not taken by the host yet.
+    remote_requests: Vec<String>,
 }
 
 #[wasm_bindgen]
@@ -84,6 +88,8 @@ impl WebTree {
             painted: false,
             frames: 0,
             frame_times: Default::default(),
+            remote_requested: Default::default(),
+            remote_requests: Vec::new(),
         })
     }
 
@@ -287,6 +293,12 @@ impl WebTree {
             self.tree.paint(self.scale, &mut target);
             target.finish();
         }
+        let painted: Vec<String> = self.tree.painted_remote_images().cloned().collect();
+        for url in painted {
+            if self.remote_requested.insert(url.clone()) {
+                self.remote_requests.push(url);
+            }
+        }
         self.context.flush();
         self.pixels.resize(
             usize::from(device_width) * usize::from(device_height) * 4,
@@ -473,13 +485,14 @@ impl WebTree {
     /// The host fetches them and hands the bytes to `finishRemoteImage`.
     #[wasm_bindgen(js_name = takeRemoteImageRequests)]
     pub fn take_remote_image_requests(&mut self) -> String {
-        serde_json::to_string(&self.tree.take_remote_image_requests())
+        serde_json::to_string(&std::mem::take(&mut self.remote_requests))
             .unwrap_or_else(|_| "[]".into())
     }
 
     /// Decodes a fetched remote image, or records why it failed when `error` is set.
     #[wasm_bindgen(js_name = finishRemoteImage)]
     pub fn finish_remote_image(&mut self, url: String, bytes: Vec<u8>, error: Option<String>) {
+        self.remote_requested.remove(&url);
         let result = match error {
             Some(message) => Err(message),
             None => crate::tree::decode_remote_image(&bytes),

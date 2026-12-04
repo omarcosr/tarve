@@ -1504,6 +1504,10 @@ impl D3d11Graphics {
             }
             None => unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)).ok() },
         };
+        #[expect(
+            clippy::print_stderr,
+            reason = "TARVE_TRACE_GPU timing trace to stderr"
+        )]
         if std::env::var_os("TARVE_TRACE_GPU").is_some() {
             eprintln!(
                 "gpu draw_frame={:.2} present={:.2}",
@@ -1818,6 +1822,10 @@ impl D3d11Graphics {
             }
         }
         self.current_target = None;
+        #[expect(
+            clippy::print_stderr,
+            reason = "TARVE_TRACE_GPU timing trace to stderr"
+        )]
         if std::env::var_os("TARVE_TRACE_GPU").is_some() {
             eprintln!(
                 "gpu bounds={:.2} damage={:.2} draw+copy={:.2} commands={} partial={partial}",

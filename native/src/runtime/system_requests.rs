@@ -112,10 +112,13 @@ impl App {
 
     /// Frame phase percentiles and memory by startup stage; `reset` clears the samples.
     pub(super) fn stats(&mut self, request_id: String, reset: bool) {
+        let (decoded, encoded) = self.tree.image_memory();
+        let mb = |bytes: usize| (bytes as f64 / 1048576.0 * 10.0).round() / 10.0;
         self.events
             .push(json!({"type":"stats", "requestId":request_id, "stats": {
                 "phases": self.frame_stats.summary(),
                 "memory": self.memory_stages.summary(),
+                "images": {"decodedMb": mb(decoded), "encodedMb": mb(encoded)},
             }}));
         if reset {
             self.frame_stats.reset();

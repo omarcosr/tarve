@@ -17,7 +17,8 @@ export function withRenderScope<T>(scope: object | undefined, render: () => T): 
   const previousScope = activeRenderScope;
   const previousEpoch = activeRenderEpoch;
   const previousDepth = activeRenderDepth;
-  if (previousDepth > 0 && previousScope === target) {
+  const nested = previousDepth > 0 && previousScope === target;
+  if (nested) {
     activeRenderDepth = previousDepth + 1;
   } else {
     const nextEpoch = (renderEpochs.get(target) ?? 0) + 1;
@@ -27,12 +28,27 @@ export function withRenderScope<T>(scope: object | undefined, render: () => T): 
     activeRenderDepth = 1;
   }
   try {
-    return render();
+    const result = render();
+    if (!nested) scopeEndHooks.get(target)?.forEach(hook => hook(activeRenderEpoch));
+    return result;
   } finally {
     activeRenderScope = previousScope;
     activeRenderEpoch = previousEpoch;
     activeRenderDepth = previousDepth;
   }
+}
+
+const scopeEndHooks = new WeakMap<object, Set<(epoch: number) => void>>();
+
+/**
+ * Calls `hook` with the epoch each time a render of `scope` returns, every component of that pass
+ * rendered: state of components the pass left out can go then, not at the next pass's first use.
+ * A render that throws runs no hook, as it saw only part of the tree.
+ */
+export function onRenderScopeEnd(scope: object, hook: (epoch: number) => void): void {
+  let hooks = scopeEndHooks.get(scope);
+  if (!hooks) scopeEndHooks.set(scope, hooks = new Set());
+  hooks.add(hook);
 }
 
 const scopedStores = new WeakMap<object, Map<symbol, unknown>>();

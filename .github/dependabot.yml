@@ -1,0 +1,60 @@
+version: 2
+# Every ecosystem waits 7 days after a release, like Cargo (`global-min-publish-age` in
+# .cargo/config.toml) and Bun (`minimumReleaseAge` in bunfig.toml and examples/bunfig.toml), which
+# would refuse newer ones.
+# Security updates are not delayed.
+updates:
+  # Workflow actions are pinned to commit SHAs, so something has to bump them.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /native
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # Patched copies in native/vendor ([patch.crates-io] in native/Cargo.toml): upgraded by hand
+      # together with their vendored sources.
+      - dependency-name: accesskit_windows
+      - dependency-name: accesskit_android
+      - dependency-name: android-activity
+      - dependency-name: rquickjs-sys
+      - dependency-name: taffy
+      - dependency-name: vello
+      - dependency-name: vello_encoding
+      - dependency-name: vello_shaders
+      # Must match the wasm-bindgen-cli version the workflows install: upgraded by hand with them,
+      # together with js-sys and web-sys, which are released in lockstep with wasm-bindgen.
+      - dependency-name: wasm-bindgen
+      - dependency-name: js-sys
+      - dependency-name: web-sys
+
+  - package-ecosystem: bun
+    directories: [/, /examples]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]

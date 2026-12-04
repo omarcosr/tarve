@@ -199,6 +199,7 @@ fn raster_for(
         cache.remove(0);
     }
     cache.push(raster.clone());
+    drop(cache);
     Some(raster)
 }
 

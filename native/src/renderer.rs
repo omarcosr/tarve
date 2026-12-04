@@ -29,6 +29,8 @@ mod glass_gpu;
 mod glass_probe;
 #[cfg(feature = "vello-gpu")]
 mod gpu_report;
+#[cfg(all(test, feature = "vello-gpu"))]
+pub(crate) mod occlusion_tests;
 #[cfg(feature = "vello-gpu")]
 mod pipeline_cache;
 mod pixels;
@@ -819,6 +821,7 @@ impl CpuGraphics {
             paint(&mut recorder);
             recorder.finish()
         };
+        #[expect(clippy::print_stderr, reason = "the display-list dump goes to stderr")]
         if crate::paint::display_list::dump_requested() {
             eprintln!(
                 "[display-list] frame {width}x{height} @{scale}\n{}",
@@ -883,7 +886,7 @@ impl CpuGraphics {
         let Some(unshown) = self
             .unshown
             .take()
-            .or(all.then_some(vello::kurbo::Rect::ZERO))
+            .or_else(|| all.then_some(vello::kurbo::Rect::ZERO))
         else {
             return Ok(false);
         };
@@ -1004,6 +1007,10 @@ impl CpuGraphics {
         Ok(PresentResult::Presented)
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "false positive: `raster` borrows the guard through the whole capture"
+    )]
     fn capture(
         &mut self,
         background: vello::peniko::Color,
@@ -1870,6 +1877,7 @@ mod tests {
         }
         let expected = full_frame(after);
         let wrong = frame.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        #[expect(clippy::print_stderr, reason = "a failing test's diagnostic")]
         if wrong > 0 {
             let (mut x0, mut y0, mut x1, mut y1, mut worst) = (usize::MAX, usize::MAX, 0, 0, 0i32);
             for (index, (a, b)) in frame.iter().zip(&expected).enumerate() {

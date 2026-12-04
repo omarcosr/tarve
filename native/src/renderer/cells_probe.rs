@@ -268,6 +268,10 @@ fn a_dragged_slider_repaints_alone_and_matches_a_fresh_paint() {
 #[cfg(not(feature = "mimalloc"))]
 #[test]
 #[ignore = "manual memory probe"]
+#[expect(
+    clippy::print_stdout,
+    reason = "manual probe: its output is the result"
+)]
 fn memory_probe() {
     use crate::counting_alloc::LIVE;
     use std::sync::atomic::Ordering;
@@ -321,6 +325,10 @@ fn memory_probe() {
 
 #[test]
 #[ignore = "manual performance probe"]
+#[expect(
+    clippy::print_stdout,
+    reason = "manual probe: its output is the result"
+)]
 fn font_startup_probe() {
     let start = Instant::now();
     let mut tree = crate::tree::Tree::new(document(100, 0));
@@ -339,6 +347,11 @@ fn font_startup_probe() {
 
 #[test]
 #[ignore = "manual performance probe"]
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "manual probe: its output is the result"
+)]
 fn cells_probe() {
     #[cfg(windows)]
     let sampler = std::env::var_os("PROFILE").map(|_| sampler::Sampler::start());

@@ -1,0 +1,225 @@
+name: Perf
+
+# AGENTS.md: performance never regresses. Every pull request builds the benchmark app
+# (examples/bench/bench.tsx) from its base and from its head, runs both on one runner, interleaved,
+# through scripts/bench-gate.ts (which drives scripts/bench-compare.ts), and puts the comparison in
+# the job summary: first frame, memory, threads, idle/busy/minimized CPU and frames, phase p50s.
+#
+# - Both sides build the same way: the thin-LTO `release-dev` profile (TARVE_NATIVE_PROFILE), which
+#   halves the native build; published libraries keep fat LTO (scripts/package.ts).
+# - Hosted runners have no GPU, so the CPU renderer is measured (RENDERERS=cpu in bench-gate.ts).
+# - A metric regresses only when the PR is worse by more than both a relative and an absolute
+#   threshold (THRESHOLDS in scripts/bench-gate.ts, with the A/A noise they were set from).
+# - Base and PR builds that are the same apart from what every build changes (link time, file
+#   name; scripts/bench-identity.ts) are not measured: no number can differ. An A/A run measures.
+# - Each scene runs on its own runner (base and PR interleaved, its own warm-up round), and a
+#   scene stops once no remaining round could change any of its verdicts.
+# - A push to main that changes the Rust dependencies only builds, to save the cache the pull
+#   requests restore (rust-cache saves from main only).
+on:
+  pull_request:
+    paths:
+      - "**"
+      - "!bench/**"
+      - "!go/**"
+      - "!docs/**"
+      - "!reports/**"
+      - "!**/*.md"
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.lock
+      - native/Cargo.toml
+      - "native/crates/*/Cargo.toml"
+      - .cargo/config.toml
+      - .github/workflows/perf.yml
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Branch, tag or commit to compare against (the selected ref is the PR side)"
+        default: main
+        required: true
+      aa:
+        description: "A/A run: compare the selected ref with itself (ignores base) to measure the runner's noise"
+        type: boolean
+        default: false
+      gate:
+        description: "default: the PERF_GATE repository variable, else fail; fail or warn override it"
+        type: choice
+        options: [default, fail, warn]
+        default: default
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tarve-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build bench (${{ matrix.side }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        # A push to main only fills the cache: the head side alone.
+        side: ${{ fromJSON(github.event_name == 'push' && '["head"]' || '["base","head"]') }}
+
+    steps:
+      # head is what the pull request would become (the merge commit); base is that merge commit's
+      # first parent, the target branch exactly as the merge was computed against. A manual run
+      # compares the selected ref with `base`, or with itself in an A/A run.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.side == 'base' && github.event_name == 'workflow_dispatch' && !inputs.aa && inputs.base || '' }}
+          fetch-depth: ${{ matrix.side == 'base' && github.event_name == 'pull_request' && 2 || 1 }}
+          persist-credentials: false
+
+      - name: Check out the merge commit's first parent
+        if: matrix.side == 'base' && github.event_name == 'pull_request'
+        run: git checkout --detach HEAD^1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # `tarve build` compiles the trimmed library the bench app needs into native/target-features.
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native -> target-features
+          prefix-key: v1-rust
+          shared-key: perf-release-dev
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install JS and example dependencies
+        run: |
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun run setup:examples
+
+      - name: Build the bench executable
+        working-directory: examples
+        env:
+          TARVE_NATIVE_PROFILE: release-dev
+          SIDE: ${{ matrix.side }}
+        run: bun run tarve build bench/bench.tsx --outfile "../work/bench-${env:SIDE}.exe"
+
+      - name: Upload
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ matrix.side }}
+          path: work/bench-${{ matrix.side }}.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  identity:
+    name: Compare base and PR builds
+    needs: build
+    if: github.event_name != 'push'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      same: ${{ steps.compare.outputs.same }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Download base
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-base
+          path: work
+
+      - name: Download PR
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-head
+          path: work
+
+      # An A/A run compares one ref with itself on purpose: it is always measured.
+      - name: Compare
+        id: compare
+        if: ${{ !inputs.aa }}
+        run: bun scripts/bench-identity.ts work/bench-base.exe work/bench-head.exe
+
+  bench:
+    name: Benchmark base vs PR (${{ matrix.scene }})
+    needs: identity
+    if: github.event_name != 'push' && needs.identity.outputs.same != 'true'
+    runs-on: windows-latest
+    # 10 rounds of 2 runs take about 9 minutes.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scene: [empty, fixed, components]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Download base
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-base
+          path: work
+
+      - name: Download PR
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-head
+          path: work
+
+      # Any metric over its thresholds, a lost run or a missing number fails the job; the thresholds
+      # sit above measured A/A noise (scripts/bench-gate.ts). Run this workflow by hand with `aa`
+      # to measure this runner's noise. Escape hatch: the repository variable PERF_GATE=warn (or the
+      # manual `gate` input) turns failures into warnings.
+      - name: Compare (interleaved)
+        env:
+          GATE: ${{ inputs.gate != 'default' && inputs.gate || vars.PERF_GATE || 'fail' }}
+          SCENES: ${{ matrix.scene }}
+          # The identity job already compared the builds (and an A/A run must be measured).
+          SKIP_IDENTICAL: "0"
+        run: bun scripts/bench-gate.ts work/bench-base.exe work/bench-head.exe
+
+      - name: Upload rounds
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-gate-${{ github.run_id }}-${{ matrix.scene }}
+          path: work/bench-gate/
+          if-no-files-found: ignore
+          retention-days: 14

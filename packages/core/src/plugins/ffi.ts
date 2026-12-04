@@ -4,6 +4,7 @@
 // The Go runtime has no JavaScript and loads no plugins. Anything else fails with
 // PluginFfiUnsupportedError rather than a cryptic module-not-found error.
 import { HostFfiUnavailableError, runtimeHost, type FfiBackend, type HostLibrary } from "../host/index.ts";
+import { repairAsset } from "#tarve/assets";
 import type { AsyncQueue } from "./async-call";
 
 /**
@@ -124,7 +125,13 @@ export function openPluginLibrary<const S extends FfiSymbols>(path: string, symb
       }
       let library: HostLibrary;
       try {
-        library = ffi.open(path, symbols);
+        try {
+          library = ffi.open(path, symbols);
+        } catch (error) {
+          // A cached copy is trusted by its size; one that does not load is extracted again, once.
+          if (error instanceof HostFfiUnavailableError || !repairAsset(path)) throw error;
+          library = ffi.open(path, symbols);
+        }
       } catch (error) {
         if (error instanceof HostFfiUnavailableError) throw new PluginFfiUnsupportedError(`${owner}: ${error.message}.`);
         throw new Error(`${owner}: could not load native library ${path}: ${(error as Error).message}`, { cause: error });

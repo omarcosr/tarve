@@ -92,7 +92,9 @@ globals.__tarveUnhandledRejection = (reason: unknown, promise: Promise<unknown>,
 };
 globals.reportError ??= reportError;
 
-// Timers: the host loop calls __tarveTick and sleeps until the delay it returns.
+// Timers: the host loop calls __tarveTick and sleeps until the delay it returns. With
+// `runDue` false it only reports that delay: timers slower than their interval would
+// otherwise be due again on every call and keep the loop from delivering native events.
 interface Timer { id: number; at: number; callback: (...args: unknown[]) => void; args: unknown[]; interval?: number }
 const timers = new Map<number, Timer>();
 let nextTimer = 1;
@@ -122,9 +124,9 @@ globals.setInterval = (callback: unknown, delay?: unknown, ...args: unknown[]) =
 globals.setImmediate = (callback: unknown, ...args: unknown[]) => schedule(callback, 0, args, false);
 globals.clearTimeout = globals.clearInterval = globals.clearImmediate = cancel;
 globals.queueMicrotask ??= (callback: () => void) => { void Promise.resolve().then(callback); };
-globals.__tarveTick = (): number => {
+globals.__tarveTick = (runDue = true): number => {
   const now = host.now();
-  const due = [...timers.values()].filter(timer => timer.at <= now).sort((a, b) => a.at - b.at || a.id - b.id);
+  const due = runDue ? [...timers.values()].filter(timer => timer.at <= now).sort((a, b) => a.at - b.at || a.id - b.id) : [];
   for (const timer of due) {
     if (!timers.has(timer.id)) continue;
     if (timer.interval === undefined) timers.delete(timer.id);

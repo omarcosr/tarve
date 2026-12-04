@@ -74,6 +74,7 @@ impl Adapter {
                 global,
             ))
         });
+        #[expect(clippy::print_stderr, reason = "fallback notice to logcat")]
         if let Err(message) = &adapter {
             eprintln!("TalkBack support unavailable: {message}");
         }
@@ -127,6 +128,7 @@ impl Adapter {
         let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             adapter.update_if_active(update)
         }));
+        #[expect(clippy::print_stderr, reason = "failure notice to logcat")]
         if updated.is_err() {
             eprintln!("TalkBack support stopped: the accessibility update failed");
             let _ = crate::android::with_env(|env, _| {

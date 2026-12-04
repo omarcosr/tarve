@@ -10,6 +10,10 @@ use crate::profiler as sampler;
 
 #[test]
 #[ignore = "manual performance probe"]
+#[expect(
+    clippy::print_stdout,
+    reason = "manual probe: its output is the result"
+)]
 fn glass_probe() {
     let Some(path) = std::env::var_os("TARVE_DOC") else {
         return;

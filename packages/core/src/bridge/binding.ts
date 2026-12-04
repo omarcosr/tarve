@@ -1,4 +1,5 @@
 import { nativePath } from "#tarve/runtime";
+import { repairAsset } from "#tarve/assets";
 import { runtimeHost } from "../host";
 import { remoteLibrary } from "./remote";
 
@@ -10,7 +11,14 @@ import { remoteLibrary } from "./remote";
 const keepOpen: unknown[] = [];
 
 
-type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_event" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_wait_event_ready?(timeoutMs: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_media_session_control?(action: number, appId: Uint8Array, length: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number };
+type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_event" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_wait_event_ready?(timeoutMs: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_media_session_control?(action: number, appId: Uint8Array, length: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number; tarve_send_sets?: SendSets };
+
+/**
+ * Android's QuickJS host only (android/prelude.ts): sends a `NodeSetsCommand`'s lists, read off
+ * the JS heap into the wire frame the JS encoder would write. 0 sent, -1 failed (`tarve_last_error`),
+ * 1 left to the JS encoder (a value it writes its own way).
+ */
+export type SendSets = (ids: readonly string[], keys: readonly (string | undefined)[], values: readonly unknown[]) => number;
 
 type NativeLibrary = { symbols: NativeSymbols; close(): void };
 
@@ -127,5 +135,11 @@ export function openLibrary(path: string): NativeLibrary {
   if (!host.ffi.backend) {
     throw new Error(`Tarve requires Bun or Node.js 26.10+ with node:ffi (found Node.js ${host.version ?? "unknown"})`);
   }
-  return host.ffi.open(path, definitions) as NativeLibrary;
+  try {
+    return host.ffi.open(path, definitions) as NativeLibrary;
+  } catch (error) {
+    // A cached copy is trusted by its size; one that does not load is extracted again, once.
+    if (!repairAsset(path)) throw error;
+    return host.ffi.open(path, definitions) as NativeLibrary;
+  }
 }

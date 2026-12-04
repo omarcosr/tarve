@@ -502,8 +502,11 @@ impl Stream {
                     return;
                 }
                 // A window full (or the rest downloaded): wait for the reader to move.
-                let state = stream.lock();
-                drop(stream.ready.wait_timeout(state, Duration::from_millis(500)));
+                drop(
+                    stream
+                        .ready
+                        .wait_timeout(stream.lock(), Duration::from_millis(500)),
+                );
                 continue;
             };
             let last = ((end * CHUNK) as u64).min(stream.len) - 1;

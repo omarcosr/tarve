@@ -34,10 +34,22 @@ pub(crate) use css_layout::css_track_list;
 mod gestures;
 #[cfg(target_os = "windows")]
 mod icon_frame;
+mod image_cache;
+mod image_decode;
+mod image_load;
+mod images;
 #[cfg(target_os = "windows")]
 use icon_frame::IconFrame;
 #[cfg(target_os = "windows")]
 pub(crate) use icon_frame::decode_icon_frame;
+#[cfg(test)]
+pub(crate) use image_decode::big_probe;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) use image_decode::decode_remote_image;
+#[allow(unused_imports)]
+pub(crate) use image_decode::{DecodeTarget, DecodedImage, RemoteJob, decode_remote_sized};
+#[allow(unused_imports)]
+use image_decode::{is_remote_image, prepare_image, rgba_image_data};
 mod inherit;
 mod keyframes;
 mod long_press;
@@ -45,6 +57,9 @@ mod overscroll;
 mod paint_values;
 mod pointer_target;
 mod popup;
+mod rich_async;
+#[cfg(test)]
+pub(crate) use rich_async::RICH_SYNC_BYTES;
 mod slider;
 mod touch_target;
 mod wheel;
@@ -527,7 +542,7 @@ const MAX_VIRTUAL_MEASUREMENTS_PER_LIST: usize = 100_000;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_DECODED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_IMAGE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_IMAGE_BASE64_BYTES: usize = MAX_IMAGE_ENCODED_BYTES.div_ceil(3) * 4;
 
 fn utf16_to_byte(text: &str, offset: usize) -> Option<usize> {
@@ -622,82 +637,11 @@ fn reveal_delta(start: f64, end: f64, viewport_start: f64, viewport_end: f64, ma
     }
 }
 
-/** Images kept decoded after their last node goes away. */
-const MAX_IDLE_IMAGES: usize = 256;
-const MAX_IDLE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-
 fn image_cache_key(node: &Node) -> Option<&str> {
     node.image
         .as_deref()
         .map(ImageSource::key)
         .or_else(|| (!node.src.is_empty()).then_some(node.src.as_str()))
-}
-
-fn validate_image_shape(width: u32, height: u32, byte_len: usize) -> Result<(), String> {
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
-        return Err(format!(
-            "image dimensions {width}x{height} exceed the supported 1..={MAX_IMAGE_DIMENSION} range"
-        ));
-    }
-    let expected = width as usize * height as usize * 4;
-    if expected > MAX_IMAGE_DECODED_BYTES {
-        return Err(format!(
-            "decoded image requires {expected} bytes; limit is {MAX_IMAGE_DECODED_BYTES}"
-        ));
-    }
-    if byte_len != expected {
-        return Err(format!(
-            "RGBA image has {byte_len} bytes; expected {expected} for {width}x{height}"
-        ));
-    }
-    Ok(())
-}
-
-fn rgba_image_data(
-    width: u32,
-    height: u32,
-    bytes: Vec<u8>,
-    premultiplied: bool,
-) -> Result<ImageData, String> {
-    validate_image_shape(width, height, bytes.len())?;
-    Ok(ImageData {
-        width,
-        height,
-        format: ImageFormat::Rgba8,
-        alpha_type: if premultiplied {
-            ImageAlphaType::AlphaPremultiplied
-        } else {
-            ImageAlphaType::Alpha
-        },
-        data: Blob::new(Arc::new(bytes)),
-    })
-}
-
-fn decode_raster_image(bytes: &[u8]) -> Result<ImageData, String> {
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_ENCODED_BYTES {
-        return Err(format!(
-            "encoded image size must be 1..={MAX_IMAGE_ENCODED_BYTES} bytes"
-        ));
-    }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|error| error.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some((MAX_IMAGE_DECODED_BYTES * 2) as u64);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|error| error.to_string())?;
-    let rgba = image.to_rgba8();
-    rgba_image_data(rgba.width(), rgba.height(), rgba.into_raw(), false)
-}
-
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    let trimmed = bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .map_or(bytes, |index| &bytes[index..]);
-    trimmed.starts_with(b"<svg") || trimmed.starts_with(b"<?xml")
 }
 
 /// A list easing from one scroll offset to another on the motion clock.
@@ -716,157 +660,10 @@ struct ScrollAnimation {
 /// How long a wheel notch takes to ease to its offset.
 const WHEEL_EASE_MS: f64 = 140.0;
 
+/// A remote (`http(s)://`) image source that failed: not fetched again while it stays shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteImageState {
-    Pending,
     Failed,
-}
-
-/// A remote image decoded on a worker thread, on its way to the cache.
-pub(crate) struct DecodedImage(ImageData);
-
-impl std::fmt::Debug for DecodedImage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "DecodedImage({}x{})", self.0.width, self.0.height)
-    }
-}
-
-/// Decodes fetched image bytes (PNG, JPEG, WebP or SVG).
-pub(crate) fn decode_remote_image(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let image = if looks_like_svg(bytes) {
-        load_untrusted_svg_data(bytes)?
-    } else {
-        decode_raster_image(bytes)?
-    };
-    Ok(DecodedImage(image))
-}
-
-/// An SVG from the network: its `<image href>`s may embed data URLs but never
-/// read local files, which usvg's default resolver would.
-fn load_untrusted_svg_data(bytes: &[u8]) -> Result<ImageData, String> {
-    let options = resvg::usvg::Options {
-        image_href_resolver: resvg::usvg::ImageHrefResolver {
-            resolve_data: resvg::usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..resvg::usvg::Options::default()
-    };
-    render_svg_tree(bytes, &options)
-}
-
-pub(crate) fn is_remote_url(src: &str) -> bool {
-    let scheme = src.get(..8).unwrap_or(src).to_ascii_lowercase();
-    scheme.starts_with("http://") || scheme.starts_with("https://")
-}
-
-fn is_remote_image(node: &Node) -> bool {
-    node.image.is_none() && is_remote_url(&node.src)
-}
-
-fn load_image_data(node: &Node) -> Result<ImageData, String> {
-    if let Some(source) = node.image.as_deref() {
-        return match source {
-            ImageSource::Encoded {
-                data, media_type, ..
-            } => {
-                if data.len() > MAX_IMAGE_BASE64_BYTES {
-                    return Err(format!(
-                        "base64 image data exceeds the {MAX_IMAGE_BASE64_BYTES} byte transport limit"
-                    ));
-                }
-                let bytes = BASE64_STANDARD
-                    .decode(data)
-                    .map_err(|error| format!("invalid base64 image data: {error}"))?;
-                if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
-                    return Err(format!(
-                        "encoded image exceeds the {MAX_IMAGE_ENCODED_BYTES} byte limit"
-                    ));
-                }
-                if media_type.eq_ignore_ascii_case("image/svg+xml") || looks_like_svg(&bytes) {
-                    load_svg_data(&bytes, None)
-                } else {
-                    decode_raster_image(&bytes)
-                }
-            }
-            ImageSource::Rgba {
-                data,
-                width,
-                height,
-                premultiplied,
-                ..
-            } => {
-                if data.len() > MAX_IMAGE_BASE64_BYTES {
-                    return Err(format!(
-                        "base64 RGBA data exceeds the {MAX_IMAGE_BASE64_BYTES} byte transport limit"
-                    ));
-                }
-                let bytes = BASE64_STANDARD
-                    .decode(data)
-                    .map_err(|error| format!("invalid base64 RGBA data: {error}"))?;
-                rgba_image_data(*width, *height, bytes, *premultiplied)
-            }
-        };
-    }
-    load_image_path(&node.src)
-}
-
-fn load_image_path(path: &str) -> Result<ImageData, String> {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default();
-    if extension.eq_ignore_ascii_case("svg") {
-        return load_svg_image(path);
-    }
-    #[cfg(target_os = "windows")]
-    if crate::exe_icon::is_icon_path(path) {
-        let (width, height, rgba) = crate::exe_icon::load(path)?;
-        return rgba_image_data(width, height, rgba, true);
-    }
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    decode_raster_image(&bytes)
-}
-
-fn load_svg_image(path: &str) -> Result<ImageData, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let resources_dir = fs::canonicalize(path)
-        .ok()
-        .and_then(|resolved| resolved.parent().map(Path::to_path_buf));
-    load_svg_data(&bytes, resources_dir)
-}
-
-fn load_svg_data(bytes: &[u8], resources_dir: Option<PathBuf>) -> Result<ImageData, String> {
-    let options = resvg::usvg::Options {
-        resources_dir,
-        ..resvg::usvg::Options::default()
-    };
-    render_svg_tree(bytes, &options)
-}
-
-fn render_svg_tree(bytes: &[u8], options: &resvg::usvg::Options) -> Result<ImageData, String> {
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_ENCODED_BYTES {
-        return Err(format!(
-            "encoded SVG size must be 1..={MAX_IMAGE_ENCODED_BYTES} bytes"
-        ));
-    }
-    let tree = resvg::usvg::Tree::from_data(bytes, options).map_err(|error| error.to_string())?;
-    let intrinsic = tree.size().to_int_size();
-    let largest = intrinsic.width().max(intrinsic.height()).max(1);
-    let scale = if largest > MAX_SVG_RASTER_DIMENSION {
-        MAX_SVG_RASTER_DIMENSION as f32 / largest as f32
-    } else {
-        1.0
-    };
-    let width = ((intrinsic.width() as f32 * scale).round() as u32).max(1);
-    let height = ((intrinsic.height() as f32 * scale).round() as u32).max(1);
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| format!("SVG raster target is too large: {width}x{height}"))?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    rgba_image_data(width, height, pixmap.take(), true)
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -907,13 +704,15 @@ pub(crate) struct VisualState {
 }
 
 /// A press on a `draggable` node. It stays pending until the pointer travels
-/// past `DRAG_THRESHOLD`, so an ordinary click on a draggable still clicks.
+/// past the drag threshold, so an ordinary click on a draggable still clicks.
 struct PointerDrag {
     id: String,
     origin: (f64, f64),
     active: bool,
 }
 
+/// How far (logical px) a press travels and still clicks, unless the runtime sets the system's
+/// (`Tree::set_drag_threshold`; Windows: SM_CXDRAG/SM_CYDRAG).
 const DRAG_THRESHOLD: f64 = 4.0;
 
 struct ScrollDrag {
@@ -1450,6 +1249,9 @@ pub struct Entry {
     pub(crate) parent: Option<String>,
     layout_id: Option<NodeId>,
     layout_dirty: bool,
+    /// The layout change `layout_dirty` stands for is only `top`, `right`, `bottom` or `left`:
+    /// `build_layout` updates the inset of the layout style it has instead of building one.
+    inset_only: bool,
     structure_dirty: bool,
     measure_dirty: bool,
     pub rect: BoxRect,
@@ -1473,7 +1275,7 @@ pub struct Entry {
 fn measure_leaf(
     text: &mut TextEngine,
     nodes: &HashMap<String, Entry>,
-    images: &HashMap<String, ImageData>,
+    images: &image_cache::ImageCache,
     videos: &HashMap<String, crate::video::VideoFrame>,
     inputs: taffy::tree::LayoutInput,
     context: Option<&mut String>,
@@ -1525,17 +1327,13 @@ fn measure_leaf(
                     width: known.height.map(|h| h * ratio).unwrap_or(width),
                     height: known.width.map(|w| w / ratio).unwrap_or(height),
                 };
-            } else if let Some(image) = image_cache_key(node).and_then(|key| images.get(key)) {
-                let ratio = image.width as f32 / image.height as f32;
+            } else if let Some((width, height)) =
+                image_cache_key(node).and_then(|key| images.natural(key))
+            {
+                let ratio = width as f32 / height as f32;
                 measured = Size {
-                    width: known
-                        .height
-                        .map(|h| h * ratio)
-                        .unwrap_or(image.width as f32),
-                    height: known
-                        .width
-                        .map(|w| w / ratio)
-                        .unwrap_or(image.height as f32),
+                    width: known.height.map(|h| h * ratio).unwrap_or(width as f32),
+                    height: known.width.map(|w| w / ratio).unwrap_or(height as f32),
                 };
             }
             Size {
@@ -1725,7 +1523,30 @@ pub struct Tree {
     shapes_at_eviction: u64,
     /// `width_independent` by id while one layout pass asks it for every row of a list.
     width_independent_memo: std::cell::RefCell<Option<HashMap<String, bool>>>,
-    images: HashMap<String, ImageData>,
+    images: image_cache::ImageCache,
+    /// Local images decoding on worker threads (`plan_images`).
+    image_loader: image_decode::LocalLoader,
+    /// The bytes of base64 images until they are decoded.
+    image_sources: HashMap<String, Arc<[u8]>>,
+    /// Markdown and code too large to parse with the update (`rich_async`).
+    rich_worker: rich::worker::Worker,
+    rich_pending: HashMap<String, rich_async::RichPending>,
+    rich_generation: u64,
+    /// Scroll requests to apply once more when the rich results they wait for land, with the
+    /// scroll each reached and those nodes (`hold_rich_scrolls`).
+    rich_scrolls: Vec<rich_async::HeldScroll>,
+    /// Leading `scroll_requests` that `collect_rich` queued again: not held again.
+    rich_rescrolls: usize,
+    /// Rich results landed since the runtime last asked (`take_rich_landed`).
+    rich_landed: bool,
+    /// Image nodes, for the planner (stale ids drop out there).
+    image_ids: HashSet<String>,
+    /// Keys the last plan saw on screen.
+    image_visible: HashSet<String>,
+    /// Keys the last paint drew without pixels.
+    images_painted_missing: HashSet<String>,
+    /// Device size images were last drawn at when larger than decoded (`painted_with_pixels`).
+    image_drawn: HashMap<String, image_decode::DecodeTarget>,
     /// The current picture of each `<video>`, by node id (set by the runtime).
     video_frames: HashMap<String, crate::video::VideoFrame>,
     /// Device pixels each `<video>` picture covered in the last paint.
@@ -1749,10 +1570,15 @@ pub struct Tree {
     pub(crate) wheel_latch: Option<[Option<String>; 2]>,
     wheel_latch_at: Option<std::time::Instant>,
     overscroll: overscroll::State,
-    /// Remote (`http(s)://`) image sources being fetched, or that failed.
+    /// Remote (`http(s)://`) image sources that failed.
     remote_images: HashMap<String, RemoteImageState>,
-    /// Remote sources painted since the last request batch that still need fetching.
+    /// Shell icon frames to render on the image workers since the last call.
     remote_requests: Vec<String>,
+    /// The remote images wanted, when that changed since the runtime last took it.
+    remote_wanted: Option<Vec<RemoteJob>>,
+    remote_last: Vec<RemoteJob>,
+    /// Remote images the paint running drew without pixels, in the order drawn.
+    remote_painted: Vec<RemoteJob>,
     /// Shell icon frames sized for how an `.exe`/`.dll`/`.lnk` image is drawn, per source.
     #[cfg(target_os = "windows")]
     icon_frames: HashMap<String, Vec<IconFrame>>,
@@ -1826,6 +1652,7 @@ pub struct Tree {
     pressed_diff_row: Option<(String, usize)>,
     scroll_drag: Option<ScrollDrag>,
     pointer_drag: Option<PointerDrag>,
+    drag_threshold: f64,
     pub mouse: (f64, f64),
     caret: usize,
     selection_anchor: Option<usize>,
@@ -1849,9 +1676,20 @@ pub struct Tree {
     /// node being painted has.
     paint_holds_changed: HashSet<String>,
     paint_changed_depth: usize,
+    /// Nodes whose subtree only moved since the last paint, every box by the same whole
+    /// pixels, or that hold nothing and moved or changed size (`move_placed_nodes`): a target
+    /// that `moves_spans` adds what they painted moved (one of another size paints again, as
+    /// its paint key changed), any other paints them again as changed.
+    paint_moved: Vec<String>,
+    /// The parents of `paint_moved`, each once.
+    paint_moved_parents: Vec<String>,
+    /// While painting: whether the target `moves_spans`.
+    paint_moves: bool,
     /// Scroll containers whose content is painting unscrolled (`PaintTarget::scroll_begin`).
     paint_retained_scroll: usize,
     paint_reuse: bool,
+    /// What the last Vello frame recorded (`glass::paint_scene`).
+    pub(crate) scene_cache: crate::glass::SceneCache,
     /// `paint_simple` for plain boxes and texts (TARVE_SIMPLE_PAINT=0 turns it off).
     pub(crate) simple_paint_enabled: bool,
     /// Whether any node is a link (`link_foreground_for`), true outside a paint.
@@ -1865,6 +1703,10 @@ pub struct Tree {
     pub warnings: Vec<String>,
 }
 
+/// About 30 fps: a `spin` turns endlessly (a loading indicator), and at the display's rate it
+/// alone kept the window drawing every tick (240 a second on a 240 Hz screen).
+const SPIN_FRAME_MS: f64 = 1000.0 / 30.0;
+
 /// Period in milliseconds of a node's continuous `spin` rotation, if it has one.
 fn spin_period(node: &Node) -> Option<f64> {
     node.style
@@ -1874,10 +1716,11 @@ fn spin_period(node: &Node) -> Option<f64> {
 }
 
 /// The node fields `Tree::refresh_stacking` reads, besides children.
-fn stacking_inputs(node: &Node) -> (u32, bool, bool) {
+fn stacking_inputs(node: &Node) -> (u32, bool, bool, bool) {
+    let spinning = spin_period(node).is_some();
     let transformed = node.style.get("transform").is_some()
         || node.style.get("transformMatrix").is_some()
-        || spin_period(node).is_some()
+        || spinning
         || [
             "hover",
             "active",
@@ -1897,6 +1740,7 @@ fn stacking_inputs(node: &Node) -> (u32, bool, bool) {
         node.number("zIndex", 0.0).to_bits(),
         node.portal,
         transformed,
+        spinning,
     )
 }
 
@@ -2078,7 +1922,19 @@ impl Tree {
             layout_styles: HashMap::default(),
             shapes_at_eviction: 0,
             width_independent_memo: std::cell::RefCell::new(None),
-            images: HashMap::default(),
+            images: image_cache::ImageCache::default(),
+            image_loader: image_decode::local_loader(),
+            image_sources: HashMap::default(),
+            rich_worker: Default::default(),
+            rich_pending: HashMap::default(),
+            rich_generation: 0,
+            rich_scrolls: Vec::new(),
+            rich_rescrolls: 0,
+            rich_landed: false,
+            image_ids: HashSet::default(),
+            image_visible: HashSet::default(),
+            images_painted_missing: HashSet::default(),
+            image_drawn: HashMap::default(),
             video_frames: HashMap::default(),
             video_display: HashMap::default(),
             video_painted: HashSet::default(),
@@ -2092,6 +1948,9 @@ impl Tree {
             overscroll: overscroll::State::default(),
             remote_images: HashMap::default(),
             remote_requests: Vec::new(),
+            remote_wanted: None,
+            remote_last: Vec::new(),
+            remote_painted: Vec::new(),
             #[cfg(target_os = "windows")]
             icon_frames: HashMap::default(),
             image_last_used: HashMap::default(),
@@ -2137,6 +1996,7 @@ impl Tree {
             pressed_diff_row: None,
             scroll_drag: None,
             pointer_drag: None,
+            drag_threshold: DRAG_THRESHOLD,
             mouse: (-1.0, -1.0),
             caret: 0,
             selection_anchor: None,
@@ -2152,8 +2012,12 @@ impl Tree {
             paint_changed_most: false,
             paint_holds_changed: HashSet::default(),
             paint_changed_depth: 0,
+            paint_moved: Vec::new(),
+            paint_moved_parents: Vec::new(),
+            paint_moves: false,
             paint_retained_scroll: 0,
             paint_reuse: false,
+            scene_cache: Default::default(),
             simple_paint_enabled: std::env::var_os("TARVE_SIMPLE_PAINT")
                 .is_none_or(|value| value != "0"),
             paint_has_links: true,
@@ -2174,6 +2038,7 @@ impl Tree {
         self.window_chrome_suppressed = suppressed;
         if let Some(root) = self.entries.get_mut(&self.root) {
             root.layout_dirty = true;
+            root.inset_only = false;
         }
         self.dirty.layout = true;
         self.dirty.full = true;
@@ -2189,6 +2054,7 @@ impl Tree {
         for entry in self.entries.values_mut() {
             if entry.node.kind == "titlebar" {
                 entry.layout_dirty = true;
+                entry.inset_only = false;
             }
         }
         self.dirty.layout = true;
@@ -2204,9 +2070,13 @@ impl Tree {
             return;
         }
         let caret_was_visible = self.caret_visible();
-        if !self.spinning.is_empty() && now_ms > self.motion_time_ms {
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
+        if !self.spinning.is_empty() {
+            let frame = self.spin_frame_ms();
+            let index = |ms: f64| (ms / frame + 1e-6).floor();
+            if index(now_ms) > index(self.motion_time_ms) {
+                self.dirty.paint = true;
+                self.dirty.full_paint = true;
+            }
         }
         self.motion_time_ms = self.motion_time_ms.max(now_ms);
         if self.caret_blink_target().is_some() && caret_was_visible != self.caret_visible() {
@@ -2242,6 +2112,7 @@ impl Tree {
                 if changed || done {
                     if motion_is_layout(&property) {
                         entry.layout_dirty = true;
+                        entry.inset_only = false;
                         self.dirty.layout = true;
                         self.dirty.full = true;
                     }
@@ -2442,6 +2313,9 @@ impl Tree {
     pub fn motion_time_ms(&self) -> f64 {
         self.motion_time_ms
     }
+    pub fn motion_frame_ms(&self) -> f64 {
+        self.motion_frame_ms
+    }
     pub fn set_motion_frame_ms(&mut self, frame_ms: f64) {
         if frame_ms.is_finite() && frame_ms > 0.0 {
             self.motion_frame_ms = frame_ms;
@@ -2451,12 +2325,20 @@ impl Tree {
     /// does not push the grid back, so the clock keeps its rate (a "+ frame"
     /// schedule ran at ~52 fps for a 60 Hz clock).
     fn next_frame_ms(&self) -> f64 {
-        let frame = self.motion_frame_ms;
+        self.next_frame_on(self.motion_frame_ms)
+    }
+    fn next_frame_on(&self, frame: f64) -> f64 {
         ((self.motion_time_ms / frame + 1e-6).floor() + 1.0) * frame
     }
-    /// Earliest native clock deadline: motion frames or the next caret blink phase.
+    /// The frame interval of `spin` rotation: the whole number of display frames nearest
+    /// `SPIN_FRAME_MS`, so its frames stay on the display's.
+    fn spin_frame_ms(&self) -> f64 {
+        let frame = self.motion_frame_ms;
+        frame * (SPIN_FRAME_MS / frame).round().max(1.0)
+    }
+    /// Earliest native clock deadline: motion frames, spinner frames or the next caret blink phase.
     pub fn next_clock_tick_ms(&self) -> Option<f64> {
-        let spin = (!self.spinning.is_empty()).then_some(self.next_frame_ms());
+        let spin = (!self.spinning.is_empty()).then(|| self.next_frame_on(self.spin_frame_ms()));
         [self.next_motion_tick_ms(), self.next_caret_blink_ms(), spin]
             .into_iter()
             .flatten()
@@ -2511,6 +2393,9 @@ impl Tree {
                     .remove(layout_id)
                     .expect("retained layout node exists");
             }
+        }
+        for id in old.keys() {
+            self.forget_rich(id);
         }
         self.text.retain(|id| {
             self.entries.contains_key(id)
@@ -2573,7 +2458,7 @@ impl Tree {
                 self.edit_history.remove(&node.id);
             }
         }
-        let rich_changed = previous.as_ref().is_none_or(|prev| {
+        let mut rich_changed = previous.as_ref().is_none_or(|prev| {
             node.kind != prev.node.kind
                 || node.source != prev.node.source
                 || node.text != prev.node.text && node.kind != "markdown" && node.kind != "diff"
@@ -2585,6 +2470,7 @@ impl Tree {
                 || node.old_text != prev.node.old_text
                 || node.new_text != prev.node.new_text
         });
+        let mut shows_previous = false;
         if !rich_changed {
             if let Some(prev) = &previous {
                 node.rich = prev.node.rich.clone();
@@ -2592,6 +2478,10 @@ impl Tree {
                     node.text = prev.node.text.clone();
                 }
             }
+        } else if let Some(kept) = self.queue_rich(&mut node, previous.as_ref()) {
+            // Still the previous rendering: nothing to measure or shape again.
+            shows_previous = kept;
+            rich_changed = !kept;
         } else {
             match node.kind.as_str() {
                 "markdown" => {
@@ -2708,7 +2598,12 @@ impl Tree {
                 self.dirty.text = true;
                 self.dirty.layout = true;
             }
-            if node != *prev.node || structure_dirty {
+            let looks_changed = if shows_previous {
+                !rich_async::same_but_source(&mut node, &prev.node)
+            } else {
+                node != *prev.node
+            };
+            if looks_changed || structure_dirty {
                 self.dirty.paint = true;
                 self.mark_paint_changed(&node.id);
             }
@@ -2718,6 +2613,7 @@ impl Tree {
         if node.kind == "image"
             && let Some(key) = image_cache_key(&node).map(str::to_string)
         {
+            self.image_ids.insert(node.id.clone());
             // A key names one image: a new node showing a cached key (a list row
             // scrolled back into view, the same cover twice) reuses the decode.
             let source_changed = previous.as_ref().is_some_and(|entry| {
@@ -2732,26 +2628,12 @@ impl Tree {
                 && !is_remote_image(&node)
                 && !known_failure
             {
-                match load_image_data(&node) {
-                    Ok(image) => {
+                // Raster pixels decode later, at the size drawn (`plan_images`); the header
+                // gives layout the image's size now.
+                match prepare_image(&node) {
+                    Ok(prepared) => {
                         self.failed_images.remove(&key);
-                        let current_bytes: usize = self
-                            .images
-                            .iter()
-                            .filter(|(existing, _)| *existing != &key)
-                            .map(|(_, cached)| cached.data.data().len())
-                            .sum();
-                        let next_bytes = current_bytes.saturating_add(image.data.data().len());
-                        if next_bytes <= MAX_IMAGE_CACHE_BYTES {
-                            self.released_images.remove(&key);
-                            self.images.insert(key, image);
-                        } else {
-                            self.images.remove(&key);
-                            self.warnings.push(format!(
-                                "Image '{}': decoded image cache would exceed the {} byte limit",
-                                node.id, MAX_IMAGE_CACHE_BYTES
-                            ));
-                        }
+                        self.store_prepared(&node.id, key, prepared);
                     }
                     Err(e) => {
                         self.images.remove(&key);
@@ -2836,8 +2718,8 @@ impl Tree {
                 .map_or(0.0, |control| control.value.max(0.0))
         });
         let motions = motion_tracks_for_node(&node, previous.as_ref(), self.motion_time_ms);
-        let last_state = previous.as_ref().map_or(
-            VisualState {
+        let last_state = previous.as_ref().map_or_else(
+            || VisualState {
                 disabled: node.disabled,
                 ..VisualState::default()
             },
@@ -2862,6 +2744,7 @@ impl Tree {
                 parent: previous.as_ref().and_then(|e| e.parent.clone()),
                 layout_id: previous.as_ref().and_then(|e| e.layout_id),
                 layout_dirty,
+                inset_only: false,
                 structure_dirty,
                 measure_dirty,
                 rect: previous.as_ref().map(|e| e.rect).unwrap_or(BoxRect::ZERO),
@@ -2982,10 +2865,13 @@ impl Tree {
     }
 
     /// The common signal update, applied to the retained entry without reconciling it: a
-    /// colour or opacity (paint only), and the text of a plain text node (measure again). False
-    /// when the update needs the whole patch path (a transition, a layout key, rich text…).
+    /// colour or opacity (paint only), a box's placement or size (lay out again: what `patch`
+    /// marks for a layout key, nothing it measures or stacks), and the text of a plain text
+    /// node (measure again). False when the update needs the whole patch path (a transition,
+    /// another layout key, rich text…).
     fn set_node_in_place(&mut self, set: &crate::protocol::NodeSet) -> bool {
         const PAINT_ONLY: &[&str] = &["background", "foreground", "borderColor", "opacity"];
+        const PLACEMENT: &[&str] = &["left", "top", "right", "bottom", "width", "height"];
         let Some(entry) = self.entries.get_mut(&set.id) else {
             return false;
         };
@@ -2997,7 +2883,9 @@ impl Tree {
             return false;
         }
         if let Some(style) = &set.style
-            && style.keys().any(|key| !PAINT_ONLY.contains(&key.as_str()))
+            && style.keys().any(|key| {
+                !PAINT_ONLY.contains(&key.as_str()) && !PLACEMENT.contains(&key.as_str())
+            })
         {
             return false;
         }
@@ -3011,6 +2899,16 @@ impl Tree {
             return false;
         }
         let mut changed = false;
+        let placed = set.style.as_ref().is_some_and(|style| {
+            style.iter().any(|(key, value)| {
+                PLACEMENT.contains(&key.as_str()) && node.style.get(key) != Some(value)
+            })
+        });
+        let resized = set.style.as_ref().is_some_and(|style| {
+            style.iter().any(|(key, value)| {
+                matches!(key.as_str(), "width" | "height") && node.style.get(key) != Some(value)
+            })
+        });
         let known_simple = (entry.node.1.get(), entry.node.2.get());
         let keeps_simple = set.style.as_ref().is_none_or(|style| {
             style.iter().all(|(key, value)| {
@@ -3020,13 +2918,25 @@ impl Tree {
                     })
             })
         });
+        // Insets alone move the box: the layout that places it tells the paint how.
+        let mut looks = text_changed;
         if let Some(style) = &set.style
             && style
                 .iter()
                 .any(|(key, value)| node.style.get(key) != Some(value))
         {
+            looks |= style.iter().any(|(key, value)| {
+                !matches!(key.as_str(), "left" | "top" | "right" | "bottom")
+                    && node.style.get(key) != Some(value)
+            });
             entry.node.style.set_keys(style.iter());
             changed = true;
+        }
+        if placed {
+            entry.inset_only = !resized && (!entry.layout_dirty || entry.inset_only);
+            entry.layout_dirty = true;
+            self.dirty.layout = true;
+            self.highlight_dirty = true;
         }
         if text_changed {
             entry.node.text = set.text.clone().unwrap_or_default();
@@ -3050,7 +2960,9 @@ impl Tree {
         }
         if changed {
             self.dirty.paint = true;
-            self.mark_paint_changed(&set.id);
+            if looks || !self.entries[&set.id].inset_only {
+                self.mark_paint_changed(&set.id);
+            }
         }
         true
     }
@@ -3249,6 +3161,7 @@ impl Tree {
                     .expect("retained layout node exists");
             }
             self.svgs.remove(&id);
+            self.forget_rich(&id);
             self.highlight_dirty = true;
         }
         for (id, entry) in &mut self.entries {
@@ -3337,81 +3250,6 @@ impl Tree {
             }
         }
     }
-    /// Remote image URLs painted since the last call that need fetching.
-    pub fn take_remote_image_requests(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.remote_requests)
-    }
-
-    /// Tells every image node showing `url` that it failed (`imageError`, `onError` in JS);
-    /// with no such node it is an app warning instead.
-    fn image_failed(&mut self, url: &str, message: &str) {
-        let ids: Vec<String> = self
-            .entries
-            .values()
-            .filter(|entry| {
-                entry.node.kind == "image" && entry.node.image.is_none() && entry.node.src == url
-            })
-            .map(|entry| entry.node.id.clone())
-            .collect();
-        if ids.is_empty() {
-            self.warnings.push(format!("Image '{url}': {message}"));
-        }
-        for id in ids {
-            self.pending_layout_events.push(json!({
-                "type":"imageError", "id":id, "src":url, "message":message
-            }));
-        }
-    }
-
-    /// Stores a fetched remote image and lays out the nodes showing it again.
-    pub(crate) fn finish_remote_image(
-        &mut self,
-        url: String,
-        result: Result<DecodedImage, String>,
-    ) {
-        #[cfg(target_os = "windows")]
-        if crate::exe_icon::parse_frame_request(&url).is_some() {
-            return self.finish_icon_frame(&url, result);
-        }
-        let image = match result {
-            Ok(DecodedImage(image)) => image,
-            Err(message) => {
-                self.remote_images
-                    .insert(url.clone(), RemoteImageState::Failed);
-                self.image_failed(&url, &message);
-                return;
-            }
-        };
-        self.remote_images.remove(&url);
-        let current: usize = self
-            .images
-            .iter()
-            .filter(|(key, _)| **key != url)
-            .map(|(_, cached)| cached.data.data().len())
-            .sum();
-        if current.saturating_add(image.data.data().len()) > MAX_IMAGE_CACHE_BYTES {
-            self.remote_images
-                .insert(url.clone(), RemoteImageState::Failed);
-            let message =
-                format!("decoded image cache would exceed the {MAX_IMAGE_CACHE_BYTES} byte limit");
-            self.image_failed(&url, &message);
-            return;
-        }
-        self.released_images.remove(&url);
-        self.image_last_used
-            .insert(url.clone(), self.image_generation);
-        self.images.insert(url.clone(), image);
-        for entry in self.entries.values_mut() {
-            if entry.node.kind == "image" && entry.node.image.is_none() && entry.node.src == url {
-                entry.measure_dirty = true;
-            }
-        }
-        self.dirty.layout = true;
-        self.dirty.full = true;
-        self.dirty.paint = true;
-        self.dirty.full_paint = true;
-    }
-
     /// The current picture of the `<video>` `id` (`None`: it has none any more).
     /// A new size lays the video out again (its natural size); any picture repaints.
     pub(crate) fn set_video_frame(&mut self, id: &str, frame: Option<crate::video::VideoFrame>) {
@@ -3525,52 +3363,6 @@ impl Tree {
         self.video_frames.get(id)
     }
 
-    fn prune_images(&mut self) {
-        let used: HashSet<String> = self
-            .entries
-            .values()
-            .filter(|entry| entry.node.kind == "image")
-            .filter_map(|entry| image_cache_key(&entry.node).map(str::to_string))
-            .collect();
-        self.image_generation += 1;
-        for key in &used {
-            self.image_last_used
-                .insert(key.clone(), self.image_generation);
-        }
-        // Images no node shows stay for a while (most recent first, within a
-        // count and byte budget), so a row scrolling back does not decode again.
-        let mut idle: Vec<(u64, String, usize)> = self
-            .images
-            .iter()
-            .filter(|(key, _)| !used.contains(*key))
-            .map(|(key, image)| {
-                let last = self.image_last_used.get(key).copied().unwrap_or(0);
-                (last, key.clone(), image.data.data().len())
-            })
-            .collect();
-        idle.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        let mut kept: HashSet<String> = HashSet::default();
-        let mut bytes = 0usize;
-        for (_, key, size) in idle {
-            if kept.len() >= MAX_IDLE_IMAGES || bytes + size > MAX_IDLE_IMAGE_BYTES {
-                break;
-            }
-            bytes += size;
-            kept.insert(key);
-        }
-        self.images
-            .retain(|key, _| used.contains(key) || kept.contains(key));
-        // A failed remote image is tried again once it is shown again.
-        self.remote_images
-            .retain(|url, state| *state == RemoteImageState::Pending || used.contains(url));
-        self.failed_images.retain(|key| used.contains(key));
-        let images = &self.images;
-        self.released_images.retain(|key| images.contains_key(key));
-        self.image_last_used
-            .retain(|key, _| images.contains_key(key));
-        #[cfg(target_os = "windows")]
-        self.icon_frames.retain(|src, _| images.contains_key(src));
-    }
     fn prune_svgs(&mut self) {
         self.svgs.retain(|id, _| {
             self.entries
@@ -3915,11 +3707,14 @@ impl Tree {
         std::mem::take(&mut self.pending_interaction_events)
     }
     pub fn compute(&mut self, width: f32, height: f32) -> Result<(), String> {
+        self.land_rich();
         // What the last frame left offscreen goes first: this layout starts from a whole tree.
         self.finish_deferred_layout()?;
         self.compute_layout(width, height)?;
         if !self.scroll_requests.is_empty() {
+            let held = self.rich_scrolls_to_hold();
             self.apply_scroll_requests();
+            self.hold_rich_scrolls(held);
         }
         Ok(())
     }
@@ -3982,6 +3777,16 @@ impl Tree {
                 self.resolve_highlights();
                 self.highlight_dirty = false;
             }
+            return Ok(());
+        }
+        if !self.dirty.full
+            && !self.dirty.text
+            && self.laid_out_size == Some((width, height))
+            && self.move_placed_nodes()?
+        {
+            self.layouts += 1;
+            self.dirty.layout = false;
+            self.dirty.paint = true;
             return Ok(());
         }
         if self.defer_offscreen && !self.dirty.full && self.laid_out_size == Some((width, height)) {
@@ -4134,7 +3939,24 @@ impl Tree {
         let suppress_root_chrome = self.window_chrome_suppressed && id == self.root;
         let fullscreen = self.window_fullscreen;
         let entry = self.entries.get_mut(id).unwrap();
-        let style = if entry.layout_dirty || entry.layout_id.is_none() || viewport.is_some() {
+        let moved = (entry.layout_dirty && entry.inset_only && viewport.is_none())
+            .then_some(entry.layout_id)
+            .flatten()
+            .and_then(|layout_id| self.layout.style(layout_id).ok())
+            .map(|current| {
+                let mut style = current.clone();
+                let node_style = &entry.node.style;
+                style.inset = Rect {
+                    top: limit(&node_style["top"]),
+                    right: limit(&node_style["right"]),
+                    bottom: limit(&node_style["bottom"]),
+                    left: limit(&node_style["left"]),
+                };
+                std::rc::Rc::new(style)
+            });
+        let style = if moved.is_some() {
+            moved
+        } else if entry.layout_dirty || entry.layout_id.is_none() || viewport.is_some() {
             // A node's layout style follows from its style, kind and scroll orientation alone
             // unless it animates, is the viewport or is a title bar: such nodes share one.
             let shareable = viewport.is_none()
@@ -4189,6 +4011,7 @@ impl Tree {
         }
         entry.layout_id = Some(layout_id);
         entry.layout_dirty = false;
+        entry.inset_only = false;
         entry.structure_dirty = false;
         entry.measure_dirty = false;
         Ok(layout_id)
@@ -4273,8 +4096,6 @@ impl Tree {
             self.pending_layout_events.push(event);
             self.dirty.full_paint = true;
         }
-        let entry = self.entries.get_mut(id).unwrap();
-        let children = entry.children.clone();
         let clips = clips_overflow(&entry.node);
         // A blurred box paints three standard deviations past its edge.
         // Text paints past its box (accents over capitals, descenders under a tight line-height).
@@ -4292,6 +4113,11 @@ impl Tree {
         let mut bounds = entry
             .rect
             .inset(3.0 + filter_blur(&entry.node) * 3.0 + ink + thumb);
+        if entry.children.is_empty() {
+            entry.bounds = bounds;
+            return Ok(bounds);
+        }
+        let children = entry.children.clone();
         for child in children {
             let child_bounds = self.positions(&child, origin)?;
             if !clips {
@@ -4624,6 +4450,12 @@ impl Tree {
     }
 
     pub(crate) fn paint<P: PaintTarget>(&mut self, scale: f64, target: &mut P) {
+        // Without image nodes the plan that dropped the last one left nothing wanted; skipping
+        // it keeps a first frame from faulting in the pages of the image code.
+        if !self.image_ids.is_empty() {
+            self.plan_images(scale);
+        }
+        self.images_painted_missing.clear();
         if self.highlight_dirty {
             self.resolve_highlights();
             self.highlight_dirty = false;
@@ -4641,6 +4473,14 @@ impl Tree {
             if self.paint_has_links && self.paint_has_decorations {
                 break;
             }
+        }
+        self.paint_moves = target.moves_spans();
+        if !self.paint_moves {
+            for id in std::mem::take(&mut self.paint_moved) {
+                self.mark_paint_changed(&id);
+            }
+            // Painted elsewhere, the last Vello frame's record is of no use any more.
+            self.scene_cache = Default::default();
         }
         // Search highlights span several texts: one text's change can move another's.
         // When most of the tree changed, finding what holds a change costs more than it saves.
@@ -4663,6 +4503,17 @@ impl Tree {
                         .and_then(|entry| entry.parent.as_deref());
                 }
             }
+            // A moved subtree is reused, moved: what holds it paints again.
+            for id in &self.paint_moved_parents {
+                let mut current = self.entries.contains_key(id).then_some(id.as_str());
+                while let Some(id) = current {
+                    if self.paint_holds_changed.contains(id) {
+                        break;
+                    }
+                    self.paint_holds_changed.insert(id.to_string());
+                    current = self.entries[id].parent.as_deref();
+                }
+            }
         }
         let target = &mut crate::paint::TransformTarget::new(target);
         let root_rect = self.entries[&self.root].rect;
@@ -4671,7 +4522,16 @@ impl Tree {
         // In the order hit testing uses (`refresh_stacking`).
         for portal in self.portal_order.clone() {
             let offset = self.ancestor_scroll_offset(&portal);
+            // It paints apart from what holds it but reads it (`currentColor`, a link's colour,
+            // `textDecoration`): a change there is a change above it.
+            let changed_above = self.paint_reuse
+                && std::iter::successors(self.entries[&portal].parent.as_deref(), |id| {
+                    self.entries[*id].parent.as_deref()
+                })
+                .any(|id| self.paint_changed.contains(id));
+            self.paint_changed_depth += usize::from(changed_above);
             self.paint_node(&portal, offset, scale, root_rect, target);
+            self.paint_changed_depth -= usize::from(changed_above);
         }
         self.paint_frame_overlay(scale, root_rect, target);
         self.paints += 1;
@@ -4682,9 +4542,14 @@ impl Tree {
         self.paint_changed.clear();
         self.paint_changed_most = false;
         self.paint_holds_changed.clear();
+        self.paint_moved.clear();
+        self.paint_moved_parents.clear();
         if !self.filter_images.is_empty() {
             let entries = &self.entries;
             self.filter_images.retain(|id, _| entries.contains_key(id));
+        }
+        if !self.remote_painted.is_empty() || !self.remote_last.is_empty() {
+            self.want_painted_remote_images();
         }
     }
     /// The solid background of a TitleBar laid out at the top of the viewport, if there is one:
@@ -5054,9 +4919,9 @@ impl Tree {
         clip: BoxRect,
         target: &mut P,
     ) {
-        // Retained painting: a plain subtree records what it paints under a key of where and
-        // how it paints, and the next frame adds that again when nothing in it, above it or
-        // around it changed (`paint_changed`, `dirty.full_paint`).
+        // Retained painting: a plain subtree records what it paints under a key of where, how
+        // and how large it paints, and the next frame adds that again when nothing in it, above
+        // it or around it changed (`paint_changed`, `dirty.full_paint`).
         let Some(entry) = self.entries.get(id) else {
             return;
         };
@@ -5073,18 +4938,35 @@ impl Tree {
             let mut hasher = std::hash::DefaultHasher::new();
             id.hash(&mut hasher);
             for value in [
-                offset.x, offset.y, scale, clip.x0, clip.y0, clip.x1, clip.y1,
+                offset.x,
+                offset.y,
+                scale,
+                clip.x0,
+                clip.y0,
+                clip.x1,
+                clip.y1,
+                entry.rect.width(),
+                entry.rect.height(),
             ] {
                 value.to_bits().hash(&mut hasher);
             }
             hasher.finish()
         };
+        let origin = vello::kurbo::Point::new(entry.rect.x0 - offset.x, entry.rect.y0 - offset.y);
+        // Inside its clip nothing of it is cut: it paints the same wherever it is. (What reads
+        // the clip anyway pins it where it is: a transform, a fade, a snapped line.)
+        let bounds = entry.bounds + Vec2::new(-offset.x, -offset.y);
+        let movable = self.paint_moves
+            && clip.x0 <= bounds.x0
+            && clip.y0 <= bounds.y0
+            && bounds.x1 <= clip.x1
+            && bounds.y1 <= clip.y1;
         // Without reuse this frame (most of the tree changed) nothing is looked up.
         let own_changed = self.paint_reuse && self.paint_changed.contains(id);
         let reuse = self.paint_reuse
             && self.paint_changed_depth == 0
             && !self.paint_holds_changed.contains(id);
-        if target.cache_begin(key, reuse) {
+        if target.cache_begin_at(key, reuse, origin, movable) {
             return;
         }
         if own_changed {
@@ -5109,7 +4991,9 @@ impl Tree {
             self.paint_clipped(id, offset, scale, clip, target);
             return;
         };
-        // Culling and visible text ranges run in the node's own space.
+        // Culling and visible text ranges run in the node's own space: where the clip falls in
+        // it depends on where the node is, so what it paints is not to be moved elsewhere.
+        target.cache_pin();
         let local_clip = local.inverse().transform_rect_bbox(clip);
         let device = Affine::scale(scale) * local * Affine::scale(1.0 / scale);
         target.push_transform(device);
@@ -5427,10 +5311,11 @@ impl Tree {
         if opacity_layer {
             // The layer only bounds what fades. In unscrolled content the clip moves with every
             // scroll step, which would make an unchanged fade look new: its box (and room for
-            // shadows) stays put instead.
+            // shadows) stays put instead. Bounded by the clip, the fade is not moved elsewhere.
             let shape = if self.paint_retained_scroll > 0 {
                 bounds.inflate(256.0, 256.0)
             } else {
+                target.cache_pin();
                 clip
             };
             target.push_opacity(opacity, transform, &shape);
@@ -6041,24 +5926,35 @@ impl Tree {
             slider::paint_slider(target, &node, rect, transform, state, &animated, radii);
         }
         if node.kind == "image" {
-            // Only images that reach the screen are fetched, like `loading="lazy"`.
-            if is_remote_image(&node)
-                && !self.images.contains_key(node.src.as_str())
-                && !self.remote_images.contains_key(&node.src)
-            {
-                self.remote_images
-                    .insert(node.src.clone(), RemoteImageState::Pending);
-                self.remote_requests.push(node.src.clone());
+            if let Some(key) = image_cache_key(&node) {
+                let [a, b, c, d, ..] = (target.node_transform() * transform).as_coeffs();
+                let device = (
+                    rect.width() * (a * a + b * b).sqrt(),
+                    rect.height() * (c * c + d * d).sqrt(),
+                );
+                if self.images.get(key).is_none() {
+                    self.painted_without_pixels(&node, key, device);
+                } else {
+                    self.painted_with_pixels(&node, key, device);
+                }
             }
-            let cached = image_cache_key(&node)
-                .and_then(|key| self.images.get(key).map(|image| (key, image)));
+            // Placed by the image's own size: pixels decoded smaller are stretched over it.
+            let cached = image_cache_key(&node).and_then(|key| {
+                let (width, height) = self.images.natural(key)?;
+                Some((
+                    key,
+                    self.images.get(key)?,
+                    f64::from(width),
+                    f64::from(height),
+                ))
+            });
             // Clip only where the picture can leave its box (cover, rounded
             // corners): an antialiased clip on the image's own antialiased edge
             // multiplies the two coverages and leaves a fractional edge half as
             // strong as it should be.
-            let clipped = cached.is_none_or(|(_, image)| {
-                let sx = rect.width() / image.width as f64;
-                let sy = rect.height() / image.height as f64;
+            let clipped = cached.is_none_or(|(_, _, width, height)| {
+                let sx = rect.width() / width;
+                let sy = rect.height() / height;
                 let r = shape.radii();
                 let rounded = [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
                     .iter()
@@ -6071,17 +5967,21 @@ impl Tree {
             if clipped {
                 target.push_clip(Fill::NonZero, transform, &shape);
             }
-            if let Some((key, image)) = cached {
-                let sx = rect.width() / image.width as f64;
-                let sy = rect.height() / image.height as f64;
+            if let Some((key, image, width, height)) = cached {
+                let sx = rect.width() / width;
+                let sy = rect.height() / height;
                 // CSS object-fit: fill stretches each axis; contain/cover keep the ratio.
-                let (fx, fy) = match node.fit.as_str() {
+                let (mut fx, mut fy) = match node.fit.as_str() {
                     "fill" => (sx, sy),
                     "contain" => (sx.min(sy), sx.min(sy)),
                     _ => (sx.max(sy), sx.max(sy)),
                 };
-                let tx = rect.x0 + (rect.width() - image.width as f64 * fx) / 2.0;
-                let ty = rect.y0 + (rect.height() - image.height as f64 * fy) / 2.0;
+                let tx = rect.x0 + (rect.width() - width * fx) / 2.0;
+                let ty = rect.y0 + (rect.height() - height * fy) / 2.0;
+                if f64::from(image.width) != width || f64::from(image.height) != height {
+                    fx *= width / f64::from(image.width);
+                    fy *= height / f64::from(image.height);
+                }
                 // A shell icon drawn below its natural frame takes a frame sized for the screen.
                 #[cfg(target_os = "windows")]
                 let (key, image, fx, fy) = icon_frame::sized_icon(
@@ -7250,6 +7150,10 @@ impl Tree {
         }
         best.map(|(_, id)| id.clone())
     }
+    /// How far (logical px) a press may travel and still click rather than drag.
+    pub fn set_drag_threshold(&mut self, threshold: f64) {
+        self.drag_threshold = threshold;
+    }
     fn pointer_drag_move(&mut self) -> Option<Vec<Value>> {
         let drag = self.pointer_drag.as_ref()?;
         if !self.entries.contains_key(&drag.id) {
@@ -7259,7 +7163,7 @@ impl Tree {
         let mut events = vec![];
         if !drag.active {
             let (origin_x, origin_y) = drag.origin;
-            if (x - origin_x).hypot(y - origin_y) < DRAG_THRESHOLD {
+            if (x - origin_x).hypot(y - origin_y) < self.drag_threshold {
                 return None;
             }
             let id = drag.id.clone();
@@ -10003,77 +9907,6 @@ impl Tree {
     }
     pub fn layout_node_count(&self) -> usize {
         self.layout.total_node_count()
-    }
-    /// Drops the decoded pixels of images a GPU renderer now holds as textures,
-    /// keeping their size and format: the texture becomes the one copy.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) fn release_image_pixels(&mut self, keys: &[String]) {
-        for key in keys {
-            let Some(image) = self.images.get_mut(key) else {
-                continue;
-            };
-            if image.data.data().is_empty() {
-                continue;
-            }
-            *image = ImageData {
-                data: Blob::new(Arc::new(Vec::<u8>::new())),
-                ..image.clone()
-            };
-            self.released_images.insert(key.clone());
-        }
-    }
-
-    /// Decodes again images whose pixels were released (a texture was lost or
-    /// evicted, or the frame is painted on the CPU). True when any came back.
-    pub(crate) fn restore_image_pixels(&mut self, keys: &[String]) -> bool {
-        let mut restored = false;
-        for key in keys {
-            if !self.released_images.remove(key) {
-                continue;
-            }
-            let node = self
-                .entries
-                .values()
-                .map(|entry| &entry.node)
-                .find(|node| node.kind == "image" && image_cache_key(node) == Some(key.as_str()))
-                .cloned();
-            // A remote image is fetched again the next time it is painted.
-            match node
-                .filter(|node| !is_remote_image(node))
-                .map(|node| load_image_data(&node))
-            {
-                Some(Ok(image)) => {
-                    self.images.insert(key.clone(), image);
-                    restored = true;
-                }
-                _ => {
-                    self.images.remove(key);
-                }
-            }
-        }
-        if restored {
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
-        }
-        restored
-    }
-
-    pub(crate) fn restore_all_image_pixels(&mut self) -> bool {
-        let keys: Vec<String> = self.released_images.iter().cloned().collect();
-        self.restore_image_pixels(&keys)
-    }
-
-    pub(crate) fn released_image_keys(&self) -> &HashSet<String> {
-        &self.released_images
-    }
-
-    #[cfg(test)]
-    pub(crate) fn image_cache_len(&self) -> usize {
-        self.images.len()
-    }
-    #[cfg(test)]
-    pub(crate) fn image_cache_bytes(&self, key: &str) -> Option<Vec<u8>> {
-        self.images.get(key).map(|image| image.data.data().to_vec())
     }
     #[cfg(test)]
     pub(crate) fn svg_cache_len(&self) -> usize {

@@ -1,6 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { materializeAsset } from "../embedded-assets";
 import { openPluginLibrary, type FfiSymbols } from "./ffi";
 import { createTxikiHost, replaceRuntimeHost } from "../host";
 
@@ -58,6 +62,31 @@ describe("txiki.js FFI arguments", () => {
     const { Wide } = open({ Wide: { args: ["i32", "ptr"] } });
     expect(() => (Wide as (...values: unknown[]) => unknown)(1)).toThrow(TypeError);
   });
+});
+
+test("a plugin's cached library that does not load is extracted again once, like the main library", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tarve-plugin-src-"));
+  const embedded = join(directory, "plugin.dll");
+  const content = `plugin ${randomUUID()}`;
+  writeFileSync(embedded, content);
+  const digest = { sha256: createHash("sha256").update(content).digest("hex"), size: content.length };
+  const cached = materializeAsset(embedded, "plugin.dll", digest);
+  writeFileSync(cached, "x".repeat(content.length));
+  const previous = replaceRuntimeHost(createTxikiHost({
+    dlopen(path) {
+      if (readFileSync(path, "utf8") !== content) throw new Error("not a valid library");
+      return { symbols: { Status: () => 1 }, close() {} };
+    },
+  }, { version: "26.0.0" }));
+  try {
+    expect(openPluginLibrary(cached, { Status: { args: [], returns: "u32" } }).symbols.Status()).toBe(1);
+    writeFileSync(cached, "x".repeat(content.length));
+    expect(() => openPluginLibrary(cached, { Status: { args: [], returns: "u32" } })).toThrow("not a valid library");
+  } finally {
+    replaceRuntimeHost(previous);
+    rmSync(directory, { recursive: true, force: true });
+    rmSync(join(cached, ".."), { recursive: true, force: true });
+  }
 });
 
 // Node.js's node:ffi takes 64-bit integers only as BigInt: loadLibrary declares that numbers work too.

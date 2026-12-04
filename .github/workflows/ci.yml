@@ -24,6 +24,9 @@ concurrency:
   group: tarve-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   linux-x64-native:
     name: Linux x64 native runtime (${{ matrix.part }})
@@ -42,37 +45,40 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             native -> target
             native -> target-variants
           prefix-key: v1-rust
           shared-key: linux-x64-native-${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Cached .deb contents (no apt-get update on a hit): the mirror alone took up to 3 min.
       - name: Install Linux native dependencies
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
         with:
           packages: build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev
           version: linux-x64-native-1
@@ -83,9 +89,12 @@ jobs:
       - name: Build Linux native runtime
         run: bun scripts/package.ts --native-only --parts "${{ matrix.parts }}"
 
+      - name: Size budget
+        run: bun scripts/size-budget.ts --native "${{ matrix.parts }}"
+
       # Only this job's parts are in native/linux-x64; the package jobs merge the three artifacts.
       - name: Upload Linux runtime
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-ci-linux-x64-native-${{ matrix.part }}
           if-no-files-found: error
@@ -112,33 +121,36 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             native -> target
             native -> target-variants
           prefix-key: v1-rust
           shared-key: windows-x64-native-${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -146,9 +158,12 @@ jobs:
       - name: Build Windows native runtime
         run: bun scripts/package.ts --native-only --parts "${{ matrix.parts }}"
 
+      - name: Size budget
+        run: bun scripts/size-budget.ts --native "${{ matrix.parts }}"
+
       # Only this job's parts are in native/win32-x64; the package jobs merge the three artifacts.
       - name: Upload Windows runtime
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-ci-windows-x64-native-${{ matrix.part }}
           if-no-files-found: error
@@ -163,37 +178,40 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
           prefix-key: v1-rust
           shared-key: linux-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux native and virtual display dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi
@@ -224,7 +242,7 @@ jobs:
         env:
           TARVE_SMOKE_OS_INPUT: "0"
         run: |
-          for step in smoke smoke:controls smoke:virtual-list smoke:rich-content smoke:motion smoke:editor smoke:steady-frames smoke:devtools smoke:text smoke:html smoke:media smoke:remote-image smoke:hidden smoke:glass test:css-layout test:canvas; do
+          for step in smoke smoke:controls smoke:virtual-list smoke:rich-content smoke:motion smoke:editor smoke:steady-frames smoke:idle smoke:devtools smoke:text smoke:html smoke:media smoke:remote-image smoke:hidden smoke:glass test:css-layout test:canvas; do
             echo "::group::$step"
             xvfb-run -a -s "-screen 0 1920x1080x24" bun run "$step"
             echo "::endgroup::"
@@ -244,7 +262,7 @@ jobs:
 
       - name: Upload smoke captures
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-linux-captures-${{ github.run_id }}
           if-no-files-found: ignore
@@ -258,39 +276,42 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
 
       # wasm32 + wasm-bindgen: the release gate's smoke:headless-runtimes builds @tarve/headless.
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
           prefix-key: v1-rust
           shared-key: windows-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Must match the wasm-bindgen crate version in native/Cargo.lock.
       - name: Install wasm-bindgen
@@ -336,7 +357,7 @@ jobs:
 
       - name: Upload visual captures
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-visual-captures-${{ github.run_id }}
           if-no-files-found: ignore
@@ -358,34 +379,36 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
       # The release gate saves this cache; it builds the same debug and release libraries.
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
           prefix-key: v1-rust
@@ -425,7 +448,7 @@ jobs:
 
       - name: Upload runtime parity captures
         if: failure() && matrix.smoke == 'smoke:runtime-parity'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-runtime-parity-${{ github.run_id }}
           if-no-files-found: ignore
@@ -446,38 +469,41 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             native -> target
             native -> target-variants
           prefix-key: v1-rust
           shared-key: windows-x64-package
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -487,14 +513,14 @@ jobs:
         run: bun run install:examples
 
       - name: Download Linux native runtime
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: tarve-ci-linux-x64-native-*
           merge-multiple: true
           path: native/linux-x64
 
       - name: Download Windows native runtime
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: tarve-ci-windows-x64-native-*
           merge-multiple: true
@@ -514,6 +540,11 @@ jobs:
         env:
           TARVE_SKIP_PREPACK: "1"
         run: bun run pack
+
+      # Every group packs the same tarball (without the Android runtimes the release adds).
+      - name: Package size budget
+        if: matrix.group == 'install'
+        run: bun scripts/size-budget.ts --package
 
       - name: Package install smoke
         if: matrix.group == 'install'
@@ -545,32 +576,35 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
           prefix-key: v1-rust
           shared-key: wasm-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Must match the wasm-bindgen crate version in native/Cargo.lock.
       - name: Install wasm-bindgen
@@ -591,7 +625,7 @@ jobs:
 
       - name: Upload snapshot differences
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-headless-snapshots-${{ matrix.os }}-${{ github.run_id }}
           if-no-files-found: ignore
@@ -607,30 +641,36 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Cache Bun packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-audit
+          tool: cargo-audit,cargo-deny
 
       - name: Audit Rust dependencies
         run: cargo audit --file native/Cargo.lock
+
+      # Licence allowlist, crates.io as the only source, no version wildcards (deny.toml).
+      - name: Rust licences, sources and wildcards
+        run: cargo deny --manifest-path native/Cargo.toml --config deny.toml --workspace --locked check licenses bans sources
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile

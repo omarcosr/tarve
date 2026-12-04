@@ -44,10 +44,10 @@ fn exe_icons_draw_a_frame_sized_for_the_screen() {
     );
     assert!(natural.2 > 24);
     let request = crate::exe_icon::frame_request(src, 24);
-    assert_eq!(tree.take_remote_image_requests(), vec![request.clone()]);
+    assert_eq!(tree.take_icon_frame_requests(), vec![request.clone()]);
     tree.paint(1.0, &mut PaintRecorder::default());
     assert!(
-        tree.take_remote_image_requests().is_empty(),
+        tree.take_icon_frame_requests().is_empty(),
         "a pending frame is requested once"
     );
     let decoded = crate::tree::decode_icon_frame(src, 24).unwrap();
@@ -73,9 +73,9 @@ fn exe_icons_draw_a_frame_sized_for_the_screen() {
     // Half the scale asks for the next smaller step; the 24 px frame stays cached.
     tree.paint(0.5, &mut PaintRecorder::default());
     assert_eq!(
-        tree.take_remote_image_requests(),
+        tree.take_icon_frame_requests(),
         vec![crate::exe_icon::frame_request(src, 16)]
     );
     tree.paint(1.0, &mut PaintRecorder::default());
-    assert!(tree.take_remote_image_requests().is_empty());
+    assert!(tree.take_icon_frame_requests().is_empty());
 }

@@ -247,6 +247,7 @@ impl Writer {
             "setNodes" => self.op(op::SET_NODES, |writer| {
                 let nodes = command["nodes"].as_array().unwrap();
                 writer.varint(nodes.len() as u32);
+                writer.out.push(0);
                 for set in nodes {
                     writer.str(set["id"].as_str().unwrap());
                     let style = set["style"].as_object();
@@ -571,8 +572,8 @@ fn corrupt_frames_are_errors_not_panics() {
         let _ = decode_document(&broken);
     }
     // A newer frame is refused by name.
-    let mut newer = bytes.clone();
-    newer[4] = 2;
+    let mut newer = bytes;
+    newer[4..6].copy_from_slice(&(WIRE_VERSION + 1).to_le_bytes());
     assert!(
         decode_command(&newer)
             .unwrap_err()
@@ -636,6 +637,51 @@ fn typescript_golden_frames_read_as_their_json_does() {
     );
 }
 
+/// The `setNodes` frames one `wire.ts` writer wrote in a row (`wire.test.ts`), read in order as
+/// the bridge reads them: top-level ones on the window's thread with its handles, the one inside
+/// `toWindow` on the app's thread.
+#[test]
+fn typescript_node_set_frames_read_in_order_with_their_handles() {
+    let expected = [
+        json!({ "type": "setNodes", "nodes": [
+            { "id": "b0", "style": { "left": 0.5, "top": 0 } }, { "id": "b1", "style": { "left": 1.5, "top": -1 } },
+            { "id": "b2", "style": { "left": 2.5, "top": -2 } }, { "id": "label", "text": "fps 1" }
+        ] }),
+        json!({ "type": "setNodes", "nodes": [
+            { "id": "b1", "style": { "left": 7 } }, { "id": "b0", "style": { "left": 1.25, "top": null } },
+            { "id": "b3", "style": { "left": 0 } }, { "id": "b2", "style": { "top": 4 } }, { "id": "b0", "style": { "left": 2 } }
+        ] }),
+        json!({ "type": "toWindow", "window": "w", "command": { "type": "setNodes", "nodes": [
+            { "id": "b3", "style": { "left": 1 } }, { "id": "w0", "style": { "left": 0.75 } }
+        ] } }),
+        json!({ "type": "setNodes", "nodes": [
+            { "id": "b3", "style": { "left": 9.5, "top": 8 } }, { "id": "b1", "style": { "left": 1099511627776.5, "top": 1 } },
+            { "id": "b2", "style": { "background": "#00ff00" }, "text": "x" }
+        ] }),
+    ];
+    let mut handles = NodeHandles::default();
+    for (index, expected) in expected.iter().enumerate() {
+        let path = fixtures().join(format!("sets-{}.frame", index + 1));
+        let bytes = std::fs::read(&path).unwrap();
+        let actual = if command_op(&bytes) == Some(op::SET_NODES) {
+            decode_sets(&bytes, &mut handles)
+        } else {
+            decode_command(&bytes)
+        };
+        let expected =
+            Command::from_json(expected.to_string().as_bytes()).map_err(|e| e.to_string());
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "{}",
+            path.display()
+        );
+    }
+    // A top-level frame read without the window's handles is refused, not misread.
+    let bytes = std::fs::read(fixtures().join("sets-1.frame")).unwrap();
+    assert!(decode_command(&bytes).is_err());
+}
+
 fn render_wire_keys() -> String {
     let mut out = String::from(
         "// Generated from native/src/protocol/schema.rs and native/src/protocol/wire.rs by\n\
@@ -687,6 +733,7 @@ fn wire_keys_match_the_typescript_encoder() {
 /// read from JSON (with its style table, as `documentJson` writes it) and from a frame.
 #[test]
 #[ignore]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
 fn wire_decode_speed() {
     let row_style =
         json!({ "height": 36, "shrink": 0, "direction": "row", "gap": 12, "align": "center" });

@@ -1,11 +1,13 @@
 //! The Vello side of glass: a probe that finds the frame's glass before it is painted, and a
 //! target that paints the frame into its scene and, until the first glass box, the backdrop.
+use super::retained::{Moved, Retained, SceneCache, each_moved};
 use super::{GlassCall, GlassPlan};
 use crate::paint::{GlassParams, PaintGlyph, PaintGradient, PaintTarget};
 use std::hash::{Hash, Hasher};
 use vello::Scene;
 use vello::kurbo::PathEl;
-use vello::kurbo::{Affine, Rect, RoundedRect, Shape, Stroke};
+use vello::kurbo::{Affine, Point, Rect, RoundedRect, Shape, Stroke, Vec2};
+use vello::low_level::vello_encoding::Encoding;
 use vello::peniko::{
     Blob, Color, Fill, FontData, ImageAlphaType, ImageBrush, ImageData, ImageFormat,
 };
@@ -148,6 +150,24 @@ pub(crate) struct GlassScene {
     opacity: Opacity,
     /// Glass calls painted so far.
     pub calls: usize,
+    /// Retained painting, without glass (`retained`).
+    retained: Option<Box<Retained>>,
+}
+
+/// Runs `$body` with `$shape` bound to `$value`, moved by `$by` (a subtree's coordinates).
+macro_rules! shaped {
+    ($value:expr, $by:expr, $shape:ident => $body:expr) => {
+        match $by {
+            None => {
+                let $shape = $value;
+                $body
+            }
+            Some(by) => {
+                let moved = Moved::new($value, by);
+                each_moved!(moved, $shape => $body)
+            }
+        }
+    };
 }
 
 impl GlassScene {
@@ -164,6 +184,65 @@ impl GlassScene {
             base_hash: std::hash::DefaultHasher::new(),
             opacity: Opacity::default(),
             calls: 0,
+            retained: None,
+        }
+    }
+
+    /// A frame without glass that reuses what `cache` recorded the frame before
+    /// (`PaintTarget::cache_begin_at`), painted at `scale`.
+    pub(crate) fn retained(cache: SceneCache, scale: f64) -> Self {
+        let mut scene = Self {
+            retained: Some(Box::new(Retained::new(cache, scale))),
+            ..Self::new(None)
+        };
+        if let Some(retained) = &scene.retained {
+            retained.reserve(scene.full.encoding_mut());
+        }
+        scene
+    }
+
+    /// The frame and what it recorded for the next one.
+    pub(crate) fn finish_retained(self) -> (Scene, SceneCache) {
+        let cache = self
+            .retained
+            .map(|retained| retained.finish(self.full.encoding()))
+            .unwrap_or_default();
+        (self.full, cache)
+    }
+
+    /// Paints with `paint(scene, transform, by)`. Inside a subtree that may move, in its
+    /// coordinates: `by` moves a shape in `transform`'s space (`shaped`) into them, and what is
+    /// encoded is placed at the subtree's origin (`Retained::place`).
+    fn draw(
+        &mut self,
+        transform: Affine,
+        shaped: bool,
+        mut paint: impl FnMut(&mut Scene, Affine, Option<Vec2>),
+    ) {
+        let Some(retained) = self.retained.as_deref_mut() else {
+            self.both(|scene, t| paint(scene, t * transform, None));
+            return;
+        };
+        let encoding = self.full.encoding_mut();
+        retained.sync(encoding);
+        let Some(origin) = retained.frame() else {
+            paint(&mut self.full, transform, None);
+            return;
+        };
+        let (local, by) = retained.rebase(transform, origin, shaped);
+        // Its own transform, placed after: one placed before is not the one it would share.
+        encoding.flags |= Encoding::FORCE_NEXT_TRANSFORM;
+        let marks = (
+            encoding.transforms.len(),
+            encoding.resources.glyph_runs.len(),
+        );
+        paint(&mut self.full, local, Some(by));
+        retained.place(self.full.encoding_mut(), marks, origin);
+    }
+
+    fn taint(&mut self) {
+        if let Some(retained) = self.retained.as_deref_mut() {
+            retained.taint();
         }
     }
 
@@ -214,6 +293,33 @@ impl GlassScene {
 }
 
 impl PaintTarget for GlassScene {
+    fn cache_begin_at(&mut self, key: u64, reuse: bool, origin: Point, movable: bool) -> bool {
+        let layers = self.opacity.0.len();
+        self.retained.as_deref_mut().is_some_and(|retained| {
+            retained.begin(
+                self.full.encoding_mut(),
+                (key, reuse, origin, movable),
+                layers,
+            )
+        })
+    }
+    fn moves_spans(&self) -> bool {
+        self.retained.is_some()
+    }
+    fn cache_end(&mut self) {
+        let layers = self.opacity.0.len();
+        if let Some(retained) = self.retained.as_deref_mut() {
+            retained.end(self.full.encoding_mut(), layers);
+        }
+    }
+    fn cache_taint(&mut self) {
+        self.taint();
+    }
+    fn cache_pin(&mut self) {
+        if let Some(retained) = self.retained.as_deref_mut() {
+            retained.pin();
+        }
+    }
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S) {
         self.note(1, |h| {
             (fill as u8).hash(h);
@@ -221,7 +327,9 @@ impl PaintTarget for GlassScene {
             hash_color(h, color);
             hash_shape(h, shape);
         });
-        self.both(|scene, t| PaintTarget::fill(scene, fill, t * transform, color, shape));
+        self.draw(transform, true, |scene, t, by| {
+            shaped!(shape, by, s => PaintTarget::fill(scene, fill, t, color, s));
+        });
     }
     fn fill_gradient<S: Shape>(&mut self, transform: Affine, gradient: &PaintGradient, shape: &S) {
         self.note(2, |h| {
@@ -229,7 +337,17 @@ impl PaintTarget for GlassScene {
             format!("{gradient:?}").hash(h);
             hash_shape(h, shape);
         });
-        self.both(|scene, t| PaintTarget::fill_gradient(scene, t * transform, gradient, shape));
+        self.draw(transform, true, |scene, t, by| {
+            let moved;
+            let gradient = match by {
+                Some(by) => {
+                    moved = gradient.translated(by);
+                    &moved
+                }
+                None => gradient,
+            };
+            shaped!(shape, by, s => PaintTarget::fill_gradient(scene, t, gradient, s));
+        });
     }
     fn stroke<S: Shape>(&mut self, stroke: &Stroke, transform: Affine, color: Color, shape: &S) {
         self.note(3, |h| {
@@ -238,7 +356,9 @@ impl PaintTarget for GlassScene {
             hash_color(h, color);
             hash_shape(h, shape);
         });
-        self.both(|scene, t| PaintTarget::stroke(scene, stroke, t * transform, color, shape));
+        self.draw(transform, true, |scene, t, by| {
+            shaped!(shape, by, s => PaintTarget::stroke(scene, stroke, t, color, s));
+        });
     }
     fn fill_ring(
         &mut self,
@@ -253,7 +373,10 @@ impl PaintTarget for GlassScene {
             widths.map(f64::to_bits).hash(h);
             hash_color(h, color);
         });
-        self.both(|scene, t| PaintTarget::fill_ring(scene, t * transform, outer, widths, color));
+        self.draw(transform, true, |scene, t, by| {
+            let outer = *outer + by.unwrap_or_default();
+            PaintTarget::fill_ring(scene, t, &outer, widths, color);
+        });
     }
     fn push_clip<S: Shape>(&mut self, fill: Fill, transform: Affine, shape: &S) {
         self.opacity.push(1.0);
@@ -265,7 +388,9 @@ impl PaintTarget for GlassScene {
             hash_affine(h, transform);
             hash_shape(h, shape);
         });
-        self.both(|scene, t| PaintTarget::push_clip(scene, fill, t * transform, shape));
+        self.draw(transform, true, |scene, t, by| {
+            shaped!(shape, by, s => PaintTarget::push_clip(scene, fill, t, s));
+        });
     }
     fn push_opacity<S: Shape>(&mut self, alpha: f32, transform: Affine, shape: &S) {
         self.opacity.push(alpha);
@@ -277,7 +402,9 @@ impl PaintTarget for GlassScene {
             hash_affine(h, transform);
             hash_shape(h, shape);
         });
-        self.both(|scene, t| PaintTarget::push_opacity(scene, alpha, t * transform, shape));
+        self.draw(transform, true, |scene, t, by| {
+            shaped!(shape, by, s => PaintTarget::push_opacity(scene, alpha, t, s));
+        });
     }
     fn pop_layer(&mut self) {
         self.opacity.pop();
@@ -297,7 +424,10 @@ impl PaintTarget for GlassScene {
             hash_shape(h, &rect);
             format!("{mask:?}").hash(h);
         });
-        self.both(|scene, t| PaintTarget::push_mask(scene, t * transform, rect, mask));
+        self.draw(transform, true, |scene, t, by| match by {
+            Some(by) => PaintTarget::push_mask(scene, t, rect + by, &mask.translated(by)),
+            None => PaintTarget::push_mask(scene, t, rect, mask),
+        });
     }
     fn pop_mask(&mut self, transform: Affine, rect: Rect, mask: &PaintGradient) {
         self.opacity.pop();
@@ -305,7 +435,10 @@ impl PaintTarget for GlassScene {
             self.base_depth = self.base_depth.saturating_sub(1);
         }
         self.note(16, |_| {});
-        self.both(|scene, t| PaintTarget::pop_mask(scene, t * transform, rect, mask));
+        self.draw(transform, true, |scene, t, by| match by {
+            Some(by) => PaintTarget::pop_mask(scene, t, rect + by, &mask.translated(by)),
+            None => PaintTarget::pop_mask(scene, t, rect, mask),
+        });
     }
     fn box_shadow(
         &mut self,
@@ -325,12 +458,13 @@ impl PaintTarget for GlassScene {
             [radius, std_dev].map(f64::to_bits).hash(h);
             invert.hash(h);
         });
-        self.both(|scene, t| {
+        self.draw(transform, true, |scene, t, by| {
+            let by = by.unwrap_or_default();
             PaintTarget::box_shadow(
                 scene,
-                t * transform,
-                area,
-                rect,
+                t,
+                area + by,
+                rect + by,
                 color,
                 radius,
                 std_dev,
@@ -344,12 +478,18 @@ impl PaintTarget for GlassScene {
             image.data.id().hash(h);
             hash_affine(h, transform);
         });
-        self.both(|scene, t| PaintTarget::draw_image(scene, key, image, t * transform));
+        self.taint();
+        self.draw(transform, false, |scene, t, _| {
+            PaintTarget::draw_image(scene, key, image, t);
+        });
     }
     fn draw_video(&mut self, id: &str, frame: &crate::video::VideoFrame, transform: Affine) {
         // A video's pictures change on their own: the backdrop is drawn again every frame.
         self.note(10, |h| std::time::Instant::now().hash(h));
-        self.both(|scene, t| PaintTarget::draw_video(scene, id, frame, t * transform));
+        self.taint();
+        self.draw(transform, false, |scene, t, _| {
+            PaintTarget::draw_video(scene, id, frame, t);
+        });
     }
     fn draw_glyphs(
         &mut self,
@@ -371,16 +511,8 @@ impl PaintTarget for GlassScene {
                 (glyph.id, glyph.x.to_bits(), glyph.y.to_bits()).hash(h);
             }
         });
-        self.both(|scene, t| {
-            PaintTarget::draw_glyphs(
-                scene,
-                font,
-                font_size,
-                normalized_coords,
-                t * transform,
-                color,
-                glyphs,
-            );
+        self.draw(transform, false, |scene, t, _| {
+            PaintTarget::draw_glyphs(scene, font, font_size, normalized_coords, t, color, glyphs);
         });
     }
     fn glass(
@@ -398,7 +530,12 @@ impl PaintTarget for GlassScene {
         }
         let call = GlassCall::new(transform, rect, radius, tint, glass, self.opacity.current());
         let Some(plan) = &self.plan else {
-            PaintTarget::glass(&mut self.full, transform, rect, radius, tint, glass);
+            // The frame is painted again with its glass (`paint_scene`).
+            self.taint();
+            self.draw(transform, true, |scene, t, by| {
+                let rect = rect + by.unwrap_or_default();
+                PaintTarget::glass(scene, t, rect, radius, tint, glass);
+            });
             return;
         };
         if call.is_none() {
@@ -453,9 +590,10 @@ impl PaintTarget for GlassScene {
 }
 
 /// Paints `tree` into a Vello scene with its glass, from its display items. `seen` remembers
-/// whether the last frame had glass. Without, each item is encoded as it is made; with (or when
-/// glass turns up unannounced, painting the frame again), the frame is recorded once, its glass
-/// found in the list and the scene encoded from it.
+/// whether the last frame had glass. Without, each item is encoded as it is made, and subtrees
+/// that did not change, or only moved, add what the last such frame encoded (`SceneCache`);
+/// with (or when glass turns up unannounced, painting the frame again), the frame is recorded
+/// once, its glass found in the list and the scene encoded from it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn paint_scene(
     tree: &mut crate::tree::Tree,
@@ -468,11 +606,15 @@ pub(crate) fn paint_scene(
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| std::env::var_os("TARVE_GLASS").is_some_and(|v| v == "0"));
     if !*seen || off {
-        let mut target = GlassScene::new(None);
+        let cache = std::mem::take(&mut tree.scene_cache).valid_for(tree.paints);
+        let mut target = GlassScene::retained(cache, scale);
         tree.paint(scale, &mut stream(&mut target));
         if target.calls == 0 || off {
             *seen = target.calls > 0;
-            return target.finish();
+            let (scene, mut cache) = target.finish_retained();
+            cache.painted = Some(tree.paints);
+            tree.scene_cache = cache;
+            return (scene, None);
         }
     }
     let mut recorder = ItemList::recorder();
@@ -484,4 +626,13 @@ pub(crate) fn paint_scene(
     let mut target = GlassScene::new(super::plan(&probe.calls, size, super::gpu_scale(scale)));
     list.replay_into(&mut target);
     target.finish()
+}
+
+/// A frame without glass painted with nothing retained, each item encoded as it is made (the
+/// reference benchmarks measure retained painting against).
+#[cfg(test)]
+pub(crate) fn paint_scene_unretained(tree: &mut crate::tree::Tree, scale: f64) -> Scene {
+    let mut target = GlassScene::new(None);
+    tree.paint(scale, &mut crate::paint::display_list::stream(&mut target));
+    target.finish().0
 }

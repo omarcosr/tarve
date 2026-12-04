@@ -1,5 +1,5 @@
 import type { NativeNodeSet } from "../protocol";
-import { OP, WIRE, type WireWriter } from "../bridge/wire";
+import { WIRE, type NodeSetPart, type WireWriter } from "../bridge/wire";
 
 /**
  * The `setNodes` command a signal flush sends: per set the node's id and its new style
@@ -10,95 +10,77 @@ import { OP, WIRE, type WireWriter } from "../bridge/wire";
  */
 export class NodeSetsCommand {
   readonly type = "setNodes" as const;
-  readonly #ids: string[] = [];
-  readonly #styles: (Record<string, unknown> | undefined)[] = [];
-  /** `addValue`'s key and value, kept apart until `nodes` is read. */
-  readonly #keys: (string | undefined)[] = [];
-  readonly #values: unknown[] = [];
-  readonly #texts: (string | undefined)[] = [];
+  /**
+   * Per set the node's id, `addValue`'s key (undefined for an `add`, whose style and text are
+   * its value) and the value. A signal flush appends to them in place: a call per set is a fifth
+   * of the flush in QuickJS. Not enumerable, so the command reads as a plain one.
+   */
+  declare readonly ids: string[];
+  declare readonly keys: (string | undefined)[];
+  declare readonly values: unknown[];
+  /** Runs of sets of one node (the wire's records), counted as sets are added. */
+  declare records: number;
 
   get length(): number {
-    return this.#ids.length;
+    return this.ids.length;
   }
 
   /** One node's style values and text. */
   add(id: string, style: Record<string, unknown> | undefined, text: string | undefined): void {
-    this.#ids.push(id);
-    this.#styles.push(style);
-    this.#keys.push(undefined);
-    this.#values.push(undefined);
-    this.#texts.push(text);
+    this.#append(id, undefined, { style, text } satisfies NodeSetPart);
   }
 
   /** One style value of a node, the common signal update, without a style object. */
   addValue(id: string, key: string, value: unknown): void {
-    this.#ids.push(id);
-    this.#styles.push(undefined);
-    this.#keys.push(key);
-    this.#values.push(value);
-    this.#texts.push(undefined);
+    this.#append(id, key, value);
+  }
+
+  #append(id: string, key: string | undefined, value: unknown): void {
+    const ids = this.ids, at = ids.length;
+    if (at === 0 || ids[at - 1] !== id) this.records++;
+    ids[at] = id;
+    this.keys[at] = key;
+    this.values[at] = value;
   }
 
   /** Own and enumerable (read like a plain command's), built when read. */
   declare readonly nodes: NativeNodeSet[];
 
+  /** One getter for every command: a closure over each one would form a cycle reference counting
+   * cannot free, and QuickJS would keep every frame's lists until a full collection. */
+  static readonly #nodes: PropertyDescriptor = {
+    enumerable: true,
+    get(this: NodeSetsCommand) {
+      return this.#buildNodes();
+    },
+  };
+
   constructor() {
-    Object.defineProperty(this, "nodes", { enumerable: true, get: () => this.#buildNodes() });
+    Object.defineProperty(this, "nodes", NodeSetsCommand.#nodes);
+    Object.defineProperties(this, {
+      ids: { value: [] },
+      keys: { value: [] },
+      values: { value: [] },
+      records: { value: 0, writable: true },
+    });
   }
 
   #buildNodes(): NativeNodeSet[] {
-    return this.#ids.map((id, index) => {
+    return this.ids.map((id, index) => {
       const set: NativeNodeSet = { id };
-      const key = this.#keys[index];
-      const style = this.#styles[index] ?? (key === undefined ? undefined : { [key]: this.#values[index] });
-      const text = this.#texts[index];
+      const key = this.keys[index];
+      const part = key === undefined ? this.values[index] as NodeSetPart : undefined;
+      const style = part ? part.style : { [key!]: this.values[index] };
+      const text = part?.text;
       if (style) set.style = style as NativeNodeSet["style"];
       if (text !== undefined) set.text = text;
       return set;
     });
   }
 
-  /**
-   * Writes the command as a `setNodes` op: one record per run of sets of one node (a signal
-   * that moves several style keys of a node is one record), its keys in order (a repeated key's
-   * later value wins) and its last text.
-   */
+  /** Writes the command as a `setNodes` op (`WireWriter.setNodes`). */
   [WIRE](out: WireWriter): void {
-    const ids = this.#ids, keys = this.#keys, values = this.#values, styles = this.#styles, texts = this.#texts;
-    const start = out.beginOp(OP.SET_NODES);
-    let records = 0;
-    for (let index = 0; index < ids.length; index++) if (index === 0 || ids[index] !== ids[index - 1]) records++;
-    out.varint(records);
-    for (let first = 0; first < ids.length;) {
-      const id = ids[first]!;
-      let end = first + 1;
-      while (end < ids.length && ids[end] === id) end++;
-      let entries = 0;
-      let text: string | undefined;
-      for (let index = first; index < end; index++) {
-        if (keys[index] !== undefined) entries++;
-        else if (styles[index]) for (const _ in styles[index]) entries++;
-        if (texts[index] !== undefined) text = texts[index];
-      }
-      const styled = entries > 0 || styles.slice(first, end).some(Boolean);
-      out.str(id, false);
-      out.u8((styled ? 1 : 0) | (text !== undefined ? 2 : 0));
-      if (styled) {
-        out.varint(entries);
-        for (let index = first; index < end; index++) {
-          const key = keys[index];
-          if (key !== undefined) {
-            out.styleEntry(key, values[index]);
-            continue;
-          }
-          const style = styles[index];
-          if (style) for (const name in style) out.styleEntry(name, style[name]);
-        }
-      }
-      if (text !== undefined) out.str(text, false);
-      first = end;
-    }
-    out.endOp(start);
+    out.setNodes(this.ids, this.keys, this.values, this.records);
   }
 
   toJSON(): { type: "setNodes"; nodes: NativeNodeSet[] } {

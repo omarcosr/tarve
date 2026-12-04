@@ -12,7 +12,8 @@ use fetch::{IN_FLIGHT, deliver_fetches, start_fetch};
 use rquickjs::prelude::Opt;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    Context, Ctx, Exception, Function, Module, Object, Persistent, Runtime, TypedArray, Value,
+    Array, Context, Ctx, Exception, Function, Module, Object, Persistent, Runtime, TypedArray,
+    Value,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -106,10 +107,10 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
     let mut seen = 0_u64;
     let mut module_settled = false;
     let mut closed_at: Option<Instant> = None;
-    let tick = |context: &Context| {
+    let tick = |context: &Context, run_due: bool| {
         context.with(|ctx| {
             let tick = ctx.globals().get::<_, Function>("__tarveTick").ok()?;
-            match tick.call::<_, f64>(()) {
+            match tick.call::<_, f64>((run_due,)) {
                 Ok(ms) if ms >= 0.0 => Some(ms),
                 Ok(_) => None,
                 Err(error) => {
@@ -123,12 +124,13 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
         run_jobs(&runtime);
         deliver_fetches(&context);
         run_jobs(&runtime);
-        let mut next = tick(&context);
-        // Timers ran jobs (an `await` resuming); a timer one of them set is due later and
-        // must be in the wait below, or the loop sleeps until the next native event.
+        let mut next = tick(&context, true);
+        // Timers ran jobs (an `await` resuming); a timer one of them set must be in the wait
+        // below, or the loop sleeps until the next native event. Due timers run on the next
+        // pass, after native events: rerunning them here starves events under load.
         while runtime.is_job_pending() {
             run_jobs(&runtime);
-            next = tick(&context);
+            next = tick(&context, false);
         }
         if !module_settled {
             module_settled = context.with(|ctx| {
@@ -285,6 +287,27 @@ fn install<'js>(
             unsafe { crate::bridge::tarve_send(bytes.as_ptr(), bytes.len() as u32) }
         })?,
     )?;
+    {
+        let encoder = RefCell::new(crate::qjs_sets::SetsEncoder::default());
+        host.set(
+            "sendSets",
+            Function::new(
+                ctx.clone(),
+                move |ids: Array<'js>,
+                      keys: Array<'js>,
+                      values: Array<'js>|
+                      -> rquickjs::Result<i32> {
+                    crate::qjs_sets::send_sets(
+                        &encoder,
+                        &ids,
+                        &keys,
+                        &values,
+                        crate::bridge::send_sets_frame,
+                    )
+                },
+            )?,
+        )?;
+    }
     {
         let state = state.clone();
         let buffer = RefCell::new(vec![0_u8; 64 * 1024]);

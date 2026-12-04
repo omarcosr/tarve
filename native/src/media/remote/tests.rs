@@ -75,7 +75,7 @@ fn a_seek_drops_the_run_under_way_for_the_new_position() {
     std::thread::sleep(Duration::from_millis(300));
     stream.seeking();
     let started = Instant::now();
-    assert_eq!(byte_at(&mut Reader::new(stream.clone()), 30).unwrap(), 30);
+    assert_eq!(byte_at(&mut Reader::new(stream), 30).unwrap(), 30);
     assert!(
         started.elapsed() < Duration::from_millis(2500),
         "the seek waited {:?} for the run before it",
@@ -110,7 +110,7 @@ fn a_newer_seek_cuts_a_read_waiting_for_the_old_target() {
         "the retired reader stays retired"
     );
     let started = Instant::now();
-    assert_eq!(byte_at(&mut Reader::new(stream.clone()), 25).unwrap(), 25);
+    assert_eq!(byte_at(&mut Reader::new(stream), 25).unwrap(), 25);
     assert!(
         started.elapsed() < Duration::from_millis(2500),
         "the new target waited {:?}",

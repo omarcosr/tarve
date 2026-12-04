@@ -138,10 +138,22 @@ export function writeSync(_fd: number, _buffer: Uint8Array, _offset?: number, _l
   return noDescriptors("writeSync");
 }
 
+export function openSync(_path: string, _flags?: string): number {
+  return noDescriptors("openSync");
+}
+
+export function closeSync(_fd: number): void {
+  noDescriptors("closeSync");
+}
+
+export function fsyncSync(_fd: number): void {
+  noDescriptors("fsyncSync");
+}
+
 export const constants = { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 };
 
 export default {
-  accessSync, appendFileSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
-  readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync,
-  writeSync,
+  accessSync, appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync,
+  mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync,
+  unlinkSync, writeFileSync, writeSync,
 };

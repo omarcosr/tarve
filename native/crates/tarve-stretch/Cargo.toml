@@ -5,3 +5,6 @@ description = "Pitch-preserving playback rate (WSOLA) for <audio> and <video>"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lints]
+workspace = true

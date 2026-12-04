@@ -879,6 +879,10 @@ pub(crate) fn info(id: u64) -> Result<String, String> {
 }
 
 /// JavaScript's answer to the waiting message `sequence`; false when it is no longer waited for.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the waiter is notified under the lock it waits with"
+)]
 pub(crate) fn reply(id: u64, sequence: u64, value: i64) -> bool {
     let Some(shared) = windows()
         .lock()

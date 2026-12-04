@@ -93,6 +93,7 @@ impl ClearType {
         if self.active && self.pipeline.is_none() {
             match Pipeline::new(device) {
                 Ok(pipeline) => self.pipeline = Some(pipeline),
+                #[expect(clippy::print_stderr, reason = "fallback notice to the app's console")]
                 Err(error) => {
                     eprintln!("Tarve: ClearType text unavailable, using grayscale: {error}");
                     self.unavailable = true;

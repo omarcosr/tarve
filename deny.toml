@@ -1,0 +1,46 @@
+# cargo deny --manifest-path native/Cargo.toml check --config deny.toml licenses bans sources
+# (ci.yml, audit job). Advisories stay with cargo audit in the same job.
+[graph]
+# Every target a native library ships for: desktop, Android, macOS and the WebAssembly runtime.
+targets = [
+  "x86_64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "aarch64-linux-android",
+  "x86_64-linux-android",
+  "wasm32-unknown-unknown",
+]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  # webpki-roots (ureq's root certificates): data licence, permissive
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  # finl_unicode (comrak): Unicode data tables
+  "Unicode-DFS-2016",
+  "Unlicense",
+  "Zlib",
+]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Workspace crates and the vendored patches are path dependencies without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

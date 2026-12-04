@@ -167,6 +167,148 @@ impl Tree {
         }
     }
 
+    /// When the only layout changes are nodes moved by their insets alone (`inset_only`), places
+    /// each where its container's layout would (`TaffyTree::move_absolute`: an absolute box in a
+    /// flex container that clips it) and lays out nothing else, the frame of an animation of
+    /// absolutely positioned boxes. False, having placed nothing for good, when anything else
+    /// needs layout or a node is not such a case: the full layout follows.
+    pub(super) fn move_placed_nodes(&mut self) -> Result<bool, String> {
+        if !self.deferred_texts.is_empty() {
+            return Ok(false);
+        }
+        // Per moved node its id, layout node, insets and parent (an index in `parents`).
+        let mut moved: Vec<(String, NodeId, Rect<LengthPercentageAuto>, usize)> = Vec::new();
+        let mut parents: Vec<String> = Vec::new();
+        for (id, entry) in &self.entries {
+            if entry.structure_dirty || entry.measure_dirty || entry.layout_id.is_none() {
+                return Ok(false);
+            }
+            if !entry.layout_dirty {
+                continue;
+            }
+            let (Some(layout_id), Some(parent)) = (entry.layout_id, entry.parent.as_deref()) else {
+                return Ok(false);
+            };
+            if !entry.inset_only
+                || !entry.motions.is_empty()
+                || entry.node.kind == "titlebar"
+                || entry.node.portal
+            {
+                return Ok(false);
+            }
+            // A clipping parent: nothing outside it bounds or scrolls by where its children are.
+            if parents.last().map(String::as_str) != Some(parent) {
+                let parent_node = &self.entries[parent].node;
+                if !clips_overflow(parent_node) || parent_node.virtual_list.is_some() {
+                    return Ok(false);
+                }
+                parents.push(parent.to_string());
+            }
+            // A `size` event carries the position, and a virtual list measures its rows in a full layout.
+            if entry.node.report_size || entry.node.virtual_list.is_some() {
+                return Ok(false);
+            }
+            // A portal inside paints at the top level, out of the moved box's paint.
+            let mut stack: Vec<&str> = entry.children.iter().map(String::as_str).collect();
+            while let Some(current) = stack.pop() {
+                let inside = &self.entries[current];
+                if inside.node.report_size
+                    || inside.node.virtual_list.is_some()
+                    || inside.node.portal
+                {
+                    return Ok(false);
+                }
+                stack.extend(inside.children.iter().map(String::as_str));
+            }
+            // One walk over the style for the four (a search each costs more).
+            let mut sides = [&Value::Null; 4];
+            if let Some(style) = entry.node.style.as_object() {
+                for (key, value) in style {
+                    match key.as_str() {
+                        "top" => sides[0] = value,
+                        "right" => sides[1] = value,
+                        "bottom" => sides[2] = value,
+                        "left" => sides[3] = value,
+                        _ => {}
+                    }
+                }
+            }
+            let inset = Rect {
+                top: limit(sides[0]),
+                right: limit(sides[1]),
+                bottom: limit(sides[2]),
+                left: limit(sides[3]),
+            };
+            moved.push((id.clone(), layout_id, inset, parents.len() - 1));
+        }
+        if moved.is_empty() {
+            return Ok(false);
+        }
+        for (_, layout_id, inset, _) in &moved {
+            if !self.layout.move_absolute(*layout_id, *inset) {
+                return Ok(false);
+            }
+        }
+        let mut origins: Vec<Option<(f64, f64)>> = vec![None; parents.len()];
+        let mut parent_moved = vec![false; parents.len()];
+        let mut before: Vec<(String, BoxRect)> = Vec::new();
+        for (id, _, _, parent) in moved {
+            let origin = match origins[parent] {
+                Some(origin) => origin,
+                None => {
+                    let origin = self.absolute_origin(Some(&parents[parent]))?;
+                    origins[parent] = Some(origin);
+                    origin
+                }
+            };
+            let entry = &self.entries[&id];
+            let was = entry.rect;
+            before.clear();
+            let mut stack: Vec<&str> = entry.children.iter().map(String::as_str).collect();
+            while let Some(current) = stack.pop() {
+                let inside = &self.entries[current];
+                before.push((current.to_string(), inside.rect));
+                stack.extend(inside.children.iter().map(String::as_str));
+            }
+            self.positions(&id, origin)?;
+            // Rounded from where each lands, a box inside can shift a pixel against its parent.
+            let now = self.entries[&id].rect;
+            let by = now.origin() - was.origin();
+            let rigid = now.size() == was.size()
+                && before.iter().all(|(inside, rect)| {
+                    let rect = *rect + by;
+                    self.entries[inside].rect == rect
+                });
+            // A box holding nothing paints by its own rect alone: of another size, it is no
+            // longer found under its paint key, and paints again without counting as changed.
+            if !rigid && !before.is_empty() {
+                self.mark_paint_changed(&id);
+            } else if now != was {
+                self.paint_moved.push(id);
+                if !std::mem::replace(&mut parent_moved[parent], true) {
+                    self.paint_moved_parents.push(parents[parent].clone());
+                }
+            }
+        }
+        // Frames laid out and never painted (a parked window) keep no list of all their moves:
+        // the next paint paints everything.
+        if self.paint_moved.len() > self.entries.len() {
+            self.paint_moved.clear();
+            self.paint_moved_parents.clear();
+            self.paint_changed.clear();
+            self.paint_changed_most = true;
+        }
+        // Every entry that needed layout is one of them.
+        for entry in self.entries.values_mut() {
+            entry.layout_dirty = false;
+            entry.inset_only = false;
+        }
+        self.ensure_focused_textarea_caret_visible();
+        self.resolve_highlights();
+        self.highlight_dirty = false;
+        Ok(true)
+    }
+
     /// Lays out again only inside the layout boundaries that hold every change (see
     /// `layout_boundary`), when there are such. False when the tree needs a full layout.
     pub(super) fn compute_within_boundaries(&mut self) -> Result<bool, String> {

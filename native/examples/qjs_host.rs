@@ -2,6 +2,11 @@
 //! instead of Bun/Node/txiki. MODE=native starts the window from a saved document
 //! with no JS at all (the floor); MODE=qjs evaluates the app bundle and starts the
 //! window from what it renders. Prints the process memory after it settles.
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command-line prototype: its console output is the interface"
+)]
 use std::time::{Duration, Instant};
 
 /// The runtime is loaded like Bun/Node/txiki load it: the release DLL, by path (TARVE_NATIVE).
@@ -85,6 +90,55 @@ fn private_mb() -> (f64, f64) {
     (c.pagefile as f64 / 1048576.0, c.ws as f64 / 1048576.0)
 }
 
+/// What a bench reads besides the app: the cost of a flush's sets as the Android host sends them,
+/// and the engine's collections.
+fn install_probes<'js>(ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<()> {
+    use rquickjs::{Array, Ctx, Function, qjs};
+    let globals = ctx.globals();
+    // `tarve_send_sets`'s encoding: the frame's length, or -1 when the sets are left to the JS
+    // encoder. The window's thread, which reads the frame, is not timed.
+    let encoder = std::cell::RefCell::new(tarve_native::qjs_sets::SetsEncoder::default());
+    globals.set(
+        "__tarveEncodeSets",
+        Function::new(
+            ctx.clone(),
+            move |ids: Array<'js>, keys: Array<'js>, values: Array<'js>| {
+                let frame = encoder.borrow_mut().encode(&ids, &keys, &values)?;
+                Ok::<_, rquickjs::Error>(frame.map_or(-1, |frame| frame.len() as i32))
+            },
+        )?,
+    )?;
+    let runtime = |ctx: &Ctx<'js>| unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    // The GC threshold: it changes when a collection runs (to 1.5x the heap then).
+    globals.set(
+        "__gcThreshold",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            // SAFETY: the live runtime of this context.
+            unsafe { qjs::JS_GetGCThreshold(runtime(&ctx)) as f64 }
+        })?,
+    )?;
+    // [heap bytes, objects] (walks the whole heap).
+    globals.set(
+        "__heap",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            // SAFETY: the live runtime of this context; the struct is plain data.
+            unsafe {
+                let mut usage = std::mem::zeroed::<qjs::JSMemoryUsage>();
+                qjs::JS_ComputeMemoryUsage(runtime(&ctx), &mut usage);
+                vec![usage.malloc_size as f64, usage.obj_count as f64]
+            }
+        })?,
+    )?;
+    globals.set(
+        "__runGc",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            // SAFETY: the live runtime of this context, outside any collection.
+            unsafe { qjs::JS_RunGC(runtime(&ctx)) }
+        })?,
+    )?;
+    Ok(())
+}
+
 fn main() {
     let mode = std::env::var("MODE").unwrap_or_else(|_| "qjs".into());
     let scene = std::env::var("SCENE").unwrap_or_else(|_| "empty".into());
@@ -106,10 +160,18 @@ fn main() {
         let bytecode = bundle_path.ends_with(".qbc");
         let compile = std::env::var("COMPILE").ok();
         let runtime = Runtime::new().unwrap();
+        if let Some(threshold) = std::env::var("GC_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse::<isize>().ok())
+        {
+            // -1: no automatic collection.
+            runtime.set_gc_threshold(threshold as usize);
+        }
         let context = Context::full(&runtime).unwrap();
         let dump = std::env::var("DUMP").ok();
         context.with(|ctx| {
             let globals = ctx.globals();
+            install_probes(&ctx).unwrap();
             globals.set("__scene", scene.clone()).unwrap();
             globals
                 .set("__busy", std::env::var_os("BUSY").is_some())

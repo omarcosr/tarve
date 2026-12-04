@@ -107,7 +107,7 @@ fn open<'js>(
     }
     let opened = Object::new(ctx.clone())?;
     opened.set("symbols", symbols)?;
-    let owner = library.clone();
+    let owner = library;
     opened.set("close", Function::new(ctx.clone(), move || owner.close())?)?;
     Ok(opened)
 }

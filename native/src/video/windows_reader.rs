@@ -123,6 +123,7 @@ impl Feed {
                 let mut samples = self.sound.samples.lock().unwrap_or_else(|p| p.into_inner());
                 let take = samples.len().min(FEED_CHUNK);
                 self.chunk.extend(samples.drain(..take));
+                drop(samples);
                 if self.chunk.is_empty() {
                     return 0.0;
                 }
@@ -394,7 +395,8 @@ impl ReaderPlayer {
 
     /// The served file's name (after redirects) for a remote source, else the path's.
     pub(super) fn filename(&self) -> String {
-        match self.shared.lock().remote.clone() {
+        let remote = self.shared.lock().remote.clone();
+        match remote {
             Some(stream) => stream.filename(),
             None => self
                 .src

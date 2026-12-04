@@ -2,6 +2,7 @@
 //! by name after every frame, to see where the GPU renderer's memory goes.
 use vello::wgpu;
 
+#[expect(clippy::print_stderr, reason = "TARVE_GPU_REPORT reports to stderr")]
 pub(super) fn log(device: &wgpu::Device) {
     static REPORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*REPORT.get_or_init(|| std::env::var_os("TARVE_GPU_REPORT").is_some()) {

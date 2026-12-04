@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(gunzip(&named).unwrap(), b"named");
         let packed = gzip(b"hello hello hello", 6);
         assert_eq!(gunzip(&packed[..packed.len() - 3]).unwrap_err(), END);
-        let mut corrupt = packed.clone();
+        let mut corrupt = packed;
         let at = corrupt.len() - 8;
         corrupt[at] ^= 1;
         assert_eq!(gunzip(&corrupt).unwrap_err(), "incorrect data check");

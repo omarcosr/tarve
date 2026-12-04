@@ -418,11 +418,20 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     queueMicrotask(() => { if (queued) renderQueued(); });
   }
 
-  /** A node a signal sets: its id, the binding, and the binding's resolved style key. */
-  type BoundTarget = { id: string; binding: NodeBinding };
+  /** A node a signal sets: its id and the binding. `nodes`/`node` and `shadows`/`shadow`: the
+   * node found in that node map last (a flush looks it up again only once the map changed). */
+  type BoundTarget = {
+    id: string;
+    binding: NodeBinding;
+    nodes?: Map<string, NativeNode>;
+    node?: NativeNode;
+    shadows?: Map<string, NativeNode>;
+    shadow?: NativeNode;
+  };
   /** Signals the committed tree binds, with the node (or nodes) each one sets. `queued`: the
-   * signal changed since the last flush (in `changedSignals` once). */
-  type BoundEntry = { targets: BoundTarget[]; queued: boolean };
+   * signal changed since the last flush (in `changedSignals` once). `listener`: what the signal
+   * calls, bound to this entry. */
+  type BoundEntry = { targets: BoundTarget[]; queued: boolean; listener: () => void };
   const boundSignals = new Map<Signal<unknown>, BoundEntry>();
   let changedSignals: BoundEntry[] = [];
   const scratchStyle = new Map<string, unknown>();
@@ -439,26 +448,29 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         }
       }
     }
-    for (const signal of boundSignals.keys()) {
-      if (!next.has(signal)) { signal.unsubscribe(onSignal); boundSignals.delete(signal); }
+    for (const [signal, entry] of boundSignals) {
+      if (!next.has(signal)) { signal.unsubscribe(entry.listener); boundSignals.delete(signal); }
     }
     for (const [signal, targets] of next) {
       const entry = boundSignals.get(signal);
       if (entry) entry.targets = targets;
       else {
-        signal.subscribe(onSignal);
-        boundSignals.set(signal, { targets, queued: false });
+        const created: BoundEntry = {
+          targets,
+          queued: false,
+          listener: () => {
+            if (created.queued) return;
+            created.queued = true;
+            changedSignals[changedSignals.length] = created;
+            if (signalFlushQueued) return;
+            signalFlushQueued = true;
+            queueMicrotask(flushSignals);
+          },
+        };
+        signal.subscribe(created.listener);
+        boundSignals.set(signal, created);
       }
     }
-  }
-  function onSignal(signal: Signal<unknown>): void {
-    const entry = boundSignals.get(signal);
-    if (!entry || entry.queued) return;
-    entry.queued = true;
-    changedSignals.push(entry);
-    if (signalFlushQueued) return;
-    signalFlushQueued = true;
-    queueMicrotask(flushSignals);
   }
   /**
    * Sends what changed signals show: only the bound fields of their nodes (`setNodes`), with
@@ -474,16 +486,26 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     for (const entry of changed) entry.queued = false;
     if (ended || closing || !committed) return;
     const command = new NodeSetsCommand();
+    const setIds = command.ids, setKeys = command.keys, setValues = command.values;
     /** Nodes whose control a signal set: sent as a patch (`setNodes` carries style and text). */
     let patched: NativeNode[] | undefined;
     const nodes = committed.nodes, shadows = observed?.nodes;
     for (const entry of changed) {
       const targets = entry.targets;
       for (let index = 0; index < targets.length; index++) {
-        const { id, binding } = targets[index]!;
-        const node = nodes.get(id);
+        const target = targets[index]!;
+        const { id, binding } = target;
+        if (target.nodes !== nodes) {
+          target.nodes = nodes;
+          target.node = nodes.get(id);
+        }
+        const node = target.node;
         if (!node) continue;
-        const shadow = shadows?.get(id);
+        if (target.shadows !== shadows) {
+          target.shadows = shadows;
+          target.shadow = shadows?.get(id);
+        }
+        const shadow = target.shadow;
         const ownShadow = shadow && shadow !== node ? shadow : undefined;
         if (binding.control) {
           if (!node.control) continue;
@@ -511,7 +533,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
           const resolved = typeof value === "string" ? resolveStyleString(key, value, binding.style.theme) : value;
           (node.style as Record<string, unknown>)[key] = resolved;
           if (ownShadow) (ownShadow.style as Record<string, unknown>)[key] = resolved;
-          command.addValue(id, key, resolved);
+          // `command.addValue`, in place (`NodeSetsCommand.ids`).
+          const at = setIds.length;
+          if (at === 0 || setIds[at - 1] !== id) command.records++;
+          setIds[at] = id;
+          setKeys[at] = key;
+          setValues[at] = resolved;
           continue;
         }
         scratchStyle.clear();
@@ -659,8 +686,38 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let windowHandle: string | undefined;
   const screensListeners = new Set<(screens: ScreenInfo[]) => void>();
 
+  /** `requestAnimationFrame` callbacks for the next `frame` event, by handle. */
+  let frameCallbacks = new Map<number, (time: number) => void>();
+  /** The callbacks of the frame running now: a cancel during it still stops the later ones. */
+  let runningFrameCallbacks: Map<number, (time: number) => void> | undefined;
+  let lastFrameHandle = 0;
+  /** What native was last told (`frameCallbacks`): it emits `frame` every frame while true. */
+  let frameCallbacksSent = false;
+
+  function syncFrameCallbacks(): void {
+    const wanted = frameCallbacks.size > 0 && !ended;
+    if (wanted === frameCallbacksSent) return;
+    frameCallbacksSent = wanted;
+    sendInternal({ type: "frameCallbacks", enabled: wanted }, { source: "bridge", event: "frameCallbacks" });
+  }
+
+  function runFrameCallbacks(): void {
+    if (!frameCallbacks.size) return;
+    const due = frameCallbacks;
+    frameCallbacks = new Map();
+    runningFrameCallbacks = due;
+    const time = performance.now();
+    for (const [handle, callback] of due) {
+      if (!due.delete(handle)) continue;
+      try { callback(time); } catch (error) { reportError(error, { source: "listener", event: "frame" }); }
+    }
+    runningFrameCallbacks = undefined;
+    syncFrameCallbacks();
+  }
+
   function dispatchNativeEvent(event: NativeEvent): void {
     (globalThis as Record<symbol, unknown>)[ACTIVE_APP_KEY] = app;
+    if (event.type === "frame") runFrameCallbacks();
     if (event.type === "ready") {
       if (event.handle) windowHandle = event.handle;
       settleReadySuccess();
@@ -1220,6 +1277,18 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     setMaxFps(fps: number | null): void {
       if (fps !== null && !(Number.isFinite(fps) && fps > 0)) throw new RangeError("setMaxFps expects a positive number or null");
       if (!ended) sendPublic({ type: "frameRate", maxFps: fps });
+    },
+    requestAnimationFrame(callback: (time: number) => void): number {
+      if (typeof callback !== "function") throw new TypeError("requestAnimationFrame expects a function");
+      const handle = ++lastFrameHandle;
+      if (ended) return handle;
+      frameCallbacks.set(handle, callback);
+      if (!runningFrameCallbacks) syncFrameCallbacks();
+      return handle;
+    },
+    cancelAnimationFrame(handle: number): void {
+      runningFrameCallbacks?.delete(handle);
+      if (frameCallbacks.delete(handle) && !runningFrameCallbacks) syncFrameCallbacks();
     },
   };
 

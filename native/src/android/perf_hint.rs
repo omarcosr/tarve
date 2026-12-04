@@ -92,6 +92,10 @@ fn open(target_nanos: i64) -> Option<Session> {
 }
 
 /// A frame's work took `nanos` against a budget of `target_nanos` (one vsync).
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "false positive: `session` borrows the guard, so the hint calls run under the lock"
+)]
 pub(crate) fn frame_done(nanos: i64, target_nanos: i64) {
     let mut state = SESSION.lock().unwrap_or_else(|p| p.into_inner());
     let session = state.get_or_insert_with(|| open(target_nanos));

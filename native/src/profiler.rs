@@ -146,6 +146,7 @@ impl Sampler {
 
     /// Stops sampling and prints the hottest functions, self (innermost inlined frame of
     /// the sampled instruction) and total (any frame of the stack, inlined ones included).
+    #[expect(clippy::print_stderr, reason = "the profile report goes to stderr")]
     pub fn report(mut self, top: usize) {
         self.stop.store(true, Ordering::Relaxed);
         let stacks = self.handle.take().unwrap().join().unwrap();

@@ -57,10 +57,15 @@ pub(crate) fn open_queue(path: &CStr) -> Option<u32> {
             worker: None,
         },
     );
+    drop(queues);
     Some(id)
 }
 
 /// The address of `name` in the library of `queue`, or None.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the lock keeps the queue's library loaded while its symbol is looked up"
+)]
 pub(crate) fn queue_symbol(queue: u32, name: &CStr) -> Option<usize> {
     let queues = queues().lock().unwrap_or_else(|p| p.into_inner());
     let library = &queues.get(&queue)?.library;
@@ -70,6 +75,11 @@ pub(crate) fn queue_symbol(queue: u32, name: &CStr) -> Option<usize> {
 }
 
 /// Runs `job` on the worker thread of `queue`, after the jobs queued before it (started on first use).
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`entry` borrows the guard: the worker is started and the job sent under the lock, \
+              so jobs keep their order"
+)]
 pub(crate) fn run_queued(queue: u32, job: Job) -> Result<(), QueueError> {
     let mut queues = queues().lock().unwrap_or_else(|p| p.into_inner());
     let entry = queues.get_mut(&queue).ok_or(QueueError::Closed)?;

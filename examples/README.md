@@ -27,6 +27,7 @@ bun run rich-content
 bun run diff
 bun run studio
 bun run performance
+bun run bounce
 ```
 
 The examples cover:
@@ -41,6 +42,7 @@ The examples cover:
 - `rich-content`: GFM Markdown, syntax-highlighted TypeScript, native code line numbers, and generated diffs.
 - `studio`: the Tarve Studio app from the launch film. A searchable, sortable `DataGrid`, an **Actions** `DropdownMenu` (open a source file into the `Code` tab, a **Build executable…** `Dialog` that compiles the example with `tarve/build`, a runtime dark/light theme switch), a `Sidebar`, a `Resizable` inspector with `Switch`, `Slider` and `Progress`, and `Tabs` holding `Code`, `Markdown` and `Diff`.
 - `performance`: the performance sequence from the launch film. A 100,000-row `VirtualList` whose **Fly to row** button animates the controlled offset to any row, and a card grid that reflows live as you resize the window.
+- `bounce`: a stress test. Coloured balls bounce around the window, each one a retained view whose position JS recomputes every frame (`app.requestAnimationFrame`, so up to the display's refresh rate: 120 Hz on such phones) and sets through `left`/`top` signals (no render, compile or diff); **−100 / −10 / +10 / +100** change the count while the meter shows the presented frame rate and the updates JS delivers per second (`js N/s`), so you can push the count until either drops. Each reading also goes to the console (`adb logcat -s tarve` on Android), with the median milliseconds of the native frame phases (`apply`, `layout`, `paint`, `present`, from `app.stats()`). `bun bounce/bounce.tsx 1000` starts with 1,000 balls.
 - `glass`: Liquid Glass as in iOS 26. `<Glass>` tab bar, toolbar, search field and settings sheet over a scrolling wallpaper, the `regular`/`clear`/`tinted` variants, dark appearance, and `<TitleBar glass>` as a full bar or a capsule. Windows (D3D11) only; other renderers paint the tints.
 - `liquid`: glass that flows. `<Glass merge>` drops fall onto a dock and fuse with it, a lens and an orbiting bead bend the wallpaper, and the pointer carries a drop of its own. Windows (D3D11) only. After the Liquid Glass study by [@v1vendi](https://x.com/v1vendi/status/2109652346481312087).
 - `tailwind`: Tailwind utility classes on native views. `className` on `div`/`span`/`p`/headings and `tw("…")` on components, the full colour palette with `/opacity` modifiers, theme tokens (`bg-primary`, `text-muted-foreground`), `hover:`/`active:`/`dark:` variants with a runtime theme switch, gradients (`bg-gradient-to-r from-… via-… to-…`), per-corner radii (`rounded-t-lg`), `gap-x`/`gap-y`, `justify-around`/`justify-evenly`, shadows, rings and typography. No CSS or DOM: classes compile to native styles at the JSX call site.

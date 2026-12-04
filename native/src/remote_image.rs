@@ -1,10 +1,12 @@
-//! `<Image src="https://…">`: fetched and decoded on worker threads once the
-//! image is painted, then handed back to the UI thread as a `Command`.
+//! `<Image src="https://…">`: fetched and decoded on worker threads, at the size drawn, once a
+//! paint draws the image; the UI thread hears of results through `Command::ImagesReady`.
+use crate::image_loader::Loader;
 use crate::protocol::Command;
-use std::collections::VecDeque;
+use crate::tree::{DecodeTarget, DecodedImage, RemoteJob};
 use std::io::Read;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "net")]
+use std::{sync::OnceLock, time::Duration};
 
 /// Concurrent downloads, as many as a browser opens per host.
 const WORKERS: usize = 6;
@@ -160,6 +162,54 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The fetchers, fed the tree's wanted list (see `Tree::want_painted_remote_images`): a URL
+/// scrolled away before its turn is not fetched.
+pub(crate) struct RemoteImages {
+    loader: Loader<RemoteJob, DecodedImage>,
+}
+
+impl RemoteImages {
+    pub(crate) fn new(proxy: crate::runtime::CommandProxy) -> Self {
+        let loader = Loader::new("tarve-image", WORKERS, work);
+        let proxy = Mutex::new(proxy);
+        loader.set_notify(Arc::new(move || {
+            proxy.lock().unwrap().send(Command::ImagesReady);
+        }));
+        Self { loader }
+    }
+
+    /// The remote images wanted now, most wanted first.
+    pub(crate) fn set_wanted(&mut self, jobs: Vec<RemoteJob>) {
+        self.loader.set_wanted(jobs);
+    }
+
+    /// Shell icon frames to render, each until done.
+    pub(crate) fn push_icon_frames(&mut self, requests: Vec<String>) {
+        self.loader.push(
+            requests
+                .into_iter()
+                .map(|url| RemoteJob {
+                    url,
+                    target: DecodeTarget::FULL,
+                })
+                .collect(),
+        );
+    }
+
+    pub(crate) fn take_done(&self) -> Vec<(RemoteJob, Result<DecodedImage, String>)> {
+        self.loader.take_done()
+    }
+}
+
+fn work(job: &RemoteJob) -> Result<DecodedImage, String> {
+    // A shell icon frame sized for the screen (see `exe_icon::frame_size`).
+    #[cfg(target_os = "windows")]
+    if let Some((size, path)) = crate::exe_icon::parse_frame_request(&job.url) {
+        return crate::tree::decode_icon_frame(path, size);
+    }
+    fetch(&job.url).and_then(|bytes| crate::tree::decode_remote_sized(&bytes, job.target))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -169,91 +219,5 @@ mod tests {
         assert_eq!(super::max_age("private, max-age=60"), None);
         assert_eq!(super::max_age("no-store"), None);
         assert_eq!(super::max_age(""), None);
-    }
-}
-
-#[derive(Default)]
-struct Queue {
-    urls: VecDeque<String>,
-    closed: bool,
-}
-
-type Shared = Arc<(Mutex<Queue>, Condvar)>;
-
-pub(crate) struct RemoteImages {
-    queue: Shared,
-    workers: usize,
-    proxy: crate::runtime::CommandProxy,
-}
-
-impl RemoteImages {
-    pub(crate) fn new(proxy: crate::runtime::CommandProxy) -> Self {
-        Self {
-            queue: Arc::default(),
-            workers: 0,
-            proxy,
-        }
-    }
-
-    /// Queues URLs; worker threads start on demand, up to `WORKERS`.
-    pub(crate) fn request(&mut self, urls: Vec<String>) {
-        if urls.is_empty() {
-            return;
-        }
-        let pending = {
-            let mut queue = self.queue.0.lock().unwrap();
-            queue.urls.extend(urls);
-            queue.urls.len()
-        };
-        self.queue.1.notify_all();
-        while self.workers < WORKERS.min(pending) {
-            let queue = self.queue.clone();
-            let proxy = self.proxy.clone();
-            let spawned = std::thread::Builder::new()
-                .name("tarve-image".into())
-                .spawn(move || worker(&queue, &proxy));
-            if spawned.is_err() {
-                break;
-            }
-            self.workers += 1;
-        }
-    }
-}
-
-impl Drop for RemoteImages {
-    fn drop(&mut self) {
-        self.queue.0.lock().unwrap().closed = true;
-        self.queue.1.notify_all();
-    }
-}
-
-fn worker(queue: &Shared, proxy: &crate::runtime::CommandProxy) {
-    loop {
-        let url = {
-            let mut state = queue.0.lock().unwrap();
-            loop {
-                if state.closed {
-                    return;
-                }
-                // Newest first: what was painted last is most likely still on screen.
-                if let Some(url) = state.urls.pop_back() {
-                    break url;
-                }
-                state = queue.1.wait(state).unwrap();
-            }
-        };
-        // A panic in a decoder must not take the worker, and the URL with it, down.
-        let result = std::panic::catch_unwind(|| {
-            // A shell icon frame sized for the screen (see `exe_icon::frame_size`).
-            #[cfg(target_os = "windows")]
-            if let Some((size, path)) = crate::exe_icon::parse_frame_request(&url) {
-                return crate::tree::decode_icon_frame(path, size);
-            }
-            fetch(&url).and_then(|bytes| crate::tree::decode_remote_image(&bytes))
-        })
-        .unwrap_or_else(|_| Err("the image decoder panicked".into()));
-        if !proxy.send(Command::RemoteImage { url, result }) {
-            return;
-        }
     }
 }

@@ -394,6 +394,24 @@ thread_local! {
     static RESUMABLE: std::cell::RefCell<Vec<Resumable>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static LINES_PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Drops this thread's resumable parser states: the next highlight of a grown source starts from
+/// scratch.
+pub fn release_resumable() {
+    #[cfg(feature = "highlight")]
+    RESUMABLE.with(|sources| *sources.borrow_mut() = Vec::new());
+}
+
+/// Lines the highlighter has parsed on this thread so far; a resumed highlight adds only the
+/// lines after the checkpoint it resumed at.
+pub fn lines_parsed() -> u64 {
+    LINES_PARSED.with(std::cell::Cell::get)
+}
+
 #[cfg(feature = "highlight")]
 fn highlight(language: LanguageId, source: &str) -> Option<HighlightedDocument> {
     if source.len() > DEFAULT_MAX_SOURCE_BYTES {
@@ -443,6 +461,9 @@ fn highlight(language: LanguageId, source: &str) -> Option<HighlightedDocument> 
         checkpoints = earlier_checkpoints;
     }
     let earlier_sources = sources;
+    let resumed_lines = lines.len();
+    LINES_PARSED
+        .with(|parsed| parsed.set(parsed.get() + (source_lines.len() - resumed_lines) as u64));
     let mut total_spans: usize = lines.iter().map(Vec::len).sum();
     let (parse_state, stack) = &mut state;
     for (index, line) in source_lines.iter().enumerate().skip(lines.len()) {

@@ -54,6 +54,11 @@ pub(crate) const SPEECH: &str = "comprar pão amanhã";
 static SPEECH_SESSIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// `start`, `stop` or `cancel` (the action is already known to be one of them).
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "a session's events are pushed under the lock, so a concurrent stop or cancel \
+              cannot interleave with them"
+)]
 pub(super) fn speech(request: Speech, push: impl Fn(Value)) {
     let id = request.session_id;
     let mut guard = SPEECH_SESSIONS
@@ -103,6 +108,10 @@ fn selected(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         Some("fake") => true,
         None | Some("" | "system") => false,
+        #[expect(
+            clippy::print_stderr,
+            reason = "misconfiguration notice to the app's console"
+        )]
         Some(other) => {
             eprintln!(
                 "tarve: {VARIABLE}={other} is not a device provider (\"fake\" or \"system\"); using the system's"

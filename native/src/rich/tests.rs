@@ -26,7 +26,7 @@ fn markdown_keeps_gfm_structure_and_styled_ranges() {
     );
     let rich = RichContent::Text {
         spans: spans.clone(),
-        task_markers: task_markers.clone(),
+        task_markers,
         blocks,
     };
     assert!(

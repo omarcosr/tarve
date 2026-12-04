@@ -1,7 +1,8 @@
 import { jsx, type BaseProps, type Child, type SizeEvent, type VNode } from "./jsx-runtime";
 import type { ScrollInfo, VirtualListMeasurement } from "./protocol";
 import { Column, Row, Scroll } from "./components";
-import { currentRenderEpoch, currentRenderScope } from "./render-scope";
+import { currentRenderScope } from "./render-scope";
+import { forgetHeight, itemLayout, itemToken, layoutIndex, observeLogicalKey, rememberHeight, variableState, variableStore } from "./variable-list-state";
 
 export interface VirtualListProps<T> extends BaseProps {
   items: readonly T[];
@@ -37,118 +38,7 @@ export interface WindowedVirtualListProps<T> extends Omit<VariableVirtualListPro
   overscan?: never;
 }
 
-interface VariableListState {
-  heights: Map<string, number>;
-  effectiveOffset: number;
-  lastExternalOffset?: number;
-  anchorKey?: string;
-  anchorInset: number;
-  anchorEdge: "top" | "bottom";
-  followingTail: boolean;
-  lastFollowTail: boolean;
-  scrollRequest?: { generation: number; index: number; offset: number; smooth: boolean };
-  focusedKey?: string;
-  retainedRow?: { key: string; index: number; vnode: VNode };
-  logicalIndexByKey: Map<string, number>;
-  keyByLogicalIndex: Map<number, string>;
-  lastSeenEpoch: number;
-}
-
-interface VariableListStore {
-  states: Map<string, VariableListState>;
-  nextScrollGeneration: number;
-  lastSweepEpoch: number;
-}
-
-const VARIABLE_MEASUREMENT_LIMIT = 100_000;
 const PARKED_ROW_TOP = -1_000_000;
-const variableListStores = new WeakMap<object, VariableListStore>();
-
-function variableStore(): VariableListStore {
-  const scope = currentRenderScope();
-  const existing = variableListStores.get(scope);
-  if (existing) return existing;
-  const store: VariableListStore = { states: new Map(), nextScrollGeneration: 0, lastSweepEpoch: 0 };
-  variableListStores.set(scope, store);
-  return store;
-}
-
-function variableState(store: VariableListStore, id: string): VariableListState {
-  const epoch = currentRenderEpoch();
-  if (epoch > store.lastSweepEpoch) {
-    for (const [key, state] of store.states) {
-      if (state.lastSeenEpoch < epoch - 1) store.states.delete(key);
-    }
-    store.lastSweepEpoch = epoch;
-  }
-
-  const existing = store.states.get(id);
-  if (existing) {
-    existing.lastSeenEpoch = epoch;
-    return existing;
-  }
-
-  const state: VariableListState = {
-    heights: new Map(),
-    effectiveOffset: 0,
-    anchorInset: 0,
-    anchorEdge: "top",
-    followingTail: false,
-    lastFollowTail: false,
-    logicalIndexByKey: new Map(),
-    keyByLogicalIndex: new Map(),
-    lastSeenEpoch: epoch,
-  };
-  store.states.set(id, state);
-  return state;
-}
-
-function itemToken(key: string | number): string {
-  return typeof key === "number" ? `n:${key}` : `s:${key}`;
-}
-
-function forgetHeight(state: VariableListState, key: string): void {
-  state.heights.delete(key);
-  const logicalIndex = state.logicalIndexByKey.get(key);
-  state.logicalIndexByKey.delete(key);
-  if (logicalIndex !== undefined && state.keyByLogicalIndex.get(logicalIndex) === key) {
-    state.keyByLogicalIndex.delete(logicalIndex);
-  }
-}
-
-function setLogicalIndex(state: VariableListState, key: string, logicalIndex: number): void {
-  const previousKey = state.keyByLogicalIndex.get(logicalIndex);
-  if (previousKey !== undefined && previousKey !== key) {
-    state.logicalIndexByKey.delete(previousKey);
-    state.keyByLogicalIndex.delete(logicalIndex);
-  }
-  const previousIndex = state.logicalIndexByKey.get(key);
-  if (previousIndex !== undefined && previousIndex !== logicalIndex
-    && state.keyByLogicalIndex.get(previousIndex) === key) {
-    state.keyByLogicalIndex.delete(previousIndex);
-  }
-  state.logicalIndexByKey.set(key, logicalIndex);
-  state.keyByLogicalIndex.set(logicalIndex, key);
-}
-
-function observeLogicalKey(state: VariableListState, key: string, logicalIndex: number): void {
-  const previousKey = state.keyByLogicalIndex.get(logicalIndex);
-  if (previousKey !== undefined && previousKey !== key) {
-    state.logicalIndexByKey.delete(previousKey);
-    state.keyByLogicalIndex.delete(logicalIndex);
-  }
-  if (state.heights.has(key)) setLogicalIndex(state, key, logicalIndex);
-}
-
-function rememberHeight(state: VariableListState, key: string, height: number, logicalIndex?: number): void {
-  if (state.heights.has(key)) state.heights.delete(key);
-  else if (state.heights.size >= VARIABLE_MEASUREMENT_LIMIT) {
-    const oldest = state.heights.keys().next().value as string | undefined;
-    if (oldest !== undefined) forgetHeight(state, oldest);
-  }
-  state.heights.set(key, height);
-  if (logicalIndex !== undefined) setLogicalIndex(state, key, logicalIndex);
-}
 
 function parkedRow(row: VNode): VNode {
   return {
@@ -167,7 +57,7 @@ function parkedRow(row: VNode): VNode {
   };
 }
 
-function upperBoundPrefix(prefix: readonly number[], offset: number): number {
+function upperBoundPrefix(prefix: ArrayLike<number>, offset: number): number {
   let low = 0;
   let high = prefix.length - 1;
   while (low < high) {
@@ -227,23 +117,31 @@ function variableVirtualList<T>({
   if (!id) throw new TypeError("Variable VirtualList requires a stable id");
   if (alignment !== "top" && alignment !== "bottom") throw new TypeError(`Unsupported VirtualList alignment: ${alignment}`);
 
-  const keys = items.map((item, index) => itemToken(keyForItem(item, index)));
-  const uniqueKeys = new Set(keys);
-  if (uniqueKeys.size !== keys.length) throw new Error("Variable VirtualList requires unique keyForItem values");
-
   const store = variableStore();
   const state = variableState(store, id);
-  for (const key of state.heights.keys()) if (!uniqueKeys.has(key)) forgetHeight(state, key);
-  if (state.focusedKey && !uniqueKeys.has(state.focusedKey)) {
+  const layout = itemLayout(state, items, keyForItem);
+  const rawKeys = layout.rawKeys;
+  if (layout.prunedVersion !== state.heightsVersion) {
+    for (const key of state.heights.keys()) if (layoutIndex(layout, key) === undefined) forgetHeight(state, key);
+    layout.prunedVersion = state.heightsVersion;
+  }
+  if (state.focusedKey && layoutIndex(layout, state.focusedKey) === undefined) {
     state.focusedKey = undefined;
     state.retainedRow = undefined;
   }
 
-  const prefix = new Array<number>(items.length + 1);
-  prefix[0] = 0;
-  for (let index = 0; index < items.length; index++) {
-    prefix[index + 1] = prefix[index]! + (state.heights.get(keys[index]!) ?? estimatedItemHeight);
+  if (layout.heightsVersion !== state.heightsVersion || layout.estimatedItemHeight !== estimatedItemHeight) {
+    // Every measured key is in the layout once pruned: each height is placed by index, so the
+    // sum takes no lookup per item.
+    const prefix = new Float64Array(items.length + 1).fill(estimatedItemHeight, 1);
+    for (const [key, size] of state.heights) prefix[layoutIndex(layout, key)! + 1] = size;
+    let sum = 0;
+    for (let index = 1; index <= items.length; index++) prefix[index] = sum += prefix[index]!;
+    layout.prefix = prefix;
+    layout.estimatedItemHeight = estimatedItemHeight;
+    layout.heightsVersion = state.heightsVersion;
   }
+  const prefix = layout.prefix;
   const total = prefix[items.length]!;
   const max = Math.max(0, total - height);
 
@@ -269,8 +167,8 @@ function variableVirtualList<T>({
   } else if (externalChanged) {
     state.effectiveOffset = offset;
   } else if (state.anchorKey !== undefined) {
-    const anchorIndex = keys.indexOf(state.anchorKey);
-    if (anchorIndex >= 0) {
+    const anchorIndex = layoutIndex(layout, state.anchorKey);
+    if (anchorIndex !== undefined) {
       state.effectiveOffset = state.anchorEdge === "bottom"
         ? prefix[anchorIndex + 1]! + state.anchorInset - height
         : prefix[anchorIndex]! + state.anchorInset;
@@ -290,7 +188,7 @@ function variableVirtualList<T>({
     const anchorIndex = alignment === "bottom"
       ? Math.max(firstVisible, lastVisible - 1)
       : firstVisible;
-    state.anchorKey = keys[anchorIndex];
+    state.anchorKey = itemToken(rawKeys[anchorIndex]!);
     state.anchorInset = alignment === "bottom"
       ? scroll + height - prefix[anchorIndex + 1]!
       : scroll - prefix[anchorIndex]!;
@@ -303,24 +201,22 @@ function variableVirtualList<T>({
   state.lastExternalOffset = offset;
 
   const rows: VNode[] = [];
-  const rowByKey = new Map<string, VNode>();
+  const renderedKeys: string[] = [];
+  const rowIndexByKey = new Map<string, number>();
   for (let index = start; index < end; index++) {
     const item = items[index]!;
-    const row = jsx(Row, {
+    rows.push(jsx(Row, {
       style: { width: "100%", shrink: 0 },
       children: renderItem(item, index),
-    }, keyForItem(item, index));
-    rows.push(row);
-    rowByKey.set(keys[index]!, row);
+    }, keyForItem(item, index)));
+    const key = itemToken(rawKeys[index]!);
+    renderedKeys.push(key);
+    rowIndexByKey.set(key, index);
   }
-  if (state.focusedKey && rowByKey.has(state.focusedKey)) {
-    state.retainedRow = {
-      key: state.focusedKey,
-      index: keys.indexOf(state.focusedKey),
-      vnode: rowByKey.get(state.focusedKey)!,
-    };
+  const retainedIndex = state.focusedKey === undefined ? -1 : layoutIndex(layout, state.focusedKey) ?? -1;
+  if (retainedIndex >= start && retainedIndex < end) {
+    state.retainedRow = { key: state.focusedKey!, index: retainedIndex, vnode: rows[retainedIndex - start]! };
   }
-  const retainedIndex = state.focusedKey === undefined ? -1 : keys.indexOf(state.focusedKey);
   const retainedKey = retainedIndex >= 0 && (retainedIndex < start || retainedIndex >= end)
     ? state.focusedKey
     : undefined;
@@ -338,7 +234,7 @@ function variableVirtualList<T>({
   };
   const onVirtualListLayout = (measurements: VirtualListMeasurement[]) => {
     for (const measurement of measurements) {
-      if (!uniqueKeys.has(measurement.key) || !Number.isFinite(measurement.height) || measurement.height <= 0) continue;
+      if (layoutIndex(layout, measurement.key) === undefined || !Number.isFinite(measurement.height) || measurement.height <= 0) continue;
       rememberHeight(state, measurement.key, measurement.height);
     }
   };
@@ -358,8 +254,8 @@ function variableVirtualList<T>({
       state.retainedRow = undefined;
       return;
     }
-    const row = rowByKey.get(key);
-    if (row) state.retainedRow = { key, index: keys.indexOf(key), vnode: row };
+    const index = rowIndexByKey.get(key);
+    if (index !== undefined) state.retainedRow = { key, index, vnode: rows[index - start]! };
   };
 
   return jsx(Scroll, {
@@ -375,7 +271,7 @@ function variableVirtualList<T>({
       itemCount: items.length,
       windowStart: start,
       windowEnd: end,
-      renderedKeys: keys.slice(start, end),
+      renderedKeys,
       ...(retainedKey === undefined ? {} : { retainedKey }),
       alignment,
       followTail,

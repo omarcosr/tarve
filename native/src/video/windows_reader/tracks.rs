@@ -127,7 +127,7 @@ pub(crate) fn audio_tracks(reader: &IMFSourceReader, playing: Option<u32>) -> Ve
         tracks
             .iter()
             .find(|track| track.playable == Some(true))
-            .or(tracks.first())
+            .or_else(|| tracks.first())
             .map(|track| track.index)
     });
     for track in &mut tracks {

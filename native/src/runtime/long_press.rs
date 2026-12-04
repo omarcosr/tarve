@@ -6,6 +6,15 @@ use serde_json::Value;
 /// How long a press is held still before `longPress` (Android's default long-press timeout).
 const LONG_PRESS: Duration = Duration::from_millis(500);
 
+/// The system's drag distance: the larger side of its drag rectangle (SM_CXDRAG/SM_CYDRAG),
+/// taken as 96-DPI px, i.e. logical px, so the default 4 stays 4 logical px at every scale.
+#[cfg(windows)]
+pub(super) fn system_drag_threshold() -> f64 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
+    let (x, y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+    f64::from(x.max(y))
+}
+
 impl App {
     /// Starts the long-press clock on a press the tree may long-press (`pressed`), and stops it
     /// once the tree no longer waits for one (a release, a press that travelled).
@@ -35,6 +44,38 @@ impl App {
         self.sync_long_press(false);
         events
     }
+    /// A left-button press from the OS: held until its release reaches the window or it is lost
+    /// (`end_lost_press`). It drags past the system's threshold.
+    pub(super) fn begin_os_press(&mut self) {
+        self.pointer_held = true;
+        #[cfg(windows)]
+        {
+            if let Some(window) = &self.window {
+                // A capture lost before this press (another button's) is not this press's.
+                activation::take_capture_lost(window);
+            }
+            self.tree.set_drag_threshold(system_drag_threshold());
+        }
+    }
+    /// Ends the held press when another window took the mouse capture (`activation`); true then.
+    pub(super) fn end_press_if_capture_lost(&mut self) -> bool {
+        let lost = self.pointer_held
+            && self
+                .window
+                .as_deref()
+                .is_some_and(activation::take_capture_lost);
+        if lost {
+            self.end_lost_press();
+        }
+        lost
+    }
+    /// The held press ended without its release reaching the window: `Tree::cancel_press`.
+    pub(super) fn end_lost_press(&mut self) {
+        self.pointer_held = false;
+        let events = self.tree.cancel_press();
+        self.sync_long_press(false);
+        self.emit(events);
+    }
     /// The next input deadline: the click/key hold (while ahead) or the long-press clock.
     pub(super) fn input_deadline(&self, now: Instant) -> Option<Instant> {
         self.input_hold
@@ -57,5 +98,16 @@ impl App {
                 self.redraw();
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    /// The larger side of the drag rectangle, unscaled: the default 4 stays 4 logical px.
+    #[test]
+    fn the_drag_threshold_is_the_larger_side_of_the_system_drag_rectangle() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
+        let (x, y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+        assert_eq!(super::system_drag_threshold(), f64::from(x.max(y)));
     }
 }

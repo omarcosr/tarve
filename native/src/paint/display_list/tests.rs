@@ -420,6 +420,7 @@ fn replay_skips_the_subtrees_a_target_holds() {
 /// streaming_overhead --nocapture`.
 #[test]
 #[ignore = "benchmark"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
 fn streaming_overhead() {
     struct Nothing;
     impl PaintTarget for Nothing {

@@ -8,6 +8,9 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[lints]
+workspace = true
+
 [features]
 default = ["mimalloc", "fxhash", "vello-gpu", "syntax", "markdown", "net", "media"]
 # Optional subsystems. `tarve build` compiles only the ones an app uses
@@ -41,6 +44,8 @@ serde = { version = "1", features = ["derive"] }
 swash = { version = "=0.2.10", default-features = false, features = ["std", "render"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+# Scaled JPEG decoding (1/2, 1/4, 1/8 in the DCT) for images drawn smaller than they are.
+jpeg-decoder = { version = "0.3", default-features = false }
 base64 = "0.22"
 resvg = { version = "=0.48.1", default-features = false }
 unicode-segmentation = "1.12"
@@ -118,7 +123,11 @@ accesskit_winit = { version = "=0.34.0", default-features = false, features = ["
 lyon_tessellation = "=1.0.22"
 rfd = { version = "=0.17.2", default-features = false, features = ["common-controls-v6"] }
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Foundation", "Media", "Media_Control", "Win32_Media_MediaFoundation", "Win32_Graphics_DirectComposition", "Storage_Streams", "Win32_System_WinRT", "Win32_System_WinRT_Composition", "System", "UI", "UI_Composition", "UI_Composition_Desktop", "Foundation_Numerics", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole", "Win32_Storage_EnhancedStorage", "UI_Notifications", "Data_Xml_Dom", "ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation_Collections", "Security_Credentials_UI", "Storage"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# tests/softbuffer_dc_thread.rs lists the process's threads.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_ToolHelp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit = "=0.25.0"
@@ -150,6 +159,21 @@ exclude = ["vendor"]
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+
+# Hot-path allocations and lock scopes, plus debugging output left in. Every member opts in.
+[workspace.lints.clippy]
+redundant_clone = "warn"
+or_fun_call = "warn"
+inefficient_to_string = "warn"
+large_enum_variant = "warn"
+large_stack_arrays = "warn"
+large_futures = "warn"
+significant_drop_tightening = "warn"
+significant_drop_in_scrutinee = "warn"
+mutex_atomic = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
 
 # Dependencies shared by more than one member: one version, each member adds its features.
 [workspace.dependencies]
@@ -186,6 +210,14 @@ accesskit_android = { path = "vendor/accesskit_android" }
 # (running those stages again) before fine rasterization (vendor/vello/src/bump.rs).
 vello = { path = "vendor/vello" }
 vello_encoding = { path = "vendor/vello_encoding" }
+# vello_shaders 0.12 whose coarse stage drops what an opaque colour filling a whole tile hides
+# (vendor/vello_shaders/shader/coarse.wgsl, "Tarve patch"): overlapping shapes cost fine
+# rasterization only from the topmost covering one.
+vello_shaders = { path = "vendor/vello_shaders" }
+# softbuffer 0.4.8 whose Windows DC thread ends once the last surface and buffer are dropped
+# (vendor/softbuffer/src/backends/win32.rs, "Tarve patch"): a window handed from the CPU renderer
+# of its first frames to the GPU no longer keeps that thread.
+softbuffer = { path = "vendor/softbuffer" }
 
 [[example]]
 name = "qjs_host"

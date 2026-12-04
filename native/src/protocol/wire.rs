@@ -30,7 +30,7 @@ use super::{Command, Document, Node, NodeSet, NodeStyle, TreeMutation};
 use serde_json::{Map, Value};
 
 pub const MAGIC: [u8; 4] = *b"TVWB";
-pub const WIRE_VERSION: u16 = 1;
+pub const WIRE_VERSION: u16 = 2;
 const HEADER: usize = 16;
 /// Nesting a frame may carry: nodes and values deeper than this are refused before the stack
 /// is at risk (`validate` refuses trees deeper than 128 anyway).
@@ -85,6 +85,18 @@ pub const UNKNOWN_PROP: u8 = 255;
 /// Flags of a `SET_NODES` record: style values follow, text follows.
 pub const SET_STYLE: u8 = 1;
 pub const SET_TEXT: u8 = 2;
+/// Modes of a `SET_NODES` op: records name nodes by handle (`NodeHandles`), and the handles of
+/// earlier frames are forgotten first.
+pub const SETS_HANDLES: u8 = 1;
+pub const SETS_RESET: u8 = 2;
+/// Keys of a `SET_NODES` shape at most.
+const MAX_SHAPE: usize = 8;
+
+/// The node ids `SET_NODES` ops named by handle so far, in handle order. The encoder numbers
+/// an id the first time a top-level `setNodes` sets it and sends its text that once; the
+/// window's thread reads those ops in order and keeps this between them.
+#[derive(Default)]
+pub struct NodeHandles(Vec<String>);
 
 fn de<T: serde::de::DeserializeOwned>(value: Value, name: &str) -> Result<T, String> {
     T::deserialize(value).map_err(|error| format!("Invalid {name}: {error}"))
@@ -251,6 +263,20 @@ pub fn check_frame(bytes: &[u8]) -> Result<(), String> {
 pub fn decode_command(bytes: &[u8]) -> Result<Command, String> {
     let mut reader = Reader::frame(bytes)?;
     let command = reader.command(0)?;
+    reader.finish()?;
+    Ok(command)
+}
+
+/// Reads a top-level `setNodes` frame on the window's thread, whose records may name nodes by
+/// `handles`.
+pub fn decode_sets(bytes: &[u8], handles: &mut NodeHandles) -> Result<Command, String> {
+    let mut reader = Reader::frame(bytes)?;
+    let (code, end) = reader.op_header()?;
+    if code != op::SET_NODES {
+        return Err(format!("Expected node sets, got wire op {code}"));
+    }
+    let command = reader.set_nodes(Some(handles))?;
+    reader.expect_at(end)?;
     reader.finish()?;
     Ok(command)
 }
@@ -552,7 +578,7 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Command::Mutate { mutations })
             })?,
-            op::SET_NODES => self.set_nodes()?,
+            op::SET_NODES => self.set_nodes(None)?,
             op::TO_WINDOW => {
                 let window = self.string()?;
                 let command = Box::new(self.command(depth + 1)?);
@@ -649,41 +675,114 @@ impl<'a> Reader<'a> {
         Ok(document)
     }
 
-    /// Records of a node id, flags (`SET_STYLE`, `SET_TEXT`), style keys and values, text. The
-    /// encoder merges a node's sets in a row into one record.
-    fn set_nodes(&mut self) -> Result<Command, String> {
-        let count = self.count(2)?;
+    /// A record count, a mode (`SETS_HANDLES`, `SETS_RESET`) and the records. A record is the
+    /// node's id (a string index), or with handles a varint of its handle times four, plus two
+    /// for a record of the shape and one for a new handle, whose id (a string index) follows.
+    /// The shape (handles only) is a count (u8) and that many style key ids: a record of it is
+    /// its values, f64 each. Any other record is flags (`SET_STYLE`, `SET_TEXT`), style keys and
+    /// values, text. The encoder merges a node's sets in a row into one record.
+    fn set_nodes(&mut self, handles: Option<&mut NodeHandles>) -> Result<Command, String> {
+        let count = self.count(1)?;
+        let mode = self.u8()?;
+        if mode & !(SETS_HANDLES | SETS_RESET) != 0 {
+            return Err(format!("Unknown wire node set mode {mode}"));
+        }
         let mut nodes: Vec<NodeSet> = Vec::with_capacity(count);
-        for _ in 0..count {
-            let id = self.str()?;
-            let flags = self.u8()?;
-            if flags & !(SET_STYLE | SET_TEXT) != 0 {
-                return Err(format!("Unknown wire node set flags {flags}"));
+        if mode & SETS_HANDLES == 0 {
+            for _ in 0..count {
+                let id = self.string()?;
+                nodes.push(self.set_record(id)?);
             }
-            let mut set = NodeSet {
-                id: id.to_owned(),
-                style: None,
-                text: None,
+        } else {
+            let handles =
+                handles.ok_or("Wire node handles are read on the window's thread only")?;
+            let shape_len = usize::from(self.u8()?);
+            if shape_len > MAX_SHAPE {
+                return Err("A wire node set shape has too many keys".into());
+            }
+            let mut shape = [""; MAX_SHAPE];
+            for name in &mut shape[..shape_len] {
+                *name = STYLE_SCHEMA
+                    .get(usize::from(self.u8()?).wrapping_sub(1))
+                    .ok_or("Unknown style key in a wire node set shape")?
+                    .name;
+            }
+            // Ids this frame declares join the table once it has read through.
+            let known: &[String] = if mode & SETS_RESET != 0 {
+                &[]
+            } else {
+                &handles.0
             };
-            if flags & SET_STYLE != 0 {
-                let entries = self.count(2)?;
-                let mut style = Map::new();
-                for _ in 0..entries {
-                    let (name, key) = self.key()?;
-                    let value = self.value(key, 0)?;
-                    style.insert(name.to_owned(), value);
+            let mut fresh: Vec<String> = Vec::new();
+            for _ in 0..count {
+                let header = self.varint()?;
+                let handle = (header >> 2) as usize;
+                if header & 1 != 0 {
+                    if handle != known.len() + fresh.len() {
+                        return Err("Wire node handle out of order".into());
+                    }
+                    fresh.push(self.string()?);
                 }
-                set.style = Some(style);
+                let id = if handle < known.len() {
+                    &known[handle]
+                } else {
+                    fresh
+                        .get(handle - known.len())
+                        .ok_or_else(|| format!("Unknown wire node handle {handle}"))?
+                };
+                let id = id.clone();
+                if header & 2 == 0 {
+                    nodes.push(self.set_record(id)?);
+                    continue;
+                }
+                let mut style = Map::new();
+                for name in &shape[..shape_len] {
+                    let value =
+                        f64::from_le_bytes(self.take(8)?.try_into().map_err(|_| truncated())?);
+                    style.insert((*name).to_owned(), number(value));
+                }
+                nodes.push(NodeSet {
+                    id,
+                    style: Some(style),
+                    text: None,
+                });
             }
-            if flags & SET_TEXT != 0 {
-                set.text = Some(self.string()?);
+            if mode & SETS_RESET != 0 {
+                handles.0.clear();
             }
-            nodes.push(set);
+            handles.0.extend(fresh);
         }
         if nodes.len() > 20_000 || nodes.iter().any(|node| node.id.is_empty()) {
             return Err("A node update needs ids, at most 20000".into());
         }
         Ok(Command::SetNodes { nodes })
+    }
+
+    /// A record's flags (`SET_STYLE`, `SET_TEXT`), style keys and values, and text.
+    fn set_record(&mut self, id: String) -> Result<NodeSet, String> {
+        let flags = self.u8()?;
+        if flags & !(SET_STYLE | SET_TEXT) != 0 {
+            return Err(format!("Unknown wire node set flags {flags}"));
+        }
+        let mut set = NodeSet {
+            id,
+            style: None,
+            text: None,
+        };
+        if flags & SET_STYLE != 0 {
+            let entries = self.count(2)?;
+            let mut style = Map::new();
+            for _ in 0..entries {
+                let (name, key) = self.key()?;
+                let value = self.value(key, 0)?;
+                style.insert(name.to_owned(), value);
+            }
+            set.style = Some(style);
+        }
+        if flags & SET_TEXT != 0 {
+            set.text = Some(self.string()?);
+        }
+        Ok(set)
     }
 }
 

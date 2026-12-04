@@ -325,6 +325,7 @@ pub(crate) fn poll(out: &mut [u8]) -> Result<usize, usize> {
         queue.replies -= *reply as usize;
         queue.records.pop_front();
     }
+    drop(queue);
     Ok(written)
 }
 

@@ -140,5 +140,37 @@ describe("development runtime tooling", () => {
     expect(() => app.setMaxFps(0)).toThrow(RangeError);
     app.close();
   });
+
+  test("requestAnimationFrame runs each callback once per native frame and keeps frames on only while callbacks wait", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const toggles = () => bridge.commands.filter(command => command.type === "frameCallbacks");
+    const runs: string[] = [];
+    let steps = 0;
+    const step = (time: number) => {
+      expect(typeof time).toBe("number");
+      runs.push(`step${++steps}`);
+      if (steps < 3) app.requestAnimationFrame(step);
+    };
+    app.requestAnimationFrame(step);
+    const cancelled = app.requestAnimationFrame(() => runs.push("cancelled"));
+    app.cancelAnimationFrame(cancelled);
+    expect(toggles()).toEqual([{ type: "frameCallbacks", enabled: true }]);
+
+    for (let frame = 1; frame <= 4; frame++) bridge.emit({ type: "frame", frames: frame });
+    expect(runs).toEqual(["step1", "step2", "step3"]);
+    expect(toggles()).toEqual([{ type: "frameCallbacks", enabled: true }, { type: "frameCallbacks", enabled: false }]);
+
+    const later = app.requestAnimationFrame(() => runs.push("later"));
+    const sibling = app.requestAnimationFrame(() => { runs.push("sibling"); app.cancelAnimationFrame(after); });
+    const after = app.requestAnimationFrame(() => runs.push("after"));
+    void later; void sibling;
+    bridge.emit({ type: "frame", frames: 5 });
+    expect(runs.slice(3)).toEqual(["later", "sibling"]);
+    expect(toggles().at(-1)).toEqual({ type: "frameCallbacks", enabled: false });
+    expect(toggles()).toHaveLength(4);
+    app.close();
+  });
 });
 

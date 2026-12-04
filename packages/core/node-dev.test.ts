@@ -108,13 +108,14 @@ test.skipIf(!supported)("Node dev remounts the same window and process on TSX ed
       await new Promise<void>(resolve => child!.once("exit", () => resolve()));
     }
     // Windows: killing the CLI leaves the app process unloading the copied native library for a
-    // moment, so the directory is briefly locked (EBUSY).
+    // moment, so the directory is briefly locked (EBUSY, or EPERM on the mapped library).
     for (let attempt = 0; ; attempt++) {
       try {
         rmSync(directory, { recursive: true, force: true });
         break;
       } catch (error) {
-        if (attempt >= 40 || (error as NodeJS.ErrnoException).code !== "EBUSY") throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (attempt >= 40 || (code !== "EBUSY" && code !== "EPERM")) throw error;
         await Bun.sleep(50);
       }
     }

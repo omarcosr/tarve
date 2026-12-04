@@ -91,6 +91,45 @@ pub(crate) struct PaintGradient {
 }
 
 impl PaintGradient {
+    /// The same gradient moved by `by`.
+    pub(crate) fn translated(&self, by: Vec2) -> PaintGradient {
+        let geometry = match self.geometry {
+            GradientGeometry::Linear { start, end } => GradientGeometry::Linear {
+                start: start + by,
+                end: end + by,
+            },
+            GradientGeometry::Radial {
+                center,
+                radius_x,
+                radius_y,
+                start,
+                end,
+            } => GradientGeometry::Radial {
+                center: center + by,
+                radius_x,
+                radius_y,
+                start,
+                end,
+            },
+            GradientGeometry::Conic {
+                center,
+                from,
+                start,
+                end,
+            } => GradientGeometry::Conic {
+                center: center + by,
+                from,
+                start,
+                end,
+            },
+        };
+        PaintGradient {
+            geometry,
+            stops: self.stops.clone(),
+            repeat: self.repeat,
+        }
+    }
+
     /// Colour at `point` (same coordinates as the geometry), interpolated
     /// in straight alpha like the D3D11 bands.
     pub(crate) fn sample(&self, point: Point) -> Color {
@@ -301,6 +340,27 @@ pub(crate) fn clipped_outer_box_shadow<P: PaintTarget + ?Sized>(
     target.pop_layer();
 }
 
+/// A table by retained painting key (`PaintTarget::cache_begin`). Keys are hashes already:
+/// they index the table as they are.
+pub(crate) type KeyMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
+#[derive(Default)]
+pub(crate) struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
 pub(crate) trait PaintTarget {
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S);
     /// Fills `shape` with a gradient. Targets without gradient support paint
@@ -336,6 +396,10 @@ pub(crate) trait PaintTarget {
     /// `pop_transform`. Only [`TransformTarget`] implements it.
     fn push_transform(&mut self, _transform: Affine) {}
     fn pop_transform(&mut self) {}
+    /// The node transforms pushed now, combined (what an image is drawn larger or smaller by).
+    fn node_transform(&self) -> Affine {
+        Affine::IDENTITY
+    }
     /// Retained painting. Starts the paint of a subtree whose look `key` stands for. With
     /// `reuse`, true when the target holds what that paint recorded the last frame (it adds
     /// it again, and the painter skips the subtree). Otherwise false: the painter paints it,
@@ -344,11 +408,26 @@ pub(crate) trait PaintTarget {
     fn cache_begin(&mut self, _key: u64, _reuse: bool) -> bool {
         false
     }
+    /// `cache_begin` for a subtree whose box starts at `origin` (the painter's coordinates).
+    /// `movable`: its paint does not depend on where it is (nothing of it is cut by the clip
+    /// it is painted in), so a target that `moves_spans` may add what it recorded elsewhere,
+    /// moved by where the box went. Otherwise it is reused only where it was recorded.
+    fn cache_begin_at(&mut self, key: u64, reuse: bool, _origin: Point, _movable: bool) -> bool {
+        self.cache_begin(key, reuse)
+    }
+    /// Whether the target moves what it recorded (`cache_begin_at`): the painter then lets a
+    /// subtree that only moved reuse its paint.
+    fn moves_spans(&self) -> bool {
+        false
+    }
     /// Ends the subtree `cache_begin` started (and answered false for).
     fn cache_end(&mut self) {}
     /// What was just painted cannot be reused in another frame (it reads more than the
     /// subtree's own state: an image, a video, a glass backdrop).
     fn cache_taint(&mut self) {}
+    /// What was just painted is snapped to whole device pixels: it can be reused only where
+    /// it was painted, not moved.
+    fn cache_pin(&mut self) {}
     /// Retained scrolling. A scroll container's content starts: `clip` is the device rect it
     /// shows (in the coordinates the painter is in), `offset` its scroll in whole device
     /// pixels. True when the target places the content itself: the painter then paints it
@@ -475,6 +554,20 @@ impl<'a, P: PaintTarget> TransformTarget<'a, P> {
             .last()
             .map_or(transform, |outer| *outer * transform)
     }
+
+    /// `key` and the transform what is recorded under it is painted with, mixed well enough
+    /// to index a `KeyMap` (splitmix64's finalizer per word).
+    fn transformed_key(&self, key: u64) -> u64 {
+        let mix = |value: u64| {
+            let value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            value ^ (value >> 31)
+        };
+        self.map(Affine::IDENTITY)
+            .as_coeffs()
+            .iter()
+            .fold(mix(key), |hash, value| mix(hash ^ value.to_bits()))
+    }
 }
 
 impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
@@ -531,15 +624,24 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
         self.stack.pop();
     }
 
+    fn node_transform(&self) -> Affine {
+        self.map(Affine::IDENTITY)
+    }
+
     fn cache_begin(&mut self, key: u64, reuse: bool) -> bool {
-        // What is recorded carries the transform it was painted under.
-        let mut hasher = std::hash::DefaultHasher::new();
-        std::hash::Hash::hash(&key, &mut hasher);
-        for value in self.map(Affine::IDENTITY).as_coeffs() {
-            std::hash::Hash::hash(&value.to_bits(), &mut hasher);
-        }
-        self.inner
-            .cache_begin(std::hash::Hasher::finish(&hasher), reuse)
+        let key = self.transformed_key(key);
+        self.inner.cache_begin(key, reuse)
+    }
+
+    fn cache_begin_at(&mut self, key: u64, reuse: bool, origin: Point, movable: bool) -> bool {
+        let key = self.transformed_key(key);
+        // Under a transform a move in the painter's coordinates is not one on the device.
+        let movable = movable && self.stack.last().is_none_or(|top| *top == Affine::IDENTITY);
+        self.inner.cache_begin_at(key, reuse, origin, movable)
+    }
+
+    fn moves_spans(&self) -> bool {
+        self.inner.moves_spans()
     }
 
     fn cache_end(&mut self) {
@@ -548,6 +650,10 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
 
     fn cache_taint(&mut self) {
         self.inner.cache_taint();
+    }
+
+    fn cache_pin(&mut self) {
+        self.inner.cache_pin();
     }
 
     fn scroll_begin(&mut self, key: u64, clip: Rect, offset: Vec2) -> bool {

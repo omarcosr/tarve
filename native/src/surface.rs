@@ -192,6 +192,7 @@ impl Surfaces {
                 return None;
             }
             let interop = crate::surface_gl::Interop::new(device, queue)?;
+            #[expect(clippy::print_stderr, reason = "fallback notice to the app's console")]
             if let Err(error) = interop.gl_matches() {
                 eprintln!("[tarve] <surface> GL interop unavailable, frames instead: {error}");
                 return None;
@@ -420,6 +421,10 @@ impl Surfaces {
                             gl.previous.get_or_insert(old);
                             gl.ring = ring;
                         }
+                        #[expect(
+                            clippy::print_stderr,
+                            reason = "failure notice to the app's console"
+                        )]
                         Err(error) => eprintln!("[tarve] <surface> GL resize: {error}"),
                     }
                 }
@@ -1108,6 +1113,7 @@ mod tests {
     /// X11: a child window of the app's window per surface, following layout. Needs a display.
     #[cfg(target_os = "linux")]
     #[test]
+    #[expect(clippy::print_stderr, reason = "tells why the test skipped")]
     fn x11_surfaces_are_child_windows_that_follow_layout() {
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};

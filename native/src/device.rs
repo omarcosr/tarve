@@ -513,6 +513,7 @@ mod windows_impl {
         }
     }
 
+    #[expect(clippy::print_stderr, reason = "failure notice to the app's console")]
     fn log_spawn_failure(error: &std::io::Error) {
         eprintln!("tarve: could not start a device request thread: {error}");
     }

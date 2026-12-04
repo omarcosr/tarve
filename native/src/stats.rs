@@ -98,6 +98,7 @@ pub(crate) struct MemoryStages(Vec<(&'static str, Option<ProcessMemory>, f64)>);
 /// When the native side started (`tarve_start`): stage times count from here.
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+#[expect(clippy::print_stderr, reason = "TARVE_TRACE=1 traces to stderr")]
 pub(crate) fn mark_started() {
     STARTED.get_or_init(std::time::Instant::now);
     // Where the native heap lives, to tell it from the JS engine's in a memory map.
@@ -113,6 +114,7 @@ fn trace_enabled() -> bool {
 }
 
 /// Milliseconds since `tarve_start`; logged to stderr under TARVE_TRACE=1.
+#[expect(clippy::print_stderr, reason = "TARVE_TRACE=1 traces to stderr")]
 pub(crate) fn trace(label: &str) -> f64 {
     let ms = STARTED
         .get_or_init(std::time::Instant::now)
@@ -127,6 +129,7 @@ pub(crate) fn trace(label: &str) -> f64 {
 
 /// One line per presented frame under TARVE_TRACE=1: when it ended, its CPU cost and its total
 /// (CPU plus present), so a device run can be measured from the log alone.
+#[expect(clippy::print_stderr, reason = "TARVE_TRACE=1 traces to stderr")]
 pub(crate) fn trace_frame(cpu_ms: f64, total_ms: f64) {
     if trace_enabled() {
         let at = STARTED
@@ -142,6 +145,7 @@ impl MemoryStages {
     pub(crate) fn record(&mut self, label: &'static str) {
         let ms = trace(label);
         #[cfg(feature = "mimalloc")]
+        #[expect(clippy::print_stderr, reason = "TARVE_ALLOC_TRACE reports to stderr")]
         if let Some(live) = crate::alloc_trace::live() {
             eprintln!(
                 "[alloc] stage {label} live={:.1} MB",

@@ -16,11 +16,15 @@ mod baseline;
 mod deferred_layout;
 mod focus;
 mod gestures;
+mod images;
 mod input_and_scroll;
 mod layout_bench;
 mod long_press;
+mod placement;
 mod pointer_and_icons;
 mod popups;
+mod retained_scene;
+mod rich_async;
 mod slider;
 mod style_inheritance;
 mod text_align;
@@ -366,10 +370,7 @@ fn taffy_grid_and_parley_measurement_reflow_on_resize() {
         "grid",
         "view",
         json!({"display":"grid","columns":2,"gap":12}),
-        vec![
-            text.clone(),
-            node("box", "view", json!({"height":30}), vec![]),
-        ],
+        vec![text, node("box", "view", json!({"height":30}), vec![])],
     )]));
     tree.compute(600.0, 300.0).unwrap();
     let wide_height = tree.entries["text"].rect.height();
@@ -4064,35 +4065,6 @@ fn property_patches_preserve_children_and_reject_invalid_batches_atomically() {
 }
 
 #[test]
-fn removed_images_are_released_from_cache() {
-    let path = std::env::temp_dir().join(format!("tarve-image-cache-{}.png", std::process::id()));
-    image::RgbaImage::new(4, 4).save(&path).unwrap();
-    let mut image = node("image", "image", json!({"width":4,"height":4}), vec![]);
-    image.src = path.to_string_lossy().into_owned();
-    let mut tree = Tree::new(root(vec![image.clone()]));
-    assert_eq!(tree.image_cache_len(), 1);
-    // A removed image stays decoded for a while, so showing it again is free.
-    tree.update(root(vec![]));
-    assert_eq!(tree.image_cache_len(), 1);
-    // Past the idle budget, the least recently shown images go first.
-    let others: Vec<Node> = (0..300)
-        .map(|i| {
-            let mut other = node(&format!("other-{i}"), "image", json!({"width":4,"height":4}), vec![]);
-            other.image = Some(
-                serde_json::from_value(json!({"kind":"rgba","key":format!("k{i}"),"data":"AAAA/w==","width":1,"height":1}))
-                    .unwrap(),
-            );
-            other
-        })
-        .collect();
-    tree.update(root(others));
-    tree.update(root(vec![]));
-    assert_eq!(tree.image_cache_len(), 256);
-    let _ = std::fs::remove_file(path);
-    let _ = image;
-}
-
-#[test]
 fn a_new_node_reuses_a_cached_image_key_without_decoding() {
     let mut first = node("a", "image", json!({"width":1,"height":1}), vec![]);
     first.image = Some(
@@ -4213,41 +4185,6 @@ fn layout_boxes_answer_a_synchronous_layout_read() {
 }
 
 #[test]
-fn released_image_pixels_come_back_when_a_texture_needs_them() {
-    let path = std::env::temp_dir().join(format!("tarve-image-release-{}.png", std::process::id()));
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]))
-        .save(&path)
-        .unwrap();
-    let mut image = node("image", "image", json!({"width":4,"height":4}), vec![]);
-    image.src = path.to_string_lossy().into_owned();
-    let mut tree = Tree::new(root(vec![image]));
-    let key = path.to_string_lossy().into_owned();
-    let decoded = tree.image_cache_bytes(&key).unwrap();
-    assert_eq!(decoded.len(), 4 * 4 * 4);
-
-    // A GPU texture now holds the image: the document keeps no pixels.
-    tree.release_image_pixels(std::slice::from_ref(&key));
-    assert_eq!(tree.image_cache_bytes(&key).unwrap().len(), 0);
-    assert!(tree.released_image_keys().contains(&key));
-    assert_eq!(tree.image_cache_len(), 1, "the entry and its size stay");
-
-    // The texture was lost: the pixels are decoded again from the node.
-    assert!(tree.restore_image_pixels(std::slice::from_ref(&key)));
-    assert_eq!(tree.image_cache_bytes(&key).unwrap(), decoded);
-    assert!(tree.released_image_keys().is_empty());
-    assert!(
-        !tree.restore_image_pixels(std::slice::from_ref(&key)),
-        "nothing left to restore"
-    );
-
-    // A removed image stays released while it is kept idle: its texture is the copy.
-    tree.release_image_pixels(std::slice::from_ref(&key));
-    tree.update(root(vec![]));
-    assert!(tree.released_image_keys().contains(&key));
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
 fn raw_rgba_updates_replace_pixels_under_a_stable_cache_key() {
     let mut dynamic = node("dynamic", "image", json!({"width":1,"height":1}), vec![]);
     dynamic.image = Some(
@@ -4304,7 +4241,9 @@ fn encoded_png_bytes_decode_without_a_filesystem_source() {
         .unwrap(),
     );
 
-    let tree = Tree::new(root(vec![inline]));
+    let mut tree = Tree::new(root(vec![inline]));
+    tree.compute(100.0, 100.0).unwrap();
+    tree.scene(1.0);
     assert_eq!(
         tree.image_cache_bytes("inline-png"),
         Some(vec![12, 34, 56, 255])
@@ -4334,76 +4273,6 @@ fn dynamic_images_reject_oversized_dimensions_before_entering_the_cache() {
                 .unwrap_or("")
                 .contains("dimensions")
     }));
-}
-
-#[test]
-fn remote_images_load_once_painted_and_lay_out_again() {
-    let mut shown = node("shown", "image", json!({"width":16}), vec![]);
-    shown.src = "https://example.com/cover.png".into();
-    let mut below = node(
-        "below",
-        "image",
-        json!({"position":"absolute","top":1000,"width":10,"height":10}),
-        vec![],
-    );
-    below.src = "https://example.com/later.png".into();
-    let mut tree = Tree::new(root(vec![shown, below]));
-    tree.compute(200.0, 100.0).unwrap();
-    assert!(tree.warnings.is_empty(), "{:?}", tree.warnings);
-    assert_eq!(tree.entries["shown"].rect.height(), 0.0);
-    assert_eq!(
-        tree.image_cache_len(),
-        0,
-        "reconcile must not block on the network"
-    );
-    assert!(
-        tree.take_remote_image_requests().is_empty(),
-        "nothing is fetched before paint"
-    );
-    tree.scene(1.0);
-    assert_eq!(
-        tree.take_remote_image_requests(),
-        vec!["https://example.com/cover.png".to_string()]
-    );
-    tree.dirty.paint = true;
-    tree.dirty.full_paint = true;
-    tree.scene(1.0);
-    assert!(
-        tree.take_remote_image_requests().is_empty(),
-        "a pending image is requested once"
-    );
-    let mut png = Vec::new();
-    image::RgbaImage::new(8, 6)
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
-    let decoded = crate::tree::decode_remote_image(&png).unwrap();
-    tree.finish_remote_image("https://example.com/cover.png".into(), Ok(decoded));
-    assert_eq!(tree.image_cache_len(), 1);
-    tree.compute(200.0, 100.0).unwrap();
-    assert_eq!(
-        tree.entries["shown"].rect.height(),
-        12.0,
-        "the decoded aspect ratio feeds layout"
-    );
-    tree.finish_remote_image(
-        "https://example.com/later.png".into(),
-        Err("HTTP 404".into()),
-    );
-    assert!(
-        tree.warnings.is_empty(),
-        "the node hears it: {:?}",
-        tree.warnings
-    );
-    assert!(
-        tree.take_layout_events()
-            .iter()
-            .any(|event| event["type"] == "imageError" && event["id"] == "below")
-    );
-    tree.finish_remote_image(
-        "https://example.com/gone.png".into(),
-        Err("HTTP 404".into()),
-    );
-    assert_eq!(tree.warnings.len(), 1, "no node shows it: an app warning");
 }
 
 #[test]
@@ -4516,43 +4385,6 @@ fn image_failures_report_image_error_to_every_node_showing_the_source() {
 }
 
 #[test]
-fn failed_remote_images_retry_when_shown_again_and_schemes_ignore_case() {
-    let mut image = node("img", "image", json!({"width":10,"height":10}), vec![]);
-    image.src = "HTTPS://example.com/x.png".into();
-    let mut tree = Tree::new(root(vec![image.clone()]));
-    tree.compute(100.0, 100.0).unwrap();
-    assert!(
-        tree.warnings.is_empty(),
-        "an upper-case scheme is still remote: {:?}",
-        tree.warnings
-    );
-    tree.scene(1.0);
-    assert_eq!(
-        tree.take_remote_image_requests(),
-        vec!["HTTPS://example.com/x.png".to_string()]
-    );
-    tree.finish_remote_image("HTTPS://example.com/x.png".into(), Err("offline".into()));
-    tree.warnings.clear();
-    tree.dirty.paint = true;
-    tree.dirty.full_paint = true;
-    tree.scene(1.0);
-    assert!(
-        tree.take_remote_image_requests().is_empty(),
-        "no retry while it stays on screen"
-    );
-    tree.update(root(vec![]));
-    tree.compute(100.0, 100.0).unwrap();
-    tree.update(root(vec![image]));
-    tree.compute(100.0, 100.0).unwrap();
-    tree.scene(1.0);
-    assert_eq!(
-        tree.take_remote_image_requests().len(),
-        1,
-        "shown again, it is fetched again"
-    );
-}
-
-#[test]
 fn svg_images_decode_into_the_retained_image_cache() {
     let path = std::env::temp_dir().join(format!("tarve-svg-image-{}.svg", std::process::id()));
     std::fs::write(
@@ -4648,6 +4480,7 @@ fn repaint_after_graphics_epoch_preserves_cpu_ui_and_decoded_images() {
     );
     let mut tree = Tree::new(root(vec![scroll]));
     tree.compute(240.0, 120.0).unwrap();
+    tree.scene(1.0);
     let _ = tree.focus("recovery-focus");
     tree.pointer_move(20.0, 20.0);
     tree.wheel(10_000.0);
@@ -4802,7 +4635,7 @@ fn nested_modal_restores_focus_one_scope_at_a_time() {
         "outer",
         "column",
         json!({"position":"absolute","top":0,"right":0,"bottom":0,"left":0}),
-        vec![outer_button.clone()],
+        vec![outer_button],
     );
     outer.modal = true;
     outer.focusable = false;
@@ -5984,6 +5817,10 @@ fn word_keys_move_select_and_delete_by_word() {
 
 #[test]
 #[ignore = "manual performance probe: cargo test --release --lib perf_probe -- --ignored --nocapture"]
+#[expect(
+    clippy::print_stdout,
+    reason = "manual probe: its output is the result"
+)]
 fn perf_probe() {
     use std::time::Instant;
     let rows = 2000;
@@ -7948,6 +7785,7 @@ fn hit_testing_caches_follow_updates_patches_and_mutations() {
 
 #[test]
 #[ignore]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
 fn bench_pointer_motion_tick() {
     let mut rows = Vec::new();
     for i in 0..10_000 {
@@ -8270,20 +8108,54 @@ fn caret_is_clamped_when_the_value_shrinks_under_it() {
 }
 
 #[test]
-fn spin_rotates_on_the_native_clock_and_schedules_frames_only_while_present() {
+fn spin_rotates_at_about_30_fps_and_schedules_frames_only_while_present() {
     let spinner = node(
         "spinner",
         "view",
-        json!({"width":20,"height":20,"spin":1000}),
+        json!({"width":20,"height":20,"spin":1000,"transform":{"scale":1.5}}),
         vec![],
     );
     let mut tree = Tree::new(root(vec![spinner]));
     tree.compute(100.0, 100.0).unwrap();
     tree.advance_motion(0.0);
-    assert_eq!(tree.next_clock_tick_ms(), Some(1000.0 / 60.0));
+    for display_hz in [60.0, 144.0, 240.0] {
+        tree.set_motion_frame_ms(1000.0 / display_hz);
+        let start = tree.motion_time_ms();
+        let mut frames = 0;
+        while let Some(next) = tree
+            .next_clock_tick_ms()
+            .filter(|next| *next <= start + 1000.0)
+        {
+            tree.advance_motion(next);
+            frames += 1;
+        }
+        assert!(
+            (28..=31).contains(&frames),
+            "{frames} spinner frames in a second at {display_hz} Hz"
+        );
+    }
     tree.dirty.paint = false;
-    tree.advance_motion(250.0);
-    assert!(tree.dirty.paint, "every clock step repaints a spinner");
+    let tick = tree.next_clock_tick_ms().unwrap();
+    tree.advance_clock(tick - 5.0);
+    assert!(
+        !tree.dirty.paint,
+        "input between spinner frames repaints nothing"
+    );
+    tree.advance_clock(tick);
+    assert!(tree.dirty.paint, "a spinner frame repaints");
+
+    let still = node(
+        "spinner",
+        "view",
+        json!({"width":20,"height":20,"transform":{"scale":1.5}}),
+        vec![],
+    );
+    tree.patch(vec![still]).unwrap();
+    assert_eq!(
+        tree.next_clock_tick_ms(),
+        None,
+        "no frames once the spin ends, the transform staying"
+    );
 
     tree.update(root(vec![node(
         "still",

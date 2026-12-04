@@ -10,6 +10,7 @@ use crate::{
 use parley::{
     FontContext, FontFamily, FontStyle, FontWeight, GenericFamily, Layout, LayoutContext,
     LineHeight, PositionedLayoutItem, StyleProperty,
+    fontique::{FallbackKey, Language, Script},
     layout::{Affinity, Cursor, Selection},
 };
 #[cfg(feature = "fxhash")]
@@ -121,6 +122,7 @@ pub(crate) fn draw_decoration<P: PaintTarget>(
                 } else if style == DecorationStyle::Dotted {
                     // Snap square dots to whole device pixels: at fractional scales an
                     // unsnapped 1px dot straddles two pixels and antialiases to grey.
+                    target.cache_pin();
                     let [sx, _, _, sy, tx, ty] = transform.as_coeffs();
                     let snap = |v: f64, s: f64, t: f64| ((v * s + t).round() - t) / s;
                     let (sx, sy) = (sx.abs().max(1e-6), sy.abs().max(1e-6));
@@ -668,6 +670,10 @@ fn text_style_hash(node: &Node) -> u64 {
 /// The shaped layout with exactly sized buffers. Parley grows its glyph,
 /// cluster and run vectors while shaping and keeps the slack, more than half
 /// of a retained layout; one copy right after shaping gives it back.
+#[expect(
+    clippy::redundant_clone,
+    reason = "the clone is the point: it drops the slack capacity the shaped original keeps"
+)]
 fn compact(layout: Layout<TextBrush>) -> Layout<TextBrush> {
     layout.clone()
 }
@@ -1135,7 +1141,7 @@ fn default_syntax_color(kind: HighlightKind) -> &'static str {
 fn syntax_color(node: &Node, kind: HighlightKind) -> &str {
     node.syntax_theme[kind.key()]
         .as_str()
-        .unwrap_or(default_syntax_color(kind))
+        .unwrap_or_else(|| default_syntax_color(kind))
 }
 
 /// Colour for a semantic markdown role.
@@ -1435,14 +1441,98 @@ pub(crate) mod app_fonts {
     }
 }
 
+/// The user's UI language, read once.
+pub(crate) fn ui_locale() -> Option<Language> {
+    static LOCALE: std::sync::OnceLock<Option<Language>> = std::sync::OnceLock::new();
+    *LOCALE.get_or_init(|| system_ui_language().and_then(|tag| Language::parse(&tag).ok()))
+}
+
+#[cfg(windows)]
+fn system_ui_language() -> Option<String> {
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    let (mut count, mut length) = (0u32, 0u32);
+    if unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            std::ptr::null_mut(),
+            &mut length,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let mut names = vec![0u16; length as usize];
+    if unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            names.as_mut_ptr(),
+            &mut length,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // A list of NUL-terminated names, most preferred first.
+    let first = names.split(|unit| *unit == 0).next()?;
+    (!first.is_empty()).then(|| String::from_utf16_lossy(first))
+}
+
+/// The POSIX messages locale (`ja_JP.UTF-8`); Android sets `LANG` from the system's.
+#[cfg(not(any(windows, target_arch = "wasm32")))]
+fn system_ui_language() -> Option<String> {
+    let value = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))?;
+    let tag = value.split(['.', '@']).next()?.replace('_', "-");
+    (!tag.is_empty() && tag != "C" && tag != "POSIX").then_some(tag)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn system_ui_language() -> Option<String> {
+    None
+}
+
+/// Puts `locale`'s Han fallback fonts (Japanese, Korean, Chinese) first in the Han fallback of
+/// text in no language, which is every text: the characters Chinese, Japanese and Korean share
+/// take that language's forms, as in a browser page in that `lang`, and the system's own Han
+/// fallback still follows for characters those fonts lack. Set on the collection, it costs
+/// shaping nothing; a locale on each text (`StyleProperty::Locale`) made all shaping about half
+/// again as slow.
+pub(crate) fn prefer_han_fallback(fonts: &mut FontContext, locale: Option<Language>) {
+    let han = Script::from_bytes(*b"Hani");
+    let key = FallbackKey::new(han, locale.as_ref());
+    if locale.is_none() || !key.is_tracked() {
+        return;
+    }
+    let plain = FallbackKey::new(han, None);
+    // Simplified Chinese is fontique's default Han locale: it shares the no-language key, so
+    // the system's answer without a language comes from a copy.
+    let defaults: Vec<_> = if key.is_default() {
+        fonts.collection.clone().fallback_families(plain).collect()
+    } else {
+        fonts.collection.fallback_families(plain).collect()
+    };
+    let mut families: Vec<_> = fonts.collection.fallback_families(key).collect();
+    for family in defaults {
+        if !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    fonts.collection.set_fallbacks(plain, families.into_iter());
+}
+
 impl TextEngine {
     pub fn new() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut fonts = app_fonts::context();
+        #[cfg(target_arch = "wasm32")]
+        let mut fonts = web_fonts::context();
+        prefer_han_fallback(&mut fonts, ui_locale());
         Self {
             measure_cache: HashMap::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            fonts: app_fonts::context(),
-            #[cfg(target_arch = "wasm32")]
-            fonts: web_fonts::context(),
+            fonts,
             context: LayoutContext::new(),
             layouts: HashMap::default(),
             retired: Vec::new(),
@@ -1563,7 +1653,7 @@ impl TextEngine {
         };
         // A preshaped layout arrives broken into unwrapped lines; a copied one at its last width.
         let preshaped_broken = copied.is_none() && preshaped.is_some();
-        let mut layout = match copied.or(preshaped.map(Arc::new)) {
+        let mut layout = match copied.or_else(|| preshaped.map(Arc::new)) {
             Some(layout) => {
                 if shareable && !self.shaped_by.contains_key(&share_key) {
                     self.shaped_by.insert(share_key, node.id.clone());
@@ -1949,7 +2039,7 @@ impl TextEngine {
                 block_widths
                     .entry(block)
                     .and_modify(|width| *width = width.max(line.layout.width()))
-                    .or_insert(line.layout.width());
+                    .or_insert_with(|| line.layout.width());
             }
         }
         if let Some(viewport_width) = width {

@@ -44,6 +44,7 @@ const symbols = {
   tarve_abi_version: () => host.abi(),
   tarve_start: (buffer: Uint8Array, length: number) => host.start(buffer.subarray(0, length)),
   tarve_send: (buffer: Uint8Array, length: number) => host.send(buffer.subarray(0, length)),
+  tarve_send_sets: host.sendSets,
   tarve_event_pipe_name: (buffer: Uint8Array, capacity: number) => copyOut(encoder.encode(WAKE_PIPE), buffer, capacity),
   tarve_poll_event(buffer: Uint8Array, capacity: number): number {
     const event = pendingEvent ?? host.poll();

@@ -133,25 +133,7 @@ impl DisplayList {
 
 /// Recorded spans by key, with the scroll their ops were moved by (they are reused only
 /// where it is the same). Keys are hashes already: they index the table as they are.
-type SpanMap =
-    HashMap<u64, (std::ops::Range<usize>, Vec2), std::hash::BuildHasherDefault<KeyHasher>>;
-
-#[derive(Default)]
-struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
-        }
-    }
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
-    }
-}
+type SpanMap = crate::paint::KeyMap<(std::ops::Range<usize>, Vec2)>;
 
 /// Everything when bounds cannot be computed (a non-finite transform).
 const EVERYWHERE: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);

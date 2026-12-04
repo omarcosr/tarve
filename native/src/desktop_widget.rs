@@ -353,8 +353,8 @@ impl Widget {
                     .point((0.0, 0.0)),
                 None => desktop.screen_to_view(rect(window)).point(anchor),
             };
-            let cells =
-                place(&grid, self.columns, self.rows, anchor, near, &icons).or(self.cells.get());
+            let cells = place(&grid, self.columns, self.rows, anchor, near, &icons)
+                .or_else(|| self.cells.get());
             Ok(cells.map(|cells| (cells, desktop.view_to_screen(cells))))
         })?;
         let Some((cells, screen)) = target else {

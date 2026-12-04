@@ -76,7 +76,7 @@ impl Read for Reader {
                 // Recorded on the stream, so the track reports an error (the
                 // page can reload it) instead of ending as if it were over.
                 let message = crate::media::failure(&self.stream.url, "the network stalled");
-                state.error.get_or_insert(message.clone());
+                state.error.get_or_insert_with(|| message.clone());
                 drop(state);
                 self.stream.ready.notify_all();
                 return Err(io::Error::new(io::ErrorKind::TimedOut, message));

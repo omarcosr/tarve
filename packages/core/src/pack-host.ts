@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { assetCacheRoot, writeFileDurably } from "./embedded-assets";
 import { PACK_EXTENSION, importPackContentKey, importPackPublicKey, openPack, packCompatible, readPackFile, type PackHeader, type PackReader } from "./pack";
 import { compareVersions, isValidVersion } from "./version";
 
@@ -154,13 +155,13 @@ async function prepare(path: string, version: string, config: PackHostConfig): P
     const assets: Record<string, string> = {};
     for (const [name, entry] of Object.entries(header.files)) {
       if (name === header.entry) continue;
-      const directory = join(tmpdir(), "tarve-assets", entry.sha256);
+      const directory = join(assetCacheRoot(), entry.sha256);
       const target = join(directory, basename(name));
       if (sizeOf(target) !== entry.length) {
         const bytes = await readPackFile(pack, file.read, key, name);
-        mkdirSync(directory, { recursive: true });
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
         const temporary = `${target}.${crypto.randomUUID()}.tmp`;
-        writeFileSync(temporary, bytes);
+        writeFileDurably(temporary, bytes);
         try {
           renameSync(temporary, target);
         } catch (error) {

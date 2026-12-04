@@ -318,10 +318,13 @@ impl Events {
     /// Blocks until an event is queued or `timeout` passes, without taking it: true when one is.
     /// Woken by [`Events::push`] itself, so it never waits out a sleep between checks.
     fn wait_ready(&self, timeout: std::time::Duration) -> bool {
-        let queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         let (queue, _) = self
             .wake
-            .wait_timeout_while(queue, timeout, |queue| queue.is_empty())
+            .wait_timeout_while(
+                self.queue.lock().unwrap_or_else(|p| p.into_inner()),
+                timeout,
+                |queue| queue.is_empty(),
+            )
             .unwrap_or_else(|p| p.into_inner());
         !queue.is_empty()
     }
@@ -547,9 +550,12 @@ fn validate_command(command: &Command, routed: bool) -> Result<(), String> {
 }
 
 pub(crate) mod entry_points;
+mod pin;
+use pin::pin_library;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
+    pin_library();
     crate::stats::mark_started();
     crate::text::prewarm();
     guard(|| {
@@ -656,17 +662,37 @@ pub unsafe extern "C" fn tarve_send(ptr: *const u8, len: u32) -> i32 {
             Some(_) => protocol::wire::decode_command(bytes)?,
             None => Command::from_json(bytes).map_err(|e| e.to_string())?,
         };
-        validate_command(&command, false)?;
-        let state = host().lock().map_err(|e| e.to_string())?;
-        let proxy = &state.as_ref().ok_or("App not started")?.proxy;
-        // The only failure is a closed event loop: the window closed while the
-        // command was on its way. The "closed" event is already queued, so the
-        // command is dropped, like a message posted to a destroyed window.
-        let _ = proxy.send_event(command);
-        #[cfg(target_os = "android")]
-        crate::runtime::background_poll::command_sent();
-        Ok(0)
+        dispatch(command)
     })
+}
+
+/// Sends the `setNodes` frame the QuickJS host wrote off the JS heap (`crate::qjs_sets`), as
+/// `tarve_send` sends one it receives.
+#[cfg(target_os = "android")]
+pub(crate) fn send_sets_frame(frame: Vec<u8>) -> i32 {
+    guard(|| {
+        if frame.len() > MAX_JSON_INPUT_BYTES as usize {
+            return Err("Invalid input buffer".into());
+        }
+        dispatch(Command::PackedSets(frame))
+    })
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`proxy` borrows the guard: the command is sent under the host lock"
+)]
+fn dispatch(command: Command) -> Result<i32, String> {
+    validate_command(&command, false)?;
+    let state = host().lock().map_err(|e| e.to_string())?;
+    let proxy = &state.as_ref().ok_or("App not started")?.proxy;
+    // The only failure is a closed event loop: the window closed while the
+    // command was on its way. The "closed" event is already queued, so the
+    // command is dropped, like a message posted to a destroyed window.
+    let _ = proxy.send_event(command);
+    #[cfg(target_os = "android")]
+    crate::runtime::background_poll::command_sent();
+    Ok(0)
 }
 
 /// Legacy blocking dequeue retained for ABI consumers outside the current Bun bridge.
@@ -693,6 +719,7 @@ pub unsafe extern "C" fn tarve_wait_event(ptr: *mut u8, capacity: u32) -> i32 {
             return Ok(-(data.len() as i32));
         }
         let (queued, data) = queue.pop_front().unwrap();
+        drop(queue);
         crate::stats::record_event_wait(queued);
         // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.
         unsafe {
@@ -745,6 +772,7 @@ pub unsafe extern "C" fn tarve_poll_event(ptr: *mut u8, capacity: u32) -> i32 {
             return Ok(-(data.len() as i32));
         }
         let (queued, data) = queue.pop_front().unwrap();
+        drop(queue);
         crate::stats::record_event_wait(queued);
         // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.
         unsafe {
@@ -764,9 +792,14 @@ pub unsafe extern "C" fn tarve_last_error(ptr: *mut u8, capacity: u32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(error.as_ptr(), ptr, size);
     }
+    drop(error);
     size as i32
 }
 #[unsafe(no_mangle)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "false positive: `host` borrows the guard until the block's value"
+)]
 pub extern "C" fn tarve_join() -> i32 {
     guard(|| {
         let (thread, events) = {
@@ -791,48 +824,4 @@ mod tests;
 pub(crate) mod idle_tests;
 
 #[cfg(all(test, unix))]
-mod unix_tests {
-    use super::Events;
-    use std::{
-        io::{ErrorKind, Read},
-        os::unix::net::UnixStream,
-        path::Path,
-    };
-
-    #[test]
-    fn unix_socket_wakes_once_per_empty_to_nonempty_queue_transition() {
-        let events = Events::new().expect("wake socket");
-        let name = events.wake_pipe_name();
-        let mut client = UnixStream::connect(&name).expect("connect wake socket client");
-        client
-            .set_nonblocking(true)
-            .expect("nonblocking wake socket client");
-
-        events.push(serde_json::json!({"type":"first"}));
-        let mut byte = [0u8; 1];
-        client.read_exact(&mut byte).expect("read first wake");
-        assert_eq!(byte, [1]);
-
-        events.push(serde_json::json!({"type":"second"}));
-        let error = client
-            .read(&mut byte)
-            .expect_err("queued bursts must coalesce wake signals");
-        assert_eq!(error.kind(), ErrorKind::WouldBlock);
-
-        events
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        events.push(serde_json::json!({"type":"third"}));
-        client.read_exact(&mut byte).expect("read rearmed wake");
-        assert_eq!(byte, [1]);
-
-        drop(client);
-        drop(events);
-        assert!(
-            !Path::new(&name).exists(),
-            "wake socket must be removed on drop"
-        );
-    }
-}
+mod unix_tests;

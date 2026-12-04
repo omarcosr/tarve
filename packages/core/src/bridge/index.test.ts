@@ -1,6 +1,60 @@
 import { describe, expect, test } from "bun:test";
 import { NATIVE_ABI_VERSION, PROTOCOL_VERSION } from "../protocol";
-import { assertNativeAbiVersion, drainNativeEvents, pollNativeEvent , documentJson } from "./index";
+import { assertNativeAbiVersion, BunFfiBridge, drainNativeEvents, pollNativeEvent , documentJson } from "./index";
+import { NodeSetsCommand } from "../app/node-sets";
+import { decodeWire } from "./wire";
+
+describe("a signal flush's sets on a library with tarve_send_sets (Android QuickJS)", () => {
+  /** A bridge on a stand-in library whose tarve_send_sets answers `code`. */
+  function bridgeOn(code: number) {
+    const sets: unknown[][] = [];
+    const frames: unknown[] = [];
+    const bridge = new BunFfiBridge();
+    (bridge as unknown as { library: unknown }).library = {
+      close() {},
+      symbols: {
+        tarve_send: (buffer: Uint8Array, length: number) => { frames.push(decodeWire(buffer.slice(0, length))); return 0; },
+        tarve_send_sets: (ids: string[], keys: unknown[], values: unknown[]) => { sets.push([[...ids], [...keys], [...values]]); return code; },
+        tarve_last_error: (buffer: Uint8Array, capacity: number) => {
+          const message = new TextEncoder().encode("bad sets").subarray(0, capacity);
+          buffer.set(message);
+          return message.length;
+        },
+      },
+    };
+    return { bridge, sets, frames };
+  }
+  const flush = () => {
+    const command = new NodeSetsCommand();
+    command.addValue("a", "left", 1);
+    command.add("b", undefined, "t");
+    return command;
+  };
+
+  test("go through it, with no wire frame", () => {
+    const { bridge, sets, frames } = bridgeOn(0);
+    bridge.send(flush() as never);
+    expect(sets).toEqual([[["a", "b"], ["left", undefined], [1, { style: undefined, text: "t" }]]]);
+    expect(frames).toEqual([]);
+  });
+
+  test("go as a wire frame when it leaves them to JS, and other commands always do", () => {
+    const { bridge, sets, frames } = bridgeOn(1);
+    bridge.send(flush() as never);
+    bridge.send({ type: "windowTitle", title: "w" });
+    expect(sets).toHaveLength(1);
+    expect(frames).toEqual([
+      { type: "setNodes", nodes: [{ id: "a", style: { left: 1 } }, { id: "b", text: "t" }] },
+      { type: "windowTitle", title: "w" },
+    ]);
+  });
+
+  test("throw native's error when it fails", () => {
+    const { bridge, frames } = bridgeOn(-1);
+    expect(() => bridge.send(flush() as never)).toThrow("bad sets");
+    expect(frames).toEqual([]);
+  });
+});
 
 describe("native ABI compatibility", () => {
   test("is versioned independently from the JSON protocol", () => {

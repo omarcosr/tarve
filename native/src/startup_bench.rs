@@ -3,6 +3,10 @@
 
 #[test]
 #[ignore]
+#[expect(
+    clippy::print_stderr,
+    reason = "manual probe: its output is the result"
+)]
 fn startup_profile() {
     let Some(path) = std::env::var_os("TARVE_DOC") else {
         return;

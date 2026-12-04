@@ -3,6 +3,9 @@
 
 interface TjsFileHandle {
   read(buffer: Uint8Array, position?: number): Promise<number | null>;
+  write(buffer: Uint8Array, position?: number): Promise<number>;
+  /** fsync(2): the file's data and metadata on disk. */
+  sync(): Promise<void>;
   stat(): Promise<{ size: number }>;
   close(): Promise<void>;
 }
@@ -27,7 +30,10 @@ interface TjsGlobal {
   exit(code?: number): never;
   open(path: string, mode: string): Promise<TjsFileHandle>;
   stat(path: string): Promise<{ size: number }>;
-  makeDir(path: string, options?: { recursive?: boolean }): Promise<void>;
+  /** Of a link itself, not what it points to. */
+  lstat(path: string): Promise<{ mode: number; uid: number; isDirectory: boolean; isSymbolicLink: boolean }>;
+  readonly system: { readonly userInfo: { readonly userId: number } };
+  makeDir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   remove(path: string): Promise<void>;

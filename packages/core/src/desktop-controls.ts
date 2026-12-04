@@ -259,8 +259,15 @@ export function DataGrid<T>({
   if (sort && sortMode === "local") {
     const column = columns.find(candidate => candidate.key === sort.column)!;
     const direction = sort.direction === "asc" ? 1 : -1;
-    visible = [...visible].sort((a, b) => direction * (column.compare?.(a.row, b.row)
-      ?? compareGridValues(gridValue(column, a.row, a.sourceIndex), gridValue(column, b.row, b.sourceIndex))));
+    if (column.compare) {
+      visible = [...visible].sort((a, b) => direction * (column.compare?.(a.row, b.row)
+        ?? compareGridValues(gridValue(column, a.row, a.sourceIndex), gridValue(column, b.row, b.sourceIndex))));
+    } else {
+      const shown = visible;
+      const values = shown.map(entry => gridValue(column, entry.row, entry.sourceIndex));
+      const order = shown.map((_, index) => index).sort((a, b) => direction * compareGridValues(values[a], values[b]));
+      visible = order.map(index => shown[index]!);
+    }
   }
   const toggleSelection = (entry: GridEntry<T>) => {
     if (selectionMode === "none") return;

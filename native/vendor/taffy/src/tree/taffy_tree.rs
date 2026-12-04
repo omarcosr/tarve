@@ -995,6 +995,79 @@ impl<NodeContext> TaffyTree<NodeContext> {
         Ok(true)
     }
 
+    /// Tarve patch: gives `node_id` the insets `inset` and, when it is an absolutely positioned
+    /// child of a left-to-right flex container that clips it, placed by its `left` and `top`
+    /// lengths with a fixed size and fixed margins, moves it where the container's layout would
+    /// (`perform_absolute_layout_on_absolute_children`, the same arithmetic) and rounds its
+    /// subtree in place, laying out nothing else: then neither its size nor anything outside the
+    /// container depends on where it is. Returns false for any other case, with the style set
+    /// and the node marked dirty: a layout places it.
+    pub fn move_absolute(
+        &mut self,
+        node_id: NodeId,
+        inset: crate::geometry::Rect<crate::style::LengthPercentageAuto>,
+    ) -> bool {
+        use crate::geometry::Point;
+        use crate::style::{LengthPercentage, LengthPercentageAuto, Overflow, Position};
+        use crate::util::MaybeResolve;
+        let key: DefaultKey = node_id.into();
+        std::rc::Rc::make_mut(&mut self.nodes[key].style).inset = inset;
+        let _ = self.mark_dirty(node_id);
+        let Some(parent) = self.parents[key] else {
+            return false;
+        };
+        let style = &*self.nodes[key].style;
+        let parent_style = &*self.nodes[parent.into()].style;
+        let length = |value: LengthPercentageAuto| value.maybe_resolve(None, |_, _| 0.0);
+        let fixed = |value: LengthPercentage| value.maybe_resolve(None, |_, _| 0.0);
+        let clips = |overflow: Overflow| matches!(overflow, Overflow::Hidden | Overflow::Clip);
+        let covered = parent_style.display == Display::Flex
+            && !parent_style.direction.is_rtl()
+            && clips(parent_style.overflow.x)
+            && clips(parent_style.overflow.y)
+            && style.position == Position::Absolute
+            && style.display != Display::None
+            && style.size.width.maybe_resolve(None, |_, _| 0.0).is_some()
+            && style.size.height.maybe_resolve(None, |_, _| 0.0).is_some();
+        let (true, Some(left), Some(top), Some(margin_left), Some(margin_top), Some(border_left), Some(border_top)) = (
+            covered,
+            length(style.inset.left),
+            length(style.inset.top),
+            length(style.margin.left),
+            length(style.margin.top),
+            fixed(parent_style.border.left),
+            fixed(parent_style.border.top),
+        ) else {
+            return false;
+        };
+        // A left-to-right container adds no scrollbar offset at the start edges.
+        let location = Point { x: left + border_left + 0.0 + margin_left, y: top + border_top + 0.0 + margin_top };
+        self.nodes[key].unrounded_layout.location = location;
+        if self.config.use_rounding {
+            // Summed from the root down, in the order `round_layout` sums them.
+            let mut ancestors = Vec::new();
+            let mut current = Some(parent);
+            while let Some(ancestor) = current {
+                ancestors.push(ancestor);
+                current = self.parents[ancestor.into()];
+            }
+            let (mut parent_x, mut parent_y) = (0.0, 0.0);
+            for ancestor in ancestors.into_iter().rev() {
+                let location = self.nodes[ancestor.into()].unrounded_layout.location;
+                parent_x += location.x;
+                parent_y += location.y;
+            }
+            let mut taffy_view = TaffyView {
+                taffy: self,
+                measure_function: |inputs, _, _, style: &Style| {
+                    compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
+                },
+            };
+            round_subtree_layout(&mut taffy_view, node_id, parent_x, parent_y);
+        }
+        true
+    }
+
     /// Updates the stored layout of the provided `node` and its children
     pub fn compute_layout_with_measure<MeasureFunction>(
         &mut self,

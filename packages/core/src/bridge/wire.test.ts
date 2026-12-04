@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { NativeCommand, SceneDocument } from "../protocol";
 import { NodeSetsCommand } from "../app/node-sets";
-import { decodeWire, encodeCommand, encodeDocument, WireWriter } from "./wire";
+import { decodeWire, encodeCommand, encodeDocument, WIRE_VERSION, WireWriter } from "./wire";
 import { NODE_PROPS, STYLE_KEYS } from "./wire-keys";
 
 const fixtures = join(import.meta.dir, "../../../../tests/fixtures/wire");
@@ -124,16 +124,23 @@ describe("wire frames", () => {
     command.add("a", undefined, "Clicks: 1");
     command.add("b", { width: 10, height: undefined }, undefined);
     command.addValue("a", "display", "none");
+    command.addValue("c", "left", 0.1);
+    command.addValue("c", "top", -3);
+    command.addValue("c", "width", 2 ** 40 + 0.5);
+    command.addValue("c", "height", NaN);
+    command.addValue("c", "opacity", Infinity);
+    command.addValue("c", "customKey", 1.5);
     expect(decodeWire(encode(command as never))).toEqual({
       type: "setNodes",
       nodes: [
         { id: "a", style: { background: "#ff0000", opacity: 0.25 }, text: "Clicks: 1" },
         { id: "b", style: { width: 10, height: null } },
         { id: "a", style: { display: "none" } },
+        { id: "c", style: { left: 0.1, top: -3, width: 2 ** 40 + 0.5, height: null, opacity: null, customKey: 1.5 } },
       ],
     });
     // Read as a plain command it is the sets as they were added.
-    expect(command.toJSON().nodes).toHaveLength(5);
+    expect(command.toJSON().nodes).toHaveLength(11);
   });
 
   test("one writer serves every frame, and strings shared within a frame only", () => {
@@ -145,11 +152,97 @@ describe("wire frames", () => {
     expect(decodeWire(first)).toEqual({ type: "windowTitle", title: "a" });
   });
 
+  test("a reused writer writes strings of earlier frames as they are, while new ones keep coming", () => {
+    const out = new WireWriter();
+    const handles: string[] = [];
+    for (let frame = 0; frame < 1200; frame++) {
+      const command = new NodeSetsCommand();
+      for (let ball = 0; ball < 20; ball++) command.addValue(`stage/children/0/k:${ball}`, "left", frame + ball / 3);
+      command.add("label", undefined, `fps ${frame} é 漢`);
+      command.add(`n${frame}`, { foreground: `token-${frame % 7}` }, undefined);
+      expect(decodeWire(encodeCommand(command as never, out).frame(), handles)).toEqual(asJson(command.toJSON()));
+    }
+  });
+
+  test("a reused writer's node sets read back frame after frame, new nodes and odd records among them", () => {
+    const out = new WireWriter();
+    const handles: string[] = [];
+    const first = new NodeSetsCommand();
+    for (let ball = 0; ball < 3; ball++) {
+      first.addValue(`b${ball}`, "left", ball + 0.5);
+      first.addValue(`b${ball}`, "top", -ball);
+    }
+    first.add("label", undefined, "fps 1");
+    const second = new NodeSetsCommand();
+    second.addValue("b1", "left", 7);
+    second.addValue("b0", "left", 1.25);
+    second.addValue("b0", "top", NaN);
+    second.addValue("b3", "left", -0);
+    second.addValue("b2", "top", 4);
+    second.addValue("b0", "left", 2);
+    const inWindow = new NodeSetsCommand();
+    inWindow.addValue("b3", "left", 1);
+    inWindow.addValue("w0", "left", 0.75);
+    const third = new NodeSetsCommand();
+    third.addValue("b3", "left", 9.5);
+    third.addValue("b3", "top", 8);
+    third.addValue("b1", "left", 2 ** 40 + 0.5);
+    third.addValue("b1", "top", 1);
+    third.add("b2", { background: "#00ff00" }, "x");
+    const frames = [
+      encodeCommand(first as never, out).frame().slice(),
+      encodeCommand(second as never, out).frame().slice(),
+      encodeCommand({ type: "toWindow", window: "w", command: inWindow as never }, out).frame().slice(),
+      encodeCommand(third as never, out).frame().slice(),
+    ];
+    expect(frames.map(frame => decodeWire(frame, handles))).toEqual([
+      { type: "setNodes", nodes: [
+        { id: "b0", style: { left: 0.5, top: 0 } }, { id: "b1", style: { left: 1.5, top: -1 } },
+        { id: "b2", style: { left: 2.5, top: -2 } }, { id: "label", text: "fps 1" },
+      ] },
+      { type: "setNodes", nodes: [
+        { id: "b1", style: { left: 7 } }, { id: "b0", style: { left: 1.25, top: null } },
+        { id: "b3", style: { left: 0 } }, { id: "b2", style: { top: 4 } }, { id: "b0", style: { left: 2 } },
+      ] },
+      { type: "toWindow", window: "w", command: { type: "setNodes", nodes: [{ id: "b3", style: { left: 1 } }, { id: "w0", style: { left: 0.75 } }] } },
+      { type: "setNodes", nodes: [
+        { id: "b3", style: { left: 9.5, top: 8 } }, { id: "b1", style: { left: 2 ** 40 + 0.5, top: 1 } },
+        { id: "b2", style: { background: "#00ff00" }, text: "x" },
+      ] },
+    ]);
+    // Native reads the same frames in order (wire::tests).
+    frames.forEach((frame, index) => {
+      const golden = join(fixtures, `sets-${index + 1}.frame`);
+      if (process.env.TARVE_UPDATE_WIRE_FIXTURES || !existsSync(golden)) writeFileSync(golden, frame);
+      expect(Buffer.from(frame).toString("hex")).toEqual(readFileSync(golden).toString("hex"));
+    });
+  });
+
+  test("ids a frame never sent named are declared again", () => {
+    const out = new WireWriter();
+    const native: string[] = [];
+    const sets = (...ids: string[]) => {
+      const command = new NodeSetsCommand();
+      for (const id of ids) command.addValue(id, "left", 1);
+      return command;
+    };
+    const expected = (...ids: string[]) => ({ type: "setNodes" as const, nodes: ids.map(id => ({ id, style: { left: 1 } })) });
+    decodeWire(encodeCommand(sets("a") as never, out).frame(), native);
+    const throwing = sets("b");
+    throwing.add("c", { get left(): number { throw new Error("boom"); } }, undefined);
+    expect(() => encodeCommand(throwing as never, out)).toThrow("boom");
+    expect(decodeWire(encodeCommand(sets("b", "a") as never, out).frame(), native)).toEqual(expected("b", "a"));
+    // A frame native refused: the bridge makes the writer forget.
+    encodeCommand(sets("d") as never, out);
+    out.forgetHandles();
+    expect(decodeWire(encodeCommand(sets("d", "b") as never, out).frame(), native)).toEqual(expected("d", "b"));
+  });
+
   test("corrupt frames are errors", () => {
     const bytes = encode(JSON.parse(readFileSync(join(fixtures, "update.json"), "utf8")));
     for (let length = 0; length < bytes.length; length += 7) expect(() => decodeWire(bytes.subarray(0, length))).toThrow();
     const newer = bytes.slice();
-    newer[4] = 2;
+    newer[4] = WIRE_VERSION + 1;
     expect(() => decodeWire(newer)).toThrow("Wire version mismatch");
   });
 });

@@ -58,7 +58,7 @@ fn android_main(app: AndroidApp) {
     insets::attach();
     let (tx, rx) = mpsc::channel();
     let _ = MAIN.set(Mutex::new(tx.clone()));
-    let guest = app.clone();
+    let guest = app;
     let spawned = std::thread::Builder::new()
         .name("tarve-app".into())
         // QuickJS recurses on the native stack (deep component trees, JSON).

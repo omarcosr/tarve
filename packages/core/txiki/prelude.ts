@@ -36,8 +36,8 @@ globals.fetch = createFetch(globalThis.fetch.bind(globalThis));
 globals.Buffer = Buffer;
 globals.TextDecoder = withWindowsEncodings(globalThis.TextDecoder);
 // tjs:ffi frees a library (FreeLibrary/dlclose) once its object is collected, even while its
-// symbols are still held: a call then jumps into unmapped code (0xC0000005). Bun and Node.js
-// keep a library loaded until close(), so this does too.
+// symbols are still held: a call then jumps into unmapped code (0xC0000005). Bun keeps a library
+// loaded until close(), so this does too.
 const openLibraries = new Set<object>();
 globals.__tarveTxikiFfi = {
   ...ffi,
@@ -152,11 +152,50 @@ async function sizeOf(file: string): Promise<number | undefined> {
   try { return (await tjs.stat(file)).size; } catch { return undefined; }
 }
 
-/** Same cache layout as materializeAsset: <tmp>/tarve-assets/<sha256>/<name>, written once. */
-async function materialize(file: EmbeddedFile, read: (file: EmbeddedFile) => Promise<Uint8Array>): Promise<string> {
-  const directory = path.join(tjs.tmpDir, "tarve-assets", file.sha256);
-  const target = path.join(directory, file.name);
-  if (await sizeOf(target) === file.size) return target;
+/** The per-user asset cache of materializeAsset (src/embedded-assets.ts, assetCacheRoot). */
+function assetCacheRoot(): string {
+  if (TARVE_TXIKI_PLATFORM === "win32") return path.join(tjs.tmpDir, "tarve-assets");
+  const xdg = tjs.env.XDG_CACHE_HOME;
+  return path.join(xdg?.startsWith("/") ? xdg : path.join(tjs.homeDir, ".cache"), "tarve", "assets");
+}
+
+let temporaryRoot: Promise<string> | undefined;
+
+/** Where the cache goes when the home is not writable: <tmp>/tarve-assets-<uid>, only as this user's own 0700 directory. */
+function privateTemporaryRoot(): Promise<string> {
+  return temporaryRoot ??= (async () => {
+    const uid = tjs.system.userInfo.userId;
+    const directory = path.join(tjs.tmpDir, `tarve-assets-${uid}`);
+    await tjs.makeDir(directory, { mode: 0o700 }).catch(() => {});
+    const stat = await tjs.lstat(directory);
+    if (!stat.isDirectory || stat.isSymbolicLink || stat.uid !== uid || (stat.mode & 0o077) !== 0) {
+      throw new Error(`The asset cache ${directory} is not a private directory of this user; remove it and retry.`);
+    }
+    return directory;
+  })();
+}
+
+/** The cache root each copy went to: plugins' libraries (materializeAsset) follow the native library. */
+let usedRoot: string | undefined;
+
+/**
+ * Same cache layout as materializeAsset: <cache>/<sha256>/<name>, written once. A copy in the
+ * per-user cache, else in the temporary one (a home that is not writable: a container's HOME=/,
+ * systemd's ProtectHome). `broken`: a copy that did not load, replaced.
+ */
+async function materialize(file: EmbeddedFile, read: (file: EmbeddedFile) => Promise<Uint8Array>, broken?: string): Promise<string> {
+  const preferred = assetCacheRoot();
+  const cached = async (root: string | undefined) => {
+    const target = root && path.join(root, file.sha256, file.name);
+    if (!target || await sizeOf(target) !== file.size) return undefined;
+    usedRoot = root;
+    return target;
+  };
+  if (broken) await tjs.remove(broken).catch(() => {});
+  else {
+    const found = await cached(preferred) ?? (TARVE_TXIKI_PLATFORM === "win32" ? undefined : await cached(await privateTemporaryRootIfPresent()));
+    if (found) return found;
+  }
   const stored = await read(file);
   const bytes = file.gzip ? await gunzip(stored) : stored;
   const hash = createHash("sha256");
@@ -164,9 +203,37 @@ async function materialize(file: EmbeddedFile, read: (file: EmbeddedFile) => Pro
   if (bytes.length !== file.size || hash.digest("hex") !== file.sha256) {
     throw new Error(`Embedded file ${file.name} does not match its build-time digest; rebuild the executable.`);
   }
-  await tjs.makeDir(directory, { recursive: true });
+  let root = preferred;
+  let target: string;
+  try {
+    target = await publish(path.join(root, file.sha256), file, bytes);
+  } catch (error) {
+    if (TARVE_TXIKI_PLATFORM === "win32") throw error;
+    root = await privateTemporaryRoot();
+    target = await publish(path.join(root, file.sha256), file, bytes);
+  }
+  usedRoot = root;
+  return target;
+}
+
+/** The temporary cache when it exists already (a copy there is used only once it checks out). */
+async function privateTemporaryRootIfPresent(): Promise<string | undefined> {
+  if (await sizeOf(path.join(tjs.tmpDir, `tarve-assets-${tjs.system.userInfo.userId}`)) === undefined) return undefined;
+  return privateTemporaryRoot();
+}
+
+async function publish(directory: string, file: EmbeddedFile, bytes: Uint8Array): Promise<string> {
+  const target = path.join(directory, file.name);
+  await tjs.makeDir(directory, { recursive: true, mode: 0o700 });
   const temporary = `${target}.${crypto.randomUUID()}.tmp`;
-  await tjs.writeFile(temporary, bytes);
+  // Flushed before the rename: a crash leaves no truncated copy of the right name.
+  const handle = await tjs.open(temporary, "wx");
+  try {
+    for (let done = 0; done < bytes.length;) done += await handle.write(bytes.subarray(done));
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
   try {
     await tjs.rename(temporary, target);
   } catch (error) {
@@ -181,7 +248,22 @@ const blob = await embeddedFiles();
 try {
   const paths: Record<string, string> = {};
   for (const file of blob.files) paths[file.name] = await materialize(file, blob.read);
+  // A cached copy is trusted by its size: load the library here, while it can still be extracted
+  // again, once, if it does not load. The handle stays open, so the app's own open reuses it.
+  const native = blob.files.find(file => file.name === TARVE_TXIKI_NATIVE_NAME);
+  if (native) {
+    const definitions = { tarve_abi_version: { args: [], returns: "u32" } } as const;
+    let library: object;
+    try {
+      library = ffi.dlopen(paths[native.name]!, definitions);
+    } catch {
+      paths[native.name] = await materialize(native, blob.read, paths[native.name]);
+      library = ffi.dlopen(paths[native.name]!, definitions);
+    }
+    openLibraries.add(library);
+  }
   globals.__tarveAssets = paths;
+  globals.__tarveAssetCacheRoot = usedRoot;
   globals.__tarveNativePath = paths[TARVE_TXIKI_NATIVE_NAME] ?? tjs.env.TARVE_NATIVE;
 } finally {
   await blob.close();

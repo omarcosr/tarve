@@ -421,8 +421,8 @@ pub(super) fn open_with(
     unsafe {
         let mut attributes = None;
         MFCreateAttributes(&mut attributes, 3).map_err(other)?;
-        let attributes =
-            attributes.ok_or(Fallback::Other("media attributes were not created".into()))?;
+        let attributes = attributes
+            .ok_or_else(|| Fallback::Other("media attributes were not created".into()))?;
         attributes
             .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)
             .map_err(other)?;

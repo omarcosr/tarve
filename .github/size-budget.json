@@ -1,0 +1,22 @@
+{
+  "$comment": "Bytes, checked by scripts/size-budget.ts in ci.yml. Set to the CI-built sizes shipped in @tarve/core 0.14.0 plus 3%, rounded up to 100 kB; the tarball as CI packs it (that package without native/android, repacked with bun pm pack: 105,656,586 bytes). Raising one is a deliberate change: do it in the change that adds the weight, with the reason. Shrinking never justifies a performance regression (AGENTS.md).",
+  "native": {
+    "win32-x64": {
+      "full": 30000000,
+      "core": 16100000,
+      "rich": 18300000,
+      "media": 20600000,
+      "rich-media": 22800000
+    },
+    "linux-x64": {
+      "full": 33100000,
+      "core": 26800000,
+      "rich": 29100000,
+      "media": 30800000,
+      "rich-media": 33100000
+    }
+  },
+  "package": {
+    "tarve-core": 108900000
+  }
+}

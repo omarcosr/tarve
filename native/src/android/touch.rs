@@ -197,6 +197,7 @@ pub(crate) fn fling_step() -> Vec<WindowEvent> {
     let device = f.device;
     if ended {
         *fling = None;
+        drop(fling);
         return vec![
             scroll(device, dx, dy, TouchPhase::Ended),
             WindowEvent::CursorLeft { device_id: device },

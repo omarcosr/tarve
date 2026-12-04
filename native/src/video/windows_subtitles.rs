@@ -116,6 +116,7 @@ impl Subtitles {
             .and_then(|index| state.cues.get(&index))
             .map(|cues| cue_text_at(cues, time))
             .unwrap_or_default();
+        drop(state);
         if text != self.shown {
             self.shown = text.clone();
             out.push(("cuechange", "cueText", Value::String(text)));

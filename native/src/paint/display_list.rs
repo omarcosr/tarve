@@ -777,7 +777,15 @@ pub(crate) trait ItemOut {
     /// Retained painting (`PaintTarget::cache_begin`): true when the painter can skip the
     /// subtree, which then records nothing.
     fn cache_begin(&mut self, key: u64, reuse: bool) -> bool;
+    /// `PaintTarget::cache_begin_at`.
+    fn cache_begin_at(&mut self, key: u64, reuse: bool, _origin: Point, _movable: bool) -> bool {
+        self.cache_begin(key, reuse)
+    }
+    fn moves_spans(&self) -> bool {
+        false
+    }
     fn cache_end(&mut self);
+    fn cache_pin(&mut self) {}
 }
 
 /// Turns the painter's calls into display items, each kept as the call was made (see the
@@ -867,12 +875,24 @@ impl<O: ItemOut> PaintTarget for ItemWriter<O> {
         self.0.cache_begin(key, reuse)
     }
 
+    fn cache_begin_at(&mut self, key: u64, reuse: bool, origin: Point, movable: bool) -> bool {
+        self.0.cache_begin_at(key, reuse, origin, movable)
+    }
+
+    fn moves_spans(&self) -> bool {
+        self.0.moves_spans()
+    }
+
     fn cache_end(&mut self) {
         self.0.cache_end();
     }
 
     fn cache_taint(&mut self) {
         self.0.item(DisplayItem::CacheTaint);
+    }
+
+    fn cache_pin(&mut self) {
+        self.0.cache_pin();
     }
 
     fn sharp_inset_shadow(
@@ -1018,8 +1038,17 @@ impl<P: PaintTarget> ItemOut for Encoder<'_, P> {
     fn cache_begin(&mut self, key: u64, reuse: bool) -> bool {
         self.target.cache_begin(key, reuse)
     }
+    fn cache_begin_at(&mut self, key: u64, reuse: bool, origin: Point, movable: bool) -> bool {
+        self.target.cache_begin_at(key, reuse, origin, movable)
+    }
+    fn moves_spans(&self) -> bool {
+        self.target.moves_spans()
+    }
     fn cache_end(&mut self) {
         self.target.cache_end();
+    }
+    fn cache_pin(&mut self) {
+        self.target.cache_pin();
     }
 }
 
