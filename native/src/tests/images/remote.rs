@@ -4,14 +4,14 @@ use super::*;
 #[test]
 fn remote_images_load_once_painted_and_lay_out_again() {
     let mut shown = node("shown", "image", json!({"width":16}), vec![]);
-    shown.src = "https://example.com/cover.png".into();
+    shown.extra_mut().src = "https://example.com/cover.png".into();
     let mut below = node(
         "below",
         "image",
         json!({"position":"absolute","top":1000,"width":10,"height":10}),
         vec![],
     );
-    below.src = "https://example.com/later.png".into();
+    below.extra_mut().src = "https://example.com/later.png".into();
     let mut tree = Tree::new(root(vec![shown, below]));
     tree.compute(200.0, 100.0).unwrap();
     assert!(tree.warnings.is_empty(), "{:?}", tree.warnings);
@@ -81,7 +81,7 @@ fn a_failed_sharper_fetch_keeps_the_image_shown_and_asks_again_when_shown_again(
             json!({"width":width,"height":height}),
             vec![],
         );
-        image.src = url.into();
+        image.extra_mut().src = url.into();
         root(vec![image])
     };
     let jpeg = encoded(&gradient(400, 300), image::ImageFormat::Jpeg);
@@ -229,7 +229,7 @@ fn a_larger_size_wanted_while_a_sharper_fetch_runs_is_fetched_after_it() {
     let url = "https://example.com/hover.jpg";
     let photo = |style: serde_json::Value| {
         let mut image = node("photo", "image", style, vec![]);
-        image.src = url.into();
+        image.extra_mut().src = url.into();
         root(vec![image])
     };
     let jpeg = encoded(&gradient(800, 600), image::ImageFormat::Jpeg);
@@ -270,7 +270,7 @@ fn a_larger_size_wanted_while_a_sharper_fetch_runs_is_fetched_after_it() {
 #[test]
 fn failed_remote_images_retry_when_shown_again_and_schemes_ignore_case() {
     let mut image = node("img", "image", json!({"width":10,"height":10}), vec![]);
-    image.src = "HTTPS://example.com/x.png".into();
+    image.extra_mut().src = "HTTPS://example.com/x.png".into();
     let mut tree = Tree::new(root(vec![image.clone()]));
     tree.compute(100.0, 100.0).unwrap();
     assert!(

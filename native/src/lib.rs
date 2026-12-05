@@ -122,10 +122,13 @@ pub(crate) mod counting_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicIsize, Ordering};
     pub static LIVE: AtomicIsize = AtomicIsize::new(0);
+    /// The most `LIVE` has been since a probe last set it (to `LIVE`).
+    pub static PEAK: AtomicIsize = AtomicIsize::new(0);
     pub struct Counting;
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            let live = LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            PEAK.fetch_max(live + layout.size() as isize, Ordering::Relaxed);
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -133,7 +136,10 @@ pub(crate) mod counting_alloc {
             unsafe { System.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            LIVE.fetch_add(size as isize - layout.size() as isize, Ordering::Relaxed);
+            let grown = size as isize - layout.size() as isize;
+            // A move holds both blocks for a moment.
+            let live = LIVE.fetch_add(grown, Ordering::Relaxed);
+            PEAK.fetch_max(live + size as isize, Ordering::Relaxed);
             unsafe { System.realloc(ptr, layout, size) }
         }
     }
@@ -287,6 +293,28 @@ pub(crate) fn release_free_memory() {
     // SAFETY: mi_collect only walks and trims mimalloc's own heap state.
     unsafe {
         mi_collect(true);
+    }
+    // What the window's thread frees of blocks other threads allocated (the nodes the JS
+    // thread decoded in `tarve_send`) goes back to those threads' heaps: they collect too,
+    // the next time they call in (`collect_if_released`).
+    RELEASE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+static RELEASE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the calling thread's free allocator pages once per `release_free_memory` since it
+/// last did: a thread that allocates what the window's thread frees calls it as it calls in.
+pub(crate) fn collect_if_released() {
+    thread_local! {
+        static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let generation = RELEASE_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    if SEEN.with(|seen| seen.replace(generation)) != generation {
+        #[cfg(feature = "mimalloc")]
+        // SAFETY: as in `release_free_memory`, for this thread's heap.
+        unsafe {
+            mi_collect(true);
+        }
     }
 }
 

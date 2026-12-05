@@ -3,7 +3,11 @@ use super::{BoxRect, Tree, Vec2};
 
 impl Tree {
     /// The absolute origin of `id`, whose parent starts at `parent`.
-    pub(super) fn layout_origin(&self, id: &str, parent: (f64, f64)) -> Result<(f64, f64), String> {
+    pub(super) fn layout_origin(
+        &self,
+        id: impl super::EntryKey,
+        parent: (f64, f64),
+    ) -> Result<(f64, f64), String> {
         let entry = &self.entries[id];
         let layout_id = entry.layout_id.unwrap();
         let size = self
@@ -21,12 +25,13 @@ impl Tree {
             parent.1 + unrounded.location.y as f64,
         );
         // A popup's anchor (its parent, the trigger) and the window are laid out before it.
-        let popup_frame = (entry.node.portal && entry.node.dismiss_on_outside && id != self.root)
-            .then(|| {
-                let anchor = self.entries[entry.parent.as_ref()?].rect;
-                Some((anchor, self.entries[&self.root].rect))
-            })
-            .flatten();
+        let popup_frame =
+            (entry.node.portal && entry.node.dismiss_on_outside && entry.node.id != self.root)
+                .then(|| {
+                    let anchor = self.entries[entry.parent.as_ref()?].rect;
+                    Some((anchor, self.entries[&self.root].rect))
+                })
+                .flatten();
         Ok(match popup_frame {
             Some((anchor, view)) => keep_popup_in_view(
                 origin,
@@ -92,25 +97,27 @@ impl Tree {
     /// How far `id`'s layout position is from where it shows: the scroll of
     /// every ancestor, less the shift a top-level portal on the chain takes
     /// from its `positionTryFallbacks`.
-    pub(super) fn ancestor_scroll_offset(&self, id: &str) -> Vec2 {
-        let mut offset = self.scroll_offset(id);
-        let mut node = Some(id);
-        while let Some(node_id) = node {
-            if self.entries[node_id].node.portal {
-                offset -= self.position_try_shift(node_id);
+    pub(super) fn ancestor_scroll_offset(&self, id: impl super::EntryKey) -> Vec2 {
+        let key = self.entries[id].node.key;
+        let mut offset = self.scroll_offset(key);
+        let mut node = Some(key);
+        while let Some(node_key) = node {
+            let entry = &self.entries[node_key];
+            if entry.node.portal {
+                offset -= self.position_try_shift(&entry.node.id);
             }
-            node = self.entries[node_id].parent.as_deref();
+            node = entry.parent;
         }
         offset
     }
 
-    pub(super) fn scroll_offset(&self, id: &str) -> Vec2 {
+    pub(super) fn scroll_offset(&self, id: impl super::EntryKey) -> Vec2 {
         let mut offset = Vec2::ZERO;
-        let mut parent = self.entries[id].parent.as_deref();
-        while let Some(parent_id) = parent {
-            let entry = &self.entries[parent_id];
+        let mut parent = self.entries[id].parent;
+        while let Some(parent_key) = parent {
+            let entry = &self.entries[parent_key];
             offset += Vec2::new(entry.scroll_x, entry.scroll);
-            parent = entry.parent.as_deref();
+            parent = entry.parent;
         }
         offset
     }
@@ -142,7 +149,7 @@ impl Tree {
         let Ok(fallbacks) = crate::protocol::position_try_fallbacks(value) else {
             return Vec2::ZERO;
         };
-        let Some(parent) = entry.parent.as_deref() else {
+        let Some(parent) = self.entries.parent_of(entry) else {
             return Vec2::ZERO;
         };
         // A portal its parent portal draws in place moves with that parent.
@@ -193,18 +200,24 @@ impl Tree {
             .collect();
         portals.sort_by(|a, b| {
             self.stacking
-                .get(a)
+                .get(&self.key_of(a))
                 .copied()
                 .unwrap_or(0.0)
-                .total_cmp(&self.stacking.get(b).copied().unwrap_or(0.0))
+                .total_cmp(&self.stacking.get(&self.key_of(b)).copied().unwrap_or(0.0))
         });
         if let Some(portal) = portals.last() {
             return vec![portal.clone()];
         }
         // No open popup: an in-flow box (a menu inside the page) dismisses the same way.
-        self.order
+        let mut dismissers: Vec<&String> = self
+            .index
+            .dismissers
             .iter()
-            .rev()
+            .filter(|id| self.entries.contains_key(*id))
+            .collect();
+        dismissers.sort_by(|a, b| self.document_order(b, a));
+        dismissers
+            .into_iter()
             .filter(|id| {
                 let node = &self.entries[*id].node;
                 if !node.dismiss_on_outside || node.portal {
@@ -216,7 +229,7 @@ impl Tree {
                     if entry.node.string("display", "flex") == "none" {
                         return false;
                     }
-                    current = entry.parent.as_deref();
+                    current = self.entries.parent_of(entry);
                 }
                 true
             })

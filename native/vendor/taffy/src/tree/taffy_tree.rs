@@ -113,6 +113,10 @@ struct NodeData {
     /// The cached results of the layout computation
     pub(crate) cache: Cache,
 
+    /// Tarve patch: a layout sizes and places this node but leaves its subtree as it was
+    /// (`TaffyTree::set_deferred`).
+    pub(crate) deferred: bool,
+
     /// The computation result from layout algorithm
     #[cfg(feature = "detailed_layout_info")]
     pub(crate) detailed_layout_info: DetailedLayoutInfo,
@@ -134,6 +138,7 @@ impl NodeData {
             unrounded_layout: Layout::new(),
             final_layout: Layout::new(),
             has_context: false,
+            deferred: false,
             #[cfg(feature = "detailed_layout_info")]
             detailed_layout_info: DetailedLayoutInfo::None,
         }
@@ -301,6 +306,19 @@ where
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             debug_log!("HIDDEN");
             return compute_hidden_layout(self, node_id);
+        }
+
+        // Tarve patch: a deferred node is sized as a measure sizes it (the same algorithm, so the
+        // same size) and its parent places it, but nothing inside it is laid out: its subtree
+        // keeps its last layout until `compute_subtree_layout_with_measure` lays it out.
+        if inputs.run_mode == RunMode::PerformLayout && self.taffy.nodes[node_id.into()].deferred {
+            let measured = self.compute_child_layout(
+                node_id,
+                LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
+                #[cfg(feature = "block_layout")]
+                None,
+            );
+            return LayoutOutput::from_outer_size(measured.size);
         }
 
         // We run the following wrapped in "compute_cached_layout", which will check the cache for an entry matching the node and inputs and:
@@ -529,6 +547,11 @@ where
     #[inline(always)]
     fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
         self.taffy.nodes[node_id.into()].final_layout = *layout;
+    }
+
+    #[inline(always)]
+    fn rounds_children(&self, node_id: NodeId) -> bool {
+        !self.taffy.nodes[node_id.into()].deferred
     }
 }
 
@@ -851,6 +874,11 @@ impl<NodeContext> TaffyTree<NodeContext> {
             self.mark_dirty(node)?;
         }
         Ok(())
+    }
+
+    /// Tarve patch: whether layouts leave the subtree of `node` as it is (see `compute_child_layout`).
+    pub fn set_deferred(&mut self, node: NodeId, deferred: bool) {
+        self.nodes[node.into()].deferred = deferred;
     }
 
     /// Tarve patch: the shared style of a node.

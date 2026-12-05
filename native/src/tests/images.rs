@@ -42,7 +42,7 @@ fn photo(name: &str) -> String {
 
 fn image_node(id: &str, src: &str, style: serde_json::Value) -> Node {
     let mut image = node(id, "image", style, vec![]);
-    image.src = src.into();
+    image.extra_mut().src = src.into();
     image
 }
 
@@ -456,7 +456,7 @@ fn idle_remote_images_stay_as_long_as_their_whole_decode_would_and_are_not_fetch
 #[test]
 fn the_web_host_is_asked_for_remote_images_once_painted_as_before() {
     let mut shown = node("shown", "image", json!({"width":16,"height":16}), vec![]);
-    shown.src = "https://example.com/shown.png".into();
+    shown.extra_mut().src = "https://example.com/shown.png".into();
     // A page below: the native fetchers take it ahead, the web host only once it is painted.
     let mut near = node(
         "near",
@@ -464,7 +464,7 @@ fn the_web_host_is_asked_for_remote_images_once_painted_as_before() {
         json!({"position":"absolute","top":150,"width":10,"height":10}),
         vec![],
     );
-    near.src = "https://example.com/near.png".into();
+    near.extra_mut().src = "https://example.com/near.png".into();
     let mut tree = Tree::new(root(vec![shown, near]));
     tree.compute(200.0, 100.0).unwrap();
     assert_eq!(
@@ -492,7 +492,7 @@ fn removed_images_are_released_from_cache() {
     let path = std::env::temp_dir().join(format!("tarve-image-cache-{}.png", std::process::id()));
     image::RgbaImage::new(4, 4).save(&path).unwrap();
     let mut image = node("image", "image", json!({"width":4,"height":4}), vec![]);
-    image.src = path.to_string_lossy().into_owned();
+    image.extra_mut().src = path.to_string_lossy().into_owned();
     let mut tree = Tree::new(root(vec![image]));
     tree.compute(100.0, 100.0).unwrap();
     tree.scene(1.0);
@@ -504,7 +504,7 @@ fn removed_images_are_released_from_cache() {
     let others: Vec<Node> = (0..300)
         .map(|i| {
             let mut other = node(&format!("other-{i}"), "image", json!({"width":4,"height":4}), vec![]);
-            other.image = Some(
+            other.extra_mut().image = Some(
                 serde_json::from_value(json!({"kind":"rgba","key":format!("k{i}"),"data":"AAAA/w==","width":1,"height":1}))
                     .unwrap(),
             );
@@ -525,7 +525,7 @@ fn released_image_pixels_come_back_when_a_texture_needs_them() {
         .save(&path)
         .unwrap();
     let mut image = node("image", "image", json!({"width":4,"height":4}), vec![]);
-    image.src = path.to_string_lossy().into_owned();
+    image.extra_mut().src = path.to_string_lossy().into_owned();
     let mut tree = Tree::new(root(vec![image]));
     tree.compute(100.0, 100.0).unwrap();
     tree.scene(1.0);

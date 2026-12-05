@@ -543,7 +543,13 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	var kids []*NNode
 	if !isText && !isRichLeaf && children != nil {
 		c.font = d.childFont
-		kids = c.visit(children, id+"/children", childGroup, nil)
+		// As the TypeScript reconciler names them: a list's items `<id>/<index>` or `<id>/k:<key>`, a single child `<id>/c`.
+		base := id + "/c"
+		switch children.(type) {
+		case []Child, []*VNode:
+			base = id
+		}
+		kids = c.visit(children, base, childGroup, nil)
 		c.font = parentFont
 	}
 	if kids == nil {

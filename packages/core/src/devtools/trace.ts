@@ -5,7 +5,7 @@ import { setComponentTrace, type ComponentTrace } from "../reconciler";
 
 /** One function component of a traced render: what it rendered and the components inside it. */
 export interface ComponentFrame {
-  /** Stable across renders: the component's tree path and name (`root/children/0|Counter`). */
+  /** Stable across renders: the component's tree path and name (`root/0/2|Counter`). */
   key: string;
   name: string;
   path: string;

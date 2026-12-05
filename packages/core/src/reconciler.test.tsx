@@ -586,6 +586,39 @@ describe("native TSX protocol", () => {
       { type: "children", id: "parent", children: ["b", "a"] },
     ]);
   });
+  test("keys holding slashes and hashes never give two nodes one id", () => {
+    const rows = ["fruits", "fruits/c", "fruits/0", "a", "a", "a#1", "50%"];
+    const tree = compileTree(<Window><Column id="list">{rows.map(key => <Row key={key}><Text>{key}</Text></Row>)}</Column></Window>);
+    const texts = [...tree.nodes.values()].filter(node => node.kind === "text").map(node => node.text);
+    expect(texts).toEqual(rows);
+  });
+  test("a single child and the first item of a list that replaces it are different nodes", () => {
+    const view = (items: string[]) => compileTree(<Window><Column id="results">
+      {items.length ? items.map(item => <Row><Text>{item}</Text></Row>) : <Text>No results</Text>}
+    </Column></Window>);
+    const empty = view([]);
+    const mutations = diffTreeMutations(empty, view(["one", "two"]));
+    expect(mutations).not.toBeNull();
+    expect(mutations!.filter(m => m.type === "remove").map(m => (m as { id: string }).id)).toEqual([empty.nodes.get("results")!.children[0]!.id]);
+    expect(mutations!.filter(m => m.type === "create").length).toBe(4);
+  });
+  test("a node moved out of a removed subtree is moved, not removed, next to reused rows", () => {
+    const scope = {};
+    const rows = () => Array.from({ length: 20 }, (_, i) => <Row key={i}><Text>{`row ${i}`}</Text></Row>);
+    const view = (moved: boolean) => compileTree(<Window>
+      <Column id="list">{rows()}</Column>
+      {moved ? <Column id="right"><Text id="item">I</Text></Column> : <Column id="left"><Column id="box"><Text id="item">I</Text></Column></Column>}
+    </Window>, false, "auto", [], scope);
+    const before = view(false);
+    const mutations = diffTreeMutations(before, view(true))!;
+    expect(mutations.map(m => m.type === "children" ? [m.type, m.id, m.children] : [m.type, m.type === "remove" ? m.id : m.node.id])).toEqual([
+      ["create", "right"],
+      ["children", "root", ["list", "right"]],
+      ["children", "right", ["item"]],
+      ["remove", "left"],
+      ["remove", "box"],
+    ]);
+  });
   test("style snapshots detect mutations to shared inset objects", () => {
     const padding = { left: 8 };
     const view = () => compileTree(<Window><Column id="column" padding={padding}/></Window>);

@@ -262,6 +262,9 @@ pub fn round_subtree_layout(tree: &mut impl RoundTree, node_id: NodeId, parent_x
 
         tree.set_final_layout(node_id, &layout);
 
+        if !tree.rounds_children(node_id) {
+            return;
+        }
         let child_count = tree.child_count(node_id);
         for index in 0..child_count {
             let child = tree.get_child_id(node_id, index);

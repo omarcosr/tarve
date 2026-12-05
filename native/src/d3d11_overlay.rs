@@ -38,6 +38,13 @@ pub(crate) struct OverlayPlacement {
 }
 
 impl OverlayPlacement {
+    /// Its clip (rectangle and corners), or the whole plane when it has none: what turns
+    /// reaches past its own rectangle.
+    pub(crate) fn visible_or_window(&self) -> ([f32; 4], [f32; 4]) {
+        self.clip
+            .unwrap_or(([-1.0e6, -1.0e6, 1.0e6, 1.0e6], [0.0; 4]))
+    }
+
     /// The visible part: the picture inside its clip, with the clip's corners.
     pub(crate) fn visible(&self) -> ([f32; 4], [f32; 4]) {
         match self.clip {
@@ -92,7 +99,34 @@ pub(crate) struct Composition {
     root: IDCompositionVisual,
     ui: IDCompositionVisual,
     layers: HashMap<String, Layer>,
+    /// `spin` subtrees turned by DWM, above the UI (`set_spin`).
+    spins: HashMap<String, Spin>,
+    /// Spinners hold still (the window is minimized or hidden): DWM turns nothing.
+    spins_paused: bool,
     dirty: bool,
+}
+
+/// What a spinner's layer shows and how it turns (`Composition::set_spin`).
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct SpinPlacement {
+    /// The picture's rectangle in window device pixels, and the clip around it.
+    pub placement: OverlayPlacement,
+    /// The point it turns about, in window device pixels.
+    pub pivot: [f32; 2],
+    /// Milliseconds per turn.
+    pub period_ms: f64,
+}
+
+struct Spin {
+    parent: IDCompositionVisual,
+    clip: IDCompositionRectangleClip,
+    surface: windows::Win32::Graphics::DirectComposition::IDCompositionSurface,
+    rotate: windows::Win32::Graphics::DirectComposition::IDCompositionRotateTransform,
+    translate: windows::Win32::Graphics::DirectComposition::IDCompositionTranslateTransform,
+    size: (u32, u32),
+    key: u64,
+    shown: Option<SpinPlacement>,
+    turning: bool,
 }
 
 fn win(error: windows::core::Error) -> String {
@@ -122,6 +156,8 @@ impl Composition {
                 root,
                 ui,
                 layers: HashMap::new(),
+                spins: HashMap::new(),
+                spins_paused: false,
                 dirty: true,
             })
         }
@@ -329,6 +365,180 @@ impl Composition {
         Ok(())
     }
 
+    /// The layer of spinner `id`, above the UI: `pixels` (premultiplied RGBA, `size`) in a
+    /// composition surface, uploaded when `key` changes, turned by a DirectComposition
+    /// animation of its rotation (one turn per `period_ms`, from `angle` degrees now) that DWM
+    /// runs at the display's rate: the app presents nothing while it turns.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_spin(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        id: &str,
+        key: u64,
+        size: (u32, u32),
+        pixels: &[u8],
+        shown: &SpinPlacement,
+        angle: f32,
+    ) -> Result<(), String> {
+        if self.spins.get(id).is_some_and(|spin| spin.size != size) {
+            self.remove_spin(id);
+        }
+        if !self.spins.contains_key(id) {
+            let spin = unsafe { self.create_spin(size)? };
+            self.spins.insert(id.to_string(), spin);
+            self.dirty = true;
+        }
+        let paused = self.spins_paused;
+        let spin = self.spins.get_mut(id).unwrap();
+        if spin.key != key {
+            unsafe { upload_spin(context, &spin.surface, size, pixels)? };
+            spin.key = key;
+            self.dirty = true;
+        }
+        if spin.shown.as_ref() != Some(shown) {
+            let [x0, y0, ..] = shown.placement.dest;
+            let (rect, radii) = shown.placement.visible_or_window();
+            unsafe {
+                spin.translate.SetOffsetX2(x0).map_err(win)?;
+                spin.translate.SetOffsetY2(y0).map_err(win)?;
+                spin.rotate.SetCenterX2(shown.pivot[0] - x0).map_err(win)?;
+                spin.rotate.SetCenterY2(shown.pivot[1] - y0).map_err(win)?;
+                set_clip(&spin.clip, rect, radii)?;
+            }
+            // A new period starts the turn again from where it is.
+            if spin
+                .shown
+                .as_ref()
+                .is_some_and(|last| last.period_ms != shown.period_ms)
+            {
+                spin.turning = false;
+            }
+            spin.shown = Some(shown.clone());
+            self.dirty = true;
+        }
+        if !paused && !spin.turning {
+            unsafe { turn(&self.device, spin, angle, shown.period_ms)? };
+            spin.turning = true;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    unsafe fn create_spin(&self, size: (u32, u32)) -> Result<Spin, String> {
+        use windows::Win32::Graphics::DirectComposition::IDCompositionTransform;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+        unsafe {
+            let device = &self.device;
+            let surface = device
+                .CreateSurface(
+                    size.0,
+                    size.1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )
+                .map_err(|error| format!("spin surface: {}", win(error)))?;
+            let rotate = device.CreateRotateTransform().map_err(win)?;
+            let translate = device.CreateTranslateTransform().map_err(win)?;
+            // Turned about its pivot in its own pixels, then put where it shows.
+            let group = device
+                .CreateTransformGroup(&[
+                    Some(rotate.cast::<IDCompositionTransform>().map_err(win)?),
+                    Some(translate.cast::<IDCompositionTransform>().map_err(win)?),
+                ])
+                .map_err(win)?;
+            let parent = device.CreateVisual().map_err(win)?;
+            let child = device.CreateVisual().map_err(win)?;
+            child.SetContent(&surface).map_err(win)?;
+            child
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)
+                .map_err(win)?;
+            child.SetTransform(&group).map_err(win)?;
+            parent
+                .AddVisual(&child, true, None::<&IDCompositionVisual>)
+                .map_err(win)?;
+            let clip = device.CreateRectangleClip().map_err(win)?;
+            parent.SetClip(&clip).map_err(win)?;
+            self.root
+                .AddVisual(&parent, true, &self.ui)
+                .map_err(|error| format!("spin order: {}", win(error)))?;
+            Ok(Spin {
+                parent,
+                clip,
+                surface,
+                rotate,
+                translate,
+                size,
+                key: 0,
+                shown: None,
+                turning: false,
+            })
+        }
+    }
+
+    fn remove_spin(&mut self, id: &str) {
+        if let Some(spin) = self.spins.remove(id) {
+            unsafe {
+                let _ = self.root.RemoveVisual(&spin.parent);
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Drops the spinners this frame does not show (gone, hidden, scrolled out, or painted
+    /// in the frame again): DWM stops turning them with the next commit.
+    pub(crate) fn retain_spins<S: std::hash::BuildHasher>(
+        &mut self,
+        ids: &std::collections::HashSet<String, S>,
+    ) {
+        let gone: Vec<String> = self
+            .spins
+            .keys()
+            .filter(|id| !ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.remove_spin(&id);
+        }
+    }
+
+    /// Holds every spinner still (`paused`: a minimized or hidden window, where nobody sees
+    /// it turn) or turns them again, and commits at once: no UI frame comes for it.
+    pub(crate) fn pause_spins(&mut self, paused: bool) -> Result<(), String> {
+        if self.spins_paused == paused {
+            return Ok(());
+        }
+        self.spins_paused = paused;
+        // Layer changes a frame made wait for that frame's present: the pause goes with them.
+        let pending = self.dirty;
+        for spin in self.spins.values_mut() {
+            if paused {
+                unsafe { spin.rotate.SetAngle2(0.0) }.map_err(win)?;
+                spin.turning = false;
+            } else if let Some(period) = spin.shown.as_ref().map(|shown| shown.period_ms) {
+                unsafe { turn(&self.device, spin, 0.0, period)? };
+                spin.turning = true;
+            }
+        }
+        if self.spins.is_empty() {
+            return Ok(());
+        }
+        if pending {
+            self.dirty = true;
+            return Ok(());
+        }
+        unsafe { self.device.Commit() }.map_err(win)
+    }
+
+    /// Nothing composes here any more: no video, surface or spinner layer.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.layers.is_empty() && self.spins.is_empty()
+    }
+
+    /// Spinners turning now (tests and `inspect`).
+    pub(crate) fn turning_spins(&self) -> usize {
+        self.spins.values().filter(|spin| spin.turning).count()
+    }
+
     /// Drops the layers of videos not shown any more.
     pub(crate) fn retain<S: std::hash::BuildHasher>(
         &mut self,
@@ -399,6 +609,74 @@ impl Composition {
         }
         self.dirty = false;
         unsafe { self.device.Commit() }.map_err(win)
+    }
+}
+
+/// Starts `spin`'s rotation at `angle` degrees, one turn per `period_ms`, repeating.
+unsafe fn turn(
+    device: &IDCompositionDevice,
+    spin: &Spin,
+    angle: f32,
+    period_ms: f64,
+) -> Result<(), String> {
+    let period = (period_ms / 1000.0).max(0.001);
+    unsafe {
+        let animation = device.CreateAnimation().map_err(win)?;
+        animation
+            .AddCubic(0.0, angle, (360.0 / period) as f32, 0.0, 0.0)
+            .map_err(win)?;
+        animation.AddRepeat(period, period).map_err(win)?;
+        spin.rotate.SetAngle(&animation).map_err(win)
+    }
+}
+
+/// Copies premultiplied RGBA `pixels` into a BGRA composition surface.
+unsafe fn upload_spin(
+    context: &ID3D11DeviceContext,
+    surface: &windows::Win32::Graphics::DirectComposition::IDCompositionSurface,
+    size: (u32, u32),
+    pixels: &[u8],
+) -> Result<(), String> {
+    let mut bgra = pixels.to_vec();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let mut offset = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        let texture: ID3D11Texture2D = surface
+            .BeginDraw(None, &mut offset)
+            .map_err(|error| format!("spin draw: {}", win(error)))?;
+        let region = D3D11_BOX {
+            left: offset.x as u32,
+            top: offset.y as u32,
+            front: 0,
+            right: offset.x as u32 + size.0,
+            bottom: offset.y as u32 + size.1,
+            back: 1,
+        };
+        context.UpdateSubresource(&texture, 0, Some(&region), bgra.as_ptr().cast(), size.0 * 4, 0);
+        surface.EndDraw().map_err(win)
+    }
+}
+
+unsafe fn set_clip(
+    clip: &IDCompositionRectangleClip,
+    rect: [f32; 4],
+    radii: [f32; 4],
+) -> Result<(), String> {
+    unsafe {
+        clip.SetLeft2(rect[0]).map_err(win)?;
+        clip.SetTop2(rect[1]).map_err(win)?;
+        clip.SetRight2(rect[2].max(rect[0])).map_err(win)?;
+        clip.SetBottom2(rect[3].max(rect[1])).map_err(win)?;
+        clip.SetTopLeftRadiusX2(radii[0]).map_err(win)?;
+        clip.SetTopLeftRadiusY2(radii[0]).map_err(win)?;
+        clip.SetTopRightRadiusX2(radii[1]).map_err(win)?;
+        clip.SetTopRightRadiusY2(radii[1]).map_err(win)?;
+        clip.SetBottomRightRadiusX2(radii[2]).map_err(win)?;
+        clip.SetBottomRightRadiusY2(radii[2]).map_err(win)?;
+        clip.SetBottomLeftRadiusX2(radii[3]).map_err(win)?;
+        clip.SetBottomLeftRadiusY2(radii[3]).map_err(win)
     }
 }
 

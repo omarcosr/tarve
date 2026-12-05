@@ -223,6 +223,11 @@ pub trait RoundTree: TraverseTree {
     fn get_unrounded_layout(&self, node_id: NodeId) -> Layout;
     /// Get a reference to the node's final layout
     fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout);
+    /// Tarve patch: whether rounding goes on into the node's children (a deferred node's
+    /// subtree was not laid out, and is rounded when it is).
+    fn rounds_children(&self, _node_id: NodeId) -> bool {
+        true
+    }
 }
 
 /// Trait used by the `print_tree` method which prints a debug representation

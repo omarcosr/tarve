@@ -93,8 +93,16 @@ fn offscreen_texts_lay_out_after_the_frame_as_a_whole_layout_would() {
     deferred.defer_offscreen = false;
     // Rows below the window wait; the visible ones are laid out already.
     assert!(!deferred.deferred_boundaries.is_empty());
-    assert!(!deferred.deferred_boundaries.contains(&"r0".to_string()));
-    assert!(deferred.deferred_boundaries.contains(&"r50".to_string()));
+    assert!(
+        !deferred
+            .deferred_boundaries
+            .contains(&deferred.key_of("r0"))
+    );
+    assert!(
+        deferred
+            .deferred_boundaries
+            .contains(&deferred.key_of("r50"))
+    );
     let visible = |tree: &Tree| tree.entries["t1"].rect;
     assert_eq!(visible(&whole), visible(&deferred));
     assert!(deferred.finish_deferred_layout().unwrap());
@@ -103,13 +111,53 @@ fn offscreen_texts_lay_out_after_the_frame_as_a_whole_layout_would() {
     for i in [0, 7, 49, 56] {
         let id = format!("t{i}");
         assert_eq!(
-            whole.text.measure(&id, None),
-            deferred.text.measure(&id, None),
+            whole.text.measure(whole.key_of(&id), None),
+            deferred.text.measure(deferred.key_of(&id), None),
             "{id}"
         );
     }
     // A scroll after it shows the new texts.
     deferred.scene(1.0);
+}
+
+#[test]
+fn a_deferred_row_removed_before_the_next_frame_is_not_laid_out() {
+    let first = |i: usize| format!("Record {i}");
+    let second = |i: usize| format!("Record {i}: changed");
+    let mut whole = Tree::new(list(&first));
+    let mut deferred = Tree::new(list(&first));
+    for tree in [&mut whole, &mut deferred] {
+        tree.compute(400.0, 300.0).unwrap();
+        tree.scene(1.0);
+        tree.patch(texts(&second)).unwrap();
+    }
+    whole.compute(400.0, 300.0).unwrap();
+    deferred.defer_offscreen = true;
+    deferred.compute(400.0, 300.0).unwrap();
+    deferred.defer_offscreen = false;
+    assert!(
+        deferred
+            .deferred_boundaries
+            .contains(&deferred.key_of("r50"))
+    );
+    // No frame finished it (a failed present): the row goes before the next one.
+    let removal = || {
+        let mut mutations = vec![TreeMutation::Children {
+            id: "c".into(),
+            children: (0..60)
+                .filter(|&i| i != 50)
+                .map(|i| format!("r{i}"))
+                .collect(),
+        }];
+        mutations.extend(["r50", "t50", "b50"].map(|id| TreeMutation::Remove { id: id.into() }));
+        mutations
+    };
+    whole.mutate(removal()).unwrap();
+    deferred.mutate(removal()).unwrap();
+    assert!(deferred.finish_deferred_layout().unwrap());
+    whole.compute(400.0, 300.0).unwrap();
+    deferred.compute(400.0, 300.0).unwrap();
+    assert_eq!(rects(&whole), rects(&deferred));
 }
 
 #[test]
@@ -139,9 +187,9 @@ fn texts_far_offscreen_drop_their_layouts_and_paint_the_same_when_back() {
     let rects_before = rects(&tree);
     assert!(tree.evict_offscreen_texts());
     // Rows on screen (and a window's height around) keep theirs; the far ones are dropped.
-    assert!(tree.text.layouts.contains_key("t0"));
-    assert!(!tree.text.layouts.contains_key("t55"));
-    assert!(tree.text.evicted.contains_key("t55"));
+    assert!(tree.text.layouts.contains_key(&tree.key_of("t0")));
+    assert!(!tree.text.layouts.contains_key(&tree.key_of("t55")));
+    assert!(tree.text.evicted.contains_key(&tree.key_of("t55")));
     // Nothing new shaped: a second call does nothing.
     assert!(!tree.evict_offscreen_texts());
     // A whole layout answers from the kept sizes and leaves every box where it was.
@@ -150,7 +198,7 @@ fn texts_far_offscreen_drop_their_layouts_and_paint_the_same_when_back() {
     tree.compute(400.0, 300.0).unwrap();
     assert_eq!(rects(&tree), rects_before);
     assert!(
-        !tree.text.layouts.contains_key("t55"),
+        !tree.text.layouts.contains_key(&tree.key_of("t55")),
         "sizes came from the cache"
     );
     // Scrolled to the end, the dropped rows shape again and paint like a tree that never dropped them.
@@ -161,7 +209,7 @@ fn texts_far_offscreen_drop_their_layouts_and_paint_the_same_when_back() {
         tree.compute(400.0, 300.0).unwrap();
         tree.scene(1.0);
     }
-    assert!(tree.text.layouts.contains_key("t55"));
+    assert!(tree.text.layouts.contains_key(&tree.key_of("t55")));
     assert_eq!(rects(&tree), rects(&fresh));
     // A new text in a dropped row measures right.
     tree.patch(texts(&|i| {
@@ -203,7 +251,10 @@ fn a_document_style_table_gives_nodes_their_styles() {
         root.children[0].style.shared(),
         root.children[1].style.shared()
     ));
-    assert_eq!(root.children[0].runs[0]["style"]["fontWeight"], json!(700));
+    assert_eq!(
+        root.children[0].extra().runs[0]["style"]["fontWeight"],
+        json!(700)
+    );
     // An index past the table is an error, not a default style.
     let bad = json.replace(r#""style":1"#, r#""style":7"#);
     assert!(serde_json::from_str::<crate::protocol::Document>(&bad).is_err());

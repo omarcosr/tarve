@@ -6,7 +6,7 @@ import { BunFfiBridge, type NativeBridge } from "./bridge";
 import { boundControlValue, boundText, compileTree, resolveBoundStyle, type CompiledTree, type NodeBinding, invalidateMemos } from "./reconciler";
 import type { Signal } from "./signal";
 import { NodeSetsCommand } from "./app/node-sets";
-import { collectInBackground, noteFlushedValues } from "./app/gc-pacer";
+import { collectInBackground, noteFlushedValues, noteUpdate } from "./app/gc-pacer";
 import { resolveStyleString } from "./theme";
 import { normalizeHotkey, type HotkeyHandler } from "./hotkeys";
 import { jsx, type VNode } from "./jsx-runtime";
@@ -556,6 +556,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (!command.length) return;
     sendInternal(command as unknown as NativeCommand, { source: "bridge", event: "setNodes" });
     noteFlushedValues(command.length);
+    noteUpdate();
   }
 
 
@@ -619,6 +620,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     syncBindings(next);
     syncMedia(requestedFocus);
     jsStats.update.push(performance.now() - updateStarted);
+    noteUpdate();
   }
 
   /**
@@ -1335,6 +1337,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     bridge.start(fonts?.length ? { ...committed.document, fonts } : committed.document, onNativeEvent);
     syncMedia();
     syncBindings(committed);
+    noteUpdate();
   } catch (error) {
     const startupError = reportError(error, { source: "bridge", event: "start" });
     terminalError = startupError;

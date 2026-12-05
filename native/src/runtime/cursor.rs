@@ -6,6 +6,7 @@ pub(crate) fn cursor_for_node(node: Option<&Node>) -> CursorIcon {
     match node {
         Some(node) if node.kind == "splitter" => {
             if node
+                .extra()
                 .control
                 .as_ref()
                 .is_some_and(|control| control.orientation == "vertical")

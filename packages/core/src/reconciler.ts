@@ -8,7 +8,7 @@ import { Text } from "./components/text";
 import { serializeImageSource } from "./components/image";
 import { parseTransform } from "./css-shadow";
 import { withRenderScope } from "./render-scope";
-import { MEMO, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type MemoInfo } from "./memo";
+import { comparedImpure, MEMO, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type CompareContext, type MemoInfo } from "./memo";
 import { isSignal, type Signal } from "./signal";
 import { openExternal } from "./bridge";
 import { compileInline, type InlineContext } from "./inline-text";
@@ -20,14 +20,25 @@ import { environmentKey, initialViewport, setViewportHook } from "./viewport";
 import { BREAKPOINTS, foldVariants, luminance, type Position, type VariantContext } from "./reconciler/variants";
 
 const isPrimitive = (child: Child): child is string | number => typeof child === "string" || typeof child === "number";
+const isVNodeChild = (child: Child): child is VNode => typeof child === "object" && child !== null && !Array.isArray(child) && !isSignal(child);
+const KEY_ESCAPES = /[%/#]/g;
+const KEY_ESCAPE: Record<string, string> = { "%": "%25", "/": "%2F", "#": "%23" };
+/**
+ * A keyed item's id segment: `k:` and the key with `/` (between segments) and `#` (a repeated
+ * key's copy) escaped, so no key reads as more of the path: any key gives its own id.
+ */
+function keySegment(key: string | number): string {
+  const text = String(key);
+  return "k:" + (typeof key === "number" || text.search(KEY_ESCAPES) < 0 ? text : text.replace(KEY_ESCAPES, ch => KEY_ESCAPE[ch]!));
+}
 /** Children paths whose repeated `key` was already reported (warned once, not every render). */
 const warnedDuplicateKeys = new Set<string>();
 import { handlersOf, type Handlers } from "./reconciler/handlers";
 import { boundControlValue, boundText, signalParts, type NodeBinding } from "./reconciler/bindings";
 import { finishStyle, INHERITING_TEXT, TEXT_KINDS } from "./reconciler/fonts";
 import {
-  AUTO_MEMO, AUTO_MEMO_BACKOFF, autoMemoStates, componentTrace, EMPTY_ENTRIES, finalStyleCache, memoStores, NESTED_AUTO_MEMO_MIN,
-  NO_CHILDREN, patchNode, pureElement, replacedNode, scratch, unstoredItems, type AutoMemoState, type FinalStyle, type MemoEntry, type TextPatch,
+  AUTO_MEMO, AUTO_MEMO_BACKOFF, autoMemoStates, componentTrace, EMPTY_ENTRIES, finalStyleCache, memoStores, nextMemoEpoch,
+  NO_CHILDREN, patchNode, pureElement, remapHandlers, replacedNode, scratch, unstoredItems, type AutoMemoState, type FinalStyle, type MemoEntry, type TextPatch,
 } from "./reconciler/memo-entries";
 export { boundControlValue, boundText, resolveBoundStyle, type NodeBinding } from "./reconciler/bindings";
 export { matchParentTextAlign } from "./reconciler/fonts";
@@ -44,6 +55,8 @@ function windowBorder(background: string, selected: ThemeDefinition): string {
 
 export interface CompiledTree {
   document: SceneDocument; handlers: Map<string, Handlers>; nodes: Map<string, NativeNode>; media?: Map<string, MediaRequest>;
+  /** Ids of the input and text area nodes. */
+  fields?: string[];
   /** Signal bindings by node id (`signal.ts`). */
   bindings?: Map<string, NodeBinding[]>;
   /** Some style carried a window-width breakpoint: the app re-renders when the width changes. */
@@ -98,7 +111,12 @@ export function compileTree(
   const ids = new Set<string>();
   /** Every id in the order it was claimed: memo entries slice their own span. */
   const idLog: string[] = [];
+  /** Memo entries compiling around the current node: the ones that read idLog. */
+  let compiling = 0;
   const nodes = new Map<string, NativeNode>();
+  /** Input and text area ids (nativeShadow carries their typed values) and how many title bars. */
+  const fields: string[] = [];
+  let titleBars = 0;
   const labelAssociations = new Map<string, string[]>();
   const labelableTargets = new Map<string, string>();
   let windowOptions: WindowOptions | undefined;
@@ -112,15 +130,16 @@ export function compileTree(
     memoStore = memoStores.get(renderScope);
     if (!memoStore) memoStores.set(renderScope, memoStore = new Map());
   }
-  const memoSeen = new Set<string>();
-  /** memoSeen in insertion order: a memo entry's nested paths are a slice, not a walk of the whole set. */
-  const memoOrder: string[] = [];
-  function seeMemo(path: string): void {
-    // One hash lookup: add, and tell a new path by the grown size.
-    const size = memoSeen.size;
-    memoSeen.add(path);
-    if (memoSeen.size !== size) memoOrder.push(path);
+  /** This compile's mark on the memo entries it kept (`MemoEntry.seen`); the others are dropped at the end. */
+  const epoch = nextMemoEpoch();
+  /** The entries kept, in order: a memo entry's nested entries are a slice, not a walk of the store. */
+  const memoOrder: MemoEntry[] = [];
+  function keepEntry(entry: MemoEntry): void {
+    entry.seen = epoch;
+    memoOrder.push(entry);
   }
+  /** Automatic memo items rendered without an entry (`unstored`), kept while they are rendered. */
+  let unstoredSeen: Set<string> | undefined;
   /**
    * The plain texts compiled while an automatic memo's item compiles (TextSlots), in order: an
    * item's own are the ones added since it started. `collecting` counts the items compiling.
@@ -138,18 +157,27 @@ export function compileTree(
   let unstored = renderScope ? unstoredItems.get(renderScope) : undefined;
   /** The text component being expanded while items collect: the owner of the text it compiles. */
   let textOwner: VNode | undefined;
-  let autoMemo: AutoMemoState | undefined;
+  let autoMemoLists: Map<string, AutoMemoState> | undefined;
   if (renderScope && memoStore && (typeof process === "undefined" || process.env?.TARVE_AUTO_MEMO !== "0")) {
-    autoMemo = autoMemoStates.get(renderScope);
-    if (!autoMemo) autoMemoStates.set(renderScope, autoMemo = { tries: 0, misses: 0, off: 0 });
-    // Most items changed last time: compile them plainly for a while, then try again.
-    if (autoMemo.off > 0) { autoMemo.off--; autoMemo = undefined; }
-    else { autoMemo.tries = 0; autoMemo.misses = 0; }
+    autoMemoLists = autoMemoStates.get(renderScope);
+    if (!autoMemoLists) autoMemoStates.set(renderScope, autoMemoLists = new Map());
+  }
+  /** The automatic memo state of the list at `path` for this compile; off while that list backs off. */
+  function listMemo(path: string): AutoMemoState | undefined {
+    let state = autoMemoLists!.get(path);
+    if (!state) autoMemoLists!.set(path, state = { tries: 0, misses: 0, off: 0, on: true, epoch: 0 });
+    if (state.epoch !== epoch) {
+      state.epoch = epoch;
+      // Most of its items changed last time: compile them plainly for a while, then try again.
+      if (state.off > 0) { state.off--; state.on = false; }
+      else { state.on = true; state.tries = 0; state.misses = 0; }
+    }
+    return state.on ? state : undefined;
   }
   /** What compiling a subtree registered: the ids claimed since `mark` and their nodes, handlers and media. */
   function claimedSince(mark: number): Pick<MemoEntry, "ids" | "nodes" | "handlers" | "media" | "bindings"> {
     // Anonymous text logs its id twice (claimed, released, claimed again by its Text): keep one.
-    const own = [...new Set(idLog.slice(mark))].filter(id => ids.has(id));
+    const own = [...new Set(idLog.slice(mark))].filter(id => ids.has(id) || nodes.has(id));
     // Nothing registered (most subtrees have no handlers, media or bindings): one shared empty list.
     const pick = <T>(map: Map<string, T>): [string, T][] => {
       if (map.size === 0) return EMPTY_ENTRIES as [string, T][];
@@ -172,10 +200,41 @@ export function compileTree(
       map.set(entry[0], entry[1]);
     }
   }
-  function autoMemoItem(item: VNode, path: string, group: string | undefined, at: Position | undefined): NativeNode[] {
-    // An item whose own type may read state is never the same: caching it only costs.
-    if (!pureRoot(item, pureElement)) return visit(item, path, group, false, at);
-    const state = autoMemo!;
+  /** A function component that visit would just call: no memo, adapter, fragment or text slot to honour. */
+  function plainComponent(vnode: VNode): boolean {
+    const type = vnode.type as unknown as Record<symbol, unknown>;
+    return typeof type === "function" && type !== (Fragment as unknown) && componentAdapters.length === 0
+      && type[MEMO] === undefined && !(collecting > 0 && type[TEXT_SLOT] === true);
+  }
+  /** An automatic memo item that keeps no entry (`unstored`): compiled plainly, its children keeping entries of their own. */
+  function visitUnstored(item: VNode, path: string, group: string | undefined, at: Position | undefined): NativeNode[] {
+    (unstoredSeen ??= new Set()).add(path);
+    const outerNested = nestedMemo;
+    nestedMemo = true;
+    try {
+      return visit(item, path, group, false, at);
+    } finally {
+      nestedMemo = outerNested;
+    }
+  }
+  /** What comparing an item against its entry needs and finds (reused item after item). */
+  const comparing: CompareContext = { now: epoch, compiledAt: 0, old: [], next: [], firstShared: false };
+  function autoMemoItem(item: VNode, path: string, group: string | undefined, at: Position | undefined, state: AutoMemoState): NativeNode[] {
+    if (!pureRoot(item, pureElement)) {
+      // Only a keyed item (a list row): a component that wraps a whole section mostly changes,
+      // and keeping its entry costs a walk of everything in it each time.
+      if (item.key == null || !plainComponent(item)) return visit(item, path, group, false, at);
+      // A component that may read state renders now, as visitComponent would; its output is the
+      // item compared, so an unchanged row of a plain function component is reused, not compiled.
+      // The output keeps no list position: visitComponent passes none.
+      let output: Child = item;
+      do output = ((output as VNode).type as Component)((output as VNode).props);
+      while (isVNodeChild(output) && plainComponent(output) && !pureRoot(output, pureElement));
+      if (!isVNodeChild(output) || !pureRoot(output, pureElement)) return visit(output, path, group, false, undefined);
+      item = output;
+      at = undefined;
+    }
+    if (unstored?.has(path)) return visitUnstored(item, path, group, at);
     const previous = memoStore!.get(path);
     state.tries++;
     // visitMemo reuses it when equal; count the misses to know when this does not pay.
@@ -183,25 +242,44 @@ export function compileTree(
     let same = false;
     let owners: (VNode | undefined)[] | undefined;
     let patch: TextPatch | undefined;
+    const context = comparing;
+    context.old.length = 0;
+    context.next.length = 0;
+    context.firstShared = false;
+    if (known) context.compiledAt = previous.compiled;
     if (known && previous.texts) {
       // One walk tells equal, texts-only changes (patched in place) and anything else apart.
       const slots = previous.texts;
       const found: (VNode | undefined)[] = new Array(slots.owners.length);
       const children: unknown[] = new Array(slots.owners.length);
-      if (sameVNodeExceptText(previous.props as VNode, item, pureElement, slots.owners, found, children)) {
+      if (sameVNodeExceptText(previous.props as VNode, item, pureElement, slots.owners, found, children, context)) {
         let changed = false;
         for (let slot = 0; slot < children.length; slot++) if (children[slot] !== undefined) { changed = true; break; }
         if (changed) patch = { owners: found, children };
         else { same = true; owners = found; }
       }
-    } else if (known) same = sameVNode(previous.props as VNode, item, pureElement);
-    // An item seen for the first time is no evidence either way.
-    if (!known) state.tries--;
+    } else if (known) same = sameVNode(previous.props as VNode, item, pureElement, context);
+    // New handler closures (`onClick={() => select(item.id)}`) take their old ones' places in the
+    // entry's handler table; one that is not a node's handler itself compiles the item again.
+    let liveHandlers: [string, Handlers][] | undefined;
+    if ((same || patch) && context.old.length > 0) {
+      liveHandlers = remapHandlers(previous!.handlers, context.old, context.next);
+      if (!liveHandlers) { same = false; patch = undefined; owners = undefined; }
+    }
+    if (known && !same && !patch && comparedImpure()) {
+      // It holds an element that is not pure (a section with state-reading components): it is
+      // never the same, so it keeps no entry from now on.
+      state.tries--;
+      memoStore!.delete(path);
+      (unstored ??= new Set()).add(path);
+      return visitUnstored(item, path, group, at);
+    }
+    // An item seen for the first time, or holding an object first seen shared, is no evidence either way.
+    if (!known || (!same && !patch && context.firstShared)) state.tries--;
     else if (!same && !patch) state.misses++;
-    return visitMemo(memoStore!, AUTO_MEMO as MemoInfo<object>, { vnode: item, same, owners, patch }, path, group, at);
+    return visitMemo(memoStore!, AUTO_MEMO as MemoInfo<object>, { vnode: item, same, owners, patch, handlers: liveHandlers }, path, group, at);
   }
   function visitMemo(store: Map<string, MemoEntry>, info: MemoInfo<object>, props: object, path: string, group?: string, position?: Position): NativeNode[] {
-    seeMemo(path);
     const previous = store.get(path);
     const sameContext = previous !== undefined && previous.render === info.render && previous.group === group && previous.theme === selectedTheme
       && previous.form === currentForm && sameValue(previous.font, inheritedFont)
@@ -209,7 +287,7 @@ export function compileTree(
       && (previous.breakpoint === undefined || previous.breakpoint === currentBreakpoint(previous.breakpoint.includes("x")))
       && (previous.position === undefined || (position !== undefined && previous.position === position.index + "/" + position.count));
     // An automatic memo whose item changed only some texts: the same nodes, those texts patched.
-    const autoProps = info === (AUTO_MEMO as MemoInfo<object>) ? props as { vnode: VNode; owners?: (VNode | undefined)[]; patch?: TextPatch } : undefined;
+    const autoProps = info === (AUTO_MEMO as MemoInfo<object>) ? props as { vnode: VNode; owners?: (VNode | undefined)[]; patch?: TextPatch; handlers?: [string, Handlers][] } : undefined;
     const patched = sameContext && autoProps?.patch && previous!.texts ? patchTexts(previous!, autoProps.patch) : undefined;
     if (previous && (patched || (sameContext && info.equal(previous.props, props)))) {
       if (patched) previous.result = patched;
@@ -218,18 +296,36 @@ export function compileTree(
       if (previous.breakpoint !== undefined) usesViewport = true;
       // Indexed loops without destructuring: this is the whole cost of a reused subtree.
       const previousIds = previous.ids, previousNodes = previous.nodes;
-      const claimed = previousIds ?? previousNodes;
-      for (let index = 0; index < claimed.length; index++) {
-        const id = previousIds ? previousIds[index]! : previousNodes[index]!.id;
-        if (ids.has(id)) throw new Error(`Duplicate node id: ${id}`);
-        ids.add(id); idLog.push(id);
+      // The id log is read only by the memo entries compiling around this one.
+      const logged = compiling > 0;
+      // Ids that are not nodes (inline runs) are claimed in `ids`; nodes go to `nodes` alone,
+      // where a repeat leaves the size unchanged (a node compiled later checks the same way).
+      if (previousIds) {
+        for (let index = 0; index < previousIds.length; index++) {
+          const id = previousIds[index]!;
+          const size = ids.size;
+          if (ids.add(id).size === size) throw new Error(`Duplicate node id: ${id}`);
+          if (logged) idLog.push(id);
+        }
+      } else if (logged) {
+        for (let index = 0; index < previousNodes.length; index++) idLog.push(previousNodes[index]!.id);
       }
-      for (let index = 0; index < previousNodes.length; index++) { const node = previousNodes[index]!; nodes.set(node.id, node); }
+      for (let index = 0; index < previousNodes.length; index++) {
+        const node = previousNodes[index]!;
+        const size = nodes.size;
+        if (nodes.set(node.id, node).size === size) throw new Error(`Duplicate node id: ${node.id}`);
+        const kind = node.kind;
+        if (kind === "input" || kind === "textarea") fields.push(node.id);
+        else if (kind === "titlebar") titleBars++;
+      }
+      if (autoProps?.handlers) previous.handlers = autoProps.handlers;
       restore(handlers, previous.handlers);
       restore(media, previous.media);
       restore(bindings, previous.bindings);
       // Memoized components nested in a reused subtree stay cached too.
-      for (let index = 0; index < previous.nested.length; index++) seeMemo(previous.nested[index]!);
+      keepEntry(previous);
+      const nested = previous.nested;
+      for (let index = 0; index < nested.length; index++) keepEntry(nested[index]!);
       // An automatic memo keeps only the item: the next render compares against it.
       // An automatic memo's props are its own object: the item is swapped in place.
       // An automatic memo keeps the item itself as its props.
@@ -263,6 +359,7 @@ export function compileTree(
     nestedMemo = autoProps ? previous !== undefined || unstored?.has(path) === true : false;
     let readExact = false;
     let readPosition = false;
+    compiling++;
     try {
       // A template's element is the list item itself: it keeps the position (CSS :first-child).
       const outerPosition = positionRead;
@@ -274,6 +371,7 @@ export function compileTree(
         positionRead = outerPosition || positionRead;
       }
     } finally {
+      compiling--;
       collecting = outerCollecting;
       nestedMemo = outerNested;
       readViewport = usesViewport;
@@ -284,20 +382,26 @@ export function compileTree(
     // Labels and windows tie a subtree to nodes outside it; such subtrees always recompile.
     const selfContained = labelAssociations.size === before.labels && labelableTargets.size === before.labelable && windowOptions === before.window;
     if (selfContained) {
-      store.set(path, {
+      const entry: MemoEntry = {
         render: info.render, props, group, theme, font, form, result,
         ...claimedSince(before.log),
-        // Only reached on a cache miss: what this subtree's compile saw first.
-        nested: memoOrder.length > seenBefore ? memoOrder.slice(seenBefore) : EMPTY_ENTRIES as unknown as string[],
+        // Only reached on a cache miss: what this subtree's compile kept first.
+        nested: memoOrder.length > seenBefore ? memoOrder.slice(seenBefore) : EMPTY_ENTRIES as unknown as MemoEntry[],
+        seen: epoch, compiled: epoch,
         ...readViewport ? { breakpoint: currentBreakpoint(readExact) } : {},
         ...readPosition && position ? { position: position.index + "/" + position.count } : {},
         ...autoProps && slotOwners.length > slotStart ? { texts: { owners: slotOwners.slice(slotStart), nodes: slotNodes.slice(slotStart) } } : {},
         ...autoProps ? { props: autoProps.vnode } : {},
-      });
+      };
+      store.set(path, entry);
+      keepEntry(entry);
     } else {
       store.delete(path);
       // Not kept (it reaches outside itself): it compiles every time, so its children keep entries.
-      if (autoProps) (unstored ??= new Set()).add(path);
+      if (autoProps) {
+        (unstored ??= new Set()).add(path);
+        (unstoredSeen ??= new Set()).add(path);
+      }
     }
     // A plain memo's texts are its own: an enclosing item does not see them.
     if (!autoProps) { slotOwners.length = slotStart; slotNodes.length = slotStart; }
@@ -425,6 +529,8 @@ export function compileTree(
       }
       let seen = 0;
       let keysSeen: Map<string, number> | undefined;
+      /** This list's automatic memo state, fetched with its first memoized item (null: not yet). */
+      let listState: AutoMemoState | undefined | null = null;
       const out: NativeNode[] = [];
       for (let index = 0; index < child.length; index++) {
         const item = child[index];
@@ -460,7 +566,7 @@ export function compileTree(
           piece = text;
         }
         const at = element ? { index: seen++, count: elements } : undefined;
-        let itemPath = path + "/" + (key != null ? "k:" + key : index);
+        let itemPath = path + "/" + (key != null ? keySegment(key) : index);
         if (key != null) {
           // React: a repeated key is a warning, not a crash. Later copies get their own id and
           // the warning is shown once per path, so a render loop does not fail every frame.
@@ -475,12 +581,15 @@ export function compileTree(
             itemPath += "#" + copies;
           }
         }
-        // Inside an item that is itself memoized, a few children are not memoized again: the
-        // item already reuses or patches them, and an entry each (a list row's text and button)
-        // doubled what a long list keeps. Not when the item keeps changing (`nestedMemo`).
-        const nodes = element && autoMemo && componentTrace === undefined && (collecting === 0 || nestedMemo || elements > NESTED_AUTO_MEMO_MIN)
-          && !((item as VNode).type as unknown as Record<symbol, unknown>)[MEMO]
-          ? autoMemoItem(item as VNode, itemPath, group, at)
+        // Inside an item that is itself memoized, its fixed children are not memoized again: the
+        // item already reuses or patches them, and an entry each (a list row's cells) multiplied
+        // what a long list keeps. A keyed list inside it is (a grid's cells), and so is anything
+        // in an item that keeps changing (`nestedMemo`).
+        const memoized = element && autoMemoLists !== undefined && componentTrace === undefined && (collecting === 0 || nestedMemo || key != null)
+          && !((item as VNode).type as unknown as Record<symbol, unknown>)[MEMO];
+        if (memoized && listState === null) listState = listMemo(path);
+        const nodes = memoized && listState
+          ? autoMemoItem(item as VNode, itemPath, group, at, listState)
           : visit(piece, itemPath, group, false, at);
         for (let n = 0; n < nodes.length; n++) out.push(nodes[n]!);
       }
@@ -680,9 +789,11 @@ export function compileTree(
     // on a 6,000-node first render the spreads alone cost ~10 ms.
     let children: NativeNode[];
     try {
-      // Anonymous descendants are named from the nearest node, not the root: short,
-      // stable ids that survive the subtree moving (a scrolled list row, a reordered key).
-      children = isText || isRichLeaf ? NO_CHILDREN : visit(p.children, `${id}/children`, childGroup);
+      // Anonymous descendants are named from the nearest node, not the root: stable ids that
+      // survive the subtree moving (a scrolled list row, a reordered key). Kept short (native
+      // copies each id several times): a list's items are `<id>/<index>` or `<id>/k:<key>`
+      // (`keySegment`), a single child `<id>/c`.
+      children = isText || isRichLeaf ? NO_CHILDREN : visit(p.children, Array.isArray(p.children) ? id : id + "/c", childGroup);
       // Most nodes are leaves: one shared, frozen empty list instead of one each.
       if (children.length === 0) children = NO_CHILDREN;
     } finally {
@@ -770,17 +881,26 @@ export function compileTree(
     }
     if (nativeType === "input" || nativeType === "textarea") labelableTargets.set(id, id);
     if (nodeBindings) bindings.set(id, nodeBindings);
-    nodes.set(id, node);
+    // A node of a reused memo entry is in `nodes` only: a repeat of its id leaves the size unchanged.
+    const size = nodes.size;
+    if (nodes.set(id, node).size === size) throw new Error(`Duplicate node id: ${id}`);
+    if (nativeType === "input" || nativeType === "textarea") fields.push(id);
+    else if (nativeType === "titlebar") titleBars++;
     return [node];
   }
   const roots = withRenderScope(renderScope, () => visit(element, "root"));
-  if (memoStore) for (const path of memoStore.keys()) if (!memoSeen.has(path)) memoStore.delete(path);
+  if (memoStore) for (const [path, entry] of memoStore) if (entry.seen !== epoch) memoStore.delete(path);
   if (unstored && renderScope) {
     // Kept only while their items are rendered.
-    for (const path of unstored) if (!memoSeen.has(path)) unstored.delete(path);
+    for (const path of unstored) if (!unstoredSeen?.has(path)) unstored.delete(path);
     unstoredItems.set(renderScope, unstored);
   }
-  if (autoMemo && autoMemo.tries >= 64 && autoMemo.misses * 2 > autoMemo.tries) autoMemo.off = AUTO_MEMO_BACKOFF;
+  if (autoMemoLists) {
+    for (const [path, state] of autoMemoLists) {
+      if (state.epoch !== epoch) autoMemoLists.delete(path);
+      else if (state.on && state.tries >= 64 && state.misses * 2 > state.tries) state.off = AUTO_MEMO_BACKOFF;
+    }
+  }
   for (const [targetId, labelIds] of labelAssociations) {
     const nativeTargetId = labelableTargets.get(targetId);
     if (!nativeTargetId) throw new Error(`label htmlFor references unknown or unsupported target: ${targetId}`);
@@ -789,9 +909,8 @@ export function compileTree(
     target.labelledBy = [...new Set([...(target.labelledBy ?? []), ...labelIds])];
   }
   if (roots.length !== 1 || roots[0].kind !== "window" || !windowOptions) throw new Error("render() requires one Window root.");
-  const titleBars = [...nodes.values()].filter(node => node.kind === "titlebar");
-  if (titleBars.length > 1) throw new Error("Window can contain only one TitleBar.");
-  if (titleBars.length === 1) {
+  if (titleBars > 1) throw new Error("Window can contain only one TitleBar.");
+  if (titleBars === 1) {
     windowOptions.decorations = false;
     roots[0].style.borderWidth ??= 1;
     // A window painted darker or lighter than its theme (a dark app on the
@@ -806,5 +925,5 @@ export function compileTree(
   // The root reports its size so the app can re-render when the window crosses a breakpoint.
   if (usesViewport) roots[0].reportSize = true;
   setViewportHook(outerViewportHook);
-  return { document: { version: PROTOCOL_VERSION, renderer, window: windowOptions, root: roots[0] }, handlers, nodes, media, usesViewport, ...bindings.size ? { bindings } : {}, ...autoFocus.length ? { autoFocus } : {} };
+  return { document: { version: PROTOCOL_VERSION, renderer, window: windowOptions, root: roots[0] }, handlers, nodes, fields, media, usesViewport, ...bindings.size ? { bindings } : {}, ...autoFocus.length ? { autoFocus } : {} };
 }

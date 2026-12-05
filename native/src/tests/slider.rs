@@ -11,7 +11,7 @@ const H: u16 = 200;
 
 fn slider(id: &str, value: f64, orientation: &str, style: serde_json::Value) -> Node {
     let mut slider = node(id, "slider", style, vec![]);
-    slider.control = Some(
+    slider.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role": "slider", "orientation": orientation, "value": value, "min": 0, "max": 100, "step": 1
         }))
@@ -136,6 +136,7 @@ fn gradient_fill_paints_a_brightness_capsule_on_the_cpu() {
     assert_eq!(
         tree.entries["brightness"]
             .node
+            .extra()
             .control
             .as_ref()
             .unwrap()
@@ -242,6 +243,7 @@ fn vertical_fill_grows_from_the_bottom() {
     assert_eq!(
         tree.entries["vertical"]
             .node
+            .extra()
             .control
             .as_ref()
             .unwrap()

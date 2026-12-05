@@ -385,7 +385,7 @@ pub(crate) fn is_remote_url(src: &str) -> bool {
 }
 
 pub(super) fn is_remote_image(node: &Node) -> bool {
-    node.image.is_none() && is_remote_url(&node.src)
+    node.extra().image.is_none() && is_remote_url(&node.extra().src)
 }
 
 /// A local file decoded on the image workers: not an SVG nor a shell icon (those load at once).
@@ -428,7 +428,7 @@ pub(super) enum Prepared {
 }
 
 pub(super) fn prepare_image(node: &Node) -> Result<Prepared, String> {
-    match node.image.as_deref() {
+    match node.extra().image.as_deref() {
         Some(ImageSource::Encoded {
             data, media_type, ..
         }) => {
@@ -442,10 +442,10 @@ pub(super) fn prepare_image(node: &Node) -> Result<Prepared, String> {
             ))
         }
         Some(ImageSource::Rgba { .. }) => load_image_data(node).map(Prepared::Decoded),
-        None if decodes_off_thread(&node.src) => {
-            Ok(Prepared::Pending(file_dimensions(&node.src)?, None))
+        None if decodes_off_thread(&node.extra().src) => {
+            Ok(Prepared::Pending(file_dimensions(&node.extra().src)?, None))
         }
-        None => load_image_path(&node.src).map(Prepared::Decoded),
+        None => load_image_path(&node.extra().src).map(Prepared::Decoded),
     }
 }
 

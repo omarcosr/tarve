@@ -2,6 +2,7 @@ import type { Style } from "./protocol";
 import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
 import { Column, Icon, Pressable, Row, Text, View, type ViewProps } from "./components";
 import { theme } from "./theme";
+import { markPure } from "./memo";
 import { isSignal, type Bindable } from "./signal";
 import { glassInk, glassWash, resolveGlass, type GlassProp } from "./components/glass";
 
@@ -176,6 +177,10 @@ export function Progress({ value, max = 100, label, style, ...props }: ProgressP
     children: jsx(View, { style: { width: `${ratio * 100}%`, height: "100%", radius: track.radius ?? 4, background: foreground ?? c.primary } }),
   });
 }
+// Their output is their props and theme tokens (see markPure).
+markPure(Badge);
+markPure(Separator);
+markPure(Progress);
 
 export interface TabItem { value: string; label: string; content: Child; disabled?: boolean }
 export interface TabsProps extends BaseProps {

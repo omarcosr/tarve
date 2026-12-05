@@ -1162,6 +1162,12 @@ impl ApplicationHandler<Command> for Host {
         self.settle(event_loop);
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let phase = if matches!(event, WindowEvent::RedrawRequested) {
+            "frame"
+        } else {
+            "input"
+        };
+        profile_phase(phase, true);
         if matches!(event, WindowEvent::Focused(false)) {
             let handoff = self.focus_handoff(id);
             if self.main.owns(id) {
@@ -1176,6 +1182,7 @@ impl ApplicationHandler<Command> for Host {
             app.window_event(event_loop, id, event);
         }
         self.settle(event_loop);
+        profile_phase(phase, false);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         profile_phase("event", true);
@@ -1317,6 +1324,9 @@ impl App {
             backdrop_dark: None,
             transparency_effects: None,
             frame_stats: Default::default(),
+            pending_wheel: None,
+            occluded: false,
+            display_seen: 0,
             accessibility_pending: false,
             accessibility_after_frame: false,
             updated_since_frame: false,
@@ -1525,6 +1535,13 @@ struct App {
     transparency_effects: Option<bool>,
     /// Phase timings of recent frames, for `app.stats()`.
     frame_stats: crate::stats::FrameStats,
+    /// Wheel notches not yet applied (`flush_wheel`): a touchpad sends several per refresh,
+    /// and each costs hit tests over the tree.
+    pending_wheel: Option<(f64, f64)>,
+    /// The window is covered or off screen (`Occluded`): spinner layers hold still.
+    occluded: bool,
+    /// The displays' generation the refresh rate was last read at (`screens::display_generation`).
+    display_seen: u64,
     /// An app update changed the tree since the accessibility tree was last updated.
     accessibility_pending: bool,
     /// A mouse button changed what assistive technology sees (focus, say): it is told after
@@ -1554,6 +1571,38 @@ struct App {
     accessibility: Option<AccessibilityBridge>,
 }
 
+/// Wheel notches (line deltas) gather until the next frame or other input (`App::flush_wheel`);
+/// anything else, a touchpad's pixel delta included, applies them first so it never overtakes
+/// them.
+pub(crate) fn joins_pending_wheel(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::MouseWheel {
+            delta: MouseScrollDelta::LineDelta(..),
+            ..
+        }
+    )
+}
+
+/// Whether the window presents frames (whose presenting frees what updates removed).
+pub(crate) fn frames_come(parked: bool, minimized: bool, renderer: bool, visible: bool) -> bool {
+    !parked && !minimized && renderer && visible
+}
+
+/// Whether spinner layers hold still: the window cannot be seen.
+pub(crate) fn spins_paused(occluded: bool, minimized: bool) -> bool {
+    occluded || minimized
+}
+
+/// A frame waits while input holds it for the app's answer (`input_hold`).
+pub(crate) fn frame_held(input_hold: Option<Instant>, now: Instant) -> bool {
+    input_hold.is_some_and(|until| until > now)
+}
+
+/// How long a window's layouts stay still before what a resize left out lays out, and how long
+/// each slice of that work may take.
+const DEFERRED_LAYOUT_IDLE: Duration = Duration::from_millis(150);
+const DEFERRED_LAYOUT_SLICE: Duration = Duration::from_millis(2);
 const MAX_GRAPHICS_RECOVERY_ATTEMPTS: u8 = 3;
 const MAX_GRAPHICS_RECOVERY_EPISODES: usize = 3;
 const GRAPHICS_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
@@ -1890,8 +1939,86 @@ impl App {
         let layout_events = self.tree.take_layout_events();
         self.emit(layout_events);
     }
+    /// What an update removed waits for the frame after it to be freed (`after_present`); a
+    /// window that presents no frame (parked, minimized, hidden, without a renderer) frees it
+    /// now.
+    fn release_retired_if_no_frame(&mut self) {
+        let visible = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_visible() != Some(false));
+        if !frames_come(
+            self.parked,
+            self.minimized(),
+            matches!(self.graphics, GraphicsState::Ready(_)),
+            visible,
+        ) {
+            self.tree.release_retired_text();
+        }
+    }
+    /// Spinners DWM turns hold still while nobody can see them: the window minimized or
+    /// occluded (`spins_paused`), and turn again once both end.
+    fn sync_spin_pause(&mut self) {
+        let paused = spins_paused(self.occluded, self.minimized());
+        if let GraphicsState::Ready(graphics) = &mut self.graphics {
+            graphics.pause_spins(paused);
+        }
+    }
+    /// The refresh interval of the window's monitor, at which spinners the compositor
+    /// cannot turn repaint (as a frame clock ticks at the display's rate).
+    fn sync_display_rate(&mut self) {
+        let hz = self
+            .window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .map(|millihertz| f64::from(millihertz) / 1000.0);
+        if let Some(hz) = hz.filter(|hz| *hz >= 1.0) {
+            self.tree.set_display_frame_ms(1000.0 / hz);
+        }
+    }
+    /// When the window's layouts settle, lays out what a resize left out offscreen
+    /// (`Tree::defer_offscreen_subtrees`), a slice at a time so input still answers.
+    fn finish_deferred_subtrees(&mut self) {
+        if self
+            .deferred_layout_at()
+            .is_none_or(|at| at > Instant::now())
+        {
+            return;
+        }
+        match self.tree.finish_deferred_subtrees(DEFERRED_LAYOUT_SLICE) {
+            Ok(_) => {
+                if self.tree.deferred_subtrees.is_empty() {
+                    self.accessibility_pending = true;
+                }
+            }
+            Err(message) => self.events.push(error(message)),
+        }
+        // A subtree came out at another size: a whole layout follows.
+        self.redraw();
+    }
+    fn deferred_layout_at(&self) -> Option<Instant> {
+        self.tree
+            .deferred_subtrees_at
+            .map(|at| at + DEFERRED_LAYOUT_IDLE)
+    }
+    /// Applies the wheel notches gathered since the last frame or other input as one.
+    fn flush_wheel(&mut self) {
+        let Some((dx, dy)) = self.pending_wheel.take() else {
+            return;
+        };
+        let mut events = self.tree.wheel_notches(dx, dy);
+        events.extend(self.tree.take_interaction_events());
+        if !events.is_empty() {
+            self.emit(events);
+            self.sync_accessibility();
+            self.layout_hidden_window();
+        }
+        self.sync_cursor();
+        self.redraw();
+    }
     fn redraw(&self) {
-        if self.input_hold.is_some_and(|until| until > Instant::now()) {
+        if frame_held(self.input_hold, Instant::now()) {
             return;
         }
         if (self.tree.dirty.paint || self.tree.dirty.layout || self.tree.dirty.text)
@@ -2025,6 +2152,7 @@ impl App {
         if self.parked || self.iconic || !matches!(self.graphics, GraphicsState::Ready(_)) {
             return;
         }
+        self.sync_spin_pause();
         // Restoring builds the device again (tens of ms, then the first frame);
         // only `lowPower` apps trade that for the memory. A JS collection rebuilds nothing on
         // restore, so every app gets one per minimize.
@@ -2044,6 +2172,7 @@ impl App {
     }
     fn deiconify(&mut self) {
         self.minimized_collected = false;
+        self.sync_spin_pause();
         if !self.iconic {
             return;
         }
@@ -2263,7 +2392,11 @@ impl App {
             .accessibility_pending
             .then(|| self.last_accessibility_sync + self.accessibility_interval);
         let gpu_check_at = self.gpu_check_pending.then(|| now + GPU_CHECK_POLL);
+        let deferred_layout_at = self
+            .deferred_layout_at()
+            .filter(|_| !self.parked && !self.minimized());
         let deadline = [
+            deferred_layout_at,
             accessibility_at,
             upgrade_at,
             gpu_check_at,
@@ -2732,6 +2865,10 @@ impl App {
         }
     }
     fn prepare(&mut self) -> Result<bool, RenderError> {
+        // A renderer made again (a lost device, a restore) starts with spinners turning.
+        if self.occluded {
+            self.sync_spin_pause();
+        }
         let Some(window) = &self.window else {
             return Ok(false);
         };
@@ -2790,6 +2927,11 @@ impl App {
                             self.memory_dirty.set(true);
                         }
                         if restored {
+                            window.request_redraw();
+                        }
+                        // DWM could not take the spinners this frame left out: painted next.
+                        if graphics.take_spin_fallback() {
+                            tree.forget_composed_spins();
                             window.request_redraw();
                         }
                     }
@@ -3028,7 +3170,7 @@ impl App {
                         {
                             intrinsic = Some(cursor_for_node(Some(&entry.node)));
                         }
-                        current = entry.parent.clone();
+                        current = self.tree.entries.parent_id(entry);
                     }
                     if set { found } else { intrinsic }
                 };
@@ -3192,7 +3334,7 @@ impl App {
                 .tree
                 .entries
                 .get(id)
-                .map(|entry| entry.node.window_action.as_str())
+                .map(|entry| entry.node.extra().window_action.as_str())
             {
                 Some("minimize") => window.set_minimized(true),
                 Some("toggleMaximize") => window.set_maximized(!window.is_maximized()),
@@ -3340,6 +3482,7 @@ impl ApplicationHandler<Command> for App {
                         install_dpi_scaled_size(&window, self.is_main);
                         activation::install(&window, self.document.window.activation);
                         self.window = Some(window.clone());
+                        self.sync_display_rate();
                         self.motion_epoch = Instant::now();
                         self.apply_initial_window_position(event_loop, &window, false);
                         if self.is_main {
@@ -3404,6 +3547,7 @@ impl ApplicationHandler<Command> for App {
         }
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
+        self.flush_wheel();
         let command = match command {
             Command::PackedSets(bytes) => {
                 match crate::protocol::wire::decode_sets(&bytes, &mut self.node_handles) {
@@ -4025,6 +4169,10 @@ impl ApplicationHandler<Command> for App {
                         GraphicsState::Ready(graphics) => format!("{:?}", graphics.backend()),
                         _ => String::new(),
                     };
+                    let turning_spins = match &self.graphics {
+                        GraphicsState::Ready(graphics) => graphics.turning_spins(),
+                        _ => 0,
+                    };
                     let fps = self
                         .present_times
                         .iter()
@@ -4036,6 +4184,7 @@ impl ApplicationHandler<Command> for App {
                         "layoutNodes":self.tree.layout_node_count(), "layoutNodesCreated":self.tree.layout_nodes_created, "measureCalls":self.tree.measure_calls, "paintedNodes":self.tree.painted_nodes,
                         "activeMotions":self.tree.active_motion_count(), "glyphRasterizations": glyph_rasterizations,
                         "videoLayers": video_layers.0, "videoLayerError": video_layers.1, "windowAlpha": window_alpha, "renderer": renderer,
+                        "composedSpins": self.tree.composed_spin_count(), "turningSpins": turning_spins,
                         "transparencyEffects": transparency_effects_enabled()
                     }}));
                 }
@@ -4222,6 +4371,9 @@ impl ApplicationHandler<Command> for App {
         }
         self.sync_cursor();
         self.redraw();
+        if update_command {
+            self.release_retired_if_no_frame();
+        }
         self.sync_control_flow(event_loop);
     }
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
@@ -4238,6 +4390,14 @@ impl ApplicationHandler<Command> for App {
         self.sync_control_flow(event_loop);
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_wheel();
+        self.finish_deferred_subtrees();
+        // A display changed (its refresh rate, a monitor or DPI): read the rate again.
+        let displays = crate::window_ext::display_generation();
+        if displays != self.display_seen {
+            self.display_seen = displays;
+            self.sync_display_rate();
+        }
         self.upgrade_graphics();
         // Android reports the system bars and the keyboard as a content rect, not a resize.
         #[cfg(target_os = "android")]
@@ -4364,9 +4524,15 @@ impl ApplicationHandler<Command> for App {
         }
         // A press whose release went to another window ends before this event.
         self.end_press_if_capture_lost();
+        if !joins_pending_wheel(&event) {
+            self.flush_wheel();
+        }
         match event {
             WindowEvent::CloseRequested => self.request_close(event_loop),
-            WindowEvent::Moved(_) => self.sync_window_state(),
+            WindowEvent::Moved(_) => {
+                self.sync_display_rate();
+                self.sync_window_state();
+            }
             WindowEvent::HoveredFile(path) => {
                 if self.file_drag.hovered.is_empty() {
                     self.file_drag.entering = true;
@@ -4446,9 +4612,17 @@ impl ApplicationHandler<Command> for App {
                 self.tree.dirty.paint = true;
                 self.tree.dirty.full_paint = true;
                 accessibility_changed = true;
+                // On another monitor, maybe at another refresh rate.
+                self.sync_display_rate();
             }
-            WindowEvent::Occluded(false) => self.request_present_now(),
+            WindowEvent::Occluded(false) => {
+                self.occluded = false;
+                self.sync_spin_pause();
+                self.request_present_now();
+            }
             WindowEvent::Occluded(true) => {
+                self.occluded = true;
+                self.sync_spin_pause();
                 self.presentation_retry_at = None;
                 self.sync_control_flow(event_loop);
             }
@@ -4555,7 +4729,18 @@ impl ApplicationHandler<Command> for App {
                     );
                 }
                 events = if notch {
-                    self.tree.wheel_notch(dx, dy)
+                    // Applied once before the next frame or other input (`flush_wheel`).
+                    let (x, y) = self.pending_wheel.unwrap_or_default();
+                    self.pending_wheel = Some((x + dx, y + dy));
+                    // As `redraw`: a frame held for the app's answer waits (`about_to_wait`
+                    // applies the notches meanwhile, and the hold's end draws them).
+                    if !frame_held(self.input_hold, Instant::now())
+                        && let Some(window) = &self.window
+                    {
+                        request_frame(window);
+                    }
+                    self.emit(dom_events);
+                    return;
                 } else {
                     if phase == winit::event::TouchPhase::Started {
                         self.tree.begin_wheel_gesture();

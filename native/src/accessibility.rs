@@ -117,7 +117,7 @@ impl AccessibilityTree {
         if node.modal {
             return Role::Dialog;
         }
-        if let Some(control) = &node.control {
+        if let Some(control) = &node.extra().control {
             return match control.role.as_str() {
                 "button" => Role::Button,
                 "link" => Role::Link,
@@ -182,8 +182,8 @@ impl AccessibilityTree {
     fn ignored_boxes<'a>(tree: &Tree, order: &'a [String]) -> HashSet<&'a str> {
         let mut referenced: HashSet<&str> = HashSet::new();
         for entry in tree.entries.values() {
-            referenced.extend(entry.node.labelled_by.iter().map(String::as_str));
-            if let Some(control) = &entry.node.control {
+            referenced.extend(entry.node.extra().labelled_by.iter().map(String::as_str));
+            if let Some(control) = &entry.node.extra().control {
                 referenced.insert(control.group.as_str());
             }
         }
@@ -200,9 +200,9 @@ impl AccessibilityTree {
                 let node = &tree.entries[*id].node;
                 *id != tree.root
                     && matches!(node.kind.as_str(), "view" | "row" | "column")
-                    && node.control.is_none()
+                    && node.extra().control.is_none()
                     && !node.modal
-                    && node.labelled_by.is_empty()
+                    && node.extra().labelled_by.is_empty()
                     && node.text.is_empty()
                     && !node.takes_focus()
                     && !referenced.contains(id)
@@ -221,7 +221,9 @@ impl AccessibilityTree {
         for child in children {
             if ignored.contains(child.as_str()) {
                 if let Some(entry) = tree.entries.get(child) {
-                    self.push_children(tree, ignored, &entry.children, out);
+                    let inside: Vec<String> =
+                        tree.entries.child_ids(entry).map(str::to_string).collect();
+                    self.push_children(tree, ignored, &inside, out);
                 }
             } else if let Some(id) = self.ids.get(child) {
                 out.push(*id);
@@ -236,7 +238,7 @@ impl AccessibilityTree {
             if entry.node.disabled {
                 return true;
             }
-            current = entry.parent.as_deref();
+            current = tree.entries.parent_of(entry);
         }
         false
     }
@@ -251,7 +253,7 @@ impl AccessibilityTree {
             if entry.node.string("display", "flex") == "none" {
                 return true;
             }
-            current = entry.parent.as_deref();
+            current = tree.entries.parent_of(entry);
         }
         modal.is_some_and(|modal_id| {
             id != tree.root
@@ -261,7 +263,7 @@ impl AccessibilityTree {
     }
 
     fn has_scroll_ancestor(tree: &Tree, id: &str) -> bool {
-        let mut parent = tree.entries[id].parent.as_deref();
+        let mut parent = tree.entries.parent_of(&tree.entries[id]);
         while let Some(parent_id) = parent {
             let entry = &tree.entries[parent_id];
             if matches!(entry.node.kind.as_str(), "scroll" | "textarea")
@@ -269,16 +271,16 @@ impl AccessibilityTree {
             {
                 return true;
             }
-            parent = entry.parent.as_deref();
+            parent = tree.entries.parent_of(entry);
         }
         false
     }
 
     fn field_context(&self, tree: &Tree, id: &str) -> Option<FieldContext> {
-        let mut parent = tree.entries[id].parent.as_deref();
+        let mut parent = tree.entries.parent_of(&tree.entries[id]);
         while let Some(parent_id) = parent {
             let entry = &tree.entries[parent_id];
-            if let Some(control) = &entry.node.control
+            if let Some(control) = &entry.node.extra().control
                 && control.role == "field"
                 && (control.required
                     || !control.label.is_empty()
@@ -286,6 +288,7 @@ impl AccessibilityTree {
                     || entry.children.iter().any(|child| {
                         tree.entries[child]
                             .node
+                            .extra()
                             .control
                             .as_ref()
                             .is_some_and(|child_control| child_control.role == "alert")
@@ -300,15 +303,17 @@ impl AccessibilityTree {
                     let child_entry = &tree.entries[child];
                     match child_entry
                         .node
+                        .extra()
                         .control
                         .as_ref()
                         .map(|candidate| candidate.role.as_str())
                     {
-                        Some("label") => label = self.ids.get(child).copied(),
+                        Some("label") => label = self.ids.get(tree.entries.id(*child)).copied(),
                         Some("alert") => {
-                            error = self.ids.get(child).copied();
+                            error = self.ids.get(tree.entries.id(*child)).copied();
                             error_text = child_entry
                                 .node
+                                .extra()
                                 .control
                                 .as_ref()
                                 .map(|control| control.label.as_str())
@@ -322,7 +327,7 @@ impl AccessibilityTree {
                         None if child_entry.node.kind == "text"
                             && !child_entry.node.text.is_empty() =>
                         {
-                            description = self.ids.get(child).copied();
+                            description = self.ids.get(tree.entries.id(*child)).copied();
                             description_text = Some(child_entry.node.text.clone());
                         }
                         _ => {}
@@ -339,7 +344,7 @@ impl AccessibilityTree {
                     required: control.required,
                 });
             }
-            parent = entry.parent.as_deref();
+            parent = tree.entries.parent_of(entry);
         }
         None
     }
@@ -348,7 +353,7 @@ impl AccessibilityTree {
         if matches!(node.kind.as_str(), "input" | "textarea" | "slider") {
             return true;
         }
-        node.control.as_ref().is_some_and(|control| {
+        node.extra().control.as_ref().is_some_and(|control| {
             matches!(
                 control.role.as_str(),
                 "checkbox"
@@ -405,10 +410,10 @@ impl AccessibilityTree {
     fn text_value(node: &TarveNode) -> Option<String> {
         match node.kind.as_str() {
             "input" if node.input_type == "password" => {
-                let value = node.value.as_deref().unwrap_or("");
+                let value = node.extra().value.as_deref().unwrap_or("");
                 Some("•".repeat(value.graphemes(true).count()))
             }
-            "input" | "textarea" => Some(node.value.clone().unwrap_or_default()),
+            "input" | "textarea" => Some(node.extra().value.clone().unwrap_or_default()),
             _ => None,
         }
     }
@@ -530,9 +535,17 @@ impl AccessibilityTree {
     }
 
     fn build(&mut self, tree: &mut Tree, title: &str, scale_factor: f64) -> TreeUpdate {
+        // Every node's bounds are read: the subtrees a resize left out lay out first.
+        if let Err(message) = tree.finish_deferred_subtrees(std::time::Duration::MAX) {
+            tree.warnings.push(message);
+        }
         self.reverse.clear();
         self.text_run_starts.clear();
-        let order = tree.order.clone();
+        let order: Vec<String> = tree
+            .order()
+            .iter()
+            .map(|&key| tree.entries.id(key).to_string())
+            .collect();
         for native_id in &order {
             self.native_id_for(native_id);
         }
@@ -557,7 +570,10 @@ impl AccessibilityTree {
                 let entry = &tree.entries[native_id];
                 (
                     entry.node.clone(),
-                    entry.children.clone(),
+                    tree.entries
+                        .child_ids(entry)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>(),
                     entry.scroll_x,
                     entry.scroll,
                     entry.scroll_max_x,
@@ -588,7 +604,7 @@ impl AccessibilityTree {
             let mut children: Vec<NodeId> = Vec::with_capacity(entry_children.len());
             self.push_children(tree, &ignored, &entry_children, &mut children);
 
-            if let Some(control) = &tarve_node.control {
+            if let Some(control) = &tarve_node.extra().control {
                 if !control.label.is_empty() {
                     if control.role == "label" {
                         node.set_value(&control.label);
@@ -608,12 +624,15 @@ impl AccessibilityTree {
                         let radio_group: Vec<NodeId> = order
                             .iter()
                             .filter(|candidate| {
-                                tree.entries[*candidate].node.control.as_ref().is_some_and(
-                                    |candidate_control| {
+                                tree.entries[*candidate]
+                                    .node
+                                    .extra()
+                                    .control
+                                    .as_ref()
+                                    .is_some_and(|candidate_control| {
                                         candidate_control.role == "radio"
                                             && candidate_control.group == control.group
-                                    },
-                                )
+                                    })
                             })
                             .filter_map(|candidate| self.ids.get(candidate).copied())
                             .collect();
@@ -622,8 +641,9 @@ impl AccessibilityTree {
                 }
             }
 
-            if !tarve_node.labelled_by.is_empty() {
+            if !tarve_node.extra().labelled_by.is_empty() {
                 let labels: Vec<NodeId> = tarve_node
+                    .extra()
                     .labelled_by
                     .iter()
                     .filter_map(|label| self.ids.get(label).copied())
@@ -649,6 +669,7 @@ impl AccessibilityTree {
                 }
                 "button"
                     if tarve_node
+                        .extra()
                         .control
                         .as_ref()
                         .is_none_or(|control| control.label.is_empty())
@@ -660,8 +681,8 @@ impl AccessibilityTree {
                     if tarve_node.read_only {
                         node.set_read_only();
                     }
-                    if !tarve_node.placeholder.is_empty() {
-                        node.set_placeholder(&tarve_node.placeholder);
+                    if !tarve_node.extra().placeholder.is_empty() {
+                        node.set_placeholder(&tarve_node.extra().placeholder);
                     }
                     if let Some(value) = Self::text_value(&tarve_node) {
                         node.set_value(&value);
@@ -671,7 +692,7 @@ impl AccessibilityTree {
                             if let Some((anchor, focus)) =
                                 tree.accessibility_text_selection(native_id)
                             {
-                                let original = tarve_node.value.as_deref().unwrap_or("");
+                                let original = tarve_node.extra().value.as_deref().unwrap_or("");
                                 let anchor_character = Self::byte_to_character(original, anchor);
                                 let focus_character = Self::byte_to_character(original, focus);
                                 if let (Some(anchor), Some(focus)) = (
@@ -697,6 +718,7 @@ impl AccessibilityTree {
             }
             if Self::hidden(tree, native_id, modal.as_deref())
                 || tarve_node
+                    .extra()
                     .control
                     .as_ref()
                     .is_some_and(|control| control.role == "otpSlot")
@@ -720,7 +742,7 @@ impl AccessibilityTree {
                 }
             }
 
-            if let Some(control) = &tarve_node.control {
+            if let Some(control) = &tarve_node.extra().control {
                 match control.role.as_str() {
                     "alert" => node.set_live(Live::Assertive),
                     "status" => node.set_live(Live::Polite),
@@ -744,6 +766,7 @@ impl AccessibilityTree {
                 let fallback_description = field.error_text.or(field.description_text);
                 if let Some(field_description) = fallback_description {
                     let existing = tarve_node
+                        .extra()
                         .control
                         .as_ref()
                         .map(|control| control.description.as_str())
@@ -768,7 +791,7 @@ impl AccessibilityTree {
                 }
                 let invokable = tarve_node.kind == "button"
                     || (tarve_node.kind == "pressable"
-                        && (tarve_node.focusable || tarve_node.control.is_some()));
+                        && (tarve_node.focusable || tarve_node.extra().control.is_some()));
                 if !tarve_node.modal && invokable {
                     node.add_action(Action::Click);
                 }
@@ -785,6 +808,7 @@ impl AccessibilityTree {
                     node.add_action(Action::Decrement);
                 }
                 if let Some(expanded) = tarve_node
+                    .extra()
                     .control
                     .as_ref()
                     .and_then(|control| control.expanded)
@@ -943,6 +967,43 @@ mod tests {
 
     fn node(value: serde_json::Value) -> TarveNode {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn bounds_sent_to_assistive_technology_include_rows_a_resize_left_out() {
+        let rows: Vec<serde_json::Value> = (0..200)
+            .map(|index| {
+                json!({"id":format!("row-{index}"),"kind":"row",
+                    "style":{"width":"100%","height":40,"shrink":0},"children":[
+                    {"id":format!("fill-{index}"),"kind":"view","style":{"flex":1,"height":10},"children":[]}
+                ]})
+            })
+            .collect();
+        let document = || {
+            node(json!({"id":"root","kind":"window","children":[
+                {"id":"list","kind":"scroll","style":{"flex":1,"minHeight":0},"children":[
+                    {"id":"rows","kind":"column","style":{"overflow":"hidden","shrink":0},"children":rows.clone()}
+                ]}
+            ]}))
+        };
+        let mut tree = Tree::new(document());
+        tree.compute(400.0, 300.0).unwrap();
+        tree.dirty.layout = true;
+        tree.dirty.full = true;
+        tree.defer_offscreen = true;
+        tree.compute(600.0, 300.0).unwrap();
+        tree.defer_offscreen = false;
+        assert!(
+            tree.deferred_subtrees.contains(&tree.key_of("row-150")),
+            "the resize left the far rows out"
+        );
+        AccessibilityTree::default().build(&mut tree, "Window", 1.0);
+        let mut whole = Tree::new(document());
+        whole.compute(600.0, 300.0).unwrap();
+        assert_eq!(
+            tree.visible_rect("fill-150"),
+            whole.visible_rect("fill-150")
+        );
     }
 
     #[test]
@@ -1208,7 +1269,7 @@ mod tests {
         );
         tree.accessibility_set_text_selection("notes", second_start + 1, second_start + 3);
         let (anchor, focus) = tree.accessibility_text_selection("notes").unwrap();
-        let value = tree.entries["notes"].node.value.as_deref().unwrap();
+        let value = tree.entries["notes"].node.extra().value.as_deref().unwrap();
         assert_eq!(
             AccessibilityTree::byte_to_character(value, anchor),
             second_start + 1
@@ -1282,7 +1343,7 @@ mod tests {
         tree.compute(320.0, 160.0).unwrap();
 
         assert_eq!(tree.focused.as_deref(), Some("name"));
-        let value = tree.entries["name"].node.value.as_deref().unwrap();
+        let value = tree.entries["name"].node.extra().value.as_deref().unwrap();
         assert_eq!(
             tree.accessibility_text_selection("name"),
             Some((value.len(), value.len()))
@@ -1421,13 +1482,13 @@ mod tests {
         let events = tree.accessibility_set_text_value("field", "requested");
         assert_eq!(events[0]["value"], "requested");
         assert_eq!(
-            tree.entries["field"].node.value.as_deref(),
+            tree.entries["field"].node.extra().value.as_deref(),
             Some("requested")
         );
 
         tree.update(root("controlled"));
         assert_eq!(
-            tree.entries["field"].node.value.as_deref(),
+            tree.entries["field"].node.extra().value.as_deref(),
             Some("controlled")
         );
     }
@@ -1470,7 +1531,10 @@ mod tests {
                 .is_empty()
         );
         let events = tree.accessibility_replace_selected_text("text", "é");
-        assert_eq!(tree.entries["text"].node.value.as_deref(), Some("AéB"));
+        assert_eq!(
+            tree.entries["text"].node.extra().value.as_deref(),
+            Some("AéB")
+        );
         assert_eq!(events[0]["type"], "change");
         assert_eq!(events[0]["value"], "AéB");
 
@@ -1478,7 +1542,10 @@ mod tests {
             tree.accessibility_set_text_value("number", "12x")
                 .is_empty()
         );
-        assert_eq!(tree.entries["number"].node.value.as_deref(), Some("12"));
+        assert_eq!(
+            tree.entries["number"].node.extra().value.as_deref(),
+            Some("12")
+        );
 
         let events = tree.accessibility_set_numeric_value("volume", 8.0);
         assert_eq!(events[0]["type"], "valueChange");

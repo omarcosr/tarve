@@ -28,26 +28,134 @@ export function markPure<T extends Function>(component: T): T {
  * HTML boxes; elements such as `<video>` expand with state and are not) or a component marked
  * with {@link markPure}. Anything else, a component that may read state included, is never the same.
  */
-export function sameVNode(a: VNode, b: VNode, pureElement: (vnode: VNode) => boolean): boolean {
-  const outer = pureCheck;
+export function sameVNode(a: VNode, b: VNode, pureElement: (vnode: VNode) => boolean, at?: CompareContext): boolean {
+  const outer = pureCheck, outerContext = context;
   pureCheck = pureElement;
+  context = at;
+  impure = false;
   try {
     return sameNode(a, b);
   } finally {
     pureCheck = outer;
+    context = outerContext;
   }
+}
+
+/**
+ * A comparison against a memo entry, which makes it stricter and looser in one way each:
+ * - An object both VNodes share (a style constant) may have been changed in place since the
+ *   entry compiled: it is compared with a copy taken when it was first seen shared, and the
+ *   entry is the same only if the copy has not changed since `compiledAt`. (The first time an
+ *   object is seen shared, it is not.)
+ * - Event handlers (`on…` props) may be new functions: each pair is listed in `old`/`next` for
+ *   the caller to swap into the entry's handler table, and does not make the VNodes differ.
+ */
+export interface CompareContext {
+  /** The compile comparing (`nextMemoEpoch`). */
+  now: number;
+  /** The compile that made the entry. */
+  compiledAt: number;
+  old: Function[];
+  next: Function[];
+  /** Set when a shared object was seen for the first time (no evidence that caching fails). */
+  firstShared: boolean;
+}
+let context: CompareContext | undefined;
+
+/** The copy of a shared object, and the compiles that last checked it and last saw it change. */
+interface SharedCopy { copy: unknown; checkedAt: number; changedAt: number }
+const sharedCopies = new WeakMap<object, SharedCopy>();
+
+/** A copy of plain data: arrays and plain objects copied, anything else (VNodes, functions) by reference. */
+function copyData(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || isVNodeLike(value)) return value;
+  if (Array.isArray(value)) return value.map(copyData);
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) out[key] = copyData((value as Record<string, unknown>)[key]);
+  return out;
+}
+
+/** Whether `value` still holds what `copyData` copied into `copy`. */
+function sameAsCopy(value: unknown, copy: unknown): boolean {
+  if (typeof value !== "object" || value === null || isVNodeLike(value)) return Object.is(value, copy);
+  if (Array.isArray(value)) {
+    if (!Array.isArray(copy) || copy.length !== value.length) return false;
+    for (let index = 0; index < value.length; index++) if (!sameAsCopy(value[index], copy[index])) return false;
+    return true;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value === copy;
+  if (typeof copy !== "object" || copy === null || copy === value) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== Object.keys(copy).length) return false;
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]!;
+    if (!hasOwn.call(copy, key) || !sameAsCopy((value as Record<string, unknown>)[key], (copy as Record<string, unknown>)[key])) return false;
+  }
+  return true;
+}
+
+/** An object both sides share has not changed in place since the entry compiled (see `CompareContext`). */
+function sharedUnchanged(value: object, at: CompareContext): boolean {
+  const known = sharedCopies.get(value);
+  if (known === undefined) {
+    sharedCopies.set(value, { copy: copyData(value), checkedAt: at.now, changedAt: at.now });
+    at.firstShared = true;
+    return false;
+  }
+  if (known.checkedAt !== at.now) {
+    known.checkedAt = at.now;
+    if (!sameAsCopy(value, known.copy)) {
+      known.copy = copyData(value);
+      known.changedAt = at.now;
+    }
+  }
+  return known.changedAt <= at.compiledAt;
+}
+
+/** `on` and a capital: an event handler prop. */
+function handlerKey(key: string): boolean {
+  if (key.charCodeAt(0) !== 111 /* o */ || key.charCodeAt(1) !== 110 /* n */) return false;
+  const third = key.charCodeAt(2);
+  return third >= 65 && third <= 90;
+}
+
+/** One prop of two VNodes (or data objects) at `key`: equal data, or two handlers to swap. */
+function sameProp(key: string, a: unknown, b: unknown, q: Record<string, unknown>): boolean {
+  if (a === b && a !== undefined && typeof a !== "object") return true;
+  if (!hasOwn.call(q, key)) return false;
+  if (context !== undefined && typeof a === "function" && typeof b === "function" && handlerKey(key)) {
+    context.old.push(a);
+    context.next.push(b);
+    return true;
+  }
+  return sameData(a, b);
 }
 
 // Module-level helpers rather than closures made per call: an interpreter (QuickJS on Android)
 // pays for every closure and `for…in`, and a list compares thousands of items per render.
 let pureCheck: (vnode: VNode) => boolean = () => false;
 const hasOwn = Object.prototype.hasOwnProperty;
+/** The last comparison met an element that is not pure (see {@link comparedImpure}). */
+let impure = false;
 
 function isPure(node: VNode): boolean {
   const type = node.type;
-  return typeof type === "string"
+  const pure = typeof type === "string"
     ? pureCheck(node)
     : typeof type === "function" && (type as unknown as Record<symbol, unknown>)[PURE] === true;
+  if (!pure) impure = true;
+  return pure;
+}
+
+/**
+ * Whether the last {@link sameVNode} or {@link sameVNodeExceptText} that returned false met an
+ * element that is not pure: such a VNode is never the same as any other, so caching it only costs.
+ */
+export function comparedImpure(): boolean {
+  return impure;
 }
 
 function isVNodeLike(value: object): value is VNode {
@@ -71,12 +179,20 @@ function everyVNode(child: unknown): boolean {
 
 /** Plain data equal by value: what a pure subtree's output can depend on. Functions only by identity. */
 function sameData(x: unknown, y: unknown): boolean {
-  // The same object: equal, but a VNode in it must still be pure.
-  if (Object.is(x, y)) return typeof x !== "object" || x === null || ((slotList === undefined || slotsIn(x)) && everyVNode(x));
+  // The same object: equal (unless changed in place since the entry compiled), but a VNode in it must still be pure.
+  if (Object.is(x, y)) {
+    if (typeof x !== "object" || x === null) return true;
+    if (context !== undefined && !isVNodeLike(x) && !sharedUnchanged(x, context)) return false;
+    return (slotList === undefined || slotsIn(x)) && everyVNode(x);
+  }
   if (typeof x !== "object" || typeof y !== "object" || x === null || y === null) return false;
   if (Array.isArray(x)) {
     if (!Array.isArray(y) || x.length !== y.length) return false;
-    for (let index = 0; index < x.length; index++) if (!sameData(x[index], y[index])) return false;
+    for (let index = 0; index < x.length; index++) {
+      const a = x[index], b = y[index];
+      // Inline: most leaves are equal strings and numbers, and a call per leaf is the cost.
+      if ((a !== b || typeof a === "object") && !sameData(a, b)) return false;
+    }
     return true;
   }
   if (Array.isArray(y)) return false;
@@ -89,7 +205,10 @@ function sameData(x: unknown, y: unknown): boolean {
   if (keys.length !== Object.keys(q).length) return false;
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index]!;
-    if (!hasOwn.call(q, key) || !sameData(p[key], q[key])) return false;
+    const a = p[key], b = q[key];
+    // Inline: most props are equal strings and numbers.
+    if (a === b && a !== undefined && typeof a !== "object") continue;
+    if (!sameProp(key, a, b, q)) return false;
   }
   return true;
 }
@@ -147,7 +266,7 @@ function sameSlot(x: VNode, y: VNode, index: number): boolean {
   for (let k = 0; k < keys.length; k++) {
     const key = keys[k]!;
     if (key === "children") continue;
-    if (!hasOwn.call(q, key) || !sameData(p[key], q[key])) return false;
+    if (!sameProp(key, p[key], q[key], q)) return false;
   }
   if (!hasOwn.call(q, "children") && hasOwn.call(p, "children")) return false;
   slotOwners[index] = y;
@@ -189,10 +308,12 @@ export function pureRoot(vnode: VNode, pureElement: (vnode: VNode) => boolean): 
  */
 export function sameVNodeExceptText(
   a: VNode, b: VNode, pureElement: (vnode: VNode) => boolean,
-  slots: readonly VNode[], owners: (VNode | undefined)[], children: unknown[],
+  slots: readonly VNode[], owners: (VNode | undefined)[], children: unknown[], at?: CompareContext,
 ): boolean {
-  const outerCheck = pureCheck, outerList = slotList, outerMap = slotMap, outerOwners = slotOwners, outerChildren = slotChildren;
+  const outerCheck = pureCheck, outerList = slotList, outerMap = slotMap, outerOwners = slotOwners, outerChildren = slotChildren, outerContext = context;
   pureCheck = pureElement;
+  context = at;
+  impure = false;
   slotList = slots; slotOwners = owners; slotChildren = children;
   if (slots.length > 8) {
     slotMap = new Map();
@@ -203,7 +324,7 @@ export function sameVNodeExceptText(
     for (let index = 0; index < slots.length; index++) if (owners[index] === undefined) return false;
     return true;
   } finally {
-    pureCheck = outerCheck; slotList = outerList; slotMap = outerMap; slotOwners = outerOwners; slotChildren = outerChildren;
+    pureCheck = outerCheck; slotList = outerList; slotMap = outerMap; slotOwners = outerOwners; slotChildren = outerChildren; context = outerContext;
   }
 }
 

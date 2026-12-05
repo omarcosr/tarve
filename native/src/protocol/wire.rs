@@ -102,8 +102,22 @@ fn de<T: serde::de::DeserializeOwned>(value: Value, name: &str) -> Result<T, Str
     T::deserialize(value).map_err(|error| format!("Invalid {name}: {error}"))
 }
 
+/// Sets a node field from its JSON value: one of the node's own (`node`), of its
+/// `NodeExtra` (`extra`), or through its setter of the name (`named`).
+macro_rules! set_field {
+    (node, $node:ident . $field:ident = $value:ident as $name:literal) => {
+        $node.$field = de($value, $name)?
+    };
+    (extra, $node:ident . $field:ident = $value:ident as $name:literal) => {
+        $node.extra_mut().$field = de($value, $name)?
+    };
+    (named, $node:ident . $field:ident = $value:ident as $name:literal) => {
+        $node.$field(de($value, $name)?)
+    };
+}
+
 macro_rules! node_props {
-    ($($name:literal => $field:ident),* $(,)?) => {
+    ($($name:literal => $place:ident $field:ident),* $(,)?) => {
         /// The node fields a frame names by id (their index), as JSON names them; `set_prop`
         /// reads them by index, the tests write `wire-keys.ts` from this list.
         #[cfg_attr(not(test), allow(dead_code))]
@@ -114,7 +128,7 @@ macro_rules! node_props {
             let mut index = 0u8;
             $(
                 if prop == index {
-                    node.$field = de(value, $name)?;
+                    set_field!($place, node.$field = value as $name);
                     return Ok(());
                 }
                 index += 1;
@@ -126,117 +140,56 @@ macro_rules! node_props {
 }
 
 node_props! {
-    "text" => text,
-    "runs" => runs,
-    "source" => source,
-    "language" => language,
-    "path" => path,
-    "oldText" => old_text,
-    "newText" => new_text,
-    "showLineNumbers" => show_line_numbers,
-    "syntaxTheme" => syntax_theme,
-    "wordDiff" => word_diff,
-    "collapsedPaths" => collapsed_paths,
-    "maxLines" => max_lines,
-    "highlight" => highlight,
-    "src" => src,
-    "image" => image,
-    "fit" => fit,
-    "native" => native,
-    "svg" => svg,
-    "disabled" => disabled,
-    "value" => value,
-    "placeholder" => placeholder,
-    "inputType" => input_type,
-    "submitOnEnter" => submit_on_enter,
-    "readOnly" => read_only,
-    "maxLength" => max_length,
-    "scrollSpeed" => scroll_speed,
-    "scrollOrientation" => scroll_orientation,
-    "followTail" => follow_tail,
-    "virtualList" => virtual_list,
-    "control" => control,
-    "modal" => modal,
-    "portal" => portal,
-    "dismissOnOutside" => dismiss_on_outside,
-    "labelledBy" => labelled_by,
-    "closeIntercept" => close_intercept,
-    "focusable" => focusable,
-    "rovingGroup" => roving_group,
-    "dragRegion" => drag_region,
-    "draggable" => draggable,
-    "dropTarget" => drop_target,
-    "fileDropTarget" => file_drop_target,
-    "reportSize" => report_size,
-    "longPress" => long_press,
-    "pinch" => pinch,
-    "reportPointer" => report_pointer,
-    "windowAction" => window_action,
-    "motionFrom" => motion_from,
-    "keepFocus" => keep_focus,
-    "focusTarget" => focus_target,
-    "reportKeys" => report_keys,
-}
-
-/// A node with every field at the default its JSON would get when absent.
-fn blank_node(id: String, kind: String, style: NodeStyle) -> Node {
-    Node {
-        id,
-        kind,
-        style,
-        children: Vec::new(),
-        text: String::new(),
-        source: String::new(),
-        language: String::new(),
-        path: String::new(),
-        show_line_numbers: false,
-        syntax_theme: Value::Null,
-        word_diff: super::default_true(),
-        collapsed_paths: Vec::new(),
-        max_lines: None,
-        old_text: None,
-        new_text: None,
-        highlight: None,
-        rich: None,
-        runs: Value::Null,
-        src: String::new(),
-        image: None,
-        fit: String::new(),
-        native: false,
-        svg: String::new(),
-        disabled: false,
-        value: None,
-        placeholder: String::new(),
-        input_type: super::default_input_type(),
-        submit_on_enter: false,
-        read_only: false,
-        max_length: None,
-        scroll_speed: super::default_scroll_speed(),
-        scroll_orientation: super::default_scroll_orientation(),
-        follow_tail: false,
-        virtual_list: None,
-        control: None,
-        modal: false,
-        portal: false,
-        dismiss_on_outside: false,
-        labelled_by: Vec::new(),
-        close_intercept: false,
-        focusable: super::default_true(),
-        roving_group: String::new(),
-        drag_region: false,
-        draggable: false,
-        drop_target: false,
-        file_drop_target: false,
-        report_size: false,
-        long_press: false,
-        pinch: false,
-        report_pointer: false,
-        window_action: String::new(),
-        motion_from: Value::Null,
-        keep_focus: false,
-        focus_target: false,
-        report_keys: false,
-    }
+    "text" => node text,
+    "runs" => extra runs,
+    "source" => extra source,
+    "language" => extra language,
+    "path" => extra path,
+    "oldText" => extra old_text,
+    "newText" => extra new_text,
+    "showLineNumbers" => extra show_line_numbers,
+    "syntaxTheme" => extra syntax_theme,
+    "wordDiff" => extra word_diff,
+    "collapsedPaths" => extra collapsed_paths,
+    "maxLines" => extra max_lines,
+    "highlight" => extra highlight,
+    "src" => extra src,
+    "image" => extra image,
+    "fit" => extra fit,
+    "native" => node native,
+    "svg" => extra svg,
+    "disabled" => node disabled,
+    "value" => extra value,
+    "placeholder" => extra placeholder,
+    "inputType" => named set_input_type,
+    "submitOnEnter" => node submit_on_enter,
+    "readOnly" => node read_only,
+    "maxLength" => extra max_length,
+    "scrollSpeed" => extra scroll_speed,
+    "scrollOrientation" => named set_scroll_orientation,
+    "followTail" => node follow_tail,
+    "virtualList" => extra virtual_list,
+    "control" => extra control,
+    "modal" => node modal,
+    "portal" => node portal,
+    "dismissOnOutside" => node dismiss_on_outside,
+    "labelledBy" => extra labelled_by,
+    "closeIntercept" => node close_intercept,
+    "focusable" => node focusable,
+    "rovingGroup" => extra roving_group,
+    "dragRegion" => node drag_region,
+    "draggable" => node draggable,
+    "dropTarget" => node drop_target,
+    "fileDropTarget" => node file_drop_target,
+    "reportSize" => node report_size,
+    "longPress" => node long_press,
+    "pinch" => node pinch,
+    "reportPointer" => node report_pointer,
+    "windowAction" => extra window_action,
+    "motionFrom" => extra motion_from,
+    "keepFocus" => node keep_focus,
+    "focusTarget" => node focus_target,
+    "reportKeys" => node report_keys,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).
@@ -631,10 +584,10 @@ impl<'a> Reader<'a> {
 
     fn node(&mut self, styles: &[NodeStyle], depth: u32) -> Result<Node, String> {
         if depth > MAX_DEPTH {
-            return Err("UI tree exceeds size/depth limit".into());
+            return Err("UI tree exceeds depth limit".into());
         }
         let id = self.string()?;
-        let kind = self.string()?;
+        let kind = self.str()?;
         let style = match self.varint()? {
             0 => NodeStyle::default(),
             index => styles
@@ -642,7 +595,7 @@ impl<'a> Reader<'a> {
                 .cloned()
                 .ok_or_else(|| format!("style {} is not in the frame's style table", index - 1))?,
         };
-        let mut node = blank_node(id, kind, style);
+        let mut node = Node::blank(id, kind, style);
         for _ in 0..self.u8()? {
             let prop = self.u8()?;
             if prop == UNKNOWN_PROP {
@@ -653,6 +606,7 @@ impl<'a> Reader<'a> {
             let value = self.value(None, depth)?;
             set_prop(&mut node, prop, value)?;
         }
+        node.shrink_extra();
         let count = self.count(4)?;
         node.children.reserve_exact(count);
         for _ in 0..count {
@@ -752,8 +706,8 @@ impl<'a> Reader<'a> {
             }
             handles.0.extend(fresh);
         }
-        if nodes.len() > 20_000 || nodes.iter().any(|node| node.id.is_empty()) {
-            return Err("A node update needs ids, at most 20000".into());
+        if nodes.iter().any(|node| node.id.is_empty()) {
+            return Err("A node update needs ids".into());
         }
         Ok(Command::SetNodes { nodes })
     }

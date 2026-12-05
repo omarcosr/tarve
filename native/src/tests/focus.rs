@@ -2,7 +2,7 @@ use super::*;
 
 fn field() -> Node {
     let mut field = node("field", "input", json!({"width":200,"height":30}), vec![]);
-    field.value = Some("abc".into());
+    field.extra_mut().value = Some("abc".into());
     field
 }
 
@@ -326,9 +326,9 @@ fn a_portal_pass_through_area_does_not_hand_focus_to_its_logical_ancestors() {
 fn a_press_on_a_modal_panel_clears_focus_without_refocusing_its_first_control() {
     let fields = |second_value: &str| {
         let mut first = node("first", "input", json!({"width":200,"height":30}), vec![]);
-        first.value = Some(String::new());
+        first.extra_mut().value = Some(String::new());
         let mut second = node("second", "input", json!({"width":200,"height":30}), vec![]);
-        second.value = Some(second_value.into());
+        second.extra_mut().value = Some(second_value.into());
         let panel = node("panel", "view", json!({"width":200,"height":60}), vec![]);
         let mut dialog = node(
             "dialog",

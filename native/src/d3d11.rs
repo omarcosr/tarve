@@ -328,6 +328,32 @@ enum TextureRef {
     Hole(Arc<str>),
 }
 
+/// How long a composition must have held no layer before the window leaves it: a switch
+/// builds a swap chain and presents the whole window, and a spinner shown once per request or
+/// a video scrolled out and back would otherwise switch on every appearance.
+pub(crate) const LEAVE_COMPOSITION_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a window in composition goes back to its own swap chain (whose presents name the
+/// rectangles that changed): it is opaque, has no system backdrop and has composed no layer
+/// for `LEAVE_COMPOSITION_AFTER` (`empty_for` is None while a layer shows).
+pub(crate) fn leaves_composition(
+    transparent: bool,
+    backdrop: bool,
+    empty_for: Option<std::time::Duration>,
+) -> bool {
+    !transparent && !backdrop && empty_for.is_some_and(|empty| empty >= LEAVE_COMPOSITION_AFTER)
+}
+
+/// A spinner this frame hands to DWM: its pixels and how it shows and turns.
+struct SpinRequest {
+    id: String,
+    key: u64,
+    image: ImageData,
+    shown: crate::d3d11_overlay::SpinPlacement,
+    /// Degrees it is at now.
+    angle: f32,
+}
+
 /// A `<surface>` this frame shows: where its producer's swap chain goes.
 struct SurfaceRequest {
     id: String,
@@ -673,6 +699,14 @@ pub(crate) struct D3d11Graphics {
     composition: Option<Composition>,
     /// DirectComposition is unavailable here: videos stay in the UI frame.
     composition_failed: bool,
+    /// Since when the composition has held no layer (`LEAVE_COMPOSITION_AFTER`).
+    composition_empty_since: Option<std::time::Instant>,
+    /// Leaving composition failed here: the window stays in it.
+    leave_failed: bool,
+    /// What showed the window before a switch of swap chain, kept until the new one has been
+    /// composed once, so no frame shows neither.
+    retired_composition: Option<Composition>,
+    retired_chain: Option<IDXGISwapChain1>,
     /// `windowBackdrop` boxes of this frame, and the system blur placed under them.
     backdrop_requests: Vec<BackdropBox>,
     host_backdrop: Option<HostBackdrop>,
@@ -687,6 +721,16 @@ pub(crate) struct D3d11Graphics {
     /// surfaces this frame shows.
     surface_chains: HashMap<String, IDXGISwapChain1>,
     surface_requests: Vec<SurfaceRequest>,
+    /// `spin` subtrees this frame hands to DWM to turn (`PaintTarget::spin_layer`).
+    spin_requests: Vec<SpinRequest>,
+    /// The window is minimized or hidden: spinner layers hold still.
+    spins_paused: bool,
+    /// Spinner layers could not be made after this frame left its spinners out: the tree
+    /// paints them again in the next one (`take_spin_fallback`).
+    spin_fallback: bool,
+    /// Spinner layers failed here: spinners paint in the frame from now on (video and
+    /// `<surface>` layers, which `composition_failed` stands for, are left to try).
+    spin_layers_failed: bool,
     /// Videos whose layer could not be made (no YUV swap chains): drawn in the frame.
     overlay_blocked: HashSet<String>,
     /// Clears the UI's alpha under a video layer (antialiased at clipped edges).
@@ -909,6 +953,10 @@ impl D3d11Graphics {
             factory,
             composition: None,
             composition_failed: false,
+            composition_empty_since: None,
+            leave_failed: false,
+            retired_composition: None,
+            retired_chain: None,
             backdrop_requests: Vec::new(),
             host_backdrop: None,
             host_backdrop_failed: false,
@@ -917,6 +965,10 @@ impl D3d11Graphics {
             punched: HashSet::default(),
             surface_chains: HashMap::default(),
             surface_requests: Vec::new(),
+            spin_requests: Vec::new(),
+            spins_paused: false,
+            spin_fallback: false,
+            spin_layers_failed: false,
             overlay_blocked: HashSet::default(),
             punch_blend,
             overlay_error: None,
@@ -1023,6 +1075,7 @@ impl D3d11Graphics {
         // Before the vertices go to the GPU: a draw of this frame must see the fused quads.
         self.merge_glass();
         self.sync_overlays();
+        self.sync_spin_layers();
         self.sync_window_backdrops();
         let images = self.images.len();
         self.images
@@ -1172,6 +1225,175 @@ impl D3d11Graphics {
         }
     }
 
+    /// Whether spinners can go to DWM: composition works here and is not turned off
+    /// (TARVE_SPIN_LAYERS=0), and the frame is not drawn in tiles.
+    fn spin_layers_enabled(&self) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !self.composition_failed
+            && !self.spin_layers_failed
+            && self.tile.is_none()
+            && *ENABLED.get_or_init(|| {
+                std::env::var_os("TARVE_SPIN_LAYERS").is_none_or(|value| value != "0")
+            })
+    }
+
+    /// The spinner layers of this frame's requests; the others go. A window that cannot
+    /// compose them asks for a frame that paints them (`take_spin_fallback`). An opaque
+    /// window left with no layer at all goes back to its own swap chain, whose presents name
+    /// the rectangles that changed (a composition one presents the whole window).
+    fn sync_spin_layers(&mut self) {
+        let requests = std::mem::take(&mut self.spin_requests);
+        if requests.is_empty() {
+            if let Some(composition) = &mut self.composition {
+                composition.retain_spins(&HashSet::<String>::default());
+            }
+            self.leave_composition_if_unused();
+            return;
+        }
+        if self.composition.is_none()
+            && let Err(error) = self.enter_composition()
+        {
+            self.overlay_error = Some(format!("spinner layers unavailable: {error}"));
+            self.spin_layers_failed = true;
+            self.spin_fallback = true;
+            return;
+        }
+        let paused = self.spins_paused;
+        let Some(composition) = self.composition.as_mut() else {
+            return;
+        };
+        // A composition made while the window is not seen starts with its spinners still.
+        if let Err(error) = composition.pause_spins(paused) {
+            self.overlay_error = Some(format!("spinner layers: {error}"));
+        }
+        let mut kept: HashSet<String> = HashSet::default();
+        for request in requests {
+            let size = (request.image.width, request.image.height);
+            match composition.set_spin(
+                &self.context,
+                &request.id,
+                request.key,
+                size,
+                request.image.data.data(),
+                &request.shown,
+                request.angle,
+            ) {
+                Ok(()) => {
+                    kept.insert(request.id);
+                }
+                Err(error) => {
+                    self.overlay_error = Some(format!("spinner layer '{}': {error}", request.id));
+                    self.spin_layers_failed = true;
+                    self.spin_fallback = true;
+                }
+            }
+        }
+        if self.spin_layers_failed {
+            // All of them paint in the frame from now on.
+            kept.clear();
+        }
+        composition.retain_spins(&kept);
+        self.leave_composition_if_unused();
+    }
+
+    /// Back to the window's own swap chain once an opaque window has composed nothing for a
+    /// while.
+    fn leave_composition_if_unused(&mut self) {
+        let Some(composition) = &self.composition else {
+            self.composition_empty_since = None;
+            return;
+        };
+        let empty_for = if composition.is_empty() {
+            Some(
+                self.composition_empty_since
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed(),
+            )
+        } else {
+            self.composition_empty_since = None;
+            None
+        };
+        if self.leave_failed
+            || !leaves_composition(self.transparent, self.host_backdrop.is_some(), empty_for)
+        {
+            return;
+        }
+        if let Err(error) = self.leave_composition() {
+            self.overlay_error = Some(format!("leaving composition: {error}"));
+            self.leave_failed = true;
+        }
+    }
+
+    /// The window's own flip-sequential swap chain again, as `new` makes it. Nothing changes
+    /// unless it is made; the composition then keeps showing the last frame above it until it
+    /// has presented (`present`).
+    fn leave_composition(&mut self) -> Result<(), String> {
+        // A window holds one flip swap chain: an earlier one not yet let go (a frame prepared,
+        // never presented) goes first.
+        self.retired_chain = None;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: self.width,
+            Height: self.height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+        };
+        let swap_chain = unsafe {
+            self.factory
+                .CreateSwapChainForHwnd(&self.device, self.hwnd, &desc, None, None)
+        }
+        .map_err(win_error)?;
+        let render_target = create_render_target(&self.device, &swap_chain)?;
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+            self.context.Flush();
+        }
+        self.current_target = None;
+        self.render_target = Some(render_target);
+        self.swap_chain = swap_chain;
+        self.retired_composition = self.composition.take();
+        self.composition_empty_since = None;
+        self.canvas = None;
+        self.frame_cache = None;
+        self.backdrop = None;
+        self.tile_hashes.clear();
+        self.back_damage = Default::default();
+        self.present_rects = None;
+        Ok(())
+    }
+
+    /// Spinner layers were not made: the next frame paints the spinners (once).
+    pub(crate) fn take_spin_fallback(&mut self) -> bool {
+        std::mem::take(&mut self.spin_fallback)
+    }
+
+    /// Holds spinner layers still while nobody sees them (minimized, hidden or occluded),
+    /// and turns them again after.
+    pub(crate) fn pause_spins(&mut self, paused: bool) {
+        self.spins_paused = paused;
+        if let Some(composition) = &mut self.composition
+            && let Err(error) = composition.pause_spins(paused)
+        {
+            self.overlay_error = Some(format!("spinner layers: {error}"));
+        }
+    }
+
+    /// Spinners DWM is turning now.
+    pub(crate) fn turning_spins(&self) -> usize {
+        self.composition
+            .as_ref()
+            .map_or(0, crate::d3d11_overlay::Composition::turning_spins)
+    }
+
     /// The system blur under this frame's `windowBackdrop` boxes. A see-through window is
     /// already in composition: its UI target sits above the one the blur goes in.
     fn sync_window_backdrops(&mut self) {
@@ -1231,10 +1453,14 @@ impl D3d11Graphics {
                 .CreateSwapChainForComposition(&self.device, &desc, None)
         }
         .map_err(win_error)?;
+        // A window holds one composition target: an earlier one not yet let go (a frame
+        // prepared, never presented) goes first.
+        self.retired_composition = None;
         let composition = Composition::new(&self.device, self.hwnd, &swap_chain)?;
         let render_target = create_render_target(&self.device, &swap_chain)?;
-        // The window's own swap chain goes: the composition tree shows the UI from now on.
-        self.swap_chain = swap_chain;
+        // The composition tree shows the UI from its first commit; the window's own swap chain
+        // shows the last frame until then (`present`).
+        self.retired_chain = Some(std::mem::replace(&mut self.swap_chain, swap_chain));
         self.render_target = Some(render_target);
         self.canvas = None;
         self.frame_cache = None;
@@ -1528,6 +1754,12 @@ impl D3d11Graphics {
             return Err(D3d11Error::RecoverDevice(format!(
                 "DirectComposition commit: {error}"
             )));
+        }
+        if self.retired_composition.is_some() || self.retired_chain.is_some() {
+            // The new swap chain is composed once before the old one goes.
+            unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+            self.retired_composition = None;
+            self.retired_chain = None;
         }
         Ok(())
     }
@@ -3854,6 +4086,54 @@ fn quantize_glyph_position(value: f32) -> (f32, u8) {
 }
 
 impl PaintTarget for D3d11PaintTarget<'_> {
+    fn composes_spin(&self) -> bool {
+        self.suppressed_clips == 0 && self.graphics.spin_layers_enabled()
+    }
+
+    fn spin_layer(&mut self, id: &str, layer: &crate::paint::SpinLayer<'_>) -> bool {
+        if !self.composes_spin() {
+            return false;
+        }
+        let stencil = self.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                D3d11PaintLayer::Clip(Some(_)) | D3d11PaintLayer::AnalyticClip(_, Some(_))
+            )
+        });
+        // A `mask-image` fades what it holds: the compositor would show the spinner unmasked.
+        if self
+            .layers
+            .iter()
+            .any(|layer| matches!(layer, D3d11PaintLayer::Mask(_)))
+        {
+            return false;
+        }
+        // A layer is clipped by at most one axis-aligned rounded rectangle and is opaque to
+        // the UI's own fades: anything else paints in the frame.
+        let Some(placement) = overlay_placement(
+            Affine::translate((layer.origin.x, layer.origin.y)),
+            f64::from(layer.image.width),
+            f64::from(layer.image.height),
+            &self.graphics.clip,
+            self.opacity,
+            stencil,
+        ) else {
+            return false;
+        };
+        self.graphics.spin_requests.push(SpinRequest {
+            id: id.to_string(),
+            key: layer.key,
+            image: layer.image.clone(),
+            shown: crate::d3d11_overlay::SpinPlacement {
+                placement,
+                pivot: [layer.pivot.x as f32, layer.pivot.y as f32],
+                period_ms: layer.period_ms,
+            },
+            angle: layer.angle.to_degrees() as f32,
+        });
+        true
+    }
+
     fn cache_begin(&mut self, key: u64, reuse: bool) -> bool {
         let graphics = &mut *self.graphics;
         graphics.merge_floor = graphics.commands.len();

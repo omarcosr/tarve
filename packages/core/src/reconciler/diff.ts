@@ -99,11 +99,17 @@ export function diffTrees(previous: CompiledTree, next: CompiledTree): NativeNod
 /**
  * Computes one atomic retained-tree mutation batch. A null result is reserved for
  * identity-incompatible replacements (root ID or an existing keyed node kind changed).
+ *
+ * Walks the tree from the root and stops at a node object both sides share: compiled nodes are
+ * never written once made, so the whole subtree under it is the same (a memoized row costs one
+ * lookup, not one per node). `edited` names the nodes whose entry in `previous.nodes` is not the
+ * tree's own object (a shadow's native edits): those are compared wherever they are.
  */
 export function diffTreeMutations(
   previous: CompiledTree, next: CompiledTree, unchanged?: (old: NativeNode, node: NativeNode) => boolean,
   /** Collects nodes whose text alone changed (`textOnly`) instead of patching them. */
   texts?: { ids: string[]; texts: string[] },
+  edited?: Iterable<string>,
 ): TreeMutation[] | null {
   if (previous.document.root.id !== next.document.root.id) return null;
 
@@ -111,32 +117,56 @@ export function diffTreeMutations(
   const patches: TreeMutation[] = [];
   const children: TreeMutation[] = [];
   const removes: TreeMutation[] = [];
+  const before = previous.nodes, after = next.nodes;
+  const extra = edited ? [...edited] : [];
+  const compared = extra.length > 0 ? new Set<string>() : undefined;
+  let incompatible = false;
 
-  for (const [id, node] of next.nodes) {
-    const old = previous.nodes.get(id);
-    if (!old) {
-      creates.push({ type: "create", node: flatNode(node) });
-      if (node.children.length > 0) {
-        children.push({ type: "children", id, children: node.children.map(child => child.id) });
-      }
-      continue;
-    }
+  /** Compares one node present on both sides; false when its kind changed. */
+  const compare = (id: string, node: NativeNode, old: NativeNode): boolean => {
+    compared?.add(id);
     // The same compiled node (a memoized subtree, or a shadow sharing it): nothing changed.
-    if (old === node || unchanged?.(old, node)) continue;
-    if (old.kind !== node.kind) return null;
+    if (old === node || unchanged?.(old, node)) return true;
+    if (old.kind !== node.kind) return false;
     if (texts !== undefined && old.text !== node.text && textOnly(old, node)) {
       texts.ids.push(id);
       texts.texts.push(node.text as string);
-      continue;
+      return true;
     }
     if (nodePropertiesChanged(old, node)) patches.push({ type: "patch", node: flatNode(node) });
-    if (!sameChildren(old, node)) {
-      children.push({ type: "children", id, children: node.children.map(child => child.id) });
+    if (!sameChildren(old, node)) children.push({ type: "children", id, children: node.children.map(child => child.id) });
+    return true;
+  };
+  // An old node no longer in the tree goes, with its descendants that did not move elsewhere.
+  const removed = (node: NativeNode): void => {
+    removes.push({ type: "remove", id: node.id });
+    const list = node.children;
+    for (let index = 0; index < list.length; index++) if (!after.has(list[index]!.id)) removed(list[index]!);
+  };
+  const walk = (id: string): void => {
+    const node = after.get(id)!;
+    const old = before.get(id);
+    if (!old) {
+      compared?.add(id);
+      creates.push({ type: "create", node: flatNode(node) });
+      if (node.children.length > 0) children.push({ type: "children", id, children: node.children.map(child => child.id) });
+    } else {
+      if (old === node) return;
+      if (!compare(id, node, old)) { incompatible = true; return; }
+      const oldList = old.children;
+      // The same children list holds the same child nodes: nothing below changed.
+      if (oldList === node.children) return;
+      for (let index = 0; index < oldList.length; index++) if (!after.has(oldList[index]!.id)) removed(oldList[index]!);
     }
-  }
-
-  for (const id of previous.nodes.keys()) {
-    if (!next.nodes.has(id)) removes.push({ type: "remove", id });
+    const list = node.children;
+    for (let index = 0; index < list.length && !incompatible; index++) walk(list[index]!.id);
+  };
+  walk(next.document.root.id);
+  if (incompatible) return null;
+  for (const id of extra) {
+    if (compared!.has(id)) continue;
+    const node = after.get(id), old = before.get(id);
+    if (node && old && !compare(id, node, old)) return null;
   }
 
   return [...creates, ...patches, ...children, ...removes];

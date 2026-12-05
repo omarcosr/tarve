@@ -3,6 +3,7 @@ package tarve
 import (
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -104,6 +105,15 @@ func (c *compiler) derive(key derivedKey) *derivedEntry {
 	return d
 }
 
+var keyEscaper = strings.NewReplacer("%", "%25", "/", "%2F", "#", "%23")
+
+// keySegment is a keyed item's id segment: `k:` and the key with `/` and `#` escaped, so no key
+// reads as more of the path (the TypeScript reconciler's keySegment).
+func keySegment(key any) string {
+	k, _ := jsString(key)
+	return "k:" + keyEscaper.Replace(k)
+}
+
 // visitRange compiles v[lo:hi]; firstEl is the number of element children before lo, elements their total.
 func (c *compiler) visitRange(v []Child, lo, hi, firstEl, elements int, path, group string, out []*NNode) []*NNode {
 	seenEl := firstEl
@@ -128,8 +138,7 @@ func (c *compiler) visitRange(v []Child, lo, hi, firstEl, elements int, path, gr
 		}
 		var sub string
 		if key != nil {
-			k, _ := jsString(key)
-			sub = path + "/k:" + k
+			sub = path + "/" + keySegment(key)
 		} else {
 			sub = path + "/" + strconv.Itoa(i)
 		}

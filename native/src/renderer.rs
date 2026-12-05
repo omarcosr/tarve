@@ -1301,6 +1301,34 @@ impl Graphics {
         let _ = enabled;
     }
 
+    /// Spinner layers could not be made for the frame just prepared: paint them in the next.
+    pub(crate) fn take_spin_fallback(&mut self) -> bool {
+        match &mut self.backend {
+            #[cfg(target_os = "windows")]
+            GraphicsImpl::D3d11(graphics) => graphics.take_spin_fallback(),
+            _ => false,
+        }
+    }
+
+    /// Holds the spinners DWM turns still while the window is not seen, or turns them again.
+    pub(crate) fn pause_spins(&mut self, paused: bool) {
+        #[cfg(target_os = "windows")]
+        if let GraphicsImpl::D3d11(graphics) = &mut self.backend {
+            graphics.pause_spins(paused);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = paused;
+    }
+
+    /// Spinners the system compositor is turning now.
+    pub(crate) fn turning_spins(&self) -> usize {
+        match &self.backend {
+            #[cfg(target_os = "windows")]
+            GraphicsImpl::D3d11(graphics) => graphics.turning_spins(),
+            _ => 0,
+        }
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn set_video_views(&mut self, views: Vec<(String, crate::d3d11::VideoView)>) {
         if let GraphicsImpl::D3d11(graphics) = &mut self.backend {

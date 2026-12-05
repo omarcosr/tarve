@@ -449,6 +449,7 @@ impl WebTree {
             Some(entry) if entry.node.kind == "splitter" => {
                 if entry
                     .node
+                    .extra()
                     .control
                     .as_ref()
                     .is_some_and(|control| control.orientation == "vertical")
@@ -469,7 +470,7 @@ impl WebTree {
         self.tree
             .entries
             .get(id)
-            .map(|entry| entry.node.window_action.clone())
+            .map(|entry| entry.node.extra().window_action.clone())
             .filter(|action| !action.is_empty())
     }
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Button, Column, Row, Scroll, Text, View, Window, signal } from "./index";
+import { Button, Column, Pressable, Row, Scroll, Text, View, Window, signal } from "./index";
 import { compileTree } from "./reconciler";
 import type { VNode } from "./jsx-runtime";
 
@@ -16,7 +16,7 @@ describe("automatic memo of list items", () => {
     compileTree(grid(0, "a"), false, "auto", [], scope);
     const first = compileTree(grid(0, "a"), false, "auto", [], scope);
     const second = compileTree(grid(0, "b"), false, "auto", [], scope);
-    const id = (i: number) => `root/children/children/k:${i}`;
+    const id = (i: number) => `root/c/k:${i}`;
     expect(second.nodes.get(id(5))).toBe(first.nodes.get(id(5)));
     expect(second.nodes.get(id(0))).not.toBe(first.nodes.get(id(0)));
     const label = [...second.nodes.values()].find(node => node.kind === "text" && node.text === "b");
@@ -52,10 +52,130 @@ describe("automatic memo of list items", () => {
     compileTree(view("a"), false, "auto", [], scope);
     const first = compileTree(view("a"), false, "auto", [], scope);
     const next = compileTree(view("b"), false, "auto", [], scope);
-    const id = (i: number) => `root/children/children/k:${i}`;
+    const id = (i: number) => `root/c/k:${i}`;
     expect(next.nodes.get(id(1))).toBe(first.nodes.get(id(1)));
     expect(next.nodes.get(id(0))).not.toBe(first.nodes.get(id(0)));
     expect([...next.nodes.values()].some(node => node.kind === "button" && node.text === "b")).toBe(true);
+  });
+});
+
+describe("automatic memo of keyed rows of plain function components", () => {
+  let suffix = "";
+  type Item = { id: number; label: string };
+  // Not marked pure: it reads module state.
+  function ItemRow(props: { item: Item }) {
+    return <Row style={{ height: 20 }}><Text>{props.item.label + suffix}</Text><View style={{ width: props.item.id }} /></Row>;
+  }
+  const items = Array.from({ length: 30 }, (_, i) => ({ id: i, label: `item ${i}` }));
+  const list = (order: Item[]) => <Window title="l"><Column id="list">{order.map(item => <ItemRow key={item.id} item={item} />)}</Column></Window>;
+
+  test("reordered rows keep their compiled nodes", () => {
+    suffix = "";
+    const scope = {};
+    const first = compileTree(list(items), false, "auto", [], scope);
+    const reversed = compileTree(list([...items].reverse()), false, "auto", [], scope);
+    const row = (tree: typeof first, i: number) => tree.nodes.get("list/k:" + i)!;
+    expect(row(reversed, 7)).toBe(row(first, 7));
+    expect(reversed.nodes.get("list")!.children.map(node => node.id)).toEqual(first.nodes.get("list")!.children.map(node => node.id).reverse());
+  });
+
+  test("rows compile what a fresh compile does when the state they read changes", () => {
+    const scope = {};
+    const views = [
+      () => { suffix = ""; return list(items); },
+      () => { suffix = ""; return list([...items].reverse()); },
+      () => { suffix = "!"; return list([...items].reverse()); },
+      () => { suffix = "!"; return list(items.filter(item => item.id % 3 !== 0)); },
+      () => { suffix = "?"; return list(items); },
+    ];
+    for (const view of views) {
+      const memoized = compileTree(view(), false, "auto", [], scope);
+      const fresh = compileTree(view(), false, "auto", []);
+      expect(memoized.document).toEqual(fresh.document);
+    }
+  });
+});
+
+describe("automatic memo against entries", () => {
+  test("a reused row shows a shared object changed in place, then is reused again", () => {
+    const scope = {};
+    const shared = { background: "#ffffff" };
+    function Item(props: { i: number }) {
+      return <Row style={shared}><Text>{String(props.i)}</Text></Row>;
+    }
+    const view = () => <Window title="s"><Column id="list">{[0, 1, 2].map(i => <Item key={i} i={i} />)}</Column></Window>;
+    for (let render = 0; render < 3; render++) compileTree(view(), false, "auto", [], scope);
+    shared.background = "#000000";
+    const changed = compileTree(view(), false, "auto", [], scope);
+    expect(changed.nodes.get("list/k:1")!.style.background).toBe("#000000");
+    const again = compileTree(view(), false, "auto", [], scope);
+    expect(again.nodes.get("list/k:1")).toBe(changed.nodes.get("list/k:1"));
+  });
+
+  test("rows with inline handlers are reused, and a click calls the latest closure", () => {
+    const scope = {};
+    const calls: string[] = [];
+    let tag = "a";
+    function Item(props: { i: number }) {
+      const now = tag;
+      return <Row><Pressable onClick={() => { calls.push(now + props.i); }}><Text>{String(props.i)}</Text></Pressable></Row>;
+    }
+    const view = () => <Window title="h"><Column id="list">{[0, 1, 2].map(i => <Item key={i} i={i} />)}</Column></Window>;
+    compileTree(view(), false, "auto", [], scope);
+    tag = "b";
+    const first = compileTree(view(), false, "auto", [], scope);
+    tag = "c";
+    const next = compileTree(view(), false, "auto", [], scope);
+    expect(next.nodes.get("list/k:1")).toBe(first.nodes.get("list/k:1"));
+    next.handlers.get("list/k:1/c")!.onClick!();
+    expect(calls).toEqual(["c1"]);
+  });
+
+  test("a handler the node holds only through a wrapper is the latest one too", () => {
+    const scope = {};
+    const calls: string[] = [];
+    const view = (tag: string) => <Window title="w"><View id="list">{[0, 1].map(i => <div key={i} onMouseEnter={() => { calls.push(tag); }} />)}</View></Window>;
+    compileTree(view("a"), false, "auto", [], scope);
+    compileTree(view("b"), false, "auto", [], scope);
+    const next = compileTree(view("c"), false, "auto", [], scope);
+    next.handlers.get("list/k:0")!.onHover!(true);
+    expect(calls).toEqual(["c"]);
+  });
+
+  test("a closure passed as a direct handler and through a wrapper is the latest in both", () => {
+    const scope = {};
+    const calls: string[] = [];
+    let selected = 0;
+    function Item(props: { i: number }) {
+      const now = selected;
+      const show = () => { calls.push(`${props.i}:${now}`); };
+      return <div onClick={show} onMouseLeave={show}><Text>{String(props.i)}</Text></div>;
+    }
+    const view = () => <Window title="t"><View id="list">{[0, 1].map(i => <Item key={i} i={i} />)}</View></Window>;
+    let tree = compileTree(view(), false, "auto", [], scope);
+    for (selected = 1; selected <= 3; selected++) tree = compileTree(view(), false, "auto", [], scope);
+    tree.handlers.get("list/k:0")!.onHover!(false);
+    tree.handlers.get("list/k:0")!.onClick!();
+    expect(calls).toEqual(["0:3", "0:3"]);
+  });
+
+  test("a list whose rows change every render does not stop another list's reuse", () => {
+    const scope = {};
+    let tick = 0;
+    function Busy(props: { i: number }) {
+      return <Row style={{ width: tick + props.i }}><Text>busy</Text></Row>;
+    }
+    const view = () => <Window title="b"><Column>
+      <Column id="busy">{Array.from({ length: 80 }, (_, i) => <Busy key={i} i={i} />)}</Column>
+      <Column id="still">{Array.from({ length: 20 }, (_, i) => <Row key={i}><Text>{`still ${i}`}</Text></Row>)}</Column>
+    </Column></Window>;
+    let previous = compileTree(view(), false, "auto", [], scope);
+    for (let render = 0; render < 4; render++) {
+      tick++;
+      const next = compileTree(view(), false, "auto", [], scope);
+      if (render > 0) expect(next.nodes.get("still/k:5")).toBe(previous.nodes.get("still/k:5"));
+      previous = next;
+    }
   });
 });
 
@@ -84,7 +204,7 @@ describe("automatic memo: items whose texts alone changed are patched", () => {
     compileTree(list(0), false, "auto", [], scope);
     const first = compileTree(list(1), false, "auto", [], scope);
     const next = compileTree(list(2), false, "auto", [], scope);
-    const rowId = "s/children/children/k:3";
+    const rowId = "s/c/k:3";
     const text = (tree: typeof next) => [...tree.nodes.values()].find(node => node.kind === "text" && node.id.startsWith(rowId + "/"))!;
     expect(text(next).text).toBe("Record 3: text 2");
     expect(text(next)).not.toBe(text(first));
@@ -145,7 +265,7 @@ describe("automatic memo inside a memoized item", () => {
     compileTree(grid(3, "a"), false, "auto", [], scope);
     const first = compileTree(grid(3, "a"), false, "auto", [], scope);
     const next = compileTree(grid(4, "a"), false, "auto", [], scope);
-    const cell = (tree: typeof next, i: number) => [...tree.nodes.values()].find(node => node.id.endsWith(`k:0/children/k:${i}`))!;
+    const cell = (tree: typeof next, i: number) => [...tree.nodes.values()].find(node => node.id.endsWith(`k:0/k:${i}`))!;
     // Row 0 compiled again, but its unchanged cells (ten of them: more than a few) were reused.
     expect(cell(next, 7)).toBe(cell(first, 7));
     expect(cell(next, 4)).not.toBe(cell(first, 4));

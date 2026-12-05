@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Column, Input, Row, Text, View, Window } from "../components";
 import { compileTree } from "../reconciler";
+import { memo } from "../memo";
 import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands } from "./shadow";
 
 describe("nativeShadow", () => {
@@ -56,6 +57,17 @@ describe("nativeShadow", () => {
     const fourth = compileTree(view(3));
     const next = reconciliationCommand(shadow, fourth);
     if (next?.type === "patch") expect(next.nodes.map(node => node.id)).toEqual(["n", "q"]);
+  });
+
+  test("a native edit inside a reused memoized row is patched back to the app's value", () => {
+    const scope = {};
+    const Field = memo((props: { i: number }) => <Row><Input id={`f${props.i}`} value="fixed" /></Row>);
+    const view = () => <Window><Column>{[0, 1, 2].map(i => <Field key={i} i={i} />)}</Column></Window>;
+    const first = compileTree(view(), false, "auto", [], scope);
+    const shadow = nativeShadow(first);
+    editShadowNode(shadow, "f1", { value: "typed" });
+    const command = reconciliationCommand(shadow, compileTree(view(), false, "auto", [], scope));
+    expect(command).toEqual({ type: "patch", nodes: [expect.objectContaining({ id: "f1", value: "fixed" })] });
   });
 
   test("the shadow of a rolled-back render keeps native edits", () => {

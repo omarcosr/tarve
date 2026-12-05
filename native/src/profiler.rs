@@ -3,8 +3,9 @@
 //! info (CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=false).
 //!
 //! The cells probe uses it (PROFILE=<phase>), and so does a running window: TARVE_PROFILE=1
-//! samples its event-loop thread, TARVE_PROFILE=<phase> (apply, layout, paint, present) one
-//! phase; the report goes to stderr when the window closes (TOP=<rows>, default 40).
+//! samples its event-loop thread, TARVE_PROFILE=<phase> (layout, paint, present; event for
+//! app commands, input for window events, frame for whole frames) one phase; the report goes
+//! to stderr when the window closes (TOP=<rows>, default 40).
 //! TARVE_PROFILE_SYMBOLS=<dir> points DbgHelp at the PDBs when the library was extracted
 //! away from them.
 #![allow(unsafe_code)]

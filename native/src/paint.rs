@@ -361,7 +361,31 @@ impl std::hash::Hasher for KeyHasher {
     }
 }
 
+/// A `spin` subtree handed to the system compositor (`PaintTarget::spin_layer`): painted once,
+/// unturned, and turned by the compositor at the display's rate with no frames from the app.
+pub(crate) struct SpinLayer<'a> {
+    /// The subtree's pixels, premultiplied RGBA, and what they hash to.
+    pub image: &'a ImageData,
+    pub key: u64,
+    /// Where the image's top left corner goes and the point it turns about, in the device
+    /// pixels the painter paints in.
+    pub origin: Point,
+    pub pivot: Point,
+    /// Milliseconds per turn, and the angle (radians) it is at now.
+    pub period_ms: f64,
+    pub angle: f64,
+}
+
 pub(crate) trait PaintTarget {
+    /// Whether `spin_layer` can take a spinning subtree (asked before painting one for it).
+    fn composes_spin(&self) -> bool {
+        false
+    }
+    /// Shows `layer` where the subtree is, turning, above what was painted so far: true when
+    /// taken (the painter leaves the subtree out); false and it paints the subtree turned.
+    fn spin_layer(&mut self, _id: &str, _layer: &SpinLayer<'_>) -> bool {
+        false
+    }
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S);
     /// Fills `shape` with a gradient. Targets without gradient support paint
     /// the first stop.
@@ -571,6 +595,15 @@ impl<'a, P: PaintTarget> TransformTarget<'a, P> {
 }
 
 impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
+    // Under a node transform the layer would not be where the subtree paints.
+    fn composes_spin(&self) -> bool {
+        self.stack.last().is_none_or(|top| *top == Affine::IDENTITY) && self.inner.composes_spin()
+    }
+
+    fn spin_layer(&mut self, id: &str, layer: &SpinLayer<'_>) -> bool {
+        self.composes_spin() && self.inner.spin_layer(id, layer)
+    }
+
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S) {
         self.inner.fill(fill, self.map(transform), color, shape);
     }

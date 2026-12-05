@@ -27,7 +27,7 @@ fn large_markdown(tag: &str) -> String {
 
 fn markdown_node(id: &str, source: &str) -> Node {
     let mut node = node(id, "markdown", json!({"width":600}), vec![]);
-    node.source = source.into();
+    node.extra_mut().source = source.into();
     node
 }
 
@@ -38,7 +38,7 @@ fn markdown(source: &str) -> Node {
 fn code(text: &str) -> Node {
     let mut node = node("doc", "code", json!({"width":600}), vec![]);
     node.text = text.into();
-    node.language = "rust".into();
+    node.extra_mut().language = "rust".into();
     node
 }
 
@@ -67,7 +67,7 @@ fn large_markdown_first_shows_rendered_and_streams_over_its_last_rendering() {
     // Nothing rendered yet: the first frame waits for the parse instead of showing the source.
     frame(&mut tree);
     assert_eq!(shown(&tree), rich::markdown(&source));
-    assert!(tree.text.layouts.contains_key("doc"));
+    assert!(tree.text.layouts.contains_key(&tree.key_of("doc")));
     assert!(tree.take_rich_landed(), "assistive technology is not told");
 
     tree.scene(1.0);
@@ -227,7 +227,7 @@ fn a_highlight_for_another_language_never_lands_over_the_code() {
     let text: String = (0..60).map(line).collect();
     let typescript = |text: &str| {
         let mut node = code(text);
-        node.language = "typescript".into();
+        node.extra_mut().language = "typescript".into();
         node
     };
     // Its Rust highlight is done but not taken when it turns TypeScript and grows.
@@ -371,7 +371,7 @@ fn a_held_scroll_waits_for_the_results_inside_its_target() {
     let scene = |source: &str, lines: usize| {
         let mut log = node("log", "code", json!({"width": 600}), vec![]);
         log.text = (0..lines).map(log_line).collect();
-        log.language = "typescript".into();
+        log.extra_mut().language = "typescript".into();
         let mut scene = chat_scene(source);
         scene.children.insert(0, log);
         scene

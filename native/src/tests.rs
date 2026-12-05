@@ -13,6 +13,7 @@ use crate::{
 };
 use base64::Engine as _;
 mod baseline;
+mod deferral;
 mod deferred_layout;
 mod focus;
 mod gestures;
@@ -314,7 +315,7 @@ fn window_position_protocol_accepts_presets_and_logical_coordinates() {
 #[test]
 fn splitter_cursor_matches_resize_axis() {
     let mut horizontal = node("horizontal", "splitter", json!({}), vec![]);
-    horizontal.control = Some(
+    horizontal.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"slider","orientation":"horizontal","value":50,"min":0,"max":100,"step":1
         }))
@@ -322,7 +323,7 @@ fn splitter_cursor_matches_resize_axis() {
     );
     let mut vertical = horizontal.clone();
     vertical.id = "vertical".into();
-    vertical.control.as_mut().unwrap().orientation = "vertical".into();
+    vertical.extra_mut().control.as_mut().unwrap().orientation = "vertical".into();
     assert_eq!(cursor_for_node(Some(&horizontal)), CursorIcon::ColResize);
     assert_eq!(cursor_for_node(Some(&vertical)), CursorIcon::RowResize);
 }
@@ -836,7 +837,8 @@ fn text_ellipsis_line_clamp_and_clickable_runs() {
         vec![],
     );
     link.text = "Read the docs now".into();
-    link.runs = json!([{"start":9,"end":13,"style":{"textDecoration":"underline"},"id":"docs"}]);
+    link.extra_mut().runs =
+        json!([{"start":9,"end":13,"style":{"textDecoration":"underline"},"id":"docs"}]);
     let mut tree = Tree::new(root(vec![line, clamp, link]));
     tree.compute(800.0, 600.0).unwrap();
     // nowrap keeps one 24px line; the clamp keeps two.
@@ -858,7 +860,7 @@ fn text_ellipsis_line_clamp_and_clickable_runs() {
     let rect = tree.entries["para"].rect;
     let run = tree
         .text
-        .range_rects("para", 9, 13, Some(rect.width() as f32))[0];
+        .range_rects(tree.key_of("para"), 9, 13, Some(rect.width() as f32))[0];
     let (x, y) = (
         rect.x0 + (run.x0 + run.x1) / 2.0,
         rect.y0 + (run.y0 + run.y1) / 2.0,
@@ -1237,7 +1239,7 @@ fn otp_slot_focus_follows_the_native_input_caret() {
         json!({"width":168,"height":42,"position":"absolute"}),
         vec![],
     );
-    input.value = Some("12".into());
+    input.extra_mut().value = Some("12".into());
     let slots = (0..4)
         .map(|index| {
             let mut slot = node(
@@ -1255,7 +1257,7 @@ fn otp_slot_focus_follows_the_native_input_caret() {
                 }),
                 vec![],
             );
-            slot.control = Some(
+            slot.extra_mut().control = Some(
                 serde_json::from_value(json!({
                     "role":"otpSlot",
                     "group":"otp-input",
@@ -1309,7 +1311,7 @@ fn otp_tree(value: &str) -> Tree {
         json!({"width":168,"height":42,"position":"absolute","top":0,"left":0,"padding":0,"borderWidth":0}),
         vec![],
     );
-    input.value = Some(value.into());
+    input.extra_mut().value = Some(value.into());
     let ring =
         json!({"outlineWidth":2,"outlineOffset":2,"outlineColor":"#a1a1aa","outlineStyle":"solid"});
     let slots = (0..4)
@@ -1320,7 +1322,7 @@ fn otp_tree(value: &str) -> Tree {
                 json!({"width":36,"height":42,"focus":ring,"focusVisible":ring}),
                 vec![],
             );
-            slot.control = Some(
+            slot.extra_mut().control = Some(
                 serde_json::from_value(
                     json!({"role":"otpSlot","group":"otp-input","value":index,"max":3}),
                 )
@@ -1410,7 +1412,7 @@ fn password_input_masks_rendered_text_and_does_not_copy_selection() {
         vec![],
     );
     input.input_type = "password".into();
-    input.value = Some("é🙂a".into());
+    input.extra_mut().value = Some("é🙂a".into());
     assert_eq!(input.display_text(), "•••");
 
     let mut tree = Tree::new(root(vec![input]));
@@ -1435,15 +1437,21 @@ fn number_input_rejects_non_numeric_native_edits() {
         vec![],
     );
     input.input_type = "number".into();
-    input.value = Some("12".into());
+    input.extra_mut().value = Some("12".into());
     let mut tree = Tree::new(root(vec![input]));
     tree.compute(300.0, 100.0).unwrap();
     let _ = tree.focus("number");
     tree.key("End");
     assert!(tree.type_text("x").is_empty());
-    assert_eq!(tree.entries["number"].node.value.as_deref(), Some("12"));
+    assert_eq!(
+        tree.entries["number"].node.extra().value.as_deref(),
+        Some("12")
+    );
     let events = tree.type_text(".5");
-    assert_eq!(tree.entries["number"].node.value.as_deref(), Some("12.5"));
+    assert_eq!(
+        tree.entries["number"].node.extra().value.as_deref(),
+        Some("12.5")
+    );
     assert_eq!(events[0]["type"], "change");
 }
 
@@ -1455,7 +1463,7 @@ fn ime_preedit_replaces_selection_visually_and_commits_once() {
         json!({"width":240,"height":40,"fontSize":16,"padding":8}),
         vec![],
     );
-    input.value = Some("abcXYZdef".into());
+    input.extra_mut().value = Some("abcXYZdef".into());
     let mut tree = Tree::new(root(vec![input]));
     tree.compute(300.0, 100.0).unwrap();
     let _ = tree.focus("field");
@@ -1471,14 +1479,14 @@ fn ime_preedit_replaces_selection_visually_and_commits_once() {
     assert!(tree.ime_active());
     assert_eq!(tree.ime_display_text().as_deref(), Some("abc日本def"));
     assert_eq!(
-        tree.entries["field"].node.value.as_deref(),
+        tree.entries["field"].node.extra().value.as_deref(),
         Some("abcXYZdef")
     );
 
     tree.ime_preedit("field", "にほん", Some(("に".len(), "にほん".len())));
     assert_eq!(tree.ime_display_text().as_deref(), Some("abcにほんdef"));
     assert_eq!(
-        tree.entries["field"].node.value.as_deref(),
+        tree.entries["field"].node.extra().value.as_deref(),
         Some("abcXYZdef")
     );
 
@@ -1486,13 +1494,16 @@ fn ime_preedit_replaces_selection_visually_and_commits_once() {
     assert!(!tree.ime_active());
     assert_eq!(tree.ime_display_text(), None);
     let mut controlled = (*tree.entries["field"].node).clone();
-    controlled.value = Some("server".into());
+    controlled.extra_mut().value = Some("server".into());
     tree.patch(vec![controlled]).unwrap();
     assert!(
         tree.ime_commit("field", "stale").is_empty(),
         "a controlled update between Winit's empty preedit and commit must reject that stale commit"
     );
-    assert_eq!(tree.entries["field"].node.value.as_deref(), Some("server"));
+    assert_eq!(
+        tree.entries["field"].node.extra().value.as_deref(),
+        Some("server")
+    );
 
     tree.key("SelectAll");
     tree.ime_preedit("field", "日本", Some((0, "日本".len())));
@@ -1501,15 +1512,18 @@ fn ime_preedit_replaces_selection_visually_and_commits_once() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "change");
     assert_eq!(events[0]["value"], "日本");
-    assert_eq!(tree.entries["field"].node.value.as_deref(), Some("日本"));
+    assert_eq!(
+        tree.entries["field"].node.extra().value.as_deref(),
+        Some("日本")
+    );
 }
 
 #[test]
 fn ime_cancel_focus_change_and_controlled_reconciliation_reject_stale_commit() {
     let mut first = node("first", "input", json!({"width":180,"height":38}), vec![]);
-    first.value = Some("hello".into());
+    first.extra_mut().value = Some("hello".into());
     let mut second = node("second", "input", json!({"width":180,"height":38}), vec![]);
-    second.value = Some("other".into());
+    second.extra_mut().value = Some("other".into());
     let mut tree = Tree::new(root(vec![first, second]));
     tree.compute(420.0, 100.0).unwrap();
     let _ = tree.focus("first");
@@ -1523,7 +1537,7 @@ fn ime_cancel_focus_change_and_controlled_reconciliation_reject_stale_commit() {
     );
 
     let mut changed = (*tree.entries["first"].node).clone();
-    changed.value = Some("server".into());
+    changed.extra_mut().value = Some("server".into());
     tree.patch(vec![changed]).unwrap();
     assert!(!tree.ime_active());
     tree.ime_preedit("first", "stale-preedit", Some((13, 13)));
@@ -1531,10 +1545,16 @@ fn ime_cancel_focus_change_and_controlled_reconciliation_reject_stale_commit() {
         !tree.ime_active(),
         "late preedit from a rejected controlled session must stay blocked"
     );
-    assert_eq!(tree.entries["first"].node.value.as_deref(), Some("server"));
+    assert_eq!(
+        tree.entries["first"].node.extra().value.as_deref(),
+        Some("server")
+    );
     tree.ime_preedit("first", "", None);
     assert!(tree.ime_commit("first", "late").is_empty());
-    assert_eq!(tree.entries["first"].node.value.as_deref(), Some("server"));
+    assert_eq!(
+        tree.entries["first"].node.extra().value.as_deref(),
+        Some("server")
+    );
 
     tree.ime_enabled("first");
     tree.ime_preedit("first", "再", Some(("再".len(), "再".len())));
@@ -1543,13 +1563,16 @@ fn ime_cancel_focus_change_and_controlled_reconciliation_reject_stale_commit() {
     assert_eq!(blurred.as_deref(), Some("first"));
     assert!(!tree.ime_active());
     assert!(tree.ime_commit("first", "stale").is_empty());
-    assert_eq!(tree.entries["second"].node.value.as_deref(), Some("other"));
+    assert_eq!(
+        tree.entries["second"].node.extra().value.as_deref(),
+        Some("other")
+    );
 }
 
 #[test]
 fn ime_new_composition_after_clear_uses_the_current_caret() {
     let mut input = node("field", "input", json!({"width":220,"height":38}), vec![]);
-    input.value = Some("abcd".into());
+    input.extra_mut().value = Some("abcd".into());
     let mut tree = Tree::new(root(vec![input]));
     tree.compute(260.0, 80.0).unwrap();
     let _ = tree.focus("field");
@@ -1563,7 +1586,10 @@ fn ime_new_composition_after_clear_uses_the_current_caret() {
     tree.ime_preedit("field", "新", Some(("新".len(), "新".len())));
     let events = tree.ime_commit("field", "新");
     assert_eq!(events[0]["value"], "abcd新");
-    assert_eq!(tree.entries["field"].node.value.as_deref(), Some("abcd新"));
+    assert_eq!(
+        tree.entries["field"].node.extra().value.as_deref(),
+        Some("abcd新")
+    );
 }
 
 #[test]
@@ -1574,7 +1600,7 @@ fn ime_cursor_bytes_are_clamped_and_candidate_area_tracks_shaped_caret() {
         json!({"width":260,"height":44,"fontSize":18,"padding":{"left":10,"right":10}}),
         vec![],
     );
-    input.value = Some(String::new());
+    input.extra_mut().value = Some(String::new());
     let mut tree = Tree::new(root(vec![input]));
     tree.compute(320.0, 100.0).unwrap();
     let _ = tree.focus("field");
@@ -1618,14 +1644,17 @@ fn textarea_ime_wraps_scrolls_and_uses_visible_composition_caret() {
         }),
         vec![],
     );
-    area.value = Some(String::new());
+    area.extra_mut().value = Some(String::new());
     let mut tree = Tree::new(root(vec![area]));
     tree.compute(160.0, 90.0).unwrap();
     let _ = tree.focus("notes");
 
     let preedit = "日本語入力候補日本語入力候補日本語入力候補";
     tree.ime_preedit("notes", preedit, Some((preedit.len(), preedit.len())));
-    assert_eq!(tree.entries["notes"].node.value.as_deref(), Some(""));
+    assert_eq!(
+        tree.entries["notes"].node.extra().value.as_deref(),
+        Some("")
+    );
     assert!(tree.entries["notes"].scroll_max > 0.0);
     assert!(tree.entries["notes"].scroll > 0.0);
     let marked = tree.ime_marked_rects();
@@ -1658,7 +1687,7 @@ fn textarea_ime_geometry_matches_text_alignment() {
             }),
             vec![],
         );
-        area.value = Some(String::new());
+        area.extra_mut().value = Some(String::new());
         let mut tree = Tree::new(root(vec![area]));
         tree.compute(280.0, 110.0).unwrap();
         let _ = tree.focus("notes");
@@ -1689,7 +1718,7 @@ fn ime_password_stays_masked_and_number_validation_happens_on_commit() {
         vec![],
     );
     password.input_type = "password".into();
-    password.value = Some("secret".into());
+    password.extra_mut().value = Some("secret".into());
     let mut tree = Tree::new(root(vec![password]));
     tree.compute(260.0, 80.0).unwrap();
     let _ = tree.focus("password-ime");
@@ -1700,7 +1729,7 @@ fn ime_password_stays_masked_and_number_validation_happens_on_commit() {
     assert!(!display.contains('日'));
     tree.ime_cancel();
     assert_eq!(
-        tree.entries["password-ime"].node.value.as_deref(),
+        tree.entries["password-ime"].node.extra().value.as_deref(),
         Some("secret")
     );
 
@@ -1711,7 +1740,7 @@ fn ime_password_stays_masked_and_number_validation_happens_on_commit() {
         vec![],
     );
     number.input_type = "number".into();
-    number.value = Some("12".into());
+    number.extra_mut().value = Some("12".into());
     let mut numbers = Tree::new(root(vec![number]));
     numbers.compute(260.0, 80.0).unwrap();
     let _ = numbers.focus("number-ime");
@@ -1719,7 +1748,7 @@ fn ime_password_stays_masked_and_number_validation_happens_on_commit() {
     assert_eq!(numbers.ime_display_text().as_deref(), Some("12abc"));
     assert!(numbers.ime_commit("number-ime", "abc").is_empty());
     assert_eq!(
-        numbers.entries["number-ime"].node.value.as_deref(),
+        numbers.entries["number-ime"].node.extra().value.as_deref(),
         Some("12")
     );
     numbers.ime_preedit("number-ime", ".5", Some((2, 2)));
@@ -1871,7 +1900,8 @@ fn dragging_scrollbar_moves_virtual_list_and_emits_scroll_event() {
             vec![],
         )],
     );
-    scroll.control = Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
+    scroll.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
     let mut tree = Tree::new(root(vec![scroll]));
     tree.compute(300.0, 300.0).unwrap();
     tree.scene(1.0);
@@ -1915,9 +1945,9 @@ fn variable_virtual_list_measures_rows_and_anchors_growth_above_viewport() {
             rows,
         )],
     );
-    scroll.control =
+    scroll.extra_mut().control =
         Some(serde_json::from_value(json!({"role":"virtualList","value":60})).unwrap());
-    scroll.virtual_list = Some(
+    scroll.extra_mut().virtual_list = Some(
         serde_json::from_value(json!({
             "estimatedItemHeight":40,
             "itemCount":5,
@@ -1972,9 +2002,9 @@ fn variable_virtual_list_measures_rows_and_anchors_growth_above_viewport() {
 fn variable_virtual_list_retains_keyed_anchor_through_prepend_and_reorder() {
     fn list_patch(keys: &[&str], count: usize) -> Node {
         let mut scroll = node("variable-list", "scroll", json!({"height":80}), vec![]);
-        scroll.control =
+        scroll.extra_mut().control =
             Some(serde_json::from_value(json!({"role":"virtualList","value":60})).unwrap());
-        scroll.virtual_list = Some(
+        scroll.extra_mut().virtual_list = Some(
             serde_json::from_value(json!({
                 "estimatedItemHeight":40,
                 "itemCount":count,
@@ -2067,9 +2097,9 @@ fn variable_virtual_list_follow_tail_stops_and_resumes_with_user_scroll() {
                 rows,
             )],
         );
-        scroll.control =
+        scroll.extra_mut().control =
             Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
-        scroll.virtual_list = Some(
+        scroll.extra_mut().virtual_list = Some(
             serde_json::from_value(json!({
                 "estimatedItemHeight":40,
                 "itemCount":keys.len(),
@@ -2145,7 +2175,7 @@ fn variable_virtual_list_scroll_request_applies_each_generation_once_and_inspect
                 rows,
             )],
         );
-        scroll.control =
+        scroll.extra_mut().control =
             Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
         let mut metadata = json!({
             "estimatedItemHeight":40,
@@ -2159,7 +2189,7 @@ fn variable_virtual_list_scroll_request_applies_each_generation_once_and_inspect
         if let Some((generation, offset)) = request {
             metadata["scrollRequest"] = json!({"generation":generation,"offset":offset});
         }
-        scroll.virtual_list = Some(serde_json::from_value(metadata).unwrap());
+        scroll.extra_mut().virtual_list = Some(serde_json::from_value(metadata).unwrap());
         scroll
     }
 
@@ -2231,7 +2261,12 @@ fn variable_virtual_list_scroll_request_applies_each_generation_once_and_inspect
     );
     tree.advance_motion(1000.0);
     let mut smooth = requested_list(None);
-    smooth.virtual_list.as_mut().unwrap().scroll_request =
+    smooth
+        .extra_mut()
+        .virtual_list
+        .as_mut()
+        .unwrap()
+        .scroll_request =
         Some(serde_json::from_value(json!({"generation":3,"offset":120.0,"smooth":true})).unwrap());
     tree.update(root(vec![smooth]));
     tree.compute(240.0, 180.0).unwrap();
@@ -2272,7 +2307,7 @@ fn variable_virtual_list_reports_focused_row_key_and_clears_it_on_blur() {
         json!({"width":160,"height":32}),
         vec![],
     );
-    editor.value = Some("edit".into());
+    editor.extra_mut().value = Some("edit".into());
     let row = node(
         "focused-row",
         "row",
@@ -2290,8 +2325,9 @@ fn variable_virtual_list_reports_focused_row_key_and_clears_it_on_blur() {
             vec![row],
         )],
     );
-    list.control = Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
-    list.virtual_list = Some(
+    list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
+    list.extra_mut().virtual_list = Some(
         serde_json::from_value(json!({
             "estimatedItemHeight":40,
             "itemCount":1,
@@ -2324,9 +2360,9 @@ fn variable_virtual_list_reports_focused_row_key_and_clears_it_on_blur() {
 fn variable_virtual_list_parked_editor_retains_focus_value_and_caret_and_leaves_tab_order() {
     fn list_patch(retained: bool) -> Node {
         let mut list = node("parking-list", "scroll", json!({"height":80}), vec![]);
-        list.control =
+        list.extra_mut().control =
             Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
-        list.virtual_list = Some(
+        list.extra_mut().virtual_list = Some(
             serde_json::from_value(if retained {
                 json!({
                     "estimatedItemHeight":40,
@@ -2356,7 +2392,7 @@ fn variable_virtual_list_parked_editor_retains_focus_value_and_caret_and_leaves_
         json!({"width":160,"height":32}),
         vec![],
     );
-    editor.value = Some("abcd".into());
+    editor.extra_mut().value = Some("abcd".into());
     let row_a = node("parking-a", "row", json!({"height":40,"shrink":0}), vec![]);
     let row_b = node(
         "parking-b",
@@ -2383,7 +2419,7 @@ fn variable_virtual_list_parked_editor_retains_focus_value_and_caret_and_leaves_
         json!({"width":160,"height":32}),
         vec![],
     );
-    next.value = Some(String::new());
+    next.extra_mut().value = Some(String::new());
 
     let mut tree = Tree::new(root(vec![list, next]));
     tree.compute(260.0, 180.0).unwrap();
@@ -2457,12 +2493,12 @@ fn variable_virtual_list_parked_editor_retains_focus_value_and_caret_and_leaves_
     assert!(tree.is_virtual_parked("parking-b"));
     assert!(tree.is_virtual_parked("parking-editor"));
     assert_eq!(
-        tree.entries["parking-editor"].node.value.as_deref(),
+        tree.entries["parking-editor"].node.extra().value.as_deref(),
         Some("abcd")
     );
     let change = tree.type_text("X");
     assert_eq!(
-        tree.entries["parking-editor"].node.value.as_deref(),
+        tree.entries["parking-editor"].node.extra().value.as_deref(),
         Some("abcXd"),
         "parking must preserve the native caret position"
     );
@@ -2643,22 +2679,31 @@ fn grid_tracks_do_not_expand_to_horizontal_scroll_min_content() {
 #[test]
 fn input_deletes_unicode_graphemes_and_disabled_button_never_clicks() {
     let mut input = node("input", "input", json!({"height":38}), vec![]);
-    input.value = Some("Olá👩‍💻".into());
+    input.extra_mut().value = Some("Olá👩‍💻".into());
     let mut button = node("disabled", "button", json!({"height":36}), vec![]);
     button.disabled = true;
     let mut tree = Tree::new(root(vec![input, button]));
     tree.compute(300.0, 200.0).unwrap();
     let _ = tree.focus("input");
     tree.key("Backspace");
-    assert_eq!(tree.entries["input"].node.value.as_deref(), Some("Olá"));
+    assert_eq!(
+        tree.entries["input"].node.extra().value.as_deref(),
+        Some("Olá")
+    );
     tree.key("End");
     tree.key("ShiftArrowLeft");
     assert_eq!(tree.selected_text().as_deref(), Some("á"));
     tree.type_text("a");
-    assert_eq!(tree.entries["input"].node.value.as_deref(), Some("Ola"));
+    assert_eq!(
+        tree.entries["input"].node.extra().value.as_deref(),
+        Some("Ola")
+    );
     tree.key("SelectAll");
     tree.type_text("Novo");
-    assert_eq!(tree.entries["input"].node.value.as_deref(), Some("Novo"));
+    assert_eq!(
+        tree.entries["input"].node.extra().value.as_deref(),
+        Some("Novo")
+    );
     tree.pointer_move(10.0, 50.0);
     tree.pointer_down();
     assert!(tree.pointer_up().is_empty());
@@ -2672,7 +2717,7 @@ fn pointer_drag_selects_partial_input_text() {
         json!({"width":220,"height":38,"padding":{"left":8,"right":8},"fontSize":14}),
         vec![],
     );
-    input.value = Some("hello world".into());
+    input.extra_mut().value = Some("hello world".into());
     let mut tree = Tree::new(root(vec![input]));
     tree.compute(260.0, 80.0).unwrap();
     tree.scene(1.0);
@@ -2697,7 +2742,7 @@ fn user_select_none_blocks_selection_but_keeps_input_editable() {
         }),
         vec![],
     );
-    input.value = Some("hello world".into());
+    input.extra_mut().value = Some("hello world".into());
     let mut tree = Tree::new(root(vec![input]));
     tree.compute(260.0, 80.0).unwrap();
     tree.scene(1.0);
@@ -2720,7 +2765,7 @@ fn user_select_none_blocks_selection_but_keeps_input_editable() {
     tree.key("End");
     tree.type_text("!");
     assert_eq!(
-        tree.entries["input"].node.value.as_deref(),
+        tree.entries["input"].node.extra().value.as_deref(),
         Some("hello world!")
     );
 }
@@ -2736,7 +2781,7 @@ fn user_select_all_makes_input_selection_atomic() {
         }),
         vec![],
     );
-    input.value = Some("hello world".into());
+    input.extra_mut().value = Some("hello world".into());
     let mut tree = Tree::new(root(vec![input]));
     tree.compute(260.0, 80.0).unwrap();
     tree.scene(1.0);
@@ -2749,7 +2794,7 @@ fn user_select_all_makes_input_selection_atomic() {
 
     tree.type_text("replacement");
     assert_eq!(
-        tree.entries["input"].node.value.as_deref(),
+        tree.entries["input"].node.extra().value.as_deref(),
         Some("replacement")
     );
 }
@@ -2809,7 +2854,7 @@ fn user_select_defaults_to_none_and_explicit_text_opts_in() {
     );
     selectable_text.text = "Selectable".into();
     let mut input = node("input", "input", json!({"width":160}), vec![]);
-    input.value = Some("Editable".into());
+    input.extra_mut().value = Some("Editable".into());
     let tree = Tree::new(root(vec![default_text, auto_text, selectable_text, input]));
 
     assert_eq!(
@@ -2906,7 +2951,7 @@ fn native_markdown_and_code_retain_single_nodes_and_select_rendered_text() {
         json!({"width":240,"userSelect":"text"}),
         vec![],
     );
-    markdown.source = "# Hello **world**\n\nA [link](https://example.com).".into();
+    markdown.extra_mut().source = "# Hello **world**\n\nA [link](https://example.com).".into();
     let mut code = node(
         "code",
         "code",
@@ -2914,15 +2959,15 @@ fn native_markdown_and_code_retain_single_nodes_and_select_rendered_text() {
         vec![],
     );
     code.text = "const answer = 42;".into();
-    code.language = "js".into();
+    code.extra_mut().language = "js".into();
     let mut tree = Tree::new(root(vec![markdown, code]));
     tree.compute(320.0, 200.0).unwrap();
     tree.scene(1.0);
     assert_eq!(tree.layout_node_count(), 3);
     assert!(tree.entries["markdown"].node.text.contains("Hello world"));
     assert!(!tree.entries["markdown"].node.text.contains("**"));
-    assert!(tree.text.layouts.contains_key("markdown"));
-    assert!(tree.text.layouts.contains_key("code"));
+    assert!(tree.text.layouts.contains_key(&tree.key_of("markdown")));
+    assert!(tree.text.layouts.contains_key(&tree.key_of("code")));
 
     let rect = tree.entries["code"].rect;
     tree.pointer_move(rect.x0 + 2.0, rect.y0 + 8.0);
@@ -2940,7 +2985,7 @@ fn native_markdown_and_code_retain_single_nodes_and_select_rendered_text() {
         json!({"width":240,"userSelect":"text"}),
         vec![],
     );
-    updated.source = "# Updated document".into();
+    updated.extra_mut().source = "# Updated document".into();
     tree.patch(vec![updated]).unwrap();
     tree.compute(320.0, 200.0).unwrap();
     assert_eq!(tree.entries["markdown"].node.text, "Updated document");
@@ -2953,19 +2998,22 @@ fn native_diff_shapes_only_visible_lines_and_reuses_leaf_identity() {
     let old = String::new();
     let new = (0..2500).map(|i| format!("line {i}\n")).collect::<String>();
     let mut diff = node("diff", "diff", json!({"shrink":0}), vec![]);
-    diff.old_text = Some(old);
-    diff.new_text = Some(new);
+    diff.extra_mut().old_text = Some(old);
+    diff.extra_mut().new_text = Some(new);
     let scroll = node("scroll", "scroll", json!({"height":120}), vec![diff]);
     let mut tree = Tree::new(root(vec![scroll]));
     tree.compute(420.0, 180.0).unwrap();
     tree.scene(1.0);
     assert_eq!(tree.layout_node_count(), 3);
-    let first: Vec<_> = tree.text.diff_layouts["diff"].keys().copied().collect();
+    let first: Vec<_> = tree.text.diff_layouts[&tree.key_of("diff")]
+        .keys()
+        .copied()
+        .collect();
     assert!(!first.is_empty() && first.len() < 30);
     tree.pointer_move(20.0, 40.0);
     tree.wheel(80_000.0);
     tree.scene(1.0);
-    let second = &tree.text.diff_layouts["diff"];
+    let second = &tree.text.diff_layouts[&tree.key_of("diff")];
     assert!(!second.is_empty() && second.len() < 30);
     assert!(second.keys().all(|index| !first.contains(index)));
     assert_eq!(tree.layout_node_count(), 3);
@@ -2979,7 +3027,8 @@ fn native_diff_gutter_selection_copies_content_without_line_numbers() {
         json!({"width":460,"userSelect":"text"}),
         vec![],
     );
-    diff.source = "--- a/demo.rs\n+++ b/demo.rs\n@@ -1 +1 @@\n-old value\n+new value\n".into();
+    diff.extra_mut().source =
+        "--- a/demo.rs\n+++ b/demo.rs\n@@ -1 +1 @@\n-old value\n+new value\n".into();
     let mut tree = Tree::new(root(vec![diff]));
     tree.compute(500.0, 160.0).unwrap();
     tree.scene(1.0);
@@ -3021,8 +3070,8 @@ fn native_diff_file_toggle_and_show_more_emit_events_from_one_leaf() {
         json!({"width":460,"userSelect":"text"}),
         vec![],
     );
-    diff.source = "diff --git a/demo.rs b/demo.rs\n--- a/demo.rs\n+++ b/demo.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n".into();
-    diff.max_lines = Some(1);
+    diff.extra_mut().source = "diff --git a/demo.rs b/demo.rs\n--- a/demo.rs\n+++ b/demo.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n".into();
+    diff.extra_mut().max_lines = Some(1);
     let mut tree = Tree::new(root(vec![diff]));
     tree.compute(500.0, 200.0).unwrap();
     tree.scene(1.0);
@@ -3069,12 +3118,12 @@ fn inherited_highlight_matches_across_adjacent_text_and_rich_leaves() {
     let mut code = node("code", "code", json!({}), vec![]);
     code.text = "const needle = 1;".into();
     let mut markdown = node("markdown", "markdown", json!({}), vec![]);
-    markdown.source = "**needle**".into();
+    markdown.extra_mut().source = "**needle**".into();
     let mut diff = node("diff", "diff", json!({}), vec![]);
-    diff.source = "--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+needle\n".into();
+    diff.extra_mut().source = "--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+needle\n".into();
     let row = node("row", "row", json!({}), vec![first, second]);
     let mut scene_root = root(vec![row, code, markdown, diff]);
-    scene_root.highlight =
+    scene_root.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"needle","activeIndex":1})).unwrap());
     let mut tree = Tree::new(scene_root);
     tree.compute(600.0, 260.0).unwrap();
@@ -3111,7 +3160,8 @@ fn inherited_highlight_matches_across_adjacent_text_and_rich_leaves() {
             },
         ],
     )]);
-    cross_root.highlight = Some(serde_json::from_value(json!({"query":"Hello Tommy"})).unwrap());
+    cross_root.extra_mut().highlight =
+        Some(serde_json::from_value(json!({"query":"Hello Tommy"})).unwrap());
     let mut tree = Tree::new(cross_root);
     tree.compute(600.0, 100.0).unwrap();
     tree.scene(1.0);
@@ -3157,8 +3207,9 @@ fn virtual_list_search_excludes_the_parked_retained_row() {
         json!({"width":240,"height":80}),
         vec![content],
     );
-    list.control = Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
-    list.virtual_list = Some(
+    list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
+    list.extra_mut().virtual_list = Some(
         serde_json::from_value(json!({
             "estimatedItemHeight":40,
             "itemCount":2,
@@ -3169,7 +3220,7 @@ fn virtual_list_search_excludes_the_parked_retained_row() {
         }))
         .unwrap(),
     );
-    list.highlight = Some(serde_json::from_value(json!({"query":"needle"})).unwrap());
+    list.extra_mut().highlight = Some(serde_json::from_value(json!({"query":"needle"})).unwrap());
 
     let mut tree = Tree::new(root(vec![list]));
     tree.compute(300.0, 140.0).unwrap();
@@ -3193,7 +3244,8 @@ fn virtual_list_search_excludes_the_parked_retained_row() {
 fn whole_word_highlight_skips_embedded_words() {
     let mut text = node("text", "text", json!({}), vec![]);
     text.text = "Cat catalog cat_ cat!".into();
-    text.highlight = Some(serde_json::from_value(json!({"query":"cat","wholeWord":true})).unwrap());
+    text.extra_mut().highlight =
+        Some(serde_json::from_value(json!({"query":"cat","wholeWord":true})).unwrap());
     let mut tree = Tree::new(root(vec![text]));
     tree.compute(300.0, 80.0).unwrap();
     assert_eq!(tree.highlight_ranges["text"].len(), 2);
@@ -3207,7 +3259,7 @@ fn whole_word_highlight_skips_embedded_words() {
 fn active_highlight_scrolls_into_view_and_navigation_reveals_another_match() {
     let mut code = node("code", "code", json!({"width":300,"height":300}), vec![]);
     code.text = format!("target\n{}target", "filler\n".repeat(12));
-    code.highlight =
+    code.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"target","activeIndex":1})).unwrap());
     let scroll = node(
         "scroll",
@@ -3219,7 +3271,7 @@ fn active_highlight_scrolls_into_view_and_navigation_reveals_another_match() {
     tree.compute(300.0, 120.0).unwrap();
     assert!(tree.entries["scroll"].scroll > 100.0);
     let before = tree.entries["scroll"].scroll;
-    code.highlight =
+    code.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"target","activeIndex":0})).unwrap());
     tree.patch(vec![code]).unwrap();
     tree.compute(300.0, 120.0).unwrap();
@@ -3230,18 +3282,18 @@ fn active_highlight_scrolls_into_view_and_navigation_reveals_another_match() {
 fn active_highlight_reveals_horizontal_code_and_diff_rows() {
     let mut code = node("code", "code", json!({"width":90}), vec![]);
     code.text = format!("{}target", "prefix_".repeat(20));
-    code.highlight =
+    code.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"target","activeIndex":0})).unwrap());
     let mut tree = Tree::new(root(vec![code]));
     tree.compute(180.0, 70.0).unwrap();
     assert!(tree.entries["code"].scroll_x > 0.0);
 
     let mut diff = node("diff", "diff", json!({"width":240,"height":400}), vec![]);
-    diff.source = format!(
+    diff.extra_mut().source = format!(
         "--- a/demo.txt\n+++ b/demo.txt\n@@ -1,14 +1,15 @@\n{}+target\n",
         " context\n".repeat(14)
     );
-    diff.highlight =
+    diff.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"target","activeIndex":0})).unwrap());
     let scroll = node(
         "scroll",
@@ -3262,7 +3314,7 @@ fn horizontal_wheel_scrolls_a_wide_code_leaf() {
         json!({"width":180,"fontFamily":"Consolas","fontSize":13}),
         vec![],
     );
-    code.show_line_numbers = true;
+    code.extra_mut().show_line_numbers = true;
     code.text = format!("let value = {};", "very_long_expression + ".repeat(40));
     let mut tree = Tree::new(root(vec![code]));
     tree.compute(240.0, 100.0).unwrap();
@@ -3282,11 +3334,11 @@ fn horizontal_wheel_scrolls_a_wide_code_leaf() {
 #[test]
 fn inherited_active_highlight_reveals_a_long_diff() {
     let mut diff = node("diff", "diff", json!({"height":40000}), vec![]);
-    diff.old_text = Some(String::new());
-    diff.new_text = Some(format!("{}answer\n", "line\n".repeat(2000)));
+    diff.extra_mut().old_text = Some(String::new());
+    diff.extra_mut().new_text = Some(format!("{}answer\n", "line\n".repeat(2000)));
     let scroll = node("scroll", "scroll", json!({"height":80}), vec![diff]);
     let mut scene = root(vec![scroll]);
-    scene.highlight =
+    scene.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"answer","activeIndex":0})).unwrap());
     let mut tree = Tree::new(scene);
     tree.compute(300.0, 120.0).unwrap();
@@ -3298,16 +3350,16 @@ fn patching_inherited_active_index_reveals_later_diff_match() {
     let mut top = node("top", "text", json!({}), vec![]);
     top.text = "answer answer answer".into();
     let mut diff = node("diff", "diff", json!({"height":40000}), vec![]);
-    diff.old_text = Some(String::new());
-    diff.new_text = Some(format!("{}answer\n", "line\n".repeat(2000)));
+    diff.extra_mut().old_text = Some(String::new());
+    diff.extra_mut().new_text = Some(format!("{}answer\n", "line\n".repeat(2000)));
     let scroll = node("scroll", "scroll", json!({"height":80}), vec![diff]);
     let mut scene = root(vec![top, scroll]);
-    scene.highlight =
+    scene.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"answer","activeIndex":0})).unwrap());
     let mut tree = Tree::new(scene.clone());
     tree.compute(300.0, 120.0).unwrap();
     assert_eq!(tree.entries["scroll"].scroll, 0.0);
-    scene.highlight =
+    scene.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"answer","activeIndex":3})).unwrap());
     scene.children.clear();
     tree.patch(vec![scene]).unwrap();
@@ -3328,7 +3380,7 @@ fn a_code_gutter_numbers_every_line_including_blanks() {
         json!({"fontSize":13,"lineHeight":1.5,"fontFamily":"Consolas"}),
         vec![],
     );
-    code.show_line_numbers = true;
+    code.extra_mut().show_line_numbers = true;
     // The exact sample from the rich-content example, which reported numbers
     // only on lines 1, 2, 3 and 4 of eight.
     code.text = [
@@ -3349,13 +3401,13 @@ fn a_code_gutter_numbers_every_line_including_blanks() {
     // The gutter is built from what the layout shapes, and the layout comes from
     // the node's own text. A mismatch between the two is the bug: the numbers
     // then label the wrong lines, and the tail of the file loses its numbers.
-    let shaped = engine.layouts["code"].lines().count();
+    let shaped = engine.layouts[&tree.key_of("code")].lines().count();
     assert_eq!(
         shaped, 8,
         "Parley must keep one visual line per source line, got {shaped}"
     );
     assert_eq!(
-        engine.code_gutter_layouts["code"].len(),
+        engine.code_gutter_layouts[&tree.key_of("code")].len(),
         shaped,
         "one number per shaped line"
     );
@@ -3365,7 +3417,7 @@ fn a_code_gutter_numbers_every_line_including_blanks() {
     assert!(inset > 0.0);
     // Each number is drawn on the baseline of the line it labels, so the
     // baselines must advance for every one of the eight lines.
-    let baselines: Vec<f64> = engine.layouts["code"]
+    let baselines: Vec<f64> = engine.layouts[&tree.key_of("code")]
         .lines()
         .map(|line| f64::from(line.metrics().baseline))
         .collect();
@@ -3380,7 +3432,7 @@ fn a_code_gutter_numbers_every_line_including_blanks() {
 fn explicit_highlight_ranges_use_utf16_boundaries() {
     let mut text = node("text", "text", json!({}), vec![]);
     text.text = "a😀b".into();
-    text.highlight = Some(
+    text.extra_mut().highlight = Some(
         serde_json::from_value(json!({
             "ranges":[{"start":2,"end":3},{"start":3,"end":4}]
         }))
@@ -3396,13 +3448,13 @@ fn explicit_highlight_ranges_use_utf16_boundaries() {
 #[test]
 fn diff_explicit_highlights_are_sorted_for_visible_row_lookup() {
     let mut diff = node("diff", "diff", json!({"width":300}), vec![]);
-    diff.source = "--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new\n".into();
+    diff.extra_mut().source = "--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new\n".into();
     let mut tree = Tree::new(root(vec![diff.clone()]));
     tree.compute(350.0, 150.0).unwrap();
     let display = tree.entries["diff"].node.text.clone();
     let old = display.find("old").unwrap();
     let new = display.find("new").unwrap();
-    diff.highlight = Some(
+    diff.extra_mut().highlight = Some(
         serde_json::from_value(json!({
             "ranges":[
                 {"start":new,"end":new+3},
@@ -3431,7 +3483,7 @@ fn diff_explicit_highlights_are_sorted_for_visible_row_lookup() {
 fn highlight_patches_update_paint_without_rebuilding_text_layout() {
     let mut text = node("text", "text", json!({}), vec![]);
     text.text = "alpha beta".into();
-    text.highlight = Some(serde_json::from_value(json!({"query":"alpha"})).unwrap());
+    text.extra_mut().highlight = Some(serde_json::from_value(json!({"query":"alpha"})).unwrap());
     let mut tree = Tree::new(root(vec![text.clone()]));
     tree.compute(300.0, 80.0).unwrap();
     tree.scene(1.0);
@@ -3439,12 +3491,12 @@ fn highlight_patches_update_paint_without_rebuilding_text_layout() {
     let searches = tree.highlight_searches;
     assert_eq!(tree.highlight_ranges["text"][0].range, 0..5);
     tree.take_layout_events();
-    text.highlight.as_mut().unwrap().active_index = Some(0);
-    text.highlight.as_mut().unwrap().color = Some("#ffff00".into());
+    text.extra_mut().highlight.as_mut().unwrap().active_index = Some(0);
+    text.extra_mut().highlight.as_mut().unwrap().color = Some("#ffff00".into());
     tree.patch(vec![text.clone()]).unwrap();
     tree.compute(300.0, 80.0).unwrap();
     assert_eq!(tree.highlight_searches, searches);
-    text.highlight = Some(serde_json::from_value(json!({"query":"beta"})).unwrap());
+    text.extra_mut().highlight = Some(serde_json::from_value(json!({"query":"beta"})).unwrap());
     tree.patch(vec![text]).unwrap();
     tree.compute(300.0, 80.0).unwrap();
     tree.scene(1.0);
@@ -3457,7 +3509,8 @@ fn highlight_patches_update_paint_without_rebuilding_text_layout() {
     );
     let mut missing = node("text", "text", json!({}), vec![]);
     missing.text = "alpha beta".into();
-    missing.highlight = Some(serde_json::from_value(json!({"query":"absent"})).unwrap());
+    missing.extra_mut().highlight =
+        Some(serde_json::from_value(json!({"query":"absent"})).unwrap());
     tree.patch(vec![missing]).unwrap();
     tree.compute(300.0, 80.0).unwrap();
     assert!(tree.take_layout_events().iter().any(|event| event
@@ -3471,7 +3524,7 @@ fn highlight_patches_update_paint_without_rebuilding_text_layout() {
 fn unrelated_control_updates_do_not_repeat_text_search() {
     let mut text = node("text", "searchable", json!({}), vec![]);
     text.text = "alpha beta gamma".into();
-    text.highlight = Some(serde_json::from_value(json!({"query":"beta"})).unwrap());
+    text.extra_mut().highlight = Some(serde_json::from_value(json!({"query":"beta"})).unwrap());
     let button = node("button", "button", json!({}), vec![]);
     let mut tree = Tree::new(root(vec![text, button.clone()]));
     tree.compute(320.0, 100.0).unwrap();
@@ -3486,22 +3539,22 @@ fn unrelated_control_updates_do_not_repeat_text_search() {
 #[test]
 fn syntax_theme_patch_rebuilds_paint_layout_without_reparsing_rich_content() {
     let mut diff = node("diff", "diff", json!({"width":460}), vec![]);
-    diff.source = "--- a/demo.rs\n+++ b/demo.rs\n@@ -1 +1 @@\n-old\n+new\n".into();
+    diff.extra_mut().source = "--- a/demo.rs\n+++ b/demo.rs\n@@ -1 +1 @@\n-old\n+new\n".into();
     let mut tree = Tree::new(root(vec![diff.clone()]));
     tree.compute(500.0, 160.0).unwrap();
     tree.scene(1.0);
     let parsed = tree.entries["diff"].node.rich.as_ref().unwrap().clone();
-    assert!(!tree.text.diff_layouts["diff"].is_empty());
-    diff.syntax_theme = json!({"keyword":"#ff00aa"});
+    assert!(!tree.text.diff_layouts[&tree.key_of("diff")].is_empty());
+    diff.extra_mut().syntax_theme = json!({"keyword":"#ff00aa"});
     tree.patch(vec![diff]).unwrap();
     assert!(Arc::ptr_eq(
         &parsed,
         tree.entries["diff"].node.rich.as_ref().unwrap()
     ));
-    assert!(!tree.text.diff_layouts.contains_key("diff"));
+    assert!(!tree.text.diff_layouts.contains_key(&tree.key_of("diff")));
     tree.compute(500.0, 160.0).unwrap();
     tree.scene(1.0);
-    assert!(!tree.text.diff_layouts["diff"].is_empty());
+    assert!(!tree.text.diff_layouts[&tree.key_of("diff")].is_empty());
 }
 
 #[test]
@@ -3512,13 +3565,13 @@ fn markdown_link_click_emits_url_without_interrupting_text_selection() {
         json!({"width":250,"userSelect":"text"}),
         vec![],
     );
-    markdown.source = "Go [here](https://example.com).".into();
+    markdown.extra_mut().source = "Go [here](https://example.com).".into();
     let mut tree = Tree::new(root(vec![markdown]));
     tree.compute(300.0, 80.0).unwrap();
     let rect = tree.entries["markdown"].rect;
     let link_rect = tree
         .text
-        .range_rects("markdown", 3, 7, Some(rect.width() as f32))[0];
+        .range_rects(tree.key_of("markdown"), 3, 7, Some(rect.width() as f32))[0];
     let x = rect.x0 + (link_rect.x0 + link_rect.x1) * 0.5;
     let y = rect.y0 + (link_rect.y0 + link_rect.y1) * 0.5;
     tree.pointer_move(x, y);
@@ -3538,7 +3591,7 @@ fn wide_markdown_blocks_scroll_within_one_leaf_and_keep_text_positions() {
         json!({"width":140,"userSelect":"text"}),
         vec![],
     );
-    markdown.source = "Before the block.\n\n```txt\n0123456789abcdefghijklmnopqrstuvwxyz\n```\n\nAfter the block.".into();
+    markdown.extra_mut().source = "Before the block.\n\n```txt\n0123456789abcdefghijklmnopqrstuvwxyz\n```\n\nAfter the block.".into();
     let mut tree = Tree::new(root(vec![markdown]));
     tree.compute(180.0, 300.0).unwrap();
     let display = tree.entries["markdown"].node.text.clone();
@@ -3546,7 +3599,7 @@ fn wide_markdown_blocks_scroll_within_one_leaf_and_keep_text_positions() {
     let width = rect.width() as f32;
     let lines = tree
         .text
-        .accessibility_lines("markdown", &display, Some(width));
+        .accessibility_lines(tree.key_of("markdown"), &display, Some(width));
     let code = display.find("0123456789").unwrap();
     let code_line = lines
         .iter()
@@ -3555,13 +3608,13 @@ fn wide_markdown_blocks_scroll_within_one_leaf_and_keep_text_positions() {
     let y = ((code_line.y0 + code_line.y1) / 2.0) as f32;
     let before = tree
         .text
-        .index_at("markdown", 50.0, y, Some(width))
+        .index_at(tree.key_of("markdown"), 50.0, y, Some(width))
         .unwrap();
     tree.pointer_move(rect.x0 + 50.0, rect.y0 + f64::from(y));
     tree.wheel_2d(70.0, 0.0);
     let after = tree
         .text
-        .index_at("markdown", 50.0, y, Some(width))
+        .index_at(tree.key_of("markdown"), 50.0, y, Some(width))
         .unwrap();
     assert!(
         after > before,
@@ -3569,7 +3622,7 @@ fn wide_markdown_blocks_scroll_within_one_leaf_and_keep_text_positions() {
     );
     let lines_after = tree
         .text
-        .accessibility_lines("markdown", &display, Some(width));
+        .accessibility_lines(tree.key_of("markdown"), &display, Some(width));
     assert_eq!(
         lines_after
             .iter()
@@ -3582,11 +3635,11 @@ fn wide_markdown_blocks_scroll_within_one_leaf_and_keep_text_positions() {
     );
     assert!(
         tree.text
-            .reveal_markdown_range("markdown", code, code + 4, width)
+            .reveal_markdown_range(tree.key_of("markdown"), code, code + 4, width)
     );
     assert_eq!(
         tree.text
-            .index_at("markdown", 50.0, y, Some(width))
+            .index_at(tree.key_of("markdown"), 50.0, y, Some(width))
             .unwrap(),
         before
     );
@@ -3601,14 +3654,14 @@ fn wide_markdown_table_scrolls_without_moving_following_paragraph() {
         json!({"width":130,"userSelect":"text"}),
         vec![],
     );
-    markdown.source = "| Name | Value |\n| --- | ---: |\n| A | 123456789012345678901234567890 |\n\nThe following paragraph stays in place.".into();
+    markdown.extra_mut().source = "| Name | Value |\n| --- | ---: |\n| A | 123456789012345678901234567890 |\n\nThe following paragraph stays in place.".into();
     let mut tree = Tree::new(root(vec![markdown]));
     tree.compute(180.0, 300.0).unwrap();
     let display = tree.entries["markdown"].node.text.clone();
     let width = tree.entries["markdown"].rect.width() as f32;
     let lines = tree
         .text
-        .accessibility_lines("markdown", &display, Some(width));
+        .accessibility_lines(tree.key_of("markdown"), &display, Some(width));
     let table_byte = display.find("1234567890").unwrap();
     let table_y = lines
         .iter()
@@ -3627,25 +3680,25 @@ fn wide_markdown_table_scrolls_without_moving_following_paragraph() {
         + 8.0;
     let before_table = tree
         .text
-        .index_at("markdown", 50.0, table_y, Some(width))
+        .index_at(tree.key_of("markdown"), 50.0, table_y, Some(width))
         .unwrap();
     let before_paragraph = tree
         .text
-        .index_at("markdown", 50.0, paragraph_y, Some(width))
+        .index_at(tree.key_of("markdown"), 50.0, paragraph_y, Some(width))
         .unwrap();
     assert!(
         tree.text
-            .scroll_markdown_block("markdown", table_y, width, 80.0)
+            .scroll_markdown_block(tree.key_of("markdown"), table_y, width, 80.0)
     );
     assert!(
         tree.text
-            .index_at("markdown", 50.0, table_y, Some(width))
+            .index_at(tree.key_of("markdown"), 50.0, table_y, Some(width))
             .unwrap()
             > before_table
     );
     assert_eq!(
         tree.text
-            .index_at("markdown", 50.0, paragraph_y, Some(width))
+            .index_at(tree.key_of("markdown"), 50.0, paragraph_y, Some(width))
             .unwrap(),
         before_paragraph
     );
@@ -3654,10 +3707,10 @@ fn wide_markdown_table_scrolls_without_moving_following_paragraph() {
 #[test]
 fn long_markdown_paints_only_visible_lines_in_one_leaf() {
     let mut markdown = node("markdown", "markdown", json!({"width":240}), vec![]);
-    markdown.source = (0..5_000)
+    markdown.extra_mut().source = (0..5_000)
         .map(|index| format!("Line {index} in a large document.\n\n"))
         .collect();
-    markdown.highlight = Some(serde_json::from_value(json!({"query":"Line"})).unwrap());
+    markdown.extra_mut().highlight = Some(serde_json::from_value(json!({"query":"Line"})).unwrap());
     let scroll = node(
         "scroll",
         "scroll",
@@ -3684,13 +3737,13 @@ fn markdown_accessibility_keeps_bidi_runs_and_global_offsets() {
         json!({"width":260,"userSelect":"text"}),
         vec![],
     );
-    markdown.source = "English שלום world\n\n```txt\ncode sample\n```".into();
+    markdown.extra_mut().source = "English שלום world\n\n```txt\ncode sample\n```".into();
     let mut tree = Tree::new(root(vec![markdown]));
     tree.compute(300.0, 200.0).unwrap();
     let display = tree.entries["markdown"].node.text.clone();
     let lines = tree
         .text
-        .accessibility_lines("markdown", &display, Some(260.0));
+        .accessibility_lines(tree.key_of("markdown"), &display, Some(260.0));
     assert!(lines.iter().any(|line| line.right_to_left));
     assert!(lines.iter().any(|line| !line.right_to_left));
     let code = display.find("code sample").unwrap();
@@ -3709,8 +3762,8 @@ fn markdown_accessibility_keeps_bidi_runs_and_global_offsets() {
 #[test]
 fn active_search_reveals_match_inside_wide_markdown_fence() {
     let mut markdown = node("markdown", "markdown", json!({"width":140}), vec![]);
-    markdown.source = format!("```txt\n{}target\n```", "a".repeat(100));
-    markdown.highlight =
+    markdown.extra_mut().source = format!("```txt\n{}target\n```", "a".repeat(100));
+    markdown.extra_mut().highlight =
         Some(serde_json::from_value(json!({"query":"target","activeIndex":0})).unwrap());
     let mut tree = Tree::new(root(vec![markdown]));
     tree.compute(180.0, 100.0).unwrap();
@@ -3718,7 +3771,7 @@ fn active_search_reveals_match_inside_wide_markdown_fence() {
     let start = display.find("target").unwrap();
     let wash = tree
         .text
-        .range_rects("markdown", start, start + 6, Some(140.0));
+        .range_rects(tree.key_of("markdown"), start, start + 6, Some(140.0));
     assert!(
         !wash.is_empty(),
         "active result must be visible after horizontal reveal"
@@ -3733,6 +3786,14 @@ fn protocol_rejects_duplicate_ids() {
 }
 
 #[test]
+fn protocol_accepts_trees_past_twenty_thousand_nodes() {
+    let rows = (0..25_000)
+        .map(|i| node(&format!("row-{i}"), "view", json!({}), vec![]))
+        .collect();
+    assert!(protocol::validate(&root(rows)).is_ok());
+}
+
+#[test]
 fn protocol_rejects_invalid_user_select_values() {
     let invalid = node("bad", "text", json!({"userSelect":"maybe"}), vec![]);
     assert!(protocol::validate(&root(vec![invalid])).is_err());
@@ -3741,8 +3802,9 @@ fn protocol_rejects_invalid_user_select_values() {
 #[test]
 fn protocol_validates_variable_virtual_list_metadata() {
     let mut valid = node("list", "scroll", json!({"height":80}), vec![]);
-    valid.control = Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
-    valid.virtual_list = Some(
+    valid.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
+    valid.extra_mut().virtual_list = Some(
         serde_json::from_value(json!({
             "estimatedItemHeight":40,
             "itemCount":3,
@@ -3755,22 +3817,38 @@ fn protocol_validates_variable_virtual_list_metadata() {
     assert!(protocol::validate(&root(vec![valid.clone()])).is_ok());
 
     let mut retained = valid.clone();
-    retained.virtual_list.as_mut().unwrap().retained_key = Some("s:a".into());
+    retained
+        .extra_mut()
+        .virtual_list
+        .as_mut()
+        .unwrap()
+        .retained_key = Some("s:a".into());
     assert!(protocol::validate(&root(vec![retained])).is_ok());
 
     let mut empty_retained = valid.clone();
-    empty_retained.virtual_list.as_mut().unwrap().retained_key = Some(String::new());
+    empty_retained
+        .extra_mut()
+        .virtual_list
+        .as_mut()
+        .unwrap()
+        .retained_key = Some(String::new());
     assert!(protocol::validate(&root(vec![empty_retained])).is_err());
 
     let mut duplicate_retained = valid.clone();
     duplicate_retained
+        .extra_mut()
         .virtual_list
         .as_mut()
         .unwrap()
         .retained_key = Some("s:b".into());
     assert!(protocol::validate(&root(vec![duplicate_retained])).is_err());
 
-    valid.virtual_list.as_mut().unwrap().rendered_keys = vec!["s:b".into(), "s:b".into()];
+    valid
+        .extra_mut()
+        .virtual_list
+        .as_mut()
+        .unwrap()
+        .rendered_keys = vec!["s:b".into(), "s:b".into()];
     assert!(protocol::validate(&root(vec![valid])).is_err());
 }
 
@@ -3894,7 +3972,7 @@ fn structural_mutations_retain_stable_layout_focus_and_support_reparenting() {
     .unwrap();
     tree.compute(300.0, 160.0).unwrap();
 
-    assert_eq!(tree.entries["item"].parent.as_deref(), Some("right"));
+    assert_eq!(tree.entries.parent_of(&tree.entries["item"]), Some("right"));
     assert_eq!(tree.focused.as_deref(), Some("item"));
     assert_eq!(
         tree.layout_nodes_created, created,
@@ -3923,9 +4001,16 @@ fn structural_mutations_create_remove_and_reorder_without_rebuilding_stable_node
     .unwrap();
     tree.compute(300.0, 160.0).unwrap();
 
-    assert_eq!(tree.entries["parent"].children, vec!["b", "c"]);
+    assert_eq!(
+        tree.entries
+            .child_ids(&tree.entries["parent"])
+            .collect::<Vec<_>>(),
+        vec!["b", "c"]
+    );
     assert!(!tree.entries.contains_key("a"));
     assert_eq!(tree.layout_nodes_created, created + 1);
+    // Removed layout nodes are freed once the frame is presented.
+    tree.release_retired_text();
     assert_eq!(
         tree.layout_node_count(),
         4,
@@ -3939,7 +4024,7 @@ fn invalid_structural_mutation_batch_is_atomic() {
     let parent = node("parent", "column", json!({}), vec![a]);
     let mut tree = Tree::new(root(vec![parent]));
     tree.compute(300.0, 160.0).unwrap();
-    let order = tree.order.clone();
+    let order = tree.order().to_vec();
     let children = tree.entries["parent"].children.clone();
     let count = tree.layout_node_count();
 
@@ -3949,10 +4034,386 @@ fn invalid_structural_mutation_batch_is_atomic() {
     }]);
 
     assert!(result.is_err());
-    assert_eq!(tree.order, order);
+    assert_eq!(tree.order(), order);
     assert_eq!(tree.entries["parent"].children, children);
     assert_eq!(tree.layout_node_count(), count);
     assert!(tree.entries.contains_key("a"));
+}
+
+#[test]
+fn a_mutation_batch_that_breaks_the_tree_is_refused_whole() {
+    // root > left > [a > [deep]], right
+    let deep = node("deep", "view", json!({}), vec![]);
+    let a = node("a", "view", json!({}), vec![deep]);
+    let left = node("left", "column", json!({}), vec![a]);
+    let right = node("right", "column", json!({}), vec![]);
+    let mut tree = Tree::new(root(vec![left, right]));
+    tree.compute(300.0, 160.0).unwrap();
+    let children = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    let refused = |tree: &mut Tree, mutations: Vec<TreeMutation>, why: &str| {
+        let order = tree.order().to_vec();
+        let error = tree.mutate(mutations).expect_err(why);
+        assert!(error.contains(why), "{error}");
+        assert_eq!(tree.order(), order, "{why}: nothing applied");
+    };
+    // `a` under its own child.
+    refused(
+        &mut tree,
+        vec![
+            TreeMutation::Children {
+                id: "left".into(),
+                children: vec![],
+            },
+            TreeMutation::Children {
+                id: "deep".into(),
+                children: children(&["a"]),
+            },
+        ],
+        "cycle",
+    );
+    // `a` listed by a second parent while its own list still holds it.
+    refused(
+        &mut tree,
+        vec![TreeMutation::Children {
+            id: "right".into(),
+            children: children(&["a"]),
+        }],
+        "two parents",
+    );
+    // `a` dropped from its list and placed nowhere.
+    refused(
+        &mut tree,
+        vec![TreeMutation::Children {
+            id: "left".into(),
+            children: vec![],
+        }],
+        "detached",
+    );
+    // `deep` removed while `a`, untouched, still lists it.
+    refused(
+        &mut tree,
+        vec![TreeMutation::Remove { id: "deep".into() }],
+        "Dangling",
+    );
+    // A new node no list holds.
+    refused(
+        &mut tree,
+        vec![TreeMutation::Create {
+            node: Box::new(node("new", "view", json!({}), vec![])),
+        }],
+        "detached",
+    );
+    // A valid move of `a` (with what it holds) to `right` still goes through.
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "left".into(),
+            children: vec![],
+        },
+        TreeMutation::Children {
+            id: "right".into(),
+            children: children(&["a"]),
+        },
+    ])
+    .unwrap();
+    assert_eq!(tree.entries.parent_of(&tree.entries["a"]), Some("right"));
+    let order: Vec<&str> = tree
+        .order()
+        .iter()
+        .map(|&key| tree.entries.id(key))
+        .collect();
+    assert_eq!(order, ["root", "left", "right", "a", "deep"]);
+    assert!(tree.hit_caches_are_fresh());
+}
+
+#[test]
+fn a_move_past_the_depth_limit_is_refused_whatever_order_the_ids_hash_in() {
+    // root > [X1 > … > X100, B > [C > [D], E > E1 > … > E27]]; the batch puts B under X100
+    // and D beside C: E27 would lie at depth 129.
+    for variant in 0..24 {
+        let id = |name: &str| format!("v{variant}-{name}");
+        let chain = |prefix: &str, len: usize| {
+            let mut current = node(&id(&format!("{prefix}{len}")), "view", json!({}), vec![]);
+            for k in (1..len).rev() {
+                current = node(
+                    &id(&format!("{prefix}{k}")),
+                    "view",
+                    json!({}),
+                    vec![current],
+                );
+            }
+            current
+        };
+        let b = node(
+            &id("B"),
+            "view",
+            json!({}),
+            vec![
+                node(
+                    &id("C"),
+                    "view",
+                    json!({}),
+                    vec![node(&id("D"), "view", json!({}), vec![])],
+                ),
+                node(&id("E"), "view", json!({}), vec![chain("E", 27)]),
+            ],
+        );
+        let mut tree = Tree::new(root(vec![chain("X", 100), b]));
+        let order = tree.order().to_vec();
+        let mutations: Vec<TreeMutation> = serde_json::from_value(json!([
+            {"type":"children","id":"root","children":[id("X1")]},
+            {"type":"children","id":id("X100"),"children":[id("B")]},
+            {"type":"children","id":id("C"),"children":[]},
+            {"type":"children","id":id("B"),"children":[id("C"), id("E"), id("D")]},
+        ]))
+        .unwrap();
+        let error = tree
+            .mutate(mutations)
+            .expect_err("E27 would lie at depth 129");
+        assert!(
+            error.contains("depth limit"),
+            "variant {variant}: a deep move is no cycle: {error}"
+        );
+        assert_eq!(tree.order(), order, "variant {variant}: nothing applied");
+    }
+}
+
+#[test]
+fn removed_texts_leave_nothing_once_the_frame_is_presented() {
+    let texts: Vec<Node> = (0..10)
+        .map(|i| {
+            // A blurred shadow is painted from a cached image of its own.
+            let style = if i == 0 {
+                json!({"maxLines":1,"width":20,"textShadow":{"x":1,"y":1,"blur":4,"color":"#000000"}})
+            } else {
+                json!({"maxLines":1,"width":20})
+            };
+            let mut text = node(&format!("t{i}"), "text", style, vec![]);
+            text.text = format!("label number {i} that wraps");
+            text
+        })
+        .collect();
+    let mut tree = Tree::new(root(texts));
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    tree.release_retired_text();
+    assert!(tree.text.remembers(tree.key_of("t0")));
+    assert!(
+        tree.text.shadow_images.contains_key(&tree.key_of("t0")),
+        "the shadow image is cached"
+    );
+    let mut mutations = vec![TreeMutation::Children {
+        id: "root".into(),
+        children: vec![],
+    }];
+    mutations.extend((0..10).map(|i| TreeMutation::Remove {
+        id: format!("t{i}"),
+    }));
+    tree.mutate(mutations).unwrap();
+    tree.release_retired_text();
+    assert!(
+        tree.text.retired.is_empty(),
+        "nothing waits for another frame"
+    );
+    assert!((0..10).all(|i| !tree.text.remembers(tree.key_of(&format!("t{i}")))));
+}
+
+#[test]
+fn a_text_that_changed_kind_leaves_nothing_once_removed() {
+    let mut text = node(
+        "t",
+        "text",
+        json!({"maxLines":1,"width":20,"textShadow":{"x":1,"y":1,"blur":4,"color":"#000000"}}),
+        vec![],
+    );
+    text.text = "label that wraps".into();
+    let mut tree = Tree::new(root(vec![text]));
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    tree.release_retired_text();
+    let key = tree.key_of("t");
+    assert!(tree.text.remembers(key));
+    tree.update(root(vec![node("t", "view", json!({}), vec![])]));
+    assert_eq!(tree.key_of("t"), key, "the node keeps its handle");
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "root".into(),
+            children: vec![],
+        },
+        TreeMutation::Remove { id: "t".into() },
+    ])
+    .unwrap();
+    tree.release_retired_text();
+    assert!(!tree.text.remembers(key));
+}
+
+#[test]
+fn a_label_that_showed_many_strings_leaves_none_of_them_once_removed() {
+    let label = |shown: &str| {
+        let mut text = node("clock", "text", json!({}), vec![]);
+        text.text = shown.into();
+        text
+    };
+    let mut tree = Tree::new(root(vec![label("12:00:00")]));
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    let key = tree.key_of("clock");
+    for second in 1..5 {
+        tree.patch(vec![label(&format!("12:00:0{second}"))]).unwrap();
+        tree.compute(800.0, 600.0).unwrap();
+        let _ = tree.scene(1.0);
+    }
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "root".into(),
+            children: vec![],
+        },
+        TreeMutation::Remove { id: "clock".into() },
+    ])
+    .unwrap();
+    tree.release_retired_text();
+    assert!(!tree.text.remembers(key));
+}
+
+#[test]
+fn new_nodes_after_handles_wrap_around_take_none_an_update_still_holds() {
+    let leaf = |id: &str| node(id, "view", json!({"height":10}), vec![]);
+    let mut tree = Tree::new(root(vec![leaf("a"), leaf("b")]));
+    tree.compute(800.0, 600.0).unwrap();
+    tree.entries.set_next(crate::protocol::NodeKey::MAX, false);
+    tree.update(root(vec![leaf("c"), leaf("d"), leaf("a"), leaf("b")]));
+    tree.compute(800.0, 600.0).unwrap();
+    assert_eq!(tree.entries.len(), 5);
+    for id in ["root", "a", "b", "c", "d"] {
+        assert_eq!(tree.entries[id].node.id, id);
+    }
+    assert_eq!(tree.entries["root"].node.kind, "window");
+}
+
+#[test]
+fn new_texts_after_handles_wrap_around_keep_their_state_past_the_frame() {
+    let text = |id: &str| {
+        let mut text = node(id, "text", json!({}), vec![]);
+        text.text = format!("label {id}");
+        text
+    };
+    let mut tree = Tree::new(root(vec![text("t0"), text("t1")]));
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    tree.release_retired_text();
+    let removed = tree.key_of("t0");
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "root".into(),
+            children: vec!["t1".into()],
+        },
+        TreeMutation::Remove { id: "t0".into() },
+    ])
+    .unwrap();
+    // The next handle given after wrapping around is the removed text's, freed after the frame.
+    tree.entries.set_next(removed.0, true);
+    tree.mutate(vec![
+        TreeMutation::Create {
+            node: Box::new(text("n")),
+        },
+        TreeMutation::Children {
+            id: "root".into(),
+            children: vec!["t1".into(), "n".into()],
+        },
+    ])
+    .unwrap();
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    tree.release_retired_text();
+    assert!(
+        tree.text.cached_size(tree.key_of("n"), None).is_some(),
+        "the new text keeps its measured size"
+    );
+}
+
+#[test]
+fn inputs_sent_again_without_a_value_and_renamed_nodes_box_no_extra() {
+    let input = || node("i", "input", json!({"width":100}), vec![]);
+    let mut tree = Tree::new(root(vec![input()]));
+    tree.update(root(vec![input()]));
+    assert!(!tree.entries["i"].node.boxes_extra());
+    let mut renamed = node("n", "mystery", json!({}), vec![]);
+    assert!(renamed.boxes_extra(), "the unknown name is kept");
+    renamed.set_kind("view");
+    assert!(!renamed.boxes_extra());
+}
+
+#[test]
+fn deep_nodes_serialize_as_they_read() {
+    let mut leaf = node("leaf", "input", json!({"width":10}), vec![]);
+    leaf.extra_mut().value = Some("typed".into());
+    leaf.set_input_type("email".into());
+    let mut deep = leaf;
+    for depth in 0..60 {
+        let kind = if depth == 0 { "mystery" } else { "column" };
+        deep = node(&format!("n{depth}"), kind, json!({}), vec![deep]);
+    }
+    let json = serde_json::to_value(&deep).unwrap();
+    let read: Node = serde_json::from_value(json.clone()).unwrap();
+    assert!(read == deep);
+    assert_eq!(serde_json::to_value(&read).unwrap(), json);
+    let mut inner = &json;
+    for _ in 0..59 {
+        inner = &inner["children"][0];
+    }
+    assert_eq!(inner["kind"], "mystery");
+    inner = &inner["children"][0];
+    assert_eq!(
+        (&inner["id"], &inner["value"], &inner["inputType"]),
+        (&json!("leaf"), &json!("typed"), &json!("email"))
+    );
+}
+
+#[test]
+fn a_window_without_frames_frees_what_updates_removed_at_once() {
+    use crate::runtime::frames_come;
+    assert!(frames_come(false, false, true, true));
+    assert!(!frames_come(true, false, true, true), "parked");
+    assert!(!frames_come(false, true, true, true), "minimized");
+    assert!(!frames_come(false, false, false, true), "no renderer");
+    assert!(!frames_come(false, false, true, false), "hidden");
+}
+
+#[test]
+fn only_the_first_build_sizes_the_entries_for_the_whole_document() {
+    use crate::tree::update_capacity;
+    assert_eq!(update_capacity(0, || 33_000), 33_000);
+    assert_eq!(
+        update_capacity(12, || unreachable!("not counted")),
+        0,
+        "a later update grows as it goes, beside the old tree and the new document"
+    );
+}
+
+#[test]
+fn equal_labels_measured_at_other_widths_keep_sharing_one_layout() {
+    let label = |id: &str| {
+        let mut text = node(id, "text", json!({"fontSize":14}), vec![]);
+        text.text = "Paid in full".into();
+        text
+    };
+    let row = node(
+        "row",
+        "row",
+        json!({"width":60}),
+        vec![label("a"), label("b")],
+    );
+    let mut tree = Tree::new(root(vec![row]));
+    tree.compute(400.0, 300.0).unwrap();
+    let (a, b) = (
+        &tree.text.layouts[&tree.key_of("a")],
+        &tree.text.layouts[&tree.key_of("b")],
+    );
+    assert!(
+        Arc::ptr_eq(a, b),
+        "measures at narrower widths broke neither in place"
+    );
 }
 
 #[test]
@@ -3969,11 +4430,16 @@ fn structural_mutations_preserve_scroll_and_uncontrolled_input_state() {
         .collect::<Vec<_>>();
     let list = node("list", "scroll", json!({"height":96,"width":200}), rows);
     let mut input = node("input", "input", json!({"width":160,"height":32}), vec![]);
-    input.value = None;
+    input.extra_mut().value = None;
     let mut tree = Tree::new(root(vec![list, input]));
     tree.compute(300.0, 180.0).unwrap();
     tree.entries.get_mut("list").unwrap().scroll = 48.0;
-    tree.entries.get_mut("input").unwrap().node.value = Some("native edit".into());
+    tree.entries
+        .get_mut("input")
+        .unwrap()
+        .node
+        .extra_mut()
+        .value = Some("native edit".into());
 
     let new_row = node("row-new", "view", json!({"height":24,"shrink":0}), vec![]);
     let mut children = (0..12)
@@ -3993,7 +4459,7 @@ fn structural_mutations_preserve_scroll_and_uncontrolled_input_state() {
 
     assert_eq!(tree.entries["list"].scroll, 48.0);
     assert_eq!(
-        tree.entries["input"].node.value.as_deref(),
+        tree.entries["input"].node.extra().value.as_deref(),
         Some("native edit")
     );
     tree.compute(300.0, 180.0).unwrap();
@@ -4067,7 +4533,7 @@ fn property_patches_preserve_children_and_reject_invalid_batches_atomically() {
 #[test]
 fn a_new_node_reuses_a_cached_image_key_without_decoding() {
     let mut first = node("a", "image", json!({"width":1,"height":1}), vec![]);
-    first.image = Some(
+    first.extra_mut().image = Some(
         serde_json::from_value(
             json!({"kind":"rgba","key":"shared","data":"AAAA/w==","width":1,"height":1}),
         )
@@ -4077,7 +4543,7 @@ fn a_new_node_reuses_a_cached_image_key_without_decoding() {
     let before = tree.image_cache_bytes("shared").unwrap();
     // Same key, different bytes on a new node: the cached decode is used (keys name content).
     let mut second = node("b", "image", json!({"width":1,"height":1}), vec![]);
-    second.image = Some(
+    second.extra_mut().image = Some(
         serde_json::from_value(
             json!({"kind":"rgba","key":"shared","data":"/wAA/w==","width":1,"height":1}),
         )
@@ -4187,7 +4653,7 @@ fn layout_boxes_answer_a_synchronous_layout_read() {
 #[test]
 fn raw_rgba_updates_replace_pixels_under_a_stable_cache_key() {
     let mut dynamic = node("dynamic", "image", json!({"width":1,"height":1}), vec![]);
-    dynamic.image = Some(
+    dynamic.extra_mut().image = Some(
         serde_json::from_value(json!({
             "kind":"rgba",
             "key":"live-preview",
@@ -4203,7 +4669,7 @@ fn raw_rgba_updates_replace_pixels_under_a_stable_cache_key() {
         Some(vec![255, 0, 0, 255])
     );
 
-    dynamic.image = Some(
+    dynamic.extra_mut().image = Some(
         serde_json::from_value(json!({
             "kind":"rgba",
             "key":"live-preview",
@@ -4231,7 +4697,7 @@ fn encoded_png_bytes_decode_without_a_filesystem_source() {
         .unwrap();
     let data = base64::engine::general_purpose::STANDARD.encode(encoded.into_inner());
     let mut inline = node("inline", "image", json!({"width":1,"height":1}), vec![]);
-    inline.image = Some(
+    inline.extra_mut().image = Some(
         serde_json::from_value(json!({
             "kind":"encoded",
             "key":"inline-png",
@@ -4254,7 +4720,7 @@ fn encoded_png_bytes_decode_without_a_filesystem_source() {
 #[test]
 fn dynamic_images_reject_oversized_dimensions_before_entering_the_cache() {
     let mut oversized = node("oversized", "image", json!({"width":1,"height":1}), vec![]);
-    oversized.image = Some(
+    oversized.extra_mut().image = Some(
         serde_json::from_value(json!({
             "kind":"rgba",
             "key":"oversized",
@@ -4325,7 +4791,7 @@ fn remote_svgs_cannot_read_local_files() {
     // The same SVG from the app itself (trusted bytes) does draw the file, so the
     // href above really points at it.
     let mut trusted = node("trusted", "image", json!({"width":4,"height":4}), vec![]);
-    trusted.image = Some(
+    trusted.extra_mut().image = Some(
         serde_json::from_value(json!({
             "kind":"encoded", "key":"trusted-svg", "mediaType":"image/svg+xml",
             "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, svg.as_bytes())
@@ -4344,11 +4810,11 @@ fn remote_svgs_cannot_read_local_files() {
 #[test]
 fn image_failures_report_image_error_to_every_node_showing_the_source() {
     let mut a = node("a", "image", json!({"width":10,"height":10}), vec![]);
-    a.src = "https://example.com/missing.png".into();
+    a.extra_mut().src = "https://example.com/missing.png".into();
     let mut b = a.clone();
     b.id = "b".into();
     let mut local = node("local", "image", json!({"width":10,"height":10}), vec![]);
-    local.src = "Z:/tarve-missing/nothing.png".into();
+    local.extra_mut().src = "Z:/tarve-missing/nothing.png".into();
     let mut tree = Tree::new(root(vec![a.clone(), b, local]));
     tree.compute(100.0, 100.0).unwrap();
     let errors = |events: Vec<serde_json::Value>| -> Vec<String> {
@@ -4393,7 +4859,7 @@ fn svg_images_decode_into_the_retained_image_cache() {
     )
     .unwrap();
     let mut image = node("svg", "image", json!({"width":24,"height":16}), vec![]);
-    image.src = path.to_string_lossy().into_owned();
+    image.extra_mut().src = path.to_string_lossy().into_owned();
     let mut tree = Tree::new(root(vec![image]));
     tree.compute(24.0, 16.0).unwrap();
     assert_eq!(tree.image_cache_len(), 1);
@@ -4420,7 +4886,7 @@ fn declarative_svg_is_parsed_by_usvg_once_and_reconciled_by_source() {
     let source_b = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" color="#000000" data-tarve-current-color="1" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8"/></svg>"##;
 
     let mut vector = node("vector", "svg", json!({"width":24,"height":24}), vec![]);
-    vector.svg = source_a.to_string();
+    vector.extra_mut().svg = source_a.to_string();
     let mut tree = Tree::new(root(vec![vector.clone()]));
     assert_eq!(tree.svg_cache_len(), 1);
     assert!(tree.warnings.is_empty());
@@ -4433,7 +4899,7 @@ fn declarative_svg_is_parsed_by_usvg_once_and_reconciled_by_source() {
         "unchanged SVG source must reuse its parsed usvg tree"
     );
 
-    vector.svg = source_b.to_string();
+    vector.extra_mut().svg = source_b.to_string();
     tree.update(root(vec![vector]));
     let changed = tree.svg_cache_scene("vector").unwrap();
     assert!(
@@ -4462,7 +4928,7 @@ fn repaint_after_graphics_epoch_preserves_cpu_ui_and_decoded_images() {
         json!({"width":8,"height":8}),
         vec![],
     );
-    cached_image.src = path.to_string_lossy().into_owned();
+    cached_image.extra_mut().src = path.to_string_lossy().into_owned();
     let scroll = node(
         "recovery-scroll",
         "scroll",
@@ -4699,7 +5165,7 @@ fn focusing_an_offscreen_control_scrolls_it_into_view() {
 fn scroll_speed_scales_wheel_delta() {
     let content = node("content", "view", json!({"height":600,"shrink":0}), vec![]);
     let mut scroll = node("scroll", "scroll", json!({"height":100}), vec![content]);
-    scroll.scroll_speed = 2.5;
+    scroll.extra_mut().scroll_speed = 2.5;
     let mut tree = Tree::new(root(vec![scroll]));
     tree.compute(200.0, 120.0).unwrap();
     tree.pointer_move(50.0, 50.0);
@@ -4808,7 +5274,7 @@ fn scroll_to_applies_after_the_layout_that_grew_the_content() {
 #[test]
 fn leaving_the_window_while_dragging_does_not_reset_a_slider() {
     let mut slider = node("slider", "slider", json!({"width":120,"height":24}), vec![]);
-    slider.control = Some(
+    slider.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"slider","value":50,"min":0,"max":100,"step":1
         }))
@@ -4819,11 +5285,23 @@ fn leaving_the_window_while_dragging_does_not_reset_a_slider() {
     tree.pointer_move(60.0, 12.0);
     tree.pointer_down();
     tree.pointer_move(100.0, 12.0);
-    let before = tree.entries["slider"].node.control.as_ref().unwrap().value;
+    let before = tree.entries["slider"]
+        .node
+        .extra()
+        .control
+        .as_ref()
+        .unwrap()
+        .value;
     assert!(before > 50.0);
     tree.pointer_leave();
     assert_eq!(
-        tree.entries["slider"].node.control.as_ref().unwrap().value,
+        tree.entries["slider"]
+            .node
+            .extra()
+            .control
+            .as_ref()
+            .unwrap()
+            .value,
         before
     );
     assert_eq!(tree.hovered, None);
@@ -4839,7 +5317,7 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
         json!({"width":10,"height":"100%","shrink":0}),
         vec![],
     );
-    splitter.control = Some(
+    splitter.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"slider","orientation":"horizontal","value":50,"min":10,"max":90,"step":1
         }))
@@ -4862,6 +5340,7 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
     assert!(
         (tree.entries["splitter"]
             .node
+            .extra()
             .control
             .as_ref()
             .unwrap()
@@ -4875,6 +5354,7 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
     let _ = tree.focus("splitter");
     let before = tree.entries["splitter"]
         .node
+        .extra()
         .control
         .as_ref()
         .unwrap()
@@ -4883,6 +5363,7 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
     assert_eq!(
         tree.entries["splitter"]
             .node
+            .extra()
             .control
             .as_ref()
             .unwrap()
@@ -4894,12 +5375,14 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
         .get_mut("splitter")
         .unwrap()
         .node
+        .extra_mut()
         .control
         .as_mut()
         .unwrap()
         .orientation = "vertical".into();
     let before = tree.entries["splitter"]
         .node
+        .extra()
         .control
         .as_ref()
         .unwrap()
@@ -4908,6 +5391,7 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
     assert_eq!(
         tree.entries["splitter"]
             .node
+            .extra()
             .control
             .as_ref()
             .unwrap()
@@ -4925,7 +5409,7 @@ fn radio_groups_use_one_tab_stop_and_arrows_move_between_enabled_choices() {
         ("third", false, true),
     ] {
         let mut radio = node(name, "pressable", json!({"height":28}), vec![]);
-        radio.control = Some(
+        radio.extra_mut().control = Some(
             serde_json::from_value(json!({
                 "role":"radio","group":"choices","label":name,"checked":checked
             }))
@@ -4958,7 +5442,7 @@ fn navigation_menuitems_use_roving_focus_and_arrow_activation() {
         json!({"width":60,"height":30}),
         vec![],
     );
-    first.control = Some(
+    first.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"menuitem","group":"nav","label":"First","checked":true
         }))
@@ -4970,7 +5454,7 @@ fn navigation_menuitems_use_roving_focus_and_arrow_activation() {
         json!({"width":60,"height":30}),
         vec![],
     );
-    second.control = Some(
+    second.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"menuitem","group":"nav","label":"Second","checked":false
         }))
@@ -5001,7 +5485,7 @@ fn tree_and_grid_items_use_vertical_roving_focus() {
         json!({"width":80,"height":30}),
         vec![],
     );
-    first.control = Some(
+    first.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"treeitem","group":"tree","label":"First","checked":true
         }))
@@ -5013,7 +5497,7 @@ fn tree_and_grid_items_use_vertical_roving_focus() {
         json!({"width":80,"height":30}),
         vec![],
     );
-    second.control = Some(
+    second.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"treeitem","group":"tree","label":"Second","checked":false
         }))
@@ -5039,7 +5523,7 @@ fn tree_and_grid_items_use_vertical_roving_focus() {
         json!({"width":80,"height":30}),
         vec![],
     );
-    row_one.control =
+    row_one.extra_mut().control =
         Some(serde_json::from_value(json!({"role":"row","group":"grid","checked":true})).unwrap());
     let mut row_two = node(
         "row-two",
@@ -5047,7 +5531,7 @@ fn tree_and_grid_items_use_vertical_roving_focus() {
         json!({"width":80,"height":30}),
         vec![],
     );
-    row_two.control =
+    row_two.extra_mut().control =
         Some(serde_json::from_value(json!({"role":"row","group":"grid","checked":false})).unwrap());
     let mut grid = Tree::new(root(vec![row_one, row_two]));
     grid.compute(200.0, 100.0).unwrap();
@@ -5070,7 +5554,7 @@ fn toggle_groups_roam_focus_without_toggling_on_arrows() {
         json!({"width":60,"height":30}),
         vec![],
     );
-    first.control = Some(
+    first.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"toggle","group":"toggles","label":"First","checked":true
         }))
@@ -5082,7 +5566,7 @@ fn toggle_groups_roam_focus_without_toggling_on_arrows() {
         json!({"width":60,"height":30}),
         vec![],
     );
-    second.control = Some(
+    second.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"toggle","group":"toggles","label":"Second","checked":false
         }))
@@ -5115,7 +5599,8 @@ fn virtual_scroll_waits_for_new_rows_before_painting() {
             vec![],
         )],
     );
-    scroll.control = Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
+    scroll.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
     let mut tree = Tree::new(root(vec![scroll.clone()]));
     tree.compute(200.0, 100.0).unwrap();
     tree.scene(1.0);
@@ -5127,7 +5612,7 @@ fn virtual_scroll_waits_for_new_rows_before_painting() {
         !tree.dirty.paint,
         "old rows must not paint at the new scroll offset"
     );
-    scroll.control.as_mut().unwrap().value = 36.0;
+    scroll.extra_mut().control.as_mut().unwrap().value = 36.0;
     scroll.children.clear();
     tree.patch(vec![scroll]).unwrap();
     assert!(
@@ -5151,7 +5636,7 @@ fn textarea_edits_multiple_lines_and_scrolls_the_caret_into_view() {
         }),
         vec![],
     );
-    area.value = Some("first".into());
+    area.extra_mut().value = Some("first".into());
     let mut tree = Tree::new(root(vec![area]));
     tree.compute(220.0, 100.0).unwrap();
     let _ = tree.focus("notes");
@@ -5161,7 +5646,7 @@ fn textarea_edits_multiple_lines_and_scrolls_the_caret_into_view() {
     let typed = tree.type_text("second\nthird\nfourth\nfifth");
     assert_eq!(typed[0]["type"], "change");
     assert_eq!(
-        tree.entries["notes"].node.value.as_deref(),
+        tree.entries["notes"].node.extra().value.as_deref(),
         Some("first\nsecond\nthird\nfourth\nfifth")
     );
 
@@ -5181,16 +5666,31 @@ fn textarea_edits_multiple_lines_and_scrolls_the_caret_into_view() {
     assert!(tree.entries["notes"].scroll < before);
 
     let _ = tree.focus("notes");
-    let old = tree.entries["notes"].node.value.as_ref().unwrap().len();
+    let old = tree.entries["notes"]
+        .node
+        .extra()
+        .value
+        .as_ref()
+        .unwrap()
+        .len();
     let deleted = tree.key("Backspace");
     assert_eq!(deleted[0]["type"], "change");
-    assert!(tree.entries["notes"].node.value.as_ref().unwrap().len() < old);
+    assert!(
+        tree.entries["notes"]
+            .node
+            .extra()
+            .value
+            .as_ref()
+            .unwrap()
+            .len()
+            < old
+    );
 }
 
 #[test]
 fn select_trigger_forwards_navigation_keys_to_bun() {
     let mut trigger = node("select-trigger", "pressable", json!({"height":38}), vec![]);
-    trigger.control = Some(
+    trigger.extra_mut().control = Some(
         serde_json::from_value(json!({
             "role":"select","label":"Team","checked":true
         }))
@@ -5514,7 +6014,7 @@ fn editor_tree(kind: &str, value: &str) -> Tree {
         json!({"width":240,"height":80,"fontSize":14,"userSelect":"text"}),
         vec![],
     );
-    field.value = Some(value.into());
+    field.extra_mut().value = Some(value.into());
     let mut tree = Tree::new(root(vec![field]));
     tree.compute(300.0, 120.0).unwrap();
     let _ = tree.focus("field");
@@ -5522,7 +6022,7 @@ fn editor_tree(kind: &str, value: &str) -> Tree {
 }
 
 fn field_value(tree: &Tree) -> &str {
-    tree.entries["field"].node.value.as_deref().unwrap()
+    tree.entries["field"].node.extra().value.as_deref().unwrap()
 }
 
 #[test]
@@ -5594,7 +6094,7 @@ fn native_undo_history_resets_after_external_value_change() {
         json!({"width":240,"height":80,"fontSize":14}),
         vec![],
     );
-    replaced.value = Some("server".into());
+    replaced.extra_mut().value = Some("server".into());
     tree.update(root(vec![replaced]));
     assert!(tree.key("Undo").is_empty());
     assert_eq!(field_value(&tree), "server");
@@ -5634,7 +6134,7 @@ fn native_undo_history_resets_when_controlled_value_returns_to_previous() {
             json!({"width":240,"height":80,"fontSize":14,"userSelect":"text"}),
             vec![],
         );
-        field.value = Some(value.into());
+        field.extra_mut().value = Some(value.into());
         root(vec![field])
     };
     tree.update(controlled("x"));
@@ -5656,7 +6156,7 @@ fn rejected_controlled_edit_keeps_earlier_undo_steps() {
             json!({"width":240,"height":80,"fontSize":14,"userSelect":"text"}),
             vec![],
         );
-        field.value = Some(value.into());
+        field.extra_mut().value = Some(value.into());
         root(vec![field])
     };
     tree.update(controlled("a "));
@@ -5696,7 +6196,7 @@ fn input_and_textarea_emit_explicit_submit_events() {
         json!({"width":240,"height":80}),
         vec![],
     );
-    chat.value = Some("hi".into());
+    chat.extra_mut().value = Some("hi".into());
     chat.submit_on_enter = true;
     let mut chat_tree = Tree::new(root(vec![chat]));
     chat_tree.compute(300.0, 120.0).unwrap();
@@ -6035,7 +6535,7 @@ fn text_node(id: &str, style: serde_json::Value) -> Node {
 #[test]
 fn video_lays_out_at_its_natural_size_and_paints_its_picture_contained() {
     let mut video = node("clip", "video", json!({"width": 200}), vec![]);
-    video.fit = "contain".into();
+    video.extra_mut().fit = "contain".into();
     let mut tree = Tree::new(root(vec![video]));
     tree.compute(400.0, 300.0).unwrap();
     // HTML's 300×150 until the video's size is known, scaled to the set width.
@@ -6077,7 +6577,7 @@ fn video_lays_out_at_its_natural_size_and_paints_its_picture_contained() {
             json!({"width": 160, "height": 160}),
             vec![],
         );
-        video.fit = "contain".into();
+        video.extra_mut().fit = "contain".into();
         video
     }]));
     tree.compute(400.0, 300.0).unwrap();
@@ -6383,7 +6883,7 @@ fn text_shadow_follows_hover_state_and_applies_to_inputs() {
         json!({"width": 200, "height": 32, "fontSize": 14, "textShadow": {"x": 1, "y": 2, "color": "#ff0000"}}),
         vec![],
     );
-    field.value = Some("abc".into());
+    field.extra_mut().value = Some("abc".into());
     let recorder = painted(vec![field]);
     assert_eq!(
         recorder.glyphs.first().map(|(color, _)| *color),
@@ -6719,7 +7219,7 @@ fn js_updates_transition_colours_and_motion_from_stays_numeric() {
     assert!(fill_near(&fills_of(&mut tree), [0.5, 0.5, 0.5]));
 
     let mut entering = node("card", "view", json!({}), vec![]);
-    entering.motion_from = json!({"background": 1});
+    entering.extra_mut().motion_from = json!({"background": 1});
     let error = protocol::validate(&root(vec![entering])).unwrap_err();
     assert!(error.contains("motionFrom"), "{error}");
 }
@@ -7509,16 +8009,14 @@ fn per_corner_radius_parses_shrinks_inside_borders_and_animates_four_values() {
     );
 
     // `motionFrom.radius` is a single number that fans out to every corner.
-    let entering = protocol::Node {
-        motion_from: json!({"radius": 0}),
-        ..node(
-            "entering",
-            "view",
-            json!({"width": 80, "height": 40, "radius": {"topLeft": 10, "topRight": 10},
-                "transition": {"radius": {"duration": 100, "easing": "linear"}}}),
-            vec![],
-        )
-    };
+    let mut entering = node(
+        "entering",
+        "view",
+        json!({"width": 80, "height": 40, "radius": {"topLeft": 10, "topRight": 10},
+            "transition": {"radius": {"duration": 100, "easing": "linear"}}}),
+        vec![],
+    );
+    entering.extra_mut().motion_from = json!({"radius": 0});
     let mut tree = Tree::new(root(vec![entering]));
     tree.compute(400.0, 300.0).unwrap();
     tree.advance_motion(0.0);
@@ -7695,7 +8193,7 @@ fn motion_from_transform_enters_from_an_offset_and_keeps_the_target_origin() {
             "transition": {"transform": {"duration": 100, "easing": "linear"}}}),
         vec![],
     );
-    card.motion_from = json!({"transform": {"y": 20, "scale": 0.5}});
+    card.extra_mut().motion_from = json!({"transform": {"y": 20, "scale": 0.5}});
     protocol::validate(&root(vec![card.clone()])).unwrap();
     tree.update(root(vec![card]));
     tree.compute(400.0, 300.0).unwrap();
@@ -7708,7 +8206,7 @@ fn motion_from_transform_enters_from_an_offset_and_keeps_the_target_origin() {
         ])
     );
     let mut bad = node("bad", "view", json!({}), vec![]);
-    bad.motion_from = json!({"transform": "translateY(4px)"});
+    bad.extra_mut().motion_from = json!({"transform": "translateY(4px)"});
     let error = protocol::validate(&root(vec![bad])).unwrap_err();
     assert!(error.contains("motionFrom.transform"), "{error}");
 }
@@ -7979,7 +8477,7 @@ fn textarea_goal_column_belongs_to_one_textarea() {
             json!({"width":220,"height":90,"fontSize":14}),
             vec![],
         );
-        node.value = Some("ghij\nef\nghij".into());
+        node.extra_mut().value = Some("ghij\nef\nghij".into());
         node
     };
     let mut tree = Tree::new(root(vec![make("a"), make("b")]));
@@ -8067,7 +8565,12 @@ fn textarea_goal_column_resets_on_focus_assistive_edits_and_value_updates() {
 
     // An app-driven value update makes a recorded column stale even at the same caret.
     let mut tree = setup();
-    tree.entries.get_mut("field").unwrap().node.value = Some("abcdef\nxz".into());
+    tree.entries
+        .get_mut("field")
+        .unwrap()
+        .node
+        .extra_mut()
+        .value = Some("abcdef\nxz".into());
     tree.text.prepare(&(*tree.entries["field"].node).clone());
     tree.scene(1.0);
     assert_eq!(up(&mut tree), "ab|cdef\nxz");
@@ -8099,7 +8602,7 @@ fn caret_is_clamped_when_the_value_shrinks_under_it() {
     let mut tree = editor_tree("input", "a long value");
     tree.key("End");
     let mut shorter = (*tree.entries["field"].node).clone();
-    shorter.value = Some("ab".into());
+    shorter.extra_mut().value = Some("ab".into());
     tree.patch(vec![shorter]).unwrap();
     tree.key("ShiftArrowLeft");
     assert_eq!(tree.selected_text().as_deref(), Some("b"));
@@ -8107,19 +8610,389 @@ fn caret_is_clamped_when_the_value_shrinks_under_it() {
     assert_eq!(typed[0]["value"], "a!");
 }
 
+/// A target that composes spinners (as D3D11 hands them to DWM): records what it was given.
+#[derive(Default)]
+struct SpinCompositor {
+    layers: Vec<(String, f64, f64)>,
+}
+
+impl crate::paint::PaintTarget for SpinCompositor {
+    fn composes_spin(&self) -> bool {
+        true
+    }
+    fn spin_layer(&mut self, id: &str, layer: &crate::paint::SpinLayer<'_>) -> bool {
+        self.layers
+            .push((id.to_string(), layer.period_ms, layer.pivot.x));
+        true
+    }
+    fn fill<S: vello::kurbo::Shape>(
+        &mut self,
+        _: vello::peniko::Fill,
+        _: vello::kurbo::Affine,
+        _: vello::peniko::Color,
+        _: &S,
+    ) {
+    }
+    fn stroke<S: vello::kurbo::Shape>(
+        &mut self,
+        _: &vello::kurbo::Stroke,
+        _: vello::kurbo::Affine,
+        _: vello::peniko::Color,
+        _: &S,
+    ) {
+    }
+    fn push_clip<S: vello::kurbo::Shape>(
+        &mut self,
+        _: vello::peniko::Fill,
+        _: vello::kurbo::Affine,
+        _: &S,
+    ) {
+    }
+    fn push_opacity<S: vello::kurbo::Shape>(&mut self, _: f32, _: vello::kurbo::Affine, _: &S) {}
+    fn pop_layer(&mut self) {}
+    fn box_shadow(
+        &mut self,
+        _: vello::kurbo::Affine,
+        _: vello::kurbo::Rect,
+        _: vello::kurbo::Rect,
+        _: vello::peniko::Color,
+        _: f64,
+        _: f64,
+        _: bool,
+    ) {
+    }
+    fn draw_image(&mut self, _: &str, _: &vello::peniko::ImageData, _: vello::kurbo::Affine) {}
+    fn draw_glyphs(
+        &mut self,
+        _: &vello::peniko::FontData,
+        _: f32,
+        _: &[i16],
+        _: vello::kurbo::Affine,
+        _: vello::peniko::Color,
+        _: &[crate::paint::PaintGlyph],
+    ) {
+    }
+}
+
+fn spinner(style: serde_json::Value) -> Node {
+    let mut base = json!({"width":20,"height":20,"background":"#4f46e5","spin":1000});
+    for (key, value) in style.as_object().unwrap() {
+        base[key] = value.clone();
+    }
+    node("spinner", "view", base, vec![])
+}
+
 #[test]
-fn spin_rotates_at_about_30_fps_and_schedules_frames_only_while_present() {
-    let spinner = node(
-        "spinner",
+fn a_compositor_turns_a_spinner_and_the_app_draws_no_frames_for_it() {
+    let mut tree = Tree::new(root(vec![spinner(json!({"margin":{"left":30,"top":10}}))]));
+    tree.compute(100.0, 100.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(2.0, &mut compositor);
+    assert_eq!(
+        compositor.layers.len(),
+        1,
+        "the spinner goes to the compositor"
+    );
+    let (id, period, pivot_x) = &compositor.layers[0];
+    assert_eq!((id.as_str(), *period), ("spinner", 1000.0));
+    assert_eq!(
+        *pivot_x,
+        (30.0 + 10.0) * 2.0,
+        "it turns about its centre, in device pixels"
+    );
+    assert_eq!(
+        tree.next_clock_tick_ms(),
+        None,
+        "no app frames while it turns"
+    );
+    tree.dirty.paint = false;
+    tree.advance_clock(500.0);
+    assert!(!tree.dirty.paint, "the clock repaints nothing for it");
+}
+
+#[test]
+fn a_spinner_stops_turning_when_it_is_removed_or_hidden() {
+    let mut tree = Tree::new(root(vec![spinner(json!({}))]));
+    tree.compute(100.0, 100.0).unwrap();
+    tree.paint(1.0, &mut SpinCompositor::default());
+
+    // Hidden: the next frame hands the compositor nothing, so its layer goes.
+    tree.patch(vec![spinner(json!({"display":"none"}))])
+        .unwrap();
+    tree.compute(100.0, 100.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(1.0, &mut compositor);
+    assert!(
+        compositor.layers.is_empty(),
+        "a hidden spinner has no layer"
+    );
+    assert_eq!(tree.next_clock_tick_ms(), None, "nor frames");
+
+    // Shown again, then removed.
+    tree.patch(vec![spinner(json!({}))]).unwrap();
+    tree.compute(100.0, 100.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(1.0, &mut compositor);
+    assert_eq!(compositor.layers.len(), 1, "shown again, it turns again");
+    tree.update(root(vec![]));
+    tree.compute(100.0, 100.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(1.0, &mut compositor);
+    assert!(
+        compositor.layers.is_empty(),
+        "a removed spinner has no layer"
+    );
+    assert_eq!(tree.next_clock_tick_ms(), None);
+}
+
+#[test]
+fn a_spinner_keeps_turning_when_only_something_else_repaints() {
+    let holder = node(
+        "holder",
         "view",
-        json!({"width":20,"height":20,"spin":1000,"transform":{"scale":1.5}}),
+        json!({"width":40,"height":40}),
+        vec![spinner(json!({}))],
+    );
+    let other = node(
+        "other",
+        "view",
+        json!({"width":40,"height":40,"background":"#ff0000"}),
         vec![],
     );
-    let mut tree = Tree::new(root(vec![spinner]));
+    let mut tree = Tree::new(root(vec![holder, other]));
     tree.compute(100.0, 100.0).unwrap();
+    // A renderer keeping what it painted (Vello): the frame paints the spinner turned.
+    let mut seen = false;
+    crate::glass::paint_scene(&mut tree, 1.0, (100, 100), &mut seen);
+    assert!(tree.next_clock_tick_ms().is_some());
+    // Only `other` changes (a hover, a caret): what holds the spinner could be added as it was.
+    let set: crate::protocol::NodeSet =
+        serde_json::from_value(json!({"id":"other","style":{"background":"#00ff00"}})).unwrap();
+    tree.set_nodes(vec![set]).unwrap();
+    tree.compute(100.0, 100.0).unwrap();
+    crate::glass::paint_scene(&mut tree, 1.0, (100, 100), &mut seen);
+    assert!(
+        tree.next_clock_tick_ms().is_some(),
+        "the spinner still turns after a frame that repainted something else"
+    );
+}
+
+#[test]
+fn a_masked_spinner_is_turned_by_the_app() {
+    let holder = node(
+        "holder",
+        "view",
+        json!({"width":40,"height":40,"maskImage":{"type":"linear","angle":180,"stops":[["#000000",0],["#00000000",1]]}}),
+        vec![spinner(json!({}))],
+    );
+    let mut tree = Tree::new(root(vec![holder]));
+    tree.compute(100.0, 100.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(1.0, &mut compositor);
+    assert!(
+        compositor.layers.is_empty(),
+        "the compositor would show it unmasked"
+    );
+    assert!(tree.next_clock_tick_ms().is_some());
+}
+
+#[test]
+fn a_spinner_is_not_composed_where_a_later_box_or_a_scrollbar_may_paint() {
+    // A later sibling that paints nothing now but reaches over the spinner (it may on hover).
+    let cover = node(
+        "cover",
+        "view",
+        json!({"position":"absolute","left":0,"top":0,"width":40,"height":40,"hover":{"background":"#ffffff"}}),
+        vec![],
+    );
+    let mut tree = Tree::new(root(vec![spinner(json!({})), cover]));
+    tree.compute(100.0, 100.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(1.0, &mut compositor);
+    assert!(compositor.layers.is_empty(), "a later box reaches over it");
+
+    // At the edge of a scroll area whose scrollbar paints after its content.
+    let tall = node(
+        "tall",
+        "view",
+        json!({"width":10,"height":400,"shrink":0}),
+        vec![],
+    );
+    let row = node(
+        "row",
+        "row",
+        json!({"justify":"end","width":100,"shrink":0}),
+        vec![spinner(json!({}))],
+    );
+    let list = node(
+        "list",
+        "scroll",
+        json!({"width":100,"height":100}),
+        vec![row, tall],
+    );
+    let mut tree = Tree::new(root(vec![list]));
+    tree.compute(200.0, 200.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(1.0, &mut compositor);
+    assert!(
+        compositor.layers.is_empty(),
+        "the scrollbar thumb paints over it"
+    );
+}
+
+#[test]
+fn a_touchpad_diagonal_keeps_both_axes_and_the_vertical_easing() {
+    // Over an area that scrolls sideways only: a vertical notch turns sideways too.
+    let cards = node(
+        "cards",
+        "view",
+        json!({"width":600,"height":80,"shrink":0}),
+        vec![],
+    );
+    let mut shelf = node(
+        "shelf",
+        "scroll",
+        json!({"width":200,"height":80}),
+        vec![cards],
+    );
+    shelf.scroll_orientation = "horizontal".into();
+    let mut tree = Tree::new(root(vec![shelf]));
+    tree.compute(240.0, 200.0).unwrap();
+    tree.pointer_move(40.0, 30.0);
+    tree.wheel_notches(10.0, 20.0);
+    assert_eq!(
+        tree.entries["shelf"].scroll_x, 30.0,
+        "neither axis is dropped"
+    );
+
+    // Over a vertical area: the vertical part eases, the sideways part leaves it easing.
+    let tall = node(
+        "tall",
+        "view",
+        json!({"width":200,"height":1000,"shrink":0}),
+        vec![],
+    );
+    let page = node(
+        "page",
+        "scroll",
+        json!({"width":200,"height":150}),
+        vec![tall],
+    );
+    let mut tree = Tree::new(root(vec![page]));
+    tree.compute(240.0, 200.0).unwrap();
+    tree.pointer_move(40.0, 30.0);
+    tree.advance_motion(0.0);
+    tree.wheel_notches(5.0, 100.0);
+    assert_eq!(
+        tree.entries["page"].scroll, 0.0,
+        "it eases, it does not jump"
+    );
+    tree.advance_motion(16.0);
+    tree.advance_motion(1000.0);
+    assert!(
+        (tree.entries["page"].scroll - 100.0).abs() < 1e-6,
+        "{}",
+        tree.entries["page"].scroll
+    );
+}
+
+#[test]
+fn only_wheel_notches_wait_for_the_frame_and_a_held_frame_waits() {
+    use crate::runtime::{frame_held, joins_pending_wheel, spins_paused};
+    use winit::event::{MouseScrollDelta, TouchPhase, WindowEvent};
+    let wheel = |delta| WindowEvent::MouseWheel {
+        device_id: winit::event::DeviceId::dummy(),
+        delta,
+        phase: TouchPhase::Moved,
+    };
+    assert!(joins_pending_wheel(&wheel(MouseScrollDelta::LineDelta(
+        0.0, -0.2
+    ))));
+    assert!(
+        !joins_pending_wheel(&wheel(MouseScrollDelta::PixelDelta(
+            winit::dpi::PhysicalPosition::new(0.0, -3.0)
+        ))),
+        "a pixel delta applies the gathered notches first"
+    );
+    let now = std::time::Instant::now();
+    assert!(frame_held(
+        Some(now + std::time::Duration::from_millis(50)),
+        now
+    ));
+    assert!(!frame_held(Some(now), now));
+    assert!(!frame_held(None, now));
+    assert!(
+        spins_paused(true, false),
+        "an occluded window's spinners stay still when restored"
+    );
+    assert!(spins_paused(false, true));
+    assert!(!spins_paused(false, false));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_display_change_is_counted_for_the_refresh_rate() {
+    let before = crate::window_ext::display_generation();
+    crate::window_ext::screens_maybe_changed();
+    assert!(crate::window_ext::display_generation() > before);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn an_opaque_window_composing_nothing_leaves_composition() {
+    use crate::d3d11::{LEAVE_COMPOSITION_AFTER, leaves_composition};
+    use std::time::Duration;
+    let idle = Some(LEAVE_COMPOSITION_AFTER);
+    assert!(leaves_composition(false, false, idle));
+    assert!(
+        !leaves_composition(false, false, None),
+        "a layer still shows"
+    );
+    assert!(
+        !leaves_composition(false, false, Some(Duration::from_millis(100))),
+        "a spinner shown again soon after keeps the composition"
+    );
+    assert!(
+        !leaves_composition(true, false, idle),
+        "a see-through window composes its alpha"
+    );
+    assert!(
+        !leaves_composition(false, true, idle),
+        "a system backdrop sits under the UI"
+    );
+}
+
+#[test]
+fn a_spinner_under_something_painted_over_it_is_turned_by_the_app() {
+    let cover = node(
+        "cover",
+        "view",
+        json!({"position":"absolute","left":0,"top":0,"width":40,"height":40,"background":"#ffffff"}),
+        vec![],
+    );
+    let mut tree = Tree::new(root(vec![spinner(json!({})), cover]));
+    tree.compute(100.0, 100.0).unwrap();
+    let mut compositor = SpinCompositor::default();
+    tree.paint(1.0, &mut compositor);
+    assert!(
+        compositor.layers.is_empty(),
+        "a layer above the UI would cover what paints over the spinner"
+    );
+    assert!(
+        tree.next_clock_tick_ms().is_some(),
+        "the app turns it instead"
+    );
+}
+
+#[test]
+fn without_a_compositor_a_spinner_repaints_alone_at_the_display_rate() {
+    let mut tree = Tree::new(root(vec![spinner(json!({"transform":{"scale":1.5}}))]));
+    tree.compute(100.0, 100.0).unwrap();
+    // A renderer that cannot compose (CPU, Vello): the frame paints it turned.
+    let _ = tree.scene(1.0);
     tree.advance_motion(0.0);
     for display_hz in [60.0, 144.0, 240.0] {
-        tree.set_motion_frame_ms(1000.0 / display_hz);
+        tree.set_display_frame_ms(1000.0 / display_hz);
         let start = tree.motion_time_ms();
         let mut frames = 0;
         while let Some(next) = tree
@@ -8130,19 +9003,24 @@ fn spin_rotates_at_about_30_fps_and_schedules_frames_only_while_present() {
             frames += 1;
         }
         assert!(
-            (28..=31).contains(&frames),
+            (display_hz as usize - 1..=display_hz as usize + 1).contains(&frames),
             "{frames} spinner frames in a second at {display_hz} Hz"
         );
     }
     tree.dirty.paint = false;
+    tree.dirty.full_paint = false;
     let tick = tree.next_clock_tick_ms().unwrap();
-    tree.advance_clock(tick - 5.0);
+    tree.advance_clock(tick - 1.0);
     assert!(
         !tree.dirty.paint,
         "input between spinner frames repaints nothing"
     );
     tree.advance_clock(tick);
     assert!(tree.dirty.paint, "a spinner frame repaints");
+    assert!(
+        !tree.dirty.full_paint,
+        "only the spinner paints again: the frame's damage is its box"
+    );
 
     let still = node(
         "spinner",

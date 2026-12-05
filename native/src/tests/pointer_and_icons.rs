@@ -32,7 +32,7 @@ fn pointer_target_at_finds_the_pressable_under_a_point() {
 fn exe_icons_draw_a_frame_sized_for_the_screen() {
     let src = r"C:\Windows\System32\notepad.exe";
     let mut icon = node("icon", "image", json!({"width":24,"height":24}), vec![]);
-    icon.src = src.into();
+    icon.extra_mut().src = src.into();
     let mut tree = Tree::new(root(vec![icon]));
     tree.compute(200.0, 100.0).unwrap();
     let mut recorder = PaintRecorder::default();

@@ -183,8 +183,8 @@ pub(super) fn validate_motion(node: &Node) -> Result<(), String> {
         }
     }
 
-    if !node.motion_from.is_null() {
-        let Some(values) = node.motion_from.as_object() else {
+    if !node.extra().motion_from.is_null() {
+        let Some(values) = node.extra().motion_from.as_object() else {
             return Err(format!("motionFrom must be an object on {}", node.id));
         };
         for (property, value) in values {

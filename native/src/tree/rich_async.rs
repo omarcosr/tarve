@@ -47,9 +47,12 @@ pub(super) struct RichPending {
 /// Whether `node` equals `previous` but for its Markdown source: still showing the previous
 /// rendering, it looks the same and needs no frame until its own rendering lands.
 pub(super) fn same_but_source(node: &mut Node, previous: &Node) -> bool {
-    let source = std::mem::replace(&mut node.source, previous.source.clone());
+    let source = std::mem::replace(
+        &mut node.extra_mut().source,
+        previous.extra().source.clone(),
+    );
     let same = *node == *previous;
-    node.source = source;
+    node.extra_mut().source = source;
     same
 }
 
@@ -107,7 +110,7 @@ impl Tree {
         let waited = self.rich_pending.remove(&node.id);
         let landed = waited.as_ref().map_or(0, |pending| pending.landed);
         let len = match node.kind.as_str() {
-            "markdown" => node.source.len(),
+            "markdown" => node.extra().source.len(),
             "code" => node.text.len(),
             _ => 0,
         };
@@ -122,14 +125,14 @@ impl Tree {
             .filter(|prev| prev.kind == node.kind)
             .filter(|_| !waited.is_some_and(|pending| pending.unrendered));
         let (input, appended_ms) = if node.kind == "markdown" {
-            let input = Input::Markdown(node.source.clone());
+            let input = Input::Markdown(node.extra().source.clone());
             // Appended to: the last rendering is the start of the new one.
-            match previous.filter(|prev| node.source.starts_with(&prev.source)) {
+            match previous.filter(|prev| node.extra().source.starts_with(&prev.extra().source)) {
                 Some(prev) => {
                     node.text.clone_from(&prev.text);
                     node.rich.clone_from(&prev.rich);
                     let ms = (PROSE_MS_PER_BYTE * len as f64 <= WAIT_BUDGET_MS)
-                        .then(|| markdown_ms(&node.source));
+                        .then(|| markdown_ms(&node.extra().source));
                     (input, Some(ms))
                 }
                 None => {
@@ -141,13 +144,14 @@ impl Tree {
         } else {
             let input = Input::Code {
                 text: node.text.clone(),
-                language: (!node.language.is_empty()).then(|| node.language.clone()),
-                path: (!node.path.is_empty()).then(|| node.path.clone()),
+                language: (!node.extra().language.is_empty())
+                    .then(|| node.extra().language.clone()),
+                path: (!node.extra().path.is_empty()).then(|| node.extra().path.clone()),
             };
             // Appended to: the last highlight still styles the text it had.
             match previous.filter(|prev| {
-                prev.language == node.language
-                    && prev.path == node.path
+                prev.extra().language == node.extra().language
+                    && prev.extra().path == node.extra().path
                     && node.text.starts_with(&prev.text)
             }) {
                 Some(prev) => {
@@ -245,10 +249,11 @@ impl Tree {
             };
             let grown_from = || {
                 let now = match (&output, entry.node.kind.as_str()) {
-                    (Output::Markdown(..), "markdown") => &entry.node.source,
+                    (Output::Markdown(..), "markdown") => &entry.node.extra().source,
                     (Output::Code(_), "code")
-                        if done.language.as_deref().unwrap_or("") == entry.node.language
-                            && done.path.as_deref().unwrap_or("") == entry.node.path =>
+                        if done.language.as_deref().unwrap_or("")
+                            == entry.node.extra().language
+                            && done.path.as_deref().unwrap_or("") == entry.node.extra().path =>
                     {
                         &entry.node.text
                     }
@@ -277,7 +282,8 @@ impl Tree {
                 Output::Code(rich) => entry.node.rich = Some(Arc::new(rich)),
             }
             entry.measure_dirty = true;
-            if let Some(layout) = self.text.layouts.remove(&done.id) {
+            self.dirty_entries.insert(self.key_of(&done.id));
+            if let Some(layout) = self.text.layouts.remove(&self.key_of(&done.id)) {
                 // Bounded, should no frame come to free them (a hidden window).
                 if self.text.retired.len() >= 20_000 {
                     self.text.retired.clear();
@@ -380,7 +386,7 @@ impl Tree {
                         node = self
                             .entries
                             .get(id)
-                            .and_then(|entry| entry.parent.as_deref());
+                            .and_then(|entry| self.entries.parent_of(entry));
                     }
                     node.is_some()
                 }

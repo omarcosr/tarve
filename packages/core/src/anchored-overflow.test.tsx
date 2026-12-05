@@ -125,12 +125,12 @@ describe("Overflow", () => {
     expect(shown(tree)).toEqual(["a", "b", "c"]);
     expect(seen).toEqual([]);
     tree.handlers.get("bar")?.onSize?.(size(100));
-    for (const key of items) tree.handlers.get(`bar/children/k:${key}`)?.onSize?.(size(40));
+    for (const key of items) tree.handlers.get(`bar/k:${key}`)?.onSize?.(size(40));
     tree = view();
     expect(shown(tree)).toEqual(["a", "b", "\u0000overflow"]);
     expect(seen.at(-1)).toEqual(["c"]);
-    tree.handlers.get("bar/children/k:\u0000overflow")?.onSize?.(size(30));
-    tree.handlers.get("bar/children/k:c")?.onSize?.(size(0));
+    tree.handlers.get("bar/k:\u0000overflow")?.onSize?.(size(30));
+    tree.handlers.get("bar/k:c")?.onSize?.(size(0));
     tree = view();
     expect(shown(tree)).toEqual(["a", "\u0000overflow"]);
     expect(seen.at(-1)).toEqual(["b", "c"]);
@@ -156,10 +156,10 @@ describe("Overflow", () => {
     expect(shown(tree)).toEqual(["a", "b", "c"]);
     // Content-sized box: measured size is whatever the items took, padding 5 on each side.
     tree.handlers.get("dock")?.onSize?.({ width: 100, height: 20, borderBox: { width: 110, height: 30 } });
-    for (const key of items) tree.handlers.get(`dock/children/k:${key}`)?.onSize?.(size(40));
+    for (const key of items) tree.handlers.get(`dock/k:${key}`)?.onSize?.(size(40));
     tree = view();
     expect(shown(tree)).toEqual(["a", "b", "\u0000overflow"]);
-    tree.handlers.get("dock/children/k:\u0000overflow")?.onSize?.(size(30));
+    tree.handlers.get("dock/k:\u0000overflow")?.onSize?.(size(30));
     tree.handlers.get("dock")?.onSize?.({ width: 80, height: 20, borderBox: { width: 90, height: 30 } });
     tree = view();
     expect(shown(tree)).toEqual(["a", "\u0000overflow"]);

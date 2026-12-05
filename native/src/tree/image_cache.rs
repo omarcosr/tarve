@@ -163,9 +163,11 @@ impl ImageCache {
 
 impl Tree {
     pub(super) fn prune_images(&mut self) {
+        // Every image node is in `image_ids` (some there may be gone or changed kind).
         let used: HashSet<String> = self
-            .entries
-            .values()
+            .image_ids
+            .iter()
+            .filter_map(|id| self.entries.get(id))
             .filter(|entry| entry.node.kind == "image")
             .filter_map(|entry| image_cache_key(&entry.node).map(str::to_string))
             .collect();
@@ -277,12 +279,12 @@ impl Tree {
             let deferred = self.images.deferred(key);
             let loaded = if deferred || kept.is_some() {
                 let side = self.images.decoded_side(key).unwrap_or(u32::MAX);
-                let source = match (kept, node.image.as_deref()) {
+                let source = match (kept, node.extra().image.as_deref()) {
                     (Some(bytes), _) => bytes.map(LocalSource::Bytes),
                     (None, Some(ImageSource::Encoded { .. })) => {
                         self.encoded_source(key, &node.id).map(LocalSource::Bytes)
                     }
-                    (None, _) => Some(LocalSource::Path(node.src.clone())),
+                    (None, _) => Some(LocalSource::Path(node.extra().src.clone())),
                 };
                 source
                     .ok_or_else(String::new)

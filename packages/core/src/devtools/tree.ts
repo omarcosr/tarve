@@ -27,7 +27,7 @@ export interface TreeRow {
 
 export interface Rect { x: number; y: number; width: number; height: number }
 
-/** Ids the reconciler made up from the tree path (`root/children/0`), not given by the app. */
+/** Ids the reconciler made up from the tree path (`root/0/2`), not given by the app. */
 export const isGeneratedId = (id: string): boolean => id === "root" || id.includes("/");
 
 /**

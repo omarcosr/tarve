@@ -8,20 +8,17 @@ impl Tree {
         if !own.eq_ignore_ascii_case("currentColor") {
             return own.to_string();
         }
-        let mut current = self
-            .entries
-            .get(id)
-            .and_then(|entry| entry.parent.as_deref());
+        let mut current = self.entries.get(id).and_then(|entry| entry.parent);
         while let Some(key) = current {
             let Some(entry) = self.entries.get(key) else {
                 break;
             };
-            let state = self.visual_state_for(key, &entry.node);
+            let state = self.visual_state_for(&entry.node.id, &entry.node);
             let value = visual_string(&entry.node, "foreground", "", state);
             if !value.is_empty() && !value.eq_ignore_ascii_case("currentColor") {
                 return value.to_string();
             }
-            current = entry.parent.as_deref();
+            current = entry.parent;
         }
         "#18181b".to_string()
     }
@@ -38,19 +35,13 @@ impl Tree {
     /// Whether `id`'s parent chain leaves it muted (a portal hit-tested on its own).
     pub(super) fn pointer_muted_above(&self, id: &str) -> bool {
         let mut chain = Vec::new();
-        let mut current = self
-            .entries
-            .get(id)
-            .and_then(|entry| entry.parent.as_deref());
+        let mut current = self.entries.get(id).and_then(|entry| entry.parent);
         while let Some(key) = current {
             chain.push(key);
-            current = self
-                .entries
-                .get(key)
-                .and_then(|entry| entry.parent.as_deref());
+            current = self.entries.get(key).and_then(|entry| entry.parent);
         }
-        chain.iter().rev().fold(false, |muted, key| {
-            Self::pointer_muted(&self.entries[*key].node, muted)
+        chain.iter().rev().fold(false, |muted, &key| {
+            Self::pointer_muted(&self.entries[key].node, muted)
         })
     }
 }

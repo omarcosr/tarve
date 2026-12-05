@@ -49,7 +49,7 @@ pub(super) fn slider_geometry(
     rect: BoxRect,
     state: VisualState,
 ) -> Option<SliderGeometry> {
-    let control = node.control.as_ref()?;
+    let control = node.extra().control.as_ref()?;
     Some(SliderGeometry::new(
         rect,
         control.orientation == "vertical",

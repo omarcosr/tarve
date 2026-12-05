@@ -17,16 +17,19 @@ export interface MemoEntry {
   font: Record<string, unknown>;
   form: FormContext | undefined;
   result: NativeNode[];
-  /** The ids it claimed, when they are not just its nodes' ids in order (`entryIds`). */
+  /** The ids it claimed, when they are not just its nodes' ids in order. */
   ids: string[] | undefined;
   /** Its nodes; each is registered under its own id. */
   nodes: NativeNode[];
   handlers: [string, Handlers][];
   media: [string, MediaRequest][];
   bindings: [string, NodeBinding[]][];
-  /** Memoized components inside this one, kept alive when it is reused. */
-  nested: string[];
-  idSet?: Set<string>;
+  /** Memo entries inside this one, kept alive when it is reused. */
+  nested: MemoEntry[];
+  /** The compile that last kept it (`nextMemoEpoch`): one that did not is dropped at the end of the next. */
+  seen: number;
+  /** The compile that made it: shared objects changed in place since then make it stale (memo.ts `CompareContext`). */
+  compiled: number;
   /** The breakpoint, orientation and environment the subtree was styled for, when it read them (currentBreakpoint). */
   breakpoint?: string;
   /** "index/count" of the list position a template's element was styled for (first/last/odd/even). */
@@ -68,10 +71,47 @@ export function patchNode(node: NativeNode, replaced: Replaced): NativeNode {
   else { replaced.ids.push(node.id); replaced.nodes.push(copy); }
   return copy;
 }
+/**
+ * An entry's handler table with each old handler function replaced by the new one in its place
+ * (`CompareContext.old`/`next`); undefined when an old function stands for two new ones, or when
+ * it fills fewer handler slots than the props it was passed in: a wrapper holds it in the other
+ * places, and the item compiles again.
+ */
+export function remapHandlers(entries: [string, Handlers][], old: Function[], next: Function[]): [string, Handlers][] | undefined {
+  for (let index = 0; index < old.length; index++) {
+    for (let other = 0; other < index; other++) if (old[other] === old[index] && next[other] !== next[index]) return undefined;
+  }
+  const slots = new Array<number>(old.length).fill(0);
+  const out: [string, Handlers][] = new Array(entries.length);
+  for (let index = 0; index < entries.length; index++) {
+    const [id, handlers] = entries[index]!;
+    let copy: Record<string, unknown> | undefined;
+    for (const name in handlers) {
+      const at = old.indexOf((handlers as Record<string, unknown>)[name] as Function);
+      if (at < 0) continue;
+      (copy ??= { ...handlers })[name] = next[at];
+      slots[at]!++;
+    }
+    out[index] = copy ? [id, copy as Handlers] : entries[index]!;
+  }
+  for (let index = 0; index < old.length; index++) {
+    const first = old.indexOf(old[index]!);
+    if (first !== index) continue;
+    let passed = 0;
+    for (let same = index; same < old.length; same++) if (old[same] === old[index]) passed++;
+    if (slots[index]! < passed) return undefined;
+  }
+  return out;
+}
 /** What autoMemoItem found when only some slots' texts changed: the new owners and children by slot. */
 export interface TextPatch { owners: (VNode | undefined)[]; children: unknown[] }
 
 export const memoStores = new WeakMap<object, Map<string, MemoEntry>>();
+let memoEpoch = 0;
+/** A number no earlier compile used: what a compile marks the memo entries it keeps with. */
+export function nextMemoEpoch(): number {
+  return ++memoEpoch;
+}
 export const unstoredItems = new WeakMap<object, Set<string>>();
 export const EMPTY_ENTRIES: readonly [string, unknown][] = Object.freeze([]) as readonly [string, unknown][];
 /** A leaf's children: shared and frozen (nothing writes a compiled node's children in place). */
@@ -84,9 +124,11 @@ export const finalStyleCache = new WeakMap<object, WeakMap<object, Map<string, F
  * Automatic memo for list items: an item made only of native kinds and pure components
  * (View, Row, Column, Text…) is compiled from its VNode alone, so an item equal to last
  * render's (`sameVNode`) reuses its compiled nodes, as `memo` would. A grid where one cell
- * of thousands changes compiles and diffs one cell.
+ * of thousands changes compiles and diffs one cell. A keyed item of the app's own component
+ * (which may read state) is rendered first and its output is the item compared: a sorted or
+ * filtered list of such rows moves them instead of compiling them again.
  */
-export const AUTO_MEMO: MemoInfo<{ vnode: VNode; same: boolean; owners?: (VNode | undefined)[]; patch?: TextPatch }> = {
+export const AUTO_MEMO: MemoInfo<{ vnode: VNode; same: boolean; owners?: (VNode | undefined)[]; patch?: TextPatch; handlers?: [string, Handlers][] }> = {
   render: props => props.vnode,
   // Compared once, before visitMemo (which counts on it).
   equal: (_previous, next) => next.same,
@@ -98,13 +140,14 @@ export const PURE_INTRINSICS = new Set(["view", "row", "column", "text", "image"
 /** A media picture: its `<video>`/`<audio>` element registers the media around it, which a reused item would replace with its old request. */
 export const MEDIA_KINDS = new Set(["video", "audio", "surface"]);
 export const pureElement = (vnode: VNode): boolean => !MEDIA_KINDS.has(vnode.type as string) && (_isNativeVNode(vnode) || PURE_INTRINSICS.has(vnode.type as string));
-/** Per render scope: how the last renders' automatic memos fared, to stop trying when most miss. */
-export interface AutoMemoState { tries: number; misses: number; off: number }
-export const autoMemoStates = new WeakMap<object, AutoMemoState>();
+/**
+ * Per list (its path) of a render scope: how its automatic memos fared, to stop trying in that
+ * list when most of its items miss. `epoch`: the compile that last rendered the list.
+ */
+export interface AutoMemoState { tries: number; misses: number; off: number; on: boolean; epoch: number }
+export const autoMemoStates = new WeakMap<object, Map<string, AutoMemoState>>();
 /** Renders to skip after one where most items changed (an animation of every item), before trying again. */
 export const AUTO_MEMO_BACKOFF = 16;
-/** Children inside a memoized item get memo entries of their own only when there are more than this. */
-export const NESTED_AUTO_MEMO_MIN = 4;
 
 /** Devtools (devtools/trace.ts): wraps each function component's compile while the inspector traces a render. */
 export type ComponentTrace = (type: Component, props: Record<string, any>, path: string, compile: () => NativeNode[]) => NativeNode[];
@@ -120,18 +163,16 @@ export function setComponentTrace(trace: ComponentTrace | undefined): ComponentT
  * Forgets every memoized subtree containing `id`, so the next render compiles it
  * again. Called when a handler of that node runs: handlers update the state a
  * component reads (VirtualList's measured height, a row's own module state),
- * which its props alone do not show.
+ * which its props alone do not show. An entry lists the handlers of every node in
+ * it, so only those lists are searched (most entries have none).
  */
-/** The ids a memo entry claimed: its own list, or its nodes' ids (most entries). */
-export function entryIds(entry: MemoEntry): string[] {
-  return entry.ids ?? entry.nodes.map(node => node.id);
-}
-
 export function invalidateMemos(renderScope: object, id: string): void {
   const store = memoStores.get(renderScope);
   if (!store) return;
   for (const [path, entry] of store) {
-    entry.idSet ??= new Set(entryIds(entry));
-    if (entry.idSet.has(id)) store.delete(path);
+    const handlers = entry.handlers;
+    for (let index = 0; index < handlers.length; index++) {
+      if (handlers[index]![0] === id) { store.delete(path); break; }
+    }
   }
 }

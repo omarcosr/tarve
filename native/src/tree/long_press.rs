@@ -16,13 +16,13 @@ pub(super) struct LongPress {
 impl Tree {
     /// The node a press on `id` long-presses: `id` or its nearest ancestor with `long_press`.
     fn long_press_target(&self, id: &str) -> Option<String> {
-        let mut current = Some(id.to_string());
+        let mut current = self.entries.key(id);
         while let Some(node) = current {
-            let entry = self.entries.get(&node)?;
+            let entry = self.entries.get(node)?;
             if entry.node.long_press && !entry.node.disabled {
-                return Some(node);
+                return Some(entry.node.id.clone());
             }
-            current = entry.parent.clone();
+            current = entry.parent;
         }
         None
     }

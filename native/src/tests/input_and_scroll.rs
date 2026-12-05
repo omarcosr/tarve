@@ -216,7 +216,7 @@ pub(super) fn pointer_drag_cancels_on_escape_and_skips_disabled_targets() {
 pub(super) fn pointer_delegate_sends_presses_on_a_group_to_its_field_and_shares_its_focus() {
     let icon = node("icon", "view", json!({"width":16,"height":16}), vec![]);
     let mut field = node("field", "input", json!({"flex":1,"height":30}), vec![]);
-    field.value = Some("abc".into());
+    field.extra_mut().value = Some("abc".into());
     let kbd = node("kbd", "view", json!({"width":20,"height":20}), vec![]);
     let group = node(
         "group",
@@ -436,7 +436,7 @@ pub(super) fn font_variant_numeric_switches_digit_widths() {
         n.text = text.into();
         let mut tree = Tree::new(node("root", "window", json!({}), vec![n]));
         tree.compute(800.0, 200.0).unwrap();
-        tree.text.measure("t", None).0
+        tree.text.measure(tree.key_of("t"), None).0
     };
     assert!(
         (width("1111", "tabular-nums") - width("0000", "tabular-nums")).abs() < 0.01,
@@ -573,7 +573,7 @@ pub(super) fn a_text_area_draws_tabs_as_wide_spaces_and_pasted_crlf_as_one_break
     tree.key("End");
     tree.type_text("\tb\r\nc\rd");
     assert_eq!(
-        tree.entries["editor"].node.value.as_deref(),
+        tree.entries["editor"].node.extra().value.as_deref(),
         Some("a\tb\nc\nd"),
         "tabs kept, \r\n and \r are one \n"
     );
@@ -773,7 +773,10 @@ pub(super) fn a_read_only_text_area_keeps_its_value() {
     assert!(tree.type_text("x").is_empty(), "typing is dropped");
     assert!(tree.key("Backspace").is_empty(), "so is deleting");
     assert!(tree.key("Enter").is_empty(), "and a new line");
-    assert_eq!(tree.entries["editor"].node.value.as_deref(), Some("hello"));
+    assert_eq!(
+        tree.entries["editor"].node.extra().value.as_deref(),
+        Some("hello")
+    );
     assert!(
         !crate::runtime::ime_allowed_for_node(Some(&tree.entries["editor"].node)),
         "no IME composition"
@@ -786,20 +789,26 @@ pub(super) fn max_length_cuts_a_paste_to_fit_and_drops_typing_past_it() {
     tree.key("End");
     tree.type_text("çdefgh");
     assert_eq!(
-        tree.entries["editor"].node.value.as_deref(),
+        tree.entries["editor"].node.extra().value.as_deref(),
         Some("abçde"),
         "cut to five characters"
     );
     assert!(tree.type_text("z").is_empty(), "full: typing is dropped");
     tree.key("Backspace");
     tree.type_text("z");
-    assert_eq!(tree.entries["editor"].node.value.as_deref(), Some("abçdz"));
+    assert_eq!(
+        tree.entries["editor"].node.extra().value.as_deref(),
+        Some("abçdz")
+    );
     // A longer value from the app is kept and can still shrink.
     let mut long = editor(json!({"maxLength": 3}), "abcdef");
     long.key("End");
     assert!(long.type_text("x").is_empty());
     long.key("Backspace");
-    assert_eq!(long.entries["editor"].node.value.as_deref(), Some("abcde"));
+    assert_eq!(
+        long.entries["editor"].node.extra().value.as_deref(),
+        Some("abcde")
+    );
 }
 
 #[test]
@@ -911,8 +920,8 @@ pub(super) fn a_chunked_text_area_lays_out_like_one_layout() {
     let width = Some(chunked.entries["log"].rect.width() as f32);
     for w in [width, None] {
         assert_eq!(
-            chunked.text.measure("log", w),
-            whole.text.measure("log", w),
+            chunked.text.measure(chunked.key_of("log"), w),
+            whole.text.measure(whole.key_of("log"), w),
             "size at {w:?}"
         );
     }
@@ -953,24 +962,34 @@ pub(super) fn a_chunked_text_area_lays_out_like_one_layout() {
             .rev()
             .find(|i| value.is_char_boundary(*i))
             .unwrap();
-        let a = chunked.text.caret_rect("log", index, width).unwrap();
-        let b = whole.text.caret_rect("log", index, width).unwrap();
+        let a = chunked
+            .text
+            .caret_rect(chunked.key_of("log"), index, width)
+            .unwrap();
+        let b = whole
+            .text
+            .caret_rect(whole.key_of("log"), index, width)
+            .unwrap();
         assert!(
             close(a.x0, b.x0) && close(a.y0, b.y0) && close(a.y1, b.y1),
             "caret {index}: {a:?} vs {b:?}"
         );
         let (x, y) = (a.x0 as f32 + 0.5, (a.y0 + a.y1) as f32 / 2.0);
         assert_eq!(
-            chunked.text.index_at("log", x, y, width),
-            whole.text.index_at("log", x, y, width),
+            chunked.text.index_at(chunked.key_of("log"), x, y, width),
+            whole.text.index_at(whole.key_of("log"), x, y, width),
             "hit at {index}"
         );
     }
     // Past 65,536 bytes one layout's offsets wrap around: compare the lines above that.
-    let limit = chunked.text.caret_rect("log", 50_000, width).unwrap().y0;
+    let limit = chunked
+        .text
+        .caret_rect(chunked.key_of("log"), 50_000, width)
+        .unwrap()
+        .y0;
     let lines = |tree: &mut Tree| -> Vec<(std::ops::Range<usize>, i64)> {
         tree.text
-            .accessibility_lines("log", &value, width)
+            .accessibility_lines(tree.key_of("log"), &value, width)
             .into_iter()
             .filter(|line| line.byte_range.end < 50_000 && line.y0 < limit)
             .map(|line| (line.byte_range, (line.y0 * 100.0).round() as i64))
@@ -1012,24 +1031,33 @@ pub(super) fn appending_to_a_chunked_text_area_shapes_only_its_end() {
             .rev()
             .find(|i| value.is_char_boundary(*i))
             .unwrap();
-        let a = tree.text.caret_rect("log", index, width).unwrap();
-        let b = whole.text.caret_rect("log", index, width).unwrap();
+        let a = tree
+            .text
+            .caret_rect(tree.key_of("log"), index, width)
+            .unwrap();
+        let b = whole
+            .text
+            .caret_rect(whole.key_of("log"), index, width)
+            .unwrap();
         assert!(
             (a.y0 - b.y0).abs() < 0.01 && (a.x0 - b.x0).abs() < 0.01,
             "caret {index}: {a:?} vs {b:?}"
         );
     }
-    let height = tree.text.measure("log", width).1 as f64;
-    let end = tree.text.caret_rect("log", value.len(), width).unwrap();
+    let height = tree.text.measure(tree.key_of("log"), width).1 as f64;
+    let end = tree
+        .text
+        .caret_rect(tree.key_of("log"), value.len(), width)
+        .unwrap();
     assert!(
         (end.y1 - height).abs() < 1.0,
         "the caret at the end is on the last line: {end:?}, {height}"
     );
-    assert!(tree.text.chunk_count("log") > 1, "chunked");
+    assert!(tree.text.chunk_count(tree.key_of("log")) > 1, "chunked");
     assert!(
-        tree.text.chunk_count("log") < value.len() / 1024,
+        tree.text.chunk_count(tree.key_of("log")) < value.len() / 1024,
         "one-line appends merge into chunks: {}",
-        tree.text.chunk_count("log")
+        tree.text.chunk_count(tree.key_of("log"))
     );
 }
 
@@ -1149,12 +1177,15 @@ fn long_leaf(leaf: serde_json::Value, chunked: bool) -> Tree {
 fn same_geometry(leaf: serde_json::Value, value: &str, width: Option<f32>) {
     let mut chunked = long_leaf(leaf.clone(), true);
     let mut whole = long_leaf(leaf, false);
-    assert!(chunked.text.chunk_count("leaf") > 1, "chunked");
-    assert_eq!(whole.text.chunk_count("leaf"), 0);
+    assert!(
+        chunked.text.chunk_count(chunked.key_of("leaf")) > 1,
+        "chunked"
+    );
+    assert_eq!(whole.text.chunk_count(whole.key_of("leaf")), 0);
     for w in [width, None] {
         assert_eq!(
-            chunked.text.measure("leaf", w),
-            whole.text.measure("leaf", w),
+            chunked.text.measure(chunked.key_of("leaf"), w),
+            whole.text.measure(whole.key_of("leaf"), w),
             "size at {w:?}"
         );
     }
@@ -1171,16 +1202,22 @@ fn same_geometry(leaf: serde_json::Value, value: &str, width: Option<f32>) {
             .rev()
             .find(|i| value.is_char_boundary(*i))
             .unwrap();
-        let a = chunked.text.caret_rect("leaf", index, width).unwrap();
-        let b = whole.text.caret_rect("leaf", index, width).unwrap();
+        let a = chunked
+            .text
+            .caret_rect(chunked.key_of("leaf"), index, width)
+            .unwrap();
+        let b = whole
+            .text
+            .caret_rect(whole.key_of("leaf"), index, width)
+            .unwrap();
         assert!(
             close(a.x0, b.x0) && close(a.y0, b.y0) && close(a.y1, b.y1),
             "caret {index}: {a:?} vs {b:?}"
         );
         let (x, y) = (a.x0 as f32 + 0.5, (a.y0 + a.y1) as f32 / 2.0);
         assert_eq!(
-            chunked.text.index_at("leaf", x, y, width),
-            whole.text.index_at("leaf", x, y, width),
+            chunked.text.index_at(chunked.key_of("leaf"), x, y, width),
+            whole.text.index_at(whole.key_of("leaf"), x, y, width),
             "hit at {index}"
         );
         let end = (index + 30).min(value.len());
@@ -1188,8 +1225,12 @@ fn same_geometry(leaf: serde_json::Value, value: &str, width: Option<f32>) {
             .rev()
             .find(|i| value.is_char_boundary(*i))
             .unwrap();
-        let ra = chunked.text.range_rects("leaf", index, end, width);
-        let rb = whole.text.range_rects("leaf", index, end, width);
+        let ra = chunked
+            .text
+            .range_rects(chunked.key_of("leaf"), index, end, width);
+        let rb = whole
+            .text
+            .range_rects(whole.key_of("leaf"), index, end, width);
         let rows = |rects: &[parley::BoundingBox]| -> Vec<(i64, i64)> {
             rects
                 .iter()
@@ -1224,7 +1265,7 @@ pub(super) fn a_chunked_code_block_lays_out_like_one_layout() {
         true,
     );
     assert_eq!(
-        tree.text.code_gutter_layouts["leaf"].len(),
+        tree.text.code_gutter_layouts[&tree.key_of("leaf")].len(),
         value.split('\n').count()
     );
     // Growing reuses the numbers and the chunks before the end.
@@ -1241,7 +1282,7 @@ pub(super) fn a_chunked_code_block_lays_out_like_one_layout() {
     );
     assert_eq!(tree.entries["leaf"].rect, whole.entries["leaf"].rect);
     assert_eq!(
-        tree.text.code_gutter_layouts["leaf"].len(),
+        tree.text.code_gutter_layouts[&tree.key_of("leaf")].len(),
         grown.split('\n').count()
     );
 }

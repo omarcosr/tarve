@@ -314,9 +314,530 @@ impl<'de> Deserialize<'de> for NodeStyle {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+/// Closed sets of names a node field takes: one byte each instead of a `String`. A name
+/// outside the set reads as `Unknown`, and the node keeps it (`NodeExtra::unknown`) for
+/// validation to report and serialization to give back.
+macro_rules! name_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident = $text:literal),* $(,)? } default $default:ident = $default_text:literal) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($variant,)*
+            #[default]
+            $default,
+            Unknown,
+        }
+
+        impl $name {
+            pub fn parse(name: &str) -> Self {
+                match name {
+                    $($text => Self::$variant,)*
+                    $default_text => Self::$default,
+                    _ => Self::Unknown,
+                }
+            }
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)*
+                    Self::$default => $default_text,
+                    Self::Unknown => "",
+                }
+            }
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = str;
+            fn deref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl PartialEq<str> for $name {
+            fn eq(&self, other: &str) -> bool {
+                self.as_str() == other && *self != Self::Unknown
+            }
+        }
+
+        impl PartialEq<&str> for $name {
+            fn eq(&self, other: &&str) -> bool {
+                *self == **other
+            }
+        }
+
+        impl PartialEq<String> for $name {
+            fn eq(&self, other: &String) -> bool {
+                *self == **other
+            }
+        }
+
+        impl PartialEq<$name> for &str {
+            fn eq(&self, other: &$name) -> bool {
+                *other == **self
+            }
+        }
+
+        impl PartialEq<$name> for String {
+            fn eq(&self, other: &$name) -> bool {
+                *other == **self
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(name: &str) -> Self {
+                Self::parse(name)
+            }
+        }
+    };
+}
+
+name_enum! {
+    /// A node's `kind`.
+    NodeKind {
+        Window = "window",
+        Titlebar = "titlebar",
+        Row = "row",
+        Column = "column",
+        Text = "text",
+        Markdown = "markdown",
+        Code = "code",
+        Diff = "diff",
+        Button = "button",
+        Image = "image",
+        Scroll = "scroll",
+        Input = "input",
+        Textarea = "textarea",
+        Pressable = "pressable",
+        Svg = "svg",
+        Slider = "slider",
+        Splitter = "splitter",
+        Video = "video",
+        Surface = "surface",
+    } default View = "view"
+}
+
+name_enum! {
+    /// An input's `inputType`.
+    InputType {
+        Password = "password",
+        Email = "email",
+        Number = "number",
+        Search = "search",
+        Tel = "tel",
+        Url = "url",
+    } default Text = "text"
+}
+
+name_enum! {
+    /// A scroll area's `scrollOrientation`.
+    ScrollOrientation {
+        Horizontal = "horizontal",
+        Both = "both",
+    } default Vertical = "vertical"
+}
+
+/// The fields few nodes set, boxed apart from the node (`Node::extra`): code, diffs, images,
+/// inputs, controls and lists hold one, a plain box or text none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeExtra {
+    pub source: String,
+    pub language: String,
+    pub path: String,
+    pub show_line_numbers: bool,
+    pub syntax_theme: Value,
+    pub word_diff: bool,
+    pub collapsed_paths: Vec<String>,
+    pub max_lines: Option<usize>,
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+    pub highlight: Option<Box<TextHighlight>>,
+    /// Inline styled ranges of a text node (`<strong>`, `<a>`, … inside a
+    /// paragraph): `[{ start, end, style, id? }]`, byte offsets into `text`.
+    pub runs: Value,
+    pub src: String,
+    pub image: Option<Box<ImageSource>>,
+    pub fit: String,
+    pub svg: String,
+    pub value: Option<String>,
+    pub placeholder: String,
+    /// The most characters (Unicode scalar values) the user can bring an `input`/`textarea`
+    /// to (HTML `maxlength`): typing past it is dropped and a paste is cut to fit. A longer
+    /// `value` set by the app is kept and can only shrink.
+    pub max_length: Option<usize>,
+    pub scroll_speed: f64,
+    pub virtual_list: Option<Box<VirtualListLayout>>,
+    pub control: Option<Box<Control>>,
+    pub labelled_by: Vec<String>,
+    pub roving_group: String,
+    pub window_action: String,
+    pub motion_from: Value,
+    /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
+    pub unknown: [Option<Box<str>>; 3],
+}
+
+static NO_EXTRA: NodeExtra = NodeExtra {
+    source: String::new(),
+    language: String::new(),
+    path: String::new(),
+    show_line_numbers: false,
+    syntax_theme: Value::Null,
+    word_diff: true,
+    collapsed_paths: Vec::new(),
+    max_lines: None,
+    old_text: None,
+    new_text: None,
+    highlight: None,
+    runs: Value::Null,
+    src: String::new(),
+    image: None,
+    fit: String::new(),
+    svg: String::new(),
+    value: None,
+    placeholder: String::new(),
+    max_length: None,
+    scroll_speed: 1.0,
+    virtual_list: None,
+    control: None,
+    labelled_by: Vec::new(),
+    roving_group: String::new(),
+    window_action: String::new(),
+    motion_from: Value::Null,
+    unknown: [None, None, None],
+};
+
+impl Default for NodeExtra {
+    fn default() -> Self {
+        NO_EXTRA.clone()
+    }
+}
+
+/// A node's `NodeExtra`, absent while every field holds its default: equal to a boxed default.
+#[derive(Clone, Debug, Default)]
+pub struct Extra(Option<Box<NodeExtra>>);
+
+impl PartialEq for Extra {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (a, b) => a.as_deref().unwrap_or(&NO_EXTRA) == b.as_deref().unwrap_or(&NO_EXTRA),
+        }
+    }
+}
+
+/// A node's handle in its tree, which keys the native maps instead of its id: given when the
+/// tree takes the node, kept while it stays and never given to another node meanwhile. 0 is
+/// none (a node no tree holds); the top bit marks an input's IME composition (`ime`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeKey(pub(crate) u32);
+
+impl NodeKey {
+    const IME: u32 = 1 << 31;
+    /// The highest handle a tree gives, below the IME bit.
+    pub(crate) const MAX: u32 = Self::IME - 1;
+
+    /// The layout of this input's text with its IME composition in it.
+    pub(crate) fn ime(self) -> Self {
+        Self(self.0 | Self::IME)
+    }
+
+    /// The node an IME layout key is of (itself for a node's key).
+    pub(crate) fn node(self) -> Self {
+        Self(self.0 & !Self::IME)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Node {
+    pub id: String,
+    /// Its handle in the tree holding it (none outside one): no part of what the node is.
+    pub key: NodeKey,
+    pub kind: NodeKind,
+    pub input_type: InputType,
+    pub scroll_orientation: ScrollOrientation,
+    pub style: NodeStyle,
+    pub children: Vec<Node>,
+    pub text: String,
+    pub rich: Option<Arc<crate::rich::RichContent>>,
+    pub extra: Extra,
+    /// `<surface>`: a native view the producer draws into (X11 child window) instead of frames.
+    pub native: bool,
+    pub disabled: bool,
+    pub submit_on_enter: bool,
+    /// An `input`/`textarea` the user can focus, select, copy and scroll but not edit
+    /// (HTML `readonly`); the app can still change its `value`.
+    pub read_only: bool,
+    /// A scroll area that keeps its end in view while the content grows, as long as it was
+    /// at the end (a chat, a log). Scrolling away stops it; scrolling back resumes it.
+    pub follow_tail: bool,
+    pub modal: bool,
+    pub portal: bool,
+    pub dismiss_on_outside: bool,
+    pub close_intercept: bool,
+    pub focusable: bool,
+    pub drag_region: bool,
+    pub draggable: bool,
+    pub drop_target: bool,
+    /// Takes files dragged in from the system (Explorer, Finder, a file manager).
+    pub file_drop_target: bool,
+    /// Emit a `size` event with the inner (padding box minus padding) size whenever it changes.
+    pub report_size: bool,
+    /// Emit a `longPress` event when a press on this node (or a descendant) is held still for
+    /// `LONG_PRESS`; the release that ends it sends no `click`.
+    pub long_press: bool,
+    /// Emit `pinch` events for two-finger pinches (touch screens, trackpads) over this node.
+    pub pinch: bool,
+    /// Emit `pointerMove` events with the pointer's position inside this node
+    /// while it is over the node or anything in it.
+    pub report_pointer: bool,
+    /// A press on it, or on anything inside it that cannot take focus, leaves keyboard focus
+    /// where it is (DOM `preventDefault()` on `mousedown`), as a drag region does.
+    pub keep_focus: bool,
+    /// A node that is no control (a `<surface>`, a view) takes keyboard focus like one: from a
+    /// press, Tab and `focus`, without click activation on Enter/Space.
+    pub focus_target: bool,
+    /// Emit a `key` event for every key Tarve handles while it has focus (`onKeyDown` on a text
+    /// field or a focus target), after its own handling of the key.
+    pub report_keys: bool,
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            key: _,
+            kind,
+            input_type,
+            scroll_orientation,
+            style,
+            children,
+            text,
+            rich,
+            extra,
+            native,
+            disabled,
+            submit_on_enter,
+            read_only,
+            follow_tail,
+            modal,
+            portal,
+            dismiss_on_outside,
+            close_intercept,
+            focusable,
+            drag_region,
+            draggable,
+            drop_target,
+            file_drop_target,
+            report_size,
+            long_press,
+            pinch,
+            report_pointer,
+            keep_focus,
+            focus_target,
+            report_keys,
+        } = self;
+        *id == other.id
+            && *kind == other.kind
+            && *input_type == other.input_type
+            && *scroll_orientation == other.scroll_orientation
+            && *style == other.style
+            && *text == other.text
+            && *rich == other.rich
+            && *extra == other.extra
+            && [
+                *native,
+                *disabled,
+                *submit_on_enter,
+                *read_only,
+                *follow_tail,
+                *modal,
+                *portal,
+                *dismiss_on_outside,
+                *close_intercept,
+                *focusable,
+                *drag_region,
+                *draggable,
+                *drop_target,
+                *file_drop_target,
+                *report_size,
+                *long_press,
+                *pinch,
+                *report_pointer,
+                *keep_focus,
+                *focus_target,
+                *report_keys,
+            ] == [
+                other.native,
+                other.disabled,
+                other.submit_on_enter,
+                other.read_only,
+                other.follow_tail,
+                other.modal,
+                other.portal,
+                other.dismiss_on_outside,
+                other.close_intercept,
+                other.focusable,
+                other.drag_region,
+                other.draggable,
+                other.drop_target,
+                other.file_drop_target,
+                other.report_size,
+                other.long_press,
+                other.pinch,
+                other.report_pointer,
+                other.keep_focus,
+                other.focus_target,
+                other.report_keys,
+            ]
+            && *children == other.children
+    }
+}
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        NodeJson::deserialize(deserializer).map(Node::from)
+    }
+}
+
+impl Serialize for Node {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        NodeJsonRef::from(self).serialize(serializer)
+    }
+}
+
+impl Node {
+    /// A node with every field at the default its JSON would get when absent.
+    pub fn blank(id: String, kind: &str, style: NodeStyle) -> Self {
+        let mut node = Self {
+            id,
+            key: NodeKey::default(),
+            kind: NodeKind::View,
+            input_type: InputType::Text,
+            scroll_orientation: ScrollOrientation::Vertical,
+            style,
+            children: Vec::new(),
+            text: String::new(),
+            rich: None,
+            extra: Extra(None),
+            native: false,
+            disabled: false,
+            submit_on_enter: false,
+            read_only: false,
+            follow_tail: false,
+            modal: false,
+            portal: false,
+            dismiss_on_outside: false,
+            close_intercept: false,
+            focusable: true,
+            drag_region: false,
+            draggable: false,
+            drop_target: false,
+            file_drop_target: false,
+            report_size: false,
+            long_press: false,
+            pinch: false,
+            report_pointer: false,
+            keep_focus: false,
+            focus_target: false,
+            report_keys: false,
+        };
+        node.set_kind(kind);
+        node
+    }
+
+    /// The fields few nodes set (their defaults when it sets none).
+    #[inline]
+    pub fn extra(&self) -> &NodeExtra {
+        self.extra.0.as_deref().unwrap_or(&NO_EXTRA)
+    }
+
+    /// The fields few nodes set, for writing: boxed on first use.
+    pub fn extra_mut(&mut self) -> &mut NodeExtra {
+        self.extra.0.get_or_insert_with(Default::default)
+    }
+
+    /// Drops the boxed fields when every one holds its default (set explicitly).
+    pub(crate) fn shrink_extra(&mut self) {
+        if self.extra.0.as_deref() == Some(&NO_EXTRA) {
+            self.extra.0 = None;
+        }
+    }
+
+    fn set_name<T: PartialEq + Copy>(
+        &mut self,
+        slot: usize,
+        value: T,
+        unknown: T,
+        name: &str,
+    ) -> T {
+        if value == unknown {
+            self.extra_mut().unknown[slot] = Some(name.into());
+        } else if let Some(extra) = &mut self.extra.0 {
+            extra.unknown[slot] = None;
+            self.shrink_extra();
+        }
+        value
+    }
+
+    /// Whether the node holds a `NodeExtra` box.
+    #[cfg(test)]
+    pub(crate) fn boxes_extra(&self) -> bool {
+        self.extra.0.is_some()
+    }
+
+    pub fn set_kind(&mut self, name: &str) {
+        self.kind = self.set_name(0, NodeKind::parse(name), NodeKind::Unknown, name);
+    }
+
+    pub fn set_input_type(&mut self, name: String) {
+        self.input_type = self.set_name(1, InputType::parse(&name), InputType::Unknown, &name);
+    }
+
+    pub fn set_scroll_orientation(&mut self, name: String) {
+        self.scroll_orientation = self.set_name(
+            2,
+            ScrollOrientation::parse(&name),
+            ScrollOrientation::Unknown,
+            &name,
+        );
+    }
+
+    fn name_of<'a>(&'a self, slot: usize, known: &'static str) -> &'a str {
+        if known.is_empty() {
+            self.extra().unknown[slot].as_deref().unwrap_or("")
+        } else {
+            known
+        }
+    }
+
+    /// `kind` as sent (`Unknown` included).
+    pub fn kind_name(&self) -> &str {
+        self.name_of(0, self.kind.as_str())
+    }
+
+    pub fn input_type_name(&self) -> &str {
+        self.name_of(1, self.input_type.as_str())
+    }
+
+    pub fn scroll_orientation_name(&self) -> &str {
+        self.name_of(2, self.scroll_orientation.as_str())
+    }
+}
+
+/// A node as JSON has it: what `Node` reads from.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeJson {
     pub id: String,
     pub kind: String,
     #[serde(default)]
@@ -345,10 +866,6 @@ pub struct Node {
     #[serde(default)]
     pub new_text: Option<String>,
     pub highlight: Option<Box<TextHighlight>>,
-    #[serde(skip)]
-    pub rich: Option<Arc<crate::rich::RichContent>>,
-    /// Inline styled ranges of a text node (`<strong>`, `<a>`, … inside a
-    /// paragraph): `[{ start, end, style, id? }]`, byte offsets into `text`.
     #[serde(default)]
     pub runs: Value,
     #[serde(default)]
@@ -356,7 +873,6 @@ pub struct Node {
     pub image: Option<Box<ImageSource>>,
     #[serde(default)]
     pub fit: String,
-    /// `<surface>`: a native view the producer draws into (X11 child window) instead of frames.
     #[serde(default)]
     pub native: bool,
     #[serde(default)]
@@ -370,21 +886,14 @@ pub struct Node {
     pub input_type: String,
     #[serde(default)]
     pub submit_on_enter: bool,
-    /// An `input`/`textarea` the user can focus, select, copy and scroll but not edit
-    /// (HTML `readonly`); the app can still change its `value`.
     #[serde(default)]
     pub read_only: bool,
-    /// The most characters (Unicode scalar values) the user can bring an `input`/`textarea`
-    /// to (HTML `maxlength`): typing past it is dropped and a paste is cut to fit. A longer
-    /// `value` set by the app is kept and can only shrink.
     #[serde(default)]
     pub max_length: Option<usize>,
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed: f64,
     #[serde(default = "default_scroll_orientation")]
     pub scroll_orientation: String,
-    /// A scroll area that keeps its end in view while the content grows, as long as it was
-    /// at the end (a chat, a log). Scrolling away stops it; scrolling back resumes it.
     #[serde(default)]
     pub follow_tail: bool,
     pub virtual_list: Option<Box<VirtualListLayout>>,
@@ -409,37 +918,24 @@ pub struct Node {
     pub draggable: bool,
     #[serde(default)]
     pub drop_target: bool,
-    /// Takes files dragged in from the system (Explorer, Finder, a file manager).
     #[serde(default)]
     pub file_drop_target: bool,
-    /// Emit a `size` event with the inner (padding box minus padding) size whenever it changes.
     #[serde(default)]
     pub report_size: bool,
-    /// Emit a `longPress` event when a press on this node (or a descendant) is held still for
-    /// `LONG_PRESS`; the release that ends it sends no `click`.
     #[serde(default)]
     pub long_press: bool,
-    /// Emit `pinch` events for two-finger pinches (touch screens, trackpads) over this node.
     #[serde(default)]
     pub pinch: bool,
-    /// Emit `pointerMove` events with the pointer's position inside this node
-    /// while it is over the node or anything in it.
     #[serde(default)]
     pub report_pointer: bool,
     #[serde(default)]
     pub window_action: String,
     #[serde(default)]
     pub motion_from: Value,
-    /// A press on it, or on anything inside it that cannot take focus, leaves keyboard focus
-    /// where it is (DOM `preventDefault()` on `mousedown`), as a drag region does.
     #[serde(default)]
     pub keep_focus: bool,
-    /// A node that is no control (a `<surface>`, a view) takes keyboard focus like one: from a
-    /// press, Tab and `focus`, without click activation on Enter/Space.
     #[serde(default)]
     pub focus_target: bool,
-    /// Emit a `key` event for every key Tarve handles while it has focus (`onKeyDown` on a text
-    /// field or a focus target), after its own handling of the key.
     #[serde(default)]
     pub report_keys: bool,
 }
@@ -455,6 +951,206 @@ fn default_scroll_speed() -> f64 {
 }
 fn default_scroll_orientation() -> String {
     "vertical".into()
+}
+
+impl From<NodeJson> for Node {
+    fn from(json: NodeJson) -> Self {
+        let kind = NodeKind::parse(&json.kind);
+        let input_type = InputType::parse(&json.input_type);
+        let scroll_orientation = ScrollOrientation::parse(&json.scroll_orientation);
+        let unknown = |known: bool, name: String| (!known).then(|| name.into_boxed_str());
+        let extra = NodeExtra {
+            source: json.source,
+            language: json.language,
+            path: json.path,
+            show_line_numbers: json.show_line_numbers,
+            syntax_theme: json.syntax_theme,
+            word_diff: json.word_diff,
+            collapsed_paths: json.collapsed_paths,
+            max_lines: json.max_lines,
+            old_text: json.old_text,
+            new_text: json.new_text,
+            highlight: json.highlight,
+            runs: json.runs,
+            src: json.src,
+            image: json.image,
+            fit: json.fit,
+            svg: json.svg,
+            value: json.value,
+            placeholder: json.placeholder,
+            max_length: json.max_length,
+            scroll_speed: json.scroll_speed,
+            virtual_list: json.virtual_list,
+            control: json.control,
+            labelled_by: json.labelled_by,
+            roving_group: json.roving_group,
+            window_action: json.window_action,
+            motion_from: json.motion_from,
+            unknown: [
+                unknown(kind != NodeKind::Unknown, json.kind),
+                unknown(input_type != InputType::Unknown, json.input_type),
+                unknown(
+                    scroll_orientation != ScrollOrientation::Unknown,
+                    json.scroll_orientation,
+                ),
+            ],
+        };
+        Self {
+            id: json.id,
+            key: NodeKey::default(),
+            kind,
+            input_type,
+            scroll_orientation,
+            style: json.style,
+            children: json.children,
+            text: json.text,
+            rich: None,
+            extra: Extra((extra != NO_EXTRA).then(|| Box::new(extra))),
+            native: json.native,
+            disabled: json.disabled,
+            submit_on_enter: json.submit_on_enter,
+            read_only: json.read_only,
+            follow_tail: json.follow_tail,
+            modal: json.modal,
+            portal: json.portal,
+            dismiss_on_outside: json.dismiss_on_outside,
+            close_intercept: json.close_intercept,
+            focusable: json.focusable,
+            drag_region: json.drag_region,
+            draggable: json.draggable,
+            drop_target: json.drop_target,
+            file_drop_target: json.file_drop_target,
+            report_size: json.report_size,
+            long_press: json.long_press,
+            pinch: json.pinch,
+            report_pointer: json.report_pointer,
+            keep_focus: json.keep_focus,
+            focus_target: json.focus_target,
+            report_keys: json.report_keys,
+        }
+    }
+}
+
+/// A node as JSON has it, borrowed: what `Node` writes, children and all, without a copy.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeJsonRef<'a> {
+    id: &'a str,
+    kind: &'a str,
+    style: &'a NodeStyle,
+    children: &'a [Node],
+    text: &'a str,
+    source: &'a str,
+    language: &'a str,
+    path: &'a str,
+    show_line_numbers: bool,
+    syntax_theme: &'a Value,
+    word_diff: bool,
+    collapsed_paths: &'a [String],
+    max_lines: Option<usize>,
+    old_text: &'a Option<String>,
+    new_text: &'a Option<String>,
+    highlight: &'a Option<Box<TextHighlight>>,
+    runs: &'a Value,
+    src: &'a str,
+    image: &'a Option<Box<ImageSource>>,
+    fit: &'a str,
+    native: bool,
+    svg: &'a str,
+    disabled: bool,
+    value: &'a Option<String>,
+    placeholder: &'a str,
+    input_type: &'a str,
+    submit_on_enter: bool,
+    read_only: bool,
+    max_length: Option<usize>,
+    scroll_speed: f64,
+    scroll_orientation: &'a str,
+    follow_tail: bool,
+    virtual_list: &'a Option<Box<VirtualListLayout>>,
+    control: &'a Option<Box<Control>>,
+    modal: bool,
+    portal: bool,
+    dismiss_on_outside: bool,
+    labelled_by: &'a [String],
+    close_intercept: bool,
+    focusable: bool,
+    roving_group: &'a str,
+    drag_region: bool,
+    draggable: bool,
+    drop_target: bool,
+    file_drop_target: bool,
+    report_size: bool,
+    long_press: bool,
+    pinch: bool,
+    report_pointer: bool,
+    window_action: &'a str,
+    motion_from: &'a Value,
+    keep_focus: bool,
+    focus_target: bool,
+    report_keys: bool,
+}
+
+impl<'a> From<&'a Node> for NodeJsonRef<'a> {
+    fn from(node: &'a Node) -> Self {
+        let extra = node.extra();
+        Self {
+            id: &node.id,
+            kind: node.kind_name(),
+            style: &node.style,
+            children: &node.children,
+            text: &node.text,
+            source: &extra.source,
+            language: &extra.language,
+            path: &extra.path,
+            show_line_numbers: extra.show_line_numbers,
+            syntax_theme: &extra.syntax_theme,
+            word_diff: extra.word_diff,
+            collapsed_paths: &extra.collapsed_paths,
+            max_lines: extra.max_lines,
+            old_text: &extra.old_text,
+            new_text: &extra.new_text,
+            highlight: &extra.highlight,
+            runs: &extra.runs,
+            src: &extra.src,
+            image: &extra.image,
+            fit: &extra.fit,
+            native: node.native,
+            svg: &extra.svg,
+            disabled: node.disabled,
+            value: &extra.value,
+            placeholder: &extra.placeholder,
+            input_type: node.input_type_name(),
+            submit_on_enter: node.submit_on_enter,
+            read_only: node.read_only,
+            max_length: extra.max_length,
+            scroll_speed: extra.scroll_speed,
+            scroll_orientation: node.scroll_orientation_name(),
+            follow_tail: node.follow_tail,
+            virtual_list: &extra.virtual_list,
+            control: &extra.control,
+            modal: node.modal,
+            portal: node.portal,
+            dismiss_on_outside: node.dismiss_on_outside,
+            labelled_by: &extra.labelled_by,
+            close_intercept: node.close_intercept,
+            focusable: node.focusable,
+            roving_group: &extra.roving_group,
+            drag_region: node.drag_region,
+            draggable: node.draggable,
+            drop_target: node.drop_target,
+            file_drop_target: node.file_drop_target,
+            report_size: node.report_size,
+            long_press: node.long_press,
+            pinch: node.pinch,
+            report_pointer: node.report_pointer,
+            window_action: &extra.window_action,
+            motion_from: &extra.motion_from,
+            keep_focus: node.keep_focus,
+            focus_target: node.focus_target,
+            report_keys: node.report_keys,
+        }
+    }
 }
 
 impl Node {
@@ -474,16 +1170,18 @@ impl Node {
         self.style[key].as_str().filter(|value| !value.is_empty())
     }
     pub fn is_text(&self) -> bool {
+        use NodeKind::*;
         matches!(
-            self.kind.as_str(),
-            "text" | "markdown" | "code" | "button" | "input" | "textarea"
+            self.kind,
+            Text | Markdown | Code | Button | Input | Textarea
         )
     }
     pub fn interactive(&self) -> bool {
+        use NodeKind::*;
         !self.disabled
             && matches!(
-                self.kind.as_str(),
-                "button" | "input" | "textarea" | "pressable" | "slider" | "splitter"
+                self.kind,
+                Button | Input | Textarea | Pressable | Slider | Splitter
             )
     }
     /// Whether the node itself can hold keyboard focus (ancestors and modals aside).
@@ -491,20 +1189,22 @@ impl Node {
         !self.disabled && (self.focus_target || (self.focusable && self.interactive()))
     }
     pub fn text_value(&self) -> &str {
-        if matches!(self.kind.as_str(), "input" | "textarea") {
-            self.value
+        if matches!(self.kind, NodeKind::Input | NodeKind::Textarea) {
+            let extra = self.extra();
+            extra
+                .value
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&self.placeholder)
+                .unwrap_or(&extra.placeholder)
         } else {
             &self.text
         }
     }
     pub fn display_text(&self) -> String {
-        if self.kind == "input" && self.input_type == "password" {
-            let value = self.value.as_deref().unwrap_or("");
+        if self.kind == NodeKind::Input && self.input_type == InputType::Password {
+            let value = self.extra().value.as_deref().unwrap_or("");
             if value.is_empty() {
-                self.placeholder.clone()
+                self.extra().placeholder.clone()
             } else {
                 "•".repeat(value.graphemes(true).count())
             }
@@ -1124,8 +1824,8 @@ pub fn validate(root: &Node) -> Result<(), String> {
         Ok(())
     }
     fn walk(n: &Node, ids: &mut HashSet<String>, depth: usize) -> Result<(), String> {
-        if depth > 128 || ids.len() > 20_000 {
-            return Err("UI tree exceeds size/depth limit".into());
+        if depth > 128 {
+            return Err("UI tree exceeds depth limit".into());
         }
         if n.id.is_empty() || !ids.insert(n.id.clone()) {
             return Err(format!("Invalid or duplicate id: {}", n.id));
@@ -1154,7 +1854,7 @@ pub fn validate(root: &Node) -> Result<(), String> {
         ]
         .contains(&n.kind.as_str())
         {
-            return Err(format!("Unknown component: {}", n.kind));
+            return Err(format!("Unknown component: {}", n.kind_name()));
         }
         if depth > 0 && n.kind == "window" {
             return Err("Only the root can be a Window".into());
@@ -1173,13 +1873,10 @@ pub fn validate(root: &Node) -> Result<(), String> {
 }
 
 pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
-    if mutations.len() > 40_000 {
-        return Err("Mutation batch exceeds operation limit".into());
-    }
     for mutation in mutations {
         match mutation {
             TreeMutation::Create { node } => {
-                validate_patch(std::slice::from_ref(node.as_ref()))?;
+                validate_patch_node(node)?;
                 if node.kind == "window" {
                     return Err("Structural mutations cannot create a Window".into());
                 }
@@ -1206,14 +1903,14 @@ pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
                 ]
                 .contains(&node.kind.as_str())
                 {
-                    return Err(format!("Unknown component: {}", node.kind));
+                    return Err(format!("Unknown component: {}", node.kind_name()));
                 }
             }
             TreeMutation::Patch { node } => {
-                validate_patch(std::slice::from_ref(node.as_ref()))?;
+                validate_patch_node(node)?;
             }
             TreeMutation::Children { id, children } => {
-                if id.is_empty() || children.len() > 20_000 {
+                if id.is_empty() {
                     return Err("Invalid structural children mutation".into());
                 }
                 let mut seen = HashSet::with_capacity(children.len());
@@ -1234,24 +1931,30 @@ pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
     Ok(())
 }
 pub fn validate_patch(nodes: &[Node]) -> Result<(), String> {
-    if nodes.len() > 20_000 {
-        return Err("Patch exceeds node limit".into());
-    }
     let mut ids = HashSet::new();
     for node in nodes {
-        validate_control(node)?;
-        validate_motion(node)?;
-        validate_position_try(node)?;
-        validate_enum(
-            StyleKey::UserSelect,
-            node.style.get_key(StyleKey::UserSelect),
-            &node.id,
-            None,
-        )?;
-        validate_text_decoration(node)?;
-        if node.id.is_empty() || !ids.insert(&node.id) || !node.children.is_empty() {
+        validate_patch_node(node)?;
+        if !ids.insert(&node.id) {
             return Err("A property patch must have unique IDs and no children".into());
         }
+    }
+    Ok(())
+}
+
+/// One node of a property patch (or a created node): its properties, an ID and no children.
+fn validate_patch_node(node: &Node) -> Result<(), String> {
+    validate_control(node)?;
+    validate_motion(node)?;
+    validate_position_try(node)?;
+    validate_enum(
+        StyleKey::UserSelect,
+        node.style.get_key(StyleKey::UserSelect),
+        &node.id,
+        None,
+    )?;
+    validate_text_decoration(node)?;
+    if node.id.is_empty() || !node.children.is_empty() {
+        return Err("A property patch must have unique IDs and no children".into());
     }
     Ok(())
 }
@@ -1376,12 +2079,14 @@ fn validate_control(node: &Node) -> Result<(), String> {
         // What matters is that the caller supplied exactly one coherent input:
         // a patch, a text pair, or nothing at all — and nothing at all is the
         // legitimate "no changes" state, not an error.
-        let has_patch = !node.source.is_empty();
+        let has_patch = !node.extra().source.is_empty();
         let has_pair = node
+            .extra()
             .new_text
             .as_deref()
             .is_some_and(|text| !text.is_empty())
             || node
+                .extra()
                 .old_text
                 .as_deref()
                 .is_some_and(|text| !text.is_empty());
@@ -1389,18 +2094,18 @@ fn validate_control(node: &Node) -> Result<(), String> {
             return Err("Diff accepts a patch or oldText/newText, not both".into());
         }
     }
-    if node.kind == "scroll" && (!node.scroll_speed.is_finite() || node.scroll_speed <= 0.0) {
+    if node.kind == "scroll"
+        && (!node.extra().scroll_speed.is_finite() || node.extra().scroll_speed <= 0.0)
+    {
         return Err("Scroll speed must be finite and greater than zero".into());
     }
-    if node.kind == "scroll"
-        && !["vertical", "horizontal", "both"].contains(&node.scroll_orientation.as_str())
-    {
+    if node.kind == "scroll" && node.scroll_orientation == ScrollOrientation::Unknown {
         return Err(format!(
             "Unsupported scroll orientation: {}",
-            node.scroll_orientation
+            node.scroll_orientation_name()
         ));
     }
-    if let Some(virtual_list) = &node.virtual_list {
+    if let Some(virtual_list) = &node.extra().virtual_list {
         if node.kind != "scroll"
             || !virtual_list.estimated_item_height.is_finite()
             || virtual_list.estimated_item_height <= 0.0
@@ -1430,13 +2135,11 @@ fn validate_control(node: &Node) -> Result<(), String> {
             return Err("Virtual list rendered keys must be unique".into());
         }
     }
-    if node.kind == "input"
-        && ![
-            "text", "password", "email", "number", "search", "tel", "url",
-        ]
-        .contains(&node.input_type.as_str())
-    {
-        return Err(format!("Unsupported input type: {}", node.input_type));
+    if node.kind == "input" && node.input_type == InputType::Unknown {
+        return Err(format!(
+            "Unsupported input type: {}",
+            node.input_type_name()
+        ));
     }
     let state_styles = STATE_STYLE_KEYS
         .iter()
@@ -1508,6 +2211,7 @@ fn validate_control(node: &Node) -> Result<(), String> {
     }
     if matches!(node.kind.as_str(), "slider" | "splitter") {
         let control = node
+            .extra()
             .control
             .as_ref()
             .ok_or("Range control requires range properties")?;

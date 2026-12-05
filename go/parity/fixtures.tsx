@@ -79,6 +79,12 @@ export const fixtures: Record<string, () => unknown> = {
       <Text>bar</Text>
     </Window>
   ),
+  keys: () => (
+    <Window title="keys" width={800} height={600}>
+      <Column>{["fruits", "fruits/c", "fruits/0", "a#1", "50%", 7].map(key => <Row key={key}><Text>{String(key)}</Text></Row>)}</Column>
+      <Column><Text>single</Text></Column>
+    </Window>
+  ),
   audio: () => (
     <Window title="audio" width={800} height={600}>
       <audio id="player" src="https://example.com/a.mp3" controls muted ariaLabel="Song" style={{ width: 400 }} />

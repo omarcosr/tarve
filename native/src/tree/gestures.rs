@@ -7,15 +7,15 @@ impl Tree {
     /// keeps it for the whole gesture. `scale` is cumulative, 1 at the start.
     pub fn pinch(&mut self, phase: &str, delta: f64) -> Vec<Value> {
         if phase == "start" || self.pinch_target.is_none() {
-            let mut node = self.hit_root(false);
-            while let Some(id) = node.clone() {
-                let entry = &self.entries[&id];
+            let mut node = self.hit_root(false).and_then(|id| self.entries.key(&id));
+            while let Some(id) = node {
+                let entry = &self.entries[id];
                 if entry.node.pinch && !entry.node.disabled {
                     break;
                 }
-                node = entry.parent.clone();
+                node = entry.parent;
             }
-            self.pinch_target = node.map(|id| (id, 1.0));
+            self.pinch_target = node.map(|id| (self.entries.id(id).to_string(), 1.0));
             if phase != "start" && self.pinch_target.is_some() {
                 // Joined mid-gesture (no start seen): report one first.
                 let mut events = self.pinch_event("start");

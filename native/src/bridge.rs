@@ -523,8 +523,8 @@ fn validate_command(command: &Command, routed: bool) -> Result<(), String> {
         Command::Update { root } => protocol::validate(root),
         Command::Patch { nodes } => protocol::validate_patch(nodes),
         Command::SetNodes { nodes } => {
-            if nodes.len() > 20_000 || nodes.iter().any(|node| node.id.is_empty()) {
-                return Err("A node update needs ids, at most 20000".into());
+            if nodes.iter().any(|node| node.id.is_empty()) {
+                return Err("A node update needs ids".into());
             }
             Ok(())
         }
@@ -766,6 +766,9 @@ pub unsafe extern "C" fn tarve_poll_event(ptr: *mut u8, capacity: u32) -> i32 {
             .clone();
         let mut queue = events.queue.lock().map_err(|e| e.to_string())?;
         let Some((_, data)) = queue.front() else {
+            drop(queue);
+            // Idle: the pages of what the window freed for this thread go back now.
+            crate::collect_if_released();
             return Ok(0);
         };
         if data.len() > capacity as usize {

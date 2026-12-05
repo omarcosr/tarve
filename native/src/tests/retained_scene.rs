@@ -286,7 +286,7 @@ fn what_a_moved_card_holds_paints_its_own_changes() {
     pair.frame("what holds the card changed");
     pair.change(|tree| {
         let mut image = node("pic", "image", json!({"width":20,"height":20}), vec![]);
-        image.src = "missing.png".into();
+        image.extra_mut().src = "missing.png".into();
         tree.mutate(vec![
             TreeMutation::Create {
                 node: Box::new(image),
@@ -642,7 +642,7 @@ fn the_scene_cache_holds_no_image_pixels() {
         std::env::temp_dir().join(format!("tarve-retained-scene-{}.png", std::process::id()));
     pixels.save(&path).unwrap();
     let mut picture = node("pic", "image", json!({"width":64,"height":64}), vec![]);
-    picture.src = path.to_string_lossy().into_owned();
+    picture.extra_mut().src = path.to_string_lossy().into_owned();
     let mut tree = Tree::new(stage(vec![picture]));
     let mut seen = false;
     let mut painted = false;

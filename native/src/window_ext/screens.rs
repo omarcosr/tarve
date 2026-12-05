@@ -47,9 +47,19 @@ static SCREENS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// The screens the last `screensChange` reported.
 static LAST_SCREENS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
 
+/// Counts those messages for whoever reads more of a display than `screensChange` reports
+/// (a window's refresh rate: `App::sync_display_rate`).
+static DISPLAY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn screens_maybe_changed() {
     SCREENS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    DISPLAY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Changes as displays may have changed (a mode with another refresh rate, a monitor, DPI).
+pub(crate) fn display_generation() -> u64 {
+    DISPLAY_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A `screensChange` event when the screens differ from the last one reported, once for every

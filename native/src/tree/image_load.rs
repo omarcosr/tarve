@@ -4,7 +4,7 @@ use super::image_decode::{decode_raster_image, encoded_bytes, looks_like_svg, rg
 use super::*;
 
 pub(super) fn load_image_data(node: &Node) -> Result<ImageData, String> {
-    if let Some(source) = node.image.as_deref() {
+    if let Some(source) = node.extra().image.as_deref() {
         return match source {
             ImageSource::Encoded {
                 data, media_type, ..
@@ -35,7 +35,7 @@ pub(super) fn load_image_data(node: &Node) -> Result<ImageData, String> {
             }
         };
     }
-    load_image_path(&node.src)
+    load_image_path(&node.extra().src)
 }
 
 pub(super) fn load_image_path(path: &str) -> Result<ImageData, String> {

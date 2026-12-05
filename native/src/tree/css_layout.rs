@@ -204,7 +204,7 @@ pub(crate) fn css_track_list(text: &str) -> Option<Vec<GridTemplateComponent<Str
 /// Layout styles shared by the nodes they fit (`shared_layout_style`): by the address of the
 /// node's interned style, with that style held so the address stays its own.
 pub(crate) type LayoutStyles =
-    HashMap<(usize, u64), Vec<(Arc<Value>, String, String, std::rc::Rc<Style>)>>;
+    HashMap<(usize, u64), Vec<(Arc<Value>, NodeKind, ScrollOrientation, std::rc::Rc<Style>)>>;
 
 /// The layout style of a node that does not animate (see `build_layout`), shared with every
 /// node of the same style, kind and scroll orientation: a list's rows hold one between them.
@@ -228,8 +228,8 @@ pub(super) fn shared_layout_style(styles: &mut LayoutStyles, entry: &Entry) -> s
     let style = std::rc::Rc::new(layout_style(entry, false));
     bucket.push((
         value.clone(),
-        node.kind.clone(),
-        node.scroll_orientation.clone(),
+        node.kind,
+        node.scroll_orientation,
         style.clone(),
     ));
     style

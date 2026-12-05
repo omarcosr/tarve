@@ -124,7 +124,7 @@ impl TextEngine {
         };
         kind_fits
             && content.len() >= self.chunked_text_area_bytes
-            && node.runs.as_array().is_none_or(Vec::is_empty)
+            && node.extra().runs.as_array().is_none_or(Vec::is_empty)
             && node.style["textShadow"].is_null()
             && (node.kind == "code" || !text_nowrap(node))
             && matches!(
@@ -167,7 +167,7 @@ impl TextEngine {
         };
         let previous = self
             .chunked
-            .remove(&node.id)
+            .remove(&node.key)
             .filter(|old| old.style == style && old.align == align && old.code == code);
         // How far the text and the spans are unchanged from the start.
         let (common, span_common, old_spans) = match &previous {
@@ -285,7 +285,7 @@ impl TextEngine {
             line += chunk.breaks;
         }
         self.chunked.insert(
-            node.id.clone(),
+            node.key,
             ChunkedText {
                 style,
                 align,
@@ -328,12 +328,12 @@ impl TextEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn chunk_count(&self, id: &str) -> usize {
-        self.chunked.get(id).map_or(0, |text| text.chunks.len())
+    pub(crate) fn chunk_count(&self, id: NodeKey) -> usize {
+        self.chunked.get(&id).map_or(0, |text| text.chunks.len())
     }
 
-    pub(super) fn measure_chunks(&mut self, id: &str, width: Option<f32>) -> Option<(f32, f32)> {
-        let text = self.chunked.get_mut(id)?;
+    pub(super) fn measure_chunks(&mut self, id: NodeKey, width: Option<f32>) -> Option<(f32, f32)> {
+        let text = self.chunked.get_mut(&id)?;
         let key = text.key(width);
         let (mut max_width, mut height) = (0.0f32, 0.0f32);
         for chunk in &mut text.chunks {
@@ -366,7 +366,7 @@ impl TextEngine {
         scale: f64,
     ) {
         let gutter_width = self.code_gutter_width(node);
-        let Some(text) = self.chunked.get_mut(&node.id) else {
+        let Some(text) = self.chunked.get_mut(&node.key) else {
             return;
         };
         let key = text.key(Some(area.width));
@@ -398,8 +398,8 @@ impl TextEngine {
         // As `draw` paints one `Code` layout: the numbers on their lines' baselines (only
         // the visible ones), then the source, clipped right of the gutter and scrolled.
         let (origin, width, visible_y) = (area.origin, area.width, area.visible_y);
-        if node.show_line_numbers
-            && let Some(gutters) = self.code_gutter_layouts.get(&node.id)
+        if node.extra().show_line_numbers
+            && let Some(gutters) = self.code_gutter_layouts.get(&node.key)
         {
             let gutter_color = crate::tree::color(node.string("gutterColor", "#8b949e"));
             for chunk in &text.chunks[first..last] {
@@ -458,11 +458,11 @@ impl TextEngine {
 
     pub(super) fn chunk_caret_rect(
         &mut self,
-        id: &str,
+        id: NodeKey,
         index: usize,
         width: Option<f32>,
     ) -> Option<parley::BoundingBox> {
-        let text = self.chunked.get_mut(id)?;
+        let text = self.chunked.get_mut(&id)?;
         let key = text.key(width);
         text.place(key);
         let align = text.align;
@@ -479,12 +479,12 @@ impl TextEngine {
 
     pub(super) fn chunk_range_rects(
         &mut self,
-        id: &str,
+        id: NodeKey,
         start: usize,
         end: usize,
         width: Option<f32>,
     ) -> Vec<parley::BoundingBox> {
-        let Some(text) = self.chunked.get_mut(id) else {
+        let Some(text) = self.chunked.get_mut(&id) else {
             return vec![];
         };
         let key = text.key(width);
@@ -530,12 +530,12 @@ impl TextEngine {
 
     pub(super) fn chunk_index_at(
         &mut self,
-        id: &str,
+        id: NodeKey,
         x: f32,
         y: f32,
         width: Option<f32>,
     ) -> Option<usize> {
-        let text = self.chunked.get_mut(id)?;
+        let text = self.chunked.get_mut(&id)?;
         let key = text.key(width);
         text.place(key);
         let align = text.align;
@@ -548,11 +548,11 @@ impl TextEngine {
 
     pub(super) fn chunk_accessibility_lines(
         &mut self,
-        id: &str,
+        id: NodeKey,
         value: &str,
         width: Option<f32>,
     ) -> Vec<AccessibilityTextLine> {
-        let Some(text) = self.chunked.get_mut(id) else {
+        let Some(text) = self.chunked.get_mut(&id) else {
             return vec![];
         };
         let key = text.key(width);

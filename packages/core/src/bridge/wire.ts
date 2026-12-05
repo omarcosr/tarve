@@ -27,6 +27,8 @@ const SETS_HANDLES = 1, SETS_RESET = 2;
 const MAX_HANDLES = 65536;
 /** Keys of a `setNodes` shape at most. */
 const MAX_SHAPE = 8;
+/** Strings in a frame at most for it to count as small: its strings are cached and its table kept for reuse. */
+const SMALL_FRAME = 1024;
 
 /** Key name to wire id (schema index + 1). */
 const KEY_ID = new Map<string, number>(STYLE_KEYS.map(([name], index) => [name, index + 1]));
@@ -62,6 +64,8 @@ export class WireWriter {
    */
   private recent = new Map<string, Uint8Array>();
   private older = new Map<string, Uint8Array>();
+  /** The frame being finished is small enough for its strings to be cached (`end`). */
+  private caching = true;
   /**
    * Node handles of `setNodes`: native learns an id once (in the frame that first sets it) and
    * reads a number for it from then on (`NodeHandles` in `native/src/protocol/wire.rs`).
@@ -106,8 +110,12 @@ export class WireWriter {
   end(): void {
     this.open = false;
     const body = this.length - HEADER;
+    const count = this.strings.length;
+    // A large frame (a first document, a page of new rows) does not come again: its strings are
+    // not cached, and the cache stays the small frames' that do (an animation's ids).
+    this.caching = count <= SMALL_FRAME;
     for (const text of this.strings) this.text(text);
-    if (this.recent.size > 2 * this.strings.length + 1024) {
+    if (this.recent.size > 2 * count + SMALL_FRAME) {
       this.older = this.recent;
       this.recent = new Map();
     }
@@ -116,7 +124,12 @@ export class WireWriter {
     view.setUint16(4, WIRE_VERSION, true);
     view.setUint16(6, 0, true);
     view.setUint32(8, body, true);
-    view.setUint32(12, this.strings.length, true);
+    view.setUint32(12, count, true);
+    // The table is written: a large one is not kept until the next frame.
+    if (count > SMALL_FRAME) {
+      this.strings = [];
+      this.stringIndex = new Map();
+    }
   }
 
   private resize(size: number): void {
@@ -195,7 +208,7 @@ export class WireWriter {
       if (index < count) at += this.encoder.encodeInto(text.slice(index), bytes.subarray(at)).written;
       bytes[lengthAt] = at - lengthAt - 1;
       this.length = at;
-      this.recent.set(text, bytes.slice(lengthAt, at));
+      if (this.caching) this.recent.set(text, bytes.slice(lengthAt, at));
       return;
     }
     // A five-byte length, padded (LEB128 reads it the same).
@@ -450,7 +463,7 @@ export class WireWriter {
           const value = values[first + index];
           shaped = keys[first + index] === shapeKeys[index] && typeof value === "number" && value - value === 0;
         }
-        // Handle, shaped and fresh bits: handles stay under MAX_HANDLES + 20000, so in 32 bits.
+        // Handle, shaped and fresh bits: handles are forgotten past MAX_HANDLES between updates, so one update's nodes keep them in 32 bits.
         let header = (handle! << 2) | (shaped ? 2 : 0) | (fresh ? 1 : 0);
         if (this.length + 5 > this.bytes.length) this.ensure(5);
         const bytes = this.bytes;

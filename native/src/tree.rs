@@ -1,6 +1,6 @@
 use crate::{
     paint::{GradientGeometry, PaintGradient, PaintTarget, inner_corner_radii},
-    protocol::{ImageSource, Node, TreeMutation},
+    protocol::{ImageSource, Node, NodeKind, ScrollOrientation, TreeMutation},
     rich::{self, DiffRow, DiffRowKind, RichContent},
     text::{
         AccessibilityTextLine, DiffPaintArea, DiffPaintDecorations, TEXT_KEYS, TextEngine,
@@ -29,8 +29,10 @@ use vello::{
 };
 mod boundaries;
 mod css_layout;
+mod entries;
 #[cfg(test)]
 pub(crate) use css_layout::css_track_list;
+pub(crate) use entries::{Entries, EntryKey, NodeKey};
 mod gestures;
 #[cfg(target_os = "windows")]
 mod icon_frame;
@@ -638,10 +640,11 @@ fn reveal_delta(start: f64, end: f64, viewport_start: f64, viewport_end: f64, ma
 }
 
 fn image_cache_key(node: &Node) -> Option<&str> {
-    node.image
+    node.extra()
+        .image
         .as_deref()
         .map(ImageSource::key)
-        .or_else(|| (!node.src.is_empty()).then_some(node.src.as_str()))
+        .or_else(|| (!node.extra().src.is_empty()).then_some(node.extra().src.as_str()))
 }
 
 /// A list easing from one scroll offset to another on the motion clock.
@@ -1218,11 +1221,11 @@ const SIMPLE_PAINT_KEYS: &[&str] = &[
 /// A view, row, column or plain text whose paint is its background and its text alone.
 fn simple_paint(node: &Node) -> bool {
     if !matches!(node.kind.as_str(), "view" | "row" | "column" | "text")
-        || node.control.is_some()
+        || node.extra().control.is_some()
         || node.portal
-        || node.highlight.is_some()
+        || node.extra().highlight.is_some()
         || node.rich.is_some()
-        || !node.runs.is_null()
+        || !node.extra().runs.is_null()
         || node.disabled
     {
         return false;
@@ -1245,8 +1248,8 @@ fn simple_paint(node: &Node) -> bool {
 
 pub struct Entry {
     pub node: SharedNode,
-    pub(crate) children: Vec<String>,
-    pub(crate) parent: Option<String>,
+    pub(crate) children: Vec<NodeKey>,
+    pub(crate) parent: Option<NodeKey>,
     layout_id: Option<NodeId>,
     layout_dirty: bool,
     /// The layout change `layout_dirty` stands for is only `top`, `right`, `bottom` or `left`:
@@ -1254,6 +1257,14 @@ pub struct Entry {
     inset_only: bool,
     structure_dirty: bool,
     measure_dirty: bool,
+    /// It or something it holds changed since `build_layout` last went through it
+    /// (`mark_dirty_paths`): a build skips subtrees without.
+    subtree_dirty: bool,
+    /// Far offscreen at a whole layout: sized and placed, its subtree left as it was until
+    /// `finish_deferred_subtree` (see `defer_offscreen_subtrees`).
+    pub(crate) layout_deferred: bool,
+    /// What the index holds of this node (`NodeFlags::of` its node).
+    flags: NodeFlags,
     pub rect: BoxRect,
     pub(crate) bounds: BoxRect,
     pub scroll_x: f64,
@@ -1274,19 +1285,20 @@ pub struct Entry {
 /// Taffy's measure of a leaf: text, diff, video and image intrinsic sizes.
 fn measure_leaf(
     text: &mut TextEngine,
-    nodes: &HashMap<String, Entry>,
+    nodes: &Entries,
     images: &image_cache::ImageCache,
     videos: &HashMap<String, crate::video::VideoFrame>,
     inputs: taffy::tree::LayoutInput,
-    context: Option<&mut String>,
+    context: Option<&mut NodeKey>,
     style: &Style,
 ) -> taffy::tree::LayoutOutput {
+    let context = context.map(|key| *key);
     let mut output = taffy::compute_leaf_layout(
         inputs,
         style,
         |_, _| 0.0,
         |known, available| {
-            let Some(id) = context.as_deref() else {
+            let Some(id) = context else {
                 return Size::ZERO;
             };
             let node = &nodes[id].node;
@@ -1303,7 +1315,7 @@ fn measure_leaf(
                 };
                 // A text dropped far offscreen (`TextEngine::evict`) answers from its sizes;
                 // a width it was never measured at shapes it again.
-                if text.evicted.contains_key(id) && text.cached_size(id, max_width).is_none() {
+                if text.evicted.contains_key(&id) && text.cached_size(id, max_width).is_none() {
                     text.prepare(node);
                 }
                 let (w, h) = text.measure(id, max_width);
@@ -1345,7 +1357,7 @@ fn measure_leaf(
     // Text reports its first line's baseline, so `align: baseline` lines text up by it
     // rather than by the box's bottom edge (Taffy's fallback for a leaf without one).
     if inputs.run_mode == taffy::RunMode::PerformLayout
-        && let Some(id) = context.as_deref()
+        && let Some(id) = context
         && nodes[id].node.is_text()
         && let Some(baseline) = text.first_baseline(id)
     {
@@ -1419,7 +1431,8 @@ fn motion_tracks_for_node(
         } else {
             let from = if *property == "transform" {
                 // Unset fields of a from-transform take the target's (its origin, mostly).
-                node.motion_from
+                node.extra()
+                    .motion_from
                     .get("transform")
                     .and_then(Value::as_object)
                     .map(|from| {
@@ -1434,7 +1447,8 @@ fn motion_tracks_for_node(
                 None
             };
             let from = from.or_else(|| {
-                node.motion_from
+                node.extra()
+                    .motion_from
                     .get(*property)
                     .and_then(Value::as_f64)
                     .map(|value| value as f32)
@@ -1499,9 +1513,14 @@ struct EditHistory {
 
 pub struct Tree {
     pub root: String,
-    pub entries: HashMap<String, Entry>,
-    pub order: Vec<String>,
-    layout: TaffyTree<String>,
+    pub entries: Entries,
+    /// Every node in document order (`order`), dropped when the structure changes.
+    order: std::cell::OnceCell<Vec<NodeKey>>,
+    /// The nodes with each `NodeFlags` fact.
+    index: NodeIndex,
+    /// The index changed since `refresh_stacking`.
+    stacking_stale: bool,
+    layout: TaffyTree<NodeKey>,
     pub text: TextEngine,
     pub(crate) highlight_ranges: HashMap<String, Vec<TextPaintHighlight>>,
     highlight_counts: HashMap<String, usize>,
@@ -1515,14 +1534,14 @@ pub struct Tree {
     /// layout boundaries to `finish_deferred_layout`, run once the frame is presented.
     pub(crate) defer_offscreen: bool,
     /// Those boundaries, and the texts inside them still to shape and lay out.
-    pub(crate) deferred_boundaries: Vec<String>,
-    pub(crate) deferred_texts: HashSet<String>,
+    pub(crate) deferred_boundaries: Vec<NodeKey>,
+    pub(crate) deferred_texts: HashSet<NodeKey>,
     /// Layout styles nodes share (`shared_layout_style`).
     layout_styles: LayoutStyles,
     /// `TextEngine::shapes` when offscreen layouts were last dropped (`evict_offscreen_texts`).
     shapes_at_eviction: u64,
     /// `width_independent` by id while one layout pass asks it for every row of a list.
-    width_independent_memo: std::cell::RefCell<Option<HashMap<String, bool>>>,
+    width_independent_memo: std::cell::RefCell<Option<HashMap<NodeKey, bool>>>,
     images: image_cache::ImageCache,
     /// Local images decoding on worker threads (`plan_images`).
     image_loader: image_decode::LocalLoader,
@@ -1608,16 +1627,47 @@ pub struct Tree {
     edit_history: HashMap<String, EditHistory>,
     frame_overlay: Option<VecDeque<f32>>,
     virtual_focus: Option<(String, String)>,
-    stacking: HashMap<String, f32>,
+    stacking: HashMap<NodeKey, f32>,
     /// Parents whose children differ in stacking order; hit testing sorts
     /// only these, so wide flat containers are walked without a sort.
-    stacked_parents: HashSet<String>,
+    stacked_parents: HashSet<NodeKey>,
     /// Top-level portal roots in ascending stacking order.
     portal_order: Vec<String>,
     /// Nodes with a `transform` in their base or state styles.
     transformed: HashSet<String>,
     /// Ids with a `spin` style: rotated by the clock, so they need a frame every tick.
     spinning: HashSet<String>,
+    /// Spinners the last paint handed to the system compositor (`compose_spin`): they turn
+    /// with no frames from the app. The paint running gathers its own.
+    composed_spins: HashSet<String>,
+    composed_spins_now: HashSet<String>,
+    /// Spinners the last paint showed (not hidden, culled or removed): only they need frames.
+    spins_shown: HashSet<String>,
+    spins_shown_now: HashSet<String>,
+    /// Each composed spinner's unturned pixels, with the paint hash they are of.
+    spin_images: HashMap<String, (u64, ImageData)>,
+    /// The spinner being painted for its layer (painted unturned, not composed again).
+    spin_compositing: Option<String>,
+    /// The display's refresh interval: spinners the compositor cannot turn repaint at it.
+    display_frame_ms: f64,
+    /// Text nodes with a clickable inline run (`text_run_at_pointer`).
+    run_texts: HashSet<String>,
+    /// Nodes holding something that reads its own box apart from painting and hit testing
+    /// (`pins_layout`), and their ancestors: never left out of a layout.
+    layout_pinned: HashSet<String>,
+    /// Entries changed since their layout (a layout, structure or measure flag set, or new):
+    /// layouts visit these instead of every entry. May hold ids since cleaned or removed.
+    dirty_entries: HashSet<NodeKey>,
+    /// Entries removed since the last frame, with their layout nodes (detached): freeing a
+    /// list's worth of them would hold up the update that removed them.
+    retired_entries: Vec<Entry>,
+    /// Removed texts whose text engine state is still to drop, with their kind.
+    text_forget: HashMap<NodeKey, NodeKind>,
+    /// Subtrees the last whole layout left as they were (`defer_offscreen_subtrees`), and when.
+    pub(crate) deferred_subtrees: Vec<NodeKey>,
+    pub(crate) deferred_subtrees_at: Option<std::time::Instant>,
+    /// Since when whole layouts have left subtrees out without a break (`MAX_DEFERRAL`).
+    deferring_since: Option<std::time::Instant>,
     window_chrome_suppressed: bool,
     /// The window is full screen: `TitleBar` nodes take no room, as the system caption does not.
     window_fullscreen: bool,
@@ -1668,21 +1718,21 @@ pub struct Tree {
     /// Nodes whose own look changed since the last paint (a patch, a layout within
     /// boundaries). Their subtrees and ancestors paint again; every other subtree reuses what
     /// it recorded the last frame, unless `dirty.full_paint`.
-    paint_changed: HashSet<String>,
+    paint_changed: HashSet<NodeKey>,
     /// Half the tree or more changed since the last paint: `paint_changed` stops recording
     /// (no subtree is reused then) instead of copying every id.
     paint_changed_most: bool,
     /// While painting: nodes holding a changed one, and how many changed ancestors the
     /// node being painted has.
-    paint_holds_changed: HashSet<String>,
+    paint_holds_changed: HashSet<NodeKey>,
     paint_changed_depth: usize,
     /// Nodes whose subtree only moved since the last paint, every box by the same whole
     /// pixels, or that hold nothing and moved or changed size (`move_placed_nodes`): a target
     /// that `moves_spans` adds what they painted moved (one of another size paints again, as
     /// its paint key changed), any other paints them again as changed.
-    paint_moved: Vec<String>,
+    paint_moved: Vec<NodeKey>,
     /// The parents of `paint_moved`, each once.
-    paint_moved_parents: Vec<String>,
+    paint_moved_parents: Vec<NodeKey>,
     /// While painting: whether the target `moves_spans`.
     paint_moves: bool,
     /// Scroll containers whose content is painting unscrolled (`PaintTarget::scroll_begin`).
@@ -1703,10 +1753,6 @@ pub struct Tree {
     pub warnings: Vec<String>,
 }
 
-/// About 30 fps: a `spin` turns endlessly (a loading indicator), and at the display's rate it
-/// alone kept the window drawing every tick (240 a second on a 240 Hz screen).
-const SPIN_FRAME_MS: f64 = 1000.0 / 30.0;
-
 /// Period in milliseconds of a node's continuous `spin` rotation, if it has one.
 fn spin_period(node: &Node) -> Option<f64> {
     node.style
@@ -1715,115 +1761,325 @@ fn spin_period(node: &Node) -> Option<f64> {
         .filter(|period| period.is_finite() && *period > 0.0)
 }
 
-/// The node fields `Tree::refresh_stacking` reads, besides children.
-fn stacking_inputs(node: &Node) -> (u32, bool, bool, bool) {
-    let spinning = spin_period(node).is_some();
-    let transformed = node.style.get("transform").is_some()
-        || node.style.get("transformMatrix").is_some()
-        || spinning
-        || [
-            "hover",
-            "active",
-            "focus",
-            "focusVisible",
-            "disabled",
-            "groupHover",
-            "focusWithin",
+/// The entries a whole update starts with room for: the document's nodes on the first build,
+/// none when a tree is already there (see `Tree::update`).
+pub(crate) fn update_capacity(entries: usize, nodes: impl FnOnce() -> usize) -> usize {
+    if entries == 0 { nodes() } else { 0 }
+}
+
+fn node_count(node: &Node) -> usize {
+    1 + node.children.iter().map(node_count).sum::<usize>()
+}
+
+/// A text node with an inline run that takes clicks (`<a>`, a `<span onClick>`).
+fn has_clickable_run(node: &Node) -> bool {
+    node.kind == "text"
+        && node
+            .extra()
+            .runs
+            .as_array()
+            .is_some_and(|runs| runs.iter().any(|run| run["id"].is_string()))
+}
+
+/// A node that reads its own box apart from painting and hit testing (size events, a virtual
+/// list's measures, a native layer, a caret, a scroll offset, a portal placed by its anchor):
+/// a layout never leaves it, or what holds it, as it was.
+fn pins_layout(node: &Node) -> bool {
+    node.extra().virtual_list.is_some()
+        || node.report_size
+        || node.portal
+        || has_clickable_run(node)
+        || matches!(
+            node.kind.as_str(),
+            "video" | "surface" | "input" | "textarea" | "scroll" | "markdown" | "code" | "diff"
+        )
+}
+
+fn is_link(node: &Node) -> bool {
+    node.extra()
+        .control
+        .as_ref()
+        .is_some_and(|control| control.role == "link")
+}
+
+/// What the tree keeps an index of for a node (`NodeIndex`): passes over those visit the
+/// nodes that have them, not the whole tree.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct NodeFlags {
+    bits: u16,
+    /// `zIndex` (its bits), 0 for none.
+    z_index: u32,
+}
+
+impl NodeFlags {
+    const SPIN: u16 = 1;
+    const TRANSFORM: u16 = 1 << 1;
+    const RUN: u16 = 1 << 2;
+    const LINK: u16 = 1 << 3;
+    const DECORATION: u16 = 1 << 4;
+    const PIN: u16 = 1 << 5;
+    const VIRTUAL_LIST: u16 = 1 << 6;
+    const REPORT_SIZE: u16 = 1 << 7;
+    const HIGHLIGHT: u16 = 1 << 8;
+    const PORTAL: u16 = 1 << 9;
+    const MODAL: u16 = 1 << 10;
+    const DISMISS: u16 = 1 << 11;
+
+    fn of(node: &Node) -> Self {
+        let spinning = spin_period(node).is_some();
+        let transformed = node.style.get("transform").is_some()
+            || node.style.get("transformMatrix").is_some()
+            || spinning
+            || [
+                "hover",
+                "active",
+                "focus",
+                "focusVisible",
+                "disabled",
+                "groupHover",
+                "focusWithin",
+            ]
+            .iter()
+            .any(|state| {
+                node.style
+                    .get(state)
+                    .is_some_and(|style| style.get("transform").is_some())
+            });
+        let bits = [
+            (spinning, Self::SPIN),
+            (transformed, Self::TRANSFORM),
+            (has_clickable_run(node), Self::RUN),
+            (is_link(node), Self::LINK),
+            (
+                style_sets_anywhere(node, "textDecoration"),
+                Self::DECORATION,
+            ),
+            (pins_layout(node), Self::PIN),
+            (node.extra().virtual_list.is_some(), Self::VIRTUAL_LIST),
+            (node.report_size, Self::REPORT_SIZE),
+            (node.extra().highlight.is_some(), Self::HIGHLIGHT),
+            (node.portal, Self::PORTAL),
+            (node.modal, Self::MODAL),
+            (node.dismiss_on_outside, Self::DISMISS),
         ]
-        .iter()
-        .any(|state| {
-            node.style
-                .get(state)
-                .is_some_and(|style| style.get("transform").is_some())
-        });
-    (
-        node.number("zIndex", 0.0).to_bits(),
-        node.portal,
-        transformed,
-        spinning,
-    )
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |bits, (_, bit)| bits | bit);
+        let z_index = node.number("zIndex", 0.0);
+        Self {
+            bits,
+            z_index: if z_index == 0.0 { 0 } else { z_index.to_bits() },
+        }
+    }
+}
+
+/// The nodes with each of the `NodeFlags` (`spinning`, `transformed` and `run_texts` are
+/// the tree's own fields), kept as nodes come, change and go.
+#[derive(Default)]
+pub(crate) struct NodeIndex {
+    pins: HashSet<String>,
+    links: HashSet<String>,
+    decorations: HashSet<String>,
+    virtual_lists: HashSet<String>,
+    report_sizes: HashSet<String>,
+    highlights: HashSet<String>,
+    portals: HashSet<String>,
+    modals: HashSet<String>,
+    dismissers: HashSet<String>,
+    /// Nodes with a non-zero `zIndex`, and it.
+    z_index: HashMap<String, f32>,
 }
 
 impl Tree {
+    /// Moves `id` between the index's sets as its flags go from `old` to `new`.
+    fn reindex(&mut self, id: &str, old: NodeFlags, new: NodeFlags) {
+        if old == new {
+            return;
+        }
+        let changed = old.bits ^ new.bits;
+        let index = &mut self.index;
+        for (bit, set) in [
+            (NodeFlags::SPIN, &mut self.spinning),
+            (NodeFlags::TRANSFORM, &mut self.transformed),
+            (NodeFlags::RUN, &mut self.run_texts),
+            (NodeFlags::LINK, &mut index.links),
+            (NodeFlags::DECORATION, &mut index.decorations),
+            (NodeFlags::PIN, &mut index.pins),
+            (NodeFlags::VIRTUAL_LIST, &mut index.virtual_lists),
+            (NodeFlags::REPORT_SIZE, &mut index.report_sizes),
+            (NodeFlags::HIGHLIGHT, &mut index.highlights),
+            (NodeFlags::PORTAL, &mut index.portals),
+            (NodeFlags::MODAL, &mut index.modals),
+            (NodeFlags::DISMISS, &mut index.dismissers),
+        ] {
+            if changed & bit == 0 {
+                continue;
+            }
+            if new.bits & bit != 0 {
+                set.insert(id.to_string());
+            } else {
+                set.remove(id);
+            }
+        }
+        if old.z_index != new.z_index {
+            if new.z_index == 0 {
+                index.z_index.remove(id);
+            } else {
+                index
+                    .z_index
+                    .insert(id.to_string(), f32::from_bits(new.z_index));
+            }
+        }
+        self.stacking_stale = true;
+    }
+
+    /// The index built again from every entry (a whole update replaces the tree).
+    fn rebuild_index(&mut self) {
+        self.index = NodeIndex::default();
+        self.spinning.clear();
+        self.transformed.clear();
+        self.run_texts.clear();
+        let flags: Vec<(String, NodeFlags)> = self
+            .entries
+            .iter()
+            .map(|(id, entry)| (id.clone(), NodeFlags::of(&entry.node)))
+            .filter(|(_, flags)| *flags != NodeFlags::default())
+            .collect();
+        for (id, flags) in flags {
+            self.reindex(&id, NodeFlags::default(), flags);
+        }
+        self.stacking_stale = true;
+    }
+
+    /// `a` before `b` in document order (a preorder walk), from their ancestor chains.
+    pub(super) fn document_order(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        let chain = |id: &str| {
+            let mut chain: Vec<NodeKey> = self.entries.key(id).into_iter().collect();
+            let mut current = self.entries.get(id).and_then(|entry| entry.parent);
+            while let Some(parent) = current {
+                current = self.entries.get(parent).and_then(|entry| entry.parent);
+                chain.push(parent);
+            }
+            chain.reverse();
+            chain
+        };
+        let (a, b) = (chain(a), chain(b));
+        let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        match (a.get(shared), b.get(shared)) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let siblings = shared
+                    .checked_sub(1)
+                    .and_then(|at| self.entries.get(a[at]))
+                    .map_or(&[][..], |parent| parent.children.as_slice());
+                let position = |id: &NodeKey| siblings.iter().position(|child| child == id);
+                position(x).cmp(&position(y))
+            }
+        }
+    }
+
+    /// Every node in document order, built on first use after the structure changed.
+    pub(crate) fn order(&self) -> &[NodeKey] {
+        self.order.get_or_init(|| {
+            let mut order = Vec::with_capacity(self.entries.len());
+            let mut stack: Vec<NodeKey> = self.entries.key(&self.root).into_iter().collect();
+            while let Some(key) = stack.pop() {
+                let Some(entry) = self.entries.get(key) else {
+                    continue;
+                };
+                order.push(key);
+                stack.extend(entry.children.iter().rev());
+            }
+            order
+        })
+    }
+
+    /// The stacking levels, stacked parents, pinned boxes and portal order, from the index:
+    /// only the nodes with a `zIndex`, a portal or a pin, and their ancestors, are visited.
     fn refresh_stacking(&mut self) {
-        fn visit(
-            entries: &HashMap<String, Entry>,
-            id: &str,
-            out: &mut HashMap<String, f32>,
-        ) -> f32 {
-            let entry = &entries[id];
-            let highest = entry
+        self.stacking_stale = false;
+        // Every other node's highest `zIndex` in its subtree is 0.
+        let mut raised: Vec<(usize, NodeKey)> = Vec::new();
+        let mut seen: HashSet<NodeKey> = HashSet::default();
+        for id in self.index.z_index.keys() {
+            let mut current = self.entries.key(id);
+            while let Some(key) = current {
+                if !self.entries.contains_key(key) || !seen.insert(key) {
+                    break;
+                }
+                current = self.entries[key].parent;
+            }
+        }
+        for key in seen {
+            let mut depth = 0;
+            let mut current = self.entries[key].parent;
+            while let Some(parent) = current {
+                depth += 1;
+                current = self.entries[parent].parent;
+            }
+            raised.push((depth, key));
+        }
+        raised.sort_by_key(|&(depth, _)| std::cmp::Reverse(depth));
+        let mut stacking: HashMap<NodeKey, f32> = HashMap::default();
+        for &(_, key) in &raised {
+            let entry = &self.entries[key];
+            let own = self
+                .index
+                .z_index
+                .get(&entry.node.id)
+                .copied()
+                .unwrap_or(0.0);
+            let highest = entry.children.iter().fold(own, |highest, child| {
+                highest.max(stacking.get(child).copied().unwrap_or(0.0))
+            });
+            stacking.insert(key, highest);
+        }
+        let mut stacked_parents = HashSet::default();
+        for &(_, key) in &raised {
+            let Some(parent) = self.entries[key].parent else {
+                continue;
+            };
+            if stacked_parents.contains(&parent) {
+                continue;
+            }
+            let mut levels = self.entries[parent]
                 .children
                 .iter()
-                .fold(entry.node.number("zIndex", 0.0), |highest, child| {
-                    highest.max(visit(entries, child, out))
-                });
-            out.insert(id.to_string(), highest);
-            highest
+                .map(|child| stacking.get(child).copied().unwrap_or(0.0));
+            if levels
+                .next()
+                .is_some_and(|first| levels.any(|level| level != first))
+            {
+                stacked_parents.insert(parent);
+            }
         }
-        let mut stacking =
-            HashMap::with_capacity_and_hasher(self.entries.len(), Default::default());
-        if self.entries.contains_key(&self.root) {
-            visit(&self.entries, &self.root, &mut stacking);
-        }
-        self.stacked_parents = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| {
-                let mut levels = entry
-                    .children
-                    .iter()
-                    .map(|child| stacking.get(child).copied().unwrap_or(0.0));
-                levels
-                    .next()
-                    .is_some_and(|first| levels.any(|level| level != first))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        self.stacked_parents = stacked_parents;
         self.stacking = stacking;
-        self.spinning = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| spin_period(&entry.node).is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.transformed = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| {
-                entry.node.style.get("transform").is_some()
-                    || entry.node.style.get("transformMatrix").is_some()
-                    || spin_period(&entry.node).is_some()
-                    || [
-                        "hover",
-                        "active",
-                        "focus",
-                        "focusVisible",
-                        "disabled",
-                        "groupHover",
-                        "focusWithin",
-                    ]
-                    .iter()
-                    .any(|state| {
-                        entry
-                            .node
-                            .style
-                            .get(state)
-                            .is_some_and(|style| style.get("transform").is_some())
-                    })
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut pinned = HashSet::default();
+        for id in &self.index.pins {
+            let mut current = self.entries.key(id);
+            while let Some(key) = current {
+                let entry = &self.entries[key];
+                if !pinned.insert(entry.node.id.clone()) {
+                    break;
+                }
+                current = entry.parent;
+            }
+        }
+        self.layout_pinned = pinned;
         let mut portals = self.portal_roots();
         // A portal inside another stacks at least as high (ties keep document order: inner above).
         let level = |id: &String| {
-            let mut level = self.stacking.get(id).copied().unwrap_or(0.0);
-            let mut parent = self.entries[id].parent.as_deref();
-            while let Some(parent_id) = parent {
-                if self.entries[parent_id].node.portal {
-                    level = level.max(self.stacking.get(parent_id).copied().unwrap_or(0.0));
+            let key = self.entries[id].node.key;
+            let mut level = self.stacking.get(&key).copied().unwrap_or(0.0);
+            let mut parent = self.entries[key].parent;
+            while let Some(parent_key) = parent {
+                if self.entries[parent_key].node.portal {
+                    level = level.max(self.stacking.get(&parent_key).copied().unwrap_or(0.0));
                 }
-                parent = self.entries[parent_id].parent.as_deref();
+                parent = self.entries[parent_key].parent;
             }
             level
         };
@@ -1840,24 +2096,48 @@ impl Tree {
             .iter()
             .filter(|(_, entry)| !entry.motions.is_empty())
             .all(|(id, _)| self.animating.contains(id));
-        let cached = (
-            self.stacked_parents.clone(),
-            self.portal_order.clone(),
-            self.transformed.clone(),
-        );
+        let snapshot = |tree: &Self| {
+            let index = &tree.index;
+            (
+                tree.stacked_parents.clone(),
+                tree.portal_order.clone(),
+                tree.transformed.clone(),
+                tree.run_texts.clone(),
+                tree.spinning.clone(),
+                tree.layout_pinned.clone(),
+                [
+                    index.links.clone(),
+                    index.decorations.clone(),
+                    index.virtual_lists.clone(),
+                    index.report_sizes.clone(),
+                    index.highlights.clone(),
+                    index.portals.clone(),
+                    index.modals.clone(),
+                    index.dismissers.clone(),
+                ],
+                index
+                    .z_index
+                    .iter()
+                    .map(|(id, z)| (id.clone(), z.to_bits()))
+                    .collect::<HashMap<_, _>>(),
+                tree.order().to_vec(),
+            )
+        };
+        let cached = snapshot(self);
+        self.rebuild_index();
+        self.order = std::cell::OnceCell::new();
         self.refresh_stacking();
-        animating_ok
-            && cached
-                == (
-                    self.stacked_parents.clone(),
-                    self.portal_order.clone(),
-                    self.transformed.clone(),
-                )
+        animating_ok && cached == snapshot(self)
     }
     /// Children of `id` in ascending stacking order (stable), borrowed when
     /// no reordering is needed.
-    fn hit_order<'a>(&self, id: &str, children: &'a [String]) -> std::borrow::Cow<'a, [String]> {
-        if !self.stacked_parents.contains(id) {
+    fn hit_order<'a>(&self, id: &str, children: &'a [NodeKey]) -> std::borrow::Cow<'a, [NodeKey]> {
+        if self.stacked_parents.is_empty()
+            || !self
+                .entries
+                .key(id)
+                .is_some_and(|key| self.stacked_parents.contains(&key))
+        {
             return std::borrow::Cow::Borrowed(children);
         }
         let mut sorted = children.to_vec();
@@ -1871,16 +2151,17 @@ impl Tree {
         std::borrow::Cow::Owned(sorted)
     }
 
+    /// The portal layers (`is_portal_root`) in document order.
     fn portal_roots(&self) -> Vec<String> {
-        // Most trees have no portal: a pass over the entries, not a lookup per id in order.
-        if !self.entries.values().any(|entry| entry.node.portal) {
-            return Vec::new();
-        }
-        self.order
+        let mut roots: Vec<String> = self
+            .index
+            .portals
             .iter()
-            .filter(|id| self.is_portal_root(id))
+            .filter(|id| self.entries.contains_key(*id) && self.is_portal_root(id))
             .cloned()
-            .collect()
+            .collect();
+        roots.sort_by(|a, b| self.document_order(a, b));
+        roots
     }
 
     /// A portal painted and hit-tested as its own layer: every portal but one whose parent
@@ -1891,21 +2172,19 @@ impl Tree {
         entry.node.portal
             && entry
                 .parent
-                .as_deref()
                 .is_none_or(|parent| !self.entries[parent].node.portal)
     }
 
     pub fn new(root: Node) -> Self {
         // Sized for the document: a layout node is over a kilobyte, and growing by doubling
         // would leave up to half the slots unused.
-        fn count(node: &Node) -> usize {
-            1 + node.children.iter().map(count).sum::<usize>()
-        }
-        let nodes = count(&root);
+        let nodes = node_count(&root);
         let mut tree = Self {
             root: root.id.clone(),
-            entries: HashMap::with_capacity_and_hasher(nodes, Default::default()),
-            order: Vec::with_capacity(nodes),
+            entries: Entries::default(),
+            order: std::cell::OnceCell::new(),
+            index: NodeIndex::default(),
+            stacking_stale: false,
             layout: TaffyTree::with_capacity(nodes),
             text: TextEngine::new(),
             highlight_ranges: HashMap::default(),
@@ -1976,6 +2255,21 @@ impl Tree {
             portal_order: Vec::new(),
             transformed: HashSet::default(),
             spinning: HashSet::default(),
+            composed_spins: HashSet::default(),
+            composed_spins_now: HashSet::default(),
+            spins_shown: HashSet::default(),
+            spins_shown_now: HashSet::default(),
+            spin_images: HashMap::default(),
+            spin_compositing: None,
+            display_frame_ms: MOTION_FRAME_MS,
+            run_texts: HashSet::default(),
+            layout_pinned: HashSet::default(),
+            dirty_entries: HashSet::default(),
+            retired_entries: Vec::new(),
+            text_forget: HashMap::default(),
+            deferred_subtrees: Vec::new(),
+            deferred_subtrees_at: None,
+            deferring_since: None,
             window_chrome_suppressed: false,
             window_fullscreen: false,
             viewport: (0.0, 0.0, 0.0, 0.0),
@@ -2039,6 +2333,7 @@ impl Tree {
         if let Some(root) = self.entries.get_mut(&self.root) {
             root.layout_dirty = true;
             root.inset_only = false;
+            self.dirty_entries.insert(self.root_key());
         }
         self.dirty.layout = true;
         self.dirty.full = true;
@@ -2051,10 +2346,11 @@ impl Tree {
             return false;
         }
         self.window_fullscreen = fullscreen;
-        for entry in self.entries.values_mut() {
+        for (id, entry) in &mut self.entries {
             if entry.node.kind == "titlebar" {
                 entry.layout_dirty = true;
                 entry.inset_only = false;
+                self.dirty_entries.insert(id);
             }
         }
         self.dirty.layout = true;
@@ -2070,12 +2366,21 @@ impl Tree {
             return;
         }
         let caret_was_visible = self.caret_visible();
-        if !self.spinning.is_empty() {
-            let frame = self.spin_frame_ms();
+        if self.spins_need_frames() {
+            let frame = self.display_frame_ms;
             let index = |ms: f64| (ms / frame + 1e-6).floor();
             if index(now_ms) > index(self.motion_time_ms) {
+                // Only the spinners paint again: the frame's damage is their boxes.
+                let turning: Vec<String> = self
+                    .spins_shown
+                    .iter()
+                    .filter(|id| self.spinning.contains(*id) && !self.composed_spins.contains(*id))
+                    .cloned()
+                    .collect();
+                for id in turning {
+                    self.mark_paint_changed(&id);
+                }
                 self.dirty.paint = true;
-                self.dirty.full_paint = true;
             }
         }
         self.motion_time_ms = self.motion_time_ms.max(now_ms);
@@ -2113,6 +2418,7 @@ impl Tree {
                     if motion_is_layout(&property) {
                         entry.layout_dirty = true;
                         entry.inset_only = false;
+                        self.dirty_entries.insert(entry.node.key);
                         self.dirty.layout = true;
                         self.dirty.full = true;
                     }
@@ -2198,15 +2504,12 @@ impl Tree {
         let mut current = current;
         if let Some(focused) = self.focused.clone() {
             // Delegating ancestors of the focused field change state with it.
-            let mut parent = self
-                .entries
-                .get(&focused)
-                .and_then(|entry| entry.parent.clone());
+            let mut parent = self.entries.get(&focused).and_then(|entry| entry.parent);
             while let Some(id) = parent {
-                if self.delegate_focused(&id) {
-                    current.push(id.clone());
+                if self.delegate_focused(self.entries.id(id)) {
+                    current.push(self.entries.id(id).to_string());
                 }
-                parent = self.entries.get(&id).and_then(|entry| entry.parent.clone());
+                parent = self.entries.get(id).and_then(|entry| entry.parent);
             }
         }
         let mut ids = std::mem::take(&mut self.state_candidates);
@@ -2330,15 +2633,35 @@ impl Tree {
     fn next_frame_on(&self, frame: f64) -> f64 {
         ((self.motion_time_ms / frame + 1e-6).floor() + 1.0) * frame
     }
-    /// The frame interval of `spin` rotation: the whole number of display frames nearest
-    /// `SPIN_FRAME_MS`, so its frames stay on the display's.
-    fn spin_frame_ms(&self) -> f64 {
-        let frame = self.motion_frame_ms;
-        frame * (SPIN_FRAME_MS / frame).round().max(1.0)
+    /// The compositor did not take the spinners the last paint handed it: they paint again.
+    pub(crate) fn forget_composed_spins(&mut self) {
+        for id in std::mem::take(&mut self.composed_spins) {
+            self.mark_paint_changed(&id);
+        }
+        self.dirty.paint = true;
+    }
+    /// Spinners the system compositor turns (no frames from the app for them).
+    pub(crate) fn composed_spin_count(&self) -> usize {
+        self.composed_spins.len()
+    }
+    /// Whether a spinner turns by the app's frames: one the compositor does not turn.
+    fn spins_need_frames(&self) -> bool {
+        self.spins_shown
+            .iter()
+            .any(|id| self.spinning.contains(id) && !self.composed_spins.contains(id))
+    }
+    /// The display's refresh interval (the window's monitor), at which spinners the
+    /// compositor cannot turn repaint.
+    pub fn set_display_frame_ms(&mut self, frame_ms: f64) {
+        if frame_ms.is_finite() && frame_ms > 0.0 {
+            self.display_frame_ms = frame_ms;
+        }
     }
     /// Earliest native clock deadline: motion frames, spinner frames or the next caret blink phase.
     pub fn next_clock_tick_ms(&self) -> Option<f64> {
-        let spin = (!self.spinning.is_empty()).then(|| self.next_frame_on(self.spin_frame_ms()));
+        let spin = self
+            .spins_need_frames()
+            .then(|| self.next_frame_on(self.display_frame_ms));
         [self.next_motion_tick_ms(), self.next_caret_blink_ms(), spin]
             .into_iter()
             .flatten()
@@ -2380,10 +2703,17 @@ impl Tree {
     pub fn update(&mut self, root: Node) {
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
-        let mut old = std::mem::take(&mut self.entries);
-        self.order.clear();
+        // The first build sizes the entries for the document up front (grown by doubling, the
+        // map copied itself at every step). Later ones grow as they go: a full-size map from
+        // the start would sit beside the old tree and the new document for the whole update.
+        let capacity = update_capacity(self.entries.len(), || node_count(&root));
+        let emptied = self.entries.emptied(capacity);
+        let mut old = std::mem::replace(&mut self.entries, emptied);
+        self.order = std::cell::OnceCell::new();
         self.root = root.id.clone();
-        self.insert(root, &mut old, None);
+        let key = self.key_for(&old, &root.id);
+        self.insert(root, key, &mut old, None);
+        self.rebuild_index();
         if !old.is_empty() {
             self.dirty = Dirty::all();
         }
@@ -2397,15 +2727,14 @@ impl Tree {
         for id in old.keys() {
             self.forget_rich(id);
         }
-        self.text.retain(|id| {
-            self.entries.contains_key(id)
-                || id
-                    .strip_suffix("::caret")
-                    .is_some_and(|id| self.entries.contains_key(id))
-                || id
-                    .strip_suffix("::ime")
-                    .is_some_and(|id| self.entries.contains_key(id))
-        });
+        // What a removed text left there goes with every other gone node's below.
+        self.text_forget.clear();
+        self.text
+            .retain(|key| self.entries.contains_key(key.node()));
+        let entries = &self.entries;
+        self.deferred_boundaries
+            .retain(|&key| entries.contains_key(key));
+        self.deferred_texts.retain(|&key| entries.contains_key(key));
         self.prune_images();
         self.prune_svgs();
         let (modal_changed, restore_focus) =
@@ -2417,20 +2746,52 @@ impl Tree {
         }
         self.refresh_stacking();
     }
-    fn insert(&mut self, mut node: Node, old: &mut HashMap<String, Entry>, parent: Option<&str>) {
-        // Store the hierarchy once. Entries own only their properties and child IDs.
+    /// The handle `old` held the node with this id under, or a new one.
+    fn key_for(&mut self, old: &Entries, id: &str) -> NodeKey {
+        old.get(id)
+            .map_or_else(|| self.allocate_key(Some(old)), |entry| entry.node.key)
+    }
+    /// A handle for a new node that nothing still holds: not an entry of `old` (an update's
+    /// tree, moving over), nor a removed node's waiting to be freed after the frame.
+    fn allocate_key(&mut self, old: Option<&Entries>) -> NodeKey {
+        let (retired, forget) = (&self.retired_entries, &self.text_forget);
+        self.entries.allocate(|key| {
+            old.is_some_and(|old| old.contains_key(key))
+                || forget.contains_key(&key)
+                || retired.iter().any(|entry| entry.node.key == key)
+        })
+    }
+    fn insert(&mut self, mut node: Node, key: NodeKey, old: &mut Entries, parent: Option<NodeKey>) {
+        // Store the hierarchy once. Entries own only their properties and child handles.
         let children = std::mem::take(&mut node.children);
-        let child_ids: Vec<String> = children.iter().map(|child| child.id.clone()).collect();
-        let previous = old.remove(&node.id);
-        let id = node.id.clone();
-        self.order.push(node.id.clone());
-        self.reconcile_node(node, child_ids, previous);
-        self.entries.get_mut(&id).unwrap().parent = parent.map(str::to_string);
-        for child in children {
-            self.insert(child, old, Some(&id));
+        let child_keys: Vec<NodeKey> = children
+            .iter()
+            .map(|child| self.key_for(old, &child.id))
+            .collect();
+        let previous = old.remove(node.id.as_str());
+        self.reconcile_node(node, key, child_keys.clone(), previous);
+        self.entries[key].parent = parent;
+        for (child, child_key) in children.into_iter().zip(child_keys) {
+            self.insert(child, child_key, old, Some(key));
         }
     }
-    fn reconcile_node(&mut self, mut node: Node, child_ids: Vec<String>, previous: Option<Entry>) {
+    /// Takes `node` into the tree under handle `key` in place of `previous` (its entry,
+    /// removed, under the same handle), with these children.
+    fn reconcile_node(
+        &mut self,
+        mut node: Node,
+        key: NodeKey,
+        child_ids: Vec<NodeKey>,
+        previous: Option<Entry>,
+    ) {
+        node.key = key;
+        // The text engine finds a node's state by the kind it was kept for (`TextEngine::forget`):
+        // a removal later looks only by the new kind.
+        if let Some(prev) = &previous
+            && prev.node.kind != node.kind
+        {
+            self.text.forget(key, prev.node.kind);
+        }
         // A node that starts asking for its size (a ResizeObserver, a layout read)
         // is answered on the next layout, even if nothing else moved.
         if node.report_size
@@ -2448,11 +2809,11 @@ impl Tree {
         if let Some(entry) = previous.as_ref() {
             let invalidated = entry.node.kind != node.kind
                 || (matches!(node.kind.as_str(), "input" | "textarea")
-                    && entry.node.value != node.value
+                    && entry.node.extra().value != node.extra().value
                     && !self.revert_rejected_edit(
                         &node.id,
-                        entry.node.value.as_deref(),
-                        node.value.as_deref(),
+                        entry.node.extra().value.as_deref(),
+                        node.extra().value.as_deref(),
                     ));
             if invalidated {
                 self.edit_history.remove(&node.id);
@@ -2460,15 +2821,15 @@ impl Tree {
         }
         let mut rich_changed = previous.as_ref().is_none_or(|prev| {
             node.kind != prev.node.kind
-                || node.source != prev.node.source
+                || node.extra().source != prev.node.extra().source
                 || node.text != prev.node.text && node.kind != "markdown" && node.kind != "diff"
-                || node.language != prev.node.language
-                || node.path != prev.node.path
-                || node.word_diff != prev.node.word_diff
-                || node.collapsed_paths != prev.node.collapsed_paths
-                || node.max_lines != prev.node.max_lines
-                || node.old_text != prev.node.old_text
-                || node.new_text != prev.node.new_text
+                || node.extra().language != prev.node.extra().language
+                || node.extra().path != prev.node.extra().path
+                || node.extra().word_diff != prev.node.extra().word_diff
+                || node.extra().collapsed_paths != prev.node.extra().collapsed_paths
+                || node.extra().max_lines != prev.node.extra().max_lines
+                || node.extra().old_text != prev.node.extra().old_text
+                || node.extra().new_text != prev.node.extra().new_text
         });
         let mut shows_previous = false;
         if !rich_changed {
@@ -2485,24 +2846,25 @@ impl Tree {
         } else {
             match node.kind.as_str() {
                 "markdown" => {
-                    let (plain, rich) = rich::markdown(&node.source);
+                    let (plain, rich) = rich::markdown(&node.extra().source);
                     node.text = plain;
                     node.rich = Some(Arc::new(rich));
                 }
                 "code" => {
                     node.rich = Some(Arc::new(rich::code(
                         &node.text,
-                        (!node.language.is_empty()).then_some(node.language.as_str()),
-                        (!node.path.is_empty()).then_some(node.path.as_str()),
+                        (!node.extra().language.is_empty())
+                            .then_some(node.extra().language.as_str()),
+                        (!node.extra().path.is_empty()).then_some(node.extra().path.as_str()),
                     )))
                 }
                 "diff" => match rich::diff(
-                    &node.source,
-                    node.old_text.as_deref(),
-                    node.new_text.as_deref(),
-                    node.word_diff,
-                    &node.collapsed_paths,
-                    node.max_lines,
+                    &node.extra().source,
+                    node.extra().old_text.as_deref(),
+                    node.extra().new_text.as_deref(),
+                    node.extra().word_diff,
+                    &node.extra().collapsed_paths,
+                    node.extra().max_lines,
                 ) {
                     Ok((patch, rich)) => {
                         node.text = rich.display_text().unwrap_or(patch);
@@ -2537,11 +2899,11 @@ impl Tree {
         if previous.as_ref().is_none_or(|prev| {
             node.kind != prev.node.kind
                 || node.text != prev.node.text
-                || node.highlight != prev.node.highlight
+                || node.extra().highlight != prev.node.extra().highlight
                 || node.style != prev.node.style
-                || node.value != prev.node.value
-                || node.src != prev.node.src
-                || node.image != prev.node.image
+                || node.extra().value != prev.node.extra().value
+                || node.extra().src != prev.node.extra().src
+                || node.extra().image != prev.node.extra().image
                 || child_ids != prev.children
         }) {
             self.highlight_dirty = true;
@@ -2550,8 +2912,8 @@ impl Tree {
         let mut structure_dirty = true;
         let mut measure_dirty = true;
         if let Some(prev) = &previous {
-            let syntax_theme_changed = node.syntax_theme != prev.node.syntax_theme;
-            if let Some(incoming) = node.value.as_deref()
+            let syntax_theme_changed = node.extra().syntax_theme != prev.node.extra().syntax_theme;
+            if let Some(incoming) = node.extra().value.as_deref()
                 && let Some(ime) = self
                     .ime
                     .as_ref()
@@ -2563,15 +2925,18 @@ impl Tree {
                     target: node.id.clone(),
                     boundary_seen,
                 });
-                self.text.layouts.remove(&format!("{}::ime", node.id));
+                self.text.layouts.remove(&key.ime());
                 self.selection_anchor = None;
                 self.vertical_goal = None;
                 self.caret = floor_boundary(incoming, self.caret.min(incoming.len()));
                 self.dirty.paint = true;
                 self.dirty.full_paint = true;
             }
-            if matches!(node.kind.as_str(), "input" | "textarea") && node.value.is_none() {
-                node.value = prev.node.value.clone();
+            if matches!(node.kind.as_str(), "input" | "textarea")
+                && node.extra().value.is_none()
+                && let Some(value) = &prev.node.extra().value
+            {
+                node.extra_mut().value = Some(value.clone());
             }
             structure_dirty = prev.structure_dirty || child_ids != prev.children;
             let (layout_style_changed, text_style_changed) =
@@ -2579,12 +2944,12 @@ impl Tree {
             let text_changed = node.display_text() != prev.node.display_text();
             layout_dirty = prev.layout_dirty
                 || node.kind != prev.node.kind
-                || node.virtual_list != prev.node.virtual_list
+                || node.extra().virtual_list != prev.node.extra().virtual_list
                 || layout_style_changed;
             measure_dirty = prev.measure_dirty
                 || rich_changed
-                || node.src != prev.node.src
-                || node.image != prev.node.image
+                || node.extra().src != prev.node.extra().src
+                || node.extra().image != prev.node.extra().image
                 || node.kind != prev.node.kind
                 || text_changed
                 || syntax_theme_changed
@@ -2593,8 +2958,8 @@ impl Tree {
                 self.dirty.layout = true;
             }
             if rich_changed || text_changed || syntax_theme_changed || text_style_changed {
-                self.text.layouts.remove(&node.id);
-                self.text.diff_layouts.remove(&node.id);
+                self.text.layouts.remove(&key);
+                self.text.diff_layouts.remove(&key);
                 self.dirty.text = true;
                 self.dirty.layout = true;
             }
@@ -2605,7 +2970,7 @@ impl Tree {
             };
             if looks_changed || structure_dirty {
                 self.dirty.paint = true;
-                self.mark_paint_changed(&node.id);
+                self.mark_paint_changed(key);
             }
         } else {
             self.dirty = Dirty::all();
@@ -2618,8 +2983,8 @@ impl Tree {
             // scrolled back into view, the same cover twice) reuses the decode.
             let source_changed = previous.as_ref().is_some_and(|entry| {
                 entry.node.kind != "image"
-                    || entry.node.src != node.src
-                    || entry.node.image != node.image
+                    || entry.node.extra().src != node.extra().src
+                    || entry.node.extra().image != node.extra().image
             });
             // Remote sources load off the UI thread once painted (see paint_node_content).
             let known_failure =
@@ -2642,7 +3007,7 @@ impl Tree {
                         // when no handler takes it.
                         if previous.is_none() || source_changed {
                             self.pending_layout_events.push(json!({
-                                "type":"imageError", "id":node.id, "src":node.src, "message":e
+                                "type":"imageError", "id":node.id, "src":node.extra().src, "message":e
                             }));
                         } else {
                             self.warnings.push(format!("Image '{}': {e}", node.id));
@@ -2651,20 +3016,20 @@ impl Tree {
                 }
             } else if is_remote_image(&node)
                 && (previous.is_none() || source_changed)
-                && self.remote_images.get(&node.src) == Some(&RemoteImageState::Failed)
+                && self.remote_images.get(&node.extra().src) == Some(&RemoteImageState::Failed)
             {
                 // Failed before (another node, an earlier mount): it is not fetched again.
                 self.pending_layout_events.push(json!({
-                    "type":"imageError", "id":node.id, "src":node.src, "message":"image failed to load"
+                    "type":"imageError", "id":node.id, "src":node.extra().src, "message":"image failed to load"
                 }));
             }
         }
         if node.kind == "svg" {
-            let changed = previous
-                .as_ref()
-                .is_none_or(|entry| entry.node.svg != node.svg || entry.node.kind != node.kind);
+            let changed = previous.as_ref().is_none_or(|entry| {
+                entry.node.extra().svg != node.extra().svg || entry.node.kind != node.kind
+            });
             if changed || !self.svgs.contains_key(&node.id) {
-                match crate::svg::compile(&node.svg) {
+                match crate::svg::compile(&node.extra().svg) {
                     Ok(scene) => {
                         self.svgs.insert(node.id.clone(), scene);
                     }
@@ -2678,29 +3043,30 @@ impl Tree {
             self.svgs.remove(&node.id);
         }
         let id = node.id.clone();
-        let virtual_anchor = if node.virtual_list.is_some() {
+        let virtual_anchor = if node.extra().virtual_list.is_some() {
             previous
                 .as_ref()
                 .and_then(|entry| entry.virtual_anchor.clone())
         } else {
             None
         };
-        let virtual_following_tail = node.virtual_list.as_ref().is_some_and(|metadata| {
+        let virtual_following_tail = node.extra().virtual_list.as_ref().is_some_and(|metadata| {
             metadata.follow_tail
                 && previous.as_ref().is_none_or(|entry| {
                     !entry
                         .node
+                        .extra()
                         .virtual_list
                         .as_ref()
                         .is_some_and(|previous| previous.follow_tail)
                         || entry.virtual_following_tail
                 })
         });
-        let virtual_initial_layout = node.virtual_list.is_some()
+        let virtual_initial_layout = node.extra().virtual_list.is_some()
             && previous.as_ref().is_none_or(|entry| {
-                entry.node.virtual_list.is_none() || entry.virtual_initial_layout
+                entry.node.extra().virtual_list.is_none() || entry.virtual_initial_layout
             });
-        let virtual_scroll_generation = if node.virtual_list.is_some() {
+        let virtual_scroll_generation = if node.extra().virtual_list.is_some() {
             previous
                 .as_ref()
                 .map_or(0, |entry| entry.virtual_scroll_generation)
@@ -2708,10 +3074,11 @@ impl Tree {
             0
         };
         let scroll = previous.as_ref().map(|e| e.scroll).unwrap_or_else(|| {
-            node.control
+            node.extra()
+                .control
                 .as_ref()
                 .filter(|control| {
-                    node.virtual_list.is_some()
+                    node.extra().virtual_list.is_some()
                         && control.role == "virtualList"
                         && control.value.is_finite()
                 })
@@ -2736,44 +3103,54 @@ impl Tree {
         } else {
             self.animating.insert(id.clone());
         }
-        self.entries.insert(
-            id,
-            Entry {
-                node: SharedNode::new(node),
-                children: child_ids,
-                parent: previous.as_ref().and_then(|e| e.parent.clone()),
-                layout_id: previous.as_ref().and_then(|e| e.layout_id),
-                layout_dirty,
-                inset_only: false,
-                structure_dirty,
-                measure_dirty,
-                rect: previous.as_ref().map(|e| e.rect).unwrap_or(BoxRect::ZERO),
-                bounds: previous.as_ref().map(|e| e.bounds).unwrap_or(BoxRect::ZERO),
-                scroll_x: previous.as_ref().map(|e| e.scroll_x).unwrap_or(0.0),
-                scroll_max_x: previous.as_ref().map(|e| e.scroll_max_x).unwrap_or(0.0),
-                scroll,
-                scroll_max: previous.as_ref().map(|e| e.scroll_max).unwrap_or(0.0),
-                input_scroll_x: previous.as_ref().map(|e| e.input_scroll_x).unwrap_or(0.0),
-                virtual_anchor,
-                virtual_following_tail,
-                virtual_initial_layout,
-                virtual_scroll_generation,
-                motions,
-                last_state,
-            },
+        if layout_dirty
+            || structure_dirty
+            || measure_dirty
+            || previous
+                .as_ref()
+                .is_none_or(|entry| entry.layout_id.is_none())
+        {
+            self.dirty_entries.insert(key);
+        }
+        let flags = NodeFlags::of(&node);
+        self.reindex(
+            &id,
+            previous
+                .as_ref()
+                .map_or_else(NodeFlags::default, |entry| entry.flags),
+            flags,
         );
+        self.entries.insert(Entry {
+            node: SharedNode::new(node),
+            children: child_ids,
+            parent: previous.as_ref().and_then(|e| e.parent),
+            layout_id: previous.as_ref().and_then(|e| e.layout_id),
+            layout_dirty,
+            inset_only: false,
+            structure_dirty,
+            measure_dirty,
+            subtree_dirty: previous.as_ref().is_none_or(|e| e.subtree_dirty),
+            layout_deferred: previous.as_ref().is_some_and(|e| e.layout_deferred),
+            flags,
+            rect: previous.as_ref().map(|e| e.rect).unwrap_or(BoxRect::ZERO),
+            bounds: previous.as_ref().map(|e| e.bounds).unwrap_or(BoxRect::ZERO),
+            scroll_x: previous.as_ref().map(|e| e.scroll_x).unwrap_or(0.0),
+            scroll_max_x: previous.as_ref().map(|e| e.scroll_max_x).unwrap_or(0.0),
+            scroll,
+            scroll_max: previous.as_ref().map(|e| e.scroll_max).unwrap_or(0.0),
+            input_scroll_x: previous.as_ref().map(|e| e.input_scroll_x).unwrap_or(0.0),
+            virtual_anchor,
+            virtual_following_tail,
+            virtual_initial_layout,
+            virtual_scroll_generation,
+            motions,
+            last_state,
+        });
     }
     pub fn patch(&mut self, nodes: Vec<Node>) -> Result<(), String> {
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
         crate::protocol::validate_patch(&nodes)?;
-        // Stacking is a whole-tree pass; a patch keeps children, so it only
-        // changes when a patched node changes its own z-index, portal or transform.
-        let stacking_changed = nodes.iter().any(|node| {
-            self.entries
-                .get(&node.id)
-                .is_none_or(|entry| stacking_inputs(&entry.node) != stacking_inputs(node))
-        });
         // Validate the whole patch before applying any part of it.
         for node in &nodes {
             if !self
@@ -2788,9 +3165,10 @@ impl Tree {
             }
         }
         for node in nodes {
-            let previous = self.entries.remove(&node.id).unwrap();
+            let previous = self.entries.take(&node.id).unwrap();
             let children = previous.children.clone();
-            self.reconcile_node(node, children, Some(previous));
+            let key = previous.node.key;
+            self.reconcile_node(node, key, children, Some(previous));
         }
         self.prune_images();
         self.prune_svgs();
@@ -2801,7 +3179,8 @@ impl Tree {
         if let Some(id) = restore_focus {
             self.focus_with_visibility(&id, keyboard);
         }
-        if stacking_changed {
+        // A patch keeps children: stacking changes only with what the index holds.
+        if self.stacking_stale {
             self.refresh_stacking();
         }
         Ok(())
@@ -2893,8 +3272,8 @@ impl Tree {
         if text_changed
             && (node.kind != "text"
                 || node.rich.is_some()
-                || !node.runs.is_null()
-                || node.highlight.is_some())
+                || !node.extra().runs.is_null()
+                || node.extra().highlight.is_some())
         {
             return false;
         }
@@ -2932,6 +3311,9 @@ impl Tree {
             entry.node.style.set_keys(style.iter());
             changed = true;
         }
+        if placed || text_changed {
+            self.dirty_entries.insert(entry.node.key);
+        }
         if placed {
             entry.inset_only = !resized && (!entry.layout_dirty || entry.inset_only);
             entry.layout_dirty = true;
@@ -2941,14 +3323,14 @@ impl Tree {
         if text_changed {
             entry.node.text = set.text.clone().unwrap_or_default();
             entry.measure_dirty = true;
-            if let Some(layout) = self.text.layouts.remove(&set.id) {
+            if let Some(layout) = self.text.layouts.remove(&entry.node.key) {
                 // Bounded, should no frame come to free them (a hidden window).
                 if self.text.retired.len() >= 20_000 {
                     self.text.retired.clear();
                 }
                 self.text.retired.push(layout);
             }
-            self.text.diff_layouts.remove(&set.id);
+            self.text.diff_layouts.remove(&entry.node.key);
             self.dirty.text = true;
             self.dirty.layout = true;
             // Search highlights match over the texts.
@@ -2973,45 +3355,37 @@ impl Tree {
             return Ok(());
         }
 
-        // Build and validate the resulting hierarchy before touching retained state. This makes
-        // the whole mutation batch atomic even though application below is incremental.
-        let mut structure: HashMap<String, Vec<String>> = self
-            .entries
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.children.clone()))
-            .collect();
-        let mut kinds: HashMap<String, String> = self
-            .entries
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.node.kind.clone()))
-            .collect();
+        // Validate the resulting hierarchy before touching retained state, so the whole batch
+        // is atomic. The tree before it is a valid one: only what the batch changes is checked
+        // (the lists it sets, the nodes it moves, creates or removes), never the whole tree.
         let mut creates = Vec::new();
         let mut patches = Vec::new();
         let mut child_updates = HashMap::<String, Vec<String>>::default();
         let mut removes = HashSet::<String>::default();
         let mut created = HashSet::<String>::default();
         let mut patched = HashSet::<String>::default();
+        let exists = |id: &str, created: &HashSet<String>| {
+            self.entries.contains_key(id) || created.contains(id)
+        };
 
         for mutation in mutations {
             match mutation {
+                // Kept boxed until applied: a node is most of a kilobyte to move.
                 TreeMutation::Create { node } => {
-                    let node = *node;
-                    if kinds.contains_key(&node.id) || !created.insert(node.id.clone()) {
+                    if self.entries.contains_key(&node.id) || !created.insert(node.id.clone()) {
                         return Err(format!("Create references an existing node: {}", node.id));
                     }
-                    structure.insert(node.id.clone(), Vec::new());
-                    kinds.insert(node.id.clone(), node.kind.clone());
                     creates.push(node);
                 }
                 TreeMutation::Patch { node } => {
-                    let node = *node;
                     if created.contains(&node.id) {
                         return Err(format!(
                             "Created node must carry its final properties: {}",
                             node.id
                         ));
                     }
-                    let Some(kind) = kinds.get(&node.id) else {
+                    let Some(kind) = self.entries.get(&node.id).map(|entry| &entry.node.kind)
+                    else {
                         return Err(format!("Patch references a missing node: {}", node.id));
                     };
                     if kind != &node.kind {
@@ -3023,7 +3397,7 @@ impl Tree {
                     patches.push(node);
                 }
                 TreeMutation::Children { id, children } => {
-                    if !kinds.contains_key(&id) {
+                    if !exists(&id, &created) {
                         return Err(format!("Children mutation references a missing node: {id}"));
                     }
                     if child_updates.insert(id.clone(), children).is_some() {
@@ -3039,7 +3413,7 @@ impl Tree {
                             "Mutation batch cannot create and remove the same node: {id}"
                         ));
                     }
-                    if !kinds.contains_key(&id) || !removes.insert(id.clone()) {
+                    if !self.entries.contains_key(&id) || !removes.insert(id.clone()) {
                         return Err(format!(
                             "Remove references a missing or duplicate node: {id}"
                         ));
@@ -3053,92 +3427,49 @@ impl Tree {
                 return Err(format!("Removed node also has another mutation: {id}"));
             }
         }
-        for (id, children) in &child_updates {
-            if removes.contains(id) {
-                return Err(format!("Removed node also changes children: {id}"));
-            }
-            structure.insert(id.clone(), children.clone());
-        }
-        for id in &removes {
-            structure.remove(id);
-            kinds.remove(id);
-        }
-        if structure.len() > 20_000 {
-            return Err("UI tree exceeds size limit".into());
-        }
-        if kinds.get(&self.root).map(String::as_str) != Some("window") {
+        if self
+            .entries
+            .get(&self.root)
+            .map(|entry| entry.node.kind.as_str())
+            != Some("window")
+        {
             return Err("Structural mutation batch must preserve the root Window".into());
         }
-
-        let mut parents = HashMap::<String, String>::default();
-        for (parent, children) in &structure {
-            let mut siblings: HashSet<_> =
-                HashSet::with_capacity_and_hasher(children.len(), Default::default());
-            for child in children {
-                if !siblings.insert(child) {
-                    return Err(format!("Duplicate child {child} under {parent}"));
-                }
-                if child == &self.root {
-                    return Err("Root Window cannot become a child".into());
-                }
-                if !structure.contains_key(child) {
-                    return Err(format!("Dangling child {child} under {parent}"));
-                }
-                if let Some(previous) = parents.insert(child.clone(), parent.clone()) {
-                    return Err(format!(
-                        "Node {child} cannot have two parents: {previous} and {parent}"
-                    ));
-                }
-            }
-        }
-        for id in structure.keys() {
-            if id != &self.root && !parents.contains_key(id) {
-                return Err(format!("Structural mutation leaves node detached: {id}"));
-            }
-        }
-
-        fn visit_order(
-            id: &str,
-            structure: &HashMap<String, Vec<String>>,
-            visited: &mut HashSet<String>,
-            order: &mut Vec<String>,
-            depth: usize,
-        ) -> Result<(), String> {
-            if depth > 128 {
-                return Err("UI tree exceeds depth limit".into());
-            }
-            if !visited.insert(id.to_string()) {
-                return Err(format!("Structural mutation creates a cycle at {id}"));
-            }
-            order.push(id.to_string());
-            for child in &structure[id] {
-                visit_order(child, structure, visited, order, depth + 1)?;
-            }
-            Ok(())
-        }
-
-        let mut final_order = Vec::with_capacity(structure.len());
-        let mut visited = HashSet::with_capacity_and_hasher(structure.len(), Default::default());
-        visit_order(&self.root, &structure, &mut visited, &mut final_order, 0)?;
-        if visited.len() != structure.len() {
-            return Err("Structural mutation creates a disconnected cycle".into());
-        }
+        // The removed nodes by handle: the checks and the layout lists below walk them without
+        // their ids.
+        let remove_keys: HashSet<NodeKey> = removes
+            .iter()
+            .filter_map(|id| self.entries.key(id))
+            .collect();
+        let parents = self.validate_structure(&child_updates, &created, &removes, &remove_keys)?;
 
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
 
         for node in creates {
-            self.reconcile_node(node, Vec::new(), None);
+            let key = self.allocate_key(None);
+            self.reconcile_node(*node, key, Vec::new(), None);
         }
         for node in patches {
             let previous = self
                 .entries
-                .remove(&node.id)
+                .take(&node.id)
                 .expect("validated patch target exists");
             let children = previous.children.clone();
-            self.reconcile_node(node, children, Some(previous));
+            let key = previous.node.key;
+            self.reconcile_node(*node, key, children, Some(previous));
+        }
+        let structure_changed = !removes.is_empty() || !parents.is_empty();
+        for (id, parent) in parents {
+            let parent = self.entries.key(parent);
+            if let Some(entry) = self.entries.get_mut(id)
+                && entry.parent != parent
+            {
+                entry.parent = parent;
+            }
         }
         for (id, children) in child_updates {
+            let children: Vec<NodeKey> = children.iter().map(|child| self.key_of(child)).collect();
             let entry = self
                 .entries
                 .get_mut(&id)
@@ -3146,38 +3477,67 @@ impl Tree {
             if entry.children != children {
                 entry.children = children;
                 entry.structure_dirty = true;
+                let key = entry.node.key;
+                self.dirty_entries.insert(key);
                 self.highlight_dirty = true;
                 self.dirty.layout = true;
                 self.dirty.paint = true;
-                self.mark_paint_changed(&id);
+                self.mark_paint_changed(key);
+            }
+        }
+        // Bounded, should no frame come to free them (a hidden window).
+        if self.retired_entries.len() + removes.len() > 50_000 {
+            self.release_retired_entries();
+        }
+        // The layout lists that lose nodes are emptied first (their new lists are set at the
+        // next layout): removing each node from a long list one by one searched the list.
+        let mut emptied = HashSet::<NodeKey>::default();
+        for &key in &remove_keys {
+            if let Some(parent) = self.entries[key].parent
+                && !remove_keys.contains(&parent)
+                && emptied.insert(parent)
+                && let Some(layout_id) = self.entries[parent].layout_id
+            {
+                self.layout
+                    .set_children(layout_id, &[])
+                    .map_err(|error| error.to_string())?;
             }
         }
         for id in removes {
-            if let Some(removed) = self.entries.remove(&id)
-                && let Some(layout_id) = removed.layout_id
-            {
-                self.layout
-                    .remove(layout_id)
-                    .expect("retained layout node exists");
+            if let Some(removed) = self.entries.remove(&id) {
+                self.reindex(&id, removed.flags, NodeFlags::default());
+                // Only texts (and diffs) hold anything in the text engine; forgotten after the
+                // frame too (`release_retired_text`).
+                if removed.node.is_text() || removed.node.kind == "diff" {
+                    self.text_forget.insert(removed.node.key, removed.node.kind);
+                }
+                // A window laying nothing out (parked, minimized) would keep it until it does.
+                self.dirty_entries.remove(&removed.node.key);
+                // Out of every list now: freed after the frame (`release_retired_text`).
+                self.retired_entries.push(removed);
             }
-            self.svgs.remove(&id);
-            self.forget_rich(&id);
+            // Most of these are empty; a removal from one hashes the id all the same.
+            if !self.animating.is_empty() {
+                self.animating.remove(&id);
+            }
+            if !self.svgs.is_empty() {
+                self.svgs.remove(&id);
+            }
+            if !self.rich_pending.is_empty() {
+                self.forget_rich(&id);
+            }
             self.highlight_dirty = true;
         }
-        for (id, entry) in &mut self.entries {
-            entry.parent = parents.get(id).cloned();
+        // What the last layout left for after the frame (`finish_deferred_layout`) lays out
+        // only what is still in the tree.
+        if !remove_keys.is_empty() {
+            self.deferred_boundaries
+                .retain(|key| !remove_keys.contains(key));
+            self.deferred_texts.retain(|key| !remove_keys.contains(key));
         }
-        self.order = final_order;
-
-        self.text.retain(|id| {
-            self.entries.contains_key(id)
-                || id
-                    .strip_suffix("::caret")
-                    .is_some_and(|id| self.entries.contains_key(id))
-                || id
-                    .strip_suffix("::ime")
-                    .is_some_and(|id| self.entries.contains_key(id))
-        });
+        if structure_changed {
+            self.order = std::cell::OnceCell::new();
+        }
         self.prune_images();
         self.prune_svgs();
         let (modal_changed, restore_focus) =
@@ -3189,6 +3549,156 @@ impl Tree {
         }
         self.refresh_stacking();
         Ok(())
+    }
+
+    /// Checks that the tree a mutation batch leaves is still one tree under the root: every
+    /// list it sets holds live nodes once, every node keeps exactly one parent, nothing is left
+    /// detached or dangling, no cycle forms and no node lies deeper than 128. Only what the
+    /// batch touches is visited. Returns the parent of every node in a list it sets.
+    fn validate_structure<'a>(
+        &self,
+        child_updates: &'a HashMap<String, Vec<String>>,
+        created: &HashSet<String>,
+        removes: &HashSet<String>,
+        remove_keys: &HashSet<NodeKey>,
+    ) -> Result<HashMap<&'a str, &'a str>, String> {
+        let alive = |id: &str| {
+            created.contains(id) || (self.entries.contains_key(id) && !removes.contains(id))
+        };
+        let mut parents = HashMap::<&'a str, &'a str>::default();
+        for (parent, children) in child_updates {
+            let mut siblings: HashSet<&str> =
+                HashSet::with_capacity_and_hasher(children.len(), Default::default());
+            for child in children {
+                if !siblings.insert(child) {
+                    return Err(format!("Duplicate child {child} under {parent}"));
+                }
+                if child == &self.root {
+                    return Err("Root Window cannot become a child".into());
+                }
+                if !alive(child) {
+                    return Err(format!("Dangling child {child} under {parent}"));
+                }
+                if let Some(previous) = parents.insert(child.as_str(), parent.as_str()) {
+                    return Err(format!(
+                        "Node {child} cannot have two parents: {previous} and {parent}"
+                    ));
+                }
+            }
+        }
+        let current_parent = |id: &str| {
+            self.entries
+                .get(id)
+                .and_then(|entry| self.entries.parent_of(entry))
+        };
+        // The lists the batch sets that exist already, by handle (a new node keeps no list).
+        let updated: HashSet<NodeKey> = child_updates
+            .keys()
+            .filter_map(|id| self.entries.key(id))
+            .collect();
+        // A list the batch leaves alone still holds what it held.
+        let list_kept =
+            |parent: NodeKey| !updated.contains(&parent) && !remove_keys.contains(&parent);
+        for (child, parent) in &parents {
+            if let Some(current) = self.entries.get(*child).and_then(|entry| entry.parent)
+                && Some(current) != self.entries.key(parent)
+                && list_kept(current)
+            {
+                return Err(format!(
+                    "Node {child} cannot have two parents: {} and {parent}",
+                    self.entries.id(current)
+                ));
+            }
+        }
+        for &key in remove_keys {
+            if let Some(current) = self.entries[key].parent
+                && list_kept(current)
+            {
+                return Err(format!(
+                    "Dangling child {} under {}",
+                    self.entries.id(key),
+                    self.entries.id(current)
+                ));
+            }
+        }
+        // Nodes whose list was set or removed without them, and new nodes, need a new place.
+        for &key in updated.iter().chain(remove_keys) {
+            for &child in &self.entries[key].children {
+                if !remove_keys.contains(&child) && !parents.contains_key(self.entries.id(child)) {
+                    return Err(format!(
+                        "Structural mutation leaves node detached: {}",
+                        self.entries.id(child)
+                    ));
+                }
+            }
+        }
+        for id in created {
+            if !parents.contains_key(id.as_str()) {
+                return Err(format!("Structural mutation leaves node detached: {id}"));
+            }
+        }
+        // The nodes that moved or are new: each reaches the root within the depth limit.
+        let final_parent =
+            |id: &str| -> Option<&str> { parents.get(id).copied().or_else(|| current_parent(id)) };
+        // Final depths found walking up, and the nodes whose final subtree was walked down: each
+        // moved or new node's whole subtree is checked, whatever order the nodes come in.
+        let mut depths: HashMap<&str, usize> = HashMap::default();
+        let mut checked: HashSet<&str> = HashSet::default();
+        for &id in parents.keys() {
+            let moved = created.contains(id) || current_parent(id) != final_parent(id);
+            if !moved || checked.contains(id) {
+                continue;
+            }
+            let mut chain: Vec<&str> = Vec::new();
+            let mut on_chain: HashSet<&str> = HashSet::default();
+            let mut current = id;
+            let base = loop {
+                if let Some(depth) = depths.get(current) {
+                    break *depth;
+                }
+                if current == self.root {
+                    break 0;
+                }
+                if !on_chain.insert(current) {
+                    return Err(format!("Structural mutation creates a cycle at {current}"));
+                }
+                chain.push(current);
+                let Some(parent) = final_parent(current) else {
+                    return Err(format!(
+                        "Structural mutation leaves node detached: {current}"
+                    ));
+                };
+                current = parent;
+            };
+            for (steps, node) in chain.iter().rev().enumerate() {
+                depths.insert(node, base + steps + 1);
+            }
+            // What a moved node brings along lies deeper by as much as it moved.
+            let mut stack = vec![(id, depths[id])];
+            while let Some((node, depth)) = stack.pop() {
+                if depth > 128 {
+                    return Err("UI tree exceeds depth limit".into());
+                }
+                if !checked.insert(node) {
+                    continue;
+                }
+                match child_updates.get(node) {
+                    Some(children) => {
+                        stack.extend(children.iter().map(|child| (child.as_str(), depth + 1)));
+                    }
+                    None => {
+                        if let Some(entry) = self.entries.get(node) {
+                            stack.extend(
+                                self.entries
+                                    .child_ids(entry)
+                                    .map(|child| (child, depth + 1)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(parents)
     }
 
     /// Whether the active modal changed, and the node to give focus back to.
@@ -3264,6 +3774,7 @@ impl Tree {
         if previous.map(|frame| (frame.width, frame.height)) != size {
             if let Some(entry) = self.entries.get_mut(id) {
                 entry.measure_dirty = true;
+                self.dirty_entries.insert(self.key_of(id));
             }
             self.dirty.layout = true;
             self.dirty.full = true;
@@ -3372,7 +3883,7 @@ impl Tree {
     }
     fn virtual_rows(&self, list_id: &str) -> Option<Vec<(String, String)>> {
         let list = self.entries.get(list_id)?;
-        let metadata = list.node.virtual_list.as_ref()?;
+        let metadata = list.node.extra().virtual_list.as_ref()?;
         let content_id = list.children.first()?;
         let content = self.entries.get(content_id)?;
         let first_row = usize::from(metadata.window_start > 0);
@@ -3388,7 +3899,7 @@ impl Tree {
                 .zip(
                     content.children[first_row..first_row + row_count]
                         .iter()
-                        .cloned(),
+                        .map(|&row| self.entries.id(row).to_string()),
                 )
                 .collect(),
         )
@@ -3396,14 +3907,17 @@ impl Tree {
 
     fn virtual_parked_row(&self, list_id: &str) -> Option<(String, String)> {
         let list = self.entries.get(list_id)?;
-        let metadata = list.node.virtual_list.as_ref()?;
+        let metadata = list.node.extra().virtual_list.as_ref()?;
         let retained_key = metadata.retained_key.as_ref()?;
         let content_id = list.children.first()?;
         let content = self.entries.get(content_id)?;
         let index = usize::from(metadata.window_start > 0)
             + metadata.rendered_keys.len()
             + usize::from(metadata.window_end < metadata.item_count);
-        Some((retained_key.clone(), content.children.get(index)?.clone()))
+        Some((
+            retained_key.clone(),
+            self.entries.id(*content.children.get(index)?).to_string(),
+        ))
     }
 
     pub(crate) fn is_virtual_parked(&self, id: &str) -> bool {
@@ -3413,14 +3927,14 @@ impl Tree {
             let Some(parent_id) = self
                 .entries
                 .get(current)
-                .and_then(|entry| entry.parent.as_deref())
+                .and_then(|entry| self.entries.parent_of(entry))
             else {
                 return false;
             };
             if let Some(list_id) = self
                 .entries
                 .get(parent_id)
-                .and_then(|entry| entry.parent.as_deref())
+                .and_then(|entry| self.entries.parent_of(entry))
                 && self
                     .virtual_parked_row(list_id)
                     .is_some_and(|(_, row_id)| row_id == current)
@@ -3434,15 +3948,15 @@ impl Tree {
     fn focused_virtual_row(&self) -> Option<(String, String)> {
         let mut current = self.focused.clone()?;
         loop {
-            let parent_id = self.entries.get(&current)?.parent.clone()?;
+            let parent_id = self.entries.get(&current)?.parent?;
             if let Some(list_id) = self
                 .entries
-                .get(&parent_id)
-                .and_then(|entry| entry.parent.as_deref())
+                .get(parent_id)
+                .and_then(|entry| self.entries.parent_of(entry))
                 && self
                     .entries
                     .get(list_id)
-                    .and_then(|entry| entry.node.virtual_list.as_ref())
+                    .and_then(|entry| entry.node.extra().virtual_list.as_ref())
                     .is_some()
             {
                 if let Some((key, _)) = self
@@ -3457,7 +3971,7 @@ impl Tree {
                     return Some((list_id.to_string(), key));
                 }
             }
-            current = parent_id;
+            current = self.entries.id(parent_id).to_string();
         }
     }
 
@@ -3485,7 +3999,7 @@ impl Tree {
     }
     fn current_virtual_anchor(&self, list_id: &str) -> Option<VirtualRowAnchor> {
         let list = self.entries.get(list_id)?;
-        let metadata = list.node.virtual_list.as_ref()?;
+        let metadata = list.node.extra().virtual_list.as_ref()?;
         if list.rect.height() <= 0.0 {
             return None;
         }
@@ -3534,22 +4048,19 @@ impl Tree {
         }
     }
     fn refresh_virtual_anchors(&mut self) {
-        let list_ids: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.node.virtual_list.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for list_id in list_ids {
+        let lists: Vec<String> = self.index.virtual_lists.iter().cloned().collect();
+        for list_id in lists {
             self.refresh_virtual_anchor(&list_id);
         }
     }
     fn restore_virtual_anchors(&mut self) {
         let lists: Vec<VirtualListRestore> = self
-            .entries
+            .index
+            .virtual_lists
             .iter()
-            .filter_map(|(list_id, entry)| {
-                let metadata = entry.node.virtual_list.as_ref()?;
+            .filter_map(|list_id| {
+                let entry = self.entries.get(list_id)?;
+                let metadata = entry.node.extra().virtual_list.as_ref()?;
                 Some(VirtualListRestore {
                     list_id: list_id.clone(),
                     anchor: entry.virtual_anchor.clone(),
@@ -3625,6 +4136,7 @@ impl Tree {
                 list.virtual_scroll_generation = request.generation;
                 list.virtual_following_tail = list
                     .node
+                    .extra()
                     .virtual_list
                     .as_ref()
                     .is_some_and(|metadata| metadata.follow_tail)
@@ -3651,12 +4163,7 @@ impl Tree {
         }
     }
     fn measure_virtual_rows(&mut self) {
-        let active: HashSet<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.node.virtual_list.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
+        let active: HashSet<String> = self.index.virtual_lists.clone();
         self.virtual_measurements
             .retain(|id, _| active.contains(id));
 
@@ -3710,11 +4217,23 @@ impl Tree {
         self.land_rich();
         // What the last frame left offscreen goes first: this layout starts from a whole tree.
         self.finish_deferred_layout()?;
+        // Outside the frame loop (an inspection, a hidden window) every box is laid out.
+        if !self.defer_offscreen {
+            self.finish_deferred_subtrees(std::time::Duration::MAX)?;
+        }
         self.compute_layout(width, height)?;
         if !self.scroll_requests.is_empty() {
             let held = self.rich_scrolls_to_hold();
             self.apply_scroll_requests();
             self.hold_rich_scrolls(held);
+        }
+        // Subtrees a layout left out lay out once this layout, a scroll or a `scrollTo` brings
+        // them near the window: before anything paints or hit-tests them.
+        if self.defer_offscreen && !self.finish_near_deferred_subtrees(width, height)? {
+            self.undefer_subtrees();
+            self.dirty.full = true;
+            self.dirty.layout = true;
+            self.compute_layout(width, height)?;
         }
         Ok(())
     }
@@ -3789,15 +4308,23 @@ impl Tree {
             self.dirty.paint = true;
             return Ok(());
         }
-        if self.defer_offscreen && !self.dirty.full && self.laid_out_size == Some((width, height)) {
+        // Not while subtrees are left out: a boundary found inside one would lay out against a
+        // parent never laid out.
+        if self.defer_offscreen
+            && !self.dirty.full
+            && self.laid_out_size == Some((width, height))
+            && self.deferred_subtrees.is_empty()
+        {
             self.defer_offscreen_texts(width, height);
         }
+        self.mark_dirty_paths();
         let (text, entries, deferred) = (&mut self.text, &self.entries, &self.deferred_texts);
         text.prepare_dirty(
-            entries
+            self.dirty_entries
                 .iter()
-                .filter(|(id, entry)| entry.measure_dirty && !deferred.contains(id.as_str()))
-                .map(|(_, entry)| &*entry.node),
+                .filter_map(|key| entries.get(key))
+                .filter(|entry| entry.measure_dirty && !deferred.contains(&entry.node.key))
+                .map(|entry| &*entry.node),
         );
         if !self.dirty.full && self.laid_out_size == Some((width, height)) {
             self.settle_same_size_texts();
@@ -3810,12 +4337,29 @@ impl Tree {
             self.dirty.layout = false;
             self.dirty.text = false;
             self.dirty.paint = true;
+            self.prune_dirty_entries();
             return Ok(());
         }
         // The whole tree lays out: the texts left for after the frame are part of it.
         self.prepare_deferred_texts();
+        let relayout = self.laid_out_size.is_some();
         self.laid_out_size = None;
-        let root = self.build_layout(&self.root.clone(), Some((width, height)))?;
+        self.undefer_subtrees();
+        if self.defer_offscreen && relayout {
+            self.defer_offscreen_subtrees(width, height);
+        }
+        let root_key = self.root_key();
+        let root = self.build_layout(root_key, Some((width, height)))?;
+        // Every change was marked (`dirty_entries`): none is left out of the build.
+        #[cfg(test)]
+        assert!(
+            self.entries.values().all(|entry| {
+                !(entry.layout_dirty || entry.structure_dirty || entry.measure_dirty)
+                    && entry.layout_id.is_some()
+            }),
+            "a change never reached the layout tree"
+        );
+        self.prune_dirty_entries();
         let text = &mut self.text;
         let nodes = &self.entries;
         let images = &self.images;
@@ -3835,9 +4379,14 @@ impl Tree {
             )
             .map_err(|e| e.to_string())?;
         self.positions(
-            &self.root.clone(),
+            root_key,
             (f64::from(self.viewport.0), f64::from(self.viewport.1)),
         )?;
+        // What the layout moved near the window lays out now.
+        if !self.finish_near_deferred_subtrees(width, height)? {
+            self.undefer_subtrees();
+            return self.compute_layout(width, height);
+        }
         self.restore_virtual_anchors();
         self.measure_virtual_rows();
         self.refresh_virtual_anchors();
@@ -3855,12 +4404,60 @@ impl Tree {
         Ok(())
     }
 
+    /// Marks the way from every changed entry up to the root (`subtree_dirty`), so a build
+    /// goes only into subtrees holding a change.
+    fn mark_dirty_paths(&mut self) {
+        for &key in &self.dirty_entries {
+            let Some(entry) = self.entries.get_mut(key) else {
+                continue;
+            };
+            entry.subtree_dirty = true;
+            let mut current = entry.parent;
+            while let Some(node) = current {
+                let Some(entry) = self.entries.get_mut(node) else {
+                    break;
+                };
+                if entry.subtree_dirty {
+                    break;
+                }
+                entry.subtree_dirty = true;
+                current = entry.parent;
+            }
+        }
+    }
+
+    /// The root's handle.
+    pub(crate) fn root_key(&self) -> NodeKey {
+        self.entries
+            .key(&self.root)
+            .expect("the root is in the tree")
+    }
+
+    /// The handle of the node with this id; for none in the tree, the handle no node has (no
+    /// state is kept under it).
+    pub(crate) fn key_of(&self, id: &str) -> NodeKey {
+        self.entries.key(id).unwrap_or_default()
+    }
+
+    /// Drops the handles whose change is in the layout tree now, or that are gone.
+    fn prune_dirty_entries(&mut self) {
+        let entries = &self.entries;
+        self.dirty_entries.retain(|key| {
+            entries.get(key).is_some_and(|entry| {
+                entry.layout_dirty
+                    || entry.structure_dirty
+                    || entry.measure_dirty
+                    || entry.layout_id.is_none()
+            })
+        });
+    }
+
     /// The unrounded window position `positions` laid `id` out at (the viewport origin for none).
-    fn absolute_origin(&self, id: Option<&str>) -> Result<(f64, f64), String> {
+    fn absolute_origin(&self, id: Option<NodeKey>) -> Result<(f64, f64), String> {
         let Some(id) = id else {
             return Ok((f64::from(self.viewport.0), f64::from(self.viewport.1)));
         };
-        let parent = self.absolute_origin(self.entries[id].parent.as_deref())?;
+        let parent = self.absolute_origin(self.entries[id].parent)?;
         self.layout_origin(id, parent)
     }
     /// The boxes of these nodes as of the last layout, shaped like their `size`
@@ -3898,10 +4495,10 @@ impl Tree {
     /// on the content box: sent on first layout and whenever it changes.
     fn report_sizes(&mut self) {
         let mut seen: HashSet<String> = HashSet::default();
-        for (id, entry) in &self.entries {
-            if !entry.node.report_size {
+        for id in &self.index.report_sizes {
+            let Some(entry) = self.entries.get(id).filter(|entry| entry.node.report_size) else {
                 continue;
-            }
+            };
             seen.insert(id.clone());
             let pad = entry.node.insets("padding");
             let border = entry.node.insets("borderWidth");
@@ -3930,15 +4527,33 @@ impl Tree {
         self.reported_sizes.retain(|id, _| seen.contains(id));
     }
 
-    fn build_layout(&mut self, id: &str, viewport: Option<(f32, f32)>) -> Result<NodeId, String> {
-        let child_ids = self.entries[id].children.clone();
+    fn build_layout(
+        &mut self,
+        id: NodeKey,
+        viewport: Option<(f32, f32)>,
+    ) -> Result<NodeId, String> {
+        let entry = &mut self.entries[id];
+        // Nothing in it changed since the last build (`mark_dirty_paths`): the layout tree
+        // already holds it as it is. Every change reaches the layout tree, inside deferred
+        // subtrees too: what measures them (their parent's intrinsic sizes) reads it.
+        if !entry.subtree_dirty
+            && viewport.is_none()
+            && let Some(layout_id) = entry.layout_id
+        {
+            return Ok(layout_id);
+        }
+        entry.subtree_dirty = false;
+        // Lent out while the subtree builds: nothing there reads an ancestor's children.
+        let child_ids = std::mem::take(&mut entry.children);
         let children = child_ids
             .iter()
-            .map(|child| self.build_layout(child, None))
-            .collect::<Result<Vec<_>, _>>()?;
-        let suppress_root_chrome = self.window_chrome_suppressed && id == self.root;
+            .map(|&child| self.build_layout(child, None))
+            .collect::<Result<Vec<_>, _>>();
+        let entry = &mut self.entries[id];
+        entry.children = child_ids;
+        let children = children?;
+        let suppress_root_chrome = self.window_chrome_suppressed && entry.node.id == self.root;
         let fullscreen = self.window_fullscreen;
-        let entry = self.entries.get_mut(id).unwrap();
         let moved = (entry.layout_dirty && entry.inset_only && viewport.is_none())
             .then_some(entry.layout_id)
             .flatten()
@@ -3997,7 +4612,7 @@ impl Tree {
             self.layout_nodes_created += 1;
             let layout_id = self
                 .layout
-                .new_leaf_with_context(Style::default(), id.to_string())
+                .new_leaf_with_context(Style::default(), id)
                 .map_err(|e| e.to_string())?;
             self.layout
                 .set_style_shared(layout_id, style.unwrap())
@@ -4016,19 +4631,20 @@ impl Tree {
         entry.measure_dirty = false;
         Ok(layout_id)
     }
-    fn positions(&mut self, id: &str, parent: (f64, f64)) -> Result<BoxRect, String> {
+    fn positions(&mut self, id: NodeKey, parent: (f64, f64)) -> Result<BoxRect, String> {
         let origin = self.layout_origin(id, parent)?;
-        let entry = self.entries.get_mut(id).unwrap();
+        let entry = &mut self.entries[id];
         let layout = self
             .layout
             .layout(entry.layout_id.unwrap())
             .map_err(|e| e.to_string())?;
         // `followTail`: a scroll area at its end (or new) stays there as its content grows.
         let follow = entry.node.follow_tail
-            && ((entry.node.kind == "scroll" && entry.node.virtual_list.is_none())
+            && ((entry.node.kind == "scroll" && entry.node.extra().virtual_list.is_none())
                 || entry.node.kind == "textarea");
-        let horizontal = entry.node.scroll_orientation == "horizontal";
+        let horizontal = entry.node.scroll_orientation == ScrollOrientation::Horizontal;
         let (before_x, before_y) = (entry.scroll_x, entry.scroll);
+        let (was_rect, was_bounds) = (entry.rect, entry.bounds);
         let at_end = follow
             && if horizontal {
                 entry.scroll_x >= entry.scroll_max_x - 0.5
@@ -4039,13 +4655,13 @@ impl Tree {
             (origin.0.round(), origin.1.round()),
             (layout.size.width as f64, layout.size.height as f64),
         );
-        entry.scroll_max_x = if entry.node.kind == "scroll"
+        entry.scroll_max_x = if entry.node.kind == NodeKind::Scroll
             && matches!(
-                entry.node.scroll_orientation.as_str(),
-                "horizontal" | "both"
+                entry.node.scroll_orientation,
+                ScrollOrientation::Horizontal | ScrollOrientation::Both
             ) {
             layout.scroll_width() as f64
-        } else if entry.node.kind == "code" {
+        } else if entry.node.kind == NodeKind::Code {
             let pad = entry.node.insets("padding");
             let border = entry.node.insets("borderWidth");
             let viewport =
@@ -4057,11 +4673,13 @@ impl Tree {
         } else {
             0.0
         };
-        entry.scroll_max = if entry.node.kind == "scroll"
-            && matches!(entry.node.scroll_orientation.as_str(), "vertical" | "both")
-        {
+        entry.scroll_max = if entry.node.kind == NodeKind::Scroll
+            && matches!(
+                entry.node.scroll_orientation,
+                ScrollOrientation::Vertical | ScrollOrientation::Both
+            ) {
             layout.scroll_height() as f64
-        } else if entry.node.kind == "textarea" {
+        } else if entry.node.kind == NodeKind::Textarea {
             let pad = entry.node.insets("padding");
             let border = entry.node.insets("borderWidth");
             let width = (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64)
@@ -4088,7 +4706,7 @@ impl Tree {
                 (entry.scroll, entry.scroll_max)
             };
             let event = json!({
-                "type":"scroll", "id":id, "offset":offset, "max":max,
+                "type":"scroll", "id":entry.node.id, "offset":offset, "max":max,
                 "offsetX":entry.scroll_x, "offsetY":entry.scroll,
                 "maxX":entry.scroll_max_x, "maxY":entry.scroll_max,
                 "source":"layout"
@@ -4099,13 +4717,13 @@ impl Tree {
         let clips = clips_overflow(&entry.node);
         // A blurred box paints three standard deviations past its edge.
         // Text paints past its box (accents over capitals, descenders under a tight line-height).
-        let ink = if matches!(entry.node.kind.as_str(), "text" | "markdown") && !clips {
+        let ink = if matches!(entry.node.kind, NodeKind::Text | NodeKind::Markdown) && !clips {
             f64::from(entry.node.font_size(14.0))
         } else {
             0.0
         };
         // A slider's thumb (and its shadow) may reach past the box.
-        let thumb = if entry.node.kind == "slider" {
+        let thumb = if entry.node.kind == NodeKind::Slider {
             slider::slider_overflow(&entry.node, entry.rect)
         } else {
             0.0
@@ -4117,26 +4735,38 @@ impl Tree {
             entry.bounds = bounds;
             return Ok(bounds);
         }
-        let children = entry.children.clone();
-        for child in children {
-            let child_bounds = self.positions(&child, origin)?;
+        // Its subtree was left as it was: what it holds is taken to move with it.
+        if entry.layout_deferred {
             if !clips {
-                bounds = bounds.union(child_bounds);
+                bounds = bounds.union(was_bounds + (entry.rect.origin() - was_rect.origin()));
+            }
+            entry.bounds = bounds;
+            return Ok(bounds);
+        }
+        // Lent out while the children are placed, as `build_layout` does.
+        let children = std::mem::take(&mut entry.children);
+        let mut placed = Ok(());
+        for &child in &children {
+            match self.positions(child, origin) {
+                Ok(child_bounds) if !clips => bounds = bounds.union(child_bounds),
+                Ok(_) => {}
+                Err(error) => {
+                    placed = Err(error);
+                    break;
+                }
             }
         }
-        self.entries.get_mut(id).unwrap().bounds = bounds;
+        let entry = &mut self.entries[id];
+        entry.children = children;
+        placed?;
+        entry.bounds = bounds;
         Ok(bounds)
     }
     fn resolve_highlights(&mut self) {
         self.highlight_ranges.clear();
         // No search highlight anywhere (nearly every frame of nearly every app): nothing to match.
         // (With counts reported before, the full pass below reports them gone.)
-        if self.highlight_counts.is_empty()
-            && !self
-                .entries
-                .values()
-                .any(|entry| entry.node.highlight.is_some())
-        {
+        if self.highlight_counts.is_empty() && self.index.highlights.is_empty() {
             self.highlight_focus.clear();
             self.highlight_match_cache.clear();
             return;
@@ -4146,11 +4776,11 @@ impl Tree {
         let mut focus = HashMap::default();
         let mut focus_requests = Vec::new();
         let mut groups: HashMap<String, Vec<String>> = HashMap::default();
-        for id in &self.order {
+        for id in self.order() {
             let entry = &self.entries[id];
             if entry.rect.width() <= 0.0
                 || entry.rect.height() <= 0.0
-                || self.is_virtual_parked(id)
+                || self.is_virtual_parked(self.entries.id(*id))
                 || !matches!(
                     entry.node.kind.as_str(),
                     "text" | "markdown" | "code" | "diff"
@@ -4158,21 +4788,21 @@ impl Tree {
             {
                 continue;
             }
-            let mut ancestor = Some(id.as_str());
+            let mut ancestor = Some(*id);
             while let Some(candidate) = ancestor {
                 let parent = &self.entries[candidate];
-                if parent.node.highlight.is_some() {
+                if parent.node.extra().highlight.is_some() {
                     groups
-                        .entry(candidate.to_string())
+                        .entry(parent.node.id.clone())
                         .or_default()
-                        .push(id.clone());
+                        .push(entry.node.id.clone());
                     break;
                 }
-                ancestor = parent.parent.as_deref();
+                ancestor = parent.parent;
             }
         }
         for (owner_id, leaves) in groups {
-            let Some(highlight) = self.entries[&owner_id].node.highlight.as_ref() else {
+            let Some(highlight) = self.entries[&owner_id].node.extra().highlight.as_ref() else {
                 continue;
             };
             let mut content = String::new();
@@ -4339,6 +4969,9 @@ impl Tree {
     }
 
     fn scroll_highlight_into_view(&mut self, id: &str, range: Range<usize>) {
+        if let Err(message) = self.finish_deferred_holding(id) {
+            self.warnings.push(message);
+        }
         let Some(entry) = self.entries.get(id) else {
             return;
         };
@@ -4369,12 +5002,12 @@ impl Tree {
                 (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
             if node.kind == "markdown" {
                 self.text
-                    .reveal_markdown_range(id, range.start, range.end, width);
+                    .reveal_markdown_range(self.key_of(id), range.start, range.end, width);
             }
             let wrap = (node.kind != "code").then_some(width);
             let Some(wash) = self
                 .text
-                .range_rects(id, range.start, range.end, wrap)
+                .range_rects(self.key_of(id), range.start, range.end, wrap)
                 .into_iter()
                 .next()
             else {
@@ -4410,11 +5043,12 @@ impl Tree {
             target = target + Vec2::new(current - self.entries[id].scroll_x, 0.0);
             self.pending_layout_events.extend(events);
         }
-        let mut parent = self.entries[id].parent.clone();
-        while let Some(parent_id) = parent {
-            let entry = &self.entries[&parent_id];
-            let next = entry.parent.clone();
+        let mut parent = self.entries[id].parent;
+        while let Some(parent_key) = parent {
+            let entry = &self.entries[parent_key];
+            let next = entry.parent;
             if entry.node.kind == "scroll" {
+                let parent_id = entry.node.id.clone();
                 let viewport = self.visible_rect(&parent_id).unwrap();
                 let old_x = entry.scroll_x;
                 let old_y = entry.scroll;
@@ -4437,8 +5071,11 @@ impl Tree {
         }
     }
     /// Records that `id` paints differently (`paint_changed`).
-    fn mark_paint_changed(&mut self, id: &str) {
-        if self.paint_changed_most || self.paint_changed.contains(id) {
+    fn mark_paint_changed(&mut self, id: impl EntryKey) {
+        let Some(key) = id.key_in(&self.entries) else {
+            return;
+        };
+        if self.paint_changed_most || self.paint_changed.contains(&key) {
             return;
         }
         if (self.paint_changed.len() + 1) * 2 >= self.entries.len() {
@@ -4446,7 +5083,7 @@ impl Tree {
             self.paint_changed.clear();
             return;
         }
-        self.paint_changed.insert(id.to_string());
+        self.paint_changed.insert(key);
     }
 
     pub(crate) fn paint<P: PaintTarget>(&mut self, scale: f64, target: &mut P) {
@@ -4462,22 +5099,16 @@ impl Tree {
         }
         self.painted_nodes = 0;
         self.video_painted.clear();
-        (self.paint_has_links, self.paint_has_decorations) = (false, false);
-        for entry in self.entries.values() {
-            let node = &entry.node;
-            self.paint_has_links |= node
-                .control
-                .as_ref()
-                .is_some_and(|control| control.role == "link");
-            self.paint_has_decorations |= style_sets_anywhere(node, "textDecoration");
-            if self.paint_has_links && self.paint_has_decorations {
-                break;
-            }
-        }
+        self.composed_spins_now.clear();
+        self.spins_shown_now.clear();
+        (self.paint_has_links, self.paint_has_decorations) = (
+            !self.index.links.is_empty(),
+            !self.index.decorations.is_empty(),
+        );
         self.paint_moves = target.moves_spans();
         if !self.paint_moves {
-            for id in std::mem::take(&mut self.paint_moved) {
-                self.mark_paint_changed(&id);
+            for key in std::mem::take(&mut self.paint_moved) {
+                self.mark_paint_changed(key);
             }
             // Painted elsewhere, the last Vello frame's record is of no use any more.
             self.scene_cache = Default::default();
@@ -4491,27 +5122,23 @@ impl Tree {
         self.paint_holds_changed.clear();
         self.paint_changed_depth = 0;
         if self.paint_reuse {
-            for id in &self.paint_changed {
-                let mut current = Some(id.as_str());
-                while let Some(id) = current {
-                    if !self.paint_holds_changed.insert(id.to_string()) {
+            for &key in &self.paint_changed {
+                let mut current = Some(key);
+                while let Some(key) = current {
+                    if !self.paint_holds_changed.insert(key) {
                         break;
                     }
-                    current = self
-                        .entries
-                        .get(id)
-                        .and_then(|entry| entry.parent.as_deref());
+                    current = self.entries.get(key).and_then(|entry| entry.parent);
                 }
             }
             // A moved subtree is reused, moved: what holds it paints again.
-            for id in &self.paint_moved_parents {
-                let mut current = self.entries.contains_key(id).then_some(id.as_str());
-                while let Some(id) = current {
-                    if self.paint_holds_changed.contains(id) {
+            for &key in &self.paint_moved_parents {
+                let mut current = self.entries.contains_key(key).then_some(key);
+                while let Some(key) = current {
+                    if !self.paint_holds_changed.insert(key) {
                         break;
                     }
-                    self.paint_holds_changed.insert(id.to_string());
-                    current = self.entries[id].parent.as_deref();
+                    current = self.entries[key].parent;
                 }
             }
         }
@@ -4525,15 +5152,21 @@ impl Tree {
             // It paints apart from what holds it but reads it (`currentColor`, a link's colour,
             // `textDecoration`): a change there is a change above it.
             let changed_above = self.paint_reuse
-                && std::iter::successors(self.entries[&portal].parent.as_deref(), |id| {
-                    self.entries[*id].parent.as_deref()
+                && std::iter::successors(self.entries[&portal].parent, |&key| {
+                    self.entries[key].parent
                 })
-                .any(|id| self.paint_changed.contains(id));
+                .any(|key| self.paint_changed.contains(&key));
             self.paint_changed_depth += usize::from(changed_above);
             self.paint_node(&portal, offset, scale, root_rect, target);
             self.paint_changed_depth -= usize::from(changed_above);
         }
         self.paint_frame_overlay(scale, root_rect, target);
+        self.composed_spins = std::mem::take(&mut self.composed_spins_now);
+        self.spins_shown = std::mem::take(&mut self.spins_shown_now);
+        if !self.spin_images.is_empty() {
+            let composed = &self.composed_spins;
+            self.spin_images.retain(|id, _| composed.contains(id));
+        }
         self.paints += 1;
         self.paint_has_links = true;
         self.paint_has_decorations = true;
@@ -4671,7 +5304,7 @@ impl Tree {
                 ..VisualState::default()
             };
         }
-        let otp_slot_focused = node.control.as_ref().is_some_and(|control| {
+        let otp_slot_focused = node.extra().control.as_ref().is_some_and(|control| {
             if control.role != "otpSlot" || control.group.is_empty() {
                 return false;
             }
@@ -4684,7 +5317,7 @@ impl Tree {
             let Some(input) = self.entries.get(focused) else {
                 return false;
             };
-            let value = input.node.value.as_deref().unwrap_or("");
+            let value = input.node.extra().value.as_deref().unwrap_or("");
             // A selected character (a clicked filled slot) marks its own slot.
             let position = match self.selection_anchor {
                 Some(anchor) if anchor != self.caret => anchor.min(self.caret),
@@ -4728,14 +5361,14 @@ impl Tree {
             };
             // Most boxes set no decoration in any state: skip working out their state.
             if !style_sets_anywhere(&entry.node, "textDecoration") {
-                current = entry.parent.as_deref();
+                current = self.entries.parent_of(entry);
                 continue;
             }
             let state = self.visual_state_for(current_id, &entry.node);
             if let Some(value) = visual_value(&entry.node, "textDecoration", state).as_str() {
                 return value.to_string();
             }
-            current = entry.parent.as_deref();
+            current = self.entries.parent_of(entry);
         }
         "none".into()
     }
@@ -4748,7 +5381,7 @@ impl Tree {
                 break;
             };
             if !style_sets_anywhere(&entry.node, "textDecoration") {
-                current = entry.parent.as_deref();
+                current = self.entries.parent_of(entry);
                 continue;
             }
             let state = self.visual_state_for(current_id, &entry.node);
@@ -4757,7 +5390,7 @@ impl Tree {
                     .as_str()
                     .map_or_else(Default::default, crate::text::DecorationStyle::parse);
             }
-            current = entry.parent.as_deref();
+            current = self.entries.parent_of(entry);
         }
         Default::default()
     }
@@ -4767,11 +5400,12 @@ impl Tree {
         if !self.paint_has_links {
             return None;
         }
-        let mut current = self.entries.get(id)?.parent.as_deref();
+        let mut current = self.entries.parent_of(self.entries.get(id)?);
         while let Some(current_id) = current {
             let entry = self.entries.get(current_id)?;
             if entry
                 .node
+                .extra()
                 .control
                 .as_ref()
                 .is_some_and(|control| control.role == "link")
@@ -4781,7 +5415,7 @@ impl Tree {
                     visual_string(&entry.node, "foreground", "#18181b", state).to_string(),
                 );
             }
-            current = entry.parent.as_deref();
+            current = self.entries.parent_of(entry);
         }
         None
     }
@@ -4819,7 +5453,7 @@ impl Tree {
         let text_paint = if node.kind == "text" {
             let pad = simple.padding;
             let available_width = (rect.width() - pad[1] as f64 - pad[3] as f64).max(0.0) as f32;
-            let (width, height) = self.text.measure(id, Some(available_width));
+            let (width, height) = self.text.measure(self.key_of(id), Some(available_width));
             // As the full paint decides: only a text that fits its box draws unclipped.
             if f64::from(width) > rect.width() + 0.5 || f64::from(height) > rect.height() + 0.5 {
                 return false;
@@ -4854,8 +5488,8 @@ impl Tree {
         let entry = &self.entries[id];
         let radii = simple.radii;
         let shape = RoundedRect::from_rect(rect, (radii[0], radii[1], radii[2], radii[3]));
-        let children = self.paint_order(&entry.children);
         let scrolled = Vec2::new(entry.scroll_x, entry.scroll) + self.overscroll_of(id);
+        let children = self.paint_children(id, offset + scrolled, clip, false);
         self.painted_nodes += 1;
         let background = colour_from(&background_vector(&node.style["background"]));
         if background.components[3] > 0.0 {
@@ -4876,37 +5510,39 @@ impl Tree {
             );
         }
         for child in &children {
-            if self.entries[child].node.portal {
-                continue;
-            }
             self.paint_node(child, offset + scrolled, scale, clip, target);
         }
         true
     }
 
-    /// `children` in the order they paint: by stacking level, ties in document order. Each
-    /// level is looked up once; a list whose children share one level (nearly every one) is
-    /// already in order and is not sorted.
-    fn paint_order(&self, children: &[String]) -> Vec<String> {
-        if self.stacking.is_empty() {
-            return children.to_vec();
-        }
-        let levels: Vec<f32> = children
+    /// The children of `id` to paint at `offset` inside `clip`, in paint order (by stacking
+    /// level, ties in document order): portals only when `portals`, and none `paint_node`
+    /// would paint nothing of. A long list costs a bounds test per row, not a paint call.
+    fn paint_children(&self, id: &str, offset: Vec2, clip: BoxRect, portals: bool) -> Vec<String> {
+        let entry = &self.entries[id];
+        self.hit_order(id, &entry.children)
             .iter()
-            .map(|child| self.stacking.get(child).copied().unwrap_or(0.0))
-            .collect();
-        if levels
-            .windows(2)
-            .all(|pair| pair[0].total_cmp(&pair[1]).is_le())
-        {
-            return children.to_vec();
-        }
-        let mut order: Vec<usize> = (0..children.len()).collect();
-        order.sort_by(|a, b| levels[*a].total_cmp(&levels[*b]));
-        order
-            .into_iter()
-            .map(|index| children[index].clone())
+            .map(|&child| &self.entries[child])
+            .filter(|child| {
+                (portals || !child.node.portal)
+                    && !self.paint_culled(&child.node.id, child, offset, clip)
+            })
+            .map(|child| child.node.id.clone())
             .collect()
+    }
+
+    /// Whether a node and its subtree lie wholly outside `clip` and nothing can bring them in:
+    /// no transform (it maps the clip), filter (its shadow reaches past the bounds) or motion.
+    fn paint_culled(&self, id: &str, entry: &Entry, offset: Vec2, clip: BoxRect) -> bool {
+        let bounds = entry.bounds + Vec2::new(-offset.x, -offset.y);
+        (bounds.x1 <= clip.x0
+            || bounds.x0 >= clip.x1
+            || bounds.y1 <= clip.y0
+            || bounds.y0 >= clip.y1)
+            && entry.motions.is_empty()
+            && entry.node.style.get("filter").is_none()
+            && ((self.animating.is_empty() && self.transformed.is_empty())
+                || self.node_transform(id, offset).is_none())
     }
     /// Paints one node and its subtree, applying its `transform` (translate /
     /// scale about the box centre) to everything underneath. Layout, hit
@@ -4922,6 +5558,17 @@ impl Tree {
         // Retained painting: a plain subtree records what it paints under a key of where, how
         // and how large it paints, and the next frame adds that again when nothing in it, above
         // it or around it changed (`paint_changed`, `dirty.full_paint`).
+        if !self.spinning.is_empty()
+            && self.spin_compositing.as_deref() != Some(id)
+            && self.spinning.contains(id)
+        {
+            // Visited every frame the target records, whatever repaints: a reused parent would
+            // drop its compositor layer, or leave it out of `spins_shown` and stop its turning.
+            target.cache_taint();
+            if target.composes_spin() && self.compose_spin(id, offset, scale, clip, target) {
+                return;
+            }
+        }
         let Some(entry) = self.entries.get(id) else {
             return;
         };
@@ -4962,10 +5609,10 @@ impl Tree {
             && bounds.x1 <= clip.x1
             && bounds.y1 <= clip.y1;
         // Without reuse this frame (most of the tree changed) nothing is looked up.
-        let own_changed = self.paint_reuse && self.paint_changed.contains(id);
+        let own_changed = self.paint_reuse && self.paint_changed.contains(&entry.node.key);
         let reuse = self.paint_reuse
             && self.paint_changed_depth == 0
-            && !self.paint_holds_changed.contains(id);
+            && !self.paint_holds_changed.contains(&entry.node.key);
         if target.cache_begin_at(key, reuse, origin, movable) {
             return;
         }
@@ -5158,6 +5805,227 @@ impl Tree {
         true
     }
 
+    /// Hands spinner `id` to the system compositor (`PaintTarget::spin_layer`): its subtree
+    /// painted once, unturned, on the CPU, then turned by the compositor at the display's
+    /// rate. Only a plain turn about the box's centre qualifies (no other transform, motion or
+    /// filter), with nothing painted after it over where it turns. False, painting nothing,
+    /// otherwise: the subtree paints turned in the frame.
+    fn compose_spin<P: PaintTarget>(
+        &mut self,
+        id: &str,
+        offset: Vec2,
+        scale: f64,
+        clip: BoxRect,
+        target: &mut P,
+    ) -> bool {
+        let Some(entry) = self.entries.get(id) else {
+            return false;
+        };
+        let node = &entry.node;
+        let Some(period) = spin_period(node) else {
+            return false;
+        };
+        // A mask over it fades it in the frame; a layer above the frame would not be.
+        let masked = std::iter::successors(Some(id), |current| {
+            self.entries.parent_of(self.entries.get(*current)?)
+        })
+        .any(|current| {
+            self.entries.get(current).is_some_and(|entry| {
+                entry
+                    .node
+                    .style
+                    .get("maskImage")
+                    .is_some_and(|mask| !mask.is_null())
+            })
+        });
+        if masked
+            || !entry.motions.is_empty()
+            || node.string("display", "flex") == "none"
+            || style_sets_anywhere(node, "transform")
+            || node.style.get("transformMatrix").is_some()
+            || node.style.get("filter").is_some()
+        {
+            return false;
+        }
+        let shown = Vec2::new(-offset.x, -offset.y);
+        let (rect, bounds) = (entry.rect + shown, entry.bounds + shown);
+        let pivot = rect.center();
+        // Turning, the subtree sweeps the circle through its farthest corner.
+        let reach = [
+            (bounds.x0, bounds.y0),
+            (bounds.x1, bounds.y0),
+            (bounds.x0, bounds.y1),
+            (bounds.x1, bounds.y1),
+        ]
+        .iter()
+        .map(|&(x, y)| (x - pivot.x).hypot(y - pivot.y))
+        .fold(0.0, f64::max);
+        let swept = BoxRect::new(
+            pivot.x - reach,
+            pivot.y - reach,
+            pivot.x + reach,
+            pivot.y + reach,
+        );
+        if swept.intersect(clip).is_zero_area() || self.painted_over(id, swept) {
+            return false;
+        }
+        let device = BoxRect::new(
+            (bounds.x0 * scale).floor(),
+            (bounds.y0 * scale).floor(),
+            (bounds.x1 * scale).ceil(),
+            (bounds.y1 * scale).ceil(),
+        );
+        let (width, height) = (device.width(), device.height());
+        if !(width >= 1.0 && height >= 1.0 && width <= 1024.0 && height <= 1024.0) {
+            return false;
+        }
+        let origin = Vec2::new(device.x0 / scale, device.y0 / scale);
+        let local = BoxRect::new(0.0, 0.0, width / scale, height / scale);
+        let previous = self.spin_compositing.replace(id.to_string());
+        let key = {
+            let mut hasher = crate::paint::PaintHasher::new();
+            {
+                let mut mapped = crate::paint::TransformTarget::new(&mut hasher);
+                self.paint_clipped(id, offset + origin, scale, local, &mut mapped);
+            }
+            hasher.finish() ^ ((width as u64) << 32 | height as u64)
+        };
+        let image = match self.spin_images.get(id).filter(|(last, _)| *last == key) {
+            Some((_, image)) => image.clone(),
+            None => {
+                let filter = crate::paint::FilterSpec {
+                    blur: 0.0,
+                    shadow: None,
+                };
+                let pixels =
+                    crate::paint::rasterize_filtered(width as u16, height as u16, filter, |cpu| {
+                        let mut mapped = crate::paint::TransformTarget::new(cpu);
+                        self.paint_clipped(id, offset + origin, scale, local, &mut mapped);
+                    });
+                let image = ImageData {
+                    data: Blob::new(Arc::new(pixels)),
+                    format: ImageFormat::Rgba8,
+                    alpha_type: ImageAlphaType::AlphaPremultiplied,
+                    width: width as u32,
+                    height: height as u32,
+                };
+                self.spin_images
+                    .insert(id.to_string(), (key, image.clone()));
+                image
+            }
+        };
+        self.spin_compositing = previous;
+        let layer = crate::paint::SpinLayer {
+            image: &image,
+            key,
+            origin: vello::kurbo::Point::new(device.x0, device.y0),
+            pivot: vello::kurbo::Point::new(pivot.x * scale, pivot.y * scale),
+            period_ms: period,
+            angle: std::f64::consts::TAU * (self.motion_time_ms.rem_euclid(period) / period),
+        };
+        if !target.spin_layer(id, &layer) {
+            return false;
+        }
+        self.painted_nodes += 1;
+        self.composed_spins_now.insert(id.to_string());
+        self.spins_shown_now.insert(id.to_string());
+        true
+    }
+
+    /// Whether anything painted after `id` (not inside it) may show in `area` (window
+    /// coordinates): a compositor layer for `id` would wrongly cover it.
+    fn painted_over(&self, id: &str, area: BoxRect) -> bool {
+        // Walked in paint order (`paint_node_content`, portals after the root), only into
+        // boxes reaching `area`; `id` itself and what precedes it do not count.
+        struct Walk<'a> {
+            id: &'a str,
+            area: BoxRect,
+            /// `id`'s ancestors: before `id`, only they lead to what paints after it.
+            chain: Vec<&'a str>,
+            after: bool,
+        }
+        fn walk(tree: &Tree, node: &str, offset: Vec2, state: &mut Walk<'_>) -> bool {
+            let (id, area) = (state.id, state.area);
+            if node == id {
+                state.after = true;
+                return false;
+            }
+            if !state.after && !state.chain.contains(&node) {
+                return false;
+            }
+            let Some(entry) = tree.entries.get(node) else {
+                return false;
+            };
+            let after = state.after;
+            let shown = Vec2::new(-offset.x, -offset.y);
+            let rect = entry.rect + shown;
+            let reaches = !(entry.bounds + shown).intersect(area).is_zero_area();
+            // Anything after it reaching there may paint there, now or in a state (a hover
+            // background, a focus outline): none may.
+            if after {
+                return reaches;
+            }
+            // An ancestor paints its scrollbars after what it holds.
+            if !after
+                && (entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0)
+                && matches!(entry.node.kind.as_str(), "scroll" | "textarea")
+            {
+                let bars = [
+                    BoxRect::new(rect.x1 - 16.0, rect.y0, rect.x1, rect.y1),
+                    BoxRect::new(rect.x0, rect.y1 - 16.0, rect.x1, rect.y1),
+                ];
+                if bars.iter().any(|bar| !bar.intersect(area).is_zero_area()) {
+                    return true;
+                }
+            }
+            let scrolled = offset + Vec2::new(entry.scroll_x, entry.scroll);
+            for child in tree.hit_order(node, &entry.children).iter() {
+                if tree.entries[child].node.portal && !entry.node.portal {
+                    continue;
+                }
+                if walk(tree, tree.entries.id(*child), scrolled, state) {
+                    return true;
+                }
+            }
+            false
+        }
+        // Painted over everything: the frame-time overlay, and the status bar's strip.
+        if self.frame_overlay.is_some()
+            || (self.viewport.1 > 0.0 && area.y0 < f64::from(self.viewport.1))
+        {
+            return true;
+        }
+        let mut chain = Vec::new();
+        let mut current = self
+            .entries
+            .get(id)
+            .and_then(|entry| self.entries.parent_of(entry));
+        while let Some(ancestor) = current {
+            chain.push(ancestor);
+            current = self
+                .entries
+                .get(ancestor)
+                .and_then(|entry| self.entries.parent_of(entry));
+        }
+        let mut state = Walk {
+            id,
+            area,
+            chain,
+            after: false,
+        };
+        if walk(self, &self.root, Vec2::ZERO, &mut state) {
+            return true;
+        }
+        self.portal_order.iter().any(|portal| {
+            walk(
+                self,
+                portal,
+                self.ancestor_scroll_offset(portal),
+                &mut state,
+            )
+        })
+    }
+
     /// The node's transform in layout space, if it is not the identity.
     pub(crate) fn node_transform(&self, id: &str, offset: Vec2) -> Option<Affine> {
         if self.animating.is_empty() && !self.transformed.contains(id) {
@@ -5185,10 +6053,13 @@ impl Tree {
         let (scale_x, scale_y) = (at(2, 1.0), at(3, 1.0));
         let (rotate, skew_x, skew_y) = (at(4, 0.0), at(5, 0.0), at(6, 0.0));
         let (origin_x, origin_y) = (at(7, 0.5), at(8, 0.5));
+        // Painted for its compositor layer, a spinner is unturned: the compositor turns it.
         let angle = rotate.to_radians()
-            + spin_period(&entry.node).map_or(0.0, |period| {
-                std::f64::consts::TAU * (self.motion_time_ms.rem_euclid(period) / period)
-            });
+            + spin_period(&entry.node)
+                .filter(|_| self.spin_compositing.as_deref() != Some(id))
+                .map_or(0.0, |period| {
+                    std::f64::consts::TAU * (self.motion_time_ms.rem_euclid(period) / period)
+                });
         // `transformMatrix`: CSS `transform: matrix(a, b, c, d, e, f)` with
         // `transform-origin: 0 0`, applied inside the box's other transforms.
         let matrix = entry.node.style["transformMatrix"]
@@ -5258,6 +6129,14 @@ impl Tree {
         {
             return;
         }
+        if !self.spinning.is_empty()
+            && self.spinning.contains(id)
+            && self.entries[id].node.string("display", "flex") != "none"
+        {
+            self.spins_shown_now.insert(id.to_string());
+            // Its own paint is never added again either: every frame finds it shown.
+            target.cache_taint();
+        }
         // On screen: a text dropped while offscreen (`TextEngine::evict`) is shaped again.
         self.ensure_text(id);
         let entry = &self.entries[id];
@@ -5281,7 +6160,6 @@ impl Tree {
         let scroll_max_x = entry.scroll_max_x;
         let scroll_max = entry.scroll_max;
         let overscroll = self.overscroll_of(id);
-        let children = self.paint_order(&entry.children);
         self.painted_nodes += 1;
         let transform = Affine::scale(scale);
         let state = self.visual_state_for(id, &node);
@@ -5546,7 +6424,7 @@ impl Tree {
             let field_scroll = self.input_scroll_x(id);
             let content_left = rect.x0 + pad[3] as f64 + border[3];
             let (tw, th) = self.text.measure(
-                &render_node.id,
+                render_node.key,
                 if matches!(node.kind.as_str(), "text" | "markdown" | "textarea") {
                     Some(available_width)
                 } else {
@@ -5590,7 +6468,12 @@ impl Tree {
             let foreground = if let Some(values) = &foreground_vector {
                 hex_of(vector_colour(values))
             } else if matches!(node.kind.as_str(), "input" | "textarea")
-                && render_node.value.as_deref().unwrap_or("").is_empty()
+                && render_node
+                    .extra()
+                    .value
+                    .as_deref()
+                    .unwrap_or("")
+                    .is_empty()
             {
                 visual_string(&node, "placeholderColor", "#a1a1aa", state).to_string()
             } else if matches!(node.kind.as_str(), "text" | "markdown" | "code") {
@@ -5620,7 +6503,7 @@ impl Tree {
                 target.push_clip(Fill::NonZero, transform, &shadow_clip);
                 self.text.draw_shadow(
                     target,
-                    &render_node.id,
+                    &render_node,
                     (x + dx, y + dy),
                     shadow.3,
                     blur,
@@ -5635,7 +6518,7 @@ impl Tree {
             // A plain text whose lines fit its box paints inside that clip anyway (ink reaches
             // less than a font size past the box): no clip layer, which costs a layer per text.
             let text_clip = !(node.kind == "text" && ink_overflow && ime_display.is_none() && {
-                let (width, height) = self.text.measure(&render_node.id, Some(available_width));
+                let (width, height) = self.text.measure(render_node.key, Some(available_width));
                 f64::from(width) <= rect.width() + 0.5 && f64::from(height) <= rect.height() + 0.5
             });
             if text_clip && ink_overflow {
@@ -5679,7 +6562,7 @@ impl Tree {
                 let visible_markdown_bytes = (node.kind == "markdown")
                     .then(|| {
                         self.text.markdown_visible_byte_range(
-                            &render_node.id,
+                            render_node.key,
                             available_width,
                             visible_text_y,
                         )
@@ -5694,7 +6577,7 @@ impl Tree {
                             continue;
                         }
                         for wash in self.text.range_rects(
-                            &render_node.id,
+                            render_node.key,
                             highlight.range.start,
                             highlight.range.end,
                             wrap_width,
@@ -5714,7 +6597,6 @@ impl Tree {
             {
                 for selection in self.text_range_rects(
                     &node,
-                    id,
                     &node.text,
                     start,
                     end,
@@ -5763,7 +6645,6 @@ impl Tree {
                 {
                     for selection in self.text_range_rects(
                         &display.node,
-                        &display.node.id,
                         &display.value,
                         anchor.min(caret),
                         anchor.max(caret),
@@ -5784,7 +6665,6 @@ impl Tree {
                 }
                 for marked in self.text_range_rects(
                     &display.node,
-                    &display.node.id,
                     &display.value,
                     display.marked_range.0,
                     display.marked_range.1,
@@ -5841,7 +6721,7 @@ impl Tree {
                     let thickness = f64::from((node.font_size(14.0) * 0.06).clamp(1.0, 2.0));
                     for line in
                         self.text
-                            .range_rects(&render_node.id, 0, display_text.len(), wrap_width)
+                            .range_rects(render_node.key, 0, display_text.len(), wrap_width)
                     {
                         let line_y = match decoration.as_str() {
                             "underline" => y + line.y1 - thickness,
@@ -5873,14 +6753,14 @@ impl Tree {
                 let caret = if let Some(display) = &ime_display {
                     display.cursor_range.map(|(_, caret)| caret)
                 } else {
-                    let value = node.value.as_deref().unwrap_or("");
+                    let value = node.extra().value.as_deref().unwrap_or("");
                     Some(floor_boundary(value, self.caret.min(value.len())))
                 };
                 if let Some(caret) = caret {
                     let value = ime_display
                         .as_ref()
                         .map(|display| display.value.as_str())
-                        .unwrap_or_else(|| node.value.as_deref().unwrap_or(""));
+                        .unwrap_or_else(|| node.extra().value.as_deref().unwrap_or(""));
                     let edit = EditLayout {
                         node: render_node.clone(),
                         value: value.to_string(),
@@ -5960,8 +6840,8 @@ impl Tree {
                     .iter()
                     .any(|v| *v > 0.0);
                 rounded
-                    || (node.fit.as_str() != "fill"
-                        && node.fit.as_str() != "contain"
+                    || (node.extra().fit.as_str() != "fill"
+                        && node.extra().fit.as_str() != "contain"
                         && (sx - sy).abs() > 1e-9)
             });
             if clipped {
@@ -5971,7 +6851,7 @@ impl Tree {
                 let sx = rect.width() / width;
                 let sy = rect.height() / height;
                 // CSS object-fit: fill stretches each axis; contain/cover keep the ratio.
-                let (mut fx, mut fy) = match node.fit.as_str() {
+                let (mut fx, mut fy) = match node.extra().fit.as_str() {
                     "fill" => (sx, sy),
                     "contain" => (sx.min(sy), sx.min(sy)),
                     _ => (sx.max(sy), sx.max(sy)),
@@ -5987,7 +6867,7 @@ impl Tree {
                 let (key, image, fx, fy) = icon_frame::sized_icon(
                     &mut self.icon_frames,
                     &mut self.remote_requests,
-                    (node.image.is_none(), &node.src, scale),
+                    (node.extra().image.is_none(), &node.extra().src, scale),
                     (key, image, fx, fy),
                 );
                 target.draw_image(
@@ -6021,7 +6901,7 @@ impl Tree {
             // ratio inside the box, the rest shows the element's background.
             let sx = rect.width() / f64::from(frame.width);
             let sy = rect.height() / f64::from(frame.height);
-            let (fx, fy) = match node.fit.as_str() {
+            let (fx, fy) = match node.extra().fit.as_str() {
                 "fill" => (sx, sy),
                 "cover" => (sx.max(sy), sx.max(sy)),
                 "none" => (1.0, 1.0),
@@ -6152,10 +7032,7 @@ impl Tree {
             (offset + scrolled, child_clip)
         };
         self.paint_retained_scroll += usize::from(retained_scroll);
-        for child in &children {
-            if self.entries[child].node.portal && !node.portal {
-                continue;
-            }
+        for child in &self.paint_children(id, child_offset, child_clip, node.portal) {
             self.paint_node(child, child_offset, scale, child_clip, target);
         }
         self.paint_retained_scroll -= usize::from(retained_scroll);
@@ -6274,7 +7151,7 @@ impl Tree {
                         {
                             groups.push(current.clone());
                         }
-                        stack.extend(entry.children.iter().cloned());
+                        stack.extend(self.entries.child_ids(entry).map(str::to_string));
                     }
                 }
             }
@@ -6355,7 +7232,7 @@ impl Tree {
                 continue;
             }
             if let Some(mut path) = self.hover_path_in(
-                child,
+                self.entries.id(*child),
                 offset + Vec2::new(entry.scroll_x, entry.scroll),
                 clip,
                 mouse,
@@ -6432,7 +7309,7 @@ impl Tree {
                 continue;
             }
             match self.selectable_text_hit(
-                child,
+                self.entries.id(*child),
                 offset + Vec2::new(entry.scroll_x, entry.scroll),
                 clip,
             ) {
@@ -6502,7 +7379,7 @@ impl Tree {
                 continue;
             }
             if let Some(id) = self.hit(
-                child,
+                self.entries.id(*child),
                 offset + Vec2::new(entry.scroll_x, entry.scroll),
                 clip,
                 scroll_only,
@@ -6547,16 +7424,16 @@ impl Tree {
         if entry.node.string("pointerEvents", "auto") != "delegate" {
             return None;
         }
-        let mut stack: Vec<&String> = entry.children.iter().rev().collect();
+        let mut stack: Vec<NodeKey> = entry.children.iter().rev().copied().collect();
         while let Some(child) = stack.pop() {
-            let Some(node) = self.entries.get(child.as_str()) else {
+            let Some(node) = self.entries.get(child) else {
                 continue;
             };
             if node.node.disabled || node.node.string("display", "flex") == "none" {
                 continue;
             }
             if matches!(node.node.kind.as_str(), "input" | "textarea") {
-                return Some(child.clone());
+                return Some(node.node.id.clone());
             }
             stack.extend(node.children.iter().rev());
         }
@@ -6586,7 +7463,7 @@ impl Tree {
             if entry.node.disabled || entry.node.string("display", "flex") == "none" {
                 return false;
             }
-            current = entry.parent.as_deref();
+            current = self.entries.parent_of(entry);
         }
         true
     }
@@ -6618,10 +7495,11 @@ impl Tree {
                 .is_none_or(|modal| self.is_descendant_of(id, modal))
     }
     fn roving_group(&self, id: &str) -> Option<&str> {
-        let group = self.entries.get(id)?.node.roving_group.as_str();
+        let group = self.entries.get(id)?.node.extra().roving_group.as_str();
         (!group.is_empty()).then_some(group).or_else(|| {
             self.entries[id]
                 .node
+                .extra()
                 .control
                 .as_ref()
                 .map(|control| control.group.as_str())
@@ -6631,23 +7509,26 @@ impl Tree {
     fn focus_order(&self) -> Vec<String> {
         let modal = self.active_modal();
         let mut group_choice = HashMap::<String, String>::default();
-        for id in &self.order {
+        for &key in self.order() {
+            let id = self.entries.id(key);
             if !self.takes_focus_in(id, modal) || self.is_virtual_parked(id) {
                 continue;
             }
             if let Some(group) = self.roving_group(id) {
                 let choice = group_choice
                     .entry(group.to_string())
-                    .or_insert_with(|| id.clone());
-                let chosen = self.entries[id]
-                    .node
-                    .control
-                    .as_ref()
-                    .is_some_and(|control| {
-                        control.selected == Some(true) || control.checked == Some(true)
-                    });
+                    .or_insert_with(|| id.to_string());
+                let chosen =
+                    self.entries[key]
+                        .node
+                        .extra()
+                        .control
+                        .as_ref()
+                        .is_some_and(|control| {
+                            control.selected == Some(true) || control.checked == Some(true)
+                        });
                 if chosen {
-                    *choice = id.clone();
+                    *choice = id.to_string();
                 }
             }
         }
@@ -6657,16 +7538,17 @@ impl Tree {
         {
             group_choice.insert(group.to_string(), id.clone());
         }
-        self.order
+        self.order()
             .iter()
-            .filter(|id| {
+            .map(|&key| self.entries.id(key))
+            .filter(|&id| {
                 self.takes_focus_in(id, modal)
                     && !self.is_virtual_parked(id)
                     && self
                         .roving_group(id)
-                        .is_none_or(|group| group_choice.get(group) == Some(*id))
+                        .is_none_or(|group| group_choice.get(group).map(String::as_str) == Some(id))
             })
-            .cloned()
+            .map(str::to_string)
             .collect()
     }
     fn set_focus_visible(&mut self, visible: bool) {
@@ -6695,17 +7577,28 @@ impl Tree {
             self.text_dragging = false;
             self.static_selection = None;
             self.static_text_dragging = false;
-            self.caret = self.entries[id].node.value.as_deref().map_or(0, str::len);
+            self.caret = self.entries[id]
+                .node
+                .extra()
+                .value
+                .as_deref()
+                .map_or(0, str::len);
             self.dirty.paint = true;
             self.dirty.full_paint = true;
             self.touch_caret();
         }
         let mut virtual_scrolls = Vec::new();
-        let mut ancestor = self.entries[id].parent.clone();
+        // Revealed from its box: one a layout left out lays out first.
+        if let Err(message) = self.finish_deferred_holding(id) {
+            self.warnings.push(message);
+        }
+        let mut ancestor = self.entries[id].parent;
         while let Some(parent_id) = ancestor {
             if self.entries[&parent_id].node.kind == "scroll"
-                && let (Some(target), Some(viewport)) =
-                    (self.visible_rect(id), self.visible_rect(&parent_id))
+                && let (Some(target), Some(viewport)) = (
+                    self.visible_rect(id),
+                    self.visible_rect(self.entries.id(parent_id)),
+                )
             {
                 let delta_x = if target.x0 < viewport.x0 {
                     target.x0 - viewport.x0
@@ -6721,13 +7614,14 @@ impl Tree {
                 } else {
                     0.0
                 };
-                let entry = self.entries.get_mut(&parent_id).unwrap();
+                let entry = self.entries.get_mut(parent_id).unwrap();
                 let next_x = (entry.scroll_x + delta_x).clamp(0.0, entry.scroll_max_x);
                 let next_y = (entry.scroll + delta_y).clamp(0.0, entry.scroll_max);
                 if next_x != entry.scroll_x || next_y != entry.scroll {
-                    let variable_list = entry.node.virtual_list.is_some();
+                    let variable_list = entry.node.extra().virtual_list.is_some();
                     let follows_tail = entry
                         .node
+                        .extra()
                         .virtual_list
                         .as_ref()
                         .is_some_and(|metadata| metadata.follow_tail);
@@ -6740,13 +7634,14 @@ impl Tree {
                     self.dirty.paint = true;
                     self.dirty.full_paint = true;
                     if variable_list {
-                        virtual_scrolls.push(parent_id.clone());
+                        virtual_scrolls.push(parent_id);
                     }
                 }
             }
-            ancestor = self.entries[&parent_id].parent.clone();
+            ancestor = self.entries[&parent_id].parent;
         }
-        for list_id in virtual_scrolls {
+        for list_key in virtual_scrolls {
+            let list_id = self.entries.id(list_key).to_string();
             self.refresh_virtual_anchor(&list_id);
         }
         self.sync_virtual_focus();
@@ -6841,11 +7736,13 @@ impl Tree {
         self.sync_virtual_focus();
     }
 
+    /// The last modal in document order.
     pub(crate) fn active_modal(&self) -> Option<&str> {
-        self.order
+        self.index
+            .modals
             .iter()
-            .rev()
-            .find(|id| self.entries[*id].node.modal)
+            .filter(|id| self.entries.contains_key(*id))
+            .max_by(|a, b| self.document_order(a, b))
             .map(String::as_str)
     }
 
@@ -6858,7 +7755,7 @@ impl Tree {
             current = self
                 .entries
                 .get(current_id)
-                .and_then(|entry| entry.parent.as_deref());
+                .and_then(|entry| self.entries.parent_of(entry));
         }
         false
     }
@@ -6871,7 +7768,7 @@ impl Tree {
             "all" => UserSelectMode::All,
             "text" => UserSelectMode::Text,
             _ => {
-                let mut parent = entry.parent.as_deref();
+                let mut parent = self.entries.parent_of(entry);
                 while let Some(parent_id) = parent {
                     let Some(parent_entry) = self.entries.get(parent_id) else {
                         break;
@@ -6880,7 +7777,7 @@ impl Tree {
                         "none" => return UserSelectMode::None,
                         "all" => return UserSelectMode::All,
                         "text" => return UserSelectMode::Text,
-                        _ => parent = parent_entry.parent.as_deref(),
+                        _ => parent = self.entries.parent_of(parent_entry),
                     }
                 }
                 if matches!(entry.node.kind.as_str(), "input" | "textarea") {
@@ -6901,7 +7798,7 @@ impl Tree {
                 "none" | "text" => break,
                 _ => {}
             }
-            current = entry.parent.as_deref();
+            current = self.entries.parent_of(entry);
         }
         selected
     }
@@ -6915,9 +7812,11 @@ impl Tree {
         let Some(entry) = self.entries.get_mut(id) else {
             return vec![];
         };
-        let Some(control) = entry.node.control.as_mut() else {
+        // Read first: a node without a control keeps no extra box of its own.
+        if entry.node.extra().control.is_none() {
             return vec![];
-        };
+        }
+        let control = entry.node.extra_mut().control.as_mut().expect("checked above");
         let steps = ((value - control.min) / control.step).round();
         let next = (control.min + steps * control.step).clamp(control.min, control.max);
         let tolerance = f64::EPSILON * next.abs().max(control.value.abs()).max(1.0);
@@ -6938,7 +7837,7 @@ impl Tree {
         let Some(control) = self
             .entries
             .get(id)
-            .and_then(|entry| entry.node.control.as_ref())
+            .and_then(|entry| entry.node.extra().control.as_ref())
         else {
             return vec![];
         };
@@ -6952,13 +7851,13 @@ impl Tree {
         let Some(entry) = self.entries.get(id) else {
             return vec![];
         };
-        let Some(parent_id) = entry.parent.clone() else {
+        let Some(parent_id) = entry.parent else {
             return vec![];
         };
-        let Some(rect) = self.visible_rect(&parent_id) else {
+        let Some(rect) = self.visible_rect(self.entries.id(parent_id)) else {
             return vec![];
         };
-        let Some(control) = entry.node.control.as_ref() else {
+        let Some(control) = entry.node.extra().control.as_ref() else {
             return vec![];
         };
         let ratio = if control.orientation == "vertical" {
@@ -7060,7 +7959,7 @@ impl Tree {
             if entry.node.disabled || entry.node.string("display", "flex") == "none" {
                 return false;
             }
-            current = entry.parent.as_deref();
+            current = self.entries.parent_of(entry);
         }
         true
     }
@@ -7087,7 +7986,7 @@ impl Tree {
             if entry.node.disabled || entry.node.string("display", "flex") == "none" {
                 return false;
             }
-            current = entry.parent.as_deref();
+            current = self.entries.parent_of(entry);
         }
         true
     }
@@ -7138,7 +8037,7 @@ impl Tree {
                     visible = false;
                     break;
                 }
-                current = ancestor.parent.as_deref();
+                current = self.entries.parent_of(ancestor);
             }
             if !visible || !within_modal {
                 continue;
@@ -7370,7 +8269,11 @@ impl Tree {
                 None
             }
         };
-        let parent = |id: &str| self.entries.get(id).and_then(|entry| entry.parent.clone());
+        let parent = |id: &str| {
+            self.entries
+                .get(id)
+                .and_then(|entry| self.entries.parent_id(entry))
+        };
         let path = self.hover_path_marked();
         let mut current = path.last().map(|(id, _)| id.clone());
         if let Some(hovered) = hovered {
@@ -7485,8 +8388,13 @@ impl Tree {
                             self.text_dragging = true;
                         }
                         UserSelectMode::All => {
-                            let value_len =
-                                self.entries[&id].node.value.as_deref().unwrap_or("").len();
+                            let value_len = self.entries[&id]
+                                .node
+                                .extra()
+                                .value
+                                .as_deref()
+                                .unwrap_or("")
+                                .len();
                             self.selection_anchor = Some(0);
                             self.caret = value_len;
                             self.text_dragging = false;
@@ -7645,15 +8553,17 @@ impl Tree {
         self.wheel_2d(0.0, delta)
     }
     pub fn wheel_2d(&mut self, delta_x: f64, delta_y: f64) -> Vec<Value> {
-        // The user's own scrolling takes over from a smooth scrollToItem.
-        self.scroll_animations.clear();
+        // The user's own scrolling takes over from a smooth scrollToItem. A wheel's eased
+        // vertical notches go on unless this scrolls their area vertically (below).
+        self.scroll_animations
+            .retain(|_, animation| animation.wheel);
         if self.wheel_markdown(delta_x, delta_y) {
             return vec![];
         }
         if let Some(id) = self.hit_root(true) {
             let entry = &self.entries[&id];
             let speed = if entry.node.kind == "scroll" {
-                entry.node.scroll_speed
+                entry.node.extra().scroll_speed
             } else {
                 1.0
             };
@@ -7681,7 +8591,11 @@ impl Tree {
                 },
                 _ => (0.0, 0.0),
             };
-            return self.scroll_to_2d(&id, entry.scroll_x + dx * speed, entry.scroll + dy * speed);
+            let (scroll_x, scroll) = (entry.scroll_x, entry.scroll);
+            if dy.abs() > f64::EPSILON {
+                self.scroll_animations.remove(&id);
+            }
+            return self.scroll_to_2d(&id, scroll_x + dx * speed, scroll + dy * speed);
         }
         vec![]
     }
@@ -7796,7 +8710,7 @@ impl Tree {
             return Ok(vec![]);
         };
         let metadata =
-            entry.node.virtual_list.as_ref().ok_or_else(|| {
+            entry.node.extra().virtual_list.as_ref().ok_or_else(|| {
                 format!("scrollToItem target is not a variable VirtualList: {id}")
             })?;
         if index >= metadata.item_count {
@@ -7825,10 +8739,11 @@ impl Tree {
         }
         entry.scroll_x = next_x;
         entry.scroll = next_y;
-        let variable_list = entry.node.virtual_list.is_some();
+        let variable_list = entry.node.extra().virtual_list.is_some();
         if variable_list {
             entry.virtual_following_tail = entry
                 .node
+                .extra()
                 .virtual_list
                 .as_ref()
                 .is_some_and(|metadata| metadata.follow_tail)
@@ -7836,6 +8751,7 @@ impl Tree {
         }
         if !entry
             .node
+            .extra()
             .control
             .as_ref()
             .is_some_and(|control| control.role == "virtualList")
@@ -7872,7 +8788,7 @@ impl Tree {
         if !matches!(entry.node.kind.as_str(), "input" | "textarea") {
             return None;
         }
-        let base = entry.node.value.as_deref().unwrap_or("");
+        let base = entry.node.extra().value.as_deref().unwrap_or("");
         if base != ime.base_value {
             return None;
         }
@@ -7890,8 +8806,9 @@ impl Tree {
         });
         let mut node = (*entry.node).clone();
         node.id = format!("{id}::ime");
-        node.value = Some(value.clone());
-        node.placeholder.clear();
+        node.key = node.key.ime();
+        node.extra_mut().value = Some(value.clone());
+        node.extra_mut().placeholder.clear();
         Some(ImeDisplay {
             node,
             value,
@@ -7918,7 +8835,7 @@ impl Tree {
             return None;
         }
         let node = (*entry.node).clone();
-        let value = node.value.clone().unwrap_or_default();
+        let value = node.extra().value.clone().unwrap_or_default();
         let caret = floor_boundary(&value, self.caret.min(value.len()));
         self.text.prepare(&node);
         Some(EditLayout { node, value, caret })
@@ -7941,7 +8858,7 @@ impl Tree {
         let layout = self.prepare_edit_layout(&id)?;
         let (_, text_height) = self
             .text
-            .measure(&layout.node.id, multiline.then_some(available_width));
+            .measure(layout.node.key, multiline.then_some(available_width));
         let wrap_width = field_wrap_width(&layout.node, available_width);
         let cursor = self.field_caret_rect(&layout, wrap_width)?;
         let origin_x = visible.x0 + pad[3] as f64 + border[3] as f64;
@@ -7970,11 +8887,11 @@ impl Tree {
         let display_index = input_display_index(&layout.node, &layout.value, layout.caret);
         let mut cursor = self
             .text
-            .caret_rect(&layout.node.id, display_index, wrap_width)?;
+            .caret_rect(layout.node.key, display_index, wrap_width)?;
         if layout.value.is_empty()
             && let Some(width) = wrap_width
         {
-            let x = self.text.empty_caret_x(&layout.node.id, width);
+            let x = self.text.empty_caret_x(layout.node.key, width);
             cursor.x1 = x + (cursor.x1 - cursor.x0);
             cursor.x0 = x;
         }
@@ -8006,7 +8923,7 @@ impl Tree {
         let length = layout.node.display_text().len();
         for rect in self
             .text
-            .range_rects(&layout.node.id, 0, length, wrap_width)
+            .range_rects(layout.node.key, 0, length, wrap_width)
         {
             low = low.min(rect.x0);
             high = high.max(rect.x1);
@@ -8034,13 +8951,13 @@ impl Tree {
         };
         let length = layout.node.display_text().len();
         self.text
-            .range_rects(&layout.node.id, 0, length, Some(width))
+            .range_rects(layout.node.key, 0, length, Some(width))
             .iter()
             .any(|rect| rect.x0 < -0.5 || rect.x1 > f64::from(width) + 0.5)
     }
 
     fn clear_ime_layout(&mut self, target: &str) {
-        self.text.layouts.remove(&format!("{target}::ime"));
+        self.text.layouts.remove(&self.key_of(target).ime());
     }
 
     pub(crate) fn ime_active(&self) -> bool {
@@ -8087,7 +9004,6 @@ impl Tree {
         self.text.prepare(&display.node);
         self.text_range_rects(
             &display.node,
-            &display.node.id,
             &display.value,
             display.marked_range.0,
             display.marked_range.1,
@@ -8134,7 +9050,12 @@ impl Tree {
             return;
         }
 
-        let value = self.entries[target].node.value.clone().unwrap_or_default();
+        let value = self.entries[target]
+            .node
+            .extra()
+            .value
+            .clone()
+            .unwrap_or_default();
         let restart = self.ime.as_ref().is_none_or(|ime| {
             ime.target != target || ime.base_value != value || ime.preedit.is_empty()
         });
@@ -8186,7 +9107,7 @@ impl Tree {
         if self.focused.as_deref() == Some(ime.target.as_str())
             && let Some(entry) = self.entries.get(&ime.target)
         {
-            let value = entry.node.value.as_deref().unwrap_or("");
+            let value = entry.node.extra().value.as_deref().unwrap_or("");
             self.caret = floor_boundary(value, ime.original_caret.min(value.len()));
             self.selection_anchor = ime
                 .original_anchor
@@ -8233,7 +9154,12 @@ impl Tree {
         }
 
         let multiline = self.entries[target].node.kind == "textarea";
-        let current = self.entries[target].node.value.clone().unwrap_or_default();
+        let current = self.entries[target]
+            .node
+            .extra()
+            .value
+            .clone()
+            .unwrap_or_default();
         if current != ime.base_value {
             self.caret = floor_boundary(&current, self.caret.min(current.len()));
             self.selection_anchor = None;
@@ -8253,7 +9179,12 @@ impl Tree {
             && self.entries[target].node.input_type == "number"
             && !valid_number_edit(&value)
         {
-            let base = self.entries[target].node.value.as_deref().unwrap_or("");
+            let base = self.entries[target]
+                .node
+                .extra()
+                .value
+                .as_deref()
+                .unwrap_or("");
             self.caret = floor_boundary(base, ime.original_caret.min(base.len()));
             self.selection_anchor = ime
                 .original_anchor
@@ -8283,7 +9214,7 @@ impl Tree {
         if self.user_select_mode(id) == UserSelectMode::None {
             return None;
         }
-        let value = self.entries[id].node.value.as_deref().unwrap_or("");
+        let value = self.entries[id].node.extra().value.as_deref().unwrap_or("");
         let a = floor_boundary(value, anchor.min(value.len()));
         let b = floor_boundary(value, self.caret.min(value.len()));
         (a != b).then_some((a.min(b), a.max(b)))
@@ -8297,7 +9228,7 @@ impl Tree {
             {
                 return None;
             }
-            let value = self.entries[id].node.value.as_deref().unwrap_or("");
+            let value = self.entries[id].node.extra().value.as_deref().unwrap_or("");
             if let Some((start, end)) = self.selected_range() {
                 return Some(value[start..end].to_string());
             }
@@ -8404,6 +9335,7 @@ impl Tree {
         }
         if self.entries[&id]
             .node
+            .extra()
             .control
             .as_ref()
             .is_some_and(|control| control.role == "treeitem")
@@ -8413,12 +9345,12 @@ impl Tree {
         }
         // Menus: a popup trigger (a button with `expanded`) opens on Up/Down, and an item
         // of a vertical menu moves to the next menu or into a submenu on Left/Right.
-        if let Some(control) = self.entries[&id].node.control.as_ref() {
+        if let Some(control) = self.entries[&id].node.extra().control.as_ref() {
             let vertical_menu = control.role == "menuitem"
                 && self
                     .roving_group(&id)
                     .and_then(|group| self.entries.get(group))
-                    .and_then(|entry| entry.node.control.as_ref())
+                    .and_then(|entry| entry.node.extra().control.as_ref())
                     .is_some_and(|group| group.orientation != "horizontal");
             if (control.role == "button"
                 && control.expanded.is_some()
@@ -8430,6 +9362,7 @@ impl Tree {
         }
         if self.entries[&id]
             .node
+            .extra()
             .control
             .as_ref()
             .is_some_and(|control| control.role == "select")
@@ -8439,6 +9372,7 @@ impl Tree {
         }
         let node = &self.entries[&id].node;
         let is_link = node
+            .extra()
             .control
             .as_ref()
             .is_some_and(|control| control.role == "link");
@@ -8448,7 +9382,7 @@ impl Tree {
             return vec![json!({"type":"click", "id": id})];
         }
         if self.entries[&id].node.kind == "slider" {
-            let control = self.entries[&id].node.control.as_ref().unwrap();
+            let control = self.entries[&id].node.extra().control.as_ref().unwrap();
             let value = match key {
                 "ArrowRight" | "ArrowUp" => control.value + control.step,
                 "ArrowLeft" | "ArrowDown" => control.value - control.step,
@@ -8459,7 +9393,7 @@ impl Tree {
             return self.set_slider(&id, value);
         }
         if self.entries[&id].node.kind == "splitter" {
-            let control = self.entries[&id].node.control.as_ref().unwrap();
+            let control = self.entries[&id].node.extra().control.as_ref().unwrap();
             let value = match (control.orientation.as_str(), key) {
                 ("vertical", "ArrowDown") | ("horizontal", "ArrowRight") => {
                     control.value + control.step
@@ -8473,7 +9407,7 @@ impl Tree {
             };
             return self.set_slider(&id, value);
         }
-        if let Some(control) = &self.entries[&id].node.control
+        if let Some(control) = &self.entries[&id].node.extra().control
             && !control.group.is_empty()
             && matches!(control.role.as_str(), "radio" | "tab")
             && matches!(
@@ -8483,17 +9417,18 @@ impl Tree {
         {
             let group = control.group.clone();
             let choices: Vec<_> = self
-                .order
+                .order()
                 .iter()
                 .filter(|candidate| {
-                    self.interactive(candidate)
+                    self.interactive(self.entries.id(**candidate))
                         && self.entries[*candidate]
                             .node
+                            .extra()
                             .control
                             .as_ref()
                             .is_some_and(|c| c.group == group)
                 })
-                .cloned()
+                .map(|&candidate| self.entries.id(candidate).to_string())
                 .collect();
             if choices.is_empty() {
                 return vec![];
@@ -8508,7 +9443,7 @@ impl Tree {
                 "ArrowLeft" | "ArrowUp" => (index + choices.len() - 1) % choices.len(),
                 _ => (index + 1) % choices.len(),
             };
-            let blurred = self.focus(&choices[next]);
+            let blurred = self.focus(&choices[next].clone());
             let mut events = vec![json!({"type":"click", "id":choices[next]})];
             if let Some(blurred) = blurred {
                 events.push(json!({"type":"blur", "id":blurred}));
@@ -8519,7 +9454,7 @@ impl Tree {
             && (self
                 .entries
                 .get(&group)
-                .and_then(|entry| entry.node.control.as_ref())
+                .and_then(|entry| entry.node.extra().control.as_ref())
                 .is_some_and(|control| {
                     matches!(
                         control.role.as_str(),
@@ -8528,6 +9463,7 @@ impl Tree {
                 })
                 || self.entries[&id]
                     .node
+                    .extra()
                     .control
                     .as_ref()
                     .is_some_and(|control| {
@@ -8539,10 +9475,11 @@ impl Tree {
             && (if self
                 .entries
                 .get(&group)
-                .and_then(|entry| entry.node.control.as_ref())
+                .and_then(|entry| entry.node.extra().control.as_ref())
                 .is_some_and(|control| matches!(control.role.as_str(), "tree" | "grid"))
                 || self.entries[&id]
                     .node
+                    .extra()
                     .control
                     .as_ref()
                     .is_some_and(|control| matches!(control.role.as_str(), "treeitem" | "row"))
@@ -8554,7 +9491,7 @@ impl Tree {
                 match self
                     .entries
                     .get(&group)
-                    .and_then(|entry| entry.node.control.as_ref())
+                    .and_then(|entry| entry.node.extra().control.as_ref())
                     .filter(|control| control.role == "navigation")
                     .map(|control| control.orientation.as_str())
                 {
@@ -8570,13 +9507,13 @@ impl Tree {
             })
         {
             let choices: Vec<_> = self
-                .order
+                .order()
                 .iter()
                 .filter(|candidate| {
-                    self.interactive(candidate)
-                        && self.roving_group(candidate) == Some(group.as_str())
+                    self.interactive(self.entries.id(**candidate))
+                        && self.roving_group(self.entries.id(**candidate)) == Some(group.as_str())
                 })
-                .cloned()
+                .map(|&candidate| self.entries.id(candidate).to_string())
                 .collect();
             if choices.is_empty() {
                 return vec![];
@@ -8591,16 +9528,23 @@ impl Tree {
                 "ArrowLeft" | "ArrowUp" => (index + choices.len() - 1) % choices.len(),
                 _ => (index + 1) % choices.len(),
             };
-            return self.focus(&choices[next]).map_or_else(Vec::new, |blurred| {
-                vec![json!({"type":"blur", "id":blurred})]
-            });
+            return self
+                .focus(&choices[next].clone())
+                .map_or_else(Vec::new, |blurred| {
+                    vec![json!({"type":"blur", "id":blurred})]
+                });
         }
         if !matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea") {
             return vec![];
         }
         let user_select = self.user_select_mode(&id);
         let multiline = self.entries[&id].node.kind == "textarea";
-        let value = self.entries[&id].node.value.clone().unwrap_or_default();
+        let value = self.entries[&id]
+            .node
+            .extra()
+            .value
+            .clone()
+            .unwrap_or_default();
         self.caret = floor_boundary(&value, self.caret.min(value.len()));
         self.touch_caret();
         let origin = (self.caret, self.selection_anchor);
@@ -8765,7 +9709,12 @@ impl Tree {
             return vec![];
         }
         let multiline = self.entries[&id].node.kind == "textarea";
-        let mut value = self.entries[&id].node.value.clone().unwrap_or_default();
+        let mut value = self.entries[&id]
+            .node
+            .extra()
+            .value
+            .clone()
+            .unwrap_or_default();
         let before = value.clone();
         let origin = (self.caret, self.selection_anchor);
         if let Some((start, end)) = self.selected_range() {
@@ -8781,7 +9730,7 @@ impl Tree {
             .filter(|c| !c.is_control() || (multiline && matches!(c, '\n' | '\t')))
             .collect();
         // `maxLength`: only what fits after the selection it replaces goes in.
-        let text = match self.entries[&id].node.max_length {
+        let text = match self.entries[&id].node.extra().max_length {
             Some(max) => {
                 let room = max.saturating_sub(value.chars().count());
                 text.chars().take(room).collect()
@@ -8826,7 +9775,7 @@ impl Tree {
         let node = &self.entries[&id].node;
         // A read-only field, or an edit that would grow a field past `maxLength`, keeps
         // its value and the caret it had (IME, accessibility and keys all land here).
-        let too_long = node.max_length.is_some_and(|max| {
+        let too_long = node.extra().max_length.is_some_and(|max| {
             let count = value.chars().count();
             count > max && count > before.chars().count()
         });
@@ -8893,7 +9842,12 @@ impl Tree {
         if self.entries[id].node.read_only {
             return vec![];
         }
-        let current = self.entries[id].node.value.clone().unwrap_or_default();
+        let current = self.entries[id]
+            .node
+            .extra()
+            .value
+            .clone()
+            .unwrap_or_default();
         let Some(history) = self.edit_history.get_mut(id) else {
             return vec![];
         };
@@ -8926,12 +9880,13 @@ impl Tree {
     fn set_input(&mut self, id: String, value: String) -> Vec<Value> {
         let entry = self.entries.get_mut(&id).unwrap();
         // Styled runs (a rich text area) stay on the text they styled until the app answers.
-        let node = &mut *entry.node;
-        let previous = node.value.as_deref().unwrap_or("");
-        shift_runs(&mut node.runs, previous, &value);
-        entry.node.value = Some(value.clone());
+        let extra = entry.node.extra_mut();
+        let previous = extra.value.as_deref().unwrap_or("");
+        shift_runs(&mut extra.runs, previous, &value);
+        extra.value = Some(value.clone());
         entry.measure_dirty = true;
-        self.text.layouts.remove(&id);
+        self.dirty_entries.insert(self.key_of(&id));
+        self.text.layouts.remove(&self.key_of(&id));
         self.dirty = Dirty::all();
         self.touch_caret();
         vec![json!({"type":"change", "id": id, "value": value})]
@@ -8948,7 +9903,7 @@ impl Tree {
         if self.user_select_mode(id) == UserSelectMode::None {
             return None;
         }
-        let value = entry.node.value.as_deref().unwrap_or("");
+        let value = entry.node.extra().value.as_deref().unwrap_or("");
         let focus = floor_boundary(value, self.caret.min(value.len()));
         let anchor = self
             .selection_anchor
@@ -8981,7 +9936,9 @@ impl Tree {
             (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
         let field_scroll = self.input_scroll_x(id);
         self.text.prepare(&node);
-        let (_, text_height) = self.text.measure(id, multiline.then_some(available_width));
+        let (_, text_height) = self
+            .text
+            .measure(self.key_of(id), multiline.then_some(available_width));
         let wrap_width = field_wrap_width(&node, available_width);
         let origin_x = visible.x0 + pad[3] as f64 + border[3] as f64 - field_scroll;
         let origin_y = if multiline {
@@ -8989,7 +9946,9 @@ impl Tree {
         } else {
             visible.y0 + (visible.height() - text_height as f64) / 2.0
         };
-        let mut lines = self.text.accessibility_lines(id, value, wrap_width);
+        let mut lines = self
+            .text
+            .accessibility_lines(self.key_of(id), value, wrap_width);
         for line in &mut lines {
             line.x0 += origin_x;
             line.x1 += origin_x;
@@ -9076,7 +10035,7 @@ impl Tree {
         let before = self
             .entries
             .get(id)
-            .and_then(|entry| entry.node.value.clone())
+            .and_then(|entry| entry.node.extra().value.clone())
             .unwrap_or_default();
         self.commit_edit(
             id.to_string(),
@@ -9103,7 +10062,7 @@ impl Tree {
         if !matches!(entry.node.kind.as_str(), "input" | "textarea") {
             return vec![];
         }
-        let mut value = entry.node.value.clone().unwrap_or_default();
+        let mut value = entry.node.extra().value.clone().unwrap_or_default();
         let (start, end) = self
             .selected_range()
             .unwrap_or_else(|| (self.caret.min(value.len()), self.caret.min(value.len())));
@@ -9113,7 +10072,12 @@ impl Tree {
         }
         self.ime_cancel();
         let origin = (self.caret, self.selection_anchor);
-        let before = self.entries[id].node.value.clone().unwrap_or_default();
+        let before = self.entries[id]
+            .node
+            .extra()
+            .value
+            .clone()
+            .unwrap_or_default();
         self.caret = start + replacement.len();
         self.selection_anchor = None;
         self.commit_edit(id.to_string(), before, origin, value, EditKind::Other, true)
@@ -9138,7 +10102,7 @@ impl Tree {
         if user_select == UserSelectMode::None {
             return vec![];
         }
-        let value = entry.node.value.clone().unwrap_or_default();
+        let value = entry.node.extra().value.clone().unwrap_or_default();
         let multiline = entry.node.kind == "textarea";
         let byte_at_character = |character: usize| {
             value
@@ -9182,7 +10146,7 @@ impl Tree {
             .entries
             .get(id)
             .filter(|_| self.accessibility_interactive(id))
-            .and_then(|entry| entry.node.control.as_ref())
+            .and_then(|entry| entry.node.extra().control.as_ref())
         else {
             return vec![];
         };
@@ -9249,17 +10213,18 @@ impl Tree {
         if !self.accessibility_in_scope(id) {
             return vec![];
         }
+        if let Err(message) = self.finish_deferred_holding(id) {
+            self.warnings.push(message);
+        }
         let mut ancestors = Vec::new();
-        let mut parent = self.entries[id].parent.clone();
-        while let Some(parent_id) = parent {
-            parent = self.entries[&parent_id].parent.clone();
-            if matches!(
-                self.entries[&parent_id].node.kind.as_str(),
-                "scroll" | "textarea"
-            ) && (self.entries[&parent_id].scroll_max > 0.0
-                || self.entries[&parent_id].scroll_max_x > 0.0)
+        let mut parent = self.entries[id].parent;
+        while let Some(parent_key) = parent {
+            let entry = &self.entries[parent_key];
+            parent = entry.parent;
+            if matches!(entry.node.kind, NodeKind::Scroll | NodeKind::Textarea)
+                && (entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0)
             {
-                ancestors.push(parent_id);
+                ancestors.push(entry.node.id.clone());
             }
         }
         let mut events = Vec::new();
@@ -9285,11 +10250,8 @@ impl Tree {
             };
             if delta_x != 0.0 || delta_y != 0.0 {
                 let entry = &self.entries[&ancestor];
-                events.extend(self.scroll_to_2d(
-                    &ancestor,
-                    entry.scroll_x + delta_x,
-                    entry.scroll + delta_y,
-                ));
+                let (x, y) = (entry.scroll_x + delta_x, entry.scroll + delta_y);
+                events.extend(self.scroll_to_2d(&ancestor, x, y));
             }
         }
         events
@@ -9310,7 +10272,7 @@ impl Tree {
         if !matches!(entry.node.kind.as_str(), "input" | "textarea") {
             return self.accessibility_scroll_into_view(id);
         }
-        let value = entry.node.value.clone().unwrap_or_default();
+        let value = entry.node.extra().value.clone().unwrap_or_default();
         let byte = value
             .grapheme_indices(true)
             .nth(character)
@@ -9325,7 +10287,10 @@ impl Tree {
                 return vec![];
             };
             self.text.prepare(&self.entries[id].node.clone());
-            if let Some(cursor) = self.text.caret_rect(id, display_byte, Some(width)) {
+            if let Some(cursor) = self
+                .text
+                .caret_rect(self.key_of(id), display_byte, Some(width))
+            {
                 let current = self.entries[id].scroll;
                 let next = match alignment {
                     Some(AccessibilityScrollAlignment::Top) => cursor.y0,
@@ -9342,16 +10307,14 @@ impl Tree {
 
         if let Some(alignment) = alignment {
             let mut ancestors = Vec::new();
-            let mut parent = self.entries[id].parent.clone();
-            while let Some(parent_id) = parent {
-                parent = self.entries[&parent_id].parent.clone();
-                if matches!(
-                    self.entries[&parent_id].node.kind.as_str(),
-                    "scroll" | "textarea"
-                ) && (self.entries[&parent_id].scroll_max > 0.0
-                    || self.entries[&parent_id].scroll_max_x > 0.0)
+            let mut parent = self.entries[id].parent;
+            while let Some(parent_key) = parent {
+                let entry = &self.entries[parent_key];
+                parent = entry.parent;
+                if matches!(entry.node.kind, NodeKind::Scroll | NodeKind::Textarea)
+                    && (entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0)
                 {
-                    ancestors.push(parent_id);
+                    ancestors.push(entry.node.id.clone());
                 }
             }
             for ancestor in ancestors {
@@ -9374,11 +10337,8 @@ impl Tree {
                 };
                 if delta_x != 0.0 || delta_y != 0.0 {
                     let entry = &self.entries[&ancestor];
-                    events.extend(self.scroll_to_2d(
-                        &ancestor,
-                        entry.scroll_x + delta_x,
-                        entry.scroll + delta_y,
-                    ));
+                    let (x, y) = (entry.scroll_x + delta_x, entry.scroll + delta_y);
+                    events.extend(self.scroll_to_2d(&ancestor, x, y));
                 }
             }
         } else {
@@ -9407,10 +10367,14 @@ impl Tree {
             (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
         let field_scroll = self.input_scroll_x(id);
         self.text.prepare(&node);
-        let (_, text_height) = self.text.measure(id, multiline.then_some(available_width));
-        let cursor =
-            self.text
-                .caret_rect(id, display_byte, field_wrap_width(&node, available_width))?;
+        let (_, text_height) = self
+            .text
+            .measure(self.key_of(id), multiline.then_some(available_width));
+        let cursor = self.text.caret_rect(
+            self.key_of(id),
+            display_byte,
+            field_wrap_width(&node, available_width),
+        )?;
         let origin_x = visible.x0 + pad[3] as f64 + border[3] as f64 - field_scroll;
         let origin_y = if multiline {
             visible.y0 + pad[0] as f64 + border[0] as f64 - scroll
@@ -9458,28 +10422,22 @@ impl Tree {
         .max(0.0) as f32;
         let y = (self.mouse.1 - rect.y0 - pad[0] as f64 - border[0] as f64).max(0.0) as f32;
         self.text.prepare(&node);
-        let index = self
-            .text
-            .index_at(id, x, y, (node.kind != "code").then_some(width))?;
+        let index = self.text.index_at(
+            self.key_of(id),
+            x,
+            y,
+            (node.kind != "code").then_some(width),
+        )?;
         Some(floor_boundary(&node.text, index.min(node.text.len())))
     }
 
     /// The clickable inline run (`<a>`, a `<span onClick>`) under the pointer:
     /// `(text node id, run id)`. A run behind another node does not count.
     pub(crate) fn text_run_at_pointer(&mut self) -> Option<(String, String)> {
-        let candidates: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| {
-                entry.node.kind == "text"
-                    && entry
-                        .node
-                        .runs
-                        .as_array()
-                        .is_some_and(|runs| runs.iter().any(|run| run["id"].is_string()))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        if self.run_texts.is_empty() {
+            return None;
+        }
+        let candidates: Vec<String> = self.run_texts.iter().cloned().collect();
         for id in candidates {
             let Some(rect) = self.visible_rect(&id) else {
                 continue;
@@ -9499,7 +10457,7 @@ impl Tree {
                     current = self
                         .entries
                         .get(node)
-                        .and_then(|entry| entry.parent.as_deref());
+                        .and_then(|entry| self.entries.parent_of(entry));
                 }
                 if !inside {
                     continue;
@@ -9514,7 +10472,10 @@ impl Tree {
             let x = (self.mouse.0 - rect.x0 - pad[3] as f64 - border[3] as f64) as f32;
             let y = (self.mouse.1 - rect.y0 - pad[0] as f64 - border[0] as f64) as f32;
             self.text.prepare(&node);
-            let Some(index) = self.text.index_at(&id, x.max(0.0), y.max(0.0), Some(width)) else {
+            let Some(index) =
+                self.text
+                    .index_at(self.key_of(&id), x.max(0.0), y.max(0.0), Some(width))
+            else {
                 continue;
             };
             // index_at snaps to the nearest caret; require the pointer over ink.
@@ -9525,7 +10486,7 @@ impl Tree {
                     run.id.is_some()
                         && self
                             .text
-                            .range_rects(&id, run.start, run.end, Some(width))
+                            .range_rects(self.key_of(&id), run.start, run.end, Some(width))
                             .iter()
                             .any(|r| {
                                 f64::from(x) >= r.x0
@@ -9598,15 +10559,14 @@ impl Tree {
             return Some((0, value.len()));
         }
 
-        let anchor_index = self
-            .order
-            .iter()
-            .position(|candidate| candidate == &selection.anchor_id)?;
-        let focus_index = self
-            .order
-            .iter()
-            .position(|candidate| candidate == &selection.focus_id)?;
-        let current_index = self.order.iter().position(|candidate| candidate == id)?;
+        let order = self.order();
+        let index_of = |id: &str| {
+            let key = self.entries.key(id)?;
+            order.iter().position(|&candidate| candidate == key)
+        };
+        let anchor_index = index_of(&selection.anchor_id)?;
+        let focus_index = index_of(&selection.focus_id)?;
+        let current_index = index_of(id)?;
         let anchor = floor_boundary(
             self.entries.get(&selection.anchor_id)?.node.text.as_str(),
             selection.anchor,
@@ -9644,8 +10604,8 @@ impl Tree {
 
     fn static_selected_text(&self) -> Option<String> {
         let mut parts = Vec::new();
-        for id in &self.order {
-            let Some((start, end)) = self.static_selection_range_for(id) else {
+        for id in self.order() {
+            let Some((start, end)) = self.static_selection_range_for(self.entries.id(*id)) else {
                 continue;
             };
             let node = &self.entries[id].node;
@@ -9671,14 +10631,13 @@ impl Tree {
         width: Option<f32>,
     ) -> Vec<BoxRect> {
         let node = self.entries[id].node.clone();
-        let value = node.value.clone().unwrap_or_default();
-        self.text_range_rects(&node, id, &value, start, end, width)
+        let value = node.extra().value.clone().unwrap_or_default();
+        self.text_range_rects(&node, &value, start, end, width)
     }
 
     fn text_range_rects(
         &mut self,
         node: &Node,
-        layout_id: &str,
         value: &str,
         start: usize,
         end: usize,
@@ -9692,7 +10651,7 @@ impl Tree {
         let display_start = input_display_index(node, value, start);
         let display_end = input_display_index(node, value, end);
         self.text
-            .range_rects(layout_id, display_start, display_end, width)
+            .range_rects(node.key, display_start, display_end, width)
             .into_iter()
             .filter(|rect| rect.x1 > rect.x0 && rect.y1 > rect.y0)
             .map(|rect| BoxRect::new(rect.x0, rect.y0, rect.x1, rect.y1))
@@ -9708,7 +10667,7 @@ impl Tree {
             .entries
             .values()
             .filter_map(|entry| {
-                let control = entry.node.control.as_ref()?;
+                let control = entry.node.extra().control.as_ref()?;
                 (control.role == "otpSlot" && control.group == id).then(|| {
                     let rect = self.visible_rect(&entry.node.id).unwrap_or(entry.rect);
                     let distance = if self.mouse.0 < rect.x0 {
@@ -9725,7 +10684,7 @@ impl Tree {
         let Some((_, slot)) = slot else {
             return false;
         };
-        let value = self.entries[id].node.value.as_deref().unwrap_or("");
+        let value = self.entries[id].node.extra().value.as_deref().unwrap_or("");
         let starts: Vec<usize> = value
             .grapheme_indices(true)
             .map(|(start, _)| start)
@@ -9761,9 +10720,9 @@ impl Tree {
         } else {
             0.0
         };
-        let value = entry.node.value.as_deref().unwrap_or("");
+        let value = entry.node.extra().value.as_deref().unwrap_or("");
         let wrap_width = field_wrap_width(&entry.node, width);
-        if let Some(index) = self.text.index_at(id, x, y, wrap_width) {
+        if let Some(index) = self.text.index_at(self.key_of(id), x, y, wrap_width) {
             self.caret = input_actual_index(&entry.node, value, index);
             self.dirty.paint = true;
             self.dirty.full_paint = true;
@@ -9782,7 +10741,11 @@ impl Tree {
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
         let height =
             (entry.rect.height() - (pad[0] + pad[2] + border[0] + border[2]) as f64).max(0.0);
-        Some((width, height, entry.node.value.clone().unwrap_or_default()))
+        Some((
+            width,
+            height,
+            entry.node.extra().value.clone().unwrap_or_default(),
+        ))
     }
 
     #[cfg(test)]
@@ -9805,7 +10768,7 @@ impl Tree {
     fn textarea_vertical_index(&mut self, id: &str, direction: f32) -> Option<usize> {
         let (width, _, value) = self.textarea_metrics(id)?;
         let caret = floor_boundary(&value, self.caret.min(value.len()));
-        let cursor = self.text.caret_rect(id, caret, Some(width))?;
+        let cursor = self.text.caret_rect(self.key_of(id), caret, Some(width))?;
         // Keep the column from where a run of Up/Down started, so passing a
         // shorter line does not pull the caret left for the rest of the run.
         let x = self
@@ -9820,7 +10783,7 @@ impl Tree {
         } else {
             cursor.y1 as f32 + 1.0
         };
-        let next = self.text.index_at(id, x, y, Some(width))?;
+        let next = self.text.index_at(self.key_of(id), x, y, Some(width))?;
         let next = floor_boundary(&value, next.min(value.len()));
         self.vertical_goal = Some((id.to_string(), next, x, value));
         Some(next)
@@ -9829,10 +10792,10 @@ impl Tree {
     fn textarea_visual_edge(&mut self, id: &str, end: bool) -> Option<usize> {
         let (width, _, value) = self.textarea_metrics(id)?;
         let caret = floor_boundary(&value, self.caret.min(value.len()));
-        let cursor = self.text.caret_rect(id, caret, Some(width))?;
+        let cursor = self.text.caret_rect(self.key_of(id), caret, Some(width))?;
         let x = if end { width } else { 0.0 };
         let y = ((cursor.y0 + cursor.y1) * 0.5) as f32;
-        let next = self.text.index_at(id, x, y, Some(width))?;
+        let next = self.text.index_at(self.key_of(id), x, y, Some(width))?;
         Some(floor_boundary(&value, next.min(value.len())))
     }
 
@@ -9849,11 +10812,11 @@ impl Tree {
         let display_index = input_display_index(&layout.node, &layout.value, layout.caret);
         let Some(cursor) = self
             .text
-            .caret_rect(&layout.node.id, display_index, Some(width))
+            .caret_rect(layout.node.key, display_index, Some(width))
         else {
             return;
         };
-        let content_height = self.text.measure(&layout.node.id, Some(width)).1 as f64;
+        let content_height = self.text.measure(layout.node.key, Some(width)).1 as f64;
         let entry = self.entries.get_mut(&id).unwrap();
         entry.scroll_max = (content_height - viewport_height).max(0.0);
         let next = if cursor.y0 < entry.scroll {
@@ -9873,7 +10836,7 @@ impl Tree {
     }
     fn virtual_list_anchor_snapshot(&self, id: &str) -> Option<Value> {
         let list = self.entries.get(id)?;
-        let metadata = list.node.virtual_list.as_ref()?;
+        let metadata = list.node.extra().virtual_list.as_ref()?;
         let rows = self.virtual_rows(id)?;
         let top = list.rect.y0 + list.scroll;
         let (offset, (key, row_id)) = rows.iter().enumerate().find(|(_, (_, row_id))| {
@@ -9898,11 +10861,15 @@ impl Tree {
             "scroll":e.scroll,"scrollMax":e.scroll_max,
             "scrollX":e.scroll_x,"scrollY":e.scroll,
             "scrollMaxX":e.scroll_max_x,"scrollMaxY":e.scroll_max,
-            "text":e.node.display_text(),"control":e.node.control,
+            "text":e.node.display_text(),"control":e.node.extra().control,
             "virtualListAnchor":virtual_list_anchor
         }));
         for child in &e.children {
-            self.snapshot_node(child, offset + Vec2::new(e.scroll_x, e.scroll), out);
+            self.snapshot_node(
+                self.entries.id(*child),
+                offset + Vec2::new(e.scroll_x, e.scroll),
+                out,
+            );
         }
     }
     pub fn layout_node_count(&self) -> usize {

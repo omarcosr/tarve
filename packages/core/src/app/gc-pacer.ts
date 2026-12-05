@@ -33,6 +33,31 @@ export function noteFlushedValues(values: number): void {
   }, 0);
 }
 
+/**
+ * The user started the app with Bun's idle GC timer off (`BUN_GC_TIMER_DISABLE`, read by Bun at
+ * startup; only its presence counts, any value, as for Bun). That timer was what gave back the
+ * garbage of a burst of updates once allocation stopped; here a collection follows updates
+ * instead (`noteUpdate`). Tarve does not set it itself: Bun.spawn and Workers take Bun's startup
+ * environment whatever the app deletes, so the app's own child processes would run without it.
+ */
+const idleTimerOff = gc !== undefined && typeof process !== "undefined" && process.env?.BUN_GC_TIMER_DISABLE !== undefined;
+/** At most this long after an update, a collection: Bun's own timer's period while busy. */
+const ACTIVE_COLLECT_MS = 1000;
+let activeTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** An update was rendered: with Bun's idle timer off, a collection follows within a second (one a second while updates go on). */
+export function noteUpdate(): void {
+  if (!idleTimerOff || activeTimer !== undefined) return;
+  activeTimer = setTimeout(() => {
+    activeTimer = undefined;
+    lastCollect = performance.now();
+    pending = 0;
+    gc!(false);
+  }, ACTIVE_COLLECT_MS);
+  // A pending collection never keeps the process alive.
+  (activeTimer as { unref?: () => void }).unref?.();
+}
+
 let backgroundScheduled = false;
 /**
  * A window went to the background: a full collection while nothing can be seen takes the

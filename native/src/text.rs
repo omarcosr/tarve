@@ -1,6 +1,6 @@
 use crate::{
     paint::{PaintGlyph, PaintTarget},
-    protocol::Node,
+    protocol::{Node, NodeKey, NodeKind},
     rich::{
         DiffRow, DiffRowKind, MarkdownBlock, MarkdownBlockKind, RichContent, Span, TaskMarker,
         ToneRole,
@@ -485,7 +485,7 @@ pub(crate) struct TextRun<'a> {
 }
 
 pub(crate) fn text_runs<'a>(node: &'a Node, len: usize, text: &str) -> Vec<TextRun<'a>> {
-    let Some(runs) = node.runs.as_array() else {
+    let Some(runs) = node.extra().runs.as_array() else {
         return vec![];
     };
     runs.iter()
@@ -661,9 +661,9 @@ fn text_style_hash(node: &Node) -> u64 {
     for key in TEXT_KEYS {
         crate::protocol::hash_value(&node.style[*key], &mut hasher);
     }
-    crate::protocol::hash_value(&node.syntax_theme, &mut hasher);
-    crate::protocol::hash_value(&node.runs, &mut hasher);
-    node.show_line_numbers.hash(&mut hasher);
+    crate::protocol::hash_value(&node.extra().syntax_theme, &mut hasher);
+    crate::protocol::hash_value(&node.extra().runs, &mut hasher);
+    node.extra().show_line_numbers.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -698,7 +698,7 @@ pub(crate) fn prewarm() {
                 };
                 let mut engine = TextEngine::new();
                 engine.prepare(&node);
-                let _ = engine.measure(&node.id, Some(120.0));
+                let _ = engine.measure(node.key, Some(120.0));
             });
     });
 }
@@ -838,27 +838,6 @@ fn markdown_line_key(value: &str, nowrap: bool, spans: &[Span]) -> u64 {
 const RECENT_SHAPES: usize = 1024;
 const RECENT_SHAPE_BYTES: usize = 32;
 
-/// Sets `id`'s value, copying the id only when it is not a key yet.
-fn put_id<V, S: std::hash::BuildHasher>(
-    map: &mut std::collections::HashMap<String, V, S>,
-    id: &str,
-    value: V,
-) {
-    match map.get_mut(id) {
-        Some(slot) => *slot = value,
-        None => {
-            map.insert(id.to_string(), value);
-        }
-    }
-}
-
-/// Adds `id`, copying it only when it is not in the set yet.
-fn add_id<S: std::hash::BuildHasher>(set: &mut std::collections::HashSet<String, S>, id: &str) {
-    if !set.contains(id) {
-        set.insert(id.to_string());
-    }
-}
-
 /// Sizes a text measured to, by wrap width; reset when its layout is rebuilt.
 #[derive(Default)]
 struct MeasureCache {
@@ -868,12 +847,12 @@ struct MeasureCache {
 }
 
 pub struct TextEngine {
-    measure_cache: HashMap<String, MeasureCache>,
+    measure_cache: HashMap<NodeKey, MeasureCache>,
     fonts: FontContext,
     context: LayoutContext<TextBrush>,
     /// Shaped layouts by node, shared (`Arc`): an equal text elsewhere, the recent cache and
     /// the node hold one copy; mutating one (`Arc::make_mut`) copies it only while shared.
-    pub layouts: HashMap<String, Arc<Layout<TextBrush>>>,
+    pub layouts: HashMap<NodeKey, Arc<Layout<TextBrush>>>,
     /// Layouts of texts set in place (`Tree::set_node_in_place`), freed after the next frame
     /// is presented (`Tree::release_retired_text`): freeing a list's worth of them held up the
     /// update that replaced them.
@@ -881,30 +860,30 @@ pub struct TextEngine {
     /// Texts whose layout was dropped while far offscreen (`evict`), with their first
     /// baseline: their sizes stay in `measure_cache`, and `prepare` shapes them again when
     /// they are needed (`Tree::ensure_text`).
-    pub(crate) evicted: HashMap<String, Option<f32>>,
-    markdown_lines: HashMap<String, Vec<MarkdownLine>>,
+    pub(crate) evicted: HashMap<NodeKey, Option<f32>>,
+    markdown_lines: HashMap<NodeKey, Vec<MarkdownLine>>,
     /// The style hash each markdown's lines were shaped with.
-    markdown_styles: HashMap<String, u64>,
-    markdown_scroll: HashMap<(String, usize), f32>,
-    markdown_metrics: HashMap<String, (Option<f32>, (f32, f32))>,
-    markdown_block_widths: HashMap<String, HashMap<usize, f32>>,
-    pub(crate) diff_layouts: HashMap<String, HashMap<usize, DiffRowLayouts>>,
-    pub(crate) code_gutter_layouts: HashMap<String, Vec<Layout<TextBrush>>>,
-    code_gutter_widths: HashMap<String, f32>,
+    markdown_styles: HashMap<NodeKey, u64>,
+    markdown_scroll: HashMap<(NodeKey, usize), f32>,
+    markdown_metrics: HashMap<NodeKey, (Option<f32>, (f32, f32))>,
+    markdown_block_widths: HashMap<NodeKey, HashMap<usize, f32>>,
+    pub(crate) diff_layouts: HashMap<NodeKey, HashMap<usize, DiffRowLayouts>>,
+    pub(crate) code_gutter_layouts: HashMap<NodeKey, Vec<Layout<TextBrush>>>,
+    code_gutter_widths: HashMap<NodeKey, f32>,
     /// The style hash each code gutter's numbers were shaped with.
-    code_gutter_styles: HashMap<String, u64>,
+    code_gutter_styles: HashMap<NodeKey, u64>,
     /// `Code` blocks, which are measured unwrapped and scroll sideways.
-    unwrapped_code: HashSet<String>,
-    diff_column_widths: HashMap<String, (String, f32, f32)>,
+    unwrapped_code: HashSet<NodeKey>,
+    diff_column_widths: HashMap<NodeKey, (String, f32, f32)>,
     pub shapes: u64,
     #[cfg(test)]
     pub markdown_painted_lines: usize,
     /// Hashes of the content and of the style a layout was shaped from:
     /// a retained copy of every text would double its memory.
-    signatures: HashMap<String, (u64, u64)>,
+    signatures: HashMap<NodeKey, (u64, u64)>,
     /// A node last shaped with each signature: an equal text (a list's 2,000 "Open"
     /// buttons) copies that layout instead of shaping again.
-    shaped_by: HashMap<ShapeKey, String>,
+    shaped_by: HashMap<ShapeKey, NodeKey>,
     /// Layouts shaped ahead on worker threads (`preshape`), taken by `prepare`.
     preshaped: HashMap<ShapeKey, Preshaped>,
     /// Short plain texts shaped lately, by content and style: an animated label (a counter,
@@ -913,30 +892,33 @@ pub struct TextEngine {
     recent: lru::LruCache<ShapeKey, Arc<Layout<TextBrush>>>,
     /// Font and layout contexts of the shaping workers, kept between frames.
     workers: Vec<(FontContext, LayoutContext<TextBrush>)>,
-    alignments: HashMap<String, parley::Alignment>,
+    alignments: HashMap<NodeKey, parley::Alignment>,
     /// Blurred text-shadow images by node id, with their signature and
     /// device-pixel offset from the recorder base.
-    shadow_images: HashMap<String, (u64, vello::peniko::ImageData, (f64, f64))>,
+    pub(crate) shadow_images: HashMap<NodeKey, (u64, vello::peniko::ImageData, (f64, f64))>,
     /// Gradient-filled text images by node id, cached like `shadow_images`.
-    ink_images: HashMap<String, (u64, vello::peniko::ImageData, (f64, f64))>,
+    ink_images: HashMap<NodeKey, (u64, vello::peniko::ImageData, (f64, f64))>,
     scale_context: swash::scale::ScaleContext,
     /// Text nodes laid out on their source lines (`white-space: nowrap | pre`).
-    nowrap: HashSet<String>,
+    nowrap: HashSet<NodeKey>,
     /// `lineClamp` per text node.
-    pub(crate) clamps: HashMap<String, usize>,
+    pub(crate) clamps: HashMap<NodeKey, usize>,
     /// How `draw` last broke and aligned each layout (wrap width bits, alignment). Anything
     /// else that breaks or replaces a layout forgets it here.
-    drawn: HashMap<String, (u32, parley::Alignment)>,
+    drawn: HashMap<NodeKey, (u32, parley::Alignment)>,
     /// Layouts last broken into their unwrapped lines (shaped, or measured unwrapped).
-    unwrapped: HashSet<String>,
+    unwrapped: HashSet<NodeKey>,
     /// Of those, the ones aligned too (by `prepare`): a start-aligned one that fits is drawn as is.
-    prealigned: HashSet<String>,
+    prealigned: HashSet<NodeKey>,
     /// `style_hash`: each text's style and its hash.
-    style_hashes: HashMap<String, (crate::protocol::NodeStyle, u64)>,
+    style_hashes: HashMap<NodeKey, (crate::protocol::NodeStyle, u64)>,
     /// Ellipsized layout per text node and paint width; `None` when it fits.
-    pub(crate) truncated: HashMap<String, (u32, Option<Layout<TextBrush>>)>,
+    pub(crate) truncated: HashMap<NodeKey, (u32, Option<Layout<TextBrush>>)>,
+    /// A copy of a layout equal texts share, broken for measures (`measure`), with the shared
+    /// one's address: measuring them never breaks (and so copies) the shared one.
+    measure_scratch: Option<(std::sync::Weak<Layout<TextBrush>>, Layout<TextBrush>)>,
     /// Long text areas shaped in chunks of whole lines (`chunks.rs`); their `layouts` entry is empty.
-    chunked: HashMap<String, ChunkedText>,
+    chunked: HashMap<NodeKey, ChunkedText>,
     /// The length from which a text area is chunked (tests compare with one layout).
     pub(crate) chunked_text_area_bytes: usize,
 }
@@ -1139,7 +1121,7 @@ fn default_syntax_color(kind: HighlightKind) -> &'static str {
 }
 
 fn syntax_color(node: &Node, kind: HighlightKind) -> &str {
-    node.syntax_theme[kind.key()]
+    node.extra().syntax_theme[kind.key()]
         .as_str()
         .unwrap_or_else(|| default_syntax_color(kind))
 }
@@ -1550,6 +1532,7 @@ impl TextEngine {
             nowrap: HashSet::default(),
             clamps: HashMap::default(),
             truncated: HashMap::default(),
+            measure_scratch: None,
             drawn: HashMap::default(),
             unwrapped: HashSet::default(),
             prealigned: HashSet::default(),
@@ -1572,8 +1555,8 @@ impl TextEngine {
         }
     }
     pub fn prepare(&mut self, node: &Node) {
-        self.evicted.remove(&node.id);
-        if let Some(cache) = self.measure_cache.get_mut(&node.id) {
+        self.evicted.remove(&node.key);
+        if let Some(cache) = self.measure_cache.get_mut(&node.key) {
             cache.sizes.clear();
             cache.natural = None;
         }
@@ -1582,67 +1565,75 @@ impl TextEngine {
         }
         let content = node.display_text();
         let signature = (hash_text(&content), self.style_hash(node));
-        if self.layouts.contains_key(&node.id) && self.signatures.get(&node.id) == Some(&signature)
+        if self.layouts.contains_key(&node.key)
+            && self.signatures.get(&node.key) == Some(&signature)
         {
             return;
         }
         if node.kind == "markdown" {
             if self
                 .signatures
-                .get(&node.id)
+                .get(&node.key)
                 .is_some_and(|(previous, _)| *previous != signature.0)
             {
-                self.markdown_scroll.retain(|(id, _), _| id != &node.id);
+                self.markdown_scroll.retain(|(id, _), _| id != &node.key);
             }
             self.prepare_markdown_lines(node, &content, signature.1);
             let mut placeholder = self.context.ranged_builder(&mut self.fonts, "", 1.0, true);
             placeholder.push_default(StyleProperty::FontSize(node.font_size(14.0)));
-            self.drawn.remove(&node.id);
+            self.drawn.remove(&node.key);
             self.layouts
-                .insert(node.id.clone(), Arc::new(placeholder.build("")));
-            self.signatures.insert(node.id.clone(), signature);
-            self.alignments
-                .insert(node.id.clone(), alignment_for_node(node));
+                .insert(node.key, Arc::new(placeholder.build("")));
+            self.set_signature(node.key, signature);
+            self.alignments.insert(node.key, alignment_for_node(node));
             self.shapes += 1;
             return;
         }
         if self.chunkable(node, &content) {
             self.prepare_chunks(node, &content, signature.1);
             self.prepare_code_gutter(node, &content, signature.1);
-            self.unwrapped_code.remove(&node.id);
-            self.nowrap.remove(&node.id);
-            self.clamps.remove(&node.id);
-            self.drawn.remove(&node.id);
-            self.truncated.remove(&node.id);
-            self.unwrapped.remove(&node.id);
-            self.prealigned.remove(&node.id);
-            self.markdown_lines.remove(&node.id);
+            self.unwrapped_code.remove(&node.key);
+            self.nowrap.remove(&node.key);
+            self.clamps.remove(&node.key);
+            self.drawn.remove(&node.key);
+            self.truncated.remove(&node.key);
+            self.unwrapped.remove(&node.key);
+            self.prealigned.remove(&node.key);
+            self.markdown_lines.remove(&node.key);
             // No span reaches into an empty window: none is pushed.
             let empty = Arc::new(self.build_text_layout_at(node, "", 0, Some((0, true))));
-            put_id(&mut self.layouts, &node.id, empty);
-            put_id(&mut self.signatures, &node.id, signature);
-            put_id(&mut self.alignments, &node.id, alignment_for_node(node));
+            self.layouts.insert(node.key, empty);
+            self.set_signature(node.key, signature);
+            self.alignments.insert(node.key, alignment_for_node(node));
             self.shapes += 1;
             return;
         }
-        self.chunked.remove(&node.id);
+        self.chunked.remove(&node.key);
         // Plain text and buttons shape the same from content and style alone; copy an equal one.
         let shareable = matches!(node.kind.as_str(), "text" | "button")
             && node.rich.is_none()
             && !content.contains('\t');
         let share_key = (signature.0, signature.1, node.kind == "button");
-        let copied = shareable
+        let source = shareable
             .then(|| self.shaped_by.get(&share_key))
             .flatten()
-            .filter(|id| self.signatures.get(*id) == Some(&signature))
-            .and_then(|id| self.layouts.get(id).cloned());
+            .filter(|id| self.signatures.get(*id) == Some(&signature));
+        // An equal text's layout still broken into its unwrapped lines and aligned as this
+        // one aligns is shared as it is: breaking or aligning it again would copy it.
+        let align = alignment_for_node(node);
+        let copied_ready = source.is_some_and(|id| {
+            self.unwrapped.contains(id)
+                && self.prealigned.contains(id)
+                && self.alignments.get(id) == Some(&align)
+        });
+        let copied = source.and_then(|id| self.layouts.get(id).cloned());
         // A recent layout is already broken into its unwrapped lines and aligned.
         let recent = if copied.is_none() && shareable {
             self.recent.get(&share_key).cloned()
         } else {
             None
         };
-        let ready = recent.is_some();
+        let ready = recent.is_some() || (copied.is_some() && copied_ready);
         let copied = copied.or(recent);
         let (preshaped, min_content) = match shareable
             .then(|| self.preshaped.remove(&share_key))
@@ -1656,27 +1647,27 @@ impl TextEngine {
         let mut layout = match copied.or_else(|| preshaped.map(Arc::new)) {
             Some(layout) => {
                 if shareable && !self.shaped_by.contains_key(&share_key) {
-                    self.shaped_by.insert(share_key, node.id.clone());
+                    self.shaped_by.insert(share_key, node.key);
                 }
                 layout
             }
             None => {
                 let layout = Arc::new(self.build_text_layout(node, &content, content.len()));
                 if shareable {
-                    self.shaped_by.insert(share_key, node.id.clone());
+                    self.shaped_by.insert(share_key, node.key);
                 }
                 layout
             }
         };
-        self.truncated.remove(&node.id);
+        self.truncated.remove(&node.key);
         if text_nowrap(node) {
-            self.nowrap.insert(node.id.clone());
+            self.nowrap.insert(node.key);
         } else {
-            self.nowrap.remove(&node.id);
+            self.nowrap.remove(&node.key);
         }
         match text_line_clamp(node) {
-            Some(lines) => self.clamps.insert(node.id.clone(), lines),
-            None => self.clamps.remove(&node.id),
+            Some(lines) => self.clamps.insert(node.key, lines),
+            None => self.clamps.remove(&node.key),
         };
         // `Code` never wraps, so the line breaking has to happen here rather
         // than being deferred to paint. `draw` also breaks, but a caller that
@@ -1684,7 +1675,6 @@ impl TextEngine {
         // same line structure, or the gutter numbers a different set of lines
         // than the text does.
         // Aligned now, at its own width: `draw` keeps it as it is when it fits (`prealigned`).
-        let align = alignment_for_node(node);
         if !preshaped_broken && !ready {
             break_aligned(Arc::make_mut(&mut layout), None, align);
         }
@@ -1700,21 +1690,14 @@ impl TextEngine {
             if let Some(extents) = shifted_line_extents(&layout) {
                 height += shifted_line_offsets(&extents).1;
             }
-            if let Some(lines) = self.clamps.get(&node.id).copied()
+            if let Some(lines) = self.clamps.get(&node.key).copied()
                 && layout.len() > lines
                 && let Some(line) = layout.get(lines - 1)
             {
                 height = line.metrics().block_max_coord;
             }
             let size = (layout.width().ceil(), height.ceil());
-            if !self.measure_cache.contains_key(&node.id) {
-                self.measure_cache
-                    .insert(node.id.clone(), MeasureCache::default());
-            }
-            let cache = self
-                .measure_cache
-                .get_mut(&node.id)
-                .expect("inserted above");
+            let cache = self.measure_cache.entry(node.key).or_default();
             cache.natural = Some((layout.width(), size));
             cache.sizes.push((None, size));
             if let Some(min) = min_content.filter(|_| preshaped_broken) {
@@ -1726,28 +1709,28 @@ impl TextEngine {
             // A `Code` block is measured as its own content and scrolls
             // sideways. Recording that here keeps measurement, paint and the
             // hit test agreeing, whether or not the gutter is on.
-            self.unwrapped_code.insert(node.id.clone());
+            self.unwrapped_code.insert(node.key);
         } else {
-            self.unwrapped_code.remove(&node.id);
+            self.unwrapped_code.remove(&node.key);
         }
-        self.drawn.remove(&node.id);
+        self.drawn.remove(&node.key);
         // Broken unwrapped above (or by the shaping workers), and aligned. A key already in
         // a map is kept: a text whose content changes every frame copies no id.
-        add_id(&mut self.unwrapped, &node.id);
-        add_id(&mut self.prealigned, &node.id);
-        put_id(&mut self.layouts, &node.id, layout);
-        self.markdown_lines.remove(&node.id);
-        put_id(&mut self.signatures, &node.id, signature);
-        put_id(&mut self.alignments, &node.id, alignment_for_node(node));
+        self.unwrapped.insert(node.key);
+        self.prealigned.insert(node.key);
+        self.layouts.insert(node.key, layout);
+        self.markdown_lines.remove(&node.key);
+        self.set_signature(node.key, signature);
+        self.alignments.insert(node.key, alignment_for_node(node));
         self.shapes += 1;
     }
     /// A `Code` block's line numbers, one layout each. A number looks the same whatever its
     /// line holds: those of the last prepare (same style) are kept, the new ones shaped.
     fn prepare_code_gutter(&mut self, node: &Node, content: &str, style: u64) {
-        if node.kind != "code" || !node.show_line_numbers {
-            self.code_gutter_layouts.remove(&node.id);
-            self.code_gutter_widths.remove(&node.id);
-            self.code_gutter_styles.remove(&node.id);
+        if node.kind != "code" || !node.extra().show_line_numbers {
+            self.code_gutter_layouts.remove(&node.key);
+            self.code_gutter_widths.remove(&node.key);
+            self.code_gutter_styles.remove(&node.key);
             return;
         }
         // Keep the gutter on the exact same typographic grid as the code.
@@ -1759,8 +1742,8 @@ impl TextEngine {
         let gutter_weight = node.number("fontWeight", 400.0);
         let family = node.string("fontFamily", "monospace").to_string();
         let line_count = content.split('\n').count().max(1);
-        let mut gutters = match self.code_gutter_layouts.remove(&node.id) {
-            Some(gutters) if self.code_gutter_styles.get(&node.id) == Some(&style) => gutters,
+        let mut gutters = match self.code_gutter_layouts.remove(&node.key) {
+            Some(gutters) if self.code_gutter_styles.get(&node.key) == Some(&style) => gutters,
             _ => Vec::with_capacity(line_count),
         };
         gutters.truncate(line_count);
@@ -1780,23 +1763,21 @@ impl TextEngine {
             gutters.push(gutter);
         }
         let widest_number = gutters.iter().map(Layout::width).fold(0.0_f32, f32::max);
-        self.code_gutter_widths.insert(
-            node.id.clone(),
-            (widest_number + CODE_GUTTER_PADDING * 2.0).ceil(),
-        );
-        self.code_gutter_layouts.insert(node.id.clone(), gutters);
-        put_id(&mut self.code_gutter_styles, &node.id, style);
+        self.code_gutter_widths
+            .insert(node.key, (widest_number + CODE_GUTTER_PADDING * 2.0).ceil());
+        self.code_gutter_layouts.insert(node.key, gutters);
+        self.code_gutter_styles.insert(node.key, style);
     }
     /// Width and line count of the ellipsized layout painted for `id`.
     #[cfg(test)]
     pub(crate) fn truncated_metrics(&mut self, node: &Node, width: f32) -> Option<(f32, usize)> {
         self.ensure_truncated(node, width);
-        let (_, layout) = self.truncated.get_mut(&node.id)?;
+        let (_, layout) = self.truncated.get_mut(&node.key)?;
         let layout = layout.as_mut()?;
         Some((layout.width(), layout.len()))
     }
-    fn wrap_width(&self, id: &str, width: Option<f32>) -> Option<f32> {
-        if self.nowrap.contains(id) {
+    fn wrap_width(&self, id: NodeKey, width: Option<f32>) -> Option<f32> {
+        if self.nowrap.contains(&id) {
             None
         } else {
             width
@@ -1807,18 +1788,18 @@ impl TextEngine {
     fn ensure_truncated(&mut self, node: &Node, width: f32) {
         if self
             .truncated
-            .get(&node.id)
+            .get(&node.key)
             .is_some_and(|(bits, _)| *bits == width.to_bits())
         {
             return;
         }
-        let nowrap = self.nowrap.contains(&node.id);
-        let clamp = self.clamps.get(&node.id).copied().unwrap_or(1);
+        let nowrap = self.nowrap.contains(&node.key);
+        let clamp = self.clamps.get(&node.key).copied().unwrap_or(1);
         let wrap = if nowrap { None } else { Some(width) };
-        self.drawn.remove(&node.id);
-        self.unwrapped.remove(&node.id);
-        self.prealigned.remove(&node.id);
-        let Some(layout) = self.layouts.get_mut(&node.id).map(Arc::make_mut) else {
+        self.drawn.remove(&node.key);
+        self.unwrapped.remove(&node.key);
+        self.prealigned.remove(&node.key);
+        let Some(layout) = self.layouts.get_mut(&node.key).map(Arc::make_mut) else {
             return;
         };
         layout.break_all_lines(wrap);
@@ -1865,8 +1846,7 @@ impl TextEngine {
                 built
             }));
         }
-        self.truncated
-            .insert(node.id.clone(), (width.to_bits(), result));
+        self.truncated.insert(node.key, (width.to_bits(), result));
     }
     /// One layout per source line. A line whose text, spans and wrapping are those of a line
     /// of the previous content (same style) keeps that line's layout: a document that grows
@@ -1876,8 +1856,8 @@ impl TextEngine {
             return;
         };
         let mut reusable: HashMap<u64, Vec<ReusedLine>> = HashMap::default();
-        if self.markdown_styles.get(&node.id) == Some(&style)
-            && let Some(old) = self.markdown_lines.remove(&node.id)
+        if self.markdown_styles.get(&node.key) == Some(&style)
+            && let Some(old) = self.markdown_lines.remove(&node.key)
         {
             for line in old.into_iter().rev() {
                 reusable
@@ -1886,7 +1866,7 @@ impl TextEngine {
                     .push((line.layout, line.broken, line.height));
             }
         }
-        put_id(&mut self.markdown_styles, &node.id, style);
+        self.markdown_styles.insert(node.key, style);
         let parts: Vec<(usize, usize, usize)> = {
             let mut start = 0;
             content
@@ -2007,20 +1987,20 @@ impl TextEngine {
                 height,
             });
         }
-        self.markdown_lines.insert(node.id.clone(), lines);
-        self.markdown_metrics.remove(&node.id);
-        self.markdown_block_widths.remove(&node.id);
+        self.markdown_lines.insert(node.key, lines);
+        self.markdown_metrics.remove(&node.key);
+        self.markdown_block_widths.remove(&node.key);
         self.markdown_scroll.retain(|(id, start), _| {
-            id != &node.id || blocks.iter().any(|block| block.range.start == *start)
+            id != &node.key || blocks.iter().any(|block| block.range.start == *start)
         });
     }
-    fn layout_markdown_lines(&mut self, id: &str, width: Option<f32>) -> Option<(f32, f32)> {
-        if let Some((cached_width, dimensions)) = self.markdown_metrics.get(id)
+    fn layout_markdown_lines(&mut self, id: NodeKey, width: Option<f32>) -> Option<(f32, f32)> {
+        if let Some((cached_width, dimensions)) = self.markdown_metrics.get(&id)
             && *cached_width == width
         {
             return Some(*dimensions);
         }
-        let lines = self.markdown_lines.get_mut(id)?;
+        let lines = self.markdown_lines.get_mut(&id)?;
         let mut y: f32 = 0.0;
         let mut max_width: f32 = 0.0;
         let mut block_widths = HashMap::<usize, f32>::default();
@@ -2044,7 +2024,7 @@ impl TextEngine {
         }
         if let Some(viewport_width) = width {
             for ((scroll_id, block), scroll) in &mut self.markdown_scroll {
-                if scroll_id == id {
+                if *scroll_id == id {
                     *scroll = scroll.clamp(
                         0.0,
                         (block_widths.get(block).copied().unwrap_or(0.0) - viewport_width).max(0.0),
@@ -2053,15 +2033,13 @@ impl TextEngine {
             }
         }
         let dimensions = (max_width.ceil(), y.ceil());
-        self.markdown_block_widths
-            .insert(id.to_string(), block_widths);
-        self.markdown_metrics
-            .insert(id.to_string(), (width, dimensions));
+        self.markdown_block_widths.insert(id, block_widths);
+        self.markdown_metrics.insert(id, (width, dimensions));
         Some(dimensions)
     }
-    pub fn scroll_markdown_block(&mut self, id: &str, y: f32, width: f32, delta: f32) -> bool {
+    pub fn scroll_markdown_block(&mut self, id: NodeKey, y: f32, width: f32, delta: f32) -> bool {
         self.layout_markdown_lines(id, Some(width.max(0.0)));
-        let Some(lines) = self.markdown_lines.get(id) else {
+        let Some(lines) = self.markdown_lines.get(&id) else {
             return false;
         };
         let Some(block) = lines
@@ -2073,7 +2051,7 @@ impl TextEngine {
         };
         let max_width = self
             .markdown_block_widths
-            .get(id)
+            .get(&id)
             .and_then(|widths| widths.get(&block))
             .copied()
             .unwrap_or(0.0);
@@ -2081,7 +2059,7 @@ impl TextEngine {
         if max_scroll <= 0.0 {
             return false;
         }
-        let key = (id.to_string(), block);
+        let key = (id, block);
         let current = self.markdown_scroll.get(&key).copied().unwrap_or(0.0);
         let next = (current + delta).clamp(0.0, max_scroll);
         if (next - current).abs() < 0.001 {
@@ -2092,13 +2070,13 @@ impl TextEngine {
     }
     pub fn reveal_markdown_range(
         &mut self,
-        id: &str,
+        id: NodeKey,
         start: usize,
         end: usize,
         width: f32,
     ) -> bool {
         self.layout_markdown_lines(id, Some(width.max(0.0)));
-        let Some(line) = self.markdown_lines.get(id).and_then(|lines| {
+        let Some(line) = self.markdown_lines.get(&id).and_then(|lines| {
             lines
                 .get(lines.partition_point(|line| line.range.end <= start))
                 .filter(|line| line.range.start <= start && start < line.range.end)
@@ -2124,7 +2102,7 @@ impl TextEngine {
         else {
             return false;
         };
-        let key = (id.to_string(), block);
+        let key = (id, block);
         let current = self.markdown_scroll.get(&key).copied().unwrap_or(0.0);
         let next = if rect.x0 < f64::from(current) {
             rect.x0 as f32
@@ -2135,7 +2113,7 @@ impl TextEngine {
         };
         let max_width = self
             .markdown_block_widths
-            .get(id)
+            .get(&id)
             .and_then(|widths| widths.get(&block))
             .copied()
             .unwrap_or(0.0);
@@ -2148,17 +2126,17 @@ impl TextEngine {
     }
     pub fn markdown_visible_byte_range(
         &mut self,
-        id: &str,
+        id: NodeKey,
         width: f32,
         visible_y: (f64, f64),
     ) -> Option<Range<usize>> {
         self.layout_markdown_lines(id, Some(width.max(0.0)));
-        let lines = self.markdown_lines.get(id)?;
+        let lines = self.markdown_lines.get(&id)?;
         let first = lines.partition_point(|line| f64::from(line.y + line.height) < visible_y.0);
         let last = lines.partition_point(|line| f64::from(line.y) <= visible_y.1);
         (first < last).then(|| lines[first].range.start..lines[last - 1].range.end)
     }
-    pub fn measure(&mut self, id: &str, width: Option<f32>) -> (f32, f32) {
+    pub fn measure(&mut self, id: NodeKey, width: Option<f32>) -> (f32, f32) {
         if let Some((measured_width, height)) =
             self.layout_markdown_lines(id, width.map(|w| w.max(0.0)))
         {
@@ -2170,7 +2148,7 @@ impl TextEngine {
         if let Some(size) = self.measure_chunks(id, width) {
             return size;
         }
-        let Some(layout) = self.layouts.get(id) else {
+        let Some(layout) = self.layouts.get(&id) else {
             // Dropped offscreen (`evict`): its sizes are kept.
             return self.cached_size(id, width).unwrap_or((0.0, 0.0));
         };
@@ -2182,14 +2160,14 @@ impl TextEngine {
         // include blanks and would size the node too small to hold what it
         // draws. Both apply with and without a gutter, so turning the line
         // numbers on or off never resizes the block.
-        if self.unwrapped_code.contains(id) {
+        if self.unwrapped_code.contains(&id) {
             let width = layout.width().ceil();
-            let Some(layout) = self.layouts.get_mut(id).map(Arc::make_mut) else {
+            let Some(layout) = self.layouts.get_mut(&id).map(Arc::make_mut) else {
                 return (0.0, 0.0);
             };
             return (width, code_content_height(layout));
         }
-        let wrap = if self.nowrap.contains(id) {
+        let wrap = if self.nowrap.contains(&id) {
             None
         } else {
             width.map(|w| w.max(0.0))
@@ -2199,7 +2177,7 @@ impl TextEngine {
         // again for every text: answer repeats from the cache, and any width at
         // least as wide as the unwrapped line from the unwrapped measurement.
         let key = wrap.map(f32::to_bits);
-        if let Some(cache) = self.measure_cache.get(id) {
+        if let Some(cache) = self.measure_cache.get(&id) {
             if let Some((_, size)) = cache.sizes.iter().find(|(width, _)| *width == key) {
                 return *size;
             }
@@ -2209,32 +2187,55 @@ impl TextEngine {
                 return size;
             }
         }
-        // Breaking for a measure undoes how `draw` and `prepare` broke and aligned it.
-        self.drawn.remove(id);
-        self.prealigned.remove(id);
-        if wrap.is_none() {
-            self.unwrapped.insert(id.to_string());
+        // A layout an equal text shares (or the recent-shapes cache holds) is measured on a
+        // copy dropped after: breaking it in place would copy it for good (`Arc::make_mut`),
+        // and every equal label would end up holding its own.
+        let layout: &Layout<TextBrush> = if let Some(shared) = self
+            .layouts
+            .get(&id)
+            .filter(|layout| Arc::strong_count(layout) > 1)
+        {
+            // One copy per shared layout: the equal labels after the first break that copy again.
+            // (A weak reference keeps the address from being reused for another layout.)
+            if self
+                .measure_scratch
+                .as_ref()
+                .is_none_or(|(of, _)| !std::ptr::eq(of.as_ptr(), Arc::as_ptr(shared)))
+            {
+                self.measure_scratch = Some((Arc::downgrade(shared), (**shared).clone()));
+            }
+            let (_, copy) = self.measure_scratch.as_mut().expect("set above");
+            copy.break_all_lines(wrap);
+            copy
         } else {
-            self.unwrapped.remove(id);
-        }
-        let Some(layout) = self.layouts.get_mut(id).map(Arc::make_mut) else {
-            return (0.0, 0.0);
+            // Breaking for a measure undoes how `draw` and `prepare` broke and aligned it.
+            self.drawn.remove(&id);
+            self.prealigned.remove(&id);
+            if wrap.is_none() {
+                self.unwrapped.insert(id);
+            } else {
+                self.unwrapped.remove(&id);
+            }
+            let Some(layout) = self.layouts.get_mut(&id).map(Arc::make_mut) else {
+                return (0.0, 0.0);
+            };
+            layout.break_all_lines(wrap);
+            layout
         };
-        layout.break_all_lines(wrap);
         let mut height = layout.height();
         if let Some(extents) = shifted_line_extents(layout) {
             height += shifted_line_offsets(&extents).1;
         }
-        if let Some(lines) = self.clamps.get(id).copied()
+        if let Some(lines) = self.clamps.get(&id).copied()
             && layout.len() > lines
             && let Some(line) = layout.get(lines - 1)
         {
             height = line.metrics().block_max_coord;
         }
         let size = (layout.width().ceil(), height.ceil());
-        let cache = match self.measure_cache.get_mut(id) {
+        let cache = match self.measure_cache.get_mut(&id) {
             Some(cache) => cache,
-            None => self.measure_cache.entry(id.to_string()).or_default(),
+            None => self.measure_cache.entry(id).or_default(),
         };
         if wrap.is_none() {
             cache.natural = Some((layout.width(), size));
@@ -2253,18 +2254,19 @@ impl TextEngine {
     pub fn draw_shadow<P: PaintTarget>(
         &mut self,
         target: &mut P,
-        id: &str,
+        node: &Node,
         origin: (f64, f64),
         color: Color,
         blur: f64,
         scale: f64,
     ) {
-        let Some(layout) = self.layouts.get(id) else {
-            self.shadow_images.remove(id);
+        let id = node.key;
+        let Some(layout) = self.layouts.get(&id) else {
+            self.shadow_images.remove(&id);
             return;
         };
         if blur <= 0.0 {
-            self.shadow_images.remove(id);
+            self.shadow_images.remove(&id);
             draw_layout_with(target, layout, origin, color, scale, true);
             return;
         }
@@ -2277,7 +2279,7 @@ impl TextEngine {
         let signature = recorder.signature(base, sigma, color);
         let stale = self
             .shadow_images
-            .get(id)
+            .get(&id)
             .is_none_or(|cached| cached.0 != signature);
         if stale {
             match crate::shadow::rasterize(
@@ -2288,18 +2290,17 @@ impl TextEngine {
                 crate::shadow::Ink::Solid(color),
             ) {
                 Some((image, offset)) => {
-                    self.shadow_images
-                        .insert(id.to_string(), (signature, image, offset));
+                    self.shadow_images.insert(id, (signature, image, offset));
                 }
                 None => {
-                    self.shadow_images.remove(id);
+                    self.shadow_images.remove(&id);
                     return;
                 }
             }
         }
-        if let Some((_, image, offset)) = self.shadow_images.get(id) {
+        if let Some((_, image, offset)) = self.shadow_images.get(&id) {
             target.draw_image(
-                &format!("text-shadow:{id}"),
+                &format!("text-shadow:{}", node.id),
                 image,
                 Affine::translate((base.0 + offset.0, base.1 + offset.1)),
             );
@@ -2322,7 +2323,7 @@ impl TextEngine {
         let mut recorder = crate::shadow::ShadowRecorder::default();
         self.draw(&mut recorder, node, area, Color::BLACK, scale);
         let Some(base) = recorder.base() else {
-            self.ink_images.remove(&node.id);
+            self.ink_images.remove(&node.key);
             return;
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -2332,7 +2333,7 @@ impl TextEngine {
         let signature = recorder.signature(base, 0.0, Color::BLACK) ^ hasher.finish();
         let stale = self
             .ink_images
-            .get(&node.id)
+            .get(&node.key)
             .is_none_or(|cached| cached.0 != signature);
         if stale {
             let ink = crate::shadow::Ink::Gradient {
@@ -2341,16 +2342,15 @@ impl TextEngine {
             };
             match crate::shadow::rasterize(&mut self.scale_context, &recorder, base, 0.0, ink) {
                 Some((image, offset)) => {
-                    self.ink_images
-                        .insert(node.id.clone(), (signature, image, offset));
+                    self.ink_images.insert(node.key, (signature, image, offset));
                 }
                 None => {
-                    self.ink_images.remove(&node.id);
+                    self.ink_images.remove(&node.key);
                     return;
                 }
             }
         }
-        if let Some((_, image, offset)) = self.ink_images.get(&node.id) {
+        if let Some((_, image, offset)) = self.ink_images.get(&node.key) {
             target.draw_image(
                 &format!("text-ink:{}", node.id),
                 image,
@@ -2378,8 +2378,8 @@ impl TextEngine {
             {
                 self.markdown_painted_lines = 0;
             }
-            self.layout_markdown_lines(&node.id, Some(width.max(0.0)));
-            if let Some(lines) = self.markdown_lines.get(&node.id) {
+            self.layout_markdown_lines(node.key, Some(width.max(0.0)));
+            if let Some(lines) = self.markdown_lines.get(&node.key) {
                 let first =
                     lines.partition_point(|line| f64::from(line.y + line.height) < visible_y.0);
                 for line in lines[first..]
@@ -2392,7 +2392,7 @@ impl TextEngine {
                     }
                     let scroll = line
                         .block_start
-                        .and_then(|start| self.markdown_scroll.get(&(node.id.clone(), start)))
+                        .and_then(|start| self.markdown_scroll.get(&(node.key, start)))
                         .copied()
                         .unwrap_or(0.0);
                     if line.nowrap {
@@ -2421,7 +2421,7 @@ impl TextEngine {
             }
             return;
         }
-        if self.chunked.contains_key(&node.id) {
+        if self.chunked.contains_key(&node.key) {
             self.draw_chunks(target, node, &area, color, scale);
             return;
         }
@@ -2430,11 +2430,11 @@ impl TextEngine {
         if ellipsis {
             self.ensure_truncated(node, width.max(0.0));
         }
-        let nowrap = self.nowrap.contains(&node.id);
+        let nowrap = self.nowrap.contains(&node.key);
         let truncated = ellipsis
             && self
                 .truncated
-                .get(&node.id)
+                .get(&node.key)
                 .is_some_and(|(_, layout)| layout.is_some());
         let wrap = if matches!(
             node.kind.as_str(),
@@ -2454,23 +2454,23 @@ impl TextEngine {
         // layout shared with an equal text).
         let as_prepared = !truncated
             && matches!(align, parley::Alignment::Start | parley::Alignment::Left)
-            && self.prealigned.contains(&node.id)
+            && self.prealigned.contains(&node.key)
             && self
                 .layouts
-                .get(&node.id)
+                .get(&node.key)
                 .is_some_and(|layout| !layout.is_rtl() && wrap.is_none_or(|w| w >= layout.width()));
         if as_prepared {
-            put_id(&mut self.drawn, &node.id, key);
-        } else if truncated || self.drawn.get(&node.id) != Some(&key) {
+            self.drawn.insert(node.key, key);
+        } else if truncated || self.drawn.get(&node.key) != Some(&key) {
             // Still broken into its unwrapped lines (as shaped) and as narrow as the width:
             // breaking at the width gives the same lines.
-            let unwrapped = !truncated && self.unwrapped.contains(&node.id);
+            let unwrapped = !truncated && self.unwrapped.contains(&node.key);
             let layout = if truncated {
                 self.truncated
-                    .get_mut(&node.id)
+                    .get_mut(&node.key)
                     .and_then(|(_, layout)| layout.as_mut())
             } else {
-                self.layouts.get_mut(&node.id).map(Arc::make_mut)
+                self.layouts.get_mut(&node.key).map(Arc::make_mut)
             };
             let Some(layout) = layout else {
                 return;
@@ -2485,35 +2485,35 @@ impl TextEngine {
             realign(layout, align);
             if !truncated {
                 if !fits && wrap.is_some() {
-                    self.unwrapped.remove(&node.id);
+                    self.unwrapped.remove(&node.key);
                 }
                 // Aligned at this width now, no longer as `prepare` left it.
-                self.prealigned.remove(&node.id);
+                self.prealigned.remove(&node.key);
             }
             if truncated {
-                self.drawn.remove(&node.id);
+                self.drawn.remove(&node.key);
             } else {
-                put_id(&mut self.drawn, &node.id, key);
+                self.drawn.insert(node.key, key);
             }
         }
         let layout: &Layout<TextBrush> = if truncated {
             match self
                 .truncated
-                .get(&node.id)
+                .get(&node.key)
                 .and_then(|(_, layout)| layout.as_ref())
             {
                 Some(layout) => layout,
                 None => return,
             }
         } else {
-            match self.layouts.get(&node.id) {
+            match self.layouts.get(&node.key) {
                 Some(layout) => layout,
                 None => return,
             }
         };
-        if node.kind == "code" && node.show_line_numbers {
+        if node.kind == "code" && node.extra().show_line_numbers {
             let gutter_color = crate::tree::color(node.string("gutterColor", "#8b949e"));
-            if let Some(gutters) = self.code_gutter_layouts.get(&node.id) {
+            if let Some(gutters) = self.code_gutter_layouts.get(&node.key) {
                 // First align every number to the exact source baseline, then
                 // apply a one-physical-pixel optical correction to the painted
                 // gutter only. Source geometry and hit testing stay unchanged.
@@ -2621,8 +2621,8 @@ impl TextEngine {
         visible_y: (f64, f64),
     ) {
         if node.kind == "markdown" {
-            self.layout_markdown_lines(&node.id, Some(width.max(0.0)));
-            let Some(lines) = self.markdown_lines.get(&node.id) else {
+            self.layout_markdown_lines(node.key, Some(width.max(0.0)));
+            let Some(lines) = self.markdown_lines.get(&node.key) else {
                 return;
             };
             let Some(RichContent::Text {
@@ -2748,10 +2748,10 @@ impl TextEngine {
             }
             return;
         }
-        self.drawn.remove(&node.id);
-        self.unwrapped.remove(&node.id);
-        self.prealigned.remove(&node.id);
-        let Some(layout) = self.layouts.get_mut(&node.id).map(Arc::make_mut) else {
+        self.drawn.remove(&node.key);
+        self.unwrapped.remove(&node.key);
+        self.prealigned.remove(&node.key);
+        let Some(layout) = self.layouts.get_mut(&node.key).map(Arc::make_mut) else {
             return;
         };
         let Some(rich) = &node.rich else {
@@ -2784,7 +2784,7 @@ impl TextEngine {
         let gutter = diff_gutter_width(node, *max_line_number);
         let family = node.string("fontFamily", "monospace");
         let size = node.font_size(13.0);
-        let column_width = match self.diff_column_widths.get(&node.id) {
+        let column_width = match self.diff_column_widths.get(&node.key) {
             Some((cached_family, cached_size, width))
                 if cached_family == family && *cached_size == size =>
             {
@@ -2799,7 +2799,7 @@ impl TextEngine {
                 reference.break_all_lines(None);
                 let width = reference.width().max(size * 0.62);
                 self.diff_column_widths
-                    .insert(node.id.clone(), (family.to_string(), size, width));
+                    .insert(node.key, (family.to_string(), size, width));
                 width
             }
         };
@@ -2849,21 +2849,21 @@ impl TextEngine {
             })
             .collect();
         self.diff_layouts
-            .entry(node.id.clone())
+            .entry(node.key)
             .or_default()
             .retain(|index, _| *index >= start && *index < end);
         for (index, row) in rows.iter().enumerate().take(end).skip(start) {
-            if !self.diff_layouts[&node.id].contains_key(&index) {
+            if !self.diff_layouts[&node.key].contains_key(&index) {
                 let layout = self.build_diff_row(node, row);
                 self.diff_layouts
-                    .get_mut(&node.id)
+                    .get_mut(&node.key)
                     .unwrap()
                     .insert(index, layout);
                 self.shapes += 1;
             }
             let layouts = self
                 .diff_layouts
-                .get_mut(&node.id)
+                .get_mut(&node.key)
                 .unwrap()
                 .get_mut(&index)
                 .unwrap();
@@ -3110,12 +3110,12 @@ impl TextEngine {
         let row = rows.get(index)?;
         if !self
             .diff_layouts
-            .get(&node.id)
+            .get(&node.key)
             .is_some_and(|layouts| layouts.contains_key(&index))
         {
             let layout = self.build_diff_row(node, row);
             self.diff_layouts
-                .entry(node.id.clone())
+                .entry(node.key)
                 .or_default()
                 .insert(index, layout);
         }
@@ -3126,7 +3126,7 @@ impl TextEngine {
             return Some(row.range.start);
         }
         let content_x = (x - content_inset).max(0.0);
-        let layouts = self.diff_layouts.get_mut(&node.id)?.get_mut(&index)?;
+        let layouts = self.diff_layouts.get_mut(&node.key)?.get_mut(&index)?;
         layouts.content.break_all_lines(None);
         let local = Cursor::from_point(&layouts.content, content_x, line_height * 0.5).index();
         Some(row.range.start + row.content_offset() + local.min(row.content_text().len()))
@@ -3134,11 +3134,11 @@ impl TextEngine {
     /// Where the caret of an empty field sits in a line box `width` wide: CSS lays the empty
     /// line out in the field's (left-to-right) direction, at its `textAlign` edge or centre,
     /// whatever its placeholder's direction.
-    pub fn empty_caret_x(&self, id: &str, width: f32) -> f64 {
+    pub fn empty_caret_x(&self, id: NodeKey, width: f32) -> f64 {
         let width = f64::from(width.max(0.0));
         match self
             .alignments
-            .get(id)
+            .get(&id)
             .copied()
             .unwrap_or(parley::Alignment::Start)
         {
@@ -3149,23 +3149,23 @@ impl TextEngine {
     }
     pub fn caret_rect(
         &mut self,
-        id: &str,
+        id: NodeKey,
         index: usize,
         width: Option<f32>,
     ) -> Option<parley::BoundingBox> {
-        if self.chunked.contains_key(id) {
+        if self.chunked.contains_key(&id) {
             return self.chunk_caret_rect(id, index, width);
         }
         let align = self
             .alignments
-            .get(id)
+            .get(&id)
             .copied()
             .unwrap_or(parley::Alignment::Start);
         let width = self.wrap_width(id, width);
-        self.drawn.remove(id);
-        self.unwrapped.remove(id);
-        self.prealigned.remove(id);
-        let layout = self.layouts.get_mut(id).map(Arc::make_mut)?;
+        self.drawn.remove(&id);
+        self.unwrapped.remove(&id);
+        self.prealigned.remove(&id);
+        let layout = self.layouts.get_mut(&id).map(Arc::make_mut)?;
         break_aligned(layout, width.map(|width| width.max(0.0)), align);
         let mut rect =
             Cursor::from_byte_index(layout, index, Affinity::Downstream).geometry(layout, 1.0);
@@ -3176,7 +3176,7 @@ impl TextEngine {
     }
     pub fn range_rects(
         &mut self,
-        id: &str,
+        id: NodeKey,
         start: usize,
         end: usize,
         width: Option<f32>,
@@ -3184,13 +3184,13 @@ impl TextEngine {
         if start >= end {
             return vec![];
         }
-        if self.chunked.contains_key(id) {
+        if self.chunked.contains_key(&id) {
             return self.chunk_range_rects(id, start, end, width);
         }
-        if self.markdown_lines.contains_key(id) {
+        if self.markdown_lines.contains_key(&id) {
             self.layout_markdown_lines(id, width);
             let mut result = Vec::new();
-            let lines = &self.markdown_lines[id];
+            let lines = &self.markdown_lines[&id];
             let first = lines.partition_point(|line| line.range.end <= start);
             let last = lines.partition_point(|line| line.range.start < end);
             for line in &lines[first..last] {
@@ -3205,7 +3205,7 @@ impl TextEngine {
                     for (rect, _) in Selection::new(anchor, focus).geometry(&line.layout) {
                         let scroll = line
                             .block_start
-                            .and_then(|block| self.markdown_scroll.get(&(id.to_string(), block)))
+                            .and_then(|block| self.markdown_scroll.get(&(id, block)))
                             .copied()
                             .unwrap_or(0.0);
                         let x0 = rect.x0 - f64::from(scroll);
@@ -3235,14 +3235,14 @@ impl TextEngine {
         }
         let align = self
             .alignments
-            .get(id)
+            .get(&id)
             .copied()
             .unwrap_or(parley::Alignment::Start);
         let width = self.wrap_width(id, width);
-        self.drawn.remove(id);
-        self.unwrapped.remove(id);
-        self.prealigned.remove(id);
-        let Some(layout) = self.layouts.get_mut(id).map(Arc::make_mut) else {
+        self.drawn.remove(&id);
+        self.unwrapped.remove(&id);
+        self.prealigned.remove(&id);
+        let Some(layout) = self.layouts.get_mut(&id).map(Arc::make_mut) else {
             return vec![];
         };
         break_aligned(layout, width.map(|width| width.max(0.0)), align);
@@ -3259,19 +3259,19 @@ impl TextEngine {
             })
             .collect()
     }
-    pub fn index_at(&mut self, id: &str, x: f32, y: f32, width: Option<f32>) -> Option<usize> {
-        if self.chunked.contains_key(id) {
+    pub fn index_at(&mut self, id: NodeKey, x: f32, y: f32, width: Option<f32>) -> Option<usize> {
+        if self.chunked.contains_key(&id) {
             return self.chunk_index_at(id, x, y, width);
         }
-        if self.markdown_lines.contains_key(id) {
+        if self.markdown_lines.contains_key(&id) {
             self.layout_markdown_lines(id, width);
-            let lines = self.markdown_lines.get(id)?;
+            let lines = self.markdown_lines.get(&id)?;
             let line = lines
                 .get(lines.partition_point(|line| y >= line.y + line.height))
                 .or_else(|| lines.last())?;
             let scroll = line
                 .block_start
-                .and_then(|block| self.markdown_scroll.get(&(id.to_string(), block)))
+                .and_then(|block| self.markdown_scroll.get(&(id, block)))
                 .copied()
                 .unwrap_or(0.0);
             let local = Cursor::from_point(&line.layout, x + scroll, (y - line.y).max(0.0)).index();
@@ -3279,39 +3279,39 @@ impl TextEngine {
         }
         let align = self
             .alignments
-            .get(id)
+            .get(&id)
             .copied()
             .unwrap_or(parley::Alignment::Start);
         let width = self.wrap_width(id, width);
-        self.drawn.remove(id);
-        self.unwrapped.remove(id);
-        self.prealigned.remove(id);
-        let layout = self.layouts.get_mut(id).map(Arc::make_mut)?;
+        self.drawn.remove(&id);
+        self.unwrapped.remove(&id);
+        self.prealigned.remove(&id);
+        let layout = self.layouts.get_mut(&id).map(Arc::make_mut)?;
         break_aligned(layout, width.map(|width| width.max(0.0)), align);
         Some(Cursor::from_point(layout, x, y).index())
     }
 
     pub(crate) fn accessibility_lines(
         &mut self,
-        id: &str,
+        id: NodeKey,
         value: &str,
         width: Option<f32>,
     ) -> Vec<AccessibilityTextLine> {
-        if self.chunked.contains_key(id) {
+        if self.chunked.contains_key(&id) {
             return self.chunk_accessibility_lines(id, value, width);
         }
-        if self.markdown_lines.contains_key(id) {
+        if self.markdown_lines.contains_key(&id) {
             self.layout_markdown_lines(id, width);
             let mut result = Vec::new();
             let mut visual_index = 0;
-            for line in &self.markdown_lines[id] {
+            for line in &self.markdown_lines[&id] {
                 let Some(local_value) = value.get(line.range.start..line.content_end) else {
                     continue;
                 };
                 let mut visual = markdown_accessibility_lines(line, local_value, visual_index);
                 let scroll = line
                     .block_start
-                    .and_then(|block| self.markdown_scroll.get(&(id.to_string(), block)))
+                    .and_then(|block| self.markdown_scroll.get(&(id, block)))
                     .copied()
                     .unwrap_or(0.0);
                 for run in &mut visual {
@@ -3333,13 +3333,13 @@ impl TextEngine {
         }
         let align = self
             .alignments
-            .get(id)
+            .get(&id)
             .copied()
             .unwrap_or(parley::Alignment::Start);
-        self.drawn.remove(id);
-        self.unwrapped.remove(id);
-        self.prealigned.remove(id);
-        let Some(layout) = self.layouts.get_mut(id).map(Arc::make_mut) else {
+        self.drawn.remove(&id);
+        self.unwrapped.remove(&id);
+        self.prealigned.remove(&id);
+        let Some(layout) = self.layouts.get_mut(&id).map(Arc::make_mut) else {
             return vec![];
         };
         break_aligned(layout, width.map(|width| width.max(0.0)), align);
@@ -3352,11 +3352,11 @@ impl TextEngine {
     /// plus 8px of padding on each side. The fallback only covers geometry
     /// queries that happen before the text engine has prepared the node.
     pub fn code_gutter_width(&self, node: &Node) -> f32 {
-        if node.kind != "code" || !node.show_line_numbers {
+        if node.kind != "code" || !node.extra().show_line_numbers {
             return 0.0;
         }
         self.code_gutter_widths
-            .get(&node.id)
+            .get(&node.key)
             .copied()
             .unwrap_or_else(|| estimated_code_gutter_width(node))
     }
@@ -3367,15 +3367,15 @@ impl TextEngine {
 
     /// The first line's baseline from the top of the text's content box, as last broken by
     /// `measure`: what `align: baseline` lines up. `None` before the text has lines.
-    pub fn first_baseline(&self, id: &str) -> Option<f32> {
-        if let Some(baseline) = self.evicted.get(id) {
+    pub fn first_baseline(&self, id: NodeKey) -> Option<f32> {
+        if let Some(baseline) = self.evicted.get(&id) {
             return *baseline;
         }
-        if let Some(lines) = self.markdown_lines.get(id) {
+        if let Some(lines) = self.markdown_lines.get(&id) {
             let line = lines.first()?;
             return Some(line.y + line.layout.lines().next()?.metrics().baseline);
         }
-        let layout = self.layouts.get(id)?;
+        let layout = self.layouts.get(&id)?;
         let baseline = layout.lines().next()?.metrics().baseline;
         // Raised runs on the first line grow it upward and move its baseline down.
         let shift = shifted_line_extents(layout)
@@ -3411,7 +3411,7 @@ fn code_content_height(layout: &mut Layout<TextBrush>) -> f32 {
 }
 
 fn estimated_code_gutter_width(node: &Node) -> f32 {
-    if node.kind != "code" || !node.show_line_numbers {
+    if node.kind != "code" || !node.extra().show_line_numbers {
         return 0.0;
     }
     // `prepare` replaces this estimate with the actual shaped width.

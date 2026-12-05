@@ -99,7 +99,7 @@ function details(model: InspectorViewModel): VNode[] {
 function treeRows(model: InspectorViewModel): VNode[] {
   if (!model.tree) return [Text({ size: 12, color: COLORS.muted, children: "Waiting for the first render…" })];
   const { rows, truncated } = flattenTree(model.tree, model.expanded, INSPECTOR_ROWS_LIMIT);
-  // Ids by row position: tree keys hold `/`, which anonymous child ids (`<id>/children`) use too.
+  // Ids by row position: tree keys hold `/`, which anonymous child ids (`<id>/c`) use too.
   const out = rows.map((row, index) => {
     const selected = row.key === model.selected?.key;
     const renders = row.kind === "component" ? model.renders.get(row.key.slice(2)) : undefined;

@@ -27,19 +27,23 @@ func TestParityWithTypeScript(t *testing.T) {
 		{Name: "initial", State: map[string]any{}},
 		{Name: "counted", State: map[string]any{"count": 7, "status": "Opened: C:\\notes.txt"}},
 		{Name: "unprotected", State: map[string]any{"protectClose": false, "count": -3}},
-		{Name: "click-increase", State: map[string]any{}, Events: []event{{ID: "root/children/1/children/2/children/1", Handler: "onClick"}, {ID: "root/children/1/children/2/children/1", Handler: "onClick"}}},
-		{Name: "click-decrease-and-toggle", State: map[string]any{}, Events: []event{{ID: "root/children/1/children/2/children/0", Handler: "onClick"}, {ID: "root/children/1/children/5", Handler: "onClick"}}},
+		{Name: "click-increase", State: map[string]any{}, Events: []event{{ID: "root/1/2/1", Handler: "onClick"}, {ID: "root/1/2/1", Handler: "onClick"}}},
+		{Name: "click-decrease-and-toggle", State: map[string]any{}, Events: []event{{ID: "root/1/2/0", Handler: "onClick"}, {ID: "root/1/5", Handler: "onClick"}}},
 	}
 	dir, _ := filepath.Abs("../../../..")
 	file := filepath.Join(t.TempDir(), "scenarios.json")
 	data, _ := json.Marshal(scenarios)
 	os.WriteFile(file, data, 0o644)
-	cmd := exec.Command("bun", filepath.Join("go", "parity", "dump.tsx"), "counter", file)
+	bun, err := exec.LookPath("bun")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	cmd := exec.Command(bun, filepath.Join("go", "parity", "dump.tsx"), "counter", file)
 	cmd.Dir = dir
 	cmd.Stderr = os.Stderr
 	raw, err := cmd.Output()
 	if err != nil {
-		t.Skipf("bun unavailable: %v", err)
+		t.Fatalf("the TypeScript side failed: %v", err)
 	}
 	var want []struct {
 		Name     string

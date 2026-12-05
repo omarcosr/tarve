@@ -10,7 +10,7 @@ describe("memo", () => {
     const view = () => compileTree(<Window><Label /></Window>, false, "auto", [], scope);
     view();
     expect(() => view()).not.toThrow();
-    expect(view().nodes.get("label/children/0")?.text).toBe("plain text");
+    expect(view().nodes.get("label/0")?.text).toBe("plain text");
   });
   test("a memoized subtree with breakpoint styles recompiles across breakpoints and keeps the root reporting size", () => {
     let renders = 0;

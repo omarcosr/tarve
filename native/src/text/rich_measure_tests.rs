@@ -122,19 +122,22 @@ fn a_code_gutter_number_shares_its_lines_baseline() {
     node.rich = Some(Arc::new(crate::rich::code(&node.text, None, None)));
     let mut engine = TextEngine::new();
     engine.prepare(&node);
-    let layout = engine.layouts.get("code").expect("layout prepared");
+    let layout = engine
+        .layouts
+        .get(&NodeKey::default())
+        .expect("layout prepared");
     let count = layout.lines().count();
     // Parley may fold a run of blank lines, so the shaped line count is the
     // authority and the gutter must be built from it, not from a count of
     // `\n` in the source. A gutter longer than the layout would number lines
     // that do not exist; one shorter drops the tail of the file.
-    assert_eq!(engine.code_gutter_layouts["code"].len(), count);
+    assert_eq!(engine.code_gutter_layouts[&NodeKey::default()].len(), count);
     // A folded blank line is exactly the case that made the numbers skip:
     // every source line still needs a number, so the gutter is built from
     // the source and each number lands on the line that owns it.
     let source_lines = node.text.split('\n').count();
     assert_eq!(
-        engine.code_gutter_layouts["code"].len(),
+        engine.code_gutter_layouts[&NodeKey::default()].len(),
         source_lines,
         "every source line needs a number: layout has {count}, source has {source_lines}"
     );
@@ -146,7 +149,7 @@ fn a_code_gutter_number_shares_its_lines_baseline() {
         .lines()
         .map(|line| f64::from(line.metrics().baseline))
         .collect();
-    let gutters = &engine.code_gutter_layouts["code"];
+    let gutters = &engine.code_gutter_layouts[&NodeKey::default()];
     let offsets = code_gutter_y_offsets(layout, gutters);
     assert_eq!(offsets.len(), source_baselines.len());
 
@@ -242,7 +245,7 @@ fn code_gutter_paints_beside_source_with_optical_raster_alignment() {
     );
 
     assert_eq!(target.runs.len(), 4, "two gutter and two source glyph runs");
-    let gutters = &engine.code_gutter_layouts["code"];
+    let gutters = &engine.code_gutter_layouts[&NodeKey::default()];
     for (line, gutter_layout) in gutters.iter().enumerate().take(2) {
         let gutter = &target.runs[line];
         let source = &target.runs[line + 2];
@@ -330,7 +333,7 @@ fn code_gutter_width_comes_from_the_widest_shaped_number() {
     let mut engine = TextEngine::new();
     engine.prepare(&node);
 
-    let gutters = &engine.code_gutter_layouts["code"];
+    let gutters = &engine.code_gutter_layouts[&NodeKey::default()];
     let widest_number = gutters.iter().map(Layout::width).fold(0.0_f32, f32::max);
     let expected = (widest_number + CODE_GUTTER_PADDING * 2.0).ceil();
     assert_eq!(engine.code_gutter_width(&node), expected);
@@ -354,33 +357,36 @@ fn toggling_the_gutter_rebuilds_the_code_layout() {
     // layout signature, a node that switches it on keeps the unnumbered
     // geometry and the code paints underneath its own numbers.
     let mut engine = TextEngine::new();
-    let build = |show: bool| Node {
-        id: "code".into(),
-        kind: "code".into(),
-        show_line_numbers: show,
-        text: "alpha\nbravo\ncharlie".into(),
-        style: serde_json::json!({ "fontFamily": "Consolas", "fontSize": 13 }).into(),
-        ..serde_json::from_value(serde_json::json!({
-            "id":"code", "kind":"code", "text":"alpha\nbravo\ncharlie"
-        }))
-        .unwrap()
+    let build = |show: bool| {
+        let mut node = Node {
+            id: "code".into(),
+            kind: "code".into(),
+            text: "alpha\nbravo\ncharlie".into(),
+            style: serde_json::json!({ "fontFamily": "Consolas", "fontSize": 13 }).into(),
+            ..serde_json::from_value(serde_json::json!({
+                "id":"code", "kind":"code", "text":"alpha\nbravo\ncharlie"
+            }))
+            .unwrap()
+        };
+        node.extra_mut().show_line_numbers = show;
+        node
     };
     let mut plain = build(false);
     plain.rich = Some(Arc::new(crate::rich::code(&plain.text, None, None)));
     engine.prepare(&plain);
-    assert!(!engine.code_gutter_layouts.contains_key("code"));
+    assert!(!engine.code_gutter_layouts.contains_key(&NodeKey::default()));
 
     let mut guttered = build(true);
     guttered.rich = Some(Arc::new(crate::rich::code(&guttered.text, None, None)));
     engine.prepare(&guttered);
     assert_eq!(
-        engine.code_gutter_layouts["code"].len(),
+        engine.code_gutter_layouts[&NodeKey::default()].len(),
         3,
         "turning the gutter on must build a number per line"
     );
     // And back off again, so a toggle in either direction is safe.
     engine.prepare(&plain);
-    assert!(!engine.code_gutter_layouts.contains_key("code"));
+    assert!(!engine.code_gutter_layouts.contains_key(&NodeKey::default()));
 }
 
 #[test]
@@ -398,14 +404,14 @@ fn measuring_a_code_block_does_not_change_its_line_count() {
     node.rich = Some(Arc::new(crate::rich::code(&node.text, None, None)));
     let mut engine = TextEngine::new();
     engine.prepare(&node);
-    let before = engine.layouts["code"].lines().count();
-    let gutters = engine.code_gutter_layouts["code"].len();
+    let before = engine.layouts[&NodeKey::default()].lines().count();
+    let gutters = engine.code_gutter_layouts[&NodeKey::default()].len();
     assert_eq!(before, gutters);
     // Measure at several widths, exactly as layout and paint do.
     for width in [None, Some(200.0_f32), Some(1000.0), Some(40.0)] {
-        let _ = engine.measure("code", width);
+        let _ = engine.measure(NodeKey::default(), width);
         assert_eq!(
-            engine.layouts["code"].lines().count(),
+            engine.layouts[&NodeKey::default()].lines().count(),
             before,
             "measuring at {width:?} must not reflow a Code block"
         );
@@ -423,14 +429,14 @@ fn two_line_code_measurement_covers_the_last_line_box() {
     node.rich = Some(Arc::new(crate::rich::code(&node.text, Some("js"), None)));
     let mut engine = TextEngine::new();
     engine.prepare(&node);
-    let expected_bottom = engine.layouts["code"]
+    let expected_bottom = engine.layouts[&NodeKey::default()]
         .lines()
         .last()
         .expect("two-line code must shape lines")
         .metrics()
         .block_max_coord
         .ceil();
-    let (_, measured_height) = engine.measure("code", Some(760.0));
+    let (_, measured_height) = engine.measure(NodeKey::default(), Some(760.0));
     assert_eq!(measured_height, expected_bottom);
     assert!(
         measured_height >= 13.0 * 1.5 * 2.0 * 0.9,
@@ -447,7 +453,8 @@ fn the_code_gutter_inset_is_reserved_by_measurement() {
     .unwrap();
     let mut without = with.clone();
     without.id = "b".into();
-    without.show_line_numbers = false;
+    without.key = NodeKey(2);
+    without.extra_mut().show_line_numbers = false;
     with.rich = Some(Arc::new(crate::rich::code(&with.text, None, None)));
     without.rich = Some(Arc::new(crate::rich::code(&without.text, None, None)));
     let mut engine = TextEngine::new();
@@ -458,8 +465,8 @@ fn the_code_gutter_inset_is_reserved_by_measurement() {
     assert_eq!(engine.code_gutter_inset(&without), 0.0);
     // TextEngine measures only the source column. The tree adds the gutter
     // inset to that width when it measures the leaf and computes scrollMaxX.
-    let source_width = engine.measure("a", None).0;
-    let plain = engine.measure("b", None).0;
+    let source_width = engine.measure(with.key, None).0;
+    let plain = engine.measure(without.key, None).0;
     assert_eq!(source_width, plain);
     let guttered = source_width + inset;
     assert!(
@@ -554,8 +561,8 @@ fn chunked_code_paints_the_visible_glyphs_and_numbers_of_one_layout() {
             engine.chunked_text_area_bytes = usize::MAX;
         }
         engine.prepare(&node);
-        engine.measure("code", None);
-        assert_eq!(engine.chunk_count("code") > 1, chunked);
+        engine.measure(NodeKey::default(), None);
+        assert_eq!(engine.chunk_count(NodeKey::default()) > 1, chunked);
         let mut target = GlyphTarget::default();
         engine.draw(
             &mut target,
@@ -622,7 +629,7 @@ fn han_glyphs(locale: Option<&str>, text: &str) -> Vec<(Option<String>, u32)> {
     }))
     .unwrap();
     engine.prepare(&node);
-    let mut layout = (*engine.layouts["han"]).clone();
+    let mut layout = (*engine.layouts[&NodeKey::default()]).clone();
     layout.break_all_lines(None);
     let mut glyphs = Vec::new();
     for line in layout.lines() {

@@ -1034,7 +1034,15 @@ fn determine_flex_base_size(
         let style_min_main_size =
             child.min_size.or(child.overflow.map(Overflow::maybe_into_automatic_min_size).into()).main(dir);
 
-        child.resolved_minimum_main_size = style_min_main_size.unwrap_or_else(|| {
+        // Tarve patch: an item that cannot shrink, whose flex basis is at least its definite main
+        // size: its automatic minimum (never above that size) clamps nothing, neither its
+        // hypothetical size nor a line that grows it nor its contributions, so its content is not
+        // measured for it (a long list's rows of fixed height lay out without their contents).
+        let fixed_main = child.size.main(dir).filter(|size| child.flex_shrink == 0.0 && child.flex_basis >= *size);
+        let fixed_minimum = fixed_main.map(|size| {
+            Some(size).maybe_min(transferred_max_size.main(dir)).maybe_max(padding_border_axes_sums.main(dir)).unwrap_or(size)
+        });
+        child.resolved_minimum_main_size = style_min_main_size.or(fixed_minimum).unwrap_or_else(|| {
             let min_content_main_size = {
                 let child_available_space = Size::MIN_CONTENT.with_cross(dir, cross_axis_available_space);
 

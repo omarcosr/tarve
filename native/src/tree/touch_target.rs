@@ -5,11 +5,12 @@ use super::Tree;
 impl Tree {
     /// The system text size changed: every text shapes and lays out again.
     pub(crate) fn text_scale_changed(&mut self) {
-        for entry in self.entries.values_mut() {
+        for (id, entry) in &mut self.entries {
             // A diff's rows are as tall as its scaled font: without measuring it again its
             // scroll area keeps the old height (a blank strip after the last row).
             if entry.node.is_text() || entry.node.kind == "diff" {
                 entry.measure_dirty = true;
+                self.dirty_entries.insert(id);
             }
         }
         self.text.diff_layouts.clear();

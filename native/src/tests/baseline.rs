@@ -29,7 +29,12 @@ fn baselines(children: Vec<Node>) -> Vec<f64> {
                 .and_then(|p| p.get("top"))
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(0.0);
-            top + padding + f64::from(tree.text.first_baseline(id).expect("text has a first line"))
+            top + padding
+                + f64::from(
+                    tree.text
+                        .first_baseline(tree.key_of(id))
+                        .expect("text has a first line"),
+                )
         })
         .collect()
 }

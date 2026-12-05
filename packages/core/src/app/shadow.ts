@@ -8,46 +8,53 @@ import { NodeSetsCommand } from "./node-sets";
  * one is copied only when native changed it (`editShadowNode`) or when an
  * uncontrolled field keeps the value native has, so a render costs no copy.
  */
-/** Node maps the shadow owns (copied from a compiled tree); others are shared and never written. */
-const ownedNodeMaps = new WeakSet<Map<string, NativeNode>>();
+/**
+ * Node maps the shadow owns (copied from a compiled tree), with the ids written in them: there
+ * the map and the document's nodes differ. Other maps are shared and never written.
+ */
+const ownedNodeMaps = new WeakMap<Map<string, NativeNode>, Set<string>>();
 /** The compiled node a carried-value copy stands for: while that node is reused (memo), nothing changed. */
 const carriedFrom = new WeakMap<NativeNode, NativeNode>();
 
-function ownNodes(shadow: CompiledTree): Map<string, NativeNode> {
-  if (!ownedNodeMaps.has(shadow.nodes)) {
+function setOwnNode(shadow: CompiledTree, id: string, node: NativeNode): void {
+  let written = ownedNodeMaps.get(shadow.nodes);
+  if (!written) {
     shadow.nodes = new Map(shadow.nodes);
-    ownedNodeMaps.add(shadow.nodes);
+    ownedNodeMaps.set(shadow.nodes, written = new Set());
   }
-  return shadow.nodes;
+  shadow.nodes.set(id, node);
+  written.add(id);
 }
 
 /** A native edit (typing, a slider drag) changed a node: the shadow now holds that value. */
 export function editShadowNode(shadow: CompiledTree, id: string, changes: Pick<NativeNode, "value"> | Pick<NativeNode, "control">): void {
   const node = shadow.nodes.get(id);
   if (!node) return;
-  ownNodes(shadow).set(id, { ...node, ...changes });
+  setOwnNode(shadow, id, { ...node, ...changes });
 }
 
 export function nativeShadow(tree: CompiledTree, previous?: CompiledTree): CompiledTree {
   const shadow: CompiledTree = { document: tree.document, handlers: tree.handlers, nodes: tree.nodes };
   if (!previous) return shadow;
-  for (const [id, node] of tree.nodes) {
+  const carry = (id: string, node: NativeNode) => {
     // An uncontrolled field (no `value` prop) keeps the text native has.
     if ((node.kind === "input" || node.kind === "textarea") && node.value === undefined) {
       const old = previous.nodes.get(id);
       if (old?.kind === node.kind && old.value !== undefined) {
         const carried = { ...node, value: old.value };
         carriedFrom.set(carried, node);
-        ownNodes(shadow).set(id, carried);
+        setOwnNode(shadow, id, carried);
       }
     }
-  }
+  };
+  if (tree.fields) for (const id of tree.fields) carry(id, tree.nodes.get(id)!);
+  else for (const [id, node] of tree.nodes) carry(id, node);
   return shadow;
 }
 
 /** The smallest native command that turns `previous` into `next`; undefined when nothing changed. */
 export function reconciliationCommand(previous: CompiledTree, next: CompiledTree): NativeCommand | undefined {
-  const mutations = diffTreeMutations(previous, next, carried);
+  const mutations = diffTreeMutations(previous, next, carried, undefined, ownedNodeMaps.get(previous.nodes));
   return mutations === null ? { type: "update", root: next.document.root } : commandOf(mutations);
 }
 
@@ -58,7 +65,7 @@ export function reconciliationCommand(previous: CompiledTree, next: CompiledTree
  */
 export function reconciliationCommands(previous: CompiledTree, next: CompiledTree): { command: NativeCommand | undefined; texts: NodeSetsCommand | undefined } {
   const collected = { ids: [] as string[], texts: [] as string[] };
-  const mutations = diffTreeMutations(previous, next, carried, collected);
+  const mutations = diffTreeMutations(previous, next, carried, collected, ownedNodeMaps.get(previous.nodes));
   if (mutations === null) return { command: { type: "update", root: next.document.root }, texts: undefined };
   let texts: NodeSetsCommand | undefined;
   for (let index = 0; index < collected.ids.length; index++) (texts ??= new NodeSetsCommand()).add(collected.ids[index]!, undefined, collected.texts[index]);

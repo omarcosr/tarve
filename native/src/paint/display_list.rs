@@ -786,6 +786,14 @@ pub(crate) trait ItemOut {
     }
     fn cache_end(&mut self);
     fn cache_pin(&mut self) {}
+    /// `PaintTarget::composes_spin` and `spin_layer`: only a backend painting as items come
+    /// can place a layer where the items so far left off.
+    fn composes_spin(&self) -> bool {
+        false
+    }
+    fn spin_layer(&mut self, _id: &str, _layer: &crate::paint::SpinLayer<'_>) -> bool {
+        false
+    }
 }
 
 /// Turns the painter's calls into display items, each kept as the call was made (see the
@@ -793,6 +801,14 @@ pub(crate) trait ItemOut {
 pub(crate) struct ItemWriter<O>(pub(crate) O);
 
 impl<O: ItemOut> PaintTarget for ItemWriter<O> {
+    fn composes_spin(&self) -> bool {
+        self.0.composes_spin()
+    }
+
+    fn spin_layer(&mut self, id: &str, layer: &crate::paint::SpinLayer<'_>) -> bool {
+        self.0.spin_layer(id, layer)
+    }
+
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S) {
         self.0.item(DisplayItem::Fill {
             rule: fill,
@@ -1049,6 +1065,12 @@ impl<P: PaintTarget> ItemOut for Encoder<'_, P> {
     }
     fn cache_pin(&mut self) {
         self.target.cache_pin();
+    }
+    fn composes_spin(&self) -> bool {
+        self.target.composes_spin()
+    }
+    fn spin_layer(&mut self, id: &str, layer: &crate::paint::SpinLayer<'_>) -> bool {
+        self.target.spin_layer(id, layer)
     }
 }
 

@@ -38,7 +38,7 @@ impl Tree {
             if matches!(entry.node.kind.as_str(), "slider" | "splitter") || entry.node.draggable {
                 return true;
             }
-            id = entry.parent.clone();
+            id = self.entries.parent_id(entry);
         }
         false
     }
@@ -68,7 +68,10 @@ impl Tree {
         } else {
             delta_y
         };
-        if self.text.scroll_markdown_block(&id, y, width, delta as f32) {
+        if self
+            .text
+            .scroll_markdown_block(self.key_of(&id), y, width, delta as f32)
+        {
             self.dirty.paint = true;
             self.dirty.full_paint = true;
             return true;
@@ -89,7 +92,7 @@ impl Tree {
             if (if horizontal { x } else { y }) && room > 0.0 {
                 return Some(current);
             }
-            id = entry.parent.clone();
+            id = self.entries.parent_id(entry);
         }
         None
     }
@@ -113,7 +116,7 @@ impl Tree {
         {
             // A text area eases through wheel notches like a scroll view (its speed is 1).
             let speed = if entry.node.kind == "scroll" {
-                entry.node.scroll_speed
+                entry.node.extra().scroll_speed
             } else {
                 1.0
             };
@@ -142,6 +145,20 @@ impl Tree {
             return vec![];
         }
         self.wheel_2d(delta_x, delta_y)
+    }
+
+    /// The wheel notches of a frame, summed per axis (`App::flush_wheel`): each axis applies as
+    /// a notch of its own, so a touchpad's diagonal neither loses its vertical part over a
+    /// sideways area or a text block nor skips the vertical easing.
+    pub fn wheel_notches(&mut self, delta_x: f64, delta_y: f64) -> Vec<Value> {
+        let mut events = Vec::new();
+        if delta_y.abs() > f64::EPSILON {
+            events.extend(self.wheel_notch(0.0, delta_y));
+        }
+        if delta_x.abs() > f64::EPSILON {
+            events.extend(self.wheel_notch(delta_x, 0.0));
+        }
+        events
     }
 
     /// A touchpad's or a finger's scroll; `ended` (the input lifted) lets overscroll spring back.
@@ -173,7 +190,7 @@ impl Tree {
             if (delta > 0.0 && offset < max - 0.5) || (delta < 0.0 && offset > 0.5) {
                 return Some(candidate);
             }
-            current = entry.parent.clone();
+            current = self.entries.parent_id(entry);
         }
         self.scroller_for(id, horizontal)
     }
@@ -215,7 +232,7 @@ impl Tree {
             };
             let entry = &self.entries[&id];
             let speed = if entry.node.kind == "scroll" {
-                entry.node.scroll_speed
+                entry.node.extra().scroll_speed
             } else {
                 1.0
             };

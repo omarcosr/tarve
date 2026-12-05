@@ -106,9 +106,9 @@ impl Tree {
                 }
                 Source::Kept
             } else if self.images.deferred(key) && !self.failed_images.contains(key) {
-                match node.image.as_deref() {
+                match node.extra().image.as_deref() {
                     Some(ImageSource::Encoded { .. }) => Source::Encoded(id.clone()),
-                    _ => Source::Path(node.src.clone()),
+                    _ => Source::Path(node.extra().src.clone()),
                 }
             } else {
                 continue;
@@ -120,7 +120,7 @@ impl Tree {
             }
             let mut exact = DecodeTarget::exact(
                 (rect.width() * scale, rect.height() * scale),
-                node.fit == "contain",
+                node.extra().fit == "contain",
             );
             // Drawn larger by a transform the layout does not see (`painted_with_pixels`).
             if let Some(drawn) = self.image_drawn.get(key) {
@@ -212,7 +212,7 @@ impl Tree {
                         .visible_rect(id)
                         .is_some_and(|rect| overlaps(rect, window))
                 {
-                    on_screen.insert(entry.node.src.as_str());
+                    on_screen.insert(entry.node.extra().src.as_str());
                 }
             }
         }
@@ -245,7 +245,8 @@ impl Tree {
             {
                 self.remote_painted.push(RemoteJob {
                     url: key.to_string(),
-                    target: DecodeTarget::exact(device, node.fit == "contain").stepped(None),
+                    target: DecodeTarget::exact(device, node.extra().fit == "contain")
+                        .stepped(None),
                 });
             }
             return;
@@ -259,7 +260,7 @@ impl Tree {
         let natural = self.images.natural(key);
         let job = LocalJob {
             key: key.to_string(),
-            target: DecodeTarget::exact(device, node.fit == "contain").stepped(natural),
+            target: DecodeTarget::exact(device, node.extra().fit == "contain").stepped(natural),
             source,
             natural,
         };
@@ -276,7 +277,7 @@ impl Tree {
         else {
             return;
         };
-        let drawn = DecodeTarget::exact(device, node.fit == "contain");
+        let drawn = DecodeTarget::exact(device, node.extra().fit == "contain");
         let target = drawn.stepped(Some(natural));
         // A layout is due (its size changed this frame): the box drawn is the old size's.
         if self.dirty.layout
@@ -323,11 +324,11 @@ impl Tree {
         if !self.images.deferred(key) {
             return None;
         }
-        match node.image.as_deref() {
+        match node.extra().image.as_deref() {
             Some(ImageSource::Encoded { .. }) => {
                 self.encoded_source(key, &node.id).map(LocalSource::Bytes)
             }
-            _ => Some(LocalSource::Path(node.src.clone())),
+            _ => Some(LocalSource::Path(node.extra().src.clone())),
         }
     }
 
@@ -345,7 +346,8 @@ impl Tree {
         if let Some(bytes) = self.image_sources.get(key) {
             return Some(bytes.clone());
         }
-        let Some(ImageSource::Encoded { data, .. }) = self.entries.get(id)?.node.image.as_deref()
+        let Some(ImageSource::Encoded { data, .. }) =
+            self.entries.get(id)?.node.extra().image.as_deref()
         else {
             return None;
         };
@@ -432,9 +434,10 @@ impl Tree {
 
     /// The nodes showing `key` are measured again: its size changed, or it failed.
     pub(super) fn relayout_image(&mut self, key: &str) {
-        for entry in self.entries.values_mut() {
+        for (id, entry) in &mut self.entries {
             if entry.node.kind == "image" && image_cache_key(&entry.node) == Some(key) {
                 entry.measure_dirty = true;
+                self.dirty_entries.insert(id);
             }
         }
         self.image_drawn.remove(key);
@@ -505,7 +508,7 @@ impl Tree {
             .entries
             .values()
             .filter(|entry| entry.node.kind == "image" && image_cache_key(&entry.node) == Some(key))
-            .map(|entry| (entry.node.id.clone(), entry.node.src.clone()))
+            .map(|entry| (entry.node.id.clone(), entry.node.extra().src.clone()))
             .collect();
         if nodes.is_empty() {
             self.warnings.push(format!("Image '{key}': {message}"));
@@ -581,10 +584,13 @@ impl Tree {
         self.image_last_used
             .insert(url.clone(), self.image_generation);
         if resized {
-            for entry in self.entries.values_mut() {
-                if entry.node.kind == "image" && entry.node.image.is_none() && entry.node.src == url
+            for (id, entry) in &mut self.entries {
+                if entry.node.kind == "image"
+                    && entry.node.extra().image.is_none()
+                    && entry.node.extra().src == url
                 {
                     entry.measure_dirty = true;
+                    self.dirty_entries.insert(id);
                 }
             }
             self.dirty.layout = true;

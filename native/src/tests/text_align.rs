@@ -9,7 +9,7 @@ fn line_x(kind: &str, value: &str, text_align: &str) -> f64 {
         json!({"width":240,"height":60,"padding":8,"fontSize":18,"textAlign":text_align}),
         vec![],
     );
-    field.value = Some(value.into());
+    field.extra_mut().value = Some(value.into());
     let mut tree = Tree::new(root(vec![field]));
     tree.compute(300.0, 100.0).unwrap();
     let lines = tree.accessibility_text_lines("field", value);
@@ -64,7 +64,7 @@ fn input_tree(value: &str, style: serde_json::Value) -> Tree {
         style.as_object_mut().unwrap().entry(key).or_insert(default);
     }
     let mut field = node("field", "input", style, vec![]);
-    field.value = Some(value.into());
+    field.extra_mut().value = Some(value.into());
     let mut tree = Tree::new(root(vec![field]));
     tree.compute(300.0, 100.0).unwrap();
     tree
@@ -141,8 +141,8 @@ fn empty_input_caret_follows_the_alignment_not_the_placeholder() {
             json!({"width":240,"height":40,"padding":8,"fontSize":18,"textAlign":align}),
             vec![],
         );
-        field.value = Some(String::new());
-        field.placeholder = HEBREW.into();
+        field.extra_mut().value = Some(String::new());
+        field.extra_mut().placeholder = HEBREW.into();
         let mut tree = Tree::new(root(vec![field]));
         tree.compute(300.0, 100.0).unwrap();
         let _ = tree.focus("field");
@@ -292,7 +292,7 @@ fn an_input_keeps_its_width_or_shrinks_with_its_row_whatever_its_value() {
     let long = "a value far wider than the row it sits in, so its text alone would overflow";
     let field = |id: &str, style: serde_json::Value| {
         let mut input = node(id, "input", style, vec![]);
-        input.value = Some(long.into());
+        input.extra_mut().value = Some(long.into());
         input
     };
     let row =

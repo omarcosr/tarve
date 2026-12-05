@@ -93,6 +93,14 @@ var fixtures = map[string]func() Child{
 			"backdrop": S{"material": "acrylic", "keepWhenInactive": true, "tint": "#20202080"}},
 			Text(nil, "bar"))
 	},
+	"keys": func() Child {
+		rows := []Child{}
+		for _, key := range []any{"fruits", "fruits/c", "fruits/0", "a#1", "50%", 7} {
+			label, _ := jsString(key)
+			rows = append(rows, Row(Props{"key": key}, Text(nil, label)))
+		}
+		return Window(Props{"title": "keys", "width": 800, "height": 600}, Column(nil, rows), Column(nil, Text(nil, "single")))
+	},
 	"audio": func() Child {
 		return Window(Props{"title": "audio", "width": 800, "height": 600},
 			Audio(Props{"id": "player", "src": "https://example.com/a.mp3", "controls": true, "muted": true, "ariaLabel": "Song", "style": S{"width": 400}}),
@@ -149,7 +157,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "biglist", "controls"} {
+	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "biglist", "controls", "keys"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {
@@ -159,12 +167,16 @@ func TestFixtureParity(t *testing.T) {
 	data, _ := json.Marshal(scenarios)
 	os.WriteFile(file, data, 0o644)
 	root, _ := filepath.Abs("../..")
-	cmd := exec.Command("bun", filepath.Join("go", "parity", "dump.tsx"), "fixtures", file)
+	bun, err := exec.LookPath("bun")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	cmd := exec.Command(bun, filepath.Join("go", "parity", "dump.tsx"), "fixtures", file)
 	cmd.Dir = root
 	cmd.Stderr = os.Stderr
 	raw, err := cmd.Output()
 	if err != nil {
-		t.Skipf("bun unavailable: %v", err)
+		t.Fatalf("the TypeScript side failed: %v", err)
 	}
 	var want []struct{ Document any }
 	if err := json.Unmarshal(raw, &want); err != nil {
