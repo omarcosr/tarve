@@ -107,7 +107,11 @@ impl Tree {
     pub(super) fn queue_rich(&mut self, node: &mut Node, previous: Option<&Entry>) -> Option<bool> {
         // A job still queued keeps its place in the queue (`Worker::push` replaces it), so a node
         // updated faster than it parses cannot hold back the nodes queued after it.
-        let waited = self.rich_pending.remove(&node.id);
+        let waited = if self.rich_pending.is_empty() {
+            None
+        } else {
+            self.rich_pending.remove(&node.id)
+        };
         let landed = waited.as_ref().map_or(0, |pending| pending.landed);
         let len = match node.kind.as_str() {
             "markdown" => node.extra().source.len(),

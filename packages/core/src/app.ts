@@ -24,6 +24,14 @@ import { takeFocusRequest, withRenderScope } from "./render-scope";
 export type { MenuBarItem, MenuBarOptions } from "./app/menu-bar";
 
 const APP_MENU_BAR_ID = "tarve-menubar";
+/** The answer to a held input that changed nothing (`answerHeldInput`). */
+const EMPTY_PATCH: NativeCommand = { type: "patch", nodes: [] };
+/** How long after taking a held input JS may still answer it: under native's 33 ms hold
+ * (`ANSWERED_INPUT_HOLD`), which starts when the input arrives, before JS takes it. */
+const HELD_ANSWER_MS = 30;
+/** How long after native took a held input JS waits for a promise its handlers returned: the
+ * hold of a host that does not answer (`INPUT_HOLD`), so a slow one draws the release as soon. */
+const HELD_PROMISE_MS = 10;
 
 import { PhaseSamples } from "./app/stats";
 import { DevErrorOverlay } from "./dev-overlay";
@@ -242,6 +250,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** The window's content size, from the root's size reports; breakpoint styles read it. */
   let viewport: { width: number; height: number } | undefined;
   let queued = false;
+  /** Update commands sent by renders and signal flushes: an update answers a held input. */
+  let updatesSent = 0;
+  /** Promises returned by the handlers of the held event being dispatched (`answerHeldInput`). */
+  let heldPromises: PromiseLike<unknown>[] | undefined;
+  /** The held input still to answer: the updates sent before it, its handlers' promises still
+   * running, until when they are waited for, and when JS gives up on it (native's hold has run
+   * out by then). */
+  let heldAnswer: { sent: number; running: number; expires: number; waitsUntil: number } | undefined;
   let ended = false;
   let closing = false;
   let started = false;
@@ -311,6 +327,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     readySettled = true;
     started = true;
     resolveReady();
+    // Tells native this app answers every held input (`answerHeldInput`), so a slow render
+    // still shows with its input; the windows it opens share the native host.
+    if (!options.bridge) sendInternal(EMPTY_PATCH, { source: "bridge", event: "patch" });
     if (options.maxFps !== undefined) {
       sendInternal({ type: "frameRate", maxFps: options.maxFps }, { source: "bridge", event: "frameRate" });
     }
@@ -480,6 +499,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
    * object per node between frames and makes almost none during one.
    */
   function flushSignals(): void {
+    try {
+      flushSignalValues();
+    } finally {
+      answerHeld();
+    }
+  }
+
+  function flushSignalValues(): void {
     signalFlushQueued = false;
     const changed = changedSignals;
     changedSignals = [];
@@ -552,9 +579,13 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         command.add(id, style, text);
       }
     }
-    if (patched) sendInternal({ type: "patch", nodes: patched }, { source: "bridge", event: "setNodes" });
+    if (patched) {
+      sendInternal({ type: "patch", nodes: patched }, { source: "bridge", event: "setNodes" });
+      updatesSent++;
+    }
     if (!command.length) return;
     sendInternal(command as unknown as NativeCommand, { source: "bridge", event: "setNodes" });
+    updatesSent++;
     noteFlushedValues(command.length);
     noteUpdate();
   }
@@ -562,6 +593,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
   /** Renders the queued update and sends its patch. */
   function renderQueued(): void {
+    try {
+      renderQueuedUpdate();
+    } finally {
+      answerHeld();
+    }
+  }
+
+  function renderQueuedUpdate(): void {
     queued = false;
     // The focus request of the handler behind this render: applied only if it commits, so a
     // render that throws does not leave it for a later, unrelated commit.
@@ -612,6 +651,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         return;
       }
     }
+    if (commands.length) updatesSent++;
     for (const command of windowOptionCommands(committed.document.window, next.document.window)) {
       sendInternal(command, { source: "bridge", event: command.type });
     }
@@ -644,12 +684,17 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
   function invokeHandler(event: string, targetId: string | undefined, handler: (...args: never[]) => void, ...args: never[]): boolean {
     try {
-      handler(...args);
+      noteHandlerResult(handler(...args) as unknown);
       return true;
     } catch (error) {
       reportError(error, { source: "event-handler", event, ...(targetId ? { targetId } : {}) });
       return false;
     }
+  }
+
+  /** A held input's handler that returned a promise is answered once it settles. */
+  function noteHandlerResult(result: unknown): void {
+    if (heldPromises && typeof (result as PromiseLike<unknown> | undefined)?.then === "function") heldPromises.push(result as PromiseLike<unknown>);
   }
 
   function finishClosed(): void {
@@ -851,7 +896,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         let succeeded = false;
         for (const handler of [...handlers]) {
           try {
-            handler();
+            noteHandlerResult(handler() as unknown);
             succeeded = true;
           } catch (error) {
             reportError(error, { source: "hotkey", event: event.shortcut });
@@ -945,6 +990,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       return;
     }
     perf.count(event.type);
+    const held = event.held === true;
+    if (held) heldPromises = [];
     try {
       dispatchNativeEvent(event);
     } catch (error) {
@@ -958,6 +1005,61 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         reportError(error, { source: "listener", event: event.type, ...("id" in event && event.id !== null ? { targetId: event.id } : {}) });
       }
     }
+    if (held) {
+      const promises = heldPromises!;
+      heldPromises = undefined;
+      answerHeldInput(promises, event.heldAt);
+    }
+  }
+
+  /**
+   * Native holds its next frame after a click's release or a key (`held` on the input's last
+   * event) until the app answers, so the input and what its handlers changed show together.
+   * An update answers. When the handlers' renders and signal flushes, and the promises the
+   * handlers returned, are done without one, an empty patch does, instead of the hold running
+   * out. A promise is waited for only until `HELD_PROMISE_MS` after native took the input
+   * (`heldAt`): a slow one (a save) lets the release draw, and its update comes as any other.
+   * A newer held input replaces this one's answer, and one past native's hold is not sent:
+   * it would end a later input's hold early.
+   */
+  function answerHeldInput(promises: PromiseLike<unknown>[], heldAt: number | undefined): void {
+    const now = performance.now();
+    const age = heldAt === undefined ? 0 : Math.max(0, Date.now() - heldAt);
+    const answer = {
+      sent: updatesSent, running: promises.length, expires: now + HELD_ANSWER_MS,
+      waitsUntil: now + Math.max(0, HELD_PROMISE_MS - age),
+    };
+    heldAnswer = answer;
+    const settled = (): void => {
+      answer.running--;
+      answerHeld();
+    };
+    // A rejection still goes on unhandled, as without this, to the app's error reporting.
+    for (const promise of promises) Promise.resolve(promise).then(settled, (error: unknown) => { settled(); throw error; });
+    if (promises.length) {
+      // The timer marks the wait over: timers can fire a fraction of a ms early.
+      const timer = setTimeout(() => {
+        answer.waitsUntil = -Infinity;
+        if (heldAnswer === answer) answerHeld();
+      }, answer.waitsUntil - now);
+      (timer as { unref?: () => void }).unref?.();
+    }
+    queueMicrotask(answerHeld);
+  }
+
+  function answerHeld(): void {
+    const answer = heldAnswer;
+    if (!answer) return;
+    const now = performance.now();
+    if (ended || closing || updatesSent !== answer.sent || now > answer.expires) {
+      heldAnswer = undefined;
+      return;
+    }
+    // A render or signal flush still to run, or a handler still running within its time, may
+    // yet update: each asks again when done.
+    if (queued || signalFlushQueued || (answer.running > 0 && now < answer.waitsUntil)) return;
+    heldAnswer = undefined;
+    sendInternal(EMPTY_PATCH, { source: "bridge", event: "patch" });
   }
 
   const app: AppHandle = {

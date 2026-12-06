@@ -119,9 +119,11 @@ impl App {
                 "phases": self.frame_stats.summary(),
                 "memory": self.memory_stages.summary(),
                 "images": {"decodedMb": mb(decoded), "encodedMb": mb(encoded)},
+                "input": self.input_latency.summary(),
             }}));
         if reset {
             self.frame_stats.reset();
+            self.input_latency.reset();
         }
     }
 }

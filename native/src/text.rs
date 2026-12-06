@@ -837,6 +837,8 @@ fn markdown_line_key(value: &str, nowrap: bool, spans: &[Span]) -> u64 {
 /// Short plain texts `TextEngine::recent` keeps shaped, and the longest it keeps.
 const RECENT_SHAPES: usize = 1024;
 const RECENT_SHAPE_BYTES: usize = 32;
+/// Sizes `TextEngine::shared_sizes` keeps before it starts over.
+const SHARED_SIZES: usize = 4096;
 
 /// Sizes a text measured to, by wrap width; reset when its layout is rebuilt.
 #[derive(Default)]
@@ -861,6 +863,9 @@ pub struct TextEngine {
     /// baseline: their sizes stay in `measure_cache`, and `prepare` shapes them again when
     /// they are needed (`Tree::ensure_text`).
     pub(crate) evicted: HashMap<NodeKey, Option<f32>>,
+    /// New plain texts not shaped yet (`Tree::prepare_dirty_texts`): `prepare` shapes them when
+    /// a layout reaches them or they paint, as `evicted` ones.
+    pub(crate) unshaped: HashSet<NodeKey>,
     markdown_lines: HashMap<NodeKey, Vec<MarkdownLine>>,
     /// The style hash each markdown's lines were shaped with.
     markdown_styles: HashMap<NodeKey, u64>,
@@ -878,6 +883,9 @@ pub struct TextEngine {
     pub shapes: u64,
     #[cfg(test)]
     pub markdown_painted_lines: usize,
+    /// Texts left unshaped that a layout measured after all, each shaped on its own.
+    #[cfg(test)]
+    pub shaped_when_measured: usize,
     /// Hashes of the content and of the style a layout was shaped from:
     /// a retained copy of every text would double its memory.
     signatures: HashMap<NodeKey, (u64, u64)>,
@@ -886,6 +894,10 @@ pub struct TextEngine {
     shaped_by: HashMap<ShapeKey, NodeKey>,
     /// Layouts shaped ahead on worker threads (`preshape`), taken by `prepare`.
     preshaped: HashMap<ShapeKey, Preshaped>,
+    /// Sizes measured from a layout equal texts share, by its address, the wrap width and the
+    /// line clamp, with its unwrapped width there: a list's equal labels break their lines once
+    /// per width (`measure`). Gone layouts' entries go after each frame (`prune_shared_sizes`).
+    shared_sizes: HashMap<(usize, Option<u32>, Option<usize>), SharedSize>,
     /// Short plain texts shaped lately, by content and style: an animated label (a counter,
     /// a clock, a list of changing numbers) shows strings that another node shaped a frame
     /// before, when `shaped_by` no longer names a node showing them.
@@ -922,6 +934,9 @@ pub struct TextEngine {
     /// The length from which a text area is chunked (tests compare with one layout).
     pub(crate) chunked_text_area_bytes: usize,
 }
+
+/// A shared layout's size at a width (`TextEngine::shared_sizes`), with its line width there.
+type SharedSize = (std::sync::Weak<Layout<TextBrush>>, f32, (f32, f32));
 
 /// A markdown line's layout, the width it is broken at and its height, kept for reuse.
 type ReusedLine = (Layout<TextBrush>, Option<Option<u32>>, f32);
@@ -1519,6 +1534,7 @@ impl TextEngine {
             layouts: HashMap::default(),
             retired: Vec::new(),
             evicted: HashMap::default(),
+            unshaped: HashSet::default(),
             markdown_lines: HashMap::default(),
             markdown_styles: HashMap::default(),
             markdown_scroll: HashMap::default(),
@@ -1541,9 +1557,12 @@ impl TextEngine {
             shapes: 0,
             #[cfg(test)]
             markdown_painted_lines: 0,
+            #[cfg(test)]
+            shaped_when_measured: 0,
             signatures: HashMap::default(),
             shaped_by: HashMap::default(),
             preshaped: HashMap::default(),
+            shared_sizes: HashMap::default(),
             recent: lru::LruCache::new(std::num::NonZeroUsize::new(RECENT_SHAPES).unwrap()),
             workers: Vec::new(),
             alignments: HashMap::default(),
@@ -1556,6 +1575,9 @@ impl TextEngine {
     }
     pub fn prepare(&mut self, node: &Node) {
         self.evicted.remove(&node.key);
+        if !self.unshaped.is_empty() {
+            self.unshaped.remove(&node.key);
+        }
         if let Some(cache) = self.measure_cache.get_mut(&node.key) {
             cache.sizes.clear();
             cache.natural = None;
@@ -2187,6 +2209,24 @@ impl TextEngine {
                 return size;
             }
         }
+        let clamp = self.clamps.get(&id).copied();
+        // An equal text measured that layout at this width already: the same size.
+        let shared_key = self
+            .layouts
+            .get(&id)
+            .filter(|layout| Arc::strong_count(layout) > 1)
+            .map(|layout| (Arc::as_ptr(layout) as usize, key, clamp));
+        if let Some(&(_, natural, size)) = shared_key.and_then(|at| self.shared_sizes.get(&at)) {
+            let cache = self.measure_cache.entry(id).or_default();
+            if wrap.is_none() {
+                cache.natural = Some((natural, size));
+            }
+            if cache.sizes.len() >= 4 {
+                cache.sizes.remove(0);
+            }
+            cache.sizes.push((key, size));
+            return size;
+        }
         // A layout an equal text shares (or the recent-shapes cache holds) is measured on a
         // copy dropped after: breaking it in place would copy it for good (`Arc::make_mut`),
         // and every equal label would end up holding its own.
@@ -2226,19 +2266,30 @@ impl TextEngine {
         if let Some(extents) = shifted_line_extents(layout) {
             height += shifted_line_offsets(&extents).1;
         }
-        if let Some(lines) = self.clamps.get(&id).copied()
+        if let Some(lines) = clamp
             && layout.len() > lines
             && let Some(line) = layout.get(lines - 1)
         {
             height = line.metrics().block_max_coord;
         }
-        let size = (layout.width().ceil(), height.ceil());
+        let natural = layout.width();
+        let size = (natural.ceil(), height.ceil());
+        if let Some(at) = shared_key
+            && let Some(shared) = self.layouts.get(&id)
+        {
+            if self.shared_sizes.len() >= SHARED_SIZES {
+                self.shared_sizes.clear();
+            }
+            // The weak reference keeps the address from being reused for another layout.
+            self.shared_sizes
+                .insert(at, (Arc::downgrade(shared), natural, size));
+        }
         let cache = match self.measure_cache.get_mut(&id) {
             Some(cache) => cache,
             None => self.measure_cache.entry(id).or_default(),
         };
         if wrap.is_none() {
-            cache.natural = Some((layout.width(), size));
+            cache.natural = Some((natural, size));
         }
         if cache.sizes.len() >= 4 {
             cache.sizes.remove(0);

@@ -194,6 +194,19 @@ impl Entries {
         self.map.insert(key, Box::new(entry)).map(|entry| *entry)
     }
 
+    /// `insert` for a node whose id no entry has: listed with one lookup.
+    pub(crate) fn insert_new(&mut self, entry: Entry) {
+        let key = entry.node.key;
+        self.keys.insert(entry.node.id.as_str().into(), key);
+        self.map.insert(key, Box::new(entry));
+    }
+
+    /// Room for `additional` more entries, so a mass create grows the tables once.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+        self.keys.reserve(additional);
+    }
+
     /// Takes an entry out to be put back (`insert`) under the same handle and id, which stay
     /// listed meanwhile.
     pub(crate) fn take<K: EntryKey>(&mut self, key: K) -> Option<Entry> {
@@ -201,13 +214,41 @@ impl Entries {
         self.map.remove(&key).map(|entry| *entry)
     }
 
-    pub(crate) fn remove<K: EntryKey>(&mut self, key: K) -> Option<Entry> {
+    /// Takes an entry out for good, still boxed: a removed subtree's entries are not moved.
+    pub(crate) fn remove<K: EntryKey>(&mut self, key: K) -> Option<Box<Entry>> {
         let (key, unlisted) = key.take_from(self)?;
         let entry = self.map.remove(&key)?;
         if !unlisted {
             self.keys.remove(entry.node.id.as_str());
         }
-        Some(*entry)
+        Some(entry)
+    }
+
+    /// Takes the entries of `keys` out for good, still boxed. Most of the tables going (a page
+    /// replaced): they are built again from what stays, without hashing the ids that go.
+    pub(crate) fn remove_all(&mut self, keys: &HashSet<NodeKey>) -> Vec<Box<Entry>> {
+        if keys.len() * 2 <= self.map.len() {
+            return keys.iter().filter_map(|&key| self.remove(key)).collect();
+        }
+        let staying = self.map.len().saturating_sub(keys.len());
+        let mut removed = Vec::with_capacity(keys.len());
+        let mut map = HashMap::with_capacity_and_hasher(staying, Default::default());
+        for (key, entry) in std::mem::take(&mut self.map) {
+            if keys.contains(&key) {
+                removed.push(entry);
+            } else {
+                map.insert(key, entry);
+            }
+        }
+        self.map = map;
+        let mut ids = HashMap::with_capacity_and_hasher(staying, Default::default());
+        for (id, key) in std::mem::take(&mut self.keys) {
+            if !keys.contains(&key) {
+                ids.insert(id, key);
+            }
+        }
+        self.keys = ids;
+        removed
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Entry> {

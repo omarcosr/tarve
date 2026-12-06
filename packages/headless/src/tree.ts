@@ -48,17 +48,26 @@ export class SceneTreeMirror {
           });
         }
         break;
-      case "mutate":
+      case "mutate": {
+        // As native: a removed node takes all below it but the nodes a children list of the batch moves.
+        const removed: string[] = [];
+        const moved = new Set<string>();
         for (const mutation of command.mutations) {
           if (mutation.type === "create") this.add(mutation.node);
           else if (mutation.type === "patch") this.patch(mutation.node);
-          else if (mutation.type === "children") this.children.set(mutation.id, [...mutation.children]);
-          else {
-            this.nodes.delete(mutation.id);
-            this.children.delete(mutation.id);
-          }
+          else if (mutation.type === "children") {
+            this.children.set(mutation.id, [...mutation.children]);
+            for (const child of mutation.children) moved.add(child);
+          } else removed.push(mutation.id);
+        }
+        while (removed.length) {
+          const id = removed.pop()!;
+          for (const child of this.children.get(id) ?? []) if (!moved.has(child)) removed.push(child);
+          this.nodes.delete(id);
+          this.children.delete(id);
         }
         break;
+      }
       default:
         return;
     }

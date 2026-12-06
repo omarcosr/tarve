@@ -21,12 +21,18 @@ export interface MemoEntry {
   ids: string[] | undefined;
   /** Its nodes; each is registered under its own id. */
   nodes: NativeNode[];
+  /** `nodes`' ids, in order: a reuse registers them without reading each node. */
+  nodeIds: string[];
+  /** How many title bars it holds, when any. (Input and text area nodes are labelable: never in an entry.) */
+  titleBars?: number;
+  /** Its `autoFocus` controls' ids, in compile order, when any. */
+  autoFocus?: string[];
   handlers: [string, Handlers][];
   media: [string, MediaRequest][];
   bindings: [string, NodeBinding[]][];
   /** Memo entries inside this one, kept alive when it is reused. */
   nested: MemoEntry[];
-  /** The compile that last kept it (`nextMemoEpoch`): one that did not is dropped at the end of the next. */
+  /** The compile that last kept it (`nextMemoEpoch`); entries not kept are retired (`retireMemos`). */
   seen: number;
   /** The compile that made it: shared objects changed in place since then make it stale (memo.ts `CompareContext`). */
   compiled: number;
@@ -107,6 +113,31 @@ export function remapHandlers(entries: [string, Handlers][], old: Function[], ne
 export interface TextPatch { owners: (VNode | undefined)[]; children: unknown[] }
 
 export const memoStores = new WeakMap<object, Map<string, MemoEntry>>();
+/** The most entries one compile of a render scope kept: the bound on the entries it retires. */
+const memoPeaks = new WeakMap<object, number>();
+
+/**
+ * Ends a compile that kept `kept` entries (marked `epoch`): an entry it did not keep stays in the
+ * store, retired, so a subtree that comes back (a cleared search, a filter or page switched back)
+ * is compared against it instead of compiled again; the least recently kept go first once more
+ * are retired than the scope ever kept at once. An entry with signal bindings or media is dropped:
+ * native and signal flushes update only the mounted nodes, so its nodes may be stale.
+ */
+export function retireMemos(scope: object, store: Map<string, MemoEntry>, epoch: number, kept: number): void {
+  const peak = Math.max(memoPeaks.get(scope) ?? 0, kept);
+  memoPeaks.set(scope, peak);
+  let retired = 0;
+  for (const [path, entry] of store) {
+    if (entry.seen === epoch) continue;
+    if (entry.bindings.length > 0 || entry.media.length > 0) store.delete(path);
+    else retired++;
+  }
+  if (retired <= peak) return;
+  const idle: [string, MemoEntry][] = [];
+  for (const item of store) if (item[1].seen !== epoch) idle.push(item);
+  idle.sort((a, b) => a[1].seen - b[1].seen);
+  for (let index = 0; index < retired - peak; index++) store.delete(idle[index]![0]);
+}
 let memoEpoch = 0;
 /** A number no earlier compile used: what a compile marks the memo entries it keeps with. */
 export function nextMemoEpoch(): number {

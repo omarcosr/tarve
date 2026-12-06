@@ -124,8 +124,10 @@ pub(super) fn validate_position_try(node: &Node) -> Result<(), String> {
     }
 }
 
-pub(super) fn validate_motion(node: &Node) -> Result<(), String> {
-    if let Some(value) = node.style.get_key(StyleKey::Transition) {
+/// A node's `transition` (skipped where the style is known to pass, `style_known`) and its
+/// `motionFrom`.
+pub(super) fn validate_motion(node: &Node, style_known: bool) -> Result<(), String> {
+    if !style_known && let Some(value) = node.style.get_key(StyleKey::Transition) {
         let Some(transitions) = value.as_object() else {
             return Err(format!("transition must be an object on {}", node.id));
         };

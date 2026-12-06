@@ -94,7 +94,8 @@ type mutation struct {
 	children []string
 }
 
-// diffTreeMutations is @tarve/core diffTreeMutations; nil means the whole tree must be sent.
+// diffTreeMutations makes the tree @tarve/core diffTreeMutations makes, with flat creates and a
+// remove per missing node; nil means the whole tree must be sent.
 func diffTreeMutations(previous, next *CompiledTree, carried map[*NNode]*NNode) ([]mutation, bool) {
 	if previous.Root.ID != next.Root.ID {
 		return nil, false

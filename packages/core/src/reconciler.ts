@@ -8,7 +8,7 @@ import { Text } from "./components/text";
 import { serializeImageSource } from "./components/image";
 import { parseTransform } from "./css-shadow";
 import { withRenderScope } from "./render-scope";
-import { comparedImpure, MEMO, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type CompareContext, type MemoInfo } from "./memo";
+import { comparedImpure, MEMO, noteSharedAt, noteSwapped, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type CompareContext, type MemoInfo } from "./memo";
 import { isSignal, type Signal } from "./signal";
 import { openExternal } from "./bridge";
 import { compileInline, type InlineContext } from "./inline-text";
@@ -38,7 +38,7 @@ import { boundControlValue, boundText, signalParts, type NodeBinding } from "./r
 import { finishStyle, INHERITING_TEXT, TEXT_KINDS } from "./reconciler/fonts";
 import {
   AUTO_MEMO, AUTO_MEMO_BACKOFF, autoMemoStates, componentTrace, EMPTY_ENTRIES, finalStyleCache, memoStores, nextMemoEpoch,
-  NO_CHILDREN, patchNode, pureElement, remapHandlers, replacedNode, scratch, unstoredItems, type AutoMemoState, type FinalStyle, type MemoEntry, type TextPatch,
+  NO_CHILDREN, patchNode, pureElement, remapHandlers, replacedNode, retireMemos, scratch, unstoredItems, type AutoMemoState, type FinalStyle, type MemoEntry, type TextPatch,
 } from "./reconciler/memo-entries";
 export { boundControlValue, boundText, resolveBoundStyle, type NodeBinding } from "./reconciler/bindings";
 export { matchParentTextAlign } from "./reconciler/fonts";
@@ -175,7 +175,7 @@ export function compileTree(
     return state.on ? state : undefined;
   }
   /** What compiling a subtree registered: the ids claimed since `mark` and their nodes, handlers and media. */
-  function claimedSince(mark: number): Pick<MemoEntry, "ids" | "nodes" | "handlers" | "media" | "bindings"> {
+  function claimedSince(mark: number): Pick<MemoEntry, "ids" | "nodes" | "nodeIds" | "titleBars" | "handlers" | "media" | "bindings"> {
     // Anonymous text logs its id twice (claimed, released, claimed again by its Text): keep one.
     const own = [...new Set(idLog.slice(mark))].filter(id => ids.has(id) || nodes.has(id));
     // Nothing registered (most subtrees have no handlers, media or bindings): one shared empty list.
@@ -186,12 +186,23 @@ export function compileTree(
       return out ?? EMPTY_ENTRIES as [string, T][];
     };
     let ownNodes: NativeNode[] | undefined;
-    for (let index = 0; index < own.length; index++) { const node = nodes.get(own[index]!); if (node !== undefined) (ownNodes ??= []).push(node); }
-    const list = ownNodes ?? EMPTY_ENTRIES as unknown as NativeNode[];
+    let ownTitleBars = 0;
+    for (let index = 0; index < own.length; index++) {
+      const node = nodes.get(own[index]!);
+      if (node === undefined) continue;
+      (ownNodes ??= []).push(node);
+      if (node.kind === "titlebar") ownTitleBars++;
+    }
+    // Copies of the lists grown by push: kept for the entry's life, they hold no spare capacity.
+    const list = ownNodes ? ownNodes.slice() : EMPTY_ENTRIES as unknown as NativeNode[];
     // Most subtrees claim exactly their nodes' ids: those are not kept twice.
     let same = list.length === own.length;
     for (let index = 0; same && index < own.length; index++) same = list[index]!.id === own[index];
-    return { ids: same ? undefined : own, nodes: list, handlers: pick(handlers), media: pick(media), bindings: pick(bindings) };
+    return {
+      ids: same ? undefined : own, nodes: list, nodeIds: same ? own.slice() : list.map(node => node.id),
+      handlers: pick(handlers), media: pick(media), bindings: pick(bindings),
+      ...ownTitleBars ? { titleBars: ownTitleBars } : {},
+    };
   }
 
   function restore<T>(map: Map<string, T>, entries: [string, T][]): void {
@@ -218,7 +229,7 @@ export function compileTree(
     }
   }
   /** What comparing an item against its entry needs and finds (reused item after item). */
-  const comparing: CompareContext = { now: epoch, compiledAt: 0, old: [], next: [], firstShared: false };
+  const comparing: CompareContext = { now: epoch, compiledAt: 0, old: [], next: [], firstShared: false, swapped: [] };
   function autoMemoItem(item: VNode, path: string, group: string | undefined, at: Position | undefined, state: AutoMemoState): NativeNode[] {
     if (!pureRoot(item, pureElement)) {
       // Only a keyed item (a list row): a component that wraps a whole section mostly changes,
@@ -246,6 +257,7 @@ export function compileTree(
     context.old.length = 0;
     context.next.length = 0;
     context.firstShared = false;
+    context.swapped.length = 0;
     if (known) context.compiledAt = previous.compiled;
     if (known && previous.texts) {
       // One walk tells equal, texts-only changes (patched in place) and anything else apart.
@@ -266,6 +278,8 @@ export function compileTree(
       liveHandlers = remapHandlers(previous!.handlers, context.old, context.next);
       if (!liveHandlers) { same = false; patch = undefined; owners = undefined; }
     }
+    // The entry takes this item's objects in place of the ones it compiled with.
+    if ((same || patch) && context.swapped.length > 0) noteSwapped(context);
     if (known && !same && !patch && comparedImpure()) {
       // It holds an element that is not pure (a section with state-reading components): it is
       // never the same, so it keeps no entry from now on.
@@ -277,10 +291,12 @@ export function compileTree(
     // An item seen for the first time, or holding an object first seen shared, is no evidence either way.
     if (!known || (!same && !patch && context.firstShared)) state.tries--;
     else if (!same && !patch) state.misses++;
-    return visitMemo(memoStore!, AUTO_MEMO as MemoInfo<object>, { vnode: item, same, owners, patch, handlers: liveHandlers }, path, group, at);
+    return visitMemo(memoStore!, AUTO_MEMO as MemoInfo<object>, { vnode: item, same, owners, patch, handlers: liveHandlers }, path, group, at, previous);
   }
-  function visitMemo(store: Map<string, MemoEntry>, info: MemoInfo<object>, props: object, path: string, group?: string, position?: Position): NativeNode[] {
-    const previous = store.get(path);
+  function visitMemo(
+    store: Map<string, MemoEntry>, info: MemoInfo<object>, props: object, path: string, group?: string, position?: Position,
+    previous = store.get(path),
+  ): NativeNode[] {
     const sameContext = previous !== undefined && previous.render === info.render && previous.group === group && previous.theme === selectedTheme
       && previous.form === currentForm && sameValue(previous.font, inheritedFont)
       // A subtree with breakpoint styles is reused only at the breakpoint it was styled for.
@@ -295,7 +311,7 @@ export function compileTree(
       // It still depends on the width: the root must keep reporting resizes.
       if (previous.breakpoint !== undefined) usesViewport = true;
       // Indexed loops without destructuring: this is the whole cost of a reused subtree.
-      const previousIds = previous.ids, previousNodes = previous.nodes;
+      const previousIds = previous.ids, previousNodes = previous.nodes, nodeIds = previous.nodeIds;
       // The id log is read only by the memo entries compiling around this one.
       const logged = compiling > 0;
       // Ids that are not nodes (inline runs) are claimed in `ids`; nodes go to `nodes` alone,
@@ -308,16 +324,16 @@ export function compileTree(
           if (logged) idLog.push(id);
         }
       } else if (logged) {
-        for (let index = 0; index < previousNodes.length; index++) idLog.push(previousNodes[index]!.id);
+        for (let index = 0; index < nodeIds.length; index++) idLog.push(nodeIds[index]!);
       }
-      for (let index = 0; index < previousNodes.length; index++) {
-        const node = previousNodes[index]!;
-        const size = nodes.size;
-        if (nodes.set(node.id, node).size === size) throw new Error(`Duplicate node id: ${node.id}`);
-        const kind = node.kind;
-        if (kind === "input" || kind === "textarea") fields.push(node.id);
-        else if (kind === "titlebar") titleBars++;
+      let size = nodes.size;
+      for (let index = 0; index < nodeIds.length; index++) {
+        if (nodes.set(nodeIds[index]!, previousNodes[index]!).size === size) throw new Error(`Duplicate node id: ${nodeIds[index]}`);
+        size++;
       }
+      if (previous.titleBars) titleBars += previous.titleBars;
+      const previousFocus = previous.autoFocus;
+      if (previousFocus) for (let index = 0; index < previousFocus.length; index++) autoFocus.push(previousFocus[index]!);
       if (autoProps?.handlers) previous.handlers = autoProps.handlers;
       restore(handlers, previous.handlers);
       restore(media, previous.media);
@@ -340,7 +356,7 @@ export function compileTree(
       return previous.result;
     }
     const seenBefore = memoOrder.length;
-    const before = { log: idLog.length, labels: labelAssociations.size, labelable: labelableTargets.size, window: windowOptions };
+    const before = { log: idLog.length, labels: labelAssociations.size, labelable: labelableTargets.size, window: windowOptions, focus: autoFocus.length };
     const font = inheritedFont;
     const theme = selectedTheme;
     const form = currentForm;
@@ -390,11 +406,14 @@ export function compileTree(
         seen: epoch, compiled: epoch,
         ...readViewport ? { breakpoint: currentBreakpoint(readExact) } : {},
         ...readPosition && position ? { position: position.index + "/" + position.count } : {},
+        ...autoFocus.length > before.focus ? { autoFocus: autoFocus.slice(before.focus) } : {},
         ...autoProps && slotOwners.length > slotStart ? { texts: { owners: slotOwners.slice(slotStart), nodes: slotNodes.slice(slotStart) } } : {},
         ...autoProps ? { props: autoProps.vnode } : {},
       };
       store.set(path, entry);
       keepEntry(entry);
+      // Compared by content later: the copies of the shared objects in it are taken as of now.
+      if (autoProps) noteSharedAt(autoProps.vnode, epoch);
     } else {
       store.delete(path);
       // Not kept (it reaches outside itself): it compiles every time, so its children keep entries.
@@ -528,7 +547,9 @@ export function compileTree(
         if (typeof item === "object" && item !== null && !Array.isArray(item) && !isSignal(item)) elements++;
       }
       let seen = 0;
-      let keysSeen: Map<string, number> | undefined;
+      let keysSeen: Set<string> | undefined;
+      /** How many copies of a repeated key's path came after the first. */
+      let keyCopies: Map<string, number> | undefined;
       /** This list's automatic memo state, fetched with its first memoized item (null: not yet). */
       let listState: AutoMemoState | undefined | null = null;
       const out: NativeNode[] = [];
@@ -570,10 +591,11 @@ export function compileTree(
         if (key != null) {
           // React: a repeated key is a warning, not a crash. Later copies get their own id and
           // the warning is shown once per path, so a render loop does not fail every frame.
-          const seenKeys = keysSeen ??= new Map();
-          const copies = seenKeys.get(itemPath) ?? 0;
-          seenKeys.set(itemPath, copies + 1);
-          if (copies > 0) {
+          const seenKeys = keysSeen ??= new Set();
+          const size = seenKeys.size;
+          if (seenKeys.add(itemPath).size === size) {
+            const copies = ((keyCopies ??= new Map()).get(itemPath) ?? 0) + 1;
+            keyCopies.set(itemPath, copies);
             if (!warnedDuplicateKeys.has(itemPath)) {
               warnedDuplicateKeys.add(itemPath);
               console.warn(`[tarve] Duplicate key "${String(key)}" among the children at ${path}: keys should be unique; the copies are told apart by position.`);
@@ -889,7 +911,7 @@ export function compileTree(
     return [node];
   }
   const roots = withRenderScope(renderScope, () => visit(element, "root"));
-  if (memoStore) for (const [path, entry] of memoStore) if (entry.seen !== epoch) memoStore.delete(path);
+  if (memoStore) retireMemos(renderScope!, memoStore, epoch, memoOrder.length);
   if (unstored && renderScope) {
     // Kept only while their items are rendered.
     for (const path of unstored) if (!unstoredSeen?.has(path)) unstored.delete(path);

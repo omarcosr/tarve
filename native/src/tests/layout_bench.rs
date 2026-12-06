@@ -173,6 +173,14 @@ fn order_row(id: &str, index: usize) -> Node {
     row
 }
 
+/// A text above the orders a keystroke changes (the search box's echo).
+fn status(label: &str) -> Node {
+    serde_json::from_value(json!({
+        "id": "status", "kind": "text", "text": label, "style": {"fontSize": 14}, "children": []
+    }))
+    .unwrap()
+}
+
 fn subtree_ids(node: &Node, out: &mut Vec<String>) {
     out.push(node.id.clone());
     for child in &node.children {
@@ -296,6 +304,427 @@ fn mutate_bench() {
     println!(
         "mutate at {rows} rows: sort {sort:.2} ms, unsort {unsort:.2} ms, filter {filter:.2} ms, unfilter {unfilter:.2} ms, search {search:.2} ms, unsearch {unsearch:.2} ms"
     );
+}
+
+/// One message card of the gui-bench dashboard (`apps/tarve/src/Dashboard.tsx`): seven nodes,
+/// a body of one to three sentences that wraps.
+fn message_card(index: usize) -> Node {
+    const SENTENCES: [&str; 12] = [
+        "The export for last quarter is ready and I attached the summary to the ticket.",
+        "Could you take another look at the numbers for the northern region before the call?",
+        "We shipped the fix this morning.",
+        "Refunds are up a little this week, mostly from one campaign that ran with the wrong price.",
+        "Thanks, that works for me.",
+        "I moved the review to Thursday so that everyone from the warehouse team can join us.",
+        "The new dashboard loads much faster on the old laptops, which the support team noticed at once.",
+        "Please confirm the address.",
+        "Two orders are still waiting for the customs papers and should go out early next week.",
+        "Let me know if anything is missing.",
+        "Conversion went down after the redesign of the checkout, so we are testing the old layout again.",
+        "Great work on the launch!",
+    ];
+    const FIRST: [&str; 8] = [
+        "Olivia", "Liam", "Emma", "Noah", "Ava", "Elias", "Mia", "Lucas",
+    ];
+    const LAST: [&str; 6] = ["Schmidt", "Garcia", "Nguyen", "Okafor", "Rossi", "Silva"];
+    let (first, last) = (FIRST[(index * 3 + 1) % 8], LAST[(index * 7 + 2) % 6]);
+    let body: Vec<&str> = (0..=index % 3)
+        .map(|k| SENTENCES[(index * 5 + k * 7) % SENTENCES.len()])
+        .collect();
+    let id = format!("messages/k:{index}");
+    serde_json::from_value(json!({
+        "id": id, "kind": "row",
+        "style": {"align":"start","background":"#ffffff","radius":12,"shrink":0,
+            "padding":{"top":16,"bottom":16,"left":20,"right":20},
+            "boxShadow":{"x":0,"y":4,"blur":12,"color":"#1118271a"}},
+        "children": [
+            {"id": format!("{id}/0"), "kind": "row",
+             "style": {"width":36,"height":36,"shrink":0,"radius":18,"background":"#f87171","justify":"center"},
+             "children": [{"id": format!("{id}/0/0"), "kind": "text",
+                "text": format!("{}{}", &first[..1], &last[..1]),
+                "style": {"fontSize":13,"fontWeight":600,"foreground":"#ffffff"}, "children": []}]},
+            {"id": format!("{id}/1"), "kind": "column",
+             "style": {"flex":1,"minWidth":0,"margin":{"left":12}},
+             "children": [
+                {"id": format!("{id}/1/0"), "kind": "row", "style": {"gap":8,"height":20},
+                 "children": [
+                    {"id": format!("{id}/1/0/0"), "kind": "text", "text": format!("{first} {last}"),
+                     "style": {"fontSize":14,"lineHeight":20.0/14.0,"fontWeight":600,"foreground":"#111827"}, "children": []},
+                    {"id": format!("{id}/1/0/1"), "kind": "text",
+                     "text": format!("{:02}:{:02}", 8 + (index / 6) % 10, (index * 7) % 60),
+                     "style": {"fontSize":13,"lineHeight":20.0/13.0,"foreground":"#6b7280"}, "children": []}]},
+                {"id": format!("{id}/1/1"), "kind": "text", "text": body.join(" "),
+                 "style": {"fontSize":14,"lineHeight":20.0/14.0,"foreground":"#111827"}, "children": []}]}
+        ]
+    }))
+    .unwrap()
+}
+
+/// Native apply and layout of the dashboard's page switch to its messages (a create carrying
+/// TARVE_MUTATE_ROWS cards, 3000, in place of an empty page) and back, laid out as the
+/// window's frame loop does (TARVE_MUTATE_PROFILE=1 samples those layouts, =apply the applies):
+///   cargo test --release --lib messages_mount_bench -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
+fn messages_mount_bench() {
+    let rows: usize = std::env::var("TARVE_MUTATE_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
+    let empty = node(
+        "empty",
+        "column",
+        json!({"flex":1,"align":"center"}),
+        vec![],
+    );
+    let mut tree = Tree::new(node(
+        "root",
+        "window",
+        json!({}),
+        vec![node(
+            "body",
+            "row",
+            json!({"flex":1,"align":"stretch"}),
+            vec![
+                node("sidebar", "column", json!({"width":240,"shrink":0}), vec![]),
+                node(
+                    "main",
+                    "column",
+                    json!({"flex":1,"minWidth":0}),
+                    vec![
+                        node("topbar", "row", json!({"height":64,"shrink":0}), vec![]),
+                        empty.clone(),
+                    ],
+                ),
+            ],
+        )],
+    ));
+    let cards: Vec<Node> = (0..rows).map(message_card).collect();
+    let page = node(
+        "messages",
+        "scroll",
+        json!({"flex":1}),
+        vec![node(
+            "messages/list",
+            "column",
+            json!({"gap":12,"padding":24}),
+            cards,
+        )],
+    );
+    let profile_apply = std::env::var("TARVE_MUTATE_PROFILE").is_ok_and(|v| v == "apply");
+    let frame = |tree: &mut Tree| {
+        let start = Instant::now();
+        profiling(!profile_apply);
+        tree.defer_offscreen = true;
+        tree.compute(1040.0, 736.0).unwrap();
+        tree.defer_offscreen = false;
+        profiling(false);
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    let quiet = |tree: &mut Tree| {
+        tree.defer_offscreen = true;
+        tree.compute(1040.0, 736.0).unwrap();
+        tree.defer_offscreen = false;
+    };
+    quiet(&mut tree);
+    let switch = |remove: &str, create: &Node| -> Vec<crate::protocol::TreeMutation> {
+        serde_json::from_value(json!([
+            {"type":"remove","id":remove},
+            {"type":"create","node":create},
+            {"type":"children","id":"main","children":["topbar", create.id]},
+        ]))
+        .unwrap()
+    };
+    #[cfg(target_os = "windows")]
+    let sampler = std::env::var_os("TARVE_MUTATE_PROFILE").map(|_| {
+        profiling(false);
+        crate::profiler::Sampler::start()
+    });
+    let (mut apply, mut layout, mut measures, mut shapes) = (f64::MAX, f64::MAX, 0, 0);
+    for _ in 0..if sampler_rounds() { 10 } else { 5 } {
+        let mutations = switch("empty", &page);
+        let start = Instant::now();
+        profiling(profile_apply);
+        tree.mutate(mutations).unwrap();
+        profiling(false);
+        apply = apply.min(start.elapsed().as_secs_f64() * 1000.0);
+        let (measured, shaped) = (tree.measure_calls, tree.text.shapes);
+        layout = layout.min(frame(&mut tree));
+        (measures, shapes) = (tree.measure_calls - measured, tree.text.shapes - shaped);
+        tree.finish_deferred_subtrees(std::time::Duration::MAX)
+            .unwrap();
+        tree.release_retired_text();
+        tree.mutate(switch("messages", &empty)).unwrap();
+        quiet(&mut tree);
+        tree.release_retired_text();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(sampler) = sampler {
+        sampler.report(60);
+    }
+    println!(
+        "messages at {rows} cards: apply {apply:.2} ms, layout {layout:.2} ms ({measures} measures, {shapes} shapes)"
+    );
+}
+
+/// Native apply and layout of the dashboard's search (every row away, then back) at
+/// TARVE_MUTATE_ROWS rows (3000), in the orders card as the app nests it, laid out as the
+/// window's frame loop does; with a create and a remove per node, then per row (a create
+/// carrying its children, a remove taking its subtree):
+///   cargo test --release --lib mount_layout_bench -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
+fn mount_layout_bench() {
+    let rows: usize = std::env::var("TARVE_MUTATE_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
+    let orders: Vec<Node> = (0..rows)
+        .map(|index| order_row(&format!("orders/k:{index}"), index))
+        .collect();
+    let overview = || {
+        node(
+            "overview",
+            "scroll",
+            json!({"flex":1}),
+            vec![node(
+                "page",
+                "column",
+                json!({"gap":16,"padding":24}),
+                vec![
+                    status("Orders"),
+                    node(
+                        "orders",
+                        "column",
+                        json!({"shrink":0,"overflow":"hidden","radius":12}),
+                        orders.clone(),
+                    ),
+                ],
+            )],
+        )
+    };
+    let mut tree = Tree::new(node("root", "window", json!({}), vec![overview()]));
+    let profile_apply = std::env::var("TARVE_MUTATE_PROFILE").is_ok_and(|v| v == "apply");
+    let profile_remove = std::env::var("TARVE_MUTATE_PROFILE").is_ok_and(|v| v == "remove");
+    let frame = |tree: &mut Tree| {
+        let start = Instant::now();
+        profiling(!profile_apply && !profile_remove);
+        tree.defer_offscreen = true;
+        tree.compute(1040.0, 736.0).unwrap();
+        tree.defer_offscreen = false;
+        profiling(false);
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    frame(&mut tree);
+    let ids: Vec<String> = orders.iter().map(|row| row.id.clone()).collect();
+    let emptied = json!({"type":"children","id":"orders","children":Vec::<String>::new()});
+    let refilled = json!({"type":"children","id":"orders","children":ids});
+    let mut flat_removals = vec![emptied.clone()];
+    let mut flat_additions = Vec::new();
+    let mut removals = vec![emptied];
+    let mut additions = Vec::new();
+    for row in &orders {
+        let mut all = Vec::new();
+        subtree_ids(row, &mut all);
+        flat_removals.extend(all.into_iter().map(|id| json!({"type":"remove","id":id})));
+        creates(row, &mut flat_additions);
+        removals.push(json!({"type":"remove","id":row.id}));
+        additions.push(json!({"type":"create","node":row}));
+    }
+    flat_additions.push(refilled.clone());
+    additions.push(refilled);
+    let mutations = |values: &Vec<serde_json::Value>| -> Vec<crate::protocol::TreeMutation> {
+        serde_json::from_value(json!(values)).unwrap()
+    };
+    // TARVE_MUTATE_PROFILE=1 samples the layouts after the rows come back, =apply their apply,
+    // =remove their removal (Windows; needs debug info: see crate::profiler).
+    #[cfg(target_os = "windows")]
+    let sampler = std::env::var_os("TARVE_MUTATE_PROFILE").map(|_| {
+        profiling(false);
+        crate::profiler::Sampler::start()
+    });
+    // The last case removes the rows while the idle work has not laid out those left out yet.
+    for (name, removals, additions, finished) in [
+        ("per node", &flat_removals, &flat_additions, true),
+        ("per row", &removals, &additions, true),
+        ("per row, rows still left out", &removals, &additions, false),
+    ] {
+        let (mut remove, mut hidden, mut apply, mut layout, mut deferred, mut measures) =
+            (f64::MAX, f64::MAX, f64::MAX, f64::MAX, 0, 0);
+        for _ in 0..if sampler_rounds() { 10 } else { 5 } {
+            let removed = mutations(removals);
+            let start = Instant::now();
+            profiling(profile_remove);
+            tree.mutate(removed).unwrap();
+            profiling(false);
+            remove = remove.min(start.elapsed().as_secs_f64() * 1000.0);
+            hidden = hidden.min(frame(&mut tree));
+            tree.release_retired_text();
+            let added = mutations(additions);
+            let start = Instant::now();
+            profiling(profile_apply);
+            tree.mutate(added).unwrap();
+            profiling(false);
+            apply = apply.min(start.elapsed().as_secs_f64() * 1000.0);
+            let measured = tree.measure_calls;
+            layout = layout.min(frame(&mut tree));
+            measures = tree.measure_calls - measured;
+            deferred = tree.deferred_subtrees.len();
+            if finished {
+                tree.finish_deferred_subtrees(std::time::Duration::MAX)
+                    .unwrap();
+            }
+        }
+        println!(
+            "mount at {rows} rows, {name}: remove {remove:.2} ms, its layout {hidden:.2} ms, apply {apply:.2} ms, layout {layout:.2} ms ({measures} measures), rows left out {deferred}"
+        );
+    }
+    // Right after a mount, while rows are left out, and once the idle work laid them out: a
+    // keystroke's text change above the list, and a scroll to the middle of the list.
+    let (mut key_left_out, mut key_laid_out, mut scroll_left_out, mut scroll_laid_out) =
+        (f64::MAX, f64::MAX, f64::MAX, f64::MAX);
+    for round in 0..5 {
+        tree.mutate(mutations(&removals)).unwrap();
+        frame(&mut tree);
+        tree.release_retired_text();
+        tree.mutate(mutations(&additions)).unwrap();
+        frame(&mut tree);
+        let typed = |tree: &mut Tree, label: &str| {
+            let start = Instant::now();
+            tree.patch(vec![status(label)]).unwrap();
+            frame(tree);
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        let scrolled = |tree: &mut Tree, y: f64| {
+            let start = Instant::now();
+            tree.scroll_to_2d("overview", 0.0, y);
+            frame(tree);
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        let y = 52.0 * (rows / 2 + round) as f64;
+        key_left_out = key_left_out.min(typed(&mut tree, &format!("Orders {round}")));
+        scroll_left_out = scroll_left_out.min(scrolled(&mut tree, y));
+        tree.finish_deferred_subtrees(std::time::Duration::MAX)
+            .unwrap();
+        frame(&mut tree);
+        key_laid_out = key_laid_out.min(typed(&mut tree, "Orders"));
+        scroll_laid_out = scroll_laid_out.min(scrolled(&mut tree, 0.0));
+    }
+    println!(
+        "after a mount at {rows} rows: keystroke {key_left_out:.2} ms (all laid out: {key_laid_out:.2} ms), scroll {scroll_left_out:.2} ms (all laid out: {scroll_laid_out:.2} ms)"
+    );
+    // The page mounted again whole (a page switch back), laid out to the end, then searched
+    // away: the rows' removal and its layout.
+    let page = overview();
+    let (mut search_apply, mut search_layout) = (f64::MAX, f64::MAX);
+    let empty = node("empty", "column", json!({"flex":1}), vec![]);
+    let switch = |tree: &mut Tree, from: &str, to: &Node| {
+        tree.mutate(
+            serde_json::from_value(json!([
+                {"type":"remove","id":from},
+                {"type":"create","node":to},
+                {"type":"children","id":"root","children":[to.id]},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    for _ in 0..5 {
+        switch(&mut tree, "overview", &empty);
+        frame(&mut tree);
+        tree.release_retired_text();
+        switch(&mut tree, "empty", &page);
+        frame(&mut tree);
+        tree.release_retired_text();
+        tree.compute(1040.0, 736.0).unwrap();
+        let start = Instant::now();
+        tree.mutate(mutations(&removals)).unwrap();
+        search_apply = search_apply.min(start.elapsed().as_secs_f64() * 1000.0);
+        search_layout = search_layout.min(frame(&mut tree));
+        tree.release_retired_text();
+        tree.mutate(mutations(&additions)).unwrap();
+        frame(&mut tree);
+        tree.compute(1040.0, 736.0).unwrap();
+    }
+    println!(
+        "search after a page switch at {rows} rows: apply {search_apply:.2} ms, layout {search_layout:.2} ms"
+    );
+    // The search field's keystroke after a page switch, laid out before the app answers it: the
+    // field in the dashboard's top bar, above the page.
+    let topbar = node(
+        "topbar",
+        "row",
+        json!({"height":64,"shrink":0,"align":"start","padding":{"left":24,"right":24,"top":14}}),
+        vec![
+            serde_json::from_value(json!({
+                "id": "title", "kind": "text", "text": "Overview",
+                "style": {"flex": 1, "minWidth": 0, "fontSize": 20}, "children": []
+            }))
+            .unwrap(),
+            node(
+                "search",
+                "input",
+                json!({"width":280,"height":36,"fontSize":14}),
+                vec![],
+            ),
+        ],
+    );
+    let mut tree = Tree::new(node(
+        "root",
+        "window",
+        json!({}),
+        vec![node(
+            "frame",
+            "row",
+            json!({"flex":1,"align":"stretch"}),
+            vec![
+                node("sidebar", "column", json!({"width":240,"shrink":0}), vec![]),
+                node(
+                    "main",
+                    "column",
+                    json!({"flex":1,"minWidth":0}),
+                    vec![topbar, overview()],
+                ),
+            ],
+        )],
+    ));
+    frame(&mut tree);
+    let switch = |tree: &mut Tree, from: &str, to: &Node| {
+        tree.mutate(
+            serde_json::from_value(json!([
+                {"type":"remove","id":from},
+                {"type":"create","node":to},
+                {"type":"children","id":"main","children":["topbar", to.id]},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let mut keystroke = f64::MAX;
+    for _ in 0..5 {
+        switch(&mut tree, "overview", &empty);
+        frame(&mut tree);
+        tree.release_retired_text();
+        switch(&mut tree, "empty", &page);
+        frame(&mut tree);
+        tree.release_retired_text();
+        tree.compute(1040.0, 736.0).unwrap();
+        let _ = tree.focus("search");
+        frame(&mut tree);
+        let start = Instant::now();
+        tree.type_text("z");
+        frame(&mut tree);
+        keystroke = keystroke.min(start.elapsed().as_secs_f64() * 1000.0);
+        tree.key("Backspace");
+        frame(&mut tree);
+    }
+    println!("the search field's keystroke after a page switch at {rows} rows: {keystroke:.2} ms");
+    #[cfg(target_os = "windows")]
+    if let Some(sampler) = sampler {
+        sampler.report(60);
+    }
 }
 
 /// Native heap per order row of the gui-bench dashboard at TARVE_MEMORY_ROWS rows (3000),

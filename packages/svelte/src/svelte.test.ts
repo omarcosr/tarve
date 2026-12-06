@@ -132,10 +132,12 @@ describe("@tarve/svelte", () => {
     await settle();
     const mutate = bridge.commands.find(command => command.type === "mutate") as Extract<NativeCommand, { type: "mutate" }>;
     const created = mutate.mutations.filter(mutation => mutation.type === "create");
-    expect(created.some(mutation => mutation.node.id.endsWith("item-3"))).toBe(true);
+    // A create carries the new nodes under it.
+    const createdWith = (suffix: string) => created.some(mutation => find(mutation.node, node => node.id.endsWith(suffix)) !== undefined);
+    expect(createdWith("item-3")).toBe(true);
     // Existing rows keep their native nodes: no remove, no re-create.
     expect(mutate.mutations.some(mutation => mutation.type === "remove")).toBe(false);
-    expect(created.some(mutation => mutation.node.id.endsWith("item-0"))).toBe(false);
+    expect(createdWith("item-0")).toBe(false);
   });
 
   test("the window title follows <svelte:head><title>", async () => {
@@ -180,7 +182,7 @@ describe("@tarve/svelte", () => {
     await settle();
     expect(footer()).toBe("2 of 3 open");
     const created = bridge.commands.flatMap(command => command.type === "mutate" ? command.mutations : []).filter(mutation => mutation.type === "create");
-    expect(created.some(mutation => mutation.type === "create" && mutation.node.text === "Ship it")).toBe(true);
+    expect(created.some(mutation => mutation.type === "create" && find(mutation.node, node => node.text === "Ship it") !== undefined)).toBe(true);
     bridge.emit({ type: "click", id: byId("filter-done")!.id } as NativeEvent);
     await settle();
     const removes = bridge.commands.flatMap(command => command.type === "mutate" ? command.mutations : []).filter(mutation => mutation.type === "remove");

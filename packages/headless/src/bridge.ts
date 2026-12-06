@@ -90,9 +90,8 @@ export class HeadlessBridge implements NativeBridge {
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
     this.onEvent = onEvent;
     this.mirror.reset(document.root);
-    this.inlineImages(document);
     const { WebTree } = headlessRuntime();
-    this.tree = new WebTree(JSON.stringify(document));
+    this.tree = new WebTree(this.json(document));
     this.tree.resize(
       this.options.width ?? document.window.width,
       this.options.height ?? document.window.height,
@@ -133,9 +132,8 @@ export class HeadlessBridge implements NativeBridge {
         return;
     }
     this.mirror.apply(command);
-    this.inlineImages(command);
     try {
-      this.tree.command(JSON.stringify(command));
+      this.tree.command(this.json(command));
     } catch (error) {
       this.emitSoon({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }
@@ -266,28 +264,27 @@ export class HeadlessBridge implements NativeBridge {
     this.tree = undefined;
   }
 
-  /** The wasm tree cannot open files: `Image` sources that are paths are read here and inlined. */
-  private inlineImages(value: unknown): void {
-    if (Array.isArray(value)) {
-      for (const item of value) this.inlineImages(item);
-      return;
-    }
-    if (!value || typeof value !== "object") return;
+  /**
+   * The JSON for the wasm tree, which cannot open files: `Image` sources that are paths are read
+   * here and inlined. The commands' nodes are the app's compiled nodes, so they are left as they are.
+   */
+  private json(value: unknown): string {
+    return JSON.stringify(value, (key, item) => key === "style" ? item : this.inlineImage(item));
+  }
+
+  private inlineImage(value: unknown): unknown {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
     const node = value as Record<string, unknown> & { src?: unknown; image?: unknown };
-    if (typeof node.kind === "string" && typeof node.id === "string" && typeof node.src === "string" && !node.image) {
-      const src = node.src;
-      // A single letter before ":" is a Windows drive, not a URL scheme.
-      if (!/^[a-z][a-z0-9+.-]+:/i.test(src) || src.startsWith("file:")) {
-        const path = src.startsWith("file:") ? new URL(src).pathname : src;
-        const root = this.options.assetRoot ?? process.cwd();
-        // "/assets/a.png" is a real absolute path, or, as on the web, rooted at assetRoot.
-        const file = [isAbsolute(path) ? path : resolve(root, path), resolve(root, path.replace(/^[\\/]+/, ""))].find((candidate) => existsSync(candidate));
-        if (file) {
-          node.image = { kind: "encoded", key: src, data: readFileSync(file).toString("base64"), mediaType: MEDIA[extname(file).toLowerCase()] };
-          delete node.src;
-        }
-      }
-    }
-    for (const key in node) if (key !== "style") this.inlineImages(node[key]);
+    if (typeof node.kind !== "string" || typeof node.id !== "string" || typeof node.src !== "string" || node.image) return value;
+    const src = node.src;
+    // A single letter before ":" is a Windows drive, not a URL scheme.
+    if (/^[a-z][a-z0-9+.-]+:/i.test(src) && !src.startsWith("file:")) return value;
+    const path = src.startsWith("file:") ? new URL(src).pathname : src;
+    const root = this.options.assetRoot ?? process.cwd();
+    // "/assets/a.png" is a real absolute path, or, as on the web, rooted at assetRoot.
+    const file = [isAbsolute(path) ? path : resolve(root, path), resolve(root, path.replace(/^[\\/]+/, ""))].find((candidate) => existsSync(candidate));
+    if (!file) return value;
+    const { src: _, ...rest } = node;
+    return { ...rest, image: { kind: "encoded", key: src, data: readFileSync(file).toString("base64"), mediaType: MEDIA[extname(file).toLowerCase()] } };
   }
 }

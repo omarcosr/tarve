@@ -138,6 +138,70 @@ impl Tree {
         width.is_none_or(|width| size.width == width) && size.height == height
     }
 
+    /// A text field (`input`, `textarea`) that its flex parent sizes and places from its style
+    /// alone, never measuring its text: a definite width and height, a definite minimum along
+    /// the parent's axis (the automatic one reads the text), in flow, no baseline alignment on
+    /// it or above.
+    /// A new value lays it out alone (`compute_within_boundaries`), its text kept inside it
+    /// (`overflow_inside`).
+    pub(super) fn fixed_field(&self, id: NodeKey) -> bool {
+        use taffy::style::FlexDirection;
+        let entry = &self.entries[id];
+        if !matches!(entry.node.kind, NodeKind::Input | NodeKind::Textarea)
+            || entry.layout_dirty
+            || entry.structure_dirty
+        {
+            return false;
+        }
+        let (Some(layout_id), Some(parent)) = (entry.layout_id, entry.parent) else {
+            return false;
+        };
+        let Some(parent_layout) = self.entries.get(parent).and_then(|parent| parent.layout_id)
+        else {
+            return false;
+        };
+        let (Ok(style), Ok(parent_style)) = (
+            self.layout.style(layout_id),
+            self.layout.style(parent_layout),
+        ) else {
+            return false;
+        };
+        let main_min = if matches!(
+            parent_style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        ) {
+            style.min_size.height
+        } else {
+            style.min_size.width
+        };
+        self.layout.child_count(layout_id) == 0
+            && parent_style.display == Display::Flex
+            && style.position == taffy::style::Position::Relative
+            && style.size.width.into_option().is_some()
+            && style.size.height.into_option().is_some()
+            && matches!(
+                main_min.expand(),
+                taffy::style::ExpandedLengthPercentageAuto::Length(_)
+            )
+            && (style.flex_basis.is_auto() || style.flex_basis.into_option().is_some())
+            // A flex box's baseline is its first item's: any box aligned by baseline above reads the field's text.
+            && !self.baseline_above(id)
+    }
+
+    /// What `id` holds reaches no further than its own box (as last laid out): its parent's
+    /// scrollable overflow reads its box alone.
+    fn overflow_inside(&self, id: NodeKey) -> bool {
+        let Some(layout_id) = self.entries[id].layout_id else {
+            return false;
+        };
+        let layout = self.layout.unrounded_layout(layout_id);
+        let overflow = layout.scrollable_overflow_rect;
+        overflow.left >= 0.0
+            && overflow.top >= 0.0
+            && overflow.right <= layout.size.width
+            && overflow.bottom <= layout.size.height
+    }
+
     /// The boxes of `id` and everything it holds, as last laid out.
     fn subtree_extent(&self, id: NodeKey) -> BoxRect {
         let mut extent = self.entries[id].rect;
@@ -457,6 +521,16 @@ impl Tree {
             {
                 continue;
             }
+            if self.fixed_field(id) {
+                // Inside a subtree the last layout left out: the whole tree lays out.
+                if self.left_out(id).is_some() {
+                    return Ok(false);
+                }
+                if seen.insert(id) {
+                    boundaries.push(id);
+                }
+                continue;
+            }
             let mut inner = id;
             let mut ancestor = entry.parent;
             let found = loop {
@@ -546,13 +620,166 @@ impl Tree {
         Ok(true)
     }
 
+    /// Shapes the texts that changed for the layout to come, many at once on the shaping workers
+    /// (`TextEngine::prepare_dirty`). New plain texts of a window's frame wait unshaped until its
+    /// layout shows whether they lie in a subtree it leaves out (`shape_unshaped`).
+    pub(super) fn prepare_dirty_texts(&mut self) {
+        let later = self.defer_offscreen && self.static_selection.is_none();
+        let focused = self.focused.as_deref().and_then(|id| self.entries.key(id));
+        let deferred = &self.deferred_texts;
+        let shape_later = |entry: &Entry| {
+            later
+                && entry.layout_id.is_none()
+                && Some(entry.node.key) != focused
+                && matches!(entry.node.kind, NodeKind::Text | NodeKind::Button)
+                && entry.node.rich.is_none()
+                && entry.node.extra().runs.is_null()
+                && entry.node.extra().highlight.is_none()
+        };
+        let dirty = self
+            .dirty_entries
+            .iter()
+            .filter_map(|key| self.entries.get(key))
+            .filter(|entry| entry.measure_dirty && !deferred.contains(&entry.node.key));
+        if later {
+            self.text.unshaped.extend(
+                dirty
+                    .clone()
+                    .filter(|entry| shape_later(entry))
+                    .map(|entry| entry.node.key),
+            );
+        }
+        self.text.prepare_dirty(
+            dirty
+                .filter(|entry| !shape_later(entry))
+                .map(|entry| &*entry.node),
+        );
+    }
+
+    /// New texts wait unshaped (`TextEngine::unshaped`) while nothing measures them: a subtree
+    /// left out whose box its parent sizes without its content holds them (`defer_new_subtrees`,
+    /// `sized_alone`), and a layout reaching one shapes it then. The others, which the layout
+    /// measures, are shaped here together (on the shaping workers), or all of them (`all`)
+    /// before every subtree lays out.
+    pub(super) fn shape_unshaped(&mut self, all: bool) {
+        if self.text.unshaped.is_empty() {
+            return;
+        }
+        let check = !all && !self.deferred_subtrees.is_empty();
+        let mut alone: HashMap<NodeKey, bool> = HashMap::default();
+        let keys: Vec<NodeKey> = self
+            .text
+            .unshaped
+            .iter()
+            .copied()
+            .filter(|&key| {
+                !check
+                    || self.left_out(key).is_none_or(|subtree| {
+                        !*alone
+                            .entry(subtree)
+                            .or_insert_with(|| self.sized_alone(subtree))
+                    })
+            })
+            .collect();
+        let (text, entries) = (&mut self.text, &self.entries);
+        text.prepare_dirty(
+            keys.iter()
+                .filter_map(|&key| entries.get(key))
+                .map(|entry| &*entry.node),
+        );
+    }
+
+    /// Shapes together the unshaped texts of the subtrees left out among `subtrees`, before
+    /// they lay out.
+    fn shape_unshaped_in(&mut self, subtrees: &[NodeKey]) {
+        if self.text.unshaped.is_empty() || subtrees.is_empty() {
+            return;
+        }
+        let subtrees: HashSet<NodeKey> = subtrees.iter().copied().collect();
+        let keys: Vec<NodeKey> = self
+            .text
+            .unshaped
+            .iter()
+            .copied()
+            .filter(|&key| self.left_out(key).is_some_and(|at| subtrees.contains(&at)))
+            .collect();
+        let (text, entries) = (&mut self.text, &self.entries);
+        text.prepare_dirty(
+            keys.iter()
+                .filter_map(|&key| entries.get(key))
+                .map(|entry| &*entry.node),
+        );
+    }
+
+    /// The subtree left out (`layout_deferred`) holding `id`, if one does.
+    fn left_out(&self, id: NodeKey) -> Option<NodeKey> {
+        let mut current = self.entries.get(id).and_then(|entry| entry.parent);
+        while let Some(node) = current {
+            let entry = &self.entries[node];
+            if entry.layout_deferred {
+                return Some(node);
+            }
+            current = entry.parent;
+        }
+        None
+    }
+
+    /// Whether the flex parent of `id` sizes it from its style alone, reading nothing inside:
+    /// a length along the parent's axis, and across it a size or a stretch to the line.
+    /// (A guess: a text it does measure is shaped when measured, `measure_leaf`.)
+    fn sized_alone(&self, id: NodeKey) -> bool {
+        use taffy::style::FlexDirection;
+        let Some(entry) = self.entries.get(id) else {
+            return false;
+        };
+        let parent = entry
+            .parent
+            .and_then(|parent| self.entries.get(parent))
+            .and_then(|parent| parent.layout_id);
+        let (Some(Ok(style)), Some(Ok(parent_style))) = (
+            entry
+                .layout_id
+                .map(|layout_id| self.layout.style(layout_id)),
+            parent.map(|layout_id| self.layout.style(layout_id)),
+        ) else {
+            return false;
+        };
+        let column = matches!(
+            parent_style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        let (main, cross) = if column {
+            (style.size.height, style.size.width)
+        } else {
+            (style.size.width, style.size.height)
+        };
+        let stretch = |align: Option<taffy::AlignItems>| {
+            align.is_none_or(|align| align.keyword == taffy::AlignItemsKeyword::Stretch)
+        };
+        let stretched = (cross.is_auto() || cross.is_stretch())
+            && stretch(style.align_self)
+            && stretch(parent_style.align_items);
+        // Across, a percentage too: of the line it is in, which its parent sizes.
+        let given = !(cross.is_auto() || cross.is_content() || cross.is_sizing_keyword());
+        main.into_option().is_some()
+            && (style.flex_basis.is_auto() || style.flex_basis.into_option().is_some())
+            && (given || stretched)
+    }
+
     /// Lays out each boundary's subtree at the size it has and places it; false (nothing
     /// placed) when one came out at another size, and the whole tree has to lay out.
     pub(super) fn lay_out_boundaries(&mut self, boundaries: &[NodeKey]) -> Result<bool, String> {
+        self.shape_unshaped(false);
         // A build goes only into marked subtrees: what changed since the last layout (a node
         // created inside a boundary) must be marked before it.
         self.mark_dirty_paths();
         for &id in boundaries {
+            // A field's text reaching past its box reaches what its ancestors scroll, which only
+            // a whole layout updates: before this layout and after it, it stays inside.
+            let field = self.fixed_field(id);
+            if field && !self.overflow_inside(id) {
+                return Ok(false);
+            }
             let layout_id = self.build_layout(id, None)?;
             let text = &mut self.text;
             let nodes = &self.entries;
@@ -566,7 +793,7 @@ impl Tree {
                     measure_leaf(text, nodes, images, videos, inputs, context, style)
                 })
                 .map_err(|e| e.to_string())?;
-            if !same_size {
+            if !same_size || (field && !self.overflow_inside(id)) {
                 return Ok(false);
             }
         }
@@ -739,11 +966,13 @@ impl Tree {
         std::mem::take(&mut self.deferred_boundaries)
     }
 
-    /// Shapes a text again if its layout was dropped offscreen (`TextEngine::evict`).
+    /// Shapes a text again if its layout was dropped offscreen (`TextEngine::evict`), or for the
+    /// first time if it was left unshaped (`prepare_dirty_texts`).
     pub(crate) fn ensure_text(&mut self, id: impl EntryKey) {
-        if !self.text.evicted.is_empty()
+        if !(self.text.evicted.is_empty() && self.text.unshaped.is_empty())
             && let Some(entry) = self.entries.get(id)
-            && self.text.evicted.contains_key(&entry.node.key)
+            && (self.text.evicted.contains_key(&entry.node.key)
+                || self.text.unshaped.contains(&entry.node.key))
         {
             let node = entry.node.clone();
             self.text.prepare(&node);
@@ -808,6 +1037,7 @@ impl Tree {
     pub(crate) fn release_retired_text(&mut self) {
         self.text.retired = Vec::new();
         self.release_retired_entries();
+        self.text.prune_shared_sizes();
     }
 
     /// Frees the entries a mutation removed, and their layout nodes.
@@ -934,6 +1164,63 @@ impl Tree {
         false
     }
 
+    /// Whether `id` or an ancestor holds a search highlight: its matches and their order come
+    /// from where every text inside lies (`resolve_highlights`).
+    fn highlighted_within(&self, id: NodeKey) -> bool {
+        if self.index.highlights.is_empty() {
+            return false;
+        }
+        let mut current = Some(id);
+        while let Some(node) = current {
+            let Some(entry) = self.entries.get(node) else {
+                return false;
+            };
+            if entry.node.extra().highlight.is_some() {
+                return true;
+            }
+            current = entry.parent;
+        }
+        false
+    }
+
+    /// The nodes holding a search highlight and their ancestors: a subtree among them holds
+    /// one inside, whose matches come from where its texts lie.
+    fn highlight_paths(&self) -> HashSet<NodeKey> {
+        let mut paths: HashSet<NodeKey> = HashSet::default();
+        for id in &self.index.highlights {
+            let mut current = self.entries.key(id);
+            while let Some(node) = current {
+                if !paths.insert(node) {
+                    break;
+                }
+                current = self.entries.get(node).and_then(|entry| entry.parent);
+            }
+        }
+        paths
+    }
+
+    /// Lays out the subtrees left out inside a search highlight, or holding one, before the
+    /// highlight reads the boxes of the texts there.
+    pub(super) fn finish_highlighted_subtrees(&mut self) -> Result<(), String> {
+        if self.deferred_subtrees.is_empty() || self.index.highlights.is_empty() {
+            return Ok(());
+        }
+        let paths = self.highlight_paths();
+        let due: Vec<NodeKey> = self
+            .deferred_subtrees
+            .iter()
+            .copied()
+            .filter(|&id| paths.contains(&id) || self.highlighted_within(id))
+            .collect();
+        for id in due {
+            if !self.finish_deferred_subtree(id)? {
+                self.undefer_subtrees();
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether what `id`'s children overflow stops at a box clipping it (in both axes) that is
     /// no scroll area: `id` itself, or an ancestor. A scroll area on the way (one scrolling a
     /// single axis clips neither for this) reads it into its extent.
@@ -969,24 +1256,28 @@ impl Tree {
     /// inside (`TaffyTree::set_deferred`), as a browser skips `content-visibility: auto` boxes.
     /// A window resize then lays out what shows, not a long list's every row. Only subtrees
     /// whose layout cannot change anything outside them qualify (`deferrable`), and a deferral
-    /// lasts at most `MAX_DEFERRAL` across layouts before a whole one lays everything out.
-    pub(super) fn defer_offscreen_subtrees(&mut self, width: f32, height: f32) {
-        if self
-            .deferring_since
-            .is_some_and(|since| since.elapsed() >= MAX_DEFERRAL)
+    /// lasts at most `MAX_DEFERRAL` across the layouts of a resize (`resized`) before a whole
+    /// one lays everything out. Other layouts (a keystroke's update) leave that to the idle
+    /// work. False, deferring nothing, when that bound is reached.
+    pub(super) fn defer_offscreen_subtrees(
+        &mut self,
+        width: f32,
+        height: f32,
+        resized: bool,
+    ) -> bool {
+        if resized
+            && self
+                .deferring_since
+                .is_some_and(|since| since.elapsed() >= MAX_DEFERRAL)
         {
             self.deferring_since = None;
-            return;
+            return false;
         }
         let (x0, y0) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
         let (w, h) = (f64::from(width), f64::from(height));
         let near = BoxRect::new(x0 - w, y0 - h, x0 + 2.0 * w, y0 + 2.0 * h);
-        let mut focus_chain: HashSet<NodeKey> = HashSet::default();
-        let mut current = self.focused.as_deref().and_then(|id| self.entries.key(id));
-        while let Some(id) = current {
-            focus_chain.insert(id);
-            current = self.entries.get(id).and_then(|entry| entry.parent);
-        }
+        let focus_chain = self.focus_chain();
+        let highlight_paths = self.highlight_paths();
         let mut deferred = Vec::new();
         let mut stack: Vec<(NodeKey, Vec2)> = vec![(self.root_key(), Vec2::ZERO)];
         while let Some((id, offset)) = stack.pop() {
@@ -1004,7 +1295,10 @@ impl Tree {
                     || shown.y0 > near.y1;
                 if far
                     && !focus_chain.contains(&child)
-                    && !*aligned.get_or_insert_with(|| self.baseline_above(id))
+                    && !highlight_paths.contains(&child)
+                    && !*aligned.get_or_insert_with(|| {
+                        self.baseline_above(id) || self.highlighted_within(id)
+                    })
                     && self.deferrable(
                         child,
                         id,
@@ -1017,19 +1311,87 @@ impl Tree {
                 }
             }
         }
-        for &id in &deferred {
+        self.deferred_subtrees = deferred;
+        self.mark_deferred(0);
+        if resized && !self.deferred_subtrees.is_empty() {
+            self.deferring_since
+                .get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.deferring_since = None;
+        }
+        true
+    }
+
+    /// The focused node and its ancestors: never left out.
+    fn focus_chain(&self) -> HashSet<NodeKey> {
+        let mut chain: HashSet<NodeKey> = HashSet::default();
+        let mut current = self.focused.as_deref().and_then(|id| self.entries.key(id));
+        while let Some(id) = current {
+            chain.insert(id);
+            current = self.entries.get(id).and_then(|entry| entry.parent);
+        }
+        chain
+    }
+
+    /// Marks `deferred_subtrees` from `from` on as left out, and notes when.
+    fn mark_deferred(&mut self, from: usize) {
+        for &id in &self.deferred_subtrees[from..] {
             let entry = &mut self.entries[id];
             entry.layout_deferred = true;
             self.layout.set_deferred(entry.layout_id.unwrap(), true);
         }
-        if deferred.is_empty() {
-            self.deferring_since = None;
-        } else {
+        if !self.deferred_subtrees.is_empty() {
             self.deferred_subtrees_at = Some(std::time::Instant::now());
-            self.deferring_since
-                .get_or_insert_with(std::time::Instant::now);
         }
-        self.deferred_subtrees = deferred;
+    }
+
+    /// After a whole layout built them, and before it lays out: the subtrees new to the tree
+    /// (`created`, each under a node laid out before), and those the last layout left out that
+    /// `defer_offscreen_subtrees` could not judge (their parent changed), are left out as it
+    /// leaves far ones, under the same conditions (`deferrable`), as a browser skips
+    /// `content-visibility: auto` boxes. Where they land is known once the layout placed them:
+    /// those near the window lay out right after it (`finish_near_deferred_subtrees`), before
+    /// anything paints; the rest when the idle work, a scroll or a reader reaches them. A list
+    /// of rows of fixed size mounted at once lays out a window's worth of rows. Only subtrees
+    /// their parent sizes from style alone (`sized_alone`) wait: one sized by its content would
+    /// be measured again by every whole layout until laid out.
+    pub(super) fn defer_new_subtrees(&mut self, created: Vec<NodeKey>) {
+        let from = self.deferred_subtrees.len();
+        let focus_chain = self.focus_chain();
+        let highlight_paths = self.highlight_paths();
+        // Per parent whether a baseline or a search highlight is read above and overflow stops
+        // at a clip: a list's rows share one.
+        let mut asked: Option<(NodeKey, bool, bool)> = None;
+        let mut stack = created;
+        while let Some(id) = stack.pop() {
+            let Some(entry) = self.entries.get(id).filter(|entry| !entry.layout_deferred) else {
+                continue;
+            };
+            let deferred = entry.parent.is_some_and(|parent| {
+                let (aligned, contained) = match asked {
+                    Some((of, aligned, contained)) if of == parent => (aligned, contained),
+                    _ => {
+                        let answer = (
+                            self.baseline_above(parent) || self.highlighted_within(parent),
+                            self.overflow_contained(parent),
+                        );
+                        asked = Some((parent, answer.0, answer.1));
+                        answer
+                    }
+                };
+                !aligned
+                    && !focus_chain.contains(&id)
+                    && !highlight_paths.contains(&id)
+                    && self.deferrable(id, parent, contained)
+                    && self.sized_alone(id)
+            });
+            if deferred {
+                self.deferred_subtrees.push(id);
+            } else {
+                stack.extend(&self.entries[id].children);
+            }
+        }
+        self.mark_deferred(from);
     }
 
     /// Clears the marks `defer_offscreen_subtrees` left, laying out nothing: the layout that
@@ -1105,6 +1467,7 @@ impl Tree {
                 due.push(id);
             }
         }
+        self.shape_unshaped_in(&due);
         for id in due {
             if !self.finish_deferred_subtree(id)? {
                 return Ok(false);
@@ -1121,6 +1484,9 @@ impl Tree {
     ) -> Result<bool, String> {
         if self.deferred_subtrees.is_empty() {
             return Ok(false);
+        }
+        if budget == std::time::Duration::MAX {
+            self.shape_unshaped(true);
         }
         let started = std::time::Instant::now();
         while let Some(&id) = self.deferred_subtrees.last() {

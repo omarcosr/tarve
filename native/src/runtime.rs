@@ -141,6 +141,9 @@ mod cursor;
 /// benchmarks run beside someone's work without touching their screen, mouse or
 /// keyboard. Rendering and keyboard focus inside the app are unaffected.
 mod graphics_startup;
+#[cfg(test)]
+mod input_hold_tests;
+mod input_latency;
 mod long_press;
 mod notifications;
 mod os_window;
@@ -1298,6 +1301,7 @@ impl App {
             ready_emitted: false,
             presentation_retry_at: None,
             input_hold: None,
+            frame_deferred: false,
             long_press_at: None,
             pointer_held: false,
             memory_dirty: std::cell::Cell::new(false),
@@ -1324,6 +1328,7 @@ impl App {
             backdrop_dark: None,
             transparency_effects: None,
             frame_stats: Default::default(),
+            input_latency: Default::default(),
             pending_wheel: None,
             occluded: false,
             display_seen: 0,
@@ -1503,6 +1508,8 @@ struct App {
     /// After a click or key reaches JS: the frame waits (until this deadline at most)
     /// for the patch its handler sends, so release and update show in one frame.
     input_hold: Option<Instant>,
+    /// A frame the OS asked for while `input_hold` held it: `redraw` asks again once the hold ends.
+    frame_deferred: bool,
     /// When the current press becomes a long press (`Tree::fire_long_press`).
     long_press_at: Option<Instant>,
     /// The OS's left-button press is down: its release has not reached the window.
@@ -1535,6 +1542,8 @@ struct App {
     transparency_effects: Option<bool>,
     /// Phase timings of recent frames, for `app.stats()`.
     frame_stats: crate::stats::FrameStats,
+    /// Phase timings of the inputs JS answered, for `app.stats()`.
+    input_latency: input_latency::InputLatency,
     /// Wheel notches not yet applied (`flush_wheel`): a touchpad sends several per refresh,
     /// and each costs hit tests over the tree.
     pending_wheel: Option<(f64, f64)>,
@@ -1599,6 +1608,45 @@ pub(crate) fn frame_held(input_hold: Option<Instant>, now: Instant) -> bool {
     input_hold.is_some_and(|until| until > now)
 }
 
+/// The hold after a click or key JS may answer: one already running keeps its deadline (key
+/// repeat while JS is blocked would otherwise hold frames forever); a new one lasts longer when
+/// the host answers every held input (`ANSWERED_INPUT_HOLD`).
+pub(crate) fn input_hold_after(
+    input_hold: Option<Instant>,
+    now: Instant,
+    host_answers: bool,
+) -> Option<Instant> {
+    if frame_held(input_hold, now) {
+        return input_hold;
+    }
+    Some(
+        now + if host_answers {
+            ANSWERED_INPUT_HOLD
+        } else {
+            INPUT_HOLD
+        },
+    )
+}
+
+/// `at` as milliseconds since the Unix epoch.
+fn wall_clock_ms(at: Instant) -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.saturating_sub(at.elapsed())).as_secs_f64() * 1000.0
+}
+
+/// Whether a frame is asked for now: not while a hold waits for JS, and then for a change or for
+/// a frame the OS asked for during the hold (`frame_deferred`).
+pub(crate) fn frame_wanted(
+    input_hold: Option<Instant>,
+    now: Instant,
+    frame_deferred: bool,
+    dirty: bool,
+) -> bool {
+    !frame_held(input_hold, now) && (frame_deferred || dirty)
+}
+
 /// How long a window's layouts stay still before what a resize left out lays out, and how long
 /// each slice of that work may take.
 const DEFERRED_LAYOUT_IDLE: Duration = Duration::from_millis(150);
@@ -1609,6 +1657,12 @@ const GRAPHICS_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 const PRESENT_RETRY_DELAY: Duration = Duration::from_millis(16);
 /// Longest a frame waits for the JS patch answering a click or key (under a 60 Hz frame).
 const INPUT_HOLD: Duration = Duration::from_millis(10);
+/// The same once the host has said it answers every held input, with an empty patch when
+/// nothing changed (`answerHeldInput` in packages/core/src/app.ts): only a slow render runs
+/// it out, and one under two 60 Hz frames still shows with its input.
+const ANSWERED_INPUT_HOLD: Duration = Duration::from_millis(33);
+/// An empty patch arrived: the host answers held inputs (`ANSWERED_INPUT_HOLD`).
+static INPUTS_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const MEMORY_RELEASE_INTERVAL: Duration = Duration::from_millis(500);
 /// Shortest time between two accessibility tree updates that come from app updates (longer
 /// when an update costs more: `sync_accessibility`).
@@ -2018,14 +2072,18 @@ impl App {
         self.redraw();
     }
     fn redraw(&self) {
-        if frame_held(self.input_hold, Instant::now()) {
-            return;
-        }
-        if (self.tree.dirty.paint || self.tree.dirty.layout || self.tree.dirty.text)
-            && let Some(window) = &self.window
+        if frame_wanted(
+            self.input_hold,
+            Instant::now(),
+            self.frame_deferred,
+            self.tree_dirty(),
+        ) && let Some(window) = &self.window
         {
             request_frame(window);
         }
+    }
+    fn tree_dirty(&self) -> bool {
+        self.tree.dirty.paint || self.tree.dirty.layout || self.tree.dirty.text
     }
     /// Frames keep coming while `requestAnimationFrame` callbacks wait, though nothing changed:
     /// on Android at the next vsync, elsewhere one animation frame after this one started (an
@@ -3021,6 +3079,7 @@ impl App {
         self.exit_requested = true;
     }
     fn redraw_frame(&mut self, event_loop: &ActiveEventLoop) {
+        self.frame_deferred = false;
         if self.parked {
             return;
         }
@@ -3038,6 +3097,7 @@ impl App {
             return;
         }
         let frame_started = Instant::now();
+        self.input_latency.frame_started(frame_started);
         // `frame` goes out as a frame starts, as a browser runs its requestAnimationFrame
         // callbacks while a frame is drawn and presented: the app's next changes are ready for
         // the frame after it. Debug windows also get it for every frame with new content.
@@ -3076,6 +3136,7 @@ impl App {
         }
         match self.present(content_changed) {
             Ok(PresentResult::Presented) => {
+                self.input_latency.presented();
                 self.presentation_retry_at = None;
                 self.tree.record_frame_time(frame_cpu_ms);
                 #[cfg(all(target_os = "linux", feature = "vello-gpu"))]
@@ -3547,6 +3608,7 @@ impl ApplicationHandler<Command> for App {
         }
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
+        let received = Instant::now();
         self.flush_wheel();
         let command = match command {
             Command::PackedSets(bytes) => {
@@ -3589,6 +3651,10 @@ impl ApplicationHandler<Command> for App {
             self.sync_input_clock();
         }
         match command {
+            // The app's answer to a held input that changed nothing: it only ends the hold.
+            Command::Patch { nodes } if nodes.is_empty() => {
+                INPUTS_ANSWERED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Command::Patch { nodes } => {
                 let chrome_changed = nodes.iter().any(|node| {
                     node.id == self.tree.root && node.style.get("borderColor").is_some()
@@ -4369,6 +4435,10 @@ impl ApplicationHandler<Command> for App {
             }
             self.layout_hidden_window();
         }
+        if update_command {
+            let frame_coming = self.frame_deferred || self.tree_dirty();
+            self.input_latency.updated(received, frame_coming);
+        }
         self.sync_cursor();
         self.redraw();
         if update_command {
@@ -4460,6 +4530,7 @@ impl ApplicationHandler<Command> for App {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let _ = id;
+        let arrived = Instant::now();
         #[cfg(target_os = "android")]
         let Some(event) = self.android_input(event_loop, id, event) else {
             return;
@@ -4627,6 +4698,13 @@ impl ApplicationHandler<Command> for App {
                 self.sync_control_flow(event_loop);
             }
             WindowEvent::RedrawRequested => {
+                // A frame asked for before a click's release or a key (the press's) waits with
+                // the rest for the app's answer: drawn now, it would show the input without the
+                // answer and hold the answer's frame back a refresh.
+                if frame_held(self.input_hold, Instant::now()) {
+                    self.frame_deferred = true;
+                    return;
+                }
                 self.memory_dirty.set(true);
                 self.redraw_frame(event_loop);
                 return;
@@ -4921,7 +4999,20 @@ impl ApplicationHandler<Command> for App {
             events = dom_events;
         }
         if holds_for_js && !events.is_empty() && !self.parked {
-            self.input_hold = Some(Instant::now() + INPUT_HOLD);
+            self.input_hold = input_hold_after(
+                self.input_hold,
+                Instant::now(),
+                INPUTS_ANSWERED.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            self.input_latency.arrived(arrived);
+            // The app answers after the last of them, with an update or an empty patch when
+            // nothing changes, so the hold ends then instead of at its deadline.
+            if let Some(serde_json::Value::Object(last)) = events.last_mut() {
+                last.insert("held".into(), serde_json::Value::Bool(true));
+                // When the input came, on the wall clock JS reads too (`Date.now`): JS waits for
+                // a handler's promise only within the hold's first part, counted from then.
+                last.insert("heldAt".into(), json!(wall_clock_ms(arrived)));
+            }
         }
         self.emit(events);
         if accessibility_changed {

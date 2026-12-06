@@ -886,27 +886,16 @@ fn visual_value<'a>(node: &'a Node, key: &str, state: VisualState) -> &'a Value 
 }
 
 /// Whether the node's style sets `key` directly or in any of its state styles.
-fn style_sets_anywhere(node: &Node, key: &str) -> bool {
-    const STATES: [&str; 7] = [
-        "hover",
-        "focus",
-        "focusVisible",
-        "active",
-        "disabled",
-        "groupHover",
-        "focusWithin",
-    ];
-    // The state keys' filter bits, worked out once: most styles have no state style at all.
-    static STATE_BITS: std::sync::OnceLock<[u128; 7]> = std::sync::OnceLock::new();
-    let bits = STATE_BITS.get_or_init(|| STATES.map(crate::protocol::style_key_bits));
-    node.style.get(key).is_some()
-        || STATES.iter().zip(bits).any(|(state, bits)| {
-            node.style.may_hold(*bits)
-                && node
-                    .style
-                    .get(state)
-                    .is_some_and(|style| style.get(key).is_some())
-        })
+fn style_sets_anywhere(node: &Node, key: crate::protocol::StyleKey) -> bool {
+    // By interned keys (their filter bits worked out once): most styles have no state style.
+    node.style.get_key(key).is_some()
+        || crate::protocol::schema::STATE_STYLE_KEYS
+            .iter()
+            .any(|state| {
+                node.style
+                    .get_key(*state)
+                    .is_some_and(|style| style.get(key.name()).is_some())
+            })
 }
 
 fn visual_string<'a>(node: &'a Node, key: &str, fallback: &'a str, state: VisualState) -> &'a str {
@@ -1293,6 +1282,17 @@ fn measure_leaf(
     style: &Style,
 ) -> taffy::tree::LayoutOutput {
     let context = context.map(|key| *key);
+    // A new text left unshaped (`Tree::prepare_dirty_texts`) is shaped once a layout reaches it.
+    if let Some(id) = context
+        && !text.unshaped.is_empty()
+        && text.unshaped.contains(&id)
+    {
+        #[cfg(test)]
+        {
+            text.shaped_when_measured += 1;
+        }
+        text.prepare(&nodes[id].node);
+    }
     let mut output = taffy::compute_leaf_layout(
         inputs,
         style,
@@ -1660,14 +1660,18 @@ pub struct Tree {
     dirty_entries: HashSet<NodeKey>,
     /// Entries removed since the last frame, with their layout nodes (detached): freeing a
     /// list's worth of them would hold up the update that removed them.
-    retired_entries: Vec<Entry>,
+    retired_entries: Vec<Box<Entry>>,
     /// Removed texts whose text engine state is still to drop, with their kind.
     text_forget: HashMap<NodeKey, NodeKind>,
     /// Subtrees the last whole layout left as they were (`defer_offscreen_subtrees`), and when.
     pub(crate) deferred_subtrees: Vec<NodeKey>,
     pub(crate) deferred_subtrees_at: Option<std::time::Instant>,
-    /// Since when whole layouts have left subtrees out without a break (`MAX_DEFERRAL`).
+    /// Since when the whole layouts of a resize have left subtrees out without a break
+    /// (`MAX_DEFERRAL`).
     deferring_since: Option<std::time::Instant>,
+    /// While a whole layout builds: the new subtrees it builds under nodes laid out before
+    /// (`defer_new_subtrees`).
+    created_subtrees: Option<Vec<NodeKey>>,
     window_chrome_suppressed: bool,
     /// The window is full screen: `TitleBar` nodes take no room, as the system caption does not.
     window_fullscreen: bool,
@@ -1756,7 +1760,7 @@ pub struct Tree {
 /// Period in milliseconds of a node's continuous `spin` rotation, if it has one.
 fn spin_period(node: &Node) -> Option<f64> {
     node.style
-        .get("spin")
+        .get_key(crate::protocol::StyleKey::Spin)
         .and_then(Value::as_f64)
         .filter(|period| period.is_finite() && *period > 0.0)
 }
@@ -1769,6 +1773,53 @@ pub(crate) fn update_capacity(entries: usize, nodes: impl FnOnce() -> usize) -> 
 
 fn node_count(node: &Node) -> usize {
     1 + node.children.iter().map(node_count).sum::<usize>()
+}
+
+/// The nodes a mutation batch creates (`Tree::mutate`): each id, and whether it came inside
+/// another created node; the roots; and the height of each root's subtree that has children.
+#[derive(Default)]
+struct CreatedNodes<'a> {
+    nodes: HashMap<&'a str, bool>,
+    roots: Vec<&'a str>,
+    heights: HashMap<&'a str, usize>,
+}
+
+impl<'a> CreatedNodes<'a> {
+    fn contains(&self, id: &str) -> bool {
+        self.nodes.contains_key(id)
+    }
+
+    /// Created inside another created node, which places it.
+    fn nested(&self, id: &str) -> bool {
+        self.nodes.get(id).is_some_and(|nested| *nested)
+    }
+
+    /// Takes a created node and the children it carries, whose ids must all be new.
+    fn add(&mut self, node: &'a Node, entries: &Entries) -> Result<(), String> {
+        self.roots.push(&node.id);
+        let height = self.add_subtree(node, false, entries)?;
+        if height > 0 {
+            self.heights.insert(&node.id, height);
+        }
+        Ok(())
+    }
+
+    /// The levels below `node`.
+    fn add_subtree(
+        &mut self,
+        node: &'a Node,
+        nested: bool,
+        entries: &Entries,
+    ) -> Result<usize, String> {
+        if entries.contains_key(node.id.as_str()) || self.nodes.insert(&node.id, nested).is_some() {
+            return Err(format!("Create references an existing node: {}", node.id));
+        }
+        let mut height = 0;
+        for child in &node.children {
+            height = height.max(1 + self.add_subtree(child, true, entries)?);
+        }
+        Ok(height)
+    }
 }
 
 /// A text node with an inline run that takes clicks (`<a>`, a `<span onClick>`).
@@ -1826,23 +1877,16 @@ impl NodeFlags {
     const DISMISS: u16 = 1 << 11;
 
     fn of(node: &Node) -> Self {
+        use crate::protocol::StyleKey;
+        use crate::protocol::schema::STATE_STYLE_KEYS;
         let spinning = spin_period(node).is_some();
-        let transformed = node.style.get("transform").is_some()
-            || node.style.get("transformMatrix").is_some()
+        // By interned key (its filter bits worked out once): every created node asks.
+        let transformed = node.style.get_key(StyleKey::Transform).is_some()
+            || node.style.get_key(StyleKey::TransformMatrix).is_some()
             || spinning
-            || [
-                "hover",
-                "active",
-                "focus",
-                "focusVisible",
-                "disabled",
-                "groupHover",
-                "focusWithin",
-            ]
-            .iter()
-            .any(|state| {
+            || STATE_STYLE_KEYS.iter().any(|state| {
                 node.style
-                    .get(state)
+                    .get_key(*state)
                     .is_some_and(|style| style.get("transform").is_some())
             });
         let bits = [
@@ -1851,7 +1895,7 @@ impl NodeFlags {
             (has_clickable_run(node), Self::RUN),
             (is_link(node), Self::LINK),
             (
-                style_sets_anywhere(node, "textDecoration"),
+                style_sets_anywhere(node, StyleKey::TextDecoration),
                 Self::DECORATION,
             ),
             (pins_layout(node), Self::PIN),
@@ -1865,7 +1909,13 @@ impl NodeFlags {
         .into_iter()
         .filter(|(on, _)| *on)
         .fold(0, |bits, (_, bit)| bits | bit);
-        let z_index = node.number("zIndex", 0.0);
+        let z_index = node
+            .style
+            .get_key(StyleKey::ZIndex)
+            .and_then(Value::as_f64)
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
         Self {
             bits,
             z_index: if z_index == 0.0 { 0 } else { z_index.to_bits() },
@@ -2270,6 +2320,7 @@ impl Tree {
             deferred_subtrees: Vec::new(),
             deferred_subtrees_at: None,
             deferring_since: None,
+            created_subtrees: None,
             window_chrome_suppressed: false,
             window_fullscreen: false,
             viewport: (0.0, 0.0, 0.0, 0.0),
@@ -2768,21 +2819,23 @@ impl Tree {
             .iter()
             .map(|child| self.key_for(old, &child.id))
             .collect();
-        let previous = old.remove(node.id.as_str());
-        self.reconcile_node(node, key, child_keys.clone(), previous);
+        let previous = old.remove(node.id.as_str()).map(|entry| *entry);
+        self.reconcile_node(node, key, child_keys.clone(), previous, false);
         self.entries[key].parent = parent;
         for (child, child_key) in children.into_iter().zip(child_keys) {
             self.insert(child, child_key, old, Some(key));
         }
     }
     /// Takes `node` into the tree under handle `key` in place of `previous` (its entry,
-    /// removed, under the same handle), with these children.
+    /// removed, under the same handle), with these children. `listed`: the entries list its
+    /// id already (`Entries::take`); otherwise no entry has it.
     fn reconcile_node(
         &mut self,
         mut node: Node,
         key: NodeKey,
         child_ids: Vec<NodeKey>,
         previous: Option<Entry>,
+        listed: bool,
     ) {
         node.key = key;
         // The text engine finds a node's state by the kind it was kept for (`TextEngine::forget`):
@@ -3039,10 +3092,9 @@ impl Tree {
                     }
                 }
             }
-        } else {
+        } else if !self.svgs.is_empty() {
             self.svgs.remove(&node.id);
         }
-        let id = node.id.clone();
         let virtual_anchor = if node.extra().virtual_list.is_some() {
             previous
                 .as_ref()
@@ -3099,9 +3151,11 @@ impl Tree {
             self.state_candidates.push(node.id.clone());
         }
         if motions.is_empty() {
-            self.animating.remove(&id);
+            if !self.animating.is_empty() {
+                self.animating.remove(&node.id);
+            }
         } else {
-            self.animating.insert(id.clone());
+            self.animating.insert(node.id.clone());
         }
         if layout_dirty
             || structure_dirty
@@ -3114,13 +3168,13 @@ impl Tree {
         }
         let flags = NodeFlags::of(&node);
         self.reindex(
-            &id,
+            &node.id,
             previous
                 .as_ref()
                 .map_or_else(NodeFlags::default, |entry| entry.flags),
             flags,
         );
-        self.entries.insert(Entry {
+        let entry = Entry {
             node: SharedNode::new(node),
             children: child_ids,
             parent: previous.as_ref().and_then(|e| e.parent),
@@ -3145,7 +3199,12 @@ impl Tree {
             virtual_scroll_generation,
             motions,
             last_state,
-        });
+        };
+        if listed {
+            self.entries.insert(entry);
+        } else {
+            self.entries.insert_new(entry);
+        }
     }
     pub fn patch(&mut self, nodes: Vec<Node>) -> Result<(), String> {
         let previous_modal = self.active_modal().map(str::to_string);
@@ -3168,7 +3227,7 @@ impl Tree {
             let previous = self.entries.take(&node.id).unwrap();
             let children = previous.children.clone();
             let key = previous.node.key;
-            self.reconcile_node(node, key, children, Some(previous));
+            self.reconcile_node(node, key, children, Some(previous), true);
         }
         self.prune_images();
         self.prune_svgs();
@@ -3358,97 +3417,116 @@ impl Tree {
         // Validate the resulting hierarchy before touching retained state, so the whole batch
         // is atomic. The tree before it is a valid one: only what the batch changes is checked
         // (the lists it sets, the nodes it moves, creates or removes), never the whole tree.
-        let mut creates = Vec::new();
-        let mut patches = Vec::new();
+        // Kept boxed until applied: a node is most of a kilobyte to move.
+        let mut creates: Vec<Box<Node>> = Vec::new();
+        let mut patches: Vec<Box<Node>> = Vec::new();
         let mut child_updates = HashMap::<String, Vec<String>>::default();
-        let mut removes = HashSet::<String>::default();
-        let mut created = HashSet::<String>::default();
-        let mut patched = HashSet::<String>::default();
-        let exists = |id: &str, created: &HashSet<String>| {
-            self.entries.contains_key(id) || created.contains(id)
-        };
-
+        let mut removes: Vec<String> = Vec::new();
         for mutation in mutations {
             match mutation {
-                // Kept boxed until applied: a node is most of a kilobyte to move.
-                TreeMutation::Create { node } => {
-                    if self.entries.contains_key(&node.id) || !created.insert(node.id.clone()) {
-                        return Err(format!("Create references an existing node: {}", node.id));
-                    }
-                    creates.push(node);
-                }
-                TreeMutation::Patch { node } => {
-                    if created.contains(&node.id) {
-                        return Err(format!(
-                            "Created node must carry its final properties: {}",
-                            node.id
-                        ));
-                    }
-                    let Some(kind) = self.entries.get(&node.id).map(|entry| &entry.node.kind)
-                    else {
-                        return Err(format!("Patch references a missing node: {}", node.id));
-                    };
-                    if kind != &node.kind {
-                        return Err(format!("Patch changes node kind: {}", node.id));
-                    }
-                    if !patched.insert(node.id.clone()) {
-                        return Err(format!("Duplicate property patch: {}", node.id));
-                    }
-                    patches.push(node);
-                }
+                TreeMutation::Create { node } => creates.push(node),
+                TreeMutation::Patch { node } => patches.push(node),
                 TreeMutation::Children { id, children } => {
-                    if !exists(&id, &created) {
-                        return Err(format!("Children mutation references a missing node: {id}"));
-                    }
-                    if child_updates.insert(id.clone(), children).is_some() {
+                    if child_updates.contains_key(&id) {
                         return Err(format!("Duplicate children mutation: {id}"));
                     }
+                    child_updates.insert(id, children);
                 }
-                TreeMutation::Remove { id } => {
-                    if id == self.root {
-                        return Err("Structural mutations cannot remove the root Window".into());
-                    }
-                    if created.contains(&id) {
-                        return Err(format!(
-                            "Mutation batch cannot create and remove the same node: {id}"
-                        ));
-                    }
-                    if !self.entries.contains_key(&id) || !removes.insert(id.clone()) {
+                TreeMutation::Remove { id } => removes.push(id),
+            }
+        }
+        let created_count: usize = creates.iter().map(|node| node_count(node)).sum();
+        let (remove_keys, removed_roots, parents) = {
+            let mut created = CreatedNodes::default();
+            created.nodes.reserve(created_count);
+            for node in &creates {
+                created.add(node, &self.entries)?;
+            }
+            let mut patched = HashSet::<&str>::default();
+            for node in &patches {
+                if created.contains(&node.id) {
+                    return Err(format!(
+                        "Created node must carry its final properties: {}",
+                        node.id
+                    ));
+                }
+                let Some(kind) = self.entries.get(&node.id).map(|entry| &entry.node.kind) else {
+                    return Err(format!("Patch references a missing node: {}", node.id));
+                };
+                if kind != &node.kind {
+                    return Err(format!("Patch changes node kind: {}", node.id));
+                }
+                if !patched.insert(&node.id) {
+                    return Err(format!("Duplicate property patch: {}", node.id));
+                }
+            }
+            for id in child_updates.keys() {
+                if !self.entries.contains_key(id) && !created.contains(id) {
+                    return Err(format!("Children mutation references a missing node: {id}"));
+                }
+                // Its children came with it: one list per node.
+                if created.nested(id) || created.heights.contains_key(id.as_str()) {
+                    return Err(format!("Duplicate children mutation: {id}"));
+                }
+            }
+            // The removed nodes by handle: the checks and the layout lists below walk them
+            // without their ids.
+            let mut remove_keys = HashSet::<NodeKey>::default();
+            let mut removed_roots = Vec::with_capacity(removes.len());
+            for id in &removes {
+                if id == &self.root {
+                    return Err("Structural mutations cannot remove the root Window".into());
+                }
+                if created.contains(id) {
+                    return Err(format!(
+                        "Mutation batch cannot create and remove the same node: {id}"
+                    ));
+                }
+                match self.entries.key(id) {
+                    Some(key) if remove_keys.insert(key) => removed_roots.push(key),
+                    _ => {
                         return Err(format!(
                             "Remove references a missing or duplicate node: {id}"
                         ));
                     }
                 }
             }
-        }
-
-        for id in &removes {
-            if patched.contains(id) || child_updates.contains_key(id) {
-                return Err(format!("Removed node also has another mutation: {id}"));
+            self.remove_subtrees(&mut remove_keys, &child_updates);
+            for id in child_updates
+                .keys()
+                .chain(patches.iter().map(|node| &node.id))
+            {
+                if self
+                    .entries
+                    .key(id)
+                    .is_some_and(|key| remove_keys.contains(&key))
+                {
+                    return Err(format!("Removed node also has another mutation: {id}"));
+                }
             }
-        }
-        if self
-            .entries
-            .get(&self.root)
-            .map(|entry| entry.node.kind.as_str())
-            != Some("window")
-        {
-            return Err("Structural mutation batch must preserve the root Window".into());
-        }
-        // The removed nodes by handle: the checks and the layout lists below walk them without
-        // their ids.
-        let remove_keys: HashSet<NodeKey> = removes
-            .iter()
-            .filter_map(|id| self.entries.key(id))
-            .collect();
-        let parents = self.validate_structure(&child_updates, &created, &removes, &remove_keys)?;
+            if self
+                .entries
+                .get(&self.root)
+                .map(|entry| entry.node.kind.as_str())
+                != Some("window")
+            {
+                return Err("Structural mutation batch must preserve the root Window".into());
+            }
+            let parents =
+                self.validate_structure(&child_updates, &created, &remove_keys, &removed_roots)?;
+            (remove_keys, removed_roots, parents)
+        };
 
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
 
+        // Removed first: what the batch creates goes into tables the removed nodes left (no
+        // created id is a removed one, and `allocate_key` skips the handles waiting to be freed).
+        self.remove_entries(&remove_keys, &removed_roots)?;
+        self.entries.reserve(created_count);
         for node in creates {
             let key = self.allocate_key(None);
-            self.reconcile_node(*node, key, Vec::new(), None);
+            self.create_subtree(*node, key);
         }
         for node in patches {
             let previous = self
@@ -3457,9 +3535,9 @@ impl Tree {
                 .expect("validated patch target exists");
             let children = previous.children.clone();
             let key = previous.node.key;
-            self.reconcile_node(*node, key, children, Some(previous));
+            self.reconcile_node(*node, key, children, Some(previous), true);
         }
-        let structure_changed = !removes.is_empty() || !parents.is_empty();
+        let structure_changed = !remove_keys.is_empty() || !parents.is_empty();
         for (id, parent) in parents {
             let parent = self.entries.key(parent);
             if let Some(entry) = self.entries.get_mut(id)
@@ -3485,56 +3563,6 @@ impl Tree {
                 self.mark_paint_changed(key);
             }
         }
-        // Bounded, should no frame come to free them (a hidden window).
-        if self.retired_entries.len() + removes.len() > 50_000 {
-            self.release_retired_entries();
-        }
-        // The layout lists that lose nodes are emptied first (their new lists are set at the
-        // next layout): removing each node from a long list one by one searched the list.
-        let mut emptied = HashSet::<NodeKey>::default();
-        for &key in &remove_keys {
-            if let Some(parent) = self.entries[key].parent
-                && !remove_keys.contains(&parent)
-                && emptied.insert(parent)
-                && let Some(layout_id) = self.entries[parent].layout_id
-            {
-                self.layout
-                    .set_children(layout_id, &[])
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        for id in removes {
-            if let Some(removed) = self.entries.remove(&id) {
-                self.reindex(&id, removed.flags, NodeFlags::default());
-                // Only texts (and diffs) hold anything in the text engine; forgotten after the
-                // frame too (`release_retired_text`).
-                if removed.node.is_text() || removed.node.kind == "diff" {
-                    self.text_forget.insert(removed.node.key, removed.node.kind);
-                }
-                // A window laying nothing out (parked, minimized) would keep it until it does.
-                self.dirty_entries.remove(&removed.node.key);
-                // Out of every list now: freed after the frame (`release_retired_text`).
-                self.retired_entries.push(removed);
-            }
-            // Most of these are empty; a removal from one hashes the id all the same.
-            if !self.animating.is_empty() {
-                self.animating.remove(&id);
-            }
-            if !self.svgs.is_empty() {
-                self.svgs.remove(&id);
-            }
-            if !self.rich_pending.is_empty() {
-                self.forget_rich(&id);
-            }
-            self.highlight_dirty = true;
-        }
-        // What the last layout left for after the frame (`finish_deferred_layout`) lays out
-        // only what is still in the tree.
-        if !remove_keys.is_empty() {
-            self.deferred_boundaries
-                .retain(|key| !remove_keys.contains(key));
-            self.deferred_texts.retain(|key| !remove_keys.contains(key));
-        }
         if structure_changed {
             self.order = std::cell::OnceCell::new();
         }
@@ -3558,26 +3586,32 @@ impl Tree {
     fn validate_structure<'a>(
         &self,
         child_updates: &'a HashMap<String, Vec<String>>,
-        created: &HashSet<String>,
-        removes: &HashSet<String>,
+        created: &CreatedNodes<'_>,
         remove_keys: &HashSet<NodeKey>,
+        removed_roots: &[NodeKey],
     ) -> Result<HashMap<&'a str, &'a str>, String> {
         let alive = |id: &str| {
-            created.contains(id) || (self.entries.contains_key(id) && !removes.contains(id))
+            created.contains(id)
+                || self
+                    .entries
+                    .key(id)
+                    .is_some_and(|key| !remove_keys.contains(&key))
         };
         let mut parents = HashMap::<&'a str, &'a str>::default();
+        // Each list holds an id once (`validate_mutations`).
         for (parent, children) in child_updates {
-            let mut siblings: HashSet<&str> =
-                HashSet::with_capacity_and_hasher(children.len(), Default::default());
             for child in children {
-                if !siblings.insert(child) {
-                    return Err(format!("Duplicate child {child} under {parent}"));
-                }
                 if child == &self.root {
                     return Err("Root Window cannot become a child".into());
                 }
                 if !alive(child) {
                     return Err(format!("Dangling child {child} under {parent}"));
+                }
+                // A node created inside another has its place there.
+                if created.nested(child) {
+                    return Err(format!(
+                        "Node {child} cannot have two parents: the node it was created in and {parent}"
+                    ));
                 }
                 if let Some(previous) = parents.insert(child.as_str(), parent.as_str()) {
                     return Err(format!(
@@ -3610,7 +3644,8 @@ impl Tree {
                 ));
             }
         }
-        for &key in remove_keys {
+        // A node removed with its parent (`remove_subtrees`) leaves no list behind.
+        for &key in removed_roots {
             if let Some(current) = self.entries[key].parent
                 && list_kept(current)
             {
@@ -3621,8 +3656,9 @@ impl Tree {
                 ));
             }
         }
-        // Nodes whose list was set or removed without them, and new nodes, need a new place.
-        for &key in updated.iter().chain(remove_keys) {
+        // Nodes whose list was set without them, and new nodes, need a new place. (A removed
+        // node's children are removed too, but for those a list moves: `remove_subtrees`.)
+        for &key in &updated {
             for &child in &self.entries[key].children {
                 if !remove_keys.contains(&child) && !parents.contains_key(self.entries.id(child)) {
                     return Err(format!(
@@ -3632,8 +3668,8 @@ impl Tree {
                 }
             }
         }
-        for id in created {
-            if !parents.contains_key(id.as_str()) {
+        for &id in &created.roots {
+            if !parents.contains_key(id) {
                 return Err(format!("Structural mutation leaves node detached: {id}"));
             }
         }
@@ -3693,12 +3729,128 @@ impl Tree {
                                     .child_ids(entry)
                                     .map(|child| (child, depth + 1)),
                             );
+                        } else if let Some(height) = created.heights.get(node)
+                            && depth + height > 128
+                        {
+                            return Err("UI tree exceeds depth limit".into());
                         }
                     }
                 }
             }
         }
         Ok(parents)
+    }
+
+    /// Takes a validated batch's removed nodes (`remove_keys`, the subtrees of `roots`) out of
+    /// the tree, to be freed after the frame (`release_retired_entries`).
+    fn remove_entries(
+        &mut self,
+        remove_keys: &HashSet<NodeKey>,
+        roots: &[NodeKey],
+    ) -> Result<(), String> {
+        if remove_keys.is_empty() {
+            return Ok(());
+        }
+        // Bounded, should no frame come to free them (a hidden window).
+        if self.retired_entries.len() + remove_keys.len() > 50_000 {
+            self.release_retired_entries();
+        }
+        // The layout lists that lose nodes are emptied first (their new lists are set at the
+        // next layout): removing each node from a long list one by one searched the list.
+        // Only a root's parent stays in the tree.
+        let mut emptied = HashSet::<NodeKey>::default();
+        for &key in roots {
+            if let Some(parent) = self.entries[key].parent
+                && !remove_keys.contains(&parent)
+                && emptied.insert(parent)
+                && let Some(layout_id) = self.entries[parent].layout_id
+            {
+                self.layout
+                    .set_children(layout_id, &[])
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        let removed = self.entries.remove_all(remove_keys);
+        self.retired_entries.reserve(removed.len());
+        for removed in removed {
+            let key = removed.node.key;
+            let id = removed.node.id.as_str();
+            self.reindex(id, removed.flags, NodeFlags::default());
+            // Only texts (and diffs) hold anything in the text engine; forgotten after the
+            // frame too (`release_retired_text`).
+            if removed.node.is_text() || removed.node.kind == "diff" {
+                self.text_forget.insert(key, removed.node.kind);
+                // Not left for the layouts until then to look over (`shape_unshaped`).
+                if !self.text.unshaped.is_empty() {
+                    self.text.unshaped.remove(&key);
+                }
+            }
+            // A window laying nothing out (parked, minimized) would keep it until it does.
+            if !self.dirty_entries.is_empty() {
+                self.dirty_entries.remove(&key);
+            }
+            // Most of these are empty; a removal from one hashes the id all the same.
+            if !self.animating.is_empty() {
+                self.animating.remove(id);
+            }
+            if !self.svgs.is_empty() {
+                self.svgs.remove(id);
+            }
+            if !self.rich_pending.is_empty() {
+                self.forget_rich(id);
+            }
+            // Out of every list now: freed after the frame (`release_retired_text`).
+            self.retired_entries.push(removed);
+        }
+        // What the last layout left for after the frame (`finish_deferred_layout`) or out
+        // (`defer_offscreen_subtrees`) lays out only what is still in the tree.
+        self.highlight_dirty = true;
+        self.deferred_boundaries
+            .retain(|key| !remove_keys.contains(key));
+        self.deferred_texts.retain(|key| !remove_keys.contains(key));
+        self.deferred_subtrees
+            .retain(|key| !remove_keys.contains(key));
+        Ok(())
+    }
+
+    /// Takes into `remove_keys` the subtrees of the nodes it holds: a removed node goes with
+    /// all it holds, but for the nodes a list of the batch (`child_updates`) moves elsewhere.
+    /// Listing every removed node, as a flat batch does, removes the same.
+    fn remove_subtrees(
+        &self,
+        remove_keys: &mut HashSet<NodeKey>,
+        child_updates: &HashMap<String, Vec<String>>,
+    ) {
+        if remove_keys.is_empty() {
+            return;
+        }
+        // By handle: a node created by the batch is in no removed node's list.
+        let listed: HashSet<NodeKey> = child_updates
+            .values()
+            .flatten()
+            .filter_map(|id| self.entries.key(id))
+            .collect();
+        let mut stack: Vec<NodeKey> = remove_keys.iter().copied().collect();
+        while let Some(key) = stack.pop() {
+            for &child in &self.entries[key].children {
+                if remove_keys.contains(&child) || (!listed.is_empty() && listed.contains(&child)) {
+                    continue;
+                }
+                remove_keys.insert(child);
+                stack.push(child);
+            }
+        }
+    }
+
+    /// Builds a created node and the children it carries, as `insert` builds a document.
+    fn create_subtree(&mut self, mut node: Node, key: NodeKey) {
+        let children = std::mem::take(&mut node.children);
+        let child_keys: Vec<NodeKey> = children.iter().map(|_| self.allocate_key(None)).collect();
+        self.reconcile_node(node, key, child_keys.clone(), None, false);
+        for (child, child_key) in children.into_iter().zip(child_keys) {
+            self.create_subtree(child, child_key);
+            self.entries[child_key].parent = Some(key);
+        }
     }
 
     /// Whether the active modal changed, and the node to give focus back to.
@@ -4217,6 +4369,7 @@ impl Tree {
         self.land_rich();
         // What the last frame left offscreen goes first: this layout starts from a whole tree.
         self.finish_deferred_layout()?;
+        self.finish_highlighted_subtrees()?;
         // Outside the frame loop (an inspection, a hidden window) every box is laid out.
         if !self.defer_offscreen {
             self.finish_deferred_subtrees(std::time::Duration::MAX)?;
@@ -4298,6 +4451,10 @@ impl Tree {
             }
             return Ok(());
         }
+        // The idle work on what is left out waits until updates stop coming.
+        if !self.deferred_subtrees.is_empty() {
+            self.deferred_subtrees_at = Some(std::time::Instant::now());
+        }
         if !self.dirty.full
             && !self.dirty.text
             && self.laid_out_size == Some((width, height))
@@ -4318,14 +4475,7 @@ impl Tree {
             self.defer_offscreen_texts(width, height);
         }
         self.mark_dirty_paths();
-        let (text, entries, deferred) = (&mut self.text, &self.entries, &self.deferred_texts);
-        text.prepare_dirty(
-            self.dirty_entries
-                .iter()
-                .filter_map(|key| entries.get(key))
-                .filter(|entry| entry.measure_dirty && !deferred.contains(&entry.node.key))
-                .map(|entry| &*entry.node),
-        );
+        self.prepare_dirty_texts();
         if !self.dirty.full && self.laid_out_size == Some((width, height)) {
             self.settle_same_size_texts();
         }
@@ -4342,14 +4492,27 @@ impl Tree {
         }
         // The whole tree lays out: the texts left for after the frame are part of it.
         self.prepare_deferred_texts();
-        let relayout = self.laid_out_size.is_some();
-        self.laid_out_size = None;
+        let laid_out = self.laid_out_size.take();
+        let relayout = laid_out.is_some();
+        // What was left out stays out where it still may (`defer_new_subtrees`), as new
+        // subtrees do, even where its parent changed: a keystroke's update does not lay out a
+        // mount's every row.
+        let left_out = self.deferred_subtrees.clone();
         self.undefer_subtrees();
-        if self.defer_offscreen && relayout {
-            self.defer_offscreen_subtrees(width, height);
+        if self.defer_offscreen
+            && relayout
+            && self.defer_offscreen_subtrees(width, height, laid_out != Some((width, height)))
+        {
+            self.created_subtrees = Some(left_out);
         }
         let root_key = self.root_key();
-        let root = self.build_layout(root_key, Some((width, height)))?;
+        let root = self.build_layout(root_key, Some((width, height)));
+        let created = self.created_subtrees.take();
+        let root = root?;
+        if let Some(created) = created {
+            self.defer_new_subtrees(created);
+        }
+        self.shape_unshaped(false);
         // Every change was marked (`dirty_entries`): none is left out of the build.
         #[cfg(test)]
         assert!(
@@ -4450,6 +4613,10 @@ impl Tree {
                     || entry.layout_id.is_none()
             })
         });
+        // A mount's worth of room is not kept for the small updates that follow.
+        if self.dirty_entries.is_empty() && self.dirty_entries.capacity() > 1024 {
+            self.dirty_entries = HashSet::default();
+        }
     }
 
     /// The unrounded window position `positions` laid `id` out at (the viewport origin for none).
@@ -4543,11 +4710,20 @@ impl Tree {
             return Ok(layout_id);
         }
         entry.subtree_dirty = false;
+        let built_before = entry.layout_id.is_some();
         // Lent out while the subtree builds: nothing there reads an ancestor's children.
         let child_ids = std::mem::take(&mut entry.children);
         let children = child_ids
             .iter()
-            .map(|&child| self.build_layout(child, None))
+            .map(|&child| {
+                if built_before
+                    && let Some(created) = self.created_subtrees.as_mut()
+                    && self.entries[child].layout_id.is_none()
+                {
+                    created.push(child);
+                }
+                self.build_layout(child, None)
+            })
             .collect::<Result<Vec<_>, _>>();
         let entry = &mut self.entries[id];
         entry.children = child_ids;
@@ -5360,7 +5536,7 @@ impl Tree {
                 break;
             };
             // Most boxes set no decoration in any state: skip working out their state.
-            if !style_sets_anywhere(&entry.node, "textDecoration") {
+            if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::TextDecoration) {
                 current = self.entries.parent_of(entry);
                 continue;
             }
@@ -5380,7 +5556,7 @@ impl Tree {
             let Some(entry) = self.entries.get(current_id) else {
                 break;
             };
-            if !style_sets_anywhere(&entry.node, "textDecoration") {
+            if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::TextDecoration) {
                 current = self.entries.parent_of(entry);
                 continue;
             }
@@ -5841,7 +6017,7 @@ impl Tree {
         if masked
             || !entry.motions.is_empty()
             || node.string("display", "flex") == "none"
-            || style_sets_anywhere(node, "transform")
+            || style_sets_anywhere(node, crate::protocol::StyleKey::Transform)
             || node.style.get("transformMatrix").is_some()
             || node.style.get("filter").is_some()
         {
@@ -8776,7 +8952,29 @@ impl Tree {
         if variable_list {
             self.refresh_virtual_anchor(id);
         }
+        self.finish_scrolled_in_subtrees();
         events
+    }
+
+    /// After a scroll, before a pointer hit-tests what it brought near: the subtrees left out
+    /// there lay out now. The rest wait until scrolling stops (`deferred_subtrees_at`).
+    fn finish_scrolled_in_subtrees(&mut self) {
+        if self.deferred_subtrees.is_empty() {
+            return;
+        }
+        self.deferred_subtrees_at = Some(std::time::Instant::now());
+        let Some((width, height)) = self.laid_out_size else {
+            return;
+        };
+        match self.finish_near_deferred_subtrees(width, height) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.undefer_subtrees();
+                self.dirty.full = true;
+                self.dirty.layout = true;
+            }
+            Err(message) => self.warnings.push(message),
+        }
     }
 
     fn ime_display(&self, id: &str) -> Option<ImeDisplay> {
@@ -9887,7 +10085,12 @@ impl Tree {
         entry.measure_dirty = true;
         self.dirty_entries.insert(self.key_of(&id));
         self.text.layouts.remove(&self.key_of(&id));
-        self.dirty = Dirty::all();
+        // As a value the app sets (`reconcile_node`): the field lays out again, and what holds it
+        // only where its box can change (`compute_within_boundaries`).
+        self.dirty.layout = true;
+        self.dirty.text = true;
+        self.dirty.paint = true;
+        self.dirty.full_paint = true;
         self.touch_caret();
         vec![json!({"type":"change", "id": id, "value": value})]
     }

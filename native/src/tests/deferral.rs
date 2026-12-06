@@ -549,6 +549,113 @@ fn focusing_into_a_far_row_lays_it_out_before_revealing_it() {
     assert_eq!(fill(&tree, 150), 570.0, "its box is the laid out one");
 }
 
+/// A clipping column of `count` rows under a bar; each row is a fixed one (`fixed`) or sized
+/// by a text, and row 150 holds a long text.
+fn mounted_rows(count: usize, fixed: bool) -> Node {
+    let rows: Vec<Node> = (0..count)
+        .map(|index| {
+            let label = if index == 150 {
+                "word ".repeat(200)
+            } else {
+                format!("Row {index}")
+            };
+            let style = if fixed {
+                json!({"width":"100%","height":40,"shrink":0})
+            } else {
+                json!({"direction":"row","shrink":0})
+            };
+            node(
+                &format!("row-{index}"),
+                "row",
+                style,
+                vec![
+                    node(
+                        &format!("left-{index}"),
+                        "view",
+                        json!({"width":30,"height":10}),
+                        vec![],
+                    ),
+                    text(
+                        &format!("t{index}"),
+                        json!({"flex":1,"fontSize":14}),
+                        &label,
+                    ),
+                ],
+            )
+        })
+        .collect();
+    let list = node(
+        "list",
+        "scroll",
+        json!({"flex":1,"minHeight":0}),
+        vec![node(
+            "rows",
+            "column",
+            json!({"direction":"column","overflow":"hidden","shrink":0}),
+            rows,
+        )],
+    );
+    root(vec![list])
+}
+
+fn mounted_after_a_layout(fixed: bool) -> Tree {
+    let mut tree = Tree::new(mounted_rows(0, fixed));
+    frame(&mut tree, 600.0);
+    tree.update(mounted_rows(200, fixed));
+    frame(&mut tree, 600.0);
+    tree
+}
+
+fn assert_laid_out_as_a_whole(tree: &Tree, whole: &Tree, ids: impl Iterator<Item = String>) {
+    for id in ids {
+        assert_eq!(tree.entries[&id].rect, whole.entries[&id].rect, "{id}");
+    }
+}
+
+#[test]
+fn rows_mounted_at_once_lay_out_near_the_window_and_the_rest_comes_out_as_a_whole_layout() {
+    for fixed in [true, false] {
+        let mut tree = mounted_after_a_layout(fixed);
+        // A row sized by its content would be measured again by every whole layout while left out.
+        assert_eq!(
+            tree.deferred_subtrees.contains(&tree.key_of("row-150")),
+            fixed
+        );
+        assert!(!tree.deferred_subtrees.contains(&tree.key_of("row-0")));
+        let mut whole = Tree::new(mounted_rows(200, fixed));
+        whole.compute(600.0, 300.0).unwrap();
+        // What shows, every row's box and the scroll extent are a whole layout's already.
+        assert_laid_out_as_a_whole(
+            &tree,
+            &whole,
+            (0..10).flat_map(|i| [format!("left-{i}"), format!("t{i}")]),
+        );
+        assert_laid_out_as_a_whole(&tree, &whole, (0..200).map(|i| format!("row-{i}")));
+        assert_eq!(
+            tree.entries["list"].scroll_max,
+            whole.entries["list"].scroll_max
+        );
+        tree.finish_deferred_subtrees(std::time::Duration::MAX)
+            .unwrap();
+        assert_laid_out_as_a_whole(
+            &tree,
+            &whole,
+            (0..200).flat_map(|i| [format!("left-{i}"), format!("t{i}")]),
+        );
+    }
+}
+
+#[test]
+fn a_scroll_to_rows_mounted_far_away_lays_them_out_before_they_show() {
+    let mut tree = mounted_after_a_layout(true);
+    tree.request_scroll_to("list", None, Some(150.0 * 40.0 - 100.0), false)
+        .unwrap();
+    frame(&mut tree, 600.0);
+    let mut whole = Tree::new(mounted_rows(200, true));
+    whole.compute(600.0, 300.0).unwrap();
+    assert_laid_out_as_a_whole(&tree, &whole, ["t150".to_string()].into_iter());
+}
+
 fn card(badge: &str) -> Node {
     let content = text("content", json!({"fontSize":14}), "Hello");
     let bar = node("bar", "view", json!({"width":10,"height":"50%"}), vec![]);
@@ -628,4 +735,339 @@ fn an_absolute_box_shrinking_back_inside_its_parent_shrinks_the_scroll_extent() 
         tree.entries["hs"].scroll_max_x,
         whole.entries["hs"].scroll_max_x
     );
+}
+
+/// `mounted_rows` with a search highlight for "Row" over the rows, or none.
+fn highlighted_rows(count: usize, highlight: bool) -> Node {
+    let mut doc = mounted_rows(count, true);
+    if highlight {
+        doc.children[0].children[0].extra_mut().highlight =
+            Some(serde_json::from_value(json!({"query":"Row"})).unwrap());
+    }
+    doc
+}
+
+fn match_count(tree: &mut Tree) -> Option<serde_json::Value> {
+    tree.take_layout_events()
+        .iter()
+        .filter(|event| event["type"] == "highlight")
+        .last()
+        .map(|event| event["matchCount"].clone())
+}
+
+#[test]
+fn a_search_highlight_counts_the_matches_of_rows_mounted_far_away() {
+    let mut whole = Tree::new(highlighted_rows(200, true));
+    whole.compute(600.0, 300.0).unwrap();
+    let expected = match_count(&mut whole);
+    assert_eq!(expected, Some(json!(199)), "row 150 holds no 'Row'");
+    // Mounted under the highlight.
+    let mut tree = Tree::new(highlighted_rows(0, true));
+    frame(&mut tree, 600.0);
+    tree.take_layout_events();
+    tree.update(highlighted_rows(200, true));
+    frame(&mut tree, 600.0);
+    assert_eq!(match_count(&mut tree), expected);
+    // Mounted first, highlighted after.
+    let mut tree = Tree::new(highlighted_rows(0, false));
+    frame(&mut tree, 600.0);
+    tree.update(highlighted_rows(200, false));
+    frame(&mut tree, 600.0);
+    assert!(tree.deferred_subtrees.contains(&tree.key_of("row-150")));
+    tree.take_layout_events();
+    tree.update(highlighted_rows(200, true));
+    frame(&mut tree, 600.0);
+    assert_eq!(match_count(&mut tree), expected);
+}
+
+/// The texts a mount measures (rows sized by their texts) are shaped with the rest, on the
+/// shaping workers, not one by one as the layout measures them.
+#[test]
+fn the_texts_a_mount_measures_are_shaped_before_its_layout() {
+    for fixed in [false, true] {
+        let tree = mounted_after_a_layout(fixed);
+        assert_eq!(tree.text.shaped_when_measured, 0, "fixed: {fixed}");
+    }
+}
+
+/// `mounted_rows` (fixed) with a search highlight for "Row" on every row's text, or none.
+fn rows_with_highlighted_texts(count: usize, highlight: bool) -> Node {
+    let mut doc = mounted_rows(count, true);
+    if highlight {
+        for row in &mut doc.children[0].children[0].children {
+            row.children[1].extra_mut().highlight =
+                Some(serde_json::from_value(json!({"query":"Row"})).unwrap());
+        }
+    }
+    doc
+}
+
+fn match_counts(tree: &mut Tree) -> std::collections::BTreeMap<String, serde_json::Value> {
+    tree.take_layout_events()
+        .into_iter()
+        .filter(|event| event["type"] == "highlight")
+        .map(|event| {
+            (
+                event["id"].as_str().unwrap().to_owned(),
+                event["matchCount"].clone(),
+            )
+        })
+        .collect()
+}
+
+// A highlight on a text inside a far row went unseen: the row was left out and its text,
+// never laid out, counted no match.
+#[test]
+fn a_search_highlight_inside_rows_mounted_far_away_counts_their_matches() {
+    let mut whole = Tree::new(rows_with_highlighted_texts(200, true));
+    whole.compute(600.0, 300.0).unwrap();
+    let expected = match_counts(&mut whole);
+    assert_eq!(expected["t199"], json!(1));
+    // Mounted with the highlights.
+    let mut tree = Tree::new(rows_with_highlighted_texts(0, true));
+    frame(&mut tree, 600.0);
+    tree.update(rows_with_highlighted_texts(200, true));
+    frame(&mut tree, 600.0);
+    assert_eq!(match_counts(&mut tree), expected);
+    // Mounted first, highlighted after.
+    let mut tree = Tree::new(rows_with_highlighted_texts(0, false));
+    frame(&mut tree, 600.0);
+    tree.update(rows_with_highlighted_texts(200, false));
+    frame(&mut tree, 600.0);
+    assert!(tree.deferred_subtrees.contains(&tree.key_of("row-199")));
+    tree.take_layout_events();
+    tree.update(rows_with_highlighted_texts(200, true));
+    frame(&mut tree, 600.0);
+    assert_eq!(match_counts(&mut tree), expected);
+}
+
+#[test]
+fn an_update_long_after_a_mount_leaves_its_far_rows_to_the_idle_work() {
+    let mut tree = mounted_after_a_layout(true);
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    tree.update(highlighted_rows(201, false));
+    frame(&mut tree, 600.0);
+    assert!(
+        tree.deferred_subtrees.contains(&tree.key_of("row-150")),
+        "no catch-up on a frame after input"
+    );
+    tree.finish_deferred_subtrees(std::time::Duration::MAX)
+        .unwrap();
+    let mut whole = Tree::new(highlighted_rows(201, false));
+    whole.compute(600.0, 300.0).unwrap();
+    assert_laid_out_as_a_whole(
+        &tree,
+        &whole,
+        (0..201).flat_map(|i| [format!("row-{i}"), format!("t{i}")]),
+    );
+}
+
+#[test]
+fn a_pointer_after_a_scroll_finds_the_rows_the_scroll_brought_near() {
+    let rows = |count: usize| {
+        let rows: Vec<Node> = (0..count)
+            .map(|index| {
+                node(
+                    &format!("row-{index}"),
+                    "row",
+                    json!({"width":"100%","height":40,"shrink":0}),
+                    vec![node(
+                        &format!("left-{index}"),
+                        "pressable",
+                        json!({"width":30,"height":10}),
+                        vec![],
+                    )],
+                )
+            })
+            .collect();
+        root(vec![node(
+            "list",
+            "scroll",
+            json!({"flex":1,"minHeight":0}),
+            vec![node(
+                "rows",
+                "column",
+                json!({"overflow":"hidden","shrink":0}),
+                rows,
+            )],
+        )])
+    };
+    let mut tree = Tree::new(rows(0));
+    frame(&mut tree, 600.0);
+    tree.update(rows(200));
+    frame(&mut tree, 600.0);
+    assert!(tree.deferred_subtrees.contains(&tree.key_of("row-150")));
+    // No layout between the scroll and the pointer.
+    tree.scroll_to_2d("list", 0.0, 150.0 * 40.0 - 100.0);
+    tree.pointer_move(15.0, 105.0);
+    assert_eq!(tree.hovered.as_deref(), Some("left-150"));
+}
+
+/// A dashboard: a bar with a search field of fixed size and a strip scrolling sideways with a
+/// note field, above 200 rows, in a column whose width no fixed size gives (no box around the
+/// fields lays out on its own).
+fn fields_above_rows(search: &str, note: &str) -> Node {
+    let field = |id: &str, value: &str| {
+        let mut field = node(
+            id,
+            "input",
+            json!({"width":120,"height":30,"minHeight":30,"fontSize":14}),
+            vec![],
+        );
+        field.extra_mut().value = Some(value.into());
+        field
+    };
+    let rows: Vec<Node> = (0..200)
+        .map(|index| {
+            node(
+                &format!("row-{index}"),
+                "row",
+                json!({"width":"100%","height":40,"shrink":0}),
+                vec![text(
+                    &format!("label-{index}"),
+                    json!({"fontSize":14}),
+                    &format!("Row {index}"),
+                )],
+            )
+        })
+        .collect();
+    let mut strip = node(
+        "strip",
+        "scroll",
+        json!({"height":40,"shrink":0,"direction":"row"}),
+        vec![
+            node(
+                "spacer",
+                "view",
+                json!({"width":400,"height":10,"shrink":0}),
+                vec![],
+            ),
+            field("note", note),
+        ],
+    );
+    strip.scroll_orientation = "horizontal".into();
+    root(vec![node(
+        "frame",
+        "row",
+        json!({"flex":1}),
+        vec![
+            node("side", "column", json!({"width":40,"shrink":0}), vec![]),
+            node(
+                "main",
+                "column",
+                json!({"flex":1,"minWidth":0}),
+                vec![
+                    node(
+                        "bar",
+                        "row",
+                        json!({"height":40,"shrink":0,"align":"start"}),
+                        vec![
+                            text(
+                                "title",
+                                json!({"flex":1,"minWidth":0,"fontSize":16}),
+                                "Orders",
+                            ),
+                            field("search", search),
+                        ],
+                    ),
+                    strip,
+                    node(
+                        "list",
+                        "scroll",
+                        json!({"flex":1,"minHeight":0}),
+                        vec![node(
+                            "rows",
+                            "column",
+                            json!({"overflow":"hidden","shrink":0}),
+                            rows,
+                        )],
+                    ),
+                ],
+            ),
+        ],
+    )])
+}
+
+fn boxes(tree: &Tree) -> Vec<String> {
+    let mut ids: Vec<&String> = tree.entries.keys().collect();
+    ids.sort();
+    ids.into_iter()
+        .map(|id| {
+            let entry = &tree.entries[id];
+            format!(
+                "{id} {:?} {} {}",
+                entry.rect, entry.scroll_max_x, entry.scroll_max
+            )
+        })
+        .collect()
+}
+
+// A field laid out alone left a box aligned by baseline above its parent where the field's old
+// baseline put it.
+#[test]
+fn a_keystroke_moving_a_fields_baseline_moves_the_boxes_aligned_by_it_above() {
+    for shift in [6.0, -6.0] {
+        let mut field = node(
+            "f",
+            "textarea",
+            json!({"width":120,"height":40,"minWidth":120,"fontSize":14}),
+            vec![],
+        );
+        field.extra_mut().value = Some("x2".into());
+        field.extra_mut().runs = json!([{"start":1,"end":2,"style":{"baselineShift":shift}}]);
+        let doc = root(vec![node(
+            "p",
+            "row",
+            json!({"align":"baseline","height":100}),
+            vec![
+                node("r", "row", json!({"width":200,"height":60}), vec![field]),
+                text("label", json!({"fontSize":30}), "Label"),
+            ],
+        )]);
+        let mut tree = Tree::new(doc.clone());
+        let mut whole = Tree::new(doc);
+        for tree in [&mut tree, &mut whole] {
+            tree.compute(600.0, 300.0).unwrap();
+            let _ = tree.focus("f");
+            let _ = tree.key("End");
+            tree.compute(600.0, 300.0).unwrap();
+            let _ = tree.key("Backspace");
+        }
+        whole.dirty.full = true;
+        tree.compute(600.0, 300.0).unwrap();
+        whole.compute(600.0, 300.0).unwrap();
+        for id in ["p", "r", "f", "label"] {
+            assert_eq!(
+                tree.entries[id].rect, whole.entries[id].rect,
+                "shift {shift}: {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_keystroke_in_a_field_of_fixed_size_leaves_the_rows_laid_out() {
+    let mut tree = Tree::new(fields_above_rows("", ""));
+    frame(&mut tree, 600.0);
+    let _ = tree.focus("search");
+    tree.type_text("z");
+    frame(&mut tree, 600.0);
+    assert!(
+        tree.deferred_subtrees.is_empty(),
+        "no row laid out before is left out again"
+    );
+    let mut whole = Tree::new(fields_above_rows("z", ""));
+    whole.compute(600.0, 300.0).unwrap();
+    assert_eq!(boxes(&tree), boxes(&whole));
+    // Text past the field's box widens what the strip scrolls.
+    let note = "w".repeat(40);
+    let _ = tree.focus("note");
+    tree.type_text(&note);
+    frame(&mut tree, 600.0);
+    tree.finish_deferred_subtrees(std::time::Duration::MAX)
+        .unwrap();
+    let mut whole = Tree::new(fields_above_rows("z", &note));
+    whole.compute(600.0, 300.0).unwrap();
+    assert_eq!(boxes(&tree), boxes(&whole));
+    assert!(tree.entries["strip"].scroll_max_x > 0.0);
 }

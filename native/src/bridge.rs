@@ -281,6 +281,31 @@ mod wake_pipe {
 
 pub(crate) use wake_pipe::WakePipe;
 
+/// When JS took the first event queued since the last input JS answers (`arm_input_take`), for
+/// that input's timing in `app.stats()` (runtime/input_latency.rs).
+static INPUT_TAKE: Mutex<Option<Option<std::time::Instant>>> = Mutex::new(None);
+
+pub(crate) fn arm_input_take() {
+    *INPUT_TAKE.lock().unwrap_or_else(|p| p.into_inner()) = Some(None);
+}
+
+pub(crate) fn input_taken() -> Option<std::time::Instant> {
+    INPUT_TAKE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .flatten()
+}
+
+fn note_event_taken() {
+    if let Some(slot @ None) = INPUT_TAKE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+    {
+        *slot = Some(std::time::Instant::now());
+    }
+}
+
 pub struct Events {
     /// Each event with when it was queued: the wait until JS takes it is a stat (`eventWait`).
     queue: Mutex<VecDeque<(std::time::Instant, Vec<u8>)>>,
@@ -720,6 +745,7 @@ pub unsafe extern "C" fn tarve_wait_event(ptr: *mut u8, capacity: u32) -> i32 {
         }
         let (queued, data) = queue.pop_front().unwrap();
         drop(queue);
+        note_event_taken();
         crate::stats::record_event_wait(queued);
         // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.
         unsafe {
@@ -776,6 +802,7 @@ pub unsafe extern "C" fn tarve_poll_event(ptr: *mut u8, capacity: u32) -> i32 {
         }
         let (queued, data) = queue.pop_front().unwrap();
         drop(queue);
+        note_event_taken();
         crate::stats::record_event_wait(queued);
         // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.
         unsafe {

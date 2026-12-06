@@ -600,7 +600,9 @@ describe("native TSX protocol", () => {
     const mutations = diffTreeMutations(empty, view(["one", "two"]));
     expect(mutations).not.toBeNull();
     expect(mutations!.filter(m => m.type === "remove").map(m => (m as { id: string }).id)).toEqual([empty.nodes.get("results")!.children[0]!.id]);
-    expect(mutations!.filter(m => m.type === "create").length).toBe(4);
+    // Each new row goes as one create carrying its text.
+    const creates = mutations!.filter(m => m.type === "create").map(m => (m as { node: { children: unknown[] } }).node);
+    expect(creates.map(node => node.children.length)).toEqual([1, 1]);
   });
   test("a node moved out of a removed subtree is moved, not removed, next to reused rows", () => {
     const scope = {};
@@ -615,8 +617,8 @@ describe("native TSX protocol", () => {
       ["create", "right"],
       ["children", "root", ["list", "right"]],
       ["children", "right", ["item"]],
+      // Native takes `box` with `left`; `item`, which a children list moves, stays.
       ["remove", "left"],
-      ["remove", "box"],
     ]);
   });
   test("style snapshots detect mutations to shared inset objects", () => {

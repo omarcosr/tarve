@@ -24,6 +24,7 @@ impl TextEngine {
         self.diff_column_widths.retain(|id, _| keep(*id));
         self.chunked.retain(|id, _| keep(*id));
         self.evicted.retain(|id, _| keep(*id));
+        self.unshaped.retain(|id| keep(*id));
         self.drawn.retain(|id, _| keep(*id));
         self.unwrapped.retain(|id| keep(*id));
         self.prealigned.retain(|id| keep(*id));
@@ -33,6 +34,14 @@ impl TextEngine {
         self.style_hashes.retain(|id, _| keep(*id));
         self.shadow_images.retain(|id, _| keep(*id));
         self.ink_images.retain(|id, _| keep(*id));
+    }
+
+    /// Drops the shared sizes (`shared_sizes`) of layouts no text holds any more.
+    pub(crate) fn prune_shared_sizes(&mut self) {
+        if !self.shared_sizes.is_empty() {
+            self.shared_sizes
+                .retain(|_, (layout, _, _)| layout.strong_count() > 0);
+        }
     }
 
     /// What `retain` drops for one node gone from the tree (with its IME layout): a batch
@@ -101,6 +110,9 @@ impl TextEngine {
         if !self.evicted.is_empty() {
             self.evicted.remove(&key);
         }
+        if !self.unshaped.is_empty() {
+            self.unshaped.remove(&key);
+        }
         self.drawn.remove(&key);
         self.unwrapped.remove(&key);
         self.prealigned.remove(&key);
@@ -120,6 +132,7 @@ impl TextEngine {
             || self.signatures.contains_key(&id)
             || self.alignments.contains_key(&id)
             || self.evicted.contains_key(&id)
+            || self.unshaped.contains(&id)
             || self.drawn.contains_key(&id)
             || self.unwrapped.contains(&id)
             || self.prealigned.contains(&id)

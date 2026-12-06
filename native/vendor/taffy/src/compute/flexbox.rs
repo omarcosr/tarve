@@ -415,8 +415,9 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 7. Determine the hypothetical cross size of each item.
     debug_log!("determine_hypothetical_cross_size");
+    let line_cross_is_container = !constants.is_wrap && known_dimensions.cross(constants.dir).is_some();
     for line in &mut flex_lines {
-        determine_hypothetical_cross_size(tree, line, &constants, available_space);
+        determine_hypothetical_cross_size(tree, line, &constants, available_space, line_cross_is_container);
     }
 
     // Calculate child baselines. This function is internally smart and only computes child baselines
@@ -1783,9 +1784,26 @@ fn determine_hypothetical_cross_size(
     line: &mut FlexLine,
     constants: &AlgoConstants,
     available_space: Size<AvailableSpace>,
+    line_cross_is_container: bool,
 ) {
     for child in line.items.iter_mut() {
         let padding_border_sum = (child.padding + child.border).cross_axis_sum(constants.dir);
+
+        // Tarve patch: in a single-line container of definite cross size the line's cross size is
+        // the container's (`calculate_cross_size`), and an item the line stretches takes it
+        // (`determine_used_cross_size`): its hypothetical cross size is read nowhere, so its
+        // content is not measured for it (a column's rows of automatic width).
+        let stretched = !child.margin_is_auto.cross_start(constants.dir)
+            && !child.margin_is_auto.cross_end(constants.dir)
+            && (child.size_style.cross(constants.dir).is_stretch()
+                || (child.align_self == AlignSelf::STRETCH && child.size_style.cross(constants.dir).is_auto()));
+        if line_cross_is_container && stretched {
+            child.hypothetical_inner_size.set_cross(constants.dir, padding_border_sum);
+            child
+                .hypothetical_outer_size
+                .set_cross(constants.dir, padding_border_sum + child.margin.cross_axis_sum(constants.dir));
+            continue;
+        }
 
         let child_known_main = constants.container_size.main(constants.dir).into();
 

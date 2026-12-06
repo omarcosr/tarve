@@ -233,3 +233,34 @@ describe("@tarve/headless", () => {
     }
   });
 });
+
+// Inlining an image's file rewrote the app's compiled node, so every later render saw its `src`
+// gone and sent the image again.
+test("an image read from a file is sent once, not again on renders that leave it unchanged", async () => {
+  let shown = false;
+  let count = 0;
+  const app = await createHeadlessApp(() => (
+    <Window width={200} height={120}>
+      <Text id="count">{`n ${count}`}</Text>
+      <Column id="host">{shown ? <Column id="box"><Image id="pic" src={join(snapshots, "settings-card.png")} width={20} height={20} /></Column> : null}</Column>
+    </Window>
+  ));
+  const sent: string[] = [];
+  const send = app.bridge.send.bind(app.bridge);
+  app.bridge.send = (command) => { sent.push(JSON.stringify(command)); send(command); };
+  try {
+    shown = true;
+    app.update();
+    await app.settle();
+    const sendsOfImage = () => sent.filter((command) => command.includes('"id":"pic"')).length;
+    expect(sendsOfImage()).toBe(1);
+    for (let render = 0; render < 3; render++) {
+      count++;
+      app.update();
+      await app.settle();
+    }
+    expect(sendsOfImage()).toBe(1);
+  } finally {
+    app.close();
+  }
+});

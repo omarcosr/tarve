@@ -84,12 +84,14 @@ type App struct {
 	buf         []byte
 	Timings     []UpdateTiming
 
-	queued  atomic.Bool
-	posted  chan func()
-	wake    chan struct{}
-	events  chan map[string]any
-	ended   bool
-	closing bool
+	queued atomic.Bool
+	// updatesSent counts the update commands renders sent: one answers a held input.
+	updatesSent int
+	posted      chan func()
+	wake        chan struct{}
+	events      chan map[string]any
+	ended       bool
+	closing     bool
 	// fatal is the error that ended the app (a native failure); Run returns it.
 	fatal error
 
@@ -369,7 +371,14 @@ func (a *App) Run() error {
 				a.finishClosed()
 				continue
 			}
+			sent := a.updatesSent
 			a.dispatchNativeEvent(ev)
+			if a.queued.Load() {
+				a.renderQueued()
+			}
+			if ev["held"] == true {
+				a.answerHeldInput(sent)
+			}
 		case fn := <-a.posted:
 			a.invoke("posted", "", fn)
 		case <-a.wake:
@@ -379,6 +388,19 @@ func (a *App) Run() error {
 		}
 	}
 	return errors.Join(a.fatal, a.bridge.join())
+}
+
+// emptyPatch answers a held input that changed nothing (answerHeldInput); sent once at ready, it
+// tells native that this host answers every held input.
+var emptyPatch = S{"type": "patch", "nodes": []any{}}
+
+// answerHeldInput ends native's hold after a click's release or a key (`held` on the input's last
+// event) once its handlers' render ran: an update the render sent answered it; else an empty patch does.
+func (a *App) answerHeldInput(sent int) {
+	if a.ended || a.closing || a.updatesSent != sent {
+		return
+	}
+	a.sendInternal(emptyPatch)
 }
 
 func (a *App) Ready() <-chan struct{}  { return a.ready }
@@ -572,6 +594,7 @@ func (a *App) renderQueued() {
 			a.restoreCommitted()
 			return
 		}
+		a.updatesSent++
 	}
 	t.Send = time.Since(t2)
 	level := func(w S) any {
@@ -656,7 +679,10 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 	}
 	switch kind {
 	case "ready":
-		a.readyOnce.Do(func() { close(a.ready) })
+		a.readyOnce.Do(func() {
+			close(a.ready)
+			a.sendInternal(emptyPatch)
+		})
 	case "error":
 		a.nativeError(ev)
 	case "closed":

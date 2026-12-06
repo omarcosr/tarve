@@ -1819,7 +1819,7 @@ pub fn validate(root: &Node) -> Result<(), String> {
             None,
         )?;
         validate_text_decoration(n)?;
-        validate_motion(n)?;
+        validate_motion(n, false)?;
         validate_position_try(n)?;
         Ok(())
     }
@@ -1859,7 +1859,7 @@ pub fn validate(root: &Node) -> Result<(), String> {
         if depth > 0 && n.kind == "window" {
             return Err("Only the root can be a Window".into());
         }
-        validate_control(n)?;
+        validate_control(n, false)?;
         validate_style(n)?;
         for child in &n.children {
             walk(child, ids, depth + 1)?;
@@ -1873,39 +1873,52 @@ pub fn validate(root: &Node) -> Result<(), String> {
 }
 
 pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
+    /// A created node and the children it carries: the subtree is built as an update builds
+    /// one (`Tree::mutate`), as deep as a document may be.
+    fn validate_created(node: &Node, depth: usize) -> Result<(), String> {
+        if depth > 128 {
+            return Err("UI tree exceeds depth limit".into());
+        }
+        validate_node_properties(node)?;
+        if node.id.is_empty() {
+            return Err("A created node needs an ID".into());
+        }
+        if node.kind == "window" {
+            return Err("Structural mutations cannot create a Window".into());
+        }
+        if ![
+            "titlebar",
+            "view",
+            "row",
+            "column",
+            "text",
+            "markdown",
+            "code",
+            "diff",
+            "button",
+            "image",
+            "scroll",
+            "input",
+            "textarea",
+            "pressable",
+            "svg",
+            "slider",
+            "splitter",
+            "video",
+            "surface",
+        ]
+        .contains(&node.kind.as_str())
+        {
+            return Err(format!("Unknown component: {}", node.kind_name()));
+        }
+        for child in &node.children {
+            validate_created(child, depth + 1)?;
+        }
+        Ok(())
+    }
     for mutation in mutations {
         match mutation {
-            TreeMutation::Create { node } => {
-                validate_patch_node(node)?;
-                if node.kind == "window" {
-                    return Err("Structural mutations cannot create a Window".into());
-                }
-                if ![
-                    "titlebar",
-                    "view",
-                    "row",
-                    "column",
-                    "text",
-                    "markdown",
-                    "code",
-                    "diff",
-                    "button",
-                    "image",
-                    "scroll",
-                    "input",
-                    "textarea",
-                    "pressable",
-                    "svg",
-                    "slider",
-                    "splitter",
-                    "video",
-                    "surface",
-                ]
-                .contains(&node.kind.as_str())
-                {
-                    return Err(format!("Unknown component: {}", node.kind_name()));
-                }
-            }
+            TreeMutation::Create { node } => validate_created(node, 1)?,
             TreeMutation::Patch { node } => {
                 validate_patch_node(node)?;
             }
@@ -1941,22 +1954,72 @@ pub fn validate_patch(nodes: &[Node]) -> Result<(), String> {
     Ok(())
 }
 
-/// One node of a property patch (or a created node): its properties, an ID and no children.
+/// One node of a property patch: its properties, an ID and no children.
 fn validate_patch_node(node: &Node) -> Result<(), String> {
-    validate_control(node)?;
-    validate_motion(node)?;
-    validate_position_try(node)?;
-    validate_enum(
-        StyleKey::UserSelect,
-        node.style.get_key(StyleKey::UserSelect),
-        &node.id,
-        None,
-    )?;
-    validate_text_decoration(node)?;
+    validate_node_properties(node)?;
     if node.id.is_empty() || !node.children.is_empty() {
         return Err("A property patch must have unique IDs and no children".into());
     }
     Ok(())
+}
+
+/// What a patched or created node's own properties must hold. A style that passed once
+/// passes again: equal styles are one allocation (`NodeStyle`), checked once while it lives.
+fn validate_node_properties(node: &Node) -> Result<(), String> {
+    let style_known = style_validated(&node.style);
+    validate_control(node, style_known)?;
+    validate_motion(node, style_known)?;
+    if !style_known {
+        validate_position_try(node)?;
+        validate_enum(
+            StyleKey::UserSelect,
+            node.style.get_key(StyleKey::UserSelect),
+            &node.id,
+            None,
+        )?;
+        validate_text_decoration(node)?;
+        remember_style_validated(&node.style);
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Styles that passed `validate_node_properties`'s style checks, by address. The weak
+    /// reference keeps the address from going to another style while it is listed.
+    static VALIDATED_STYLES: std::cell::RefCell<std::collections::HashMap<usize, std::sync::Weak<Value>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Styles `VALIDATED_STYLES` lists before it drops those gone, or starts over.
+const VALIDATED_STYLES_MAX: usize = 4096;
+
+fn style_validated(style: &NodeStyle) -> bool {
+    let address = Arc::as_ptr(style.shared()) as usize;
+    VALIDATED_STYLES.with(|styles| styles.borrow().contains_key(&address))
+}
+
+fn remember_style_validated(style: &NodeStyle) {
+    // An empty style is not interned (each node has its own) and has nothing to check.
+    if !style
+        .shared()
+        .as_object()
+        .is_some_and(|map| !map.is_empty())
+    {
+        return;
+    }
+    VALIDATED_STYLES.with(|styles| {
+        let mut styles = styles.borrow_mut();
+        if styles.len() >= VALIDATED_STYLES_MAX {
+            styles.retain(|_, style| style.strong_count() > 0);
+            if styles.len() >= VALIDATED_STYLES_MAX {
+                styles.clear();
+            }
+        }
+        styles.insert(
+            Arc::as_ptr(style.shared()) as usize,
+            Arc::downgrade(style.shared()),
+        );
+    });
 }
 
 pub fn validate_file_dialog(mode: &str, options: &FileDialogOptions) -> Result<(), String> {
@@ -2069,7 +2132,9 @@ fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_control(node: &Node) -> Result<(), String> {
+/// What a node of its kind must hold; the style's checks are skipped where the style is known
+/// to pass them (`style_known`).
+fn validate_control(node: &Node, style_known: bool) -> Result<(), String> {
     if matches!(node.kind.as_str(), "markdown" | "code" | "diff") && !node.children.is_empty() {
         return Err(format!("{} must be a leaf node", node.kind));
     }
@@ -2141,6 +2206,29 @@ fn validate_control(node: &Node) -> Result<(), String> {
             node.input_type_name()
         ));
     }
+    if !style_known {
+        validate_control_style(node)?;
+    }
+    if matches!(node.kind.as_str(), "slider" | "splitter") {
+        let control = node
+            .extra()
+            .control
+            .as_ref()
+            .ok_or("Range control requires range properties")?;
+        if ![control.value, control.min, control.max, control.step]
+            .iter()
+            .all(|n| n.is_finite())
+            || control.max <= control.min
+            || control.step <= 0.0
+        {
+            return Err("Range control requires finite values, max > min and step > 0".into());
+        }
+    }
+    Ok(())
+}
+
+/// The checks of `validate_control` that read the style (and its state styles) alone.
+fn validate_control_style(node: &Node) -> Result<(), String> {
     let state_styles = STATE_STYLE_KEYS
         .iter()
         .filter_map(|state| node.style.get_key(*state));
@@ -2207,21 +2295,6 @@ fn validate_control(node: &Node) -> Result<(), String> {
                 "Invalid textShadow on {}: expected {{ x?, y?, blur?, color }} (blur 0..=200)",
                 node.id
             ));
-        }
-    }
-    if matches!(node.kind.as_str(), "slider" | "splitter") {
-        let control = node
-            .extra()
-            .control
-            .as_ref()
-            .ok_or("Range control requires range properties")?;
-        if ![control.value, control.min, control.max, control.step]
-            .iter()
-            .all(|n| n.is_finite())
-            || control.max <= control.min
-            || control.step <= 0.0
-        {
-            return Err("Range control requires finite values, max > min and step > 0".into());
         }
     }
     Ok(())

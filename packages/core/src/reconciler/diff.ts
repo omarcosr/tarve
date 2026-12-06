@@ -80,8 +80,9 @@ export function textOnly(old: NativeNode, node: NativeNode): boolean {
   return keys === 0;
 }
 
+/** A node without its children; a leaf is one already (compiled nodes are never written once made). */
 function flatNode(node: NativeNode): NativeNode {
-  return { ...node, children: [] };
+  return node.children.length === 0 ? node : { ...node, children: [] };
 }
 
 /** null requests a structural replacement; an empty list means no native work is needed. */
@@ -137,26 +138,46 @@ export function diffTreeMutations(
     if (!sameChildren(old, node)) children.push({ type: "children", id, children: node.children.map(child => child.id) });
     return true;
   };
-  // An old node no longer in the tree goes, with its descendants that did not move elsewhere.
-  const removed = (node: NativeNode): void => {
-    removes.push({ type: "remove", id: node.id });
+  /**
+   * A node `before` lacks: true when it and all below it are new, for the caller's create to carry
+   * whole. Otherwise (a child moved here) it goes as a flat create with its children list, each
+   * new child under it carried by a create of its own and each moved one walked.
+   */
+  const created = (node: NativeNode): boolean => {
     const list = node.children;
-    for (let index = 0; index < list.length; index++) if (!after.has(list[index]!.id)) removed(list[index]!);
+    // Children up to `partial` are new with all below them; past it, `whole` says which are.
+    let partial = -1;
+    let whole: boolean[] | undefined;
+    for (let index = 0; index < list.length; index++) {
+      const child = list[index]!;
+      const fresh = !before.has(child.id) && created(child);
+      if (!fresh && partial < 0) partial = index;
+      if (partial >= 0) (whole ??= [])[index] = fresh;
+    }
+    if (partial < 0) return true;
+    creates.push({ type: "create", node: flatNode(node) });
+    children.push({ type: "children", id: node.id, children: list.map(child => child.id) });
+    for (let index = 0; index < list.length; index++) {
+      const child = list[index]!;
+      if (index < partial || whole![index]) creates.push({ type: "create", node: child });
+      else if (before.has(child.id)) walk(child.id);
+    }
+    return false;
   };
   const walk = (id: string): void => {
     const node = after.get(id)!;
     const old = before.get(id);
     if (!old) {
-      compared?.add(id);
-      creates.push({ type: "create", node: flatNode(node) });
-      if (node.children.length > 0) children.push({ type: "children", id, children: node.children.map(child => child.id) });
+      if (created(node)) creates.push({ type: "create", node });
+      return;
     } else {
       if (old === node) return;
       if (!compare(id, node, old)) { incompatible = true; return; }
       const oldList = old.children;
       // The same children list holds the same child nodes: nothing below changed.
       if (oldList === node.children) return;
-      for (let index = 0; index < oldList.length; index++) if (!after.has(oldList[index]!.id)) removed(oldList[index]!);
+      // A removed node takes all below it but the nodes a children list of the batch moves elsewhere.
+      for (let index = 0; index < oldList.length; index++) if (!after.has(oldList[index]!.id)) removes.push({ type: "remove", id: oldList[index]!.id });
     }
     const list = node.children;
     for (let index = 0; index < list.length && !incompatible; index++) walk(list[index]!.id);

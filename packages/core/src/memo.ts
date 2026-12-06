@@ -59,6 +59,8 @@ export interface CompareContext {
   next: Function[];
   /** Set when a shared object was seen for the first time (no evidence that caching fails). */
   firstShared: boolean;
+  /** The objects of `b` compared by value with other objects of `a` (see {@link noteSwapped}). */
+  swapped: object[];
 }
 let context: CompareContext | undefined;
 
@@ -105,13 +107,70 @@ function sharedUnchanged(value: object, at: CompareContext): boolean {
     at.firstShared = true;
     return false;
   }
-  if (known.checkedAt !== at.now) {
-    known.checkedAt = at.now;
-    if (!sameAsCopy(value, known.copy)) {
-      known.copy = copyData(value);
-      known.changedAt = at.now;
-    }
+  checkShared(value, known, at.now);
+  return known.changedAt <= at.compiledAt;
+}
+
+/**
+ * After a reuse that took objects equal by value in place of the entry's (`swapped`): those
+ * already known shared get their copies checked now, so a later change of one (or a return to an
+ * older copy's value) shows, though the entry was compiled with the other object.
+ */
+export function noteSwapped(at: CompareContext): void {
+  const swapped = at.swapped;
+  for (let index = 0; index < swapped.length; index++) {
+    const value = swapped[index]!;
+    const known = sharedCopies.get(value);
+    if (known !== undefined) checkShared(value, known, at.now);
   }
+}
+
+/** Compares a shared object with its copy once per compile; a change takes a new copy, marked `now`. */
+function checkShared(value: object, known: SharedCopy, now: number): void {
+  if (known.checkedAt === now) return;
+  known.checkedAt = now;
+  if (!sameAsCopy(value, known.copy)) {
+    known.copy = copyData(value);
+    known.changedAt = now;
+  }
+}
+
+/**
+ * Brings the copies of the data objects in a just compiled entry's item up to compile `now`,
+ * taking one for each object not yet copied: a later comparison reads the entry's objects as
+ * they were when it compiled, not as changed in place since (or as an older copy held them).
+ */
+export function noteSharedAt(value: unknown, now: number): void {
+  if (typeof value !== "object" || value === null) return;
+  if (isVNodeLike(value)) {
+    const props = value.props as Record<string, unknown>;
+    const keys = Object.keys(props);
+    for (let index = 0; index < keys.length; index++) noteSharedAt(props[keys[index]!], now);
+    return;
+  }
+  if (Array.isArray(value)) {
+    noteCopy(value, now);
+    for (let index = 0; index < value.length; index++) noteSharedAt(value[index], now);
+    return;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return;
+  noteCopy(value, now);
+  const keys = Object.keys(value);
+  for (let index = 0; index < keys.length; index++) noteSharedAt((value as Record<string, unknown>)[keys[index]!], now);
+}
+
+function noteCopy(value: object, now: number): void {
+  const known = sharedCopies.get(value);
+  if (known !== undefined) checkShared(value, known, now);
+  else sharedCopies.set(value, { copy: copyData(value), checkedAt: now, changedAt: now });
+}
+
+/** An entry's object compared with a different one: it must still hold what it held when the entry compiled. */
+function oldUnchanged(x: object, at: CompareContext): boolean {
+  const known = sharedCopies.get(x);
+  if (known === undefined) return true;
+  checkShared(x, known, at.now);
   return known.changedAt <= at.compiledAt;
 }
 
@@ -188,6 +247,10 @@ function sameData(x: unknown, y: unknown): boolean {
   if (typeof x !== "object" || typeof y !== "object" || x === null || y === null) return false;
   if (Array.isArray(x)) {
     if (!Array.isArray(y) || x.length !== y.length) return false;
+    if (context !== undefined) {
+      if (!oldUnchanged(x, context)) return false;
+      context.swapped.push(y);
+    }
     for (let index = 0; index < x.length; index++) {
       const a = x[index], b = y[index];
       // Inline: most leaves are equal strings and numbers, and a call per leaf is the cost.
@@ -196,8 +259,17 @@ function sameData(x: unknown, y: unknown): boolean {
     return true;
   }
   if (Array.isArray(y)) return false;
-  const xNode = isVNodeLike(x), yNode = isVNodeLike(y);
-  if (xNode || yNode) return xNode && yNode && sameNode(x, y);
+  // A VNode-like `y` beside plain `x` fails below: equal key sets would make `x` VNode-like too.
+  if (isVNodeLike(x)) return isVNodeLike(y) && sameNode(x, y);
+  if (context !== undefined) {
+    if (!oldUnchanged(x, context)) return false;
+    context.swapped.push(y);
+  }
+  return sameFields(x, y);
+}
+
+/** Two distinct plain objects equal key by key. */
+function sameFields(x: object, y: object): boolean {
   const prototype = Object.getPrototypeOf(x);
   if ((prototype !== Object.prototype && prototype !== null) || Object.getPrototypeOf(y) !== prototype) return false;
   const p = x as Record<string, unknown>, q = y as Record<string, unknown>;
@@ -223,7 +295,8 @@ function sameNode(x: VNode, y: VNode): boolean {
     const index = slotOf(x);
     if (index >= 0) return sameSlot(x, y, index);
   }
-  return sameData(x.props, y.props);
+  // Props objects are a VNode's own, never shared data: not listed in `swapped`.
+  return x.props === y.props ? sameData(x.props, y.props) : sameFields(x.props as object, y.props as object);
 }
 
 /**

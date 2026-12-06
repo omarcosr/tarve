@@ -4018,6 +4018,393 @@ fn structural_mutations_create_remove_and_reorder_without_rebuilding_stable_node
     );
 }
 
+/// A row of the list below: a label inside a box, and a second text.
+fn nested_row(id: &str) -> Node {
+    let mut label = node(
+        &format!("{id}-label"),
+        "text",
+        json!({"fontSize":14}),
+        vec![],
+    );
+    label.text = format!("Label {id}");
+    let mut note = node(
+        &format!("{id}-note"),
+        "text",
+        json!({"fontSize":12}),
+        vec![],
+    );
+    note.text = "note".into();
+    node(
+        id,
+        "row",
+        json!({"height":30,"shrink":0,"gap":8}),
+        vec![
+            node(
+                &format!("{id}-box"),
+                "view",
+                json!({"padding":4}),
+                vec![label],
+            ),
+            note,
+        ],
+    )
+}
+
+fn nested_list(rows: &[&str]) -> Node {
+    root(vec![node(
+        "list",
+        "column",
+        json!({}),
+        rows.iter().map(|id| nested_row(id)).collect(),
+    )])
+}
+
+fn ids_in_order(tree: &Tree) -> Vec<String> {
+    tree.order()
+        .iter()
+        .map(|&key| tree.entries.id(key).to_string())
+        .collect()
+}
+
+#[test]
+fn a_create_carrying_its_children_builds_the_subtree_an_update_would() {
+    let mut tree = Tree::new(nested_list(&["a"]));
+    tree.compute(400.0, 300.0).unwrap();
+    tree.mutate(vec![
+        TreeMutation::Create {
+            node: Box::new(nested_row("b")),
+        },
+        TreeMutation::Children {
+            id: "list".into(),
+            children: vec!["a".into(), "b".into()],
+        },
+    ])
+    .unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+    let mut whole = Tree::new(nested_list(&["a", "b"]));
+    whole.compute(400.0, 300.0).unwrap();
+    assert_eq!(ids_in_order(&tree), ids_in_order(&whole));
+    for id in ["b", "b-box", "b-label", "b-note"] {
+        assert_eq!(tree.entries[id].rect, whole.entries[id].rect, "{id}");
+    }
+    assert_eq!(
+        tree.entries.parent_of(&tree.entries["b-label"]),
+        Some("b-box")
+    );
+    assert_eq!(tree.layout_node_count(), whole.layout_node_count());
+    // Flat creates of the same subtree still build it.
+    let mut flat = Tree::new(nested_list(&["a"]));
+    flat.compute(400.0, 300.0).unwrap();
+    let mut mutations = Vec::new();
+    let mut parts = nested_row("b");
+    let mut box_node = parts.children.remove(0);
+    let label = box_node.children.remove(0);
+    let note = parts.children.remove(0);
+    for created in [parts, box_node, label, note] {
+        mutations.push(TreeMutation::Create {
+            node: Box::new(created),
+        });
+    }
+    mutations.extend([
+        TreeMutation::Children {
+            id: "b".into(),
+            children: vec!["b-box".into(), "b-note".into()],
+        },
+        TreeMutation::Children {
+            id: "b-box".into(),
+            children: vec!["b-label".into()],
+        },
+        TreeMutation::Children {
+            id: "list".into(),
+            children: vec!["a".into(), "b".into()],
+        },
+    ]);
+    flat.mutate(mutations).unwrap();
+    flat.compute(400.0, 300.0).unwrap();
+    assert_eq!(ids_in_order(&flat), ids_in_order(&whole));
+    assert_eq!(flat.entries["b-label"].rect, whole.entries["b-label"].rect);
+}
+
+#[test]
+fn a_create_carrying_children_is_refused_whole_where_its_subtree_breaks_the_tree() {
+    let mut tree = Tree::new(nested_list(&["a"]));
+    tree.compute(400.0, 300.0).unwrap();
+    let refused = |tree: &mut Tree, mutations: Vec<TreeMutation>, why: &str| {
+        let order = tree.order().to_vec();
+        let error = tree.mutate(mutations).expect_err(why);
+        assert!(error.contains(why), "{error}");
+        assert_eq!(tree.order(), order, "{why}: nothing applied");
+        assert!(!tree.entries.contains_key("b"), "{why}: nothing created");
+    };
+    let place_b = || TreeMutation::Children {
+        id: "list".into(),
+        children: vec!["a".into(), "b".into()],
+    };
+    let create = |node: Node| TreeMutation::Create {
+        node: Box::new(node),
+    };
+    // A child id the tree holds already.
+    let mut taken = nested_row("b");
+    taken.children[1].id = "a-note".into();
+    refused(&mut tree, vec![create(taken), place_b()], "existing node");
+    // The same id twice inside one subtree.
+    let mut twice = nested_row("b");
+    twice.children[1].id = "b-box".into();
+    refused(&mut tree, vec![create(twice), place_b()], "existing node");
+    // A nested node listed elsewhere too.
+    refused(
+        &mut tree,
+        vec![
+            create(nested_row("b")),
+            TreeMutation::Children {
+                id: "list".into(),
+                children: vec!["a".into(), "b".into(), "b-note".into()],
+            },
+        ],
+        "two parents",
+    );
+    // A second list for a node that came with its children.
+    refused(
+        &mut tree,
+        vec![
+            create(nested_row("b")),
+            place_b(),
+            TreeMutation::Children {
+                id: "b".into(),
+                children: vec![],
+            },
+        ],
+        "Duplicate children mutation",
+    );
+    // A subtree reaching past the depth limit (the list is at depth 1).
+    let mut deep = node("b-127", "view", json!({}), vec![]);
+    for level in (0..127).rev() {
+        let id = if level == 0 {
+            "b".to_string()
+        } else {
+            format!("b-{level}")
+        };
+        deep = node(&id, "view", json!({}), vec![deep]);
+    }
+    refused(&mut tree, vec![create(deep), place_b()], "depth limit");
+}
+
+#[test]
+fn removing_a_node_removes_all_it_holds_but_what_the_batch_moves_away() {
+    let mut tree = Tree::new(nested_list(&["a", "b", "c"]));
+    tree.compute(400.0, 300.0).unwrap();
+    let _ = tree.scene(1.0);
+    let label = tree.key_of("a-label");
+    let count = tree.layout_node_count();
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "list".into(),
+            children: vec!["b".into(), "c".into()],
+        },
+        TreeMutation::Remove { id: "a".into() },
+    ])
+    .unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+    for id in ["a", "a-box", "a-label", "a-note"] {
+        assert!(!tree.entries.contains_key(id), "{id} goes with its row");
+    }
+    tree.release_retired_text();
+    assert!(
+        !tree.text.remembers(label),
+        "nothing stays of a text inside"
+    );
+    assert_eq!(tree.layout_node_count(), count - 4);
+    let mut whole = Tree::new(nested_list(&["b", "c"]));
+    whole.compute(400.0, 300.0).unwrap();
+    assert_eq!(ids_in_order(&tree), ids_in_order(&whole));
+    assert_eq!(tree.entries["c"].rect, whole.entries["c"].rect);
+    // A box moved out of a removed row stays, with what it holds.
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "list".into(),
+            children: vec!["c".into(), "b-box".into()],
+        },
+        TreeMutation::Remove { id: "b".into() },
+    ])
+    .unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+    assert!(!tree.entries.contains_key("b") && !tree.entries.contains_key("b-note"));
+    assert_eq!(tree.entries.parent_of(&tree.entries["b-box"]), Some("list"));
+    assert_eq!(
+        tree.entries.parent_of(&tree.entries["b-label"]),
+        Some("b-box")
+    );
+    // A node inside a removed one takes no other mutation.
+    let order = tree.order().to_vec();
+    let error = tree
+        .mutate(vec![
+            TreeMutation::Children {
+                id: "list".into(),
+                children: vec!["b-box".into()],
+            },
+            TreeMutation::Remove { id: "c".into() },
+            TreeMutation::Children {
+                id: "c-box".into(),
+                children: vec![],
+            },
+        ])
+        .expect_err("c-box goes with c");
+    assert!(
+        error.contains("Removed node also has another mutation"),
+        "{error}"
+    );
+    assert_eq!(tree.order(), order);
+}
+
+/// Equal texts share one layout and its measured sizes (`TextEngine::shared_sizes`): each
+/// still comes out as it would alone, and one that changes is measured anew.
+#[test]
+fn equal_texts_sharing_their_sizes_lay_out_as_each_would_alone() {
+    let long = "Customer 12 paid the invoice on the second of May";
+    let labels = |second: &str| {
+        let texts: Vec<Node> = [("a", long), ("b", second), ("c", long)]
+            .into_iter()
+            .map(|(id, label)| {
+                let mut text = node(id, "text", json!({"fontSize":14}), vec![]);
+                text.text = label.into();
+                text
+            })
+            .collect();
+        root(vec![node("list", "column", json!({"width":120}), texts)])
+    };
+    let alone = |label: &str| {
+        let mut text = node("t", "text", json!({"fontSize":14}), vec![]);
+        text.text = label.into();
+        let mut tree = Tree::new(root(vec![node(
+            "list",
+            "column",
+            json!({"width":120}),
+            vec![text],
+        )]));
+        tree.compute(400.0, 300.0).unwrap();
+        tree.entries["t"].rect.size()
+    };
+    let mut tree = Tree::new(labels(long));
+    tree.compute(400.0, 300.0).unwrap();
+    for id in ["a", "b", "c"] {
+        assert_eq!(tree.entries[id].rect.size(), alone(long), "{id}");
+    }
+    let mut short = node("b", "text", json!({"fontSize":14}), vec![]);
+    short.text = "Paid".into();
+    tree.patch(vec![short]).unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+    assert_eq!(tree.entries["b"].rect.size(), alone("Paid"));
+    assert_eq!(tree.entries["c"].rect.size(), alone(long));
+}
+
+/// A page replaced by another in one batch (most of the tree removed, its tables built again
+/// from what stays): what stays and what came are found by id, what went is not, and its ids
+/// can come back.
+#[test]
+fn replacing_most_of_the_tree_keeps_every_remaining_id() {
+    let page = |id: &str, rows: usize| {
+        let rows: Vec<Node> = (0..rows)
+            .map(|index| {
+                node(
+                    &format!("{id}/{index}"),
+                    "row",
+                    json!({"height":20}),
+                    vec![node(
+                        &format!("{id}/{index}/0"),
+                        "view",
+                        json!({"width":10}),
+                        vec![],
+                    )],
+                )
+            })
+            .collect();
+        node(id, "column", json!({}), rows)
+    };
+    let bar = node("bar", "row", json!({"height":30}), vec![]);
+    let mut tree = Tree::new(root(vec![bar, page("a", 50)]));
+    tree.compute(400.0, 300.0).unwrap();
+    let place = |page: &str| TreeMutation::Children {
+        id: "root".into(),
+        children: vec!["bar".into(), page.into()],
+    };
+    tree.mutate(vec![
+        TreeMutation::Remove { id: "a".into() },
+        TreeMutation::Create {
+            node: Box::new(page("b", 10)),
+        },
+        place("b"),
+    ])
+    .unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+    assert!(tree.entries.contains_key("bar") && tree.entries.contains_key("b/9/0"));
+    assert!(!tree.entries.contains_key("a") && !tree.entries.contains_key("a/49/0"));
+    assert_eq!(tree.entries.len(), 1 + 1 + 1 + 20);
+    assert_eq!(tree.entries.parent_of(&tree.entries["b/9/0"]), Some("b/9"));
+    tree.release_retired_text();
+    // The ids that went come back; the ones that stayed take patches.
+    tree.mutate(vec![
+        TreeMutation::Remove { id: "b".into() },
+        TreeMutation::Create {
+            node: Box::new(page("a", 50)),
+        },
+        place("a"),
+    ])
+    .unwrap();
+    tree.patch(vec![node("bar", "row", json!({"height":40}), vec![])])
+        .unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+    let mut whole = Tree::new(root(vec![
+        node("bar", "row", json!({"height":40}), vec![]),
+        page("a", 50),
+    ]));
+    whole.compute(400.0, 300.0).unwrap();
+    for id in ["bar", "a", "a/0", "a/49", "a/49/0"] {
+        assert_eq!(tree.entries[id].rect, whole.entries[id].rect, "{id}");
+    }
+    assert!(!tree.entries.contains_key("b/0"));
+}
+
+/// A style that passed once is not checked again (`validate_node_properties`), and that is
+/// that style only: an equal-looking one with a bad value is still refused.
+#[test]
+fn a_style_checked_once_lets_no_other_style_through() {
+    let shadowed = |id: &str, blur: f64| {
+        node(
+            id,
+            "view",
+            json!({"boxShadow":{"blur":blur,"color":"#000"}}),
+            vec![],
+        )
+    };
+    let create = |node: Node| TreeMutation::Create {
+        node: Box::new(node),
+    };
+    let mut tree = Tree::new(root(vec![]));
+    tree.mutate(vec![
+        create(shadowed("a", 4.0)),
+        create(shadowed("b", 4.0)),
+        TreeMutation::Children {
+            id: "root".into(),
+            children: vec!["a".into(), "b".into()],
+        },
+    ])
+    .unwrap();
+    let error = tree
+        .mutate(vec![
+            create(shadowed("c", -4.0)),
+            TreeMutation::Children {
+                id: "root".into(),
+                children: vec!["a".into(), "b".into(), "c".into()],
+            },
+        ])
+        .expect_err("a negative blur");
+    assert!(error.contains("Invalid boxShadow on c"), "{error}");
+    let error = tree
+        .patch(vec![shadowed("a", -4.0)])
+        .expect_err("a negative blur");
+    assert!(error.contains("Invalid boxShadow on a"), "{error}");
+}
+
 #[test]
 fn invalid_structural_mutation_batch_is_atomic() {
     let a = node("a", "view", json!({"height":20}), vec![]);

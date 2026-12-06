@@ -645,9 +645,30 @@ export interface NativeStats {
   memory: { stages: (MemoryReading & { label: string })[]; current: MemoryReading | null } | null;
   /** Image pixels held decoded (not those only a GPU texture holds) and encoded image bytes kept for a sharper decode; absent in the browser build. */
   images?: { decodedMb: number; encodedMb: number };
+  /** The clicks and keys the app answered (`held` events); absent in the browser build. */
+  input?: NativeInputStats;
+}
+/**
+ * Phases of a held input's answer, from when native took the input: wake (JS takes its first
+ * event), js (handlers, render and send, until the answer reaches the window's thread), apply,
+ * toFrame (the frame starts), frame (until present returns), toVblank (the next vblank as the
+ * Windows compositor reports it; 0 elsewhere) and total. updates: app updates applied before
+ * the answering frame. earlyFrames: frames presented between an input and its answer;
+ * unframed: answers that left nothing to draw.
+ */
+export interface NativeInputStats {
+  wake: PhaseSummary; js: PhaseSummary; apply: PhaseSummary; toFrame: PhaseSummary; frame: PhaseSummary;
+  toVblank: PhaseSummary; total: PhaseSummary; updates: PhaseSummary;
+  earlyFrames: number; unframed: number;
 }
 export interface NativeSurfaceEvent { type: "surface"; id: string; event: "ready" | "resize" | "destroyed" | "unsupported"; width: number; height: number; scale: number; handle?: string; handleType?: "ISwapChainPanelNative" | "TarveGL" | "TarveFrames" | "X11Window"; /** Why an `unsupported` surface could not be made. */ message?: string }
-export type NativeEvent =
+/**
+ * `held`: on the last event of a click's release or a key: native holds its next frame until the
+ * app answers with an update, or an empty patch when nothing changed. `heldAt`: when native took
+ * that input, in milliseconds since the Unix epoch (`Date.now()`'s clock).
+ */
+export type NativeEvent = NativeEventBody & { held?: true; heldAt?: number };
+type NativeEventBody =
   /** The first frame is on screen; `handle` is the native window (HWND on Windows, XID on X11) as a decimal string. */
   | { type: "ready"; handle?: string }
   | { type: "closed" }
