@@ -3127,6 +3127,9 @@ impl App {
         self.tree.defer_offscreen = true;
         let prepared = self.prepare();
         self.tree.defer_offscreen = false;
+        if self.tree.take_hover_scrolled() {
+            self.sync_cursor();
+        }
         let content_changed = match prepared {
             Ok(content_changed) => content_changed,
             Err(error) => {

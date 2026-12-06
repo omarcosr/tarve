@@ -24,6 +24,7 @@ impl Tree {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn place_pointer(&mut self, x: f64, y: f64) {
         self.mouse = (x, y);
+        self.pointer_hovers = false;
     }
 
     /// Whether a finger moving from the pointer drags what is under it (a slider, a splitter,

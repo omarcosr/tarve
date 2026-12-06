@@ -1850,9 +1850,9 @@ impl D3d11Graphics {
         }
     }
 
-    /// The device pixels a popup covers: what its commands draw (each cut by the stencil clips
-    /// it draws in) and where it takes the pointer, within `area`, rounded out; empty when that
-    /// is nothing.
+    /// The device pixels a popup covers: what its commands draw (each cut by the stencil and
+    /// shader clips it draws in) and where it takes the pointer, within `area`, rounded out;
+    /// empty when that is nothing.
     fn popup_rect(&self, request: &BeyondRequest, area: [f32; 4]) -> [i32; 4] {
         let (width, height) = (self.width as f32, self.height as f32);
         let mut clips: Vec<[f32; 4]> = Vec::new();
@@ -1869,7 +1869,18 @@ impl D3d11Graphics {
         );
         let range = request.commands.clone();
         for index in range {
-            let mut bounds = self.command_raw_bounds(index, width, height);
+            // Held to the shader clips too: rows a scroll area cuts off must not grow the
+            // popup, or each scrolled frame moves its window.
+            let mut bounds = match &self.commands[index] {
+                DrawCommand::Draw { first, count, .. } => shader_clipped_bounds(
+                    &self.vertices,
+                    &self.states,
+                    &self.indices[*first as usize..(*first + *count) as usize],
+                    width,
+                    height,
+                ),
+                _ => self.command_raw_bounds(index, width, height),
+            };
             if let Some(clip) = clips.last() {
                 bounds = [
                     bounds[0].max(clip[0]),
@@ -4367,6 +4378,44 @@ fn combine_clips(current: ShaderClip, next: ShaderClip) -> Option<ShaderClip> {
     None
 }
 
+/// Window-pixel bounds of a draw's triangles where its shader clips let it show: each vertex
+/// held inside its own axis-aligned clip, one pixel wider for antialiased edges.
+fn shader_clipped_bounds(
+    vertices: &[Vertex],
+    states: &[VertexState],
+    indices: &[u32],
+    width: f32,
+    height: f32,
+) -> [f32; 4] {
+    let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for &index in indices {
+        let vertex = &vertices[index as usize];
+        let [nx, ny] = vertex.pos;
+        let (mut x, mut y) = ((nx + 1.0) * 0.5 * width, (1.0 - ny) * 0.5 * height);
+        if let Some(state) = states.get(vertex.state as usize)
+            && state.clip[0] <= state.clip[2]
+            && state.clip[1] <= state.clip[3]
+            && state.clip_m0 == ShaderClip::IDENTITY_M0
+            && state.clip_m1 == ShaderClip::IDENTITY_M1
+        {
+            x = x.clamp(state.clip[0], state.clip[2]);
+            y = y.clamp(state.clip[1], state.clip[3]);
+        }
+        bounds = [
+            bounds[0].min(x),
+            bounds[1].min(y),
+            bounds[2].max(x),
+            bounds[3].max(y),
+        ];
+    }
+    [
+        bounds[0] - 1.0,
+        bounds[1] - 1.0,
+        bounds[2] + 1.0,
+        bounds[3] + 1.0,
+    ]
+}
+
 /// A (rounded) rectangle or circle as a shader clip. Translate/scale keeps it
 /// in device pixels; a rotation (with uniform scale) maps pixels into its space.
 fn analytic_clip<S: Shape>(shape: &S, transform: Affine) -> Option<ShaderClip> {
@@ -6336,6 +6385,41 @@ mod tests {
             sdf_round_rect(&Rect::new(0.0, 0.0, 4.0, 4.0), Affine::IDENTITY),
             None
         );
+    }
+
+    #[test]
+    fn a_row_its_scroll_area_cuts_off_does_not_reach_past_it() {
+        use super::{ShaderClip, Vertex, VertexState, shader_clipped_bounds};
+        // A 100x100 window; a list clipped to 0..100 whose last row (y 80..120) is half out.
+        let at = |x: f32, y: f32, state: u32| Vertex {
+            pos: [x / 50.0 - 1.0, 1.0 - y / 50.0],
+            state,
+            ..Vertex::default()
+        };
+        let list = ShaderClip::device([0.0, 0.0, 100.0, 100.0], [0.0; 4]);
+        let states = [
+            VertexState::PLAIN,
+            VertexState {
+                clip: list.rect,
+                ..VertexState::PLAIN
+            },
+        ];
+        let row = |state| {
+            [
+                at(10.0, 80.0, state),
+                at(90.0, 80.0, state),
+                at(10.0, 120.0, state),
+                at(90.0, 120.0, state),
+            ]
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let clipped = shader_clipped_bounds(&row(1), &states, &[0, 1, 2, 1, 3, 2], 100.0, 100.0);
+        assert!(
+            near(clipped, [9.0, 79.0, 91.0, 101.0]),
+            "only what shows, one antialiasing pixel wide: {clipped:?}"
+        );
+        let unclipped = shader_clipped_bounds(&row(0), &states, &[0, 1, 2, 1, 3, 2], 100.0, 100.0);
+        assert!(near(unclipped, [9.0, 79.0, 91.0, 121.0]), "{unclipped:?}");
     }
 
     #[test]

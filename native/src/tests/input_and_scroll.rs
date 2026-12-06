@@ -41,6 +41,85 @@ pub(super) fn system_file_drops_resolve_to_the_innermost_enabled_file_target() {
     assert_eq!(tree.file_drop_target_at((350.0, 50.0)), None);
 }
 
+#[test]
+fn a_scroll_hovers_what_it_brings_under_the_resting_pointer() {
+    let rows = (0..6)
+        .map(|i| {
+            node(
+                &format!("row{i}"),
+                "pressable",
+                json!({"height":40,"shrink":0,"hover":{"background":"#eeeeee"}}),
+                vec![],
+            )
+        })
+        .collect();
+    let mut tree = Tree::new(root(vec![node(
+        "list",
+        "scroll",
+        json!({"height":80}),
+        rows,
+    )]));
+    tree.compute(300.0, 200.0).unwrap();
+    tree.pointer_move(20.0, 50.0);
+    assert_eq!(tree.hovered.as_deref(), Some("row1"));
+    tree.wheel(40.0);
+    tree.advance_motion(tree.motion_time_ms() + 16.0);
+    assert_eq!(
+        tree.hovered.as_deref(),
+        Some("row2"),
+        "the row now under the pointer, not the one scrolled away"
+    );
+    let events = tree.take_motion_events();
+    assert!(events.contains(&json!({"type":"hover", "id":"row1", "entered":false})));
+    assert!(events.contains(&json!({"type":"hover", "id":"row2", "entered":true})));
+
+    // A finger placed for a touch scroll hovers nothing it scrolls under itself.
+    tree.pointer_leave();
+    tree.place_pointer(20.0, 50.0);
+    tree.wheel(40.0);
+    tree.advance_motion(tree.motion_time_ms() + 16.0);
+    assert_eq!(tree.hovered, None);
+}
+
+#[test]
+fn a_hover_a_scroll_moves_transitions_from_where_it_was() {
+    let rows = (0..6)
+        .map(|i| {
+            node(
+                &format!("row{i}"),
+                "view",
+                json!({"height":40,"shrink":0,"background":"#000000",
+                    "hover":{"background":"#ffffff"},
+                    "transition":{"background":{"duration":100,"easing":"linear"}}}),
+                vec![],
+            )
+        })
+        .collect();
+    let mut tree = Tree::new(root(vec![node(
+        "list",
+        "scroll",
+        json!({"height":80}),
+        rows,
+    )]));
+    tree.compute(300.0, 200.0).unwrap();
+    tree.advance_motion(0.0);
+    tree.pointer_move(20.0, 50.0);
+    tree.advance_motion(0.0);
+    tree.advance_motion(500.0);
+    tree.wheel(40.0);
+    tree.advance_motion(1000.0);
+    tree.advance_motion(1050.0);
+    let fills = fills_of(&mut tree);
+    assert!(
+        !fill_near(&fills, [1.0, 1.0, 1.0]),
+        "neither row jumps or flashes back to white"
+    );
+    assert!(
+        fill_near(&fills, [0.5, 0.5, 0.5]),
+        "both rows halfway through their fades"
+    );
+}
+
 pub(super) fn drag_fixture(disabled_b: bool) -> Tree {
     let card: Node = serde_json::from_value(json!({
         "id": "card", "kind": "pressable", "draggable": true, "children": [],

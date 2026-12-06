@@ -1607,6 +1607,13 @@ pub struct Tree {
     svgs: HashMap<String, crate::svg::SvgScene>,
     virtual_measurements: HashMap<String, HashMap<String, f64>>,
     pending_layout_events: Vec<Value>,
+    /// A scroll moved content under the resting pointer: the next frame hovers what is under
+    /// it now, as a browser does, not what was.
+    hover_after_scroll: bool,
+    /// Hover was hit-tested again after a scroll (`take_hover_scrolled`).
+    hover_scrolled: bool,
+    /// The pointer hovers what it rests on (a mouse); a finger placed for a scroll does not.
+    pointer_hovers: bool,
     /// Last inner size sent for each node with `reportSize`.
     reported_sizes: HashMap<String, (f64, f64, f64, f64)>,
     /// Last `pointerMove` sent to each node under the pointer that asked for it: node and position.
@@ -2290,6 +2297,9 @@ impl Tree {
             svgs: HashMap::default(),
             virtual_measurements: HashMap::default(),
             pending_layout_events: Vec::new(),
+            hover_after_scroll: false,
+            hover_scrolled: false,
+            pointer_hovers: true,
             reported_sizes: HashMap::default(),
             last_pointer_report: Vec::new(),
             pointer_capture: None,
@@ -2497,6 +2507,28 @@ impl Tree {
         }
         self.advance_scroll_animations();
         self.advance_overscroll();
+        let events = self.hover_scrolled_content();
+        self.pending_motion_events.extend(events);
+    }
+    /// After a scroll moved content under the resting pointer: what is under it now hovers,
+    /// its hover transitions starting this frame as a pointer move's would.
+    fn hover_scrolled_content(&mut self) -> Vec<Value> {
+        if !std::mem::take(&mut self.hover_after_scroll)
+            || !self.pointer_hovers
+            || self.mouse.0 < 0.0
+            || self.scroll_drag.is_some()
+        {
+            return vec![];
+        }
+        let events = self.hover_at_pointer();
+        self.sync_state_transitions();
+        // The cursor also follows the run or text under the pointer within the same node.
+        self.hover_scrolled = true;
+        events
+    }
+    /// A scroll moved content under the resting pointer since the last call: its cursor shape.
+    pub fn take_hover_scrolled(&mut self) -> bool {
+        std::mem::take(&mut self.hover_scrolled)
     }
     fn advance_scroll_animations(&mut self) {
         if self.scroll_animations.is_empty() {
@@ -4301,6 +4333,7 @@ impl Tree {
             if changed {
                 self.dirty.paint = true;
                 self.dirty.full_paint = true;
+                self.hover_after_scroll = true;
             }
             if !changed && scroll_request.is_none() {
                 continue;
@@ -4392,6 +4425,9 @@ impl Tree {
             self.dirty.layout = true;
             self.compute_layout(width, height)?;
         }
+        // A `scrollTo` or a layout clamp moved content under the pointer.
+        let events = self.hover_scrolled_content();
+        self.pending_layout_events.extend(events);
         Ok(())
     }
 
@@ -4877,9 +4913,10 @@ impl Tree {
         }
         entry.scroll_x = entry.scroll_x.clamp(0.0, entry.scroll_max_x);
         entry.scroll = entry.scroll.clamp(0.0, entry.scroll_max);
-        if follow
-            && ((entry.scroll_x - before_x).abs() > 1e-6 || (entry.scroll - before_y).abs() > 1e-6)
-        {
+        let moved =
+            (entry.scroll_x - before_x).abs() > 1e-6 || (entry.scroll - before_y).abs() > 1e-6;
+        self.hover_after_scroll |= moved;
+        if follow && moved {
             let (offset, max) = if horizontal {
                 (entry.scroll_x, entry.scroll_max_x)
             } else {
@@ -7832,6 +7869,7 @@ impl Tree {
                     }
                     self.dirty.paint = true;
                     self.dirty.full_paint = true;
+                    self.hover_after_scroll = true;
                     if variable_list {
                         virtual_scrolls.push(parent_id);
                     }
@@ -8285,12 +8323,31 @@ impl Tree {
         events.push(json!({"type":"dragMove", "id":id, "x":x, "y":y, "over":over}));
         Some(events)
     }
+    /// What the pointer rests on now: its hover styles, and `hover` events when that changed.
+    fn hover_at_pointer(&mut self) -> Vec<Value> {
+        let next = self.hit_root(false);
+        let mut events = vec![];
+        if next != self.hovered {
+            if let Some(id) = &self.hovered {
+                events.push(json!({"type":"hover", "id":id, "entered":false}));
+            }
+            if let Some(id) = &next {
+                events.push(json!({"type":"hover", "id":id, "entered":true}));
+            }
+            self.hovered = next;
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        }
+        self.refresh_hover_chain();
+        events
+    }
     pub fn pointer_move(&mut self, x: f64, y: f64) -> Vec<Value> {
         // A mouse or touchpad moved: the next wheel event picks its area afresh.
         if self.mouse != (x, y) {
             self.wheel_latch = None;
         }
         self.mouse = (x, y);
+        self.pointer_hovers = true;
         self.long_press_move(x, y);
         if self.text_dragging
             && let Some(id) = self.focused.clone()
@@ -8309,20 +8366,8 @@ impl Tree {
             let grab = drag.grab;
             return self.drag_scrollbar(&id, axis, grab);
         }
-        let next = self.hit_root(false);
-        let mut events = vec![];
-        if next != self.hovered {
-            if let Some(id) = &self.hovered {
-                events.push(json!({"type":"hover", "id":id, "entered":false}));
-            }
-            if let Some(id) = &next {
-                events.push(json!({"type":"hover", "id":id, "entered":true}));
-            }
-            self.hovered = next;
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
-        }
-        self.refresh_hover_chain();
+        self.hover_after_scroll = false;
+        let mut events = self.hover_at_pointer();
         events.extend(self.report_pointer());
         if let Some(drag_events) = self.pointer_drag_move() {
             events.extend(drag_events);
@@ -8943,6 +8988,7 @@ impl Tree {
         }
         entry.scroll_x = next_x;
         entry.scroll = next_y;
+        self.hover_after_scroll = true;
         let variable_list = entry.node.extra().virtual_list.is_some();
         if variable_list {
             entry.virtual_following_tail = entry
