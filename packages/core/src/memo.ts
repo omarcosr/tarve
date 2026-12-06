@@ -64,9 +64,28 @@ export interface CompareContext {
 }
 let context: CompareContext | undefined;
 
-/** The copy of a shared object, and the compiles that last checked it and last saw it change. */
-interface SharedCopy { copy: unknown; checkedAt: number; changedAt: number }
+const CHECKED = Symbol("checked");
+const CHANGED = Symbol("changed");
+const HELD = Symbol("held");
+/**
+ * The copy of a shared object, carrying the compiles that last checked it and last saw it change:
+ * no record beside each copy for every collection to walk. A value `copyData` keeps by reference
+ * (a class instance) is held in a wrapper, the app's object never written.
+ */
+interface SharedCopy { [CHECKED]: number; [CHANGED]: number; [HELD]?: unknown }
 const sharedCopies = new WeakMap<object, SharedCopy>();
+
+function newCopy(value: object, now: number): SharedCopy {
+  const data = copyData(value);
+  const copy = (data === value ? { [HELD]: value } : data) as SharedCopy;
+  copy[CHECKED] = now;
+  copy[CHANGED] = now;
+  return copy;
+}
+
+function copied(copy: SharedCopy): unknown {
+  return HELD in copy ? copy[HELD] : copy;
+}
 
 /** A copy of plain data: arrays and plain objects copied, anything else (VNodes, functions) by reference. */
 function copyData(value: unknown): unknown {
@@ -103,12 +122,11 @@ function sameAsCopy(value: unknown, copy: unknown): boolean {
 function sharedUnchanged(value: object, at: CompareContext): boolean {
   const known = sharedCopies.get(value);
   if (known === undefined) {
-    sharedCopies.set(value, { copy: copyData(value), checkedAt: at.now, changedAt: at.now });
+    sharedCopies.set(value, newCopy(value, at.now));
     at.firstShared = true;
     return false;
   }
-  checkShared(value, known, at.now);
-  return known.changedAt <= at.compiledAt;
+  return checkShared(value, known, at.now)[CHANGED] <= at.compiledAt;
 }
 
 /**
@@ -125,14 +143,14 @@ export function noteSwapped(at: CompareContext): void {
   }
 }
 
-/** Compares a shared object with its copy once per compile; a change takes a new copy, marked `now`. */
-function checkShared(value: object, known: SharedCopy, now: number): void {
-  if (known.checkedAt === now) return;
-  known.checkedAt = now;
-  if (!sameAsCopy(value, known.copy)) {
-    known.copy = copyData(value);
-    known.changedAt = now;
-  }
+/** Compares a shared object with its copy once per compile; a change takes a new copy, marked `now`. The copy now. */
+function checkShared(value: object, known: SharedCopy, now: number): SharedCopy {
+  if (known[CHECKED] === now) return known;
+  known[CHECKED] = now;
+  if (sameAsCopy(value, copied(known))) return known;
+  const fresh = newCopy(value, now);
+  sharedCopies.set(value, fresh);
+  return fresh;
 }
 
 /**
@@ -163,15 +181,14 @@ export function noteSharedAt(value: unknown, now: number): void {
 function noteCopy(value: object, now: number): void {
   const known = sharedCopies.get(value);
   if (known !== undefined) checkShared(value, known, now);
-  else sharedCopies.set(value, { copy: copyData(value), checkedAt: now, changedAt: now });
+  else sharedCopies.set(value, newCopy(value, now));
 }
 
 /** An entry's object compared with a different one: it must still hold what it held when the entry compiled. */
 function oldUnchanged(x: object, at: CompareContext): boolean {
   const known = sharedCopies.get(x);
   if (known === undefined) return true;
-  checkShared(x, known, at.now);
-  return known.changedAt <= at.compiledAt;
+  return checkShared(x, known, at.now)[CHANGED] <= at.compiledAt;
 }
 
 /** `on` and a capital: an event handler prop. */
