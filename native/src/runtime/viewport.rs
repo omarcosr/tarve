@@ -92,6 +92,54 @@ pub(super) fn set_ime_allowed(window: &Window, allowed: bool) {
 }
 
 impl App {
+    /// While the renderer shows anchored overlays past the window (Windows' D3D11), gives the
+    /// monitor's work area to the tree (root coordinates: where it places them) and to the
+    /// renderer (client device pixels: what popups are cut to); otherwise neither has one and
+    /// overlays stay inside the window. Called as the window shows, moves, resizes, changes
+    /// scale or activates, and when the renderer no longer matches (`overlay_area_stale`).
+    pub(super) fn sync_overlay_area(&mut self) {
+        let GraphicsState::Ready(graphics) = &mut self.graphics else {
+            return;
+        };
+        let Some(window) = self.window.as_deref() else {
+            return;
+        };
+        let area = graphics
+            .draws_beyond_root()
+            .then(|| {
+                let (position, size) = window_work_area(window)?;
+                let client = window.inner_position().ok()?;
+                let (x0, y0) = (
+                    (position.x - client.x) as f32,
+                    (position.y - client.y) as f32,
+                );
+                Some([x0, y0, x0 + size.width as f32, y0 + size.height as f32])
+            })
+            .flatten();
+        graphics.set_beyond_area(area);
+        let scale = window.scale_factor();
+        self.tree.set_overlay_area(area.map(|[x0, y0, x1, y1]| {
+            vello::kurbo::Rect::new(
+                f64::from(x0) / scale,
+                f64::from(y0) / scale,
+                f64::from(x1) / scale,
+                f64::from(y1) / scale,
+            )
+        }));
+    }
+
+    /// The renderer was made again or its popups failed: the work area it and the tree hold
+    /// no longer match what it can show.
+    pub(super) fn overlay_area_stale(&self) -> bool {
+        match &self.graphics {
+            GraphicsState::Ready(graphics) => {
+                graphics.draws_beyond_root() != graphics.has_beyond_area()
+                    || graphics.has_beyond_area() != self.tree.has_overlay_area()
+            }
+            _ => false,
+        }
+    }
+
     /// Android: the user can hide the soft keyboard (Back, the keyboard's own hide key) while
     /// the editor keeps focus, which `set_ime_allowed`'s cache never hears about. A press on
     /// the focused editor forgets the cached value, so the next `sync_cursor` shows it again.

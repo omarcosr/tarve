@@ -654,7 +654,14 @@ unsafe fn upload_spin(
             bottom: offset.y as u32 + size.1,
             back: 1,
         };
-        context.UpdateSubresource(&texture, 0, Some(&region), bgra.as_ptr().cast(), size.0 * 4, 0);
+        context.UpdateSubresource(
+            &texture,
+            0,
+            Some(&region),
+            bgra.as_ptr().cast(),
+            size.0 * 4,
+            0,
+        );
         surface.EndDraw().map_err(win)
     }
 }

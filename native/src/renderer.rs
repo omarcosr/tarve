@@ -1301,6 +1301,52 @@ impl Graphics {
         let _ = enabled;
     }
 
+    /// Whether anchored overlays show past the window (Windows' D3D11 renderer).
+    pub(crate) fn draws_beyond_root(&self) -> bool {
+        match &self.backend {
+            #[cfg(target_os = "windows")]
+            GraphicsImpl::D3d11(graphics) => graphics.draws_beyond_root(),
+            _ => false,
+        }
+    }
+
+    /// Whether the renderer holds the work area its popups are cut to.
+    pub(crate) fn has_beyond_area(&self) -> bool {
+        match &self.backend {
+            #[cfg(target_os = "windows")]
+            GraphicsImpl::D3d11(graphics) => graphics.has_beyond_area(),
+            _ => false,
+        }
+    }
+
+    /// The monitor's work area in the window's client device pixels while overlays show past
+    /// the window, else `None`.
+    pub(crate) fn set_beyond_area(&mut self, area: Option<[f32; 4]>) {
+        #[cfg(target_os = "windows")]
+        if let GraphicsImpl::D3d11(graphics) = &mut self.backend {
+            graphics.set_beyond_area(area);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = area;
+    }
+
+    /// The window moved: the popups of overlays shown past it follow.
+    pub(crate) fn follow_popups(&self) {
+        #[cfg(target_os = "windows")]
+        if let GraphicsImpl::D3d11(graphics) = &self.backend {
+            graphics.follow_popups();
+        }
+    }
+
+    /// Why overlays stopped showing past the window, once.
+    pub(crate) fn take_popup_error(&mut self) -> Option<String> {
+        match &mut self.backend {
+            #[cfg(target_os = "windows")]
+            GraphicsImpl::D3d11(graphics) => graphics.take_popup_error(),
+            _ => None,
+        }
+    }
+
     /// Spinner layers could not be made for the frame just prepared: paint them in the next.
     pub(crate) fn take_spin_fallback(&mut self) -> bool {
         match &mut self.backend {

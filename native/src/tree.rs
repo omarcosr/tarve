@@ -1677,6 +1677,9 @@ pub struct Tree {
     window_fullscreen: bool,
     /// Where the root sits in the window and its size (Android: inside the system bars).
     pub viewport: (f32, f32, f32, f32),
+    /// The monitor's work area in root coordinates, where a platform that draws popups past the
+    /// window (`popup::beyond_root`) gives anchored overlays room; `None` keeps them in the root.
+    overlay_area: Option<BoxRect>,
     pub dirty: Dirty,
     pub hovered: Option<String>,
     /// Every node under the pointer that has a `hover` style, ancestors
@@ -2324,6 +2327,7 @@ impl Tree {
             window_chrome_suppressed: false,
             window_fullscreen: false,
             viewport: (0.0, 0.0, 0.0, 0.0),
+            overlay_area: None,
             dirty: Dirty::all(),
             hovered: None,
             hover_styled: Vec::new(),
@@ -5322,7 +5326,9 @@ impl Tree {
         let root_rect = self.entries[&self.root].rect;
         self.paint_node(&self.root.clone(), Vec2::ZERO, scale, root_rect, target);
         self.paint_status_bar_strip(scale, target);
-        // In the order hit testing uses (`refresh_stacking`).
+        // In the order hit testing uses (`refresh_stacking`). From the first layer shown past
+        // the window on, each is drawn in a popup window (`beyond_root`).
+        let mut beyond = false;
         for portal in self.portal_order.clone() {
             let offset = self.ancestor_scroll_offset(&portal);
             // It paints apart from what holds it but reads it (`currentColor`, a link's colour,
@@ -5333,7 +5339,20 @@ impl Tree {
                 })
                 .any(|key| self.paint_changed.contains(&key));
             self.paint_changed_depth += usize::from(changed_above);
-            self.paint_node(&portal, offset, scale, root_rect, target);
+            let clip = self.portal_clip(&portal, root_rect);
+            beyond = beyond || (self.overlay_area.is_some() && self.past_root(&portal));
+            if beyond {
+                let region: Vec<_> = self
+                    .beyond_root_region(&portal)
+                    .into_iter()
+                    .map(|rect| rect.scale_from_origin(scale))
+                    .collect();
+                target.begin_beyond_root(&portal, &region);
+            }
+            self.paint_node(&portal, offset, scale, clip, target);
+            if beyond {
+                target.end_beyond_root();
+            }
             self.paint_changed_depth -= usize::from(changed_above);
         }
         self.paint_frame_overlay(scale, root_rect, target);
@@ -7360,7 +7379,7 @@ impl Tree {
             if let Some(path) = self.hover_path_in(
                 portal,
                 self.ancestor_scroll_offset(portal),
-                root_rect,
+                self.portal_clip(portal, root_rect),
                 self.mouse.into(),
                 self.pointer_muted_above(portal),
             ) {
@@ -7428,7 +7447,7 @@ impl Tree {
             if let Some(id) = self.hit(
                 portal,
                 self.ancestor_scroll_offset(portal),
-                root_rect,
+                self.portal_clip(portal, root_rect),
                 scroll_only,
                 self.mouse.into(),
                 self.pointer_muted_above(portal),
@@ -7450,7 +7469,11 @@ impl Tree {
         let root_rect = self.entries[&self.root].rect;
         let portals = &self.portal_order;
         for portal in portals.iter().rev() {
-            match self.selectable_text_hit(portal, self.ancestor_scroll_offset(portal), root_rect) {
+            match self.selectable_text_hit(
+                portal,
+                self.ancestor_scroll_offset(portal),
+                self.portal_clip(portal, root_rect),
+            ) {
                 SelectableTextHit::Text(id) => return Some(id),
                 SelectableTextHit::Blocked => return None,
                 SelectableTextHit::Miss => {}
@@ -7992,7 +8015,12 @@ impl Tree {
         if entry.node.extra().control.is_none() {
             return vec![];
         }
-        let control = entry.node.extra_mut().control.as_mut().expect("checked above");
+        let control = entry
+            .node
+            .extra_mut()
+            .control
+            .as_mut()
+            .expect("checked above");
         let steps = ((value - control.min) / control.step).round();
         let next = (control.min + steps * control.step).clamp(control.min, control.max);
         let tolerance = f64::EPSILON * next.abs().max(control.value.abs()).max(1.0);

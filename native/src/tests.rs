@@ -4647,7 +4647,8 @@ fn a_label_that_showed_many_strings_leaves_none_of_them_once_removed() {
     let _ = tree.scene(1.0);
     let key = tree.key_of("clock");
     for second in 1..5 {
-        tree.patch(vec![label(&format!("12:00:0{second}"))]).unwrap();
+        tree.patch(vec![label(&format!("12:00:0{second}"))])
+            .unwrap();
         tree.compute(800.0, 600.0).unwrap();
         let _ = tree.scene(1.0);
     }

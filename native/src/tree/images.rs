@@ -84,7 +84,7 @@ impl Tree {
     pub(super) fn plan_images(&mut self, scale: f64) {
         self.collect_decoded_images();
         let window = self.entries[&self.root].rect;
-        let near = window.inflate(window.width(), window.height());
+        let near = self.near_with_overlays(window.inflate(window.width(), window.height()));
         let entries = &self.entries;
         self.image_ids.retain(|id| {
             entries
@@ -200,7 +200,7 @@ impl Tree {
     /// Nothing is fetched before a paint draws it, as `loading="lazy"`.
     pub(super) fn want_painted_remote_images(&mut self) {
         let painted = std::mem::take(&mut self.remote_painted);
-        let window = self.entries[&self.root].rect;
+        let window = self.near_with_overlays(self.entries[&self.root].rect);
         let mut on_screen: HashSet<&str> = HashSet::default();
         if !self.remote_last.is_empty() {
             for id in &self.image_ids {

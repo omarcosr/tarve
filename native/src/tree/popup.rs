@@ -1,7 +1,214 @@
-//! Where a node's box starts, and the popups that move so they stay inside the window.
-use super::{BoxRect, Tree, Vec2};
+//! Where a node's box starts, and the popups that move so they stay inside the window, or
+//! inside the monitor's work area where the platform draws them past the window.
+use super::{Affine, BoxRect, Tree, Vec2};
 
 impl Tree {
+    /// The monitor's work area in root coordinates, given by a platform that draws anchored
+    /// overlays past the window (Windows' D3D11 renderer); `None` keeps them inside the root.
+    pub(crate) fn set_overlay_area(&mut self, area: Option<BoxRect>) {
+        if self.overlay_area == area {
+            return;
+        }
+        self.overlay_area = area;
+        // Only open overlays are placed against it: a window moved with none lays out nothing.
+        let open: Vec<_> = self
+            .portal_order
+            .iter()
+            .filter(|id| self.anchored_overlay(id))
+            .filter_map(|id| self.entries.key(id))
+            .collect();
+        for key in open {
+            let entry = &mut self.entries[key];
+            entry.layout_dirty = true;
+            entry.inset_only = false;
+            self.dirty_entries.insert(key);
+            self.dirty.layout = true;
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        }
+    }
+
+    pub(crate) fn has_overlay_area(&self) -> bool {
+        self.overlay_area.is_some()
+    }
+
+    /// Where anchored overlays are placed: the work area joined with the root (a full-screen
+    /// window's own client area is room too), or the root alone.
+    pub(super) fn placement_area(&self) -> BoxRect {
+        let root = self.entries[&self.root].rect;
+        self.overlay_area.map_or(root, |area| area.union(root))
+    }
+
+    /// A portal layer anchored to the box it opens from: a popup (it dismisses on outside
+    /// presses: a menu, popover, select list) or one that flips around its anchor
+    /// (`positionTryFallbacks`: a tooltip). Modals and unanchored overlays are not.
+    pub(super) fn anchored_overlay(&self, id: &str) -> bool {
+        let Some(entry) = self.entries.get(id) else {
+            return false;
+        };
+        let node = &entry.node;
+        if !node.portal || node.modal || entry.parent.is_none() || !self.is_portal_root(id) {
+            return false;
+        }
+        let key = "positionTryFallbacks";
+        node.dismiss_on_outside
+            || node.style.get(key).is_some()
+            || entry
+                .children
+                .first()
+                .is_some_and(|child| self.entries[*child].node.style.get(key).is_some())
+    }
+
+    /// Whether the portal layer `id` is drawn past the window, in a window of its own: it shows
+    /// past it, or a layer under it in `portal_order` does (a popup window covers what the window
+    /// draws, so every layer above one goes in a popup window too, stacked in the same order).
+    /// Its node stays in the tree (focus, keys, hit testing). `paint` walks the layers the same.
+    pub(crate) fn beyond_root(&self, id: &str) -> bool {
+        if self.overlay_area.is_none() {
+            return false;
+        }
+        let mut past = false;
+        for layer in &self.portal_order {
+            past = past || self.past_root(layer);
+            if layer == id {
+                return past;
+            }
+        }
+        false
+    }
+
+    /// Whether the portal layer `id` shows past the window: an anchored overlay, placed in the
+    /// work area (`set_overlay_area`), that does not fit in the root.
+    pub(super) fn past_root(&self, id: &str) -> bool {
+        if !self.anchored_overlay(id) {
+            return false;
+        }
+        let root = self.entries[&self.root].rect;
+        let shown = self.entries[id].bounds - self.ancestor_scroll_offset(id);
+        const SLACK: f64 = 0.5;
+        shown.x0 < root.x0 - SLACK
+            || shown.y0 < root.y0 - SLACK
+            || shown.x1 > root.x1 + SLACK
+            || shown.y1 > root.y1 + SLACK
+    }
+
+    /// The area a portal layer paints and is hit in: the placement area for an anchored overlay
+    /// that may show past the window, or any layer drawn past it (a modal declared in a popup's
+    /// content sits where that popup is), else the root.
+    pub(super) fn portal_clip(&self, id: &str, root: BoxRect) -> BoxRect {
+        if self.overlay_area.is_some() && (self.anchored_overlay(id) || self.beyond_root(id)) {
+            self.placement_area()
+        } else {
+            root
+        }
+    }
+
+    /// Where the layer `id` takes the pointer, in root coordinates: the boxes `hit` stops at in
+    /// its subtree (targets, `block` surfaces, scroll areas, delegating labels), each cut by the
+    /// clips it is hit within. What it lets through (a muted box, a plain lane around a tooltip,
+    /// a disabled subtree) is not part of it: a press there reaches what lies below.
+    pub(crate) fn beyond_root_region(&self, id: &str) -> Vec<BoxRect> {
+        let mut region = Vec::new();
+        let clip = self.portal_clip(id, self.entries[&self.root].rect);
+        self.collect_hit_region(
+            id,
+            self.ancestor_scroll_offset(id),
+            clip,
+            Affine::IDENTITY,
+            self.pointer_muted_above(id),
+            &mut region,
+        );
+        // A press anywhere in a dismissable layer's bounds is no outside press
+        // (`outside_dismissal_at_pointer`): padding and borders stay the owner's.
+        let entry = &self.entries[id];
+        if entry.node.dismiss_on_outside {
+            let offset = self.ancestor_scroll_offset(id);
+            let bounds = (entry.bounds + Vec2::new(-offset.x, -offset.y)).intersect(clip);
+            if !bounds.is_zero_area() {
+                region.push(bounds);
+            }
+        }
+        region
+    }
+
+    /// `hit`'s walk, gathering where it would return a node instead of testing one point.
+    /// `space` maps the node's layout space to the root's (the transforms above it).
+    fn collect_hit_region(
+        &self,
+        id: &str,
+        offset: Vec2,
+        clip: BoxRect,
+        space: Affine,
+        muted: bool,
+        region: &mut Vec<BoxRect>,
+    ) {
+        let entry = &self.entries[id];
+        let (space, clip) = match self.node_transform(id, offset) {
+            Some(transform) => (
+                space * transform,
+                transform.inverse().transform_rect_bbox(clip),
+            ),
+            None => (space, clip),
+        };
+        let bounds = entry.bounds + Vec2::new(-offset.x, -offset.y);
+        if bounds.intersect(clip).is_zero_area()
+            || entry.node.disabled
+            || entry.node.string("display", "flex") == "none"
+        {
+            return;
+        }
+        let muted = Self::pointer_muted(&entry.node, muted);
+        let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
+        let clip = if super::clips_overflow(&entry.node) {
+            clip.intersect(rect)
+        } else {
+            clip
+        };
+        for &child in entry.children.iter() {
+            if self.entries[child].node.portal && !entry.node.portal {
+                continue;
+            }
+            self.collect_hit_region(
+                self.entries.id(child),
+                offset + Vec2::new(entry.scroll_x, entry.scroll),
+                clip,
+                space,
+                muted,
+                region,
+            );
+        }
+        if muted {
+            return;
+        }
+        let node = &entry.node;
+        let pointer = node.string("pointerEvents", "auto");
+        let takes = node.interactive()
+            || node.kind == "markdown"
+            || pointer == "block"
+            || (pointer == "delegate" && self.pointer_delegate(id).is_some())
+            || node.drag_region
+            || node.pinch
+            || node.modal
+            || (matches!(node.kind.as_str(), "scroll" | "textarea")
+                && (entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0))
+            || (node.kind == "code" && entry.scroll_max_x > 0.0);
+        let shown = rect.intersect(clip);
+        if takes && !shown.is_zero_area() {
+            region.push(space.transform_rect_bbox(shown));
+        }
+    }
+
+    /// The near area a layout lays out ahead (`near`), reaching the work area while an anchored
+    /// overlay is open, so what one shows past the window is never left out.
+    pub(super) fn near_with_overlays(&self, near: BoxRect) -> BoxRect {
+        match self.overlay_area {
+            Some(area) if self.portal_order.iter().any(|id| self.anchored_overlay(id)) => {
+                near.union(area)
+            }
+            _ => near,
+        }
+    }
+
     /// The absolute origin of `id`, whose parent starts at `parent`.
     pub(super) fn layout_origin(
         &self,
@@ -29,7 +236,10 @@ impl Tree {
             (entry.node.portal && entry.node.dismiss_on_outside && entry.node.id != self.root)
                 .then(|| {
                     let anchor = self.entries[entry.parent.as_ref()?].rect;
-                    Some((anchor, self.entries[&self.root].rect))
+                    Some((
+                        anchor,
+                        self.portal_clip(&entry.node.id, self.entries[&self.root].rect),
+                    ))
                 })
                 .flatten();
         Ok(match popup_frame {
@@ -157,7 +367,7 @@ impl Tree {
             return Vec2::ZERO;
         }
         let anchor = self.entries[parent].rect;
-        let viewport = self.entries[&self.root].rect;
+        let viewport = self.portal_clip(id, self.entries[&self.root].rect);
         let scroll = self.scroll_offset(id);
         let fits = |shift: Vec2| {
             let shown = rect + shift - scroll;

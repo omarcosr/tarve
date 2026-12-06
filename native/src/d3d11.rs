@@ -383,6 +383,14 @@ impl VideoView {
     }
 }
 
+/// An overlay this frame draws past the window (`PaintTarget::begin_beyond_root`): its commands
+/// and where it takes the pointer (device pixels of the window's client area).
+struct BeyondRequest {
+    id: String,
+    region: Vec<vello::kurbo::Rect>,
+    commands: std::ops::Range<usize>,
+}
+
 /// A video this frame could show in its own layer.
 struct OverlayRequest {
     id: String,
@@ -459,6 +467,9 @@ struct RecordedSpan {
     /// then paints different vertices and clip commands.
     clip: ShaderClip,
     stencil: usize,
+    /// Painted for a popup past the window: its glyphs are grayscale (ClearType needs an
+    /// opaque target), so it is reused only there.
+    beyond: bool,
 }
 
 #[derive(Clone)]
@@ -731,6 +742,26 @@ pub(crate) struct D3d11Graphics {
     /// Spinner layers failed here: spinners paint in the frame from now on (video and
     /// `<surface>` layers, which `composition_failed` stands for, are left to try).
     spin_layers_failed: bool,
+    /// The monitor's work area in the window's client device pixels, given while the window
+    /// shows overlays past itself (`set_beyond_area`): popups are cut to it.
+    beyond_area: Option<[f32; 4]>,
+    /// The overlay being painted past the window: id, region, first command.
+    beyond_open: Option<(String, Vec<vello::kurbo::Rect>, usize)>,
+    /// This frame's overlays past the window, bottom to top, and the command ranges popups draw
+    /// instead of the window (ascending; the window's passes skip them).
+    beyond_requests: Vec<BeyondRequest>,
+    detached: Vec<std::ops::Range<usize>>,
+    /// The popup windows, while any shows.
+    popups: Option<popups::Popups>,
+    /// A popup window could not be made here: overlays stay in the window from now on.
+    popups_failed: bool,
+    /// Why, until the runtime reports it (`take_popup_error`).
+    popup_error: Option<String>,
+    /// A frame was prepared since the popups were last drawn.
+    popups_fresh: bool,
+    /// Bumped as a texture's content or address may now stand for something else (the same
+    /// moments the tile hashes are forgotten for it): popups drawn before draw again.
+    texture_epoch: u64,
     /// Videos whose layer could not be made (no YUV swap chains): drawn in the frame.
     overlay_blocked: HashSet<String>,
     /// Clears the UI's alpha under a video layer (antialiased at clipped edges).
@@ -969,6 +1000,15 @@ impl D3d11Graphics {
             spins_paused: false,
             spin_fallback: false,
             spin_layers_failed: false,
+            beyond_area: None,
+            beyond_open: None,
+            beyond_requests: Vec::new(),
+            detached: Vec::new(),
+            popups: None,
+            popups_failed: false,
+            popup_error: None,
+            popups_fresh: false,
+            texture_epoch: 0,
             overlay_blocked: HashSet::default(),
             punch_blend,
             overlay_error: None,
@@ -1045,8 +1085,11 @@ impl D3d11Graphics {
         self.overlay_requests.clear();
         self.surface_requests.clear();
         self.backdrop_requests.clear();
+        self.beyond_requests.clear();
+        self.beyond_open = None;
         if self.glyph_atlas_exhausted {
             self.tile_hashes.clear();
+            self.texture_epoch += 1;
             self.glyphs.clear();
             self.glyph_atlases.clear();
             let atlas = match create_glyph_atlas(&self.device) {
@@ -1061,6 +1104,7 @@ impl D3d11Graphics {
         }
         if self.cleartype.begin_frame(&self.device, self.transparent) {
             self.tile_hashes.clear();
+            self.texture_epoch += 1;
             self.previous.spans.clear();
         }
         let mut target = D3d11PaintTarget {
@@ -1082,8 +1126,10 @@ impl D3d11Graphics {
             .retain(|key, _| self.used_images.contains(key) || self.pinned_images.contains(key));
         if self.images.len() != images {
             self.tile_hashes.clear();
+            self.texture_epoch += 1;
         }
         self.prepared = true;
+        self.popups_fresh = true;
         Ok(())
     }
 
@@ -1693,6 +1739,11 @@ impl D3d11Graphics {
                 "D3D11 frame was not prepared before presentation".into(),
             ));
         }
+        // Popups show with the frame that prepared them: placed (and their commands left out
+        // of the window's passes) before it draws, drawn after it presents.
+        if self.popups_fresh {
+            self.sync_popups();
+        }
         if let Some(timer) = &mut self.gpu_timer {
             timer.begin(&self.context);
         }
@@ -1747,6 +1798,11 @@ impl D3d11Graphics {
         if !rects.as_ref().is_some_and(Vec::is_empty) {
             self.back_buffer ^= 1;
         }
+        if std::mem::take(&mut self.popups_fresh)
+            && let Err(error) = self.draw_popups()
+        {
+            return Err(self.classify_gpu_error("D3D11 popup draw", error));
+        }
         // Layer moves and holes show with the frame that drew them.
         if let Some(composition) = &mut self.composition
             && let Err(error) = composition.commit()
@@ -1762,6 +1818,234 @@ impl D3d11Graphics {
             self.retired_chain = None;
         }
         Ok(())
+    }
+
+    /// Whether this renderer draws overlays past the window: frames drawn whole into the swap
+    /// chain (not MSAA tiles, whose geometry has no edge coverage for a popup's target), and
+    /// popup windows not failed here.
+    pub(crate) fn draws_beyond_root(&self) -> bool {
+        self.tile.is_none() && !self.popups_failed
+    }
+
+    /// The monitor's work area in the window's client device pixels while the window shows
+    /// overlays past itself; `None` keeps them in the window. Popups are cut to it joined with
+    /// the client area, where the tree places them.
+    pub(crate) fn set_beyond_area(&mut self, area: Option<[f32; 4]>) {
+        self.beyond_area = area;
+    }
+
+    pub(crate) fn has_beyond_area(&self) -> bool {
+        self.beyond_area.is_some()
+    }
+
+    /// Why popup windows stopped, once.
+    pub(crate) fn take_popup_error(&mut self) -> Option<String> {
+        self.popup_error.take()
+    }
+
+    /// The window moved: its popups go with it.
+    pub(crate) fn follow_popups(&self) {
+        if let Some(popups) = &self.popups {
+            popups.follow();
+        }
+    }
+
+    /// The device pixels a popup covers: what its commands draw (each cut by the stencil clips
+    /// it draws in) and where it takes the pointer, within `area`, rounded out; empty when that
+    /// is nothing.
+    fn popup_rect(&self, request: &BeyondRequest, area: [f32; 4]) -> [i32; 4] {
+        let (width, height) = (self.width as f32, self.height as f32);
+        let mut clips: Vec<[f32; 4]> = Vec::new();
+        let mut covered = request.region.iter().fold(
+            [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+            |covered, rect| {
+                [
+                    covered[0].min(rect.x0 as f32),
+                    covered[1].min(rect.y0 as f32),
+                    covered[2].max(rect.x1 as f32),
+                    covered[3].max(rect.y1 as f32),
+                ]
+            },
+        );
+        let range = request.commands.clone();
+        for index in range {
+            let mut bounds = self.command_raw_bounds(index, width, height);
+            if let Some(clip) = clips.last() {
+                bounds = [
+                    bounds[0].max(clip[0]),
+                    bounds[1].max(clip[1]),
+                    bounds[2].min(clip[2]),
+                    bounds[3].min(clip[3]),
+                ];
+            }
+            match &self.commands[index] {
+                DrawCommand::PushClip { .. } => clips.push(bounds),
+                DrawCommand::PopClip { .. } => {
+                    clips.pop();
+                }
+                DrawCommand::Draw { .. } | DrawCommand::Glass { .. } => {
+                    if bounds[0] < bounds[2] && bounds[1] < bounds[3] {
+                        covered = [
+                            covered[0].min(bounds[0]),
+                            covered[1].min(bounds[1]),
+                            covered[2].max(bounds[2]),
+                            covered[3].max(bounds[3]),
+                        ];
+                    }
+                }
+            }
+        }
+        let rect = [
+            covered[0].max(area[0]).floor() as i32,
+            covered[1].max(area[1]).floor() as i32,
+            covered[2].min(area[2]).ceil() as i32,
+            covered[3].min(area[3]).ceil() as i32,
+        ];
+        if rect[0] < rect[2] && rect[1] < rect[3] {
+            rect
+        } else {
+            [0; 4]
+        }
+    }
+
+    /// The popups of the frame just prepared: made for overlays new to it, placed over what
+    /// they draw, closed with their overlays; their commands leave the window's passes. An
+    /// overlay whose popup cannot be made stays in the window.
+    fn sync_popups(&mut self) {
+        self.detached.clear();
+        // Where the tree places overlays: the work area joined with the window's own client area
+        // (`Tree::placement_area`).
+        let client = [0.0, 0.0, self.width as f32, self.height as f32];
+        let area = self
+            .beyond_area
+            .filter(|_| self.draws_beyond_root())
+            .map(|area| {
+                [
+                    area[0].min(client[0]),
+                    area[1].min(client[1]),
+                    area[2].max(client[2]),
+                    area[3].max(client[3]),
+                ]
+            });
+        let requests = std::mem::take(&mut self.beyond_requests);
+        if let Some(popups) = &mut self.popups {
+            popups
+                .shown
+                .retain(|id, _| area.is_some() && requests.iter().any(|request| request.id == *id));
+        }
+        if let Some(area) = area {
+            for request in &requests {
+                if let Err(error) = self.show_popup(request, area) {
+                    // Drawn in the window, this frame and from now on.
+                    self.popups_failed = true;
+                    self.popup_error = Some(format!(
+                        "Overlays stay inside the window: a popup window failed ({error})"
+                    ));
+                    self.popups = None;
+                    self.detached.clear();
+                    break;
+                }
+                if !request.commands.is_empty() {
+                    self.detached.push(request.commands.clone());
+                }
+            }
+        }
+        if let Some(popups) = &mut self.popups {
+            if popups.shown.is_empty() {
+                self.popups = None;
+            } else {
+                // As the tree stacks the layers, for what shows and what takes the pointer.
+                popups.stack(requests.iter().map(|request| request.id.clone()).collect());
+            }
+        }
+        self.beyond_requests = requests;
+    }
+
+    fn show_popup(&mut self, request: &BeyondRequest, area: [f32; 4]) -> Result<(), String> {
+        let rect = self.popup_rect(request, area);
+        let size = ((rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32);
+        if self.popups.is_none() {
+            self.popups = Some(popups::Popups::new(&self.device)?);
+        }
+        let popups = self.popups.as_mut().expect("made above");
+        if !popups.shown.contains_key(&request.id) {
+            popups.open(&self.device, &self.factory, self.hwnd.0, &request.id, size)?;
+        }
+        popups.fit(&self.device, &request.id, size)?;
+        let popup = popups.shown.get_mut(&request.id).expect("opened above");
+        popup.origin = (rect[0], rect[1]);
+        popup.commands = if size.0 > 0 {
+            request.commands.clone()
+        } else {
+            0..0
+        };
+        popup.window.place(
+            rect,
+            request
+                .region
+                .iter()
+                .map(|rect| {
+                    [
+                        rect.x0.floor() as i32,
+                        rect.y0.floor() as i32,
+                        rect.x1.ceil() as i32,
+                        rect.y1.ceil() as i32,
+                    ]
+                })
+                .collect(),
+        );
+        Ok(())
+    }
+
+    /// Draws each popup's commands into its swap chain, from where it sits in the window's
+    /// device pixels, over a clear (see-through) target, and shows them.
+    fn draw_popups(&self) -> Result<(), String> {
+        let Some(popups) = &self.popups else {
+            return Ok(());
+        };
+        let clear_stencil = windows::Win32::Graphics::Direct3D11::D3D11_CLEAR_STENCIL.0;
+        let (width, height) = (self.width as f32, self.height as f32);
+        for popup in popups.shown.values() {
+            let (Some(view), Some(depth)) = (&popup.view, &popup.depth) else {
+                continue;
+            };
+            // A frame of the window that leaves the popup as it was: it keeps what it shows. One
+            // that draws nothing now (faded out, still mounted) is cleared once.
+            let signature = self.popup_signature(popup);
+            if popup.drawn.get() == Some(signature) {
+                continue;
+            }
+            let (w, h) = (popup.size.0 as f32, popup.size.1 as f32);
+            let (x, y) = (popup.origin.0 as f32, popup.origin.1 as f32);
+            // Window NDC onto the popup's target, as `tile_transform` does for a tile.
+            upload_dynamic(
+                &self.context,
+                &self.target_transform,
+                bytemuck::cast_slice(&[
+                    width / w,
+                    height / h,
+                    (width - 2.0 * x) / w - 1.0,
+                    1.0 - (height - 2.0 * y) / h,
+                ]),
+            )?;
+            self.set_viewport(popup.size.0, popup.size.1);
+            unsafe {
+                self.context.RSSetState(&self.rasterizer);
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(view.clone())]), Some(depth));
+                self.context.ClearRenderTargetView(view, &[0.0; 4]);
+                self.context
+                    .ClearDepthStencilView(depth, clear_stencil, 1.0, 0);
+            }
+            self.replay_commands(None, &[], popup.commands.clone(), &[], false);
+            unsafe {
+                self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.OMSetRenderTargets(None, None);
+            }
+            popup.present()?;
+            popup.drawn.set(Some(signature));
+        }
+        popups.commit()
     }
 
     fn draw_frame(&mut self, background: Color) -> Result<(), String> {
@@ -1953,7 +2237,11 @@ impl D3d11Graphics {
         }
         let canvas = self.canvas.clone().ok_or("D3D11 canvas is unavailable")?;
         let trace_started = std::time::Instant::now();
-        let bounds = self.command_bounds();
+        let mut bounds = self.command_bounds();
+        // What popups draw is no part of the window's frame, nor of its damage.
+        for range in &self.detached {
+            bounds[range.clone()].fill([0.0; 4]);
+        }
         let trace_bounds = trace_started.elapsed();
         let damage = self.damage_rects(&bounds, bg);
         let trace_damage = trace_started.elapsed();
@@ -2268,76 +2556,95 @@ impl D3d11Graphics {
     /// One hash per command over what it draws (kind, texture, vertices),
     /// computed once per frame; tiles then combine only the visible ones.
     fn command_hashes(&mut self) -> Vec<u64> {
-        let hashes: Vec<u64> = self
-            .commands
-            .iter()
-            .enumerate()
-            .map(|(index, command)| {
-                if let Some(Some((hash, _))) = self.known.get(index) {
-                    return *hash;
-                }
-                let (tag, first, count, texture) = match command {
-                    DrawCommand::Draw {
-                        first,
-                        count,
-                        texture,
-                    } => (
-                        0_u64,
-                        *first,
-                        *count,
-                        match texture {
-                            TextureRef::Solid => 0,
-                            TextureRef::Glyph(view)
-                            | TextureRef::ClearType(view)
-                            | TextureRef::Image(view) => {
-                                windows::core::Interface::as_raw(view) as u64
-                            }
-                            // A new picture in the same texture must repaint its tiles.
-                            // A hole for a composition layer stays the same as pictures change.
-                            TextureRef::Video(_, _, id) if self.punched.contains(&**id) => {
-                                mix_hash(PUNCH_HASH, hash_str(id))
-                            }
-                            TextureRef::Hole(id) if self.punched.contains(&**id) => {
-                                mix_hash(PUNCH_HASH, hash_str(id))
-                            }
-                            TextureRef::Hole(_) => 0,
-                            TextureRef::Video(view, generation, _) => mix_hash(
-                                windows::core::Interface::as_raw(view.first()) as u64,
-                                *generation,
-                            ),
-                        },
-                    ),
-                    DrawCommand::PushClip { first, count } => (1, *first, *count, 0),
-                    DrawCommand::PopClip { first, count } => (2, *first, *count, 0),
-                    DrawCommand::Glass {
-                        quad,
-                        params,
-                        blend,
-                        shapes,
-                        ..
-                    } => {
-                        let mut seed = mix_hash(0, u64::from(blend.to_bits()));
-                        for value in params.iter().chain(shapes.iter().flatten()) {
-                            seed = mix_hash(seed, u64::from(value.to_bits()));
-                        }
-                        (3, quad.0, quad.1, seed)
-                    }
-                };
-                let mut hash = mix_hash(mix_hash(mix_hash(0, tag), texture), u64::from(count));
-                for &vertex in &self.indices[first as usize..(first + count) as usize] {
-                    let vertex = &self.vertices[vertex as usize];
-                    let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(vertex));
-                    // The state by what it holds: its index differs from frame to frame.
-                    for word in &words[..words.len() - 1] {
-                        hash = mix_hash(hash, u64::from(*word));
-                    }
-                    hash = mix_hash(hash, self.state_hashes[vertex.state as usize]);
-                }
-                hash
-            })
+        let hashes: Vec<u64> = (0..self.commands.len())
+            .map(|index| self.command_hash(index))
             .collect();
         self.frame_hashes = hashes.clone();
         hashes
+    }
+
+    /// What popup `popup` shows, by its commands and where it sits in the window.
+    fn popup_signature(&self, popup: &popups::PopupSurface) -> u64 {
+        let seed = [
+            popup.origin.0 as u32,
+            popup.origin.1 as u32,
+            popup.size.0,
+            popup.size.1,
+            self.width,
+            self.height,
+        ]
+        .into_iter()
+        .fold(self.texture_epoch, |hash, word| {
+            mix_hash(hash, u64::from(word))
+        });
+        popup
+            .commands
+            .clone()
+            .fold(seed, |hash, index| mix_hash(hash, self.command_hash(index)))
+    }
+
+    /// Command `index`'s hash over what it draws: what a reused span brought along, else
+    /// computed.
+    fn command_hash(&self, index: usize) -> u64 {
+        if let Some(Some((hash, _))) = self.known.get(index) {
+            return *hash;
+        }
+        let (tag, first, count, texture) = match &self.commands[index] {
+            DrawCommand::Draw {
+                first,
+                count,
+                texture,
+            } => (
+                0_u64,
+                *first,
+                *count,
+                match texture {
+                    TextureRef::Solid => 0,
+                    TextureRef::Glyph(view)
+                    | TextureRef::ClearType(view)
+                    | TextureRef::Image(view) => windows::core::Interface::as_raw(view) as u64,
+                    // A new picture in the same texture must repaint its tiles.
+                    // A hole for a composition layer stays the same as pictures change.
+                    TextureRef::Video(_, _, id) if self.punched.contains(&**id) => {
+                        mix_hash(PUNCH_HASH, hash_str(id))
+                    }
+                    TextureRef::Hole(id) if self.punched.contains(&**id) => {
+                        mix_hash(PUNCH_HASH, hash_str(id))
+                    }
+                    TextureRef::Hole(_) => 0,
+                    TextureRef::Video(view, generation, _) => mix_hash(
+                        windows::core::Interface::as_raw(view.first()) as u64,
+                        *generation,
+                    ),
+                },
+            ),
+            DrawCommand::PushClip { first, count } => (1, *first, *count, 0),
+            DrawCommand::PopClip { first, count } => (2, *first, *count, 0),
+            DrawCommand::Glass {
+                quad,
+                params,
+                blend,
+                shapes,
+                ..
+            } => {
+                let mut seed = mix_hash(0, u64::from(blend.to_bits()));
+                for value in params.iter().chain(shapes.iter().flatten()) {
+                    seed = mix_hash(seed, u64::from(value.to_bits()));
+                }
+                (3, quad.0, quad.1, seed)
+            }
+        };
+        let mut hash = mix_hash(mix_hash(mix_hash(0, tag), texture), u64::from(count));
+        for &vertex in &self.indices[first as usize..(first + count) as usize] {
+            let vertex = &self.vertices[vertex as usize];
+            let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(vertex));
+            // The state by what it holds: its index differs from frame to frame.
+            for word in &words[..words.len() - 1] {
+                hash = mix_hash(hash, u64::from(*word));
+            }
+            hash = mix_hash(hash, self.state_hashes[vertex.state as usize]);
+        }
+        hash
     }
 
     /// `tile_hash` of every tile, in one pass over the commands: each command folds into
@@ -2449,6 +2756,38 @@ impl D3d11Graphics {
         }
     }
 
+    /// Window-pixel bounds of command `index`'s triangles, one pixel wider for antialiased
+    /// edges, unclipped: what a reused span brought along, else measured.
+    fn command_raw_bounds(&self, index: usize, width: f32, height: f32) -> [f32; 4] {
+        if let Some((_, raw)) = self.known.get(index).copied().flatten() {
+            return raw;
+        }
+        let (first, count) = match &self.commands[index] {
+            DrawCommand::Draw { first, count, .. }
+            | DrawCommand::PushClip { first, count }
+            | DrawCommand::PopClip { first, count } => (*first, *count),
+            DrawCommand::Glass { quad, .. } => *quad,
+        };
+        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for &vertex in &self.indices[first as usize..(first + count) as usize] {
+            let [nx, ny] = self.vertices[vertex as usize].pos;
+            let x = (nx + 1.0) * 0.5 * width;
+            let y = (1.0 - ny) * 0.5 * height;
+            bounds = [
+                bounds[0].min(x),
+                bounds[1].min(y),
+                bounds[2].max(x),
+                bounds[3].max(y),
+            ];
+        }
+        [
+            bounds[0] - 1.0,
+            bounds[1] - 1.0,
+            bounds[2] + 1.0,
+            bounds[3] + 1.0,
+        ]
+    }
+
     /// Window-pixel bounds of each command's triangles, one pixel wider for
     /// antialiased edges.
     fn command_bounds(&mut self) -> Vec<[f32; 4]> {
@@ -2461,35 +2800,7 @@ impl D3d11Graphics {
             .iter()
             .enumerate()
             .map(|(command_index, command)| {
-                let raw = match self.known.get(command_index).copied().flatten() {
-                    Some((_, raw)) => raw,
-                    None => {
-                        let (first, count) = match command {
-                            DrawCommand::Draw { first, count, .. }
-                            | DrawCommand::PushClip { first, count }
-                            | DrawCommand::PopClip { first, count } => (first, count),
-                            DrawCommand::Glass { quad, .. } => (&quad.0, &quad.1),
-                        };
-                        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-                        for &index in &self.indices[*first as usize..(*first + *count) as usize] {
-                            let [nx, ny] = self.vertices[index as usize].pos;
-                            let x = (nx + 1.0) * 0.5 * width;
-                            let y = (1.0 - ny) * 0.5 * height;
-                            bounds = [
-                                bounds[0].min(x),
-                                bounds[1].min(y),
-                                bounds[2].max(x),
-                                bounds[3].max(y),
-                            ];
-                        }
-                        [
-                            bounds[0] - 1.0,
-                            bounds[1] - 1.0,
-                            bounds[2] + 1.0,
-                            bounds[3] + 1.0,
-                        ]
-                    }
-                };
+                let raw = self.command_raw_bounds(command_index, width, height);
                 raw_bounds.push(raw);
                 let mut bounds = raw;
                 if let Some(clip) = clips.last() {
@@ -2514,10 +2825,25 @@ impl D3d11Graphics {
         bounds
     }
 
-    /// Issues the frame's commands. With an `area`, commands whose bounds miss it
-    /// are skipped; a skipped clip still moves the stencil depth, so whatever it
-    /// would have clipped stays hidden in this tile.
+    /// Issues the window's commands: the frame's, but those popups draw. With an `area`,
+    /// commands whose bounds miss it are skipped; a skipped clip still moves the stencil
+    /// depth, so whatever it would have clipped stays hidden in this tile.
     fn replay(&self, area: Option<[f32; 4]>, bounds: &[[f32; 4]]) {
+        self.replay_commands(area, bounds, 0..self.commands.len(), &self.detached, true);
+    }
+
+    /// Issues `commands` but the ranges in `skip` (ascending). Without a `backdrop` (a popup's
+    /// target holds nothing of what is behind it), liquid glass draws its tint alone.
+    fn replay_commands(
+        &self,
+        area: Option<[f32; 4]>,
+        bounds: &[[f32; 4]],
+        commands: std::ops::Range<usize>,
+        skip: &[std::ops::Range<usize>],
+        backdrop: bool,
+    ) {
+        let mut skips = skip.iter();
+        let mut next_skip = skips.next();
         let visible = |index: usize| {
             area.is_none_or(|area| {
                 let b = bounds[index];
@@ -2582,8 +2908,15 @@ impl D3d11Graphics {
             *current = on;
         };
         let mut clip_depth = 0_u32;
-        for (index, command) in self.commands.iter().enumerate() {
-            match command {
+        for index in commands {
+            while next_skip.is_some_and(|range| index >= range.end) {
+                next_skip = skips.next();
+            }
+            if next_skip.is_some_and(|range| index >= range.start) {
+                flush(&mut batch);
+                continue;
+            }
+            match &self.commands[index] {
                 DrawCommand::Draw {
                     first,
                     count,
@@ -2725,7 +3058,12 @@ impl D3d11Graphics {
                         blend: *blend,
                         shapes,
                     };
-                    let blurred = self.blur_backdrop(*blur_h, *blur_v, &surface);
+                    let blurred = if backdrop {
+                        self.blur_backdrop(*blur_h, *blur_v, &surface)
+                    } else {
+                        let _ = self.upload_glass_params(&surface, 0.0);
+                        false
+                    };
                     // The blur passes changed the render target and pipeline state.
                     state = None;
                     bound_texture = None;
@@ -2992,12 +3330,15 @@ impl D3d11Graphics {
             ));
         }
         // Flip-model swap chain buffers are not retained frames: draw this one first.
-        // Videos in layers are drawn into the capture (a capture has no layers).
+        // Videos in layers are drawn into the capture (a capture has no layers), and overlays
+        // shown past the window as far as the window reaches.
         // An unchanged frame skips the back buffer: forget the tiles so all of it is drawn.
         self.tile_hashes.clear();
         let punched = std::mem::take(&mut self.punched);
+        let detached = std::mem::take(&mut self.detached);
         let drawn = self.draw_frame(background);
         self.punched = punched;
+        self.detached = detached;
         if let Err(error) = drawn {
             return Err(self.classify_gpu_error("D3D11 capture draw", error));
         }
@@ -3550,6 +3891,7 @@ impl D3d11Graphics {
         // Tile hashes identify textures by pointer; a new texture may reuse a
         // freed one's address, so cached tiles cannot be trusted any more.
         self.tile_hashes.clear();
+        self.texture_epoch += 1;
         Some(view)
     }
 
@@ -4086,8 +4428,31 @@ fn quantize_glyph_position(value: f32) -> (f32, u8) {
 }
 
 impl PaintTarget for D3d11PaintTarget<'_> {
+    // The window's compositor layers would not show in a popup: what an overlay past the window
+    // holds (spinners, videos, surfaces, backdrops) paints in its frame or not at all.
     fn composes_spin(&self) -> bool {
-        self.suppressed_clips == 0 && self.graphics.spin_layers_enabled()
+        self.suppressed_clips == 0
+            && self.graphics.beyond_open.is_none()
+            && self.graphics.spin_layers_enabled()
+    }
+
+    fn begin_beyond_root(&mut self, id: &str, region: &[vello::kurbo::Rect]) {
+        let graphics = &mut *self.graphics;
+        // No glyph quad merges across the edges of a popup's commands.
+        graphics.merge_floor = graphics.commands.len();
+        graphics.beyond_open = Some((id.to_string(), region.to_vec(), graphics.commands.len()));
+    }
+
+    fn end_beyond_root(&mut self) {
+        let graphics = &mut *self.graphics;
+        graphics.merge_floor = graphics.commands.len();
+        if let Some((id, region, start)) = graphics.beyond_open.take() {
+            graphics.beyond_requests.push(BeyondRequest {
+                id,
+                region,
+                commands: start..graphics.commands.len(),
+            });
+        }
     }
 
     fn spin_layer(&mut self, id: &str, layer: &crate::paint::SpinLayer<'_>) -> bool {
@@ -4143,12 +4508,14 @@ impl PaintTarget for D3d11PaintTarget<'_> {
             vertices: (graphics.vertices.len(), graphics.vertices.len()),
             clip: graphics.clip,
             stencil: stencil_clips(&self.layers),
+            beyond: graphics.beyond_open.is_some(),
         };
         if reuse
             && self.suppressed_clips == 0
             && let Some(span) = graphics.previous.spans.get(&key).copied()
             && span.clip == start.clip
             && span.stencil == start.stencil
+            && span.beyond == start.beyond
         {
             // The span's vertices carry the clip, mask and opacity they were painted
             // under: the same, as nothing above this subtree changed (the key and the
@@ -5121,6 +5488,7 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         if let VideoView::Nv12 {
             source: Some(_), ..
         } = &view
+            && self.graphics.beyond_open.is_none()
             && let Some(placement) = overlay_placement(
                 transform,
                 width,
@@ -5150,7 +5518,10 @@ impl PaintTarget for D3d11PaintTarget<'_> {
     fn window_backdrop(&mut self, transform: Affine, rect: vello::kurbo::Rect, radius: f64) {
         // Painted every frame (not from a retained span): the boxes are this frame's list.
         self.cache_taint();
-        if self.suppressed_clips > 0 || !self.graphics.transparent {
+        if self.suppressed_clips > 0
+            || !self.graphics.transparent
+            || self.graphics.beyond_open.is_some()
+        {
             return;
         }
         let stencil = self.layers.iter().any(|layer| {
@@ -5181,7 +5552,10 @@ impl PaintTarget for D3d11PaintTarget<'_> {
 
     fn draw_surface(&mut self, id: &str, transform: Affine, size: (f64, f64)) {
         self.cache_taint();
-        if self.suppressed_clips > 0 || !self.graphics.surface_chains.contains_key(id) {
+        if self.suppressed_clips > 0
+            || !self.graphics.surface_chains.contains_key(id)
+            || self.graphics.beyond_open.is_some()
+        {
             return;
         }
         let stencil = self.layers.iter().any(|layer| {
@@ -5258,8 +5632,11 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         }
         let scale = x_scale.max(y_scale) as f32;
         let scale = scale.max(0.01);
-        // DirectWrite gets static faces only; variable-font instances stay with swash.
-        let cleartype = self.graphics.cleartype.active() && normalized_coords.is_empty();
+        // DirectWrite gets static faces only; variable-font instances stay with swash. A popup's
+        // see-through target has no opaque pixels for ClearType to blend against.
+        let cleartype = self.graphics.cleartype.active()
+            && normalized_coords.is_empty()
+            && self.graphics.beyond_open.is_none();
         for glyph in glyphs {
             let baseline = transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
             let (base_x, subpixel_x) = quantize_glyph_position(baseline.x as f32);
@@ -5324,6 +5701,7 @@ fn hwnd(window: &Window) -> Result<HWND, String> {
 
 mod cleartype;
 mod dwrite_glyphs;
+pub(crate) mod popups;
 mod prewarm;
 mod resources;
 mod text_rendering;

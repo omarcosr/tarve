@@ -33,6 +33,7 @@
     "topbar": "tarve run topbar/topbar.tsx",
     "router": "tarve run router/router.tsx",
     "overlay": "tarve run overlay/overlay.tsx",
+    "popups": "tarve run popups/popups.tsx",
     "build:topbar-android": "tarve build topbar/topbar.tsx --target android-arm64 --outfile dist/TopBar.apk --app-id dev.tarve.topbar",
     "microts": "bun microts-prototype/run.ts",
     "check": "bun node_modules/typescript/bin/tsc --noEmit && bun node_modules/typescript/bin/tsc --noEmit -p studio/studio-samples && bun studio/studio-samples/generate.ts --check",

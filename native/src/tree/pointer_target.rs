@@ -10,7 +10,7 @@ impl Tree {
             if let Some(id) = self.hit(
                 portal,
                 self.ancestor_scroll_offset(portal),
-                root_rect,
+                self.portal_clip(portal, root_rect),
                 false,
                 mouse,
                 self.pointer_muted_above(portal),

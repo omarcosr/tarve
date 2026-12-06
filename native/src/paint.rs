@@ -386,6 +386,12 @@ pub(crate) trait PaintTarget {
     fn spin_layer(&mut self, _id: &str, _layer: &SpinLayer<'_>) -> bool {
         false
     }
+    /// The portal layer `id` is drawn past the window (`Tree::beyond_root`): what is painted
+    /// until `end_beyond_root` goes to a window of its own, stacked as the calls come, which
+    /// takes the pointer over `region` (device pixels in the root's coordinates). Targets
+    /// without such windows paint it in place.
+    fn begin_beyond_root(&mut self, _id: &str, _region: &[Rect]) {}
+    fn end_beyond_root(&mut self) {}
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S);
     /// Fills `shape` with a gradient. Targets without gradient support paint
     /// the first stop.
@@ -602,6 +608,14 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
 
     fn spin_layer(&mut self, id: &str, layer: &SpinLayer<'_>) -> bool {
         self.composes_spin() && self.inner.spin_layer(id, layer)
+    }
+
+    fn begin_beyond_root(&mut self, id: &str, region: &[Rect]) {
+        self.inner.begin_beyond_root(id, region);
+    }
+
+    fn end_beyond_root(&mut self) {
+        self.inner.end_beyond_root();
     }
 
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S) {

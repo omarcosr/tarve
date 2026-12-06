@@ -794,6 +794,10 @@ pub(crate) trait ItemOut {
     fn spin_layer(&mut self, _id: &str, _layer: &crate::paint::SpinLayer<'_>) -> bool {
         false
     }
+    /// `PaintTarget::begin_beyond_root` and `end_beyond_root`: only a backend painting as
+    /// items come draws a layer past the window.
+    fn begin_beyond_root(&mut self, _id: &str, _region: &[Rect]) {}
+    fn end_beyond_root(&mut self) {}
 }
 
 /// Turns the painter's calls into display items, each kept as the call was made (see the
@@ -807,6 +811,14 @@ impl<O: ItemOut> PaintTarget for ItemWriter<O> {
 
     fn spin_layer(&mut self, id: &str, layer: &crate::paint::SpinLayer<'_>) -> bool {
         self.0.spin_layer(id, layer)
+    }
+
+    fn begin_beyond_root(&mut self, id: &str, region: &[Rect]) {
+        self.0.begin_beyond_root(id, region);
+    }
+
+    fn end_beyond_root(&mut self) {
+        self.0.end_beyond_root();
     }
 
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S) {
@@ -1071,6 +1083,12 @@ impl<P: PaintTarget> ItemOut for Encoder<'_, P> {
     }
     fn spin_layer(&mut self, id: &str, layer: &crate::paint::SpinLayer<'_>) -> bool {
         self.target.spin_layer(id, layer)
+    }
+    fn begin_beyond_root(&mut self, id: &str, region: &[Rect]) {
+        self.target.begin_beyond_root(id, region);
+    }
+    fn end_beyond_root(&mut self) {
+        self.target.end_beyond_root();
     }
 }
 

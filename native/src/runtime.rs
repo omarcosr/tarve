@@ -152,8 +152,8 @@ mod remote_image;
 mod system_requests;
 mod viewport;
 use os_window::{
-    os_cursor_in_client, os_cursor_over_window, show_inactive, show_without_activation,
-    window_dpi_scale,
+    os_cursor_in_client, os_cursor_over_popup, os_cursor_over_window, show_inactive,
+    show_without_activation, window_dpi_scale,
 };
 use viewport::{layout_viewport, request_frame, set_ime_allowed};
 #[cfg(target_os = "android")]
@@ -2895,6 +2895,9 @@ impl App {
             for ms in graphics.take_gpu_times() {
                 self.frame_stats.gpu.push(ms);
             }
+            if let Some(message) = graphics.take_popup_error() {
+                self.events.push(error(message));
+            }
         }
         if result == PresentResult::Presented
             && let Some(delay) = self.trim_delay()
@@ -2926,6 +2929,9 @@ impl App {
         // A renderer made again (a lost device, a restore) starts with spinners turning.
         if self.occluded {
             self.sync_spin_pause();
+        }
+        if self.overlay_area_stale() {
+            self.sync_overlay_area();
         }
         let Some(window) = &self.window else {
             return Ok(false);
@@ -4603,6 +4609,10 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::Moved(_) => {
                 self.sync_display_rate();
                 self.sync_window_state();
+                if let GraphicsState::Ready(graphics) = &self.graphics {
+                    graphics.follow_popups();
+                }
+                self.sync_overlay_area();
             }
             WindowEvent::HoveredFile(path) => {
                 if self.file_drag.hovered.is_empty() {
@@ -4660,6 +4670,7 @@ impl ApplicationHandler<Command> for App {
                     self.tree.dirty.paint = true;
                     self.tree.dirty.full_paint = true;
                     self.presentation_retry_at = None;
+                    self.sync_overlay_area();
                 }
                 self.sync_custom_window_chrome_state();
                 self.sync_window_state();
@@ -4685,6 +4696,7 @@ impl ApplicationHandler<Command> for App {
                 accessibility_changed = true;
                 // On another monitor, maybe at another refresh rate.
                 self.sync_display_rate();
+                self.sync_overlay_area();
             }
             WindowEvent::Occluded(false) => {
                 self.occluded = false;
@@ -4739,15 +4751,18 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::CursorLeft { .. } => {
                 // A leave with the cursor still over the window (another window of the app or
                 // another app activated, capture moved) keeps the hover, as the DOM does.
+                // Over an overlay the window shows past itself (its popup hands the moves on),
+                // the pointer is still the window's.
                 let still_over = self.window.as_deref().is_some_and(|window| {
                     let size = window.inner_size();
-                    os_cursor_over_window(window)
+                    (os_cursor_over_window(window)
                         && os_cursor_in_client(window).is_some_and(|(x, y)| {
                             x >= 0.0
                                 && y >= 0.0
                                 && x < f64::from(size.width)
                                 && y < f64::from(size.height)
-                        })
+                        }))
+                        || os_cursor_over_popup(window)
                 });
                 if !still_over {
                     events = self.tree.pointer_leave();
@@ -4973,6 +4988,8 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::Focused(true) => {
                 events.push(json!({"type":"windowFocus", "focused":true}));
+                // The work area may have changed meanwhile (the taskbar moved or resized).
+                self.sync_overlay_area();
             }
             WindowEvent::Focused(false) => {
                 events.push(activation::blur_event(self.focus_handoff.take()));

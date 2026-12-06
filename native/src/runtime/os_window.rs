@@ -130,6 +130,18 @@ pub(super) fn os_cursor_over_window(_: &Window) -> bool {
     false
 }
 
+/// Whether the cursor is over an overlay this window shows past itself, in a popup window of
+/// its own (`d3d11::popups`).
+#[cfg(target_os = "windows")]
+pub(super) fn os_cursor_over_popup(window: &Window) -> bool {
+    activation_hwnd(window).is_some_and(crate::d3d11::popups::cursor_over_popup_of)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn os_cursor_over_popup(_: &Window) -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn os_cursor_in_client(window: &Window) -> Option<(f64, f64)> {
     crate::x11_state::pointer_in_window(window)

@@ -838,7 +838,12 @@ impl Tree {
         self.deferred_boundaries.clear();
         self.deferred_texts.clear();
         let (x0, y0) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
-        let window = BoxRect::new(x0, y0, x0 + f64::from(width), y0 + f64::from(height));
+        let window = self.near_with_overlays(BoxRect::new(
+            x0,
+            y0,
+            x0 + f64::from(width),
+            y0 + f64::from(height),
+        ));
         // Boundary → whether it qualifies; the texts each one would defer.
         let mut verdicts: HashMap<NodeKey, bool> = HashMap::default();
         let mut texts: Vec<(NodeKey, NodeKey)> = Vec::new();
@@ -994,7 +999,8 @@ impl Tree {
         };
         let (x0, y0) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
         let (w, h) = (f64::from(width), f64::from(height));
-        let near = BoxRect::new(x0 - w, y0 - h, x0 + 2.0 * w, y0 + 2.0 * h);
+        let near =
+            self.near_with_overlays(BoxRect::new(x0 - w, y0 - h, x0 + 2.0 * w, y0 + 2.0 * h));
         let mut offsets: HashMap<NodeKey, Vec2> = HashMap::default();
         let mut far: Vec<NodeKey> = Vec::new();
         let focused = self.focused.as_deref().and_then(|id| self.entries.key(id));
@@ -1275,7 +1281,8 @@ impl Tree {
         }
         let (x0, y0) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
         let (w, h) = (f64::from(width), f64::from(height));
-        let near = BoxRect::new(x0 - w, y0 - h, x0 + 2.0 * w, y0 + 2.0 * h);
+        let near =
+            self.near_with_overlays(BoxRect::new(x0 - w, y0 - h, x0 + 2.0 * w, y0 + 2.0 * h));
         let focus_chain = self.focus_chain();
         let highlight_paths = self.highlight_paths();
         let mut deferred = Vec::new();
@@ -1442,7 +1449,8 @@ impl Tree {
         }
         let (x0, y0) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
         let (w, h) = (f64::from(width), f64::from(height));
-        let near = BoxRect::new(x0 - w, y0 - h, x0 + 2.0 * w, y0 + 2.0 * h);
+        let near =
+            self.near_with_overlays(BoxRect::new(x0 - w, y0 - h, x0 + 2.0 * w, y0 + 2.0 * h));
         let mut offsets: HashMap<NodeKey, Vec2> = HashMap::default();
         let mut due = Vec::new();
         for &id in &self.deferred_subtrees {
