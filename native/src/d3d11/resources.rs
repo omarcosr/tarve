@@ -167,14 +167,24 @@ pub(super) fn create_backdrop(
     })
 }
 
-pub(super) fn create_glyph_atlas(device: &ID3D11Device) -> Result<GlyphAtlas, String> {
-    let zeros = vec![0_u8; (GLYPH_ATLAS_SIZE * GLYPH_ATLAS_SIZE) as usize];
+/// A `size`² glyph page of coverage (R8) or RGBA (colour glyphs, ClearType masks).
+pub(super) fn create_glyph_atlas(
+    device: &ID3D11Device,
+    size: u32,
+    rgba: bool,
+) -> Result<GlyphAtlas, String> {
+    let texel_bytes = if rgba { 4 } else { 1 };
+    let zeros = vec![0_u8; (size * size * texel_bytes) as usize];
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: GLYPH_ATLAS_SIZE,
-        Height: GLYPH_ATLAS_SIZE,
+        Width: size,
+        Height: size,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8_UNORM,
+        Format: if rgba {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        } else {
+            DXGI_FORMAT_R8_UNORM
+        },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -186,7 +196,7 @@ pub(super) fn create_glyph_atlas(device: &ID3D11Device) -> Result<GlyphAtlas, St
     };
     let data = D3D11_SUBRESOURCE_DATA {
         pSysMem: zeros.as_ptr().cast(),
-        SysMemPitch: GLYPH_ATLAS_SIZE,
+        SysMemPitch: size * texel_bytes,
         SysMemSlicePitch: 0,
     };
     let mut texture = None;
@@ -198,19 +208,28 @@ pub(super) fn create_glyph_atlas(device: &ID3D11Device) -> Result<GlyphAtlas, St
     Ok(GlyphAtlas {
         _texture: texture,
         view: view.ok_or("D3D11 glyph atlas view was not created")?,
+        size,
+        texel_bytes,
         x: 0,
         y: 0,
         row_height: 0,
+        last_used: 0,
     })
 }
 
-pub(super) fn create_r8_texture(
+/// A glyph's own texture (coverage, or RGBA for `rgba`), for one no page can take.
+pub(super) fn create_glyph_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    rgba: bool,
     pixels: &[u8],
 ) -> Result<ID3D11ShaderResourceView, String> {
-    if width == 0 || height == 0 || pixels.len() != width as usize * height as usize {
+    let texel_bytes = if rgba { 4 } else { 1 };
+    if width == 0
+        || height == 0
+        || pixels.len() != width as usize * height as usize * texel_bytes as usize
+    {
         return Err("Invalid D3D11 glyph texture dimensions".into());
     }
     let desc = D3D11_TEXTURE2D_DESC {
@@ -218,7 +237,11 @@ pub(super) fn create_r8_texture(
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8_UNORM,
+        Format: if rgba {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        } else {
+            DXGI_FORMAT_R8_UNORM
+        },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -230,7 +253,7 @@ pub(super) fn create_r8_texture(
     };
     let data = D3D11_SUBRESOURCE_DATA {
         pSysMem: pixels.as_ptr().cast(),
-        SysMemPitch: width,
+        SysMemPitch: width * texel_bytes,
         SysMemSlicePitch: 0,
     };
     let mut texture = None;
@@ -240,26 +263,6 @@ pub(super) fn create_r8_texture(
     unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
         .map_err(win_error)?;
     view.ok_or_else(|| "D3D11 glyph fallback view was not created".into())
-}
-
-pub(super) fn update_r8_texture(
-    context: &ID3D11DeviceContext,
-    texture: &ID3D11Texture2D,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    data: &[u8],
-) {
-    let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
-        left: x,
-        top: y,
-        front: 0,
-        right: x + width,
-        bottom: y + height,
-        back: 1,
-    };
-    unsafe { context.UpdateSubresource(texture, 0, Some(&region), data.as_ptr().cast(), width, 0) };
 }
 
 pub(super) fn create_rgba_texture(

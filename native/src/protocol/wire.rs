@@ -26,8 +26,10 @@
 //! Native still reads JSON (a frame never starts with `{`): the JSON fallback for debugging,
 //! devtools and hosts that write JSON (Go, the threadsafe bridge).
 use super::schema::{STYLE_SCHEMA, StyleKey};
-use super::{Command, Document, Node, NodeSet, NodeStyle, TreeMutation};
+use super::{Command, Document, Node, NodeSet, NodeStyle, StyleSet, TreeMutation};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"TVWB";
 pub const WIRE_VERSION: u16 = 2;
@@ -96,7 +98,7 @@ const MAX_SHAPE: usize = 8;
 /// an id the first time a top-level `setNodes` sets it and sends its text that once; the
 /// window's thread reads those ops in order and keeps this between them.
 #[derive(Default)]
-pub struct NodeHandles(Vec<String>);
+pub struct NodeHandles(Vec<Arc<str>>);
 
 fn de<T: serde::de::DeserializeOwned>(value: Value, name: &str) -> Result<T, String> {
     T::deserialize(value).map_err(|error| format!("Invalid {name}: {error}"))
@@ -644,7 +646,7 @@ impl<'a> Reader<'a> {
         let mut nodes: Vec<NodeSet> = Vec::with_capacity(count);
         if mode & SETS_HANDLES == 0 {
             for _ in 0..count {
-                let id = self.string()?;
+                let id = self.str()?.into();
                 nodes.push(self.set_record(id)?);
             }
         } else {
@@ -662,12 +664,12 @@ impl<'a> Reader<'a> {
                     .name;
             }
             // Ids this frame declares join the table once it has read through.
-            let known: &[String] = if mode & SETS_RESET != 0 {
+            let known: &[Arc<str>] = if mode & SETS_RESET != 0 {
                 &[]
             } else {
                 &handles.0
             };
-            let mut fresh: Vec<String> = Vec::new();
+            let mut fresh: Vec<Arc<str>> = Vec::new();
             for _ in 0..count {
                 let header = self.varint()?;
                 let handle = (header >> 2) as usize;
@@ -675,7 +677,7 @@ impl<'a> Reader<'a> {
                     if handle != known.len() + fresh.len() {
                         return Err("Wire node handle out of order".into());
                     }
-                    fresh.push(self.string()?);
+                    fresh.push(self.str()?.into());
                 }
                 let id = if handle < known.len() {
                     &known[handle]
@@ -689,11 +691,11 @@ impl<'a> Reader<'a> {
                     nodes.push(self.set_record(id)?);
                     continue;
                 }
-                let mut style = Map::new();
-                for name in &shape[..shape_len] {
+                let mut style = StyleSet::default();
+                for &name in &shape[..shape_len] {
                     let value =
                         f64::from_le_bytes(self.take(8)?.try_into().map_err(|_| truncated())?);
-                    style.insert((*name).to_owned(), number(value));
+                    style.insert(Cow::Borrowed(name), number(value));
                 }
                 nodes.push(NodeSet {
                     id,
@@ -713,7 +715,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A record's flags (`SET_STYLE`, `SET_TEXT`), style keys and values, and text.
-    fn set_record(&mut self, id: String) -> Result<NodeSet, String> {
+    fn set_record(&mut self, id: Arc<str>) -> Result<NodeSet, String> {
         let flags = self.u8()?;
         if flags & !(SET_STYLE | SET_TEXT) != 0 {
             return Err(format!("Unknown wire node set flags {flags}"));
@@ -725,11 +727,15 @@ impl<'a> Reader<'a> {
         };
         if flags & SET_STYLE != 0 {
             let entries = self.count(2)?;
-            let mut style = Map::new();
+            let mut style = StyleSet::default();
             for _ in 0..entries {
                 let (name, key) = self.key()?;
                 let value = self.value(key, 0)?;
-                style.insert(name.to_owned(), value);
+                let name = match key {
+                    Some(key) => Cow::Borrowed(key.name()),
+                    None => Cow::Owned(name.to_owned()),
+                };
+                style.insert(name, value);
             }
             set.style = Some(style);
         }

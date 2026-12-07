@@ -31,6 +31,7 @@ impl TextEngine {
         self.nowrap.retain(|id| keep(*id));
         self.clamps.retain(|id, _| keep(*id));
         self.truncated.retain(|id, _| keep(*id));
+        self.upstream_hits.retain(|id, _| keep(*id));
         self.style_hashes.retain(|id, _| keep(*id));
         self.shadow_images.retain(|id, _| keep(*id));
         self.ink_images.retain(|id, _| keep(*id));
@@ -119,6 +120,7 @@ impl TextEngine {
         self.nowrap.remove(&key);
         self.clamps.remove(&key);
         self.truncated.remove(&key);
+        self.upstream_hits.remove(&key);
         self.style_hashes.remove(&key);
         self.shadow_images.remove(&key);
         self.ink_images.remove(&key);
@@ -139,6 +141,7 @@ impl TextEngine {
             || self.nowrap.contains(&id)
             || self.clamps.contains_key(&id)
             || self.truncated.contains_key(&id)
+            || self.upstream_hits.contains_key(&id)
             || self.style_hashes.contains_key(&id)
             || self.shadow_images.contains_key(&id)
             || self.ink_images.contains_key(&id)

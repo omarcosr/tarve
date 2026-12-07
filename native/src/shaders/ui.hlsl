@@ -222,5 +222,9 @@ ClearTypeOut ps_cleartype(PSIn i) {
 float4 ps_main(PSIn i) : SV_TARGET {
     float4 c = shade(i);
     c.a *= clipCoverage(i) * maskCoverage(i);
+    // Zero alpha blends to the destination unchanged: skip the blend (the corners of an SDF
+    // quad, most of a large shadow's). Mode 0 also draws the stencil clips, whose pixels
+    // must count whatever their alpha.
+    if (i.mode > 0.5 && c.a <= 0.0) discard;
     return c;
 }

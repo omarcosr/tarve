@@ -288,6 +288,48 @@ pub(crate) struct PaintGlyph {
     pub y: f32,
 }
 
+/// A run in a bold its family lacks: drawn a second time `offset` to the right (glyph space),
+/// both passes blending once. `bounds`, under `bounds_transform`, holds both passes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FauxBold {
+    pub offset: f64,
+    pub bounds: Rect,
+    pub bounds_transform: Affine,
+}
+
+/// `PaintTarget::draw_bold_glyphs` as two `draw_glyphs` passes, in a layer of the colour's
+/// alpha when it is translucent (the overlap would blend twice).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_bold_passes<P: PaintTarget + ?Sized>(
+    target: &mut P,
+    font: &FontData,
+    font_size: f32,
+    normalized_coords: &[i16],
+    transform: Affine,
+    color: Color,
+    glyphs: &[PaintGlyph],
+    bold: &FauxBold,
+) {
+    let alpha = color.components[3];
+    let layered = alpha < 1.0;
+    let ink = if layered { color.with_alpha(1.0) } else { color };
+    if layered {
+        target.push_opacity(alpha, bold.bounds_transform, &bold.bounds);
+    }
+    target.draw_glyphs(font, font_size, normalized_coords, transform, ink, glyphs);
+    target.draw_glyphs(
+        font,
+        font_size,
+        normalized_coords,
+        transform * Affine::translate((bold.offset, 0.0)),
+        ink,
+        glyphs,
+    );
+    if layered {
+        target.pop_layer();
+    }
+}
+
 /// Liquid glass: how the pixels already painted under a box show through it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct GlassParams {
@@ -558,6 +600,30 @@ pub(crate) trait PaintTarget {
         color: Color,
         glyphs: &[PaintGlyph],
     );
+    /// A faux bold run (`FauxBold`). Targets that rasterize glyphs themselves draw each
+    /// glyph once, emboldened; others paint the two passes.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bold_glyphs(
+        &mut self,
+        font: &FontData,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: Affine,
+        color: Color,
+        glyphs: &[PaintGlyph],
+        bold: &FauxBold,
+    ) {
+        draw_bold_passes(
+            self,
+            font,
+            font_size,
+            normalized_coords,
+            transform,
+            color,
+            glyphs,
+            bold,
+        );
+    }
 }
 
 /// Wraps any target with a stack of node transforms (CSS `transform`), so
@@ -816,6 +882,31 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
             self.map(transform),
             color,
             glyphs,
+        );
+    }
+
+    fn draw_bold_glyphs(
+        &mut self,
+        font: &FontData,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: Affine,
+        color: Color,
+        glyphs: &[PaintGlyph],
+        bold: &FauxBold,
+    ) {
+        let bold = FauxBold {
+            bounds_transform: self.map(bold.bounds_transform),
+            ..*bold
+        };
+        self.inner.draw_bold_glyphs(
+            font,
+            font_size,
+            normalized_coords,
+            self.map(transform),
+            color,
+            glyphs,
+            &bold,
         );
     }
 }

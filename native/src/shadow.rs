@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use swash::{
     FontRef, GlyphId,
     scale::{Render, ScaleContext, Source},
-    zeno::{Format, Vector},
+    zeno::{Format, Transform, Vector},
 };
 use vello::{
     kurbo::{Affine, Point, Rect, Shape, Stroke},
@@ -151,7 +151,26 @@ pub(crate) fn rasterize(
 ) -> Option<(ImageData, (f64, f64))> {
     let mut pieces = Vec::new();
     for run in &recorder.runs {
-        let scale = run.transform.as_coeffs()[0].abs();
+        // A slanted run (faux italic) or a rotated one: its outlines take the transform's
+        // shape at its scale (swash outlines point y up, the device y down).
+        let [a, b, c, d, _, _] = run.transform.as_coeffs();
+        let (scale, shape) = if b == 0.0 && c == 0.0 {
+            (a.abs(), None)
+        } else {
+            let scale = (a * d - b * c).abs().sqrt();
+            let unit = |value: f64| (value / scale) as f32;
+            (
+                scale,
+                Some(Transform::new(
+                    unit(a),
+                    unit(-b),
+                    unit(-c),
+                    unit(d),
+                    0.0,
+                    0.0,
+                )),
+            )
+        };
         let size = (f64::from(run.font_size) * scale) as f32;
         let Some(font) = FontRef::from_index(run.font.data.data(), run.font.index as usize) else {
             continue;
@@ -169,6 +188,7 @@ pub(crate) fn rasterize(
             let Some(image) = Render::new(&[Source::Outline])
                 .format(Format::Alpha)
                 .offset(Vector::new((x - whole_x) as f32, (y - whole_y) as f32))
+                .transform(shape)
                 .render(&mut scaler, glyph.id as GlyphId)
             else {
                 continue;

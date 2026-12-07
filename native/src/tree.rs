@@ -215,6 +215,59 @@ enum MotionEasing {
     Spring,
 }
 
+impl MotionEasing {
+    /// Rate of the eased progress as it leaves 0.
+    fn start_slope(self) -> f64 {
+        match self {
+            Self::Linear => 1.0,
+            Self::EaseOut => 3.0,
+            Self::Spring => 6.0,
+            Self::Ease | Self::EaseIn | Self::EaseInOut => 0.0,
+        }
+    }
+}
+
+/// Look-back for the rate a running track moves at when it is retargeted.
+const MOTION_VELOCITY_SAMPLE_MS: f64 = 1.0;
+
+/// Share of a carried rate × duration travelled at progress `p`: zero at both ends and level
+/// at the end, leaving 0 at a rate of one; it peaks at 27/256 (`p` = 1/4) and fades faster
+/// than any easing settles, so a carry of at most the distance adds no overshoot.
+fn carry_tail(p: f64) -> f64 {
+    p * (1.0 - p).powi(3)
+}
+
+/// `carry_tail`'s rate at progress `p`.
+fn carry_tail_slope(p: f64) -> f64 {
+    (1.0 - p).powi(2) * (1.0 - 4.0 * p)
+}
+
+/// Caps a per-ms `rate` carried into a run of `duration_ms` from `from` toward `to`: heading
+/// toward `to` it may not pass it; heading away, its coast may not pass the farther end of
+/// the trip it was on.
+fn bounded_carry(rate: f64, from: f64, to: f64, (a, b): (f64, f64), duration_ms: f64) -> f64 {
+    let reach = if rate * (to - from) > 0.0 {
+        (to - from).abs()
+    } else {
+        let room = if rate > 0.0 {
+            a.max(b) - from
+        } else {
+            from - a.min(b)
+        };
+        room.max(0.0) * 256.0 / 27.0
+    };
+    let limit = reach / duration_ms;
+    rate.clamp(-limit, limit)
+}
+
+fn motion_distance(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| f64::from(a - b).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
 #[derive(Clone, Debug)]
 struct MotionTrack {
     /// Scalars hold one value; colours hold rgba; shadows hold one fixed-size
@@ -230,6 +283,9 @@ struct MotionTrack {
     /// A `style.animation` (CSS `@keyframes` from/to): how many times it runs
     /// (`f64::INFINITY` for ever) and whether every other run goes backwards.
     repeat: Option<(f64, bool)>,
+    /// Per-ms rate, per component, a retargeted track starts with beyond its easing's own:
+    /// it fades out over the run, so the curve leaves `from` at the speed it was moving.
+    carry: Vec<f32>,
 }
 
 impl MotionTrack {
@@ -262,7 +318,49 @@ impl MotionTrack {
             easing,
             state_driven,
             repeat: None,
+            carry: Vec::new(),
         })
+    }
+
+    /// Heads from where `running` is now toward `to` at the speed it is moving, so a
+    /// reversal turns around instead of starting from rest. The run takes the share of the
+    /// duration that the distance left is of the trip from `running`'s target (a reversal
+    /// half-way takes half the time).
+    fn retarget(
+        running: &Self,
+        property: &str,
+        to: Vec<f32>,
+        now_ms: f64,
+        config: (f64, f64, MotionEasing),
+        state_driven: bool,
+    ) -> Option<Self> {
+        let (from, _) = running.value_at(now_ms);
+        let mut track = Self::new(property, from, to, now_ms, config, state_driven)?;
+        if track.to == running.to {
+            return Some(running.clone());
+        }
+        if now_ms <= running.start_ms
+            || track.start_ms > now_ms
+            || track.from.len() != running.from.len()
+        {
+            return Some(track);
+        }
+        let trip = motion_distance(&running.to, &track.to);
+        if trip > 0.0 {
+            track.duration_ms *= (motion_distance(&track.from, &track.to) / trip).min(1.0);
+        }
+        let (before, _) = running.value_at(now_ms - MOTION_VELOCITY_SAMPLE_MS);
+        let slope = track.easing.start_slope() / track.duration_ms;
+        track.carry = (0..track.from.len())
+            .map(|index| {
+                let (now, to) = (f64::from(track.from[index]), f64::from(track.to[index]));
+                let rate = (now - f64::from(before[index])) / MOTION_VELOCITY_SAMPLE_MS
+                    - (to - now) * slope;
+                let trip = (f64::from(running.from[index]), f64::from(running.to[index]));
+                bounded_carry(rate, now, to, trip, track.duration_ms) as f32
+            })
+            .collect();
+        Some(track)
     }
 
     fn value_at(&self, now_ms: f64) -> (Vec<f32>, bool) {
@@ -302,11 +400,19 @@ impl MotionTrack {
             }
             MotionEasing::Spring => spring(progress),
         };
+        let tail = self.duration_ms * carry_tail(progress);
         let value = self
             .from
             .iter()
             .zip(&self.to)
-            .map(|(from, to)| (*from as f64 + (*to - *from) as f64 * eased) as f32)
+            .enumerate()
+            .map(|(index, (from, to))| {
+                let carried = self
+                    .carry
+                    .get(index)
+                    .map_or(0.0, |rate| f64::from(*rate) * tail);
+                (*from as f64 + (*to - *from) as f64 * eased + carried) as f32
+            })
             .collect();
         (value, done)
     }
@@ -658,10 +764,70 @@ struct ScrollAnimation {
     /// A wheel notch: decelerates from the first frame (`ease-out`), and is the
     /// user's own scroll, not a programmatic one.
     wheel: bool,
+    /// Per-ms rate a smooth scroll that replaced a running one goes on at (`carry_tail`).
+    carry: f64,
+}
+
+impl ScrollAnimation {
+    /// A smooth (ease-in-out) scroll from `from` to `to`, going on at the rate `running` moves.
+    fn smooth(running: Option<&Self>, now_ms: f64, from: f64, to: f64, duration_ms: f64) -> Self {
+        let carry = running.map_or(0.0, |running| {
+            let trip = (running.from, running.to);
+            bounded_carry(running.at(now_ms).1, from, to, trip, duration_ms)
+        });
+        Self {
+            from,
+            to,
+            start_ms: now_ms,
+            duration_ms,
+            wheel: false,
+            carry,
+        }
+    }
+
+    /// Offset and its per-ms rate at `now_ms`, and whether the trip is over.
+    fn at(&self, now_ms: f64) -> (f64, f64, bool) {
+        let t = if self.start_ms.is_nan() {
+            0.0
+        } else {
+            ((now_ms - self.start_ms) / self.duration_ms).clamp(0.0, 1.0)
+        };
+        if t >= 1.0 {
+            return (self.to, 0.0, true);
+        }
+        let (eased, slope) = if self.wheel {
+            (1.0 - (1.0 - t).powi(3), 3.0 * (1.0 - t).powi(2))
+        } else if t < 0.5 {
+            // CSS `ease-in-out`-like cubic.
+            (4.0 * t * t * t, 12.0 * t * t)
+        } else {
+            (
+                1.0 - (-2.0 * t + 2.0).powi(3) / 2.0,
+                3.0 * (-2.0 * t + 2.0).powi(2),
+            )
+        };
+        let distance = self.to - self.from;
+        (
+            self.from + distance * eased + self.carry * self.duration_ms * carry_tail(t),
+            distance * slope / self.duration_ms + self.carry * carry_tail_slope(t),
+            false,
+        )
+    }
 }
 
 /// How long a wheel notch takes to ease to its offset.
 const WHEEL_EASE_MS: f64 = 140.0;
+
+/// How long a wheel notch eases over `distance` when the area already moves at `velocity`
+/// (per ms): a notch starting slower than that shortens instead, so its ease-out leaves at
+/// that speed and the scroll never brakes on a notch in the direction it is going.
+fn wheel_ease_ms(distance: f64, velocity: f64) -> f64 {
+    if velocity * distance > 0.0 && 3.0 * distance.abs() < velocity.abs() * WHEEL_EASE_MS {
+        3.0 * distance / velocity
+    } else {
+        WHEEL_EASE_MS
+    }
+}
 
 /// A remote (`http(s)://`) image source that failed: not fetched again while it stays shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1404,8 +1570,9 @@ fn motion_tracks_for_node(
                 }
                 continue;
             }
-            let current = motions
-                .get(*property)
+            let running = motions.remove(*property);
+            let current = running
+                .as_ref()
                 .map(|track| track.current.clone())
                 .or(previous_target)
                 .or_else(|| match *property {
@@ -1419,13 +1586,18 @@ fn motion_tracks_for_node(
                     "radius" => Some(vec![0.0; 4]),
                     _ => None,
                 });
-            motions.remove(*property);
             let (Some(from), Some(to), Some(config)) =
                 (current, target, motion_transition(node, property))
             else {
                 continue;
             };
-            if let Some(track) = MotionTrack::new(property, from, to, now_ms, config, false) {
+            let track = match running.filter(|track| track.repeat.is_none()) {
+                Some(running) => {
+                    MotionTrack::retarget(&running, property, to, now_ms, config, false)
+                }
+                None => MotionTrack::new(property, from, to, now_ms, config, false),
+            };
+            if let Some(track) = track {
                 motions.insert((*property).to_string(), track);
             }
         } else {
@@ -1495,17 +1667,68 @@ enum EditKind {
     Other,
 }
 
+/// An undo or redo step, as the change from the field's value to the step's: `text` in place of
+/// the `len` bytes at `start`, then the caret and selection anchor the step restores.
 #[derive(Clone, Debug)]
-struct EditSnapshot {
-    value: String,
+struct EditStep {
+    start: usize,
+    len: usize,
+    text: String,
     caret: usize,
     anchor: Option<usize>,
 }
 
+impl EditStep {
+    /// The step from `after` back to `before`.
+    fn between(after: &str, before: &str, caret: usize, anchor: Option<usize>) -> Self {
+        let (start, after_end, before_end) = edit_span(after, before);
+        Self {
+            start,
+            len: after_end - start,
+            text: before[start..before_end].to_owned(),
+            caret,
+            anchor,
+        }
+    }
+
+    /// The value the step makes of `value`.
+    fn apply(&self, value: &str) -> String {
+        let mut out = String::with_capacity(value.len() - self.len + self.text.len());
+        out.push_str(&value[..self.start]);
+        out.push_str(&self.text);
+        out.push_str(&value[self.start + self.len..]);
+        out
+    }
+
+    /// Whether the step makes `target` of `value`.
+    fn reaches(&self, value: &str, target: &str) -> bool {
+        let (value, target) = (value.as_bytes(), target.as_bytes());
+        value.len() - self.len + self.text.len() == target.len()
+            && target.starts_with(&value[..self.start])
+            && target[self.start..].starts_with(self.text.as_bytes())
+            && target.ends_with(&value[self.start + self.len..])
+    }
+
+    /// The step back to where this one started, taken from `before`, the value an edit
+    /// changed to `after`: coalesced typing keeps one step for the whole run.
+    fn extend(&mut self, before: &str, after: &str) {
+        let (start, before_end, after_end) = edit_span(before, after);
+        let low = self.start.min(start);
+        let high = (self.start + self.len).max(before_end);
+        let mut text = String::with_capacity(high - low - self.len + self.text.len());
+        text.push_str(&before[low..self.start]);
+        text.push_str(&self.text);
+        text.push_str(&before[self.start + self.len..high]);
+        self.start = low;
+        self.len = high + after_end - before_end - low;
+        self.text = text;
+    }
+}
+
 #[derive(Default)]
 struct EditHistory {
-    undo: Vec<EditSnapshot>,
-    redo: Vec<EditSnapshot>,
+    undo: Vec<EditStep>,
+    redo: Vec<EditStep>,
     value: Option<String>,
     last_kind: Option<EditKind>,
     last_ms: f64,
@@ -1716,6 +1939,10 @@ pub struct Tree {
     pressed_diff_row: Option<(String, usize)>,
     scroll_drag: Option<ScrollDrag>,
     pointer_drag: Option<PointerDrag>,
+    /// A splitter's press: the pointer along its axis and its value then (`splitter_from_pointer`).
+    splitter_grab: Option<(f64, f64)>,
+    /// A node a tap left `:active` while it is shown (`linger_active`).
+    active_linger: Option<String>,
     drag_threshold: f64,
     pub mouse: (f64, f64),
     caret: usize,
@@ -2355,6 +2582,8 @@ impl Tree {
             pressed_diff_row: None,
             scroll_drag: None,
             pointer_drag: None,
+            splitter_grab: None,
+            active_linger: None,
             drag_threshold: DRAG_THRESHOLD,
             mouse: (-1.0, -1.0),
             caret: 0,
@@ -2550,26 +2779,15 @@ impl Tree {
                 animation.start_ms = now - 1000.0 / 60.0;
                 self.scroll_animations.insert(id.clone(), animation);
             }
-            let t = ((now - animation.start_ms) / animation.duration_ms).clamp(0.0, 1.0);
-            let eased = if animation.wheel {
-                1.0 - (1.0 - t).powi(3)
-            } else if t < 0.5 {
-                // CSS `ease-in-out`-like cubic.
-                4.0 * t * t * t
-            } else {
-                1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-            };
-            let mut events = self.scroll_to(
-                &id,
-                animation.from + (animation.to - animation.from) * eased,
-            );
+            let (offset, _, done) = animation.at(now);
+            let mut events = self.scroll_to(&id, offset);
             if !animation.wheel {
                 for event in &mut events {
                     event["source"] = json!("program");
                 }
             }
             self.pending_layout_events.extend(events);
-            if t >= 1.0 {
+            if done {
                 self.scroll_animations.remove(&id);
             }
         }
@@ -2633,15 +2851,18 @@ impl Tree {
                     let Some(to) = motion_value(&entry.node, property, new_state) else {
                         continue;
                     };
-                    let from = entry
-                        .motions
-                        .get(*property)
-                        .map(|track| track.current.clone())
-                        .or_else(|| motion_value(&entry.node, property, old_state));
-                    let Some(from) = from else {
-                        continue;
+                    let track = match entry.motions.get(*property) {
+                        Some(running) => {
+                            MotionTrack::retarget(running, property, to, now_ms, config, true)
+                        }
+                        None => {
+                            let Some(from) = motion_value(&entry.node, property, old_state) else {
+                                continue;
+                            };
+                            MotionTrack::new(property, from, to, now_ms, config, true)
+                        }
                     };
-                    match MotionTrack::new(property, from, to, now_ms, config, true) {
+                    match track {
                         Some(track) => started.push(((*property).to_string(), track)),
                         None => stopped.push(*property),
                     }
@@ -3291,20 +3512,20 @@ impl Tree {
     pub fn set_nodes(&mut self, sets: Vec<crate::protocol::NodeSet>) -> Result<(), String> {
         // All or nothing: every node must exist before any changes.
         for set in &sets {
-            if !self.entries.contains_key(&set.id) {
+            if !self.entries.contains_key(&*set.id) {
                 return Err(format!("Node update references a missing node: {}", set.id));
             }
         }
         let mut nodes: Vec<Node> = Vec::new();
         // A node set twice (two signals of one node) takes both sets, the later on top.
-        let mut patched: HashMap<String, usize> = HashMap::default();
-        for set in sets {
+        let mut patched: HashMap<std::sync::Arc<str>, usize> = HashMap::default();
+        for mut set in sets {
             if let Some(&at) = patched.get(&set.id) {
                 let node = &mut nodes[at];
                 if let Some(style) = set.style {
                     let mut map = node.style.as_object().cloned().unwrap_or_default();
                     for (key, value) in style {
-                        map.insert(key, value);
+                        map.insert(key.into_owned(), value);
                     }
                     node.style = crate::protocol::NodeStyle::new(Value::Object(map));
                 }
@@ -3313,17 +3534,17 @@ impl Tree {
                 }
                 continue;
             }
-            if self.set_node_in_place(&set) {
+            if self.set_node_in_place(&mut set) {
                 continue;
             }
             patched.insert(set.id.clone(), nodes.len());
-            let entry = &self.entries[&set.id];
+            let entry = &self.entries[&*set.id];
             let mut node = (*entry.node).clone();
             node.children = Vec::new();
             if let Some(style) = set.style {
                 let mut map = node.style.as_object().cloned().unwrap_or_default();
                 for (key, value) in style {
-                    map.insert(key, value);
+                    map.insert(key.into_owned(), value);
                 }
                 node.style = crate::protocol::NodeStyle::new(Value::Object(map));
             }
@@ -3343,10 +3564,11 @@ impl Tree {
     /// marks for a layout key, nothing it measures or stacks), and the text of a plain text
     /// node (measure again). False when the update needs the whole patch path (a transition,
     /// another layout key, rich text…).
-    fn set_node_in_place(&mut self, set: &crate::protocol::NodeSet) -> bool {
+    /// Takes the style and text it applies.
+    fn set_node_in_place(&mut self, set: &mut crate::protocol::NodeSet) -> bool {
         const PAINT_ONLY: &[&str] = &["background", "foreground", "borderColor", "opacity"];
         const PLACEMENT: &[&str] = &["left", "top", "right", "bottom", "width", "height"];
-        let Some(entry) = self.entries.get_mut(&set.id) else {
+        let Some(entry) = self.entries.get_mut(&*set.id) else {
             return false;
         };
         let node = &entry.node;
@@ -3357,9 +3579,9 @@ impl Tree {
             return false;
         }
         if let Some(style) = &set.style
-            && style.keys().any(|key| {
-                !PAINT_ONLY.contains(&key.as_str()) && !PLACEMENT.contains(&key.as_str())
-            })
+            && style
+                .keys()
+                .any(|key| !PAINT_ONLY.contains(&key) && !PLACEMENT.contains(&key))
         {
             return false;
         }
@@ -3375,18 +3597,18 @@ impl Tree {
         let mut changed = false;
         let placed = set.style.as_ref().is_some_and(|style| {
             style.iter().any(|(key, value)| {
-                PLACEMENT.contains(&key.as_str()) && node.style.get(key) != Some(value)
+                PLACEMENT.contains(&key) && node.style.get(key) != Some(value)
             })
         });
         let resized = set.style.as_ref().is_some_and(|style| {
             style.iter().any(|(key, value)| {
-                matches!(key.as_str(), "width" | "height") && node.style.get(key) != Some(value)
+                matches!(key, "width" | "height") && node.style.get(key) != Some(value)
             })
         });
         let known_simple = (entry.node.1.get(), entry.node.2.get());
         let keeps_simple = set.style.as_ref().is_none_or(|style| {
             style.iter().all(|(key, value)| {
-                matches!(key.as_str(), "background" | "foreground")
+                matches!(key, "background" | "foreground")
                     && value.as_str().is_some_and(|colour| {
                         !colour.contains('(') && !colour.eq_ignore_ascii_case("currentColor")
                     })
@@ -3394,16 +3616,16 @@ impl Tree {
         });
         // Insets alone move the box: the layout that places it tells the paint how.
         let mut looks = text_changed;
-        if let Some(style) = &set.style
+        if let Some(style) = &mut set.style
             && style
                 .iter()
                 .any(|(key, value)| node.style.get(key) != Some(value))
         {
             looks |= style.iter().any(|(key, value)| {
-                !matches!(key.as_str(), "left" | "top" | "right" | "bottom")
+                !matches!(key, "left" | "top" | "right" | "bottom")
                     && node.style.get(key) != Some(value)
             });
-            entry.node.style.set_keys(style.iter());
+            entry.node.style.set_keys(std::mem::take(style));
             changed = true;
         }
         if placed || text_changed {
@@ -3416,7 +3638,7 @@ impl Tree {
             self.highlight_dirty = true;
         }
         if text_changed {
-            entry.node.text = set.text.clone().unwrap_or_default();
+            entry.node.text = set.text.take().unwrap_or_default();
             entry.measure_dirty = true;
             if let Some(layout) = self.text.layouts.remove(&entry.node.key) {
                 // Bounded, should no frame come to free them (a hidden window).
@@ -3432,13 +3654,13 @@ impl Tree {
             self.highlight_dirty = true;
             changed = true;
         }
-        if keeps_simple && let Some(entry) = self.entries.get(&set.id) {
+        if keeps_simple && let Some(entry) = self.entries.get(&*set.id) {
             entry.node.keep_simple_paint(known_simple);
         }
         if changed {
             self.dirty.paint = true;
-            if looks || !self.entries[&set.id].inset_only {
-                self.mark_paint_changed(&set.id);
+            if looks || !self.entries[&*set.id].inset_only {
+                self.mark_paint_changed(&*set.id);
             }
         }
         true
@@ -4305,16 +4527,14 @@ impl Tree {
                     list.virtual_following_tail = false;
                     // Longer trips take longer, within what still reads as one gesture.
                     let duration_ms = (300.0 + (next - from).abs().sqrt() * 6.0).min(900.0);
-                    self.scroll_animations.insert(
-                        list_id.clone(),
-                        ScrollAnimation {
-                            from,
-                            to: next,
-                            start_ms: self.motion_time_ms,
-                            duration_ms,
-                            wheel: false,
-                        },
+                    let animation = ScrollAnimation::smooth(
+                        self.scroll_animations.get(&list_id),
+                        self.motion_time_ms,
+                        from,
+                        next,
+                        duration_ms,
                     );
+                    self.scroll_animations.insert(list_id.clone(), animation);
                     continue;
                 }
                 self.scroll_animations.remove(&list_id);
@@ -4458,20 +4678,18 @@ impl Tree {
             let next_x = x.unwrap_or(entry.scroll_x).clamp(0.0, entry.scroll_max_x);
             let next_y = y.unwrap_or(entry.scroll).clamp(0.0, entry.scroll_max);
             let from = entry.scroll;
-            self.scroll_animations.remove(&id);
+            let running = self.scroll_animations.remove(&id);
             let mut events = if smooth && (next_y - from).abs() > 1e-6 {
                 let events = self.scroll_to_2d(&id, next_x, from);
                 let duration_ms = (300.0 + (next_y - from).abs().sqrt() * 6.0).min(900.0);
-                self.scroll_animations.insert(
-                    id,
-                    ScrollAnimation {
-                        from,
-                        to: next_y,
-                        start_ms: self.motion_time_ms,
-                        duration_ms,
-                        wheel: false,
-                    },
+                let animation = ScrollAnimation::smooth(
+                    running.as_ref(),
+                    self.motion_time_ms,
+                    from,
+                    next_y,
+                    duration_ms,
                 );
+                self.scroll_animations.insert(id, animation);
                 events
             } else {
                 self.scroll_to_2d(&id, next_x, next_y)
@@ -5528,6 +5746,7 @@ impl Tree {
         if self.focused.is_none()
             && self.hovered.is_none()
             && self.pressed.is_none()
+            && self.active_linger.is_none()
             && self.hover_styled.is_empty()
             && self.group_hovered.is_empty()
         {
@@ -5571,7 +5790,8 @@ impl Tree {
             focus_within,
             hovered: self.hovered.as_deref() == Some(id)
                 || self.hover_styled.iter().any(|hovered| hovered == id),
-            active: self.pressed.as_deref() == Some(id) && self.hovered.as_deref() == Some(id),
+            active: (self.pressed.as_deref() == Some(id) && self.hovered.as_deref() == Some(id))
+                || self.active_linger.as_deref() == Some(id),
             focused: self.focused.as_deref() == Some(id) || otp_slot_focused || delegate_focused,
             focus_visible: (self.focused.as_deref() == Some(id)
                 || otp_slot_focused
@@ -7349,15 +7569,16 @@ impl Tree {
     }
     /// Recomputes `hover_styled`; repaints only when that set changes.
     fn refresh_hover_chain(&mut self) {
-        let next: Vec<String> = self
-            .hover_path()
-            .into_iter()
+        let path = self.hover_path();
+        let next: Vec<String> = path
+            .iter()
             .filter(|id| {
-                self.entries.get(id).is_some_and(|entry| {
+                self.entries.get(id.as_str()).is_some_and(|entry| {
                     !entry.node.disabled
                         && entry.node.style.get("hover").is_some_and(Value::is_object)
                 })
             })
+            .cloned()
             .collect();
         if next != self.hover_styled {
             self.hover_styled = next;
@@ -7366,7 +7587,7 @@ impl Tree {
         }
         // `group-hover:`: every `groupHover`-styled node inside a hovered `group` ancestor.
         let mut groups: Vec<String> = Vec::new();
-        for id in self.hover_path() {
+        for id in path {
             if self
                 .entries
                 .get(&id)
@@ -7450,12 +7671,9 @@ impl Tree {
         }
         let muted = Self::pointer_muted(&entry.node, muted);
         let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
-        let clip = if clips_overflow(&entry.node) {
-            clip.intersect(rect)
-        } else {
-            clip
-        };
-        if !clip.contains(mouse) {
+        let clips = clips_overflow(&entry.node);
+        let clip = if clips { clip.intersect(rect) } else { clip };
+        if !clip.contains(mouse) || (clips && !self.rounded_contains(id, rect, mouse)) {
             return None;
         }
         let children = self.hit_order(id, &entry.children);
@@ -7474,7 +7692,8 @@ impl Tree {
                 return Some(path);
             }
         }
-        (!muted && rect.contains(mouse)).then(|| vec![(id.to_string(), true)])
+        (!muted && rect.contains(mouse) && self.rounded_contains(id, rect, mouse))
+            .then(|| vec![(id.to_string(), true)])
     }
 
     fn hit_root(&self, scroll_only: bool) -> Option<String> {
@@ -7601,12 +7820,9 @@ impl Tree {
         }
         let muted = Self::pointer_muted(&entry.node, muted);
         let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
-        let clip = if clips_overflow(&entry.node) {
-            clip.intersect(rect)
-        } else {
-            clip
-        };
-        if !clip.contains(mouse) {
+        let clips = clips_overflow(&entry.node);
+        let clip = if clips { clip.intersect(rect) } else { clip };
+        if !clip.contains(mouse) || (clips && !self.rounded_contains(id, rect, mouse)) {
             return None;
         }
         let children = self.hit_order(id, &entry.children);
@@ -7651,7 +7867,18 @@ impl Tree {
                 // A pinch target (a map, a photo) takes the pointer like a pressable.
                 || entry.node.pinch
         };
-        (eligible && rect.contains(mouse)).then(|| id.to_string())
+        (eligible && rect.contains(mouse) && self.rounded_contains(id, rect, mouse))
+            .then(|| id.to_string())
+    }
+    /// Whether `mouse` falls inside `rect` without its rounded corners, as the node paints them:
+    /// a round button does not take a press in the corners of its box.
+    fn rounded_contains(&self, id: &str, rect: BoxRect, mouse: vello::kurbo::Point) -> bool {
+        let entry = &self.entries[id];
+        if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Radius) {
+            return true;
+        }
+        let [a, b, c, d] = visual_corner_radii(entry, self.visual_state_for(id, &entry.node));
+        vello::kurbo::Shape::contains(&RoundedRect::from_rect(rect, (a, b, c, d)), mouse)
     }
     /// With `pointerEvents: "delegate"`, presses on a node's own area go to its first
     /// enabled input or textarea, as a click on an HTML label reaches its field.
@@ -8089,26 +8316,58 @@ impl Tree {
         };
         self.set_slider(id, min + (max - min) * ratio)
     }
+    /// A press on a splitter takes hold of it where it is: it does not jump to the pointer.
+    fn grab_splitter(&mut self, id: &str) {
+        let Some(control) = self
+            .entries
+            .get(id)
+            .and_then(|entry| entry.node.extra().control.as_ref())
+        else {
+            return;
+        };
+        let along = if control.orientation == "vertical" {
+            self.mouse.1
+        } else {
+            self.mouse.0
+        };
+        self.splitter_grab = Some((along, control.value));
+    }
+    /// The splitter follows the pointer from where it was grabbed. Its value is the percent of
+    /// the room its parent's content box leaves beside it that goes before it (`Resizable`'s
+    /// panels share it as flex `value` and `100 - value`), so it moves as far as the pointer
+    /// and, held past a limit, waits there until the pointer comes back to it.
     fn splitter_from_pointer(&mut self, id: &str) -> Vec<Value> {
+        let Some((grab, start)) = self.splitter_grab else {
+            return vec![];
+        };
         let Some(entry) = self.entries.get(id) else {
             return vec![];
         };
-        let Some(parent_id) = entry.parent else {
-            return vec![];
-        };
-        let Some(rect) = self.visible_rect(self.entries.id(parent_id)) else {
+        let Some(parent) = entry.parent.and_then(|parent| self.entries.get(parent)) else {
             return vec![];
         };
         let Some(control) = entry.node.extra().control.as_ref() else {
             return vec![];
         };
-        let ratio = if control.orientation == "vertical" {
-            ((self.mouse.1 - rect.y0) / rect.height().max(1.0)).clamp(0.0, 1.0)
+        let pad = parent.node.insets("padding");
+        let border = parent.node.insets("borderWidth");
+        let (pointer, span, handle, inset) = if control.orientation == "vertical" {
+            (
+                self.mouse.1,
+                parent.rect.height(),
+                entry.rect.height(),
+                pad[0] + pad[2] + border[0] + border[2],
+            )
         } else {
-            ((self.mouse.0 - rect.x0) / rect.width().max(1.0)).clamp(0.0, 1.0)
+            (
+                self.mouse.0,
+                parent.rect.width(),
+                entry.rect.width(),
+                pad[1] + pad[3] + border[1] + border[3],
+            )
         };
-        let value = control.min + (control.max - control.min) * ratio;
-        self.set_slider(id, value)
+        let room = (span - f64::from(inset) - handle).max(1.0);
+        self.set_slider(id, start + (pointer - grab) / room * 100.0)
     }
     fn begin_static_text_selection(&mut self, id: &str) {
         match self.user_select_mode(id) {
@@ -8562,6 +8821,8 @@ impl Tree {
     pub fn pointer_down(&mut self) -> Vec<Value> {
         self.vertical_goal = None;
         self.pointer_drag = None;
+        self.splitter_grab = None;
+        self.active_linger = None;
         self.pressed_link = None;
         self.pressed_diff_row = None;
         self.set_focus_visible(false);
@@ -8681,13 +8942,33 @@ impl Tree {
             .clone()
             .filter(|id| matches!(self.entries[id].node.kind.as_str(), "slider" | "splitter"))
         {
-            events.extend(if self.entries[&id].node.kind == "splitter" {
-                self.splitter_from_pointer(&id)
+            // A slider jumps to the press; a splitter is grabbed where it is.
+            if self.entries[&id].node.kind == "splitter" {
+                self.grab_splitter(&id);
             } else {
-                self.slider_from_pointer(&id)
-            });
+                events.extend(self.slider_from_pointer(&id));
+            }
         }
         events
+    }
+    /// The node a press shows `:active` now: pressed, with the pointer over it.
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows")),
+        allow(dead_code)
+    )]
+    pub(crate) fn active_id(&self) -> Option<String> {
+        self.pressed
+            .clone()
+            .filter(|id| self.hovered.as_deref() == Some(id.as_str()))
+    }
+    /// Keeps `id` `:active` after its press ended, until called with None: a tap's press and
+    /// release come together, and no frame would show it pressed.
+    pub(crate) fn linger_active(&mut self, id: Option<String>) {
+        if self.active_linger != id {
+            self.active_linger = id;
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        }
     }
     pub fn pointer_up(&mut self) -> Vec<Value> {
         if let Some(drag) = self.pointer_drag.take()
@@ -10068,12 +10349,12 @@ impl Tree {
                 && history.last_kind == Some(kind)
                 && now - history.last_ms <= EDIT_COALESCE_MS
                 && !history.undo.is_empty();
-            if !coalesce {
-                history.undo.push(EditSnapshot {
-                    value: before,
-                    caret: origin.0,
-                    anchor: origin.1,
-                });
+            if coalesce && let Some(step) = history.undo.last_mut() {
+                step.extend(&before, &value);
+            } else {
+                history
+                    .undo
+                    .push(EditStep::between(&value, &before, origin.0, origin.1));
                 if history.undo.len() > EDIT_HISTORY_LIMIT {
                     history.undo.remove(0);
                 }
@@ -10099,8 +10380,9 @@ impl Tree {
         };
         let rejected = history.value.as_deref() == current
             && history.redo.is_empty()
-            && history.undo.last().map(|step| step.value.as_str())
-                == Some(next.unwrap_or_default());
+            && history.undo.last().is_some_and(|step| {
+                step.reaches(current.unwrap_or_default(), next.unwrap_or_default())
+            });
         if !rejected {
             return false;
         }
@@ -10132,22 +10414,37 @@ impl Tree {
         } else {
             (&mut history.undo, &mut history.redo)
         };
-        let Some(snapshot) = from.pop() else {
+        let Some(step) = from.pop() else {
             return vec![];
         };
-        to.push(EditSnapshot {
-            value: current,
+        let value = step.apply(&current);
+        to.push(EditStep {
+            start: step.start,
+            len: step.text.len(),
+            text: current[step.start..step.start + step.len].to_owned(),
             caret: self.caret,
             anchor: self.selection_anchor,
         });
-        history.value = Some(snapshot.value.clone());
+        history.value = Some(value.clone());
         history.last_kind = None;
-        let len = snapshot.value.len();
-        self.caret = floor_boundary(&snapshot.value, snapshot.caret.min(len));
-        self.selection_anchor = snapshot
+        let len = value.len();
+        self.caret = floor_boundary(&value, step.caret.min(len));
+        self.selection_anchor = step
             .anchor
-            .map(|anchor| floor_boundary(&snapshot.value, anchor.min(len)));
-        self.set_input(id.to_string(), snapshot.value)
+            .map(|anchor| floor_boundary(&value, anchor.min(len)));
+        self.set_input(id.to_string(), value)
+    }
+    /// Bytes the undo and redo steps of a field hold.
+    #[cfg(test)]
+    pub(crate) fn edit_history_bytes(&self, id: &str) -> usize {
+        self.edit_history.get(id).map_or(0, |history| {
+            history
+                .undo
+                .iter()
+                .chain(&history.redo)
+                .map(|step| std::mem::size_of::<EditStep>() + step.text.capacity())
+                .sum()
+        })
     }
     fn set_input(&mut self, id: String, value: String) -> Vec<Value> {
         let entry = self.entries.get_mut(&id).unwrap();
@@ -10566,7 +10863,7 @@ impl Tree {
             self.text.prepare(&self.entries[id].node.clone());
             if let Some(cursor) = self
                 .text
-                .caret_rect(self.key_of(id), display_byte, Some(width))
+                .position_rect(self.key_of(id), display_byte, Some(width))
             {
                 let current = self.entries[id].scroll;
                 let next = match alignment {
@@ -10647,7 +10944,7 @@ impl Tree {
         let (_, text_height) = self
             .text
             .measure(self.key_of(id), multiline.then_some(available_width));
-        let cursor = self.text.caret_rect(
+        let cursor = self.text.position_rect(
             self.key_of(id),
             display_byte,
             field_wrap_width(&node, available_width),
@@ -12095,6 +12392,46 @@ fn scrollbar_width(node: &Node) -> f64 {
     }
 }
 
+/// Where `new` differs from `old`, on char boundaries: the bytes both start with, and where
+/// the bytes both end with begin in each.
+fn edit_span(old: &str, new: &str) -> (usize, usize, usize) {
+    // Compared a block at a time: every keystroke of a long text area scans it.
+    const BLOCK: usize = 64;
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let limit = a.len().min(b.len());
+    let mut prefix = 0;
+    while prefix + BLOCK <= limit && a[prefix..prefix + BLOCK] == b[prefix..prefix + BLOCK] {
+        prefix += BLOCK;
+    }
+    prefix += a[prefix..limit]
+        .iter()
+        .zip(&b[prefix..limit])
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let room = limit - prefix;
+    let mut suffix = 0;
+    while suffix + BLOCK <= room
+        && a[a.len() - suffix - BLOCK..a.len() - suffix]
+            == b[b.len() - suffix - BLOCK..b.len() - suffix]
+    {
+        suffix += BLOCK;
+    }
+    suffix += a[..a.len() - suffix]
+        .iter()
+        .rev()
+        .zip(b[..b.len() - suffix].iter().rev())
+        .take(room - suffix)
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
+        suffix -= 1;
+    }
+    (prefix, old.len() - suffix, new.len() - suffix)
+}
+
 /// Moves styled runs across an edit from `old` to `new` (UTF-8 offsets), as a
 /// rich editor does: text typed at a run's end joins that run, a replaced
 /// selection takes the style of its first character, later runs shift.
@@ -12105,27 +12442,7 @@ pub(crate) fn shift_runs(runs: &mut Value, old: &str, new: &str) {
     if items.is_empty() || old == new {
         return;
     }
-    let mut prefix = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
-        prefix -= 1;
-    }
-    let room = old.len().min(new.len()) - prefix;
-    let mut suffix = old
-        .bytes()
-        .rev()
-        .zip(new.bytes().rev())
-        .take(room)
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
-        suffix -= 1;
-    }
-    let old_end = old.len() - suffix;
-    let new_end = new.len() - suffix;
+    let (prefix, old_end, new_end) = edit_span(old, new);
     let inserted_only = old_end == prefix;
     let shift = |p: usize| p + new_end - old_end;
     items.retain_mut(|run| {

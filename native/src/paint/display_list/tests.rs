@@ -318,6 +318,87 @@ fn a_replayed_gpu_list_makes_the_calls_painted_into_it() {
     );
 }
 
+/// Logs the glyph calls of a faux bold run: the run itself, or its passes and their layer.
+#[derive(Default)]
+struct BoldLog(Vec<String>);
+
+impl PaintTarget for BoldLog {
+    fn fill<S: Shape>(&mut self, _: Fill, _: Affine, _: Color, _: &S) {}
+    fn stroke<S: Shape>(&mut self, _: &Stroke, _: Affine, _: Color, _: &S) {}
+    fn push_clip<S: Shape>(&mut self, _: Fill, _: Affine, _: &S) {}
+    fn push_opacity<S: Shape>(&mut self, alpha: f32, _: Affine, _: &S) {
+        self.0.push(format!("opacity {alpha}"));
+    }
+    fn pop_layer(&mut self) {
+        self.0.push("pop".into());
+    }
+    fn box_shadow(&mut self, _: Affine, _: Rect, _: Rect, _: Color, _: f64, _: f64, _: bool) {}
+    fn draw_image(&mut self, _: &str, _: &ImageData, _: Affine) {}
+    fn draw_glyphs(
+        &mut self,
+        _: &FontData,
+        _: f32,
+        _: &[i16],
+        transform: Affine,
+        color: Color,
+        _: &[PaintGlyph],
+    ) {
+        self.0.push(format!(
+            "glyphs at {} alpha {}",
+            transform.translation().x,
+            color.components[3]
+        ));
+    }
+    fn draw_bold_glyphs(
+        &mut self,
+        _: &FontData,
+        _: f32,
+        _: &[i16],
+        _: Affine,
+        color: Color,
+        _: &[PaintGlyph],
+        bold: &crate::paint::FauxBold,
+    ) {
+        self.0
+            .push(format!("bold {} alpha {}", bold.offset, color.components[3]));
+    }
+}
+
+#[test]
+fn a_streaming_target_draws_a_faux_bold_run_once_and_a_list_holds_its_two_passes() {
+    let font = FontData::new(Blob::new(Arc::new([0_u8; 4])), 0);
+    let glyphs = [PaintGlyph {
+        id: 1,
+        x: 0.0,
+        y: 10.0,
+    }];
+    let bold = crate::paint::FauxBold {
+        offset: 0.75,
+        bounds: Rect::new(-20.0, -20.0, 40.0, 30.0),
+        bounds_transform: Affine::IDENTITY,
+    };
+    let half = Color::from_rgba8(0, 0, 0, 128);
+    let alpha = half.components[3];
+    // Streamed (D3D11): the target draws the run itself, so it can blend it once.
+    let mut streamed = BoldLog::default();
+    stream(&mut streamed).draw_bold_glyphs(&font, 20.0, &[], Affine::IDENTITY, half, &glyphs, &bold);
+    assert_eq!(streamed.0, [format!("bold 0.75 alpha {alpha}")]);
+    // A list (Vello with glass) keeps the passes the CPU renderer paints: opaque in a layer.
+    let mut recorder = ItemList::recorder();
+    recorder.draw_bold_glyphs(&font, 20.0, &[], Affine::IDENTITY, half, &glyphs, &bold);
+    let mut replayed = BoldLog::default();
+    recorder.finish().replay_into(&mut replayed);
+    assert_eq!(
+        replayed.0,
+        [
+            format!("opacity {alpha}"),
+            "glyphs at 0 alpha 1".to_string(),
+            "glyphs at 0.75 alpha 1".to_string(),
+            "pop".to_string(),
+        ]
+    );
+}
+
 fn tree_of(root: serde_json::Value) -> crate::tree::Tree {
     crate::tree::Tree::new(serde_json::from_value(root).unwrap())
 }

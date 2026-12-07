@@ -15,7 +15,7 @@ use lyon_tessellation::{
 };
 use swash::{
     FontRef, GlyphId,
-    scale::{Render as SwashRender, ScaleContext, Source},
+    scale::{Render as SwashRender, ScaleContext, Source, StrikeWith, image::Content},
     zeno::{Format as SwashFormat, Vector as SwashVector},
 };
 use vello::{
@@ -68,10 +68,18 @@ use winit::{
     window::Window,
 };
 
-use crate::paint::{GlassParams, GradientGeometry, PaintGlyph, PaintGradient, PaintTarget};
+use crate::paint::{
+    FauxBold, GlassParams, GradientGeometry, PaintGlyph, PaintGradient, PaintTarget,
+};
 
+/// Glyph caches are pages of these edges up to these counts, made as glyphs need them
+/// (coverage: 4 MiB, ClearType's RGBA 16 MiB; colour: 16 MiB, ~780 emoji of 64 device
+/// pixels, an emoji picker at 200 %, in 1 MiB steps); a full cache empties its least
+/// recently used page that the frame does not draw.
 const GLYPH_ATLAS_SIZE: u32 = 1024;
 const MAX_GLYPH_ATLASES: usize = 4;
+const COLOR_GLYPH_ATLAS_SIZE: u32 = 512;
+const MAX_COLOR_GLYPH_ATLASES: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum D3d11Error {
@@ -532,7 +540,7 @@ struct CachedImage {
     signature: (u64, u32, u32, ImageFormat, ImageAlphaType),
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct GlyphKey {
     font_id: u64,
     font_index: u32,
@@ -540,12 +548,107 @@ struct GlyphKey {
     glyph_id: u32,
     subpixel_x: u8,
     subpixel_y: u8,
-    coords: Vec<i16>,
+    /// The variable-font instance (`D3d11Graphics::glyph_coords`); 0 for none.
+    coords: u32,
+    /// `GlyphSynthesis` as bits (0: none).
+    skew: u32,
+    bold: u32,
+}
+
+/// Glyph-cache entries holding no atlas space (blank glyphs, glyphs in textures of their own,
+/// ones a rasterizer declined), with the last frame each was looked up. An entry goes once a
+/// frame passes without a lookup: keys that change every frame (an animated skew or scale)
+/// would otherwise pile up, as no page eviction ever reaches them. A reused span's draw holds
+/// the texture it samples.
+struct UnpagedGlyphs<V> {
+    entries: HashMap<GlyphKey, (V, u64)>,
+}
+
+impl<V> Default for UnpagedGlyphs<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::default(),
+        }
+    }
+}
+
+impl<V: Clone> UnpagedGlyphs<V> {
+    fn get(&mut self, key: &GlyphKey, frame: u64) -> Option<V> {
+        let (value, used) = self.entries.get_mut(key)?;
+        *used = frame;
+        Some(value.clone())
+    }
+
+    fn insert(&mut self, key: GlyphKey, value: V, frame: u64) {
+        self.entries.insert(key, (value, frame));
+    }
+
+    /// At the start of `frame`: drops what the frame before did not look up.
+    fn prune(&mut self, frame: u64) {
+        self.entries.retain(|_, (_, used)| *used + 1 >= frame);
+    }
+}
+
+/// How a glyph of a face its family lacks is drawn: slanted by `skew` (device x per device
+/// y, down; faux italic or a CSS skew) and emboldened by a second pass `bold` device pixels to
+/// the right (faux bold, `PaintTarget::draw_bold_glyphs`), both into the one bitmap.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct GlyphSynthesis {
+    skew: f32,
+    bold: f32,
+}
+
+impl GlyphSynthesis {
+    /// swash's transform for the slant: its outlines run y up.
+    fn transform(self) -> Option<swash::zeno::Transform> {
+        (self.skew != 0.0)
+            .then(|| swash::zeno::Transform::new(1.0, 0.0, -self.skew, 1.0, 0.0, 0.0))
+    }
+}
+
+/// What the two passes of a faux bold leave of two masks of `texel` bytes per pixel, placed
+/// as swash places images (left, top above the baseline, width, height): each pixel the
+/// source-over of both, as drawing one over the other does.
+fn union_masks(
+    a: (i32, i32, u32, u32, &[u8]),
+    b: (i32, i32, u32, u32, &[u8]),
+    texel: usize,
+) -> (i32, i32, u32, u32, Vec<u8>) {
+    let empty = |mask: &(i32, i32, u32, u32, &[u8])| mask.2 == 0 || mask.3 == 0;
+    if empty(&b) {
+        return (a.0, a.1, a.2, a.3, a.4.to_vec());
+    }
+    if empty(&a) {
+        return (b.0, b.1, b.2, b.3, b.4.to_vec());
+    }
+    let left = a.0.min(b.0);
+    let top = a.1.max(b.1);
+    let right = (a.0 + a.2 as i32).max(b.0 + b.2 as i32);
+    let bottom = (a.3 as i32 - a.1).max(b.3 as i32 - b.1);
+    let (width, height) = ((right - left) as usize, (bottom + top) as usize);
+    let mut out = vec![0_u8; width * height * texel];
+    for (mask_left, mask_top, mask_width, mask_height, data) in [a, b] {
+        let (dx, dy) = ((mask_left - left) as usize, (top - mask_top) as usize);
+        let row = mask_width as usize * texel;
+        for y in 0..mask_height as usize {
+            let source = &data[y * row..(y + 1) * row];
+            let start = ((dy + y) * width + dx) * texel;
+            for (to, from) in out[start..start + row].iter_mut().zip(source) {
+                let (o, s) = (u32::from(*to), u32::from(*from));
+                *to = (o + s - (o * s + 127) / 255) as u8;
+            }
+        }
+    }
+    (left, top, width as u32, height as u32, out)
 }
 
 #[derive(Clone)]
 struct GlyphEntry {
     view: Option<ID3D11ShaderResourceView>,
+    /// The atlas page holding it; None for a blank glyph or a texture of its own.
+    page: Option<usize>,
+    /// RGBA (a colour emoji) instead of coverage.
+    color: bool,
     uv: [f32; 4],
     left: i32,
     top: i32,
@@ -556,24 +659,33 @@ struct GlyphEntry {
 struct GlyphAtlas {
     _texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
+    /// Edge in texels, and bytes per texel (1: coverage, 4: RGBA).
+    size: u32,
+    texel_bytes: u32,
     x: u32,
     y: u32,
     row_height: u32,
+    /// The last frame a glyph of it was looked up (`D3d11Graphics::glyph_frame`).
+    last_used: u64,
 }
 
 impl GlyphAtlas {
+    fn fits(&self, width: u32, height: u32) -> bool {
+        width.max(1) <= self.size && height.max(1) <= self.size
+    }
+
     fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
         let width = width.max(1);
         let height = height.max(1);
-        if width > GLYPH_ATLAS_SIZE || height > GLYPH_ATLAS_SIZE {
+        if !self.fits(width, height) {
             return None;
         }
-        if self.x + width > GLYPH_ATLAS_SIZE {
+        if self.x + width > self.size {
             self.x = 0;
             self.y = self.y.saturating_add(self.row_height);
             self.row_height = 0;
         }
-        if self.y + height > GLYPH_ATLAS_SIZE {
+        if self.y + height > self.size {
             return None;
         }
         let pos = (self.x, self.y);
@@ -581,6 +693,104 @@ impl GlyphAtlas {
         self.row_height = self.row_height.max(height);
         Some(pos)
     }
+
+    fn upload(
+        &self,
+        context: &ID3D11DeviceContext,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) {
+        let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + width,
+            bottom: y + height,
+            back: 1,
+        };
+        unsafe {
+            context.UpdateSubresource(
+                &self._texture,
+                0,
+                Some(&region),
+                data.as_ptr().cast(),
+                width * self.texel_bytes,
+                0,
+            )
+        };
+    }
+
+    /// Empties it for other glyphs; the texels go back to zero, as the gaps between glyphs
+    /// are on a new page.
+    fn reset(&mut self, context: &ID3D11DeviceContext) {
+        (self.x, self.y, self.row_height) = (0, 0, 0);
+        let zeros = vec![0_u8; (self.size * self.size * self.texel_bytes) as usize];
+        self.upload(context, 0, 0, self.size, self.size, &zeros);
+    }
+}
+
+/// Per page, whether a draw of `commands` samples it.
+fn sampled_pages(atlases: &[GlyphAtlas], commands: &[DrawCommand]) -> Vec<bool> {
+    let mut sampled = vec![false; atlases.len()];
+    for command in commands {
+        if let DrawCommand::Draw {
+            texture: TextureRef::Glyph(view) | TextureRef::ClearType(view),
+            ..
+        } = command
+            && let Some(page) = atlases.iter().position(|atlas| {
+                windows::core::Interface::as_raw(&atlas.view)
+                    == windows::core::Interface::as_raw(view)
+            })
+        {
+            sampled[page] = true;
+        }
+    }
+    sampled
+}
+
+/// Which of `pages` (index, last use) a full glyph cache empties: never one this frame
+/// draws (`now`; its draws run after every upload), rather one last frame did not
+/// (`before`: spans of it this frame may still reuse), then the least recently used.
+fn page_to_evict(
+    pages: impl IntoIterator<Item = (usize, u64)>,
+    now: &[bool],
+    before: &[bool],
+) -> Option<usize> {
+    pages
+        .into_iter()
+        .filter(|&(page, _)| !now[page])
+        .min_by_key(|&(page, last_used)| (before[page], last_used))
+        .map(|(page, _)| page)
+}
+
+/// Empties the page `page_to_evict` picks among the `atlases` that `kind` accepts; last
+/// frame's spans go when they draw it. None: this frame draws every one.
+fn evict_glyph_page(
+    context: &ID3D11DeviceContext,
+    atlases: &mut [GlyphAtlas],
+    kind: impl Fn(&GlyphAtlas) -> bool,
+    commands: &[DrawCommand],
+    previous: &mut RecordedFrame,
+) -> Option<usize> {
+    let now = sampled_pages(atlases, commands);
+    let before = sampled_pages(atlases, &previous.commands);
+    let page = page_to_evict(
+        atlases
+            .iter()
+            .enumerate()
+            .filter(|(_, atlas)| kind(atlas))
+            .map(|(page, atlas)| (page, atlas.last_used)),
+        &now,
+        &before,
+    )?;
+    if before[page] {
+        previous.spans.clear();
+    }
+    atlases[page].reset(context);
+    Some(page)
 }
 
 /// Edge of the square MSAA tile. 8x MSAA stores 8 colour and 8 depth-stencil
@@ -782,8 +992,21 @@ pub(crate) struct D3d11Graphics {
     missing_images: Vec<String>,
     glyphs: HashMap<GlyphKey, GlyphEntry>,
     glyph_outlines: HashMap<GlyphKey, vello::kurbo::BezPath>,
+    /// Variable-font instances by their normalized coordinates, numbered from 1 for glyph
+    /// keys (an instance is looked up once per run, not copied into every glyph's key).
+    glyph_coords: HashMap<Vec<i16>, u32>,
+    /// Coverage and colour pages together; `GlyphEntry::page` indexes them.
     glyph_atlases: Vec<GlyphAtlas>,
     glyph_atlas_exhausted: bool,
+    /// Frames prepared, to know which glyph page was used least recently.
+    glyph_frame: u64,
+    /// Per kind (coverage, colour): this frame draws from every full page, so no page can be
+    /// emptied until the next one.
+    glyph_pages_full: [bool; 2],
+    /// Glyphs holding no page: blank ones and ones in textures of their own.
+    unpaged_glyphs: UnpagedGlyphs<GlyphEntry>,
+    /// vello_cpu's font caches, once a colour glyph was drawn (`cpu_color_glyph`).
+    color_glyph_resources: Option<vello_cpu::Resources>,
     /// Glyphs rasterized since the device was created; steady redraws of
     /// already-seen text must not move it.
     glyph_rasterizations: u64,
@@ -909,7 +1132,7 @@ impl D3d11Graphics {
         let state_capacity = 256;
         let (state_buffer, state_view) = create_state_buffer(&device, state_capacity)?;
         let layer_state = create_state_buffer(&device, 1)?;
-        let first_atlas = create_glyph_atlas(&device)?;
+        let first_atlas = create_glyph_atlas(&device, GLYPH_ATLAS_SIZE, false)?;
         let layer_vertices =
             create_dynamic_buffer(&device, 4 * size_of::<Vertex>(), D3D11_BIND_VERTEX_BUFFER)?;
 
@@ -1021,8 +1244,13 @@ impl D3d11Graphics {
             missing_images: Vec::new(),
             glyphs: HashMap::default(),
             glyph_outlines: HashMap::default(),
+            glyph_coords: HashMap::default(),
             glyph_atlases: vec![first_atlas],
             glyph_atlas_exhausted: false,
+            glyph_frame: 0,
+            glyph_pages_full: [false; 2],
+            unpaged_glyphs: UnpagedGlyphs::default(),
+            color_glyph_resources: None,
             glyph_rasterizations: 0,
             scale_context: ScaleContext::new(),
             cleartype: cleartype::ClearType::default(),
@@ -1087,12 +1315,17 @@ impl D3d11Graphics {
         self.backdrop_requests.clear();
         self.beyond_requests.clear();
         self.beyond_open = None;
+        self.glyph_frame += 1;
+        self.glyph_pages_full = [false; 2];
+        self.unpaged_glyphs.prune(self.glyph_frame);
+        // Last frame drew more glyphs than the pages hold (or one larger than a page), in
+        // textures of their own: start the cache over.
         if self.glyph_atlas_exhausted {
             self.tile_hashes.clear();
             self.texture_epoch += 1;
             self.glyphs.clear();
             self.glyph_atlases.clear();
-            let atlas = match create_glyph_atlas(&self.device) {
+            let atlas = match create_glyph_atlas(&self.device, GLYPH_ATLAS_SIZE, false) {
                 Ok(atlas) => atlas,
                 Err(error) => {
                     self.prepared = false;
@@ -1102,7 +1335,10 @@ impl D3d11Graphics {
             self.glyph_atlases.push(atlas);
             self.glyph_atlas_exhausted = false;
         }
-        if self.cleartype.begin_frame(&self.device, self.transparent) {
+        if self
+            .cleartype
+            .begin_frame(&self.device, self.transparent, self.glyph_frame)
+        {
             self.tile_hashes.clear();
             self.texture_epoch += 1;
             self.previous.spans.clear();
@@ -2868,9 +3104,11 @@ impl D3d11Graphics {
             })
         };
         // Consecutive draws with the same texture occupy contiguous index
-        // ranges, so a run of them is one DrawIndexed. Draws outside this tile
-        // inside a run are harmless: the viewport clips them. State is only set
-        // when it changes; a UI frame drops from hundreds of calls to a few.
+        // ranges, so a run of them is one DrawIndexed. Solid draws sample no
+        // texture: they join a run of any other but ClearType's (its own shader),
+        // so a box and its label are one call. Draws outside this tile inside a
+        // run are harmless: the viewport clips them. State is only set when it
+        // changes; a UI frame drops from hundreds of calls to a few.
         #[derive(Clone, Copy, PartialEq)]
         enum State {
             Draw(u32),
@@ -2881,11 +3119,50 @@ impl D3d11Graphics {
         }
         let mut state: Option<State> = None;
         let mut bound_texture: Option<usize> = None;
-        let mut batch: Option<(u32, u32, usize)> = None;
-        let flush = |batch: &mut Option<(u32, u32, usize)>| {
-            if let Some((first, count, _)) = batch.take() {
+        // First index, count, texture key (0: solid draws alone so far), ClearType.
+        let mut batch: Option<(u32, u32, usize, bool)> = None;
+        let flush = |batch: &mut Option<(u32, u32, usize, bool)>| {
+            if let Some((first, count, _, _)) = batch.take() {
                 unsafe { self.context.DrawIndexed(count, first, 0) };
             }
+        };
+        let bind = |texture: &TextureRef, key: usize, bound: &mut Option<usize>| {
+            if *bound == Some(key) {
+                return;
+            }
+            unsafe {
+                match texture {
+                    TextureRef::Solid | TextureRef::Hole(_) => return,
+                    TextureRef::Glyph(view) | TextureRef::ClearType(view) => {
+                        self.context
+                            .PSSetSamplers(0, Some(&[Some(self.glyph_sampler.clone())]));
+                        self.context
+                            .PSSetShaderResources(0, Some(&[Some(view.clone())]));
+                    }
+                    TextureRef::Video(view, _, _) => {
+                        self.context
+                            .PSSetSamplers(0, Some(&[Some(self.image_sampler.clone())]));
+                        match view {
+                            VideoView::Rgba(rgba) => self
+                                .context
+                                .PSSetShaderResources(0, Some(&[Some(rgba.clone())])),
+                            VideoView::Nv12 { luma, chroma, .. } => {
+                                self.context.PSSetShaderResources(
+                                    0,
+                                    Some(&[Some(luma.clone()), Some(chroma.clone())]),
+                                )
+                            }
+                        }
+                    }
+                    TextureRef::Image(view) => {
+                        self.context
+                            .PSSetSamplers(0, Some(&[Some(self.image_sampler.clone())]));
+                        self.context
+                            .PSSetShaderResources(0, Some(&[Some(view.clone())]));
+                    }
+                }
+            }
+            *bound = Some(key);
         };
         let set_state = |next: State, state: &mut Option<State>| {
             if *state == Some(next) {
@@ -2970,10 +3247,17 @@ impl D3d11Graphics {
                             windows::core::Interface::as_raw(view.first()) as usize
                         }
                     };
-                    if let Some((batch_first, batch_count, batch_key)) = &mut batch
-                        && *batch_key == key
+                    let cleartype = matches!(texture, TextureRef::ClearType(_));
+                    if let Some((batch_first, batch_count, batch_key, batch_cleartype)) =
+                        &mut batch
                         && *batch_first + *batch_count == *first
+                        && (*batch_key == key
+                            || (!cleartype && !*batch_cleartype && (key == 0 || *batch_key == 0)))
                     {
+                        if *batch_key == 0 && key != 0 {
+                            bind(texture, key, &mut bound_texture);
+                            *batch_key = key;
+                        }
                         *batch_count += *count;
                         continue;
                     }
@@ -2981,7 +3265,6 @@ impl D3d11Graphics {
                         continue;
                     }
                     flush(&mut batch);
-                    let cleartype = matches!(texture, TextureRef::ClearType(_));
                     use_cleartype(cleartype, &mut cleartype_shader);
                     set_state(
                         if cleartype {
@@ -2991,50 +3274,8 @@ impl D3d11Graphics {
                         },
                         &mut state,
                     );
-                    if bound_texture != Some(key) {
-                        unsafe {
-                            match texture {
-                                TextureRef::Solid | TextureRef::Hole(_) => {
-                                    self.context.PSSetShaderResources(0, Some(&[None]))
-                                }
-                                TextureRef::Glyph(view) | TextureRef::ClearType(view) => {
-                                    self.context.PSSetSamplers(
-                                        0,
-                                        Some(&[Some(self.glyph_sampler.clone())]),
-                                    );
-                                    self.context
-                                        .PSSetShaderResources(0, Some(&[Some(view.clone())]));
-                                }
-                                TextureRef::Video(view, _, _) => {
-                                    self.context.PSSetSamplers(
-                                        0,
-                                        Some(&[Some(self.image_sampler.clone())]),
-                                    );
-                                    match view {
-                                        VideoView::Rgba(rgba) => self
-                                            .context
-                                            .PSSetShaderResources(0, Some(&[Some(rgba.clone())])),
-                                        VideoView::Nv12 { luma, chroma, .. } => {
-                                            self.context.PSSetShaderResources(
-                                                0,
-                                                Some(&[Some(luma.clone()), Some(chroma.clone())]),
-                                            )
-                                        }
-                                    }
-                                }
-                                TextureRef::Image(view) => {
-                                    self.context.PSSetSamplers(
-                                        0,
-                                        Some(&[Some(self.image_sampler.clone())]),
-                                    );
-                                    self.context
-                                        .PSSetShaderResources(0, Some(&[Some(view.clone())]));
-                                }
-                            }
-                        }
-                        bound_texture = Some(key);
-                    }
-                    batch = Some((*first, *count, key));
+                    bind(texture, key, &mut bound_texture);
+                    batch = Some((*first, *count, key, cleartype));
                 }
                 DrawCommand::PushClip { first, count } => {
                     flush(&mut batch);
@@ -3912,16 +4153,31 @@ impl D3d11Graphics {
         Some(view)
     }
 
+    /// The number glyph keys give the variable-font instance at `normalized_coords`.
+    fn glyph_coords(&mut self, normalized_coords: &[i16]) -> u32 {
+        if normalized_coords.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.glyph_coords.get(normalized_coords) {
+            return id;
+        }
+        let id = self.glyph_coords.len() as u32 + 1;
+        self.glyph_coords.insert(normalized_coords.to_vec(), id);
+        id
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn glyph_entry(
         &mut self,
         font: &FontData,
         font_size: f32,
         normalized_coords: &[i16],
+        coords: u32,
         glyph_id: u32,
         subpixel_x: u8,
         subpixel_y: u8,
         scale: f32,
+        synthesis: GlyphSynthesis,
     ) -> Option<GlyphEntry> {
         let physical_size = (font_size * scale).max(1.0);
         let key = GlyphKey {
@@ -3931,10 +4187,18 @@ impl D3d11Graphics {
             glyph_id,
             subpixel_x,
             subpixel_y,
-            coords: normalized_coords.to_vec(),
+            coords,
+            skew: synthesis.skew.to_bits(),
+            bold: synthesis.bold.to_bits(),
         };
         if let Some(entry) = self.glyphs.get(&key) {
+            if let Some(page) = entry.page {
+                self.glyph_atlases[page].last_used = self.glyph_frame;
+            }
             return Some(entry.clone());
+        }
+        if let Some(entry) = self.unpaged_glyphs.get(&key, self.glyph_frame) {
+            return Some(entry);
         }
         self.glyph_rasterizations += 1;
         let font_ref = FontRef::from_index(font.data.data(), font.index as usize)?;
@@ -3945,72 +4209,123 @@ impl D3d11Graphics {
             .hint(true)
             .normalized_coords(normalized_coords)
             .build();
-        let image = SwashRender::new(&[Source::Outline])
+        // Colour layers (COLR) or a colour bitmap (CBDT) first, as emoji fonts draw them.
+        let mut render = |offset_x: f32| {
+            SwashRender::new(&[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+                Source::Outline,
+            ])
             .format(SwashFormat::Alpha)
-            .offset(SwashVector::new(
-                f32::from(subpixel_x) / 4.0,
-                f32::from(subpixel_y) / 4.0,
-            ))
-            .render(&mut scaler, glyph_id as GlyphId)?;
+            .offset(SwashVector::new(offset_x, f32::from(subpixel_y) / 4.0))
+            .transform(synthesis.transform())
+            .render(&mut scaler, glyph_id as GlyphId)
+        };
+        let pen = f32::from(subpixel_x) / 4.0;
+        let mut image = render(pen)?;
+        let color = image.content == Content::Color;
+        if synthesis.bold > 0.0
+            && image.content == Content::Mask
+            && let Some(second) = render(pen + synthesis.bold)
+        {
+            let (a, b) = (image.placement, second.placement);
+            let (left, top, width, height, data) = union_masks(
+                (a.left, a.top, a.width, a.height, &image.data),
+                (b.left, b.top, b.width, b.height, &second.data),
+                1,
+            );
+            image.placement.left = left;
+            image.placement.top = top;
+            image.placement.width = width;
+            image.placement.height = height;
+            image.data = data;
+        }
         if image.placement.width == 0 || image.placement.height == 0 {
             // Blank glyphs (spaces) are cached too; otherwise every frame
             // rebuilds a scaler and rasterizes them again.
             let entry = GlyphEntry {
                 view: None,
+                page: None,
+                color,
                 uv: [0.0; 4],
                 left: image.placement.left,
                 top: image.placement.top,
                 width: 0,
                 height: 0,
             };
-            self.glyphs.insert(key, entry.clone());
+            self.unpaged_glyphs
+                .insert(key, entry.clone(), self.glyph_frame);
             return Some(entry);
         }
-        let entry = if let Some((page, ax, ay)) =
-            self.allocate_glyph(image.placement.width, image.placement.height)
-        {
-            let atlas = &self.glyph_atlases[page];
-            update_r8_texture(
-                &self.context,
-                &atlas._texture,
-                ax,
-                ay,
-                image.placement.width,
-                image.placement.height,
-                &image.data,
-            );
-            let size = GLYPH_ATLAS_SIZE as f32;
+        if matches!(image.source, Source::ColorOutline(_)) {
+            let resources = self
+                .color_glyph_resources
+                .get_or_insert_with(vello_cpu::Resources::new);
+            match cpu_color_glyph(
+                resources,
+                font,
+                physical_size,
+                normalized_coords,
+                glyph_id,
+                pen,
+                synthesis.skew,
+            ) {
+                Some((left, top, width, height, rgba)) => {
+                    image.placement.left = left;
+                    image.placement.top = top;
+                    image.placement.width = width;
+                    image.placement.height = height;
+                    image.data = rgba;
+                }
+                None => unpremultiply(&mut image.data),
+            }
+        }
+        let (width, height) = (image.placement.width, image.placement.height);
+        let entry = if let Some((page, ax, ay)) = self.allocate_glyph(width, height, color) {
+            let atlas = &mut self.glyph_atlases[page];
+            atlas.upload(&self.context, ax, ay, width, height, &image.data);
+            atlas.last_used = self.glyph_frame;
+            let size = atlas.size as f32;
             GlyphEntry {
                 view: Some(atlas.view.clone()),
+                page: Some(page),
+                color,
                 uv: [
                     ax as f32 / size,
                     ay as f32 / size,
-                    (ax + image.placement.width) as f32 / size,
-                    (ay + image.placement.height) as f32 / size,
+                    (ax + width) as f32 / size,
+                    (ay + height) as f32 / size,
                 ],
                 left: image.placement.left,
                 top: image.placement.top,
-                width: image.placement.width,
-                height: image.placement.height,
+                width,
+                height,
             }
         } else {
-            self.glyph_atlas_exhausted = true;
-            GlyphEntry {
+            let entry = GlyphEntry {
                 view: Some(
-                    create_r8_texture(
-                        &self.device,
-                        image.placement.width,
-                        image.placement.height,
-                        &image.data,
-                    )
-                    .ok()?,
+                    create_glyph_texture(&self.device, width, height, color, &image.data).ok()?,
                 ),
+                page: None,
+                color,
                 uv: [0.0, 0.0, 1.0, 1.0],
                 left: image.placement.left,
                 top: image.placement.top,
-                width: image.placement.width,
-                height: image.placement.height,
+                width,
+                height,
+            };
+            // Colour glyphs no page takes keep their own textures while drawn: emptying the
+            // cache would drop the coverage glyphs and retained spans with them. Coverage
+            // overflow starts the cache over next frame. Tile hashes know textures by address,
+            // which a freed one may hand on.
+            if !color {
+                self.glyph_atlas_exhausted = true;
             }
+            self.tile_hashes.clear();
+            self.texture_epoch += 1;
+            self.unpaged_glyphs
+                .insert(key, entry.clone(), self.glyph_frame);
+            return Some(entry);
         };
         self.glyphs.insert(key, entry.clone());
         Some(entry)
@@ -4023,6 +4338,7 @@ impl D3d11Graphics {
         font: &FontData,
         font_size: f32,
         normalized_coords: &[i16],
+        coords: u32,
         glyph_id: u32,
     ) -> Option<vello::kurbo::BezPath> {
         use swash::zeno::{Command, PathData};
@@ -4033,7 +4349,9 @@ impl D3d11Graphics {
             glyph_id,
             subpixel_x: 255,
             subpixel_y: 255,
-            coords: normalized_coords.to_vec(),
+            coords,
+            skew: 0,
+            bold: 0,
         };
         if let Some(path) = self.glyph_outlines.get(&key) {
             return Some(path.clone());
@@ -4061,19 +4379,59 @@ impl D3d11Graphics {
         Some(path)
     }
 
-    fn allocate_glyph(&mut self, width: u32, height: u32) -> Option<(usize, u32, u32)> {
+    /// Room for a glyph (and a texel of gap) on a page of its kind: a new page while the
+    /// budget allows, then the page `evict_glyph_page` empties. None: it is larger than a
+    /// page, or this frame draws from every page.
+    fn allocate_glyph(
+        &mut self,
+        width: u32,
+        height: u32,
+        color: bool,
+    ) -> Option<(usize, u32, u32)> {
+        let (width, height) = (width + 1, height + 1);
+        let (size, max) = if color {
+            (COLOR_GLYPH_ATLAS_SIZE, MAX_COLOR_GLYPH_ATLASES)
+        } else {
+            (GLYPH_ATLAS_SIZE, MAX_GLYPH_ATLASES)
+        };
+        if width > size || height > size {
+            return None;
+        }
+        let kind = |atlas: &GlyphAtlas| (atlas.texel_bytes == 4) == color;
+        let mut pages = 0;
         for (page, atlas) in self.glyph_atlases.iter_mut().enumerate() {
-            if let Some((x, y)) = atlas.allocate(width + 1, height + 1) {
+            if !kind(atlas) {
+                continue;
+            }
+            pages += 1;
+            if let Some((x, y)) = atlas.allocate(width, height) {
                 return Some((page, x, y));
             }
         }
-        if self.glyph_atlases.len() >= MAX_GLYPH_ATLASES {
+        if pages < max {
+            let mut atlas = create_glyph_atlas(&self.device, size, color).ok()?;
+            let (x, y) = atlas.allocate(width, height)?;
+            self.glyph_atlases.push(atlas);
+            return Some((self.glyph_atlases.len() - 1, x, y));
+        }
+        if self.glyph_pages_full[usize::from(color)] {
             return None;
         }
-        let mut atlas = create_glyph_atlas(&self.device).ok()?;
-        let (x, y) = atlas.allocate(width + 1, height + 1)?;
-        let page = self.glyph_atlases.len();
-        self.glyph_atlases.push(atlas);
+        let Some(page) = evict_glyph_page(
+            &self.context,
+            &mut self.glyph_atlases,
+            kind,
+            &self.commands,
+            &mut self.previous,
+        ) else {
+            self.glyph_pages_full[usize::from(color)] = true;
+            return None;
+        };
+        self.glyphs.retain(|_, entry| entry.page != Some(page));
+        // Tile hashes and popups know glyphs by page and place: those now hold others.
+        self.tile_hashes.clear();
+        self.texture_epoch += 1;
+        let (x, y) = self.glyph_atlases[page].allocate(width, height)?;
         Some((page, x, y))
     }
 }
@@ -5020,6 +5378,16 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                 );
                 return;
             }
+            if let Some((center, half, radii, width)) = outline_ring(stroke, shape, transform) {
+                self.graphics.append_round_rect_ring(
+                    center,
+                    half,
+                    radii,
+                    [width; 4],
+                    color.multiply_alpha(self.opacity),
+                );
+                return;
+            }
             // Round dots (zero-length round-capped segments, as a dot-matrix
             // chart draws hundreds of): each one a circle quad.
             if stroke.dash_pattern.is_empty()
@@ -5659,25 +6027,74 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         color: Color,
         glyphs: &[PaintGlyph],
     ) {
+        self.glyph_run(
+            font,
+            font_size,
+            normalized_coords,
+            transform,
+            color,
+            glyphs,
+            0.0,
+        );
+    }
+
+    /// Each glyph once, its bitmap or outline holding both passes: a translucent run blends once.
+    fn draw_bold_glyphs(
+        &mut self,
+        font: &FontData,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: Affine,
+        color: Color,
+        glyphs: &[PaintGlyph],
+        bold: &FauxBold,
+    ) {
+        self.glyph_run(
+            font,
+            font_size,
+            normalized_coords,
+            transform,
+            color,
+            glyphs,
+            bold.offset,
+        );
+    }
+}
+
+impl D3d11PaintTarget<'_> {
+    /// A glyph run, emboldened by a second pass `bold` to the right in glyph space (0: none).
+    #[allow(clippy::too_many_arguments)]
+    fn glyph_run(
+        &mut self,
+        font: &FontData,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: Affine,
+        color: Color,
+        glyphs: &[PaintGlyph],
+        bold: f64,
+    ) {
         if self.suppressed_clips > 0 {
             return;
         }
-        let coeffs = transform.as_coeffs();
-        let x_scale = (coeffs[0] * coeffs[0] + coeffs[1] * coeffs[1]).sqrt();
-        let y_scale = (coeffs[2] * coeffs[2] + coeffs[3] * coeffs[3]).sqrt();
-        // Atlas bitmaps are axis-aligned and uniformly scaled; any other transform
-        // (a rotated canvas, skew, a squashed axis) fills the glyph outlines instead.
-        if coeffs[1].abs() > 1e-6
-            || coeffs[2].abs() > 1e-6
-            || (x_scale - y_scale).abs() > 1e-3 * x_scale.max(y_scale)
-            || coeffs[0] < 0.0
-            || coeffs[3] < 0.0
-        {
+        let coords = self.graphics.glyph_coords(normalized_coords);
+        let [a, b, c, d, ..] = transform.as_coeffs();
+        // Atlas bitmaps are upright and uniformly scaled, slanted at most (faux italic, a CSS
+        // skew); any other transform (a rotated canvas, a squashed axis) fills the glyph
+        // outlines instead, both passes of a faux bold as one path.
+        if b.abs() > 1e-6 || a <= 0.0 || d <= 0.0 || (a - d).abs() > 1e-3 * a.max(d) {
             for glyph in glyphs {
-                if let Some(path) =
-                    self.graphics
-                        .glyph_outline(font, font_size, normalized_coords, glyph.id)
-                {
+                if let Some(mut path) = self.graphics.glyph_outline(
+                    font,
+                    font_size,
+                    normalized_coords,
+                    coords,
+                    glyph.id,
+                ) {
+                    if bold != 0.0 {
+                        let second = Affine::translate((bold, 0.0)) * path.clone();
+                        path.extend(second);
+                    }
                     let at =
                         transform * Affine::translate((f64::from(glyph.x), f64::from(glyph.y)));
                     self.fill(Fill::NonZero, at, color, &path);
@@ -5685,8 +6102,12 @@ impl PaintTarget for D3d11PaintTarget<'_> {
             }
             return;
         }
-        let scale = x_scale.max(y_scale) as f32;
-        let scale = scale.max(0.01);
+        let scale = (a.max(d) as f32).max(0.01);
+        let skew = c / d;
+        let synthesis = GlyphSynthesis {
+            skew: if skew.abs() > 1e-6 { skew as f32 } else { 0.0 },
+            bold: (bold * a) as f32,
+        };
         // DirectWrite gets static faces only; variable-font instances stay with swash. A popup's
         // see-through target has no opaque pixels for ClearType to blend against.
         let cleartype = self.graphics.cleartype.active()
@@ -5699,8 +6120,15 @@ impl PaintTarget for D3d11PaintTarget<'_> {
             let base_y = (baseline.y as f32).round();
             let subpixel_y = 0u8;
             let cleartype_entry = if cleartype {
-                self.graphics
-                    .cleartype_entry(font, font_size, glyph.id, subpixel_x, subpixel_y, scale)
+                self.graphics.cleartype_entry(
+                    font,
+                    font_size,
+                    glyph.id,
+                    subpixel_x,
+                    subpixel_y,
+                    scale,
+                    synthesis,
+                )
             } else {
                 None
             };
@@ -5710,10 +6138,12 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                     font,
                     font_size,
                     normalized_coords,
+                    coords,
                     glyph.id,
                     subpixel_x,
                     subpixel_y,
                     scale,
+                    synthesis,
                 )
             }) else {
                 continue;
@@ -5731,11 +6161,17 @@ impl PaintTarget for D3d11PaintTarget<'_> {
             let y0 = base_y - entry.top as f32;
             let x1 = x0 + entry.width as f32;
             let y1 = y0 + entry.height as f32;
+            // A colour glyph shows its own colours, as the CPU renderer draws it.
+            let (paint, mode) = if entry.color {
+                (Color::WHITE, 1.0)
+            } else {
+                (color, 2.0)
+            };
             self.graphics.append_quad_points(
                 [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
                 entry.uv,
-                color.multiply_alpha(self.opacity),
-                2.0,
+                paint.multiply_alpha(self.opacity),
+                mode,
                 if subpixel {
                     TextureRef::ClearType(view)
                 } else {
@@ -6247,6 +6683,58 @@ fn sdf_round_rect<S: Shape>(
     ))
 }
 
+type RingQuad = ([f32; 2], [f32; 2], [f32; 4], f32);
+
+/// A (rounded) box's outline, as a uniform CSS border is, as one ring quad: centre, half
+/// size and corner radii of its outer edge and its width, in device pixels. The outer edge is
+/// the box grown by half the width, a corner's arc by as much; a sharp corner stays sharp
+/// with a miter join. Only where the ring's coverage matches the CPU renderer's: a hairline
+/// (under a device pixel, which the filled path paints a pixel wide) or sharp corners. None:
+/// the outline is filled as a path.
+fn outline_ring<S: Shape>(stroke: &Stroke, shape: &S, transform: Affine) -> Option<RingQuad> {
+    if !stroke.dash_pattern.is_empty() || stroke.width <= 0.0 {
+        return None;
+    }
+    let rounded = shape
+        .as_rounded_rect()
+        .or_else(|| shape.as_rect().map(|rect| RoundedRect::from_rect(rect, 0.0)))?;
+    if rounded.width() <= 0.0 || rounded.height() <= 0.0 {
+        return None;
+    }
+    let scale = uniform_scale(transform)?;
+    let width = stroke.width * scale;
+    let grow = stroke.width / 2.0;
+    let corner = |radius: f64| {
+        if radius > 0.0 {
+            Some(radius + grow)
+        } else {
+            match stroke.join {
+                Join::Miter if stroke.miter_limit > std::f64::consts::SQRT_2 => Some(0.0),
+                Join::Round => Some(grow),
+                Join::Miter | Join::Bevel => None,
+            }
+        }
+    };
+    let radii = rounded.radii();
+    let grown = [
+        corner(radii.top_left)?,
+        corner(radii.top_right)?,
+        corner(radii.bottom_right)?,
+        corner(radii.bottom_left)?,
+    ];
+    if width >= 1.0 && grown.iter().any(|radius| *radius > 0.0) {
+        return None;
+    }
+    let (center, half, radii) = sdf_round_rect(
+        &RoundedRect::from_rect(
+            rounded.rect().inflate(grow, grow),
+            (grown[0], grown[1], grown[2], grown[3]),
+        ),
+        transform,
+    )?;
+    Some((center, half, radii, width as f32))
+}
+
 /// The dots of a path made only of zero-length segments (`M x y h.01`, at
 /// most a twentieth of the stroke width long): where each round cap pair
 /// draws a circle. None for any other path.
@@ -6340,6 +6828,92 @@ fn rgba(color: Color) -> [f32; 4] {
         f32::from(c.b) / 255.0,
         f32::from(c.a) / 255.0,
     ]
+}
+
+/// A colour glyph at `size` device pixels, its pen moved by `offset_x` and slanted by `skew`
+/// (`GlyphSynthesis`), as the CPU renderer draws it (swash draws no COLRv1 gradients):
+/// straight-alpha RGBA cropped to its ink, with swash's placement (left of the pen, top above
+/// the baseline, width, height). None when it is larger than 256 pixels or reaches the
+/// canvas edge.
+fn cpu_color_glyph(
+    resources: &mut vello_cpu::Resources,
+    font: &FontData,
+    size: f32,
+    coords: &[i16],
+    glyph: u32,
+    offset_x: f32,
+    skew: f32,
+) -> Option<(i32, i32, u32, u32, Vec<u8>)> {
+    let pixels = f64::from(size);
+    if !pixels.is_finite() || pixels > 256.0 {
+        return None;
+    }
+    // The canvas the CPU renderer's glyph masks use (cpu_display/glyph_blit.rs).
+    let pad = (pixels * 1.5).ceil() + 8.0;
+    let (width, height) = (
+        ((pixels * 4.0).ceil() + 2.0 * pad) as u16,
+        ((pixels * 3.0).ceil() + 2.0 * pad) as u16,
+    );
+    let baseline = (pixels * 2.0).ceil() + pad;
+    let settings = vello_cpu::RenderSettings {
+        num_threads: 0,
+        ..Default::default()
+    };
+    let mut context = vello_cpu::RenderContext::new_with(width, height, settings);
+    context.set_transform(
+        Affine::translate((pad + f64::from(offset_x), baseline))
+            * Affine::skew(f64::from(skew), 0.0),
+    );
+    context.set_paint(Color::BLACK);
+    let _ = context
+        .glyph_run(resources, font)
+        .font_size(size)
+        .normalized_coords(coords)
+        .fill_glyphs(std::iter::once(vello_cpu::Glyph {
+            id: glyph,
+            x: 0.0,
+            y: 0.0,
+        }));
+    context.flush();
+    let (w, h) = (usize::from(width), usize::from(height));
+    let mut pixels = vec![0_u8; w * h * 4];
+    let pixmap = vello_cpu::PixmapMut::new(width, height, &mut pixels)?;
+    context.render(pixmap, resources);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[3] != 0 {
+            let (x, y) = (index % w, index / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+    }
+    if x0 >= x1 || x0 == 0 || y0 == 0 || x1 == w || y1 == h {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+    for y in y0..y1 {
+        rgba.extend_from_slice(&pixels[(y * w + x0) * 4..(y * w + x1) * 4]);
+    }
+    unpremultiply(&mut rgba);
+    Some((
+        x0 as i32 - pad as i32,
+        baseline as i32 - y0 as i32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+        rgba,
+    ))
+}
+
+/// Straight alpha from premultiplied RGBA: swash composes colour glyph layers premultiplied,
+/// the blend takes straight alpha.
+fn unpremultiply(rgba: &mut [u8]) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
 }
 
 fn win_error(error: windows::core::Error) -> String {
@@ -6481,6 +7055,118 @@ mod tests {
             .is_none(),
             "skew falls back"
         );
+    }
+
+    #[test]
+    fn a_full_glyph_cache_never_empties_a_page_this_frame_draws() {
+        use super::page_to_evict;
+        let pages = [(0, 7), (1, 3), (2, 9), (3, 5)];
+        // Page 1 is the oldest but drawn this frame (its texels are read after every upload).
+        assert_eq!(
+            page_to_evict(pages, &[false, true, false, false], &[false; 4]),
+            Some(3)
+        );
+        // Last frame's spans draw page 3: a page neither frame draws goes first.
+        assert_eq!(
+            page_to_evict(pages, &[false, true, false, false], &[false, false, false, true]),
+            Some(0)
+        );
+        assert_eq!(page_to_evict(pages, &[true; 4], &[false; 4]), None);
+    }
+
+    #[test]
+    fn only_hairline_and_sharp_cornered_outlines_draw_as_one_ring() {
+        use super::outline_ring;
+        use vello::kurbo::{Affine, Join, Rect, RoundedRect, Stroke};
+        let css = |width: f64| Stroke::new(width).with_join(Join::Miter);
+        let rounded = RoundedRect::new(10.0, 10.0, 90.0, 66.0, 11.5);
+        // A curved border a pixel or wider is filled as a path, as the CPU renderer draws it.
+        assert!(outline_ring(&css(1.0), &rounded, Affine::IDENTITY).is_none());
+        assert!(outline_ring(&css(4.0), &rounded, Affine::scale(1.25)).is_none());
+        // A hairline: the ring, its outer edge half the width outside the path.
+        let (center, half, radii, width) =
+            outline_ring(&css(0.5), &rounded, Affine::scale(1.5)).expect("hairline ring");
+        assert_eq!((center, half, width), ([75.0, 57.0], [60.375, 42.375], 0.75));
+        assert_eq!(radii, [17.625; 4]);
+        assert!(outline_ring(&css(0.5), &rounded, Affine::scale(2.0)).is_none());
+        // Sharp corners with a miter join stay sharp at any width.
+        let sharp = Rect::new(10.0, 10.0, 90.0, 66.0);
+        let (center, half, radii, width) =
+            outline_ring(&css(4.0), &sharp, Affine::IDENTITY).expect("sharp ring");
+        assert_eq!((center, half, radii, width), ([50.0, 38.0], [42.0, 30.0], [0.0; 4], 4.0));
+        // A round join rounds them: a path again.
+        let round = Stroke::new(4.0).with_join(Join::Round);
+        assert!(outline_ring(&round, &sharp, Affine::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn a_faux_bold_glyph_covers_where_its_passes_overlap_once() {
+        // Masks placed as swash places them: left of the pen, top above the baseline.
+        let first = (0, 2, 2, 1, &[255_u8, 128][..]);
+        let second = (1, 3, 2, 2, &[128_u8, 64, 128, 20][..]);
+        let (left, top, width, height, mask) = super::union_masks(first, second, 1);
+        assert_eq!((left, top, width, height), (0, 3, 3, 2));
+        // Where both cover: one over the other, 128 over 128 is 192 (not 255, twice blended).
+        assert_eq!(mask, [0, 128, 64, 255, 192, 20]);
+    }
+
+    #[test]
+    fn glyphs_holding_no_page_stay_bounded_under_a_changing_skew() {
+        use super::{GlyphKey, UnpagedGlyphs};
+        let space = |skew: f32| GlyphKey {
+            font_id: 1,
+            font_index: 0,
+            font_size_64: 20 * 64,
+            glyph_id: 3,
+            subpixel_x: 0,
+            subpixel_y: 0,
+            coords: 0,
+            skew: skew.to_bits(),
+            bold: 0,
+        };
+        let mut cache = UnpagedGlyphs::default();
+        let (upright, mut rasterized) = (space(0.0), 0);
+        for frame in 1..=1000_u64 {
+            cache.prune(frame);
+            // An animated slant: a space under a skew no frame drew before.
+            cache.insert(space(-(frame as f32) / 4000.0), (), frame);
+            // A space drawn every frame is kept, rasterized once.
+            if cache.get(&upright, frame).is_none() {
+                rasterized += 1;
+                cache.insert(upright, (), frame);
+            }
+            assert!(
+                cache.entries.len() <= 3,
+                "frame {frame}: {} entries",
+                cache.entries.len()
+            );
+        }
+        assert_eq!(rasterized, 1);
+        // Not looked up for a frame: gone.
+        cache.prune(1002);
+        assert!(cache.get(&upright, 1002).is_none());
+    }
+
+    #[test]
+    fn a_faux_italic_glyph_leans_right() {
+        // `synthetic_glyph_transform` slants by a negative skew; swash outlines run y up.
+        let slant = super::GlyphSynthesis {
+            skew: -0.25,
+            bold: 0.0,
+        }
+        .transform()
+        .unwrap();
+        let top = slant.transform_point(swash::zeno::Point::new(0.0, 10.0));
+        assert_eq!((top.x, top.y), (2.5, 10.0));
+        assert!(super::GlyphSynthesis::default().transform().is_none());
+    }
+
+    #[test]
+    fn colour_glyph_layers_are_blended_with_straight_alpha() {
+        // swash composes colour layers premultiplied: half-covered red is (128, 0, 0, 128).
+        let mut pixels = [128, 0, 0, 128, 0, 0, 0, 0, 10, 20, 30, 255];
+        super::unpremultiply(&mut pixels);
+        assert_eq!(pixels, [255, 0, 0, 128, 0, 0, 0, 0, 10, 20, 30, 255]);
     }
 
     use super::quantize_glyph_position;

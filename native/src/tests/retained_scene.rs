@@ -379,7 +379,7 @@ fn assert_cpu_frames_match_fresh(doc: Node, changes: Vec<Vec<NodeSet>>) {
             tree.paint(1.5, &mut recorder);
             recorder.finish()
         };
-        assert_eq!(damage(&retained, &fresh), None, "change {index}");
+        assert_eq!(damage(&retained, &fresh), Vec::new(), "change {index}");
         previous = retained;
     }
 }

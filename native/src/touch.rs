@@ -1,6 +1,7 @@
 //! Touch as a mouse (Android, and a Windows touch screen or pen), with Android's gestures: a tap clicks; a finger that moves past the touch
-//! slop scrolls along the axis it started on (or drags a slider, a splitter or a `draggable`
-//! under it); a finger held still for a long press presses and drags (text selection); a swipe
+//! slop scrolls along the axis it started on (or, moving along the axis a slider, a splitter or
+//! a `draggable` under it drags along, drags it); a finger held still for a long press presses
+//! and drags (text selection); a swipe
 //! keeps scrolling after the finger lifts with Android's fling curve.
 //!
 //! Scrolling follows the finger's position and the fling follows the clock, whatever the frame
@@ -275,13 +276,24 @@ fn release_velocity(samples: &[(Instant, PhysicalPosition<f64>)]) -> (f64, f64) 
     (slope(|s| s.1), slope(|s| s.2))
 }
 
+/// Whether a swipe of (sx, sy) runs along one of the axes, (horizontal, vertical), something
+/// drags along: the axis it moved mostly along, as a scroll picks it.
+fn drags_along((horizontal, vertical): (bool, bool), sx: f64, sy: f64) -> bool {
+    if sy.abs() >= sx.abs() {
+        vertical
+    } else {
+        horizontal
+    }
+}
+
 /// The mouse events one touch stands for. `scale` is the window's pixels per dp;
-/// `drags_under` says whether a finger first put down at that point is over something a
-/// moving finger drags (a slider, a splitter, a `draggable`) rather than scrolls.
+/// `drag_axes_under` gives the axes, (horizontal, vertical), along which a finger first put
+/// down at that point drags what is under it (a slider, a splitter, a `draggable`): a swipe
+/// along neither scrolls.
 pub(crate) fn translate(
     touch: &Touch,
     scale: f64,
-    drags_under: impl FnOnce(PhysicalPosition<f64>) -> bool,
+    drag_axes_under: impl FnOnce(PhysicalPosition<f64>) -> (bool, bool),
 ) -> Vec<WindowEvent> {
     let device = touch.device_id;
     let position = touch.location;
@@ -342,7 +354,9 @@ pub(crate) fn translate(
             let (sx, sy) = (position.x - g.start.x, position.y - g.start.y);
             let slop = SLOP * scale;
             let events = match g.mode {
-                Mode::Pending if sx.hypot(sy) > slop && drags_under(g.start) => {
+                Mode::Pending
+                    if sx.hypot(sy) > slop && drags_along(drag_axes_under(g.start), sx, sy) =>
+                {
                     g.mode = Mode::Pressed;
                     vec![
                         moved(device, g.start),
@@ -506,5 +520,41 @@ mod tests {
             .collect();
         let (vx, vy) = release_velocity(&samples);
         assert!(vx.abs() < 1e-6 && (vy - 2000.0).abs() < 1.0, "{vy}");
+    }
+
+    fn touch(phase: TouchPhase, x: f64, y: f64) -> Touch {
+        Touch {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: PhysicalPosition::new(x, y),
+            force: None,
+            id: 1,
+        }
+    }
+
+    #[test]
+    fn a_swipe_across_a_horizontal_slider_scrolls_and_one_along_it_drags() {
+        let horizontal = |_: PhysicalPosition<f64>| (true, false);
+        translate(&touch(TouchPhase::Started, 100.0, 100.0), 1.0, horizontal);
+        let across = translate(&touch(TouchPhase::Moved, 103.0, 130.0), 1.0, horizontal);
+        assert!(
+            matches!(across.as_slice(), [WindowEvent::MouseWheel { .. }]),
+            "{across:?}"
+        );
+        translate(&touch(TouchPhase::Cancelled, 103.0, 130.0), 1.0, horizontal);
+
+        translate(&touch(TouchPhase::Started, 100.0, 100.0), 1.0, horizontal);
+        let along = translate(&touch(TouchPhase::Moved, 130.0, 103.0), 1.0, horizontal);
+        assert!(
+            along.iter().any(|event| matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                }
+            )),
+            "{along:?}"
+        );
+        translate(&touch(TouchPhase::Cancelled, 130.0, 103.0), 1.0, horizontal);
     }
 }

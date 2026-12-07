@@ -465,13 +465,23 @@ pub(crate) fn merge_regions(mut regions: Vec<Rect>) -> Vec<Rect> {
     regions.retain(|rect| rect.width() > 0.0 && rect.height() > 0.0);
     regions.sort_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
     let mut merged: Vec<Rect> = Vec::with_capacity(regions.len());
-    'regions: for rect in regions {
+    'regions: for rect in regions.iter().copied() {
         for kept in merged.iter_mut() {
             let union = kept.union(rect);
             if union.area() <= kept.area() + rect.area() + SLACK {
                 *kept = union;
                 continue 'regions;
             }
+        }
+        // Dozens apart rarely settle into a few, and each new one is compared with all: the
+        // bounding box, before the work grows with the square of the count.
+        if merged.len() == 64 {
+            return vec![
+                regions
+                    .iter()
+                    .skip(1)
+                    .fold(regions[0], |all, r| all.union(*r)),
+            ];
         }
         merged.push(rect);
     }

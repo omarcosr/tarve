@@ -8,22 +8,18 @@
 use std::collections::HashMap;
 
 use vello::peniko::FontData;
-use windows::Win32::Graphics::{
-    Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC1_ALPHA,
-        D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX,
-        D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SUBRESOURCE_DATA,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11BlendState, ID3D11Device,
-        ID3D11DeviceContext, ID3D11PixelShader, ID3D11Texture2D,
-    },
-    Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC1_ALPHA, D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_RENDER_TARGET_BLEND_DESC,
+    ID3D11BlendState, ID3D11Device, ID3D11PixelShader,
 };
 
 use super::{
     D3d11Graphics, GLYPH_ATLAS_SIZE, GlyphAtlas, GlyphEntry, GlyphKey, MAX_GLYPH_ATLASES,
+    GlyphSynthesis, UnpagedGlyphs, create_glyph_atlas,
     dwrite_glyphs::{DWriteGlyphs, Mask},
-    text_rendering::cleartype_requested,
-    win_error,
+    evict_glyph_page, union_masks,
+    text_rendering::cleartype_requested, win_error,
 };
 
 /// DXBC of `ps_cleartype` in `shaders/ui.hlsl`, regenerated with the other shaders.
@@ -34,8 +30,10 @@ struct Pipeline {
     blend: ID3D11BlendState,
     rasterizer: DWriteGlyphs,
     atlases: Vec<GlyphAtlas>,
-    /// `None`: DirectWrite could not draw it; the grayscale path does.
-    glyphs: HashMap<GlyphKey, Option<GlyphEntry>>,
+    /// Glyphs on the pages.
+    glyphs: HashMap<GlyphKey, GlyphEntry>,
+    /// Blank glyphs, and `None` for ones DirectWrite could not draw (the grayscale path does).
+    unpaged: UnpagedGlyphs<Option<GlyphEntry>>,
     exhausted: bool,
 }
 
@@ -50,10 +48,12 @@ impl Pipeline {
             rasterizer: DWriteGlyphs::new()?,
             atlases: Vec::new(),
             glyphs: HashMap::new(),
+            unpaged: UnpagedGlyphs::default(),
             exhausted: false,
         })
     }
 
+    /// Room on a page, a new one while the budget allows. None when every page is full.
     fn allocate(
         &mut self,
         device: &ID3D11Device,
@@ -66,11 +66,9 @@ impl Pipeline {
             }
         }
         if self.atlases.len() >= MAX_GLYPH_ATLASES {
-            // Full: grayscale for the rest of the frame, a fresh atlas next frame.
-            self.exhausted = true;
             return None;
         }
-        let mut atlas = create_atlas(device).ok()?;
+        let mut atlas = create_glyph_atlas(device, GLYPH_ATLAS_SIZE, true).ok()?;
         let (x, y) = atlas.allocate(width + 1, height + 1)?;
         self.atlases.push(atlas);
         Some((self.atlases.len() - 1, x, y))
@@ -86,9 +84,14 @@ pub(super) struct ClearType {
 }
 
 impl ClearType {
-    /// Decides whether this frame draws ClearType. True when cached glyphs were
-    /// dropped, so retained tiles must redraw.
-    pub(super) fn begin_frame(&mut self, device: &ID3D11Device, transparent: bool) -> bool {
+    /// Decides whether this frame (`frame`, `D3d11Graphics::glyph_frame`) draws ClearType.
+    /// True when cached glyphs were dropped, so retained tiles must redraw.
+    pub(super) fn begin_frame(
+        &mut self,
+        device: &ID3D11Device,
+        transparent: bool,
+        frame: u64,
+    ) -> bool {
         self.active = !transparent && !self.unavailable && cleartype_requested();
         if self.active && self.pipeline.is_none() {
             match Pipeline::new(device) {
@@ -100,6 +103,9 @@ impl ClearType {
                     self.active = false;
                 }
             }
+        }
+        if let Some(pipeline) = &mut self.pipeline {
+            pipeline.unpaged.prune(frame);
         }
         match &mut self.pipeline {
             Some(pipeline) if pipeline.exhausted => {
@@ -126,6 +132,7 @@ impl ClearType {
 
 impl D3d11Graphics {
     /// A glyph's ClearType mask in an atlas page. `None`: draw it in grayscale.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn cleartype_entry(
         &mut self,
         font: &FontData,
@@ -134,6 +141,7 @@ impl D3d11Graphics {
         subpixel_x: u8,
         subpixel_y: u8,
         scale: f32,
+        synthesis: GlyphSynthesis,
     ) -> Option<GlyphEntry> {
         let physical_size = (font_size * scale).max(1.0);
         let key = GlyphKey {
@@ -143,52 +151,122 @@ impl D3d11Graphics {
             glyph_id,
             subpixel_x,
             subpixel_y,
-            coords: Vec::new(),
+            coords: 0,
+            skew: synthesis.skew.to_bits(),
+            bold: synthesis.bold.to_bits(),
         };
         let pipeline = self.cleartype.pipeline.as_mut()?;
         if let Some(entry) = pipeline.glyphs.get(&key) {
-            return entry.clone();
+            if let Some(page) = entry.page {
+                pipeline.atlases[page].last_used = self.glyph_frame;
+            }
+            return Some(entry.clone());
+        }
+        if let Some(entry) = pipeline.unpaged.get(&key, self.glyph_frame) {
+            return entry;
         }
         self.glyph_rasterizations += 1;
-        let Some(mask) = pipeline.rasterizer.rasterize(
+        let (pen_x, pen_y) = (f32::from(subpixel_x) / 4.0, f32::from(subpixel_y) / 4.0);
+        let Some(mut mask) = pipeline.rasterizer.rasterize(
             font,
             physical_size,
             glyph_id,
-            f32::from(subpixel_x) / 4.0,
-            f32::from(subpixel_y) / 4.0,
+            pen_x,
+            pen_y,
+            synthesis.skew,
         ) else {
-            pipeline.glyphs.insert(key, None);
+            pipeline.unpaged.insert(key, None, self.glyph_frame);
             return None;
         };
-        let entry = if mask.width == 0 || mask.height == 0 {
-            GlyphEntry {
+        // Faux bold: the second pass in the same mask, each colour channel covered once.
+        if synthesis.bold > 0.0
+            && let Some(second) = pipeline.rasterizer.rasterize(
+                font,
+                physical_size,
+                glyph_id,
+                pen_x + synthesis.bold,
+                pen_y,
+                synthesis.skew,
+            )
+        {
+            let (left, top, width, height, rgba) = union_masks(
+                (mask.left, mask.top, mask.width, mask.height, &mask.rgba),
+                (second.left, second.top, second.width, second.height, &second.rgba),
+                4,
+            );
+            mask = Mask {
+                left,
+                top,
+                width,
+                height,
+                rgba,
+            };
+        }
+        if mask.width == 0 || mask.height == 0 {
+            let entry = GlyphEntry {
                 view: None,
+                page: None,
+                color: false,
                 uv: [0.0; 4],
                 left: mask.left,
                 top: mask.top,
                 width: 0,
                 height: 0,
-            }
-        } else {
-            let (page, x, y) = pipeline.allocate(&self.device, mask.width, mask.height)?;
-            let atlas = &pipeline.atlases[page];
-            upload(&self.context, &atlas._texture, x, y, &mask);
-            let size = GLYPH_ATLAS_SIZE as f32;
-            GlyphEntry {
-                view: Some(atlas.view.clone()),
-                uv: [
-                    x as f32 / size,
-                    y as f32 / size,
-                    (x + mask.width) as f32 / size,
-                    (y + mask.height) as f32 / size,
-                ],
-                left: mask.left,
-                top: mask.top,
-                width: mask.width,
-                height: mask.height,
-            }
+            };
+            pipeline
+                .unpaged
+                .insert(key, Some(entry.clone()), self.glyph_frame);
+            return Some(entry);
+        }
+        // Larger than a page: grayscale.
+        if mask.width >= GLYPH_ATLAS_SIZE || mask.height >= GLYPH_ATLAS_SIZE {
+            return None;
+        }
+        let mut placed = pipeline.allocate(&self.device, mask.width, mask.height);
+        // Full: empty the page the frame can spare (as `allocate_glyph` does), unless one
+        // try this frame found none.
+        if placed.is_none()
+            && !pipeline.exhausted
+            && let Some(page) = evict_glyph_page(
+                &self.context,
+                &mut pipeline.atlases,
+                |_| true,
+                &self.commands,
+                &mut self.previous,
+            )
+        {
+            pipeline.glyphs.retain(|_, entry| entry.page != Some(page));
+            self.tile_hashes.clear();
+            self.texture_epoch += 1;
+            placed = pipeline.atlases[page]
+                .allocate(mask.width + 1, mask.height + 1)
+                .map(|(x, y)| (page, x, y));
+        }
+        let Some((page, x, y)) = placed else {
+            // Grayscale for the rest of the frame, a fresh atlas next frame.
+            pipeline.exhausted = true;
+            return None;
         };
-        pipeline.glyphs.insert(key, Some(entry.clone()));
+        let atlas = &mut pipeline.atlases[page];
+        atlas.upload(&self.context, x, y, mask.width, mask.height, &mask.rgba);
+        atlas.last_used = self.glyph_frame;
+        let size = GLYPH_ATLAS_SIZE as f32;
+        let entry = GlyphEntry {
+            view: Some(atlas.view.clone()),
+            page: Some(page),
+            color: false,
+            uv: [
+                x as f32 / size,
+                y as f32 / size,
+                (x + mask.width) as f32 / size,
+                (y + mask.height) as f32 / size,
+            ],
+            left: mask.left,
+            top: mask.top,
+            width: mask.width,
+            height: mask.height,
+        };
+        pipeline.glyphs.insert(key, entry.clone());
         Some(entry)
     }
 }
@@ -215,62 +293,4 @@ fn create_blend(device: &ID3D11Device) -> Result<ID3D11BlendState, String> {
     let mut state = None;
     unsafe { device.CreateBlendState(&desc, Some(&mut state)) }.map_err(win_error)?;
     state.ok_or_else(|| "ClearType blend state was not created".into())
-}
-
-fn create_atlas(device: &ID3D11Device) -> Result<GlyphAtlas, String> {
-    let zeros = vec![0_u8; (GLYPH_ATLAS_SIZE * GLYPH_ATLAS_SIZE * 4) as usize];
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: GLYPH_ATLAS_SIZE,
-        Height: GLYPH_ATLAS_SIZE,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: zeros.as_ptr().cast(),
-        SysMemPitch: GLYPH_ATLAS_SIZE * 4,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture: Option<ID3D11Texture2D> = None;
-    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.map_err(win_error)?;
-    let texture = texture.ok_or("ClearType glyph atlas was not created")?;
-    let mut view = None;
-    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
-        .map_err(win_error)?;
-    Ok(GlyphAtlas {
-        _texture: texture,
-        view: view.ok_or("ClearType glyph atlas view was not created")?,
-        x: 0,
-        y: 0,
-        row_height: 0,
-    })
-}
-
-fn upload(context: &ID3D11DeviceContext, texture: &ID3D11Texture2D, x: u32, y: u32, mask: &Mask) {
-    let region = D3D11_BOX {
-        left: x,
-        top: y,
-        front: 0,
-        right: x + mask.width,
-        bottom: y + mask.height,
-        back: 1,
-    };
-    unsafe {
-        context.UpdateSubresource(
-            texture,
-            0,
-            Some(&region),
-            mask.rgba.as_ptr().cast(),
-            mask.width * 4,
-            0,
-        )
-    };
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) mod notifications;
@@ -202,7 +202,7 @@ impl NodeStyle {
         &self.0
     }
 
-    pub fn set_keys<'a>(&mut self, values: impl IntoIterator<Item = (&'a String, &'a Value)>) {
+    pub fn set_keys(&mut self, values: impl IntoIterator<Item = StyleSetEntry>) {
         let style = Arc::make_mut(&mut self.0);
         if !style.is_object() {
             *style = Value::Object(serde_json::Map::new());
@@ -212,12 +212,12 @@ impl NodeStyle {
         };
         for (key, value) in values {
             // A key the style holds (a moving box's `left`, every frame) keeps its String.
-            if let Some(slot) = map.get_mut(key.as_str()) {
-                *slot = value.clone();
+            if let Some(slot) = map.get_mut(key.as_ref()) {
+                *slot = value;
                 continue;
             }
-            self.1 |= style_key_bits(key);
-            map.insert(key.clone(), value.clone());
+            self.1 |= style_key_bits(&key);
+            map.insert(key.into_owned(), value);
         }
     }
 
@@ -1501,12 +1501,115 @@ pub struct TrayMenuItem {
 
 /// New values for an existing node: style keys merged into its style, and its text.
 #[derive(Debug, Deserialize)]
+#[serde(from = "NodeSetJson")]
 pub struct NodeSet {
-    pub id: String,
-    #[serde(default)]
-    pub style: Option<serde_json::Map<String, Value>>,
-    #[serde(default)]
+    /// Shared with the wire's handle table (`wire::NodeHandles`) that names the node.
+    pub id: Arc<str>,
+    pub style: Option<StyleSet>,
     pub text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NodeSetJson {
+    id: String,
+    #[serde(default)]
+    style: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl From<NodeSetJson> for NodeSet {
+    fn from(set: NodeSetJson) -> Self {
+        Self {
+            id: set.id.into(),
+            style: set.style.map(|style| {
+                style
+                    .into_iter()
+                    .map(|(name, value)| (Cow::Owned(name), value))
+                    .collect()
+            }),
+            text: set.text,
+        }
+    }
+}
+
+/// A style key of a node set: a schema key's name is static.
+pub type StyleSetEntry = (Cow<'static, str>, Value);
+
+/// The style keys a node set gives, with their values, in order. The first two stay inline: the
+/// common set (a colour, a box's `left` and `top`) allocates nothing beyond its values.
+#[derive(Default)]
+pub struct StyleSet {
+    inline: [StyleSetEntry; 2],
+    len: usize,
+    more: Vec<StyleSetEntry>,
+}
+
+impl StyleSet {
+    /// A key given again takes the later value, as in a JSON object.
+    pub fn insert(&mut self, name: Cow<'static, str>, value: Value) {
+        if let Some(slot) = self.inline[..self.len]
+            .iter_mut()
+            .chain(&mut self.more)
+            .find(|(key, _)| *key == name)
+        {
+            slot.1 = value;
+        } else if let Some(slot) = self.inline.get_mut(self.len) {
+            *slot = (name, value);
+            self.len += 1;
+        } else {
+            self.more.push((name, value));
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.inline[..self.len]
+            .iter()
+            .chain(&self.more)
+            .map(|(name, value)| (name.as_ref(), value))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.iter().map(|(name, _)| name)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.keys().any(|key| key == name)
+    }
+}
+
+impl IntoIterator for StyleSet {
+    type Item = StyleSetEntry;
+    type IntoIter = std::iter::Chain<
+        std::iter::Take<std::array::IntoIter<StyleSetEntry, 2>>,
+        std::vec::IntoIter<StyleSetEntry>,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.inline
+            .into_iter()
+            .take(self.len)
+            .chain(self.more)
+    }
+}
+
+impl FromIterator<StyleSetEntry> for StyleSet {
+    fn from_iter<I: IntoIterator<Item = StyleSetEntry>>(entries: I) -> Self {
+        let mut set = Self::default();
+        for (name, value) in entries {
+            set.insert(name, value);
+        }
+        set
+    }
+}
+
+/// As the JSON map it stands for prints (keys sorted), so a set reads the same from JSON and
+/// from the wire.
+impl std::fmt::Debug for StyleSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut entries: Vec<_> = self.iter().collect();
+        entries.sort_by_key(|&(name, _)| name);
+        f.debug_map().entries(entries).finish()
+    }
 }
 
 impl Command {

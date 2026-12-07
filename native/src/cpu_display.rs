@@ -9,7 +9,7 @@ use std::{
 };
 
 use vello::{
-    kurbo::{Affine, BezPath, PathEl, Rect, Shape, Stroke, Vec2},
+    kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Stroke, Vec2},
     peniko::{Color, Fill, FontData, ImageData},
 };
 use vello_cpu::{
@@ -19,6 +19,7 @@ use vello_cpu::{
 use crate::glass::{GlassCall, GlassPlan};
 use crate::paint::display_list::{self, DisplayItem, ItemPaint, ItemShape};
 mod glyph_blit;
+mod occlusion;
 mod replay;
 mod scroll;
 mod shadow_slices;
@@ -148,6 +149,116 @@ fn device(transform: Affine, local: Rect) -> Rect {
         rect.inflate(1.0, 1.0)
     } else {
         EVERYWHERE
+    }
+}
+
+/// A clip's device pixels when it is an axis-aligned rectangle on whole pixels: every pixel is
+/// wholly in or out, so clipping each draw paints what a clip layer paints.
+fn pixel_clip(transform: Affine, path: &ItemShape) -> Option<Rect> {
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    if b != 0.0 || c != 0.0 || a == 0.0 || d == 0.0 {
+        return None;
+    }
+    let local = match path {
+        ItemShape::Rect(rect) => *rect,
+        ItemShape::Path(path) => path_rect(path)?,
+        _ => return None,
+    };
+    let rect = transform.transform_rect_bbox(local);
+    let snapped = rect.round();
+    [
+        (rect.x0, snapped.x0),
+        (rect.y0, snapped.y0),
+        (rect.x1, snapped.x1),
+        (rect.y1, snapped.y1),
+    ]
+    .iter()
+    .all(|(value, whole)| (value - whole).abs() <= 1e-6)
+    .then_some(snapped)
+}
+
+/// The rectangle a path outlines once along its sides (`Rect::to_path`, a rounded rect without
+/// radii), if it is one.
+fn path_rect(path: &BezPath) -> Option<Rect> {
+    let elements = path.elements();
+    let (&PathEl::MoveTo(start), rest) = elements.split_first()? else {
+        return None;
+    };
+    let rest = match rest.split_last() {
+        Some((PathEl::ClosePath, rest)) => rest,
+        _ => rest,
+    };
+    let segment = |element: &PathEl| -> Option<([Point; 3], usize)> {
+        match *element {
+            PathEl::LineTo(p) => Some(([p, p, p], 1)),
+            PathEl::QuadTo(a, p) => Some(([a, p, p], 2)),
+            PathEl::CurveTo(a, b, p) => Some(([a, b, p], 3)),
+            PathEl::MoveTo(_) | PathEl::ClosePath => None,
+        }
+    };
+    let mut bounds = Rect::from_points(start, start);
+    for element in rest {
+        let (points, count) = segment(element)?;
+        for point in &points[..count] {
+            bounds = bounds.union_pt(*point);
+        }
+    }
+    let corner =
+        |p: Point| (p.x == bounds.x0 || p.x == bounds.x1) && (p.y == bounds.y0 || p.y == bounds.y1);
+    if !corner(start) {
+        return None;
+    }
+    let mut last = start;
+    let mut twice_area = 0.0;
+    for element in rest {
+        let (points, count) = segment(element)?;
+        let points = &points[..count];
+        let along = points.iter().all(|p| p.y == last.y) || points.iter().all(|p| p.x == last.x);
+        if !along || !points.iter().all(|p| corner(*p)) {
+            return None;
+        }
+        let end = points[count - 1];
+        twice_area += last.x * end.y - end.x * last.y;
+        last = end;
+    }
+    if last.x != start.x && last.y != start.y {
+        return None;
+    }
+    twice_area += last.x * start.y - start.x * last.y;
+    // Once around: a walk back and forth, or twice around, encloses something else.
+    ((twice_area.abs() / 2.0 - bounds.area()).abs() <= 1e-9 * bounds.area().max(1.0))
+        .then_some(bounds)
+}
+
+/// The whole-pixel rectangle clips open at an op: their intersection while only such clips
+/// are open, `None` inside any other clip, opacity or mask.
+#[derive(Default)]
+struct PixelClips(Vec<Option<Rect>>);
+
+impl PixelClips {
+    /// Follows a push or a pop; false for any other op.
+    fn step(&mut self, op: &DisplayItem<'_>) -> bool {
+        match op {
+            DisplayItem::PushClip {
+                transform, path, ..
+            } => {
+                let clip = self
+                    .current()
+                    .zip(pixel_clip(*transform, path))
+                    .map(|(outer, clip)| outer.intersect(clip));
+                self.0.push(clip);
+            }
+            DisplayItem::PushOpacity { .. } | DisplayItem::PushMask { .. } => self.0.push(None),
+            DisplayItem::Pop => {
+                self.0.pop();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn current(&self) -> Option<Rect> {
+        self.0.last().copied().unwrap_or(Some(EVERYWHERE))
     }
 }
 
@@ -859,49 +970,48 @@ impl ShadowCache {
     }
 }
 
-/// The device-pixel region whose pixels can differ between two frames; None when the frames
-/// paint the same. Ops are matched by content: one that appears, disappears or changes damages
-/// where it was and where it is, and one that changes stacking order damages where it is.
-pub(crate) fn damage(previous: &DisplayList, next: &DisplayList) -> Option<Rect> {
+/// The device-pixel rects whose pixels can differ between two frames (`merge_regions` joins
+/// them); empty when the frames paint the same. Ops are matched by content: one that appears,
+/// disappears or changes damages where it was and where it is, and one that changes stacking
+/// order damages where it is.
+pub(crate) fn damage(previous: &DisplayList, next: &DisplayList) -> Vec<Rect> {
     let mut rects = Vec::new();
     damage_into(previous, next, |_| true, |_| true, &mut rects);
     glyph_blit::grow_to_glyph_runs(next, &mut rects);
-    let mut region = rects
-        .iter()
-        .copied()
-        .filter(|r| r.area() > 0.0)
-        .reduce(|a, r| a.union(r));
-    let changed = region?;
+    rects.retain(|r| r.area() > 0.0);
+    if rects.is_empty() {
+        return rects;
+    }
     // A glass box shows what changed under or around it. With the same glass boxes, only a
     // change to the ops before the first of them (the backdrop every surface is shaded from,
     // glass/cpu.rs) reaches the glass: what is painted over it (a slider on a glass card)
     // keeps its damage small.
-    let mut reaches = if previous.glass == next.glass {
-        rects.clear();
+    let reaches = if previous.glass == next.glass {
+        let mut under = Vec::new();
         damage_into(
             previous,
             next,
             |index| index < previous.first_glass,
             |index| index < next.first_glass,
-            &mut rects,
+            &mut under,
         );
-        rects
+        under
             .into_iter()
             .filter(|r| r.area() > 0.0)
             .reduce(|a, r| a.union(r))
     } else {
-        Some(changed)
+        rects.iter().copied().reduce(|a, r| a.union(r))
     };
-    if let Some(mut under) = reaches.take() {
+    if let Some(mut under) = reaches {
         for op in &next.ops {
             if matches!(op.op, DisplayItem::Glass { .. }) && op.bounds.intersect(under).area() > 0.0
             {
                 under = under.union(op.bounds);
-                region = region.map(|all| all.union(op.bounds));
+                rects.push(op.bounds);
             }
         }
     }
-    region
+    rects
 }
 
 /// `damage` over the ops each frame keeps, as a list of the rects that differ.

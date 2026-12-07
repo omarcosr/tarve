@@ -1309,6 +1309,9 @@ impl App {
             touch_dispatch: false,
             #[cfg(any(target_os = "android", target_os = "windows"))]
             touch_window_drag: None,
+            #[cfg(any(target_os = "android", target_os = "windows"))]
+            touch_pressed_at: None,
+            active_linger_at: None,
             memory_dirty: std::cell::Cell::new(false),
             trim_at: std::cell::Cell::new(None),
             startup_trim_pending: std::cell::Cell::new(true),
@@ -1335,6 +1338,7 @@ impl App {
             frame_stats: Default::default(),
             input_latency: Default::default(),
             pending_wheel: None,
+            pending_move: None,
             occluded: false,
             display_seen: 0,
             accessibility_pending: false,
@@ -1530,6 +1534,11 @@ struct App {
         winit::dpi::PhysicalPosition<f64>,
         bool,
     )>,
+    /// When the finger's current press reached the tree (`track_touch_press`).
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    touch_pressed_at: Option<Instant>,
+    /// When a tapped node stops showing pressed (`Tree::linger_active`).
+    active_linger_at: Option<Instant>,
     motion_epoch: Instant,
     motion_test_clock: bool,
     graphics_recovery_episodes: usize,
@@ -1563,6 +1572,9 @@ struct App {
     /// Wheel notches not yet applied (`flush_wheel`): a touchpad sends several per refresh,
     /// and each costs hit tests over the tree.
     pending_wheel: Option<(f64, f64)>,
+    /// The pointer's latest move not yet applied (`flush_pointer_move`): a mouse reports moves
+    /// faster than frames come, and each costs hit tests over the tree and events to the app.
+    pending_move: Option<winit::dpi::PhysicalPosition<f64>>,
     /// The window is covered or off screen (`Occluded`): spinner layers hold still.
     occluded: bool,
     /// The displays' generation the refresh rate was last read at (`screens::display_generation`).
@@ -1606,6 +1618,16 @@ pub(crate) fn joins_pending_wheel(event: &WindowEvent) -> bool {
             delta: MouseScrollDelta::LineDelta(..),
             ..
         }
+    )
+}
+
+/// Pointer moves gather until the next frame or other input (`App::flush_pointer_move`): only
+/// the latest position is hit-tested. Anything else applies it first, so a press, a wheel or a
+/// frame sees the pointer where it is.
+pub(crate) fn joins_pending_move(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::CursorMoved { .. } | WindowEvent::AxisMotion { .. }
     )
 }
 
@@ -2081,6 +2103,38 @@ impl App {
         events.extend(self.tree.take_interaction_events());
         if !events.is_empty() {
             self.emit(events);
+            self.sync_accessibility();
+            self.layout_hidden_window();
+        }
+        self.sync_cursor();
+        self.redraw();
+    }
+    /// Applies the pointer's latest move since the last frame or other input.
+    fn flush_pointer_move(&mut self) {
+        let Some(position) = self.pending_move.take() else {
+            return;
+        };
+        let Some(scale) = self.window.as_ref().map(|window| window.scale_factor()) else {
+            return;
+        };
+        let mut events = self.tree_pointer_move(position.x / scale, position.y / scale);
+        let dragged = events
+            .iter()
+            .any(|event| matches!(event["type"].as_str(), Some("valueChange" | "scroll")));
+        // A dragged scrollbar thumb or slider moves on every frame: updating the accessibility
+        // tree (a layout pass and the whole tree for assistive technology) on each one made the
+        // drag stutter. Like app updates, it reaches assistive technology at most every
+        // `accessibility_interval`, with the state the drag left.
+        let accessibility_changed =
+            if dragged && self.last_accessibility_sync.elapsed() < self.accessibility_interval {
+                self.accessibility_pending = true;
+                self.tree.accessibility_selection_dragging()
+            } else {
+                dragged || self.tree.accessibility_selection_dragging()
+            };
+        events.extend(self.tree.take_interaction_events());
+        self.emit(events);
+        if accessibility_changed {
             self.sync_accessibility();
             self.layout_hidden_window();
         }
@@ -3646,6 +3700,7 @@ impl ApplicationHandler<Command> for App {
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         let received = Instant::now();
+        self.flush_pointer_move();
         self.flush_wheel();
         let command = match command {
             Command::PackedSets(bytes) => {
@@ -3710,7 +3765,7 @@ impl ApplicationHandler<Command> for App {
             }
             Command::SetNodes { nodes } => {
                 let chrome_changed = nodes.iter().any(|node| {
-                    node.id == self.tree.root
+                    *node.id == *self.tree.root
                         && node
                             .style
                             .as_ref()
@@ -4497,6 +4552,7 @@ impl ApplicationHandler<Command> for App {
         self.sync_control_flow(event_loop);
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_pointer_move();
         self.flush_wheel();
         self.finish_deferred_subtrees();
         // A display changed (its refresh rate, a monitor or DPI): read the rate again.
@@ -4568,6 +4624,9 @@ impl ApplicationHandler<Command> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let _ = id;
         let arrived = Instant::now();
+        if !joins_pending_move(&event) {
+            self.flush_pointer_move();
+        }
         #[cfg(target_os = "android")]
         let Some(event) = self.android_input(event_loop, id, event) else {
             return;
@@ -4772,22 +4831,9 @@ impl ApplicationHandler<Command> for App {
                 if self.touch_dispatch {
                     self.move_window_by_touch(position);
                 }
-                let scale = self.window.as_ref().unwrap().scale_factor();
-                events = self.tree_pointer_move(position.x / scale, position.y / scale);
-                let dragged = events
-                    .iter()
-                    .any(|event| matches!(event["type"].as_str(), Some("valueChange" | "scroll")));
-                // A dragged scrollbar thumb or slider moves on every pointer event, hundreds a
-                // second: updating the accessibility tree (a layout pass and the whole tree for
-                // assistive technology) on each one made the drag stutter. Like app updates, it
-                // reaches assistive technology at most every `accessibility_interval`, with the
-                // state the drag left.
-                if dragged && self.last_accessibility_sync.elapsed() < self.accessibility_interval {
-                    self.accessibility_pending = true;
-                    accessibility_changed = self.tree.accessibility_selection_dragging();
-                } else {
-                    accessibility_changed = dragged || self.tree.accessibility_selection_dragging();
-                }
+                // Applied once before the next frame or other input (`flush_pointer_move`).
+                self.pending_move = Some(position);
+                return;
             }
             WindowEvent::CursorLeft { .. } => {
                 // A leave with the cursor still over the window (another window of the app or

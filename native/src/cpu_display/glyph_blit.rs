@@ -1,9 +1,10 @@
 //! Glyphs drawn from cached coverage masks: vello_cpu fills every glyph's outline again each
 //! frame (flattening, tiling and strip rendering per glyph), over half the raster time of a
 //! frame of many short texts. A glyph run that nothing drawn after it overlaps, outside any
-//! layer, is instead skipped by the replay and blended into the rendered pixels afterwards
-//! from a mask rasterized once per glyph, size and quarter-pixel offset. Anything else (a
-//! colour glyph, a rotated run, a run under a later box or inside a clip) stays with vello_cpu.
+//! layer or clip but whole-pixel rectangles, is instead skipped by the replay and blended into
+//! the rendered pixels afterwards from a mask rasterized once per glyph, size and quarter-pixel
+//! offset. Anything else (a colour glyph, a rotated run, a run under a later box or inside
+//! another clip) stays with vello_cpu.
 use super::*;
 
 /// One glyph's coverage, placed relative to its baseline origin.
@@ -170,13 +171,14 @@ struct Placed {
     y: i32,
 }
 
-/// A run to blend in: its ink, its colour and its glyphs.
-type PlacedRun = (Rect, [u8; 4], Vec<Placed>);
+/// A run to blend in: its ink (inside its clip), its colour, the device pixels its clips leave
+/// and its glyphs.
+type PlacedRun = (Rect, [u8; 4], Rect, Vec<Placed>);
 
 /// Glyph runs taken out of a replay, in paint order, to blend in after it.
 pub(crate) struct GlyphBlits {
     skip: Vec<bool>,
-    runs: Vec<([u8; 4], Vec<Placed>)>,
+    runs: Vec<([u8; 4], Rect, Vec<Placed>)>,
 }
 
 impl GlyphBlits {
@@ -189,13 +191,19 @@ impl GlyphBlits {
     pub(crate) fn blend(&self, pixels: &mut [u8], area: Rect) {
         let (ax, ay) = (area.x0 as i32, area.y0 as i32);
         let (width, height) = ((area.x1 - area.x0) as i32, (area.y1 - area.y0) as i32);
-        for (color, glyphs) in &self.runs {
+        for (color, clip, glyphs) in &self.runs {
             let [r, g, b, a] = color.map(u32::from);
+            // Whole pixels (`pixel_clip`), here relative to `area`.
+            let to = |value: f64, origin: i32, size: i32| {
+                (value - f64::from(origin)).clamp(0.0, f64::from(size)) as i32
+            };
+            let (cx0, cx1) = (to(clip.x0, ax, width), to(clip.x1, ax, width));
+            let (cy0, cy1) = (to(clip.y0, ay, height), to(clip.y1, ay, height));
             for placed in glyphs {
                 let mask = &placed.mask;
                 let (gx, gy) = (placed.x + mask.left - ax, placed.y + mask.top - ay);
-                let (x0, x1) = (gx.max(0), (gx + mask.width as i32).min(width));
-                let (y0, y1) = (gy.max(0), (gy + mask.height as i32).min(height));
+                let (x0, x1) = (gx.max(cx0), (gx + mask.width as i32).min(cx1));
+                let (y0, y1) = (gy.max(cy0), (gy + mask.height as i32).min(cy1));
                 for y in y0..y1 {
                     let row = (y - gy) as usize * mask.width;
                     for x in x0..x1 {
@@ -220,18 +228,18 @@ impl GlyphBlits {
     }
 }
 
-/// A uniform grid of the boxes drawn after an op, to find what overlaps it.
-struct Grid {
+/// A uniform grid of the boxes drawn after an op, to find what overlaps or holds it.
+pub(super) struct Grid {
     origin: (f64, f64),
     columns: usize,
     rows: usize,
     cells: Vec<Vec<Rect>>,
 }
 
-const CELL: f64 = 32.0;
+pub(super) const CELL: f64 = 32.0;
 
 impl Grid {
-    fn new(area: Rect) -> Self {
+    pub(super) fn new(area: Rect) -> Self {
         let columns = ((area.width() / CELL).ceil() as usize).max(1);
         let rows = ((area.height() / CELL).ceil() as usize).max(1);
         Self {
@@ -257,7 +265,7 @@ impl Grid {
         ))
     }
 
-    fn insert(&mut self, rect: Rect) {
+    pub(super) fn insert(&mut self, rect: Rect) {
         if let Some((x0, y0, x1, y1)) = self.span(rect) {
             for y in y0..=y1 {
                 for x in x0..=x1 {
@@ -279,97 +287,146 @@ impl Grid {
             })
         })
     }
+
+    /// Whether one box holds all of `rect`: it holds its corner, so it is in that cell.
+    pub(super) fn covers(&self, rect: Rect) -> bool {
+        let Some((x, y, _, _)) = self.span(rect) else {
+            return false;
+        };
+        self.cells[y * self.columns + x].iter().any(|other| {
+            other.x0 <= rect.x0 && other.y0 <= rect.y0 && other.x1 >= rect.x1 && other.y1 >= rect.y1
+        })
+    }
 }
 
 impl DisplayList {
-    /// The glyph runs inside `region` that can be blended in after the replay.
-    pub(crate) fn plan_glyph_blits(&self, region: Rect, masks: &mut GlyphMasks) -> GlyphBlits {
+    /// The glyph runs reaching `region` that can be blended in after the replay, decided as a
+    /// redraw of the whole `frame` decides them: by what is drawn over their ink anywhere in
+    /// the frame. Regions are drawn one at a time and may overlap; a run decided by what one
+    /// region holds could be blended in one and rasterized in the next.
+    pub(crate) fn plan_glyph_blits(
+        &self,
+        region: Rect,
+        frame: Rect,
+        masks: &mut GlyphMasks,
+    ) -> GlyphBlits {
         let mut skip = vec![false; self.ops.len()];
         let mut placed: Vec<Option<PlacedRun>> = Vec::new();
         placed.resize_with(self.ops.len(), || None);
-        let mut depth = 0_usize;
+        // Under whole-pixel rectangle clips only: every pixel there is wholly in or out, so
+        // blending a mask inside one leaves what rasterizing the run under it would.
+        let mut clip_of: Vec<Option<Rect>> = vec![None; self.ops.len()];
+        let mut inked: Option<Rect> = None;
+        let mut clips = PixelClips::default();
         for (index, recorded) in self.ops.iter().enumerate() {
-            match &recorded.op {
-                DisplayItem::PushClip { .. }
-                | DisplayItem::PushOpacity { .. }
-                | DisplayItem::PushMask { .. } => depth += 1,
-                DisplayItem::Pop => depth = depth.saturating_sub(1),
-                DisplayItem::Glyphs {
-                    font,
-                    size,
-                    coords,
-                    transform,
-                    color,
-                    glyphs,
-                } if depth == 0 && recorded.bounds.intersect(region).area() > 0.0 => {
-                    let [a, b, c, d, e, f] = transform.as_coeffs();
-                    if b != 0.0 || c != 0.0 || a != d || a <= 0.0 {
-                        continue;
+            if !clips.step(&recorded.op)
+                && matches!(recorded.op, DisplayItem::Glyphs { .. })
+                && recorded.bounds.intersect(frame).area() > 0.0
+                && let Some(clip) = clips.current()
+            {
+                clip_of[index] = Some(clip);
+                if recorded.bounds.intersect(region).area() > 0.0
+                    && let Some(run) = self.place_run(index, clip, frame, masks)
+                {
+                    if run.0.width() > 0.0 && run.0.height() > 0.0 {
+                        inked = Some(inked.map_or(run.0, |inked| inked.union(run.0)));
                     }
-                    let mut run = Vec::with_capacity(glyphs.len());
-                    let mut ink = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-                    let mut ok = true;
-                    for glyph in glyphs.iter() {
-                        let x = e + a * f64::from(glyph.x);
-                        let y = (d * f64::from(glyph.y) + f).round();
-                        let mut whole = x.floor();
-                        let mut quarter = ((x - whole) * 4.0).round() as u8;
-                        if quarter == 4 {
-                            whole += 1.0;
-                            quarter = 0;
-                        }
-                        let Some(mask) = masks.mask(font, *size, a, coords, glyph.id, quarter)
-                        else {
-                            ok = false;
-                            break;
-                        };
-                        let (x, y) = (whole as i32, y as i32);
-                        if mask.width > 0 {
-                            ink = ink.union(Rect::new(
-                                f64::from(x + mask.left),
-                                f64::from(y + mask.top),
-                                f64::from(x + mask.left + mask.width as i32),
-                                f64::from(y + mask.top + mask.height as i32),
-                            ));
-                        }
-                        run.push(Placed { mask, x, y });
-                    }
-                    if ok {
-                        let rgba = color.to_rgba8().to_u8_array();
-                        placed[index] = Some((ink, rgba, run));
-                    }
+                    placed[index] = Some(run);
                 }
-                _ => {}
             }
         }
-        // From the last op back: a run is blended in only when nothing drawn after it (and
-        // not itself blended in) overlaps its ink.
-        let mut later = Grid::new(region);
+        let Some(inked) = inked else {
+            return GlyphBlits {
+                skip,
+                runs: Vec::new(),
+            };
+        };
+        // From the last op back: a run is blended in only when nothing drawn after it overlaps
+        // its ink. A later run counts by its ink however it is drawn, so a run is decided by
+        // the ops over it alone, the same in every region and in the whole frame; grown by a
+        // pixel, as vello_cpu draws it up to 1/8 px off its mask's quarter-pixel position.
+        let mut later = Grid::new(inked);
         for index in (0..self.ops.len()).rev() {
             let recorded = &self.ops[index];
-            if let Some((ink, _, _)) = &placed[index] {
-                if !later.overlaps(*ink) {
+            let cover = if let Some(ink) = placed[index].as_ref().map(|run| run.0) {
+                if later.overlaps(ink) {
+                    placed[index] = None;
+                } else {
                     skip[index] = true;
+                }
+                ink.inflate(1.0, 1.0)
+            } else {
+                if matches!(recorded.op, DisplayItem::PushClip { .. } | DisplayItem::Pop)
+                    || recorded.bounds.intersect(inked).area() <= 0.0
+                {
                     continue;
                 }
-                placed[index] = None;
-            }
-            match &recorded.op {
-                DisplayItem::PushClip { .. } | DisplayItem::Pop => {}
-                _ => {
-                    let bounds = recorded.bounds.intersect(region);
-                    if bounds.area() > 0.0 {
-                        later.insert(bounds);
-                    }
-                }
+                clip_of[index]
+                    .and_then(|clip| self.place_run(index, clip, frame, masks))
+                    .map_or(recorded.bounds, |run| run.0.inflate(1.0, 1.0))
+            };
+            let cover = cover.intersect(inked);
+            if cover.area() > 0.0 {
+                later.insert(cover);
             }
         }
         let runs = placed
             .into_iter()
             .flatten()
-            .map(|(_, color, run)| (color, run))
+            .map(|(_, color, clip, run)| (color, clip, run))
             .collect();
         GlyphBlits { skip, runs }
+    }
+
+    /// The glyph run at `index` placed from its masks, its ink cut to `clip` and the frame;
+    /// None when it cannot be (a rotated run, a colour glyph).
+    fn place_run(
+        &self,
+        index: usize,
+        clip: Rect,
+        frame: Rect,
+        masks: &mut GlyphMasks,
+    ) -> Option<PlacedRun> {
+        let DisplayItem::Glyphs {
+            font,
+            size,
+            coords,
+            transform,
+            color,
+            glyphs,
+        } = &self.ops[index].op
+        else {
+            return None;
+        };
+        let [a, b, c, d, e, f] = transform.as_coeffs();
+        if b != 0.0 || c != 0.0 || a != d || a <= 0.0 {
+            return None;
+        }
+        let mut run = Vec::with_capacity(glyphs.len());
+        let mut ink = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for glyph in glyphs.iter() {
+            let x = e + a * f64::from(glyph.x);
+            let y = (d * f64::from(glyph.y) + f).round();
+            let mut whole = x.floor();
+            let mut quarter = ((x - whole) * 4.0).round() as u8;
+            if quarter == 4 {
+                whole += 1.0;
+                quarter = 0;
+            }
+            let mask = masks.mask(font, *size, a, coords, glyph.id, quarter)?;
+            let (x, y) = (whole as i32, y as i32);
+            if mask.width > 0 {
+                ink = ink.union(Rect::new(
+                    f64::from(x + mask.left),
+                    f64::from(y + mask.top),
+                    f64::from(x + mask.left + mask.width as i32),
+                    f64::from(y + mask.top + mask.height as i32),
+                ));
+            }
+            run.push(Placed { mask, x, y });
+        }
+        let rgba = color.to_rgba8().to_u8_array();
+        Some((ink.intersect(clip).intersect(frame), rgba, clip, run))
     }
 }
 

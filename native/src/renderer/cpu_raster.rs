@@ -189,7 +189,8 @@ pub(super) fn rasterize_cpu_region(
     let opaque =
         pixels::fill_opaque_background(context, frame.alpha, color, raster_width, region_height);
     // Glyph runs nothing covers are blended in from cached masks after the render.
-    let blits = masks.map(|masks| list.plan_glyph_blits(raster, masks));
+    let frame_rect = vello::kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
+    let blits = masks.map(|masks| list.plan_glyph_blits(raster, frame_rect, masks));
     list.replay_skipping(
         context,
         resources,

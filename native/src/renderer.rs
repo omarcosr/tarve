@@ -846,8 +846,14 @@ impl CpuGraphics {
                     CpuDamage::Regions(regions)
                 }
                 Some(_) => CpuDamage::Full,
-                None => damage(previous, &list)
-                    .map_or(CpuDamage::None, |rect| CpuDamage::Regions(vec![rect])),
+                None => {
+                    let rects = damage(previous, &list);
+                    if rects.is_empty() {
+                        CpuDamage::None
+                    } else {
+                        CpuDamage::Regions(rects)
+                    }
+                }
             },
             _ => CpuDamage::Full,
         };
@@ -1884,7 +1890,7 @@ mod tests {
         assert!(CpuGraphics::dimensions(u32::from(u16::MAX) + 1, 1080).is_err());
     }
 
-    use crate::cpu_display::CpuRecorder;
+    use crate::cpu_display::{CpuRecorder, merge_regions};
     use crate::paint::{GradientGeometry, PaintGradient, PaintTarget};
     use vello::kurbo::{Circle, Rect, RoundedRect, Stroke};
     use vello::peniko::Fill;
@@ -1926,9 +1932,10 @@ mod tests {
     /// Redraws only what changed from `before` to `after` and checks the result is the full redraw.
     fn assert_partial_matches(before: &DisplayList, after: &DisplayList) -> Option<Rect> {
         let mut frame = full_frame(before);
-        let damage = damage(before, after);
-        if let Some(damage) = damage {
-            let region = cpu_redraw_region(damage, W as u32, H as u32);
+        let rects = damage(before, after);
+        let damage = rects.iter().copied().reduce(|all, rect| all.union(rect));
+        for rect in merge_regions(rects) {
+            let region = cpu_redraw_region(rect, W as u32, H as u32);
             let mut context = CpuRenderContext::new(W as u16, H as u16);
             let mut resources = CpuResources::new();
             rasterize_cpu_region(
@@ -2071,7 +2078,7 @@ mod tests {
                 &scene((60.0, 150.0), true, 0.8, false),
                 &scene((60.0, 150.0), true, 0.8, false)
             ),
-            None
+            Vec::new()
         );
     }
 
@@ -2097,6 +2104,111 @@ mod tests {
             .expect("opacity damages");
         assert_partial_matches(&base, &scene((60.0, 150.0), true, 0.8, true))
             .expect("order damages");
+    }
+
+    #[test]
+    fn cpu_distant_changes_redraw_as_separate_small_regions() {
+        let dots = |shift: f64| {
+            record(|target| {
+                target.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(250, 250, 250),
+                    &Rect::new(0.0, 0.0, 256.0, 192.0),
+                );
+                for center in [(20.0 + shift, 20.0), (236.0 - shift, 172.0)] {
+                    target.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgb8(200, 40, 40),
+                        &Circle::new(center, 6.0),
+                    );
+                }
+            })
+        };
+        let (before, after) = (dots(0.0), dots(3.0));
+        assert_partial_matches(&before, &after);
+        let regions: Vec<Rect> = merge_regions(damage(&before, &after))
+            .into_iter()
+            .map(|rect| cpu_redraw_region(rect, W as u32, H as u32))
+            .collect();
+        let area: f64 = regions.iter().map(|rect| rect.area()).sum();
+        assert_eq!(regions.len(), 2, "one region per dot: {regions:?}");
+        assert!(
+            area < (W * H) as f64 * 0.1,
+            "corner to corner, not the frame between: {regions:?}"
+        );
+    }
+
+    /// A glyph run crossing two damage regions, covered by a later box in one of them only:
+    /// each region draws it as the whole frame does (blended from masks or rasterized).
+    #[test]
+    fn cpu_regions_across_one_glyph_run_draw_it_as_the_full_frame() {
+        let bytes = include_bytes!("../../packages/headless/fonts/InterVariable.ttf").to_vec();
+        let charmap = swash::FontRef::from_index(&bytes, 0)
+            .expect("font")
+            .charmap();
+        let glyphs: Vec<crate::paint::PaintGlyph> = "Hamburgefonstiv"
+            .chars()
+            .enumerate()
+            .map(|(index, c)| crate::paint::PaintGlyph {
+                id: u32::from(charmap.map(c)),
+                x: 8.3 + 13.1 * index as f32,
+                y: 40.25,
+            })
+            .collect();
+        let font =
+            vello::peniko::FontData::new(vello::peniko::Blob::new(std::sync::Arc::new(bytes)), 0);
+        let list = record(|target| {
+            target.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(250, 250, 250),
+                &Rect::new(0.0, 0.0, 256.0, 192.0),
+            );
+            target.draw_glyphs(
+                &font,
+                20.0,
+                &[],
+                Affine::IDENTITY,
+                Color::from_rgb8(20, 20, 20),
+                &glyphs,
+            );
+            target.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(40, 120, 255, 90),
+                &Rect::new(180.0, 20.0, 200.0, 50.0),
+            );
+        });
+        let expected = full_frame(&list);
+        let mut frame = expected.clone();
+        for region in [
+            Rect::new(0.0, 16.0, 64.0, 64.0),
+            Rect::new(160.0, 0.0, 224.0, 64.0),
+        ] {
+            let mut context = CpuRenderContext::new(W as u16, H as u16);
+            let mut resources = CpuResources::new();
+            rasterize_cpu_region(
+                &mut context,
+                &mut resources,
+                &list,
+                CpuFrame {
+                    pixels: &mut frame,
+                    width: W,
+                    height: H,
+                    alpha: false,
+                },
+                &mut Vec::new(),
+                None,
+                region,
+                Color::from_rgb8(250, 250, 250),
+                None,
+                Some(&mut crate::cpu_display::GlyphMasks::new()),
+            );
+        }
+        let wrong = frame.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert_eq!(wrong, 0, "{wrong} pixels differ from the full frame");
     }
 
     #[test]

@@ -91,6 +91,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_leaves_its_control_looking_pressed_until_the_linger_ends() {
+        let mut tree = tree();
+        tree.pointer_move(112.0, 112.0);
+        tree.pointer_down();
+        let active = tree.active_id();
+        assert_eq!(active.as_deref(), Some("icon"));
+        tree.pointer_up();
+        tree.linger_active(active);
+        tree.pointer_leave();
+        assert!(
+            tree.visual_state_for("icon", &tree.entries["icon"].node)
+                .active
+        );
+        tree.linger_active(None);
+        assert!(
+            !tree
+                .visual_state_for("icon", &tree.entries["icon"].node)
+                .active
+        );
+    }
+
+    #[test]
     fn a_text_scale_change_lays_every_text_out_again() {
         let mut tree = tree();
         tree.text_scale_changed();

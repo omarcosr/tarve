@@ -7,11 +7,12 @@ use vello::peniko::FontData;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FONT_FACE_TYPE_UNKNOWN, DWRITE_FONT_FILE_TYPE_UNKNOWN,
     DWRITE_FONT_SIMULATIONS_NONE, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-    DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_MATRIX, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC, DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     DWRITE_TEXTURE_CLEARTYPE_3x1, DWriteCreateFactory, IDWriteFactory5, IDWriteFontFace,
-    IDWriteInMemoryFontFileLoader,
+    IDWriteFontFace2, IDWriteInMemoryFontFileLoader,
 };
+use windows::core::Interface;
 
 /// One glyph's coverage, a byte per colour channel (RGBA, alpha the average), placed
 /// like a swash image: `left` from the pen, `top` above the baseline.
@@ -26,7 +27,7 @@ pub(super) struct Mask {
 pub(super) struct DWriteGlyphs {
     factory: IDWriteFactory5,
     loader: IDWriteInMemoryFontFileLoader,
-    /// Per font file and face index; `None`: DirectWrite cannot read it.
+    /// Per font file and face index; `None`: DirectWrite cannot read it, or it is a colour font.
     faces: HashMap<(u64, u32), Option<IDWriteFontFace>>,
     /// The system's ClearType tuning (Control Panel's "Adjust ClearType text").
     contrast: f32,
@@ -91,7 +92,7 @@ impl DWriteGlyphs {
         if !supported.as_bool() || font.index >= faces {
             return None;
         }
-        unsafe {
+        let face = unsafe {
             self.factory.CreateFontFace(
                 face_type,
                 &[Some(file)],
@@ -99,11 +100,17 @@ impl DWriteGlyphs {
                 DWRITE_FONT_SIMULATIONS_NONE,
             )
         }
-        .ok()
+        .ok()?;
+        // A colour font's glyphs (emoji) are drawn in colour by the grayscale path.
+        let color = face
+            .cast::<IDWriteFontFace2>()
+            .is_ok_and(|face| unsafe { face.IsColorFont() }.as_bool());
+        (!color).then_some(face)
     }
 
     /// Rasterizes glyph `glyph_id` at `size` physical pixels, its pen moved by
-    /// (`offset_x`, `offset_y`) pixels. `None`: the font or glyph is not DirectWrite's to draw.
+    /// (`offset_x`, `offset_y`) pixels, slanted by `skew` (x per y, down; 0 upright). `None`:
+    /// the font or glyph is not DirectWrite's to draw.
     pub(super) fn rasterize(
         &mut self,
         font: &FontData,
@@ -111,7 +118,16 @@ impl DWriteGlyphs {
         glyph_id: u32,
         offset_x: f32,
         offset_y: f32,
+        skew: f32,
     ) -> Option<Mask> {
+        let slant = DWRITE_MATRIX {
+            m11: 1.0,
+            m12: 0.0,
+            m21: skew,
+            m22: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+        };
         let face = self.face(font)?;
         let index = u16::try_from(glyph_id).ok()?;
         let advance = 0.0_f32;
@@ -129,7 +145,7 @@ impl DWriteGlyphs {
         let analysis = unsafe {
             self.factory.CreateGlyphRunAnalysis(
                 &run,
-                None,
+                (skew != 0.0).then_some(&raw const slant),
                 DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
                 DWRITE_MEASURING_MODE_NATURAL,
                 DWRITE_GRID_FIT_MODE_DEFAULT,

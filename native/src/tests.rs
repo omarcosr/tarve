@@ -5721,21 +5721,25 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
     let mut tree = Tree::new(root(vec![panels]));
     tree.compute(240.0, 120.0).unwrap();
     let handle = tree.entries["splitter"].rect;
+    let parent = tree.entries["panels"].rect;
     tree.pointer_move(handle.center().x, handle.center().y);
     tree.pointer_down();
     let events = tree.pointer_move(150.0, 40.0);
     assert!(events.iter().any(|event| event["type"] == "valueChange"));
-    assert!(
-        (tree.entries["splitter"]
+    // The panels share the room beside the handle as `value` and `100 - value`: the handle's
+    // left edge goes where the pointer keeps its grab inside it.
+    let room = parent.width() - handle.width();
+    let left = 150.0 - (handle.center().x - handle.x0);
+    let expected = (100.0 * (left - parent.x0) / room).round();
+    assert_eq!(
+        tree.entries["splitter"]
             .node
             .extra()
             .control
             .as_ref()
             .unwrap()
-            .value
-            - 70.0)
-            .abs()
-            < 1.0
+            .value,
+        expected
     );
     tree.pointer_up();
 
@@ -5785,6 +5789,102 @@ fn splitter_drag_uses_parent_axis_and_keyboard_matches_split_direction() {
             .unwrap()
             .value,
         before + 1.0
+    );
+}
+
+#[test]
+fn a_splitter_is_grabbed_where_pressed_and_keeps_its_grab_past_its_limits() {
+    let first = node("first", "view", json!({"flex":50,"height":"100%"}), vec![]);
+    let mut splitter = node(
+        "splitter",
+        "splitter",
+        json!({"width":10,"height":"100%","shrink":0}),
+        vec![],
+    );
+    splitter.extra_mut().control = Some(
+        serde_json::from_value(json!({
+            "role":"slider","orientation":"horizontal","value":50,"min":10,"max":90,"step":1
+        }))
+        .unwrap(),
+    );
+    let second = node("second", "view", json!({"flex":50,"height":"100%"}), vec![]);
+    let panels = node(
+        "panels",
+        "row",
+        json!({"width":200,"height":80}),
+        vec![first, splitter, second],
+    );
+    let mut tree = Tree::new(root(vec![panels]));
+    tree.compute(240.0, 120.0).unwrap();
+    let value = |tree: &Tree| {
+        tree.entries["splitter"]
+            .node
+            .extra()
+            .control
+            .as_ref()
+            .unwrap()
+            .value
+    };
+    let handle = tree.entries["splitter"].rect;
+    let parent = tree.entries["panels"].rect;
+    let room = parent.width() - handle.width();
+    // Grabbed 2 px into its left edge: the press moves nothing.
+    tree.pointer_move(handle.x0 + 2.0, handle.center().y);
+    let events = tree.pointer_down();
+    assert!(!events.iter().any(|event| event["type"] == "valueChange"));
+    assert_eq!(value(&tree), 50.0);
+    // Far past the right end it stops at its maximum...
+    tree.pointer_move(parent.x1 + 50.0, 40.0);
+    assert_eq!(value(&tree), 90.0);
+    // ...and back where its left edge would sit at 80 % of the room, it is there.
+    tree.pointer_move(parent.x0 + 0.8 * room + 2.0, 40.0);
+    assert_eq!(value(&tree), 80.0);
+    tree.pointer_up();
+}
+
+#[test]
+fn a_round_button_takes_no_press_in_the_corners_of_its_box() {
+    let button = node(
+        "dot",
+        "button",
+        json!({"width":40,"height":40,"radius":20}),
+        vec![],
+    );
+    let avatar = node(
+        "avatar",
+        "view",
+        json!({
+            "position":"absolute","left":100,"top":0,
+            "width":40,"height":40,"radius":"50%","overflow":"hidden"
+        }),
+        vec![node(
+            "photo",
+            "pressable",
+            json!({"width":40,"height":40}),
+            vec![],
+        )],
+    );
+    let mut tree = Tree::new(root(vec![button, avatar]));
+    tree.compute(240.0, 120.0).unwrap();
+    let dot = tree.entries["dot"].rect;
+    assert_eq!(
+        tree.pointer_target_at((dot.x0 + 2.0, dot.y0 + 2.0)),
+        None,
+        "the corner of a round button"
+    );
+    assert_eq!(
+        tree.pointer_target_at((dot.center().x, dot.center().y)).as_deref(),
+        Some("dot")
+    );
+    let clip = tree.entries["avatar"].rect;
+    assert_eq!(
+        tree.pointer_target_at((clip.x1 - 2.0, clip.y1 - 2.0)),
+        None,
+        "a press beside a round clip does not reach what it clips"
+    );
+    assert_eq!(
+        tree.pointer_target_at((clip.center().x, clip.center().y)).as_deref(),
+        Some("photo")
     );
 }
 
@@ -6297,9 +6397,10 @@ fn native_motion_retargets_from_the_current_visual_value_without_a_jump() {
     tree.compute(400.0, 200.0).unwrap();
     assert!((tree.entries["panel"].rect.width() - 140.0).abs() < 0.05);
 
-    tree.advance_motion(70.0);
+    tree.advance_motion(41.0);
     tree.compute(400.0, 200.0).unwrap();
-    assert!((tree.entries["panel"].rect.width() - 188.0).abs() < 0.1);
+    let step = tree.entries["panel"].rect.width() - 140.0;
+    assert!((step - 1.0).abs() < 0.1, "keeps its 1 px/ms pace: {step}");
     tree.advance_motion(140.0);
     tree.compute(400.0, 200.0).unwrap();
     assert!((tree.entries["panel"].rect.width() - 300.0).abs() < 0.01);
@@ -6551,6 +6652,38 @@ fn rejected_controlled_edit_keeps_earlier_undo_steps() {
     assert_eq!(field_value(&tree), "a ");
     assert!(!tree.key("Undo").is_empty());
     assert_eq!(field_value(&tree), "");
+}
+
+#[test]
+fn undo_history_grows_with_the_edits_not_the_value() {
+    let history_bytes = |value: &str| {
+        let mut tree = editor_tree("textarea", value);
+        tree.key("End");
+        let start = field_value(&tree).to_string();
+        for _ in 0..50 {
+            tree.type_text("wörd ");
+        }
+        for _ in 0..10 {
+            tree.key("Backspace");
+        }
+        let end = field_value(&tree).to_string();
+        assert_eq!(end.len(), start.len() + 48 * "wörd ".len());
+        while !tree.key("Undo").is_empty() {}
+        assert_eq!(field_value(&tree), start);
+        while !tree.key("Redo").is_empty() {}
+        assert_eq!(field_value(&tree), end);
+        for _ in 0..3 {
+            tree.key("Undo");
+        }
+        tree.edit_history_bytes("field")
+    };
+    let small = history_bytes(&"x".repeat(100));
+    let large = history_bytes(&"x".repeat(15_000));
+    assert_eq!(small, large, "the same edits keep the same history");
+    assert!(
+        large < 15_000,
+        "51 steps hold less than one copy of the value: {large} bytes"
+    );
 }
 
 #[test]
@@ -7534,6 +7667,145 @@ fn hover_transitions_interpolate_colour_and_box_shadow_then_go_idle() {
         fill_near(&reversed, [0.5, 0.5, 0.5]),
         "re-entering mid-way starts from the displayed value"
     );
+}
+
+#[test]
+fn a_hover_reversed_mid_transition_keeps_its_pace_and_settles_sooner() {
+    let card = node(
+        "card",
+        "view",
+        json!({
+            "width": 120, "height": 60, "opacity": 0.2,
+            "hover": {"opacity": 1.0},
+            "transition": {"opacity": {"duration": 100}}
+        }),
+        vec![],
+    );
+    let mut tree = Tree::new(root(vec![card]));
+    tree.compute(400.0, 200.0).unwrap();
+    tree.advance_motion(0.0);
+    tree.pointer_move(20.0, 15.0);
+    tree.advance_motion(0.0);
+    let opacity = |tree: &Tree| tree.motion_values("card", "opacity").expect("animating")[0];
+    tree.advance_motion(49.0);
+    let before = opacity(&tree);
+    tree.advance_motion(50.0);
+    let reversed_at = opacity(&tree);
+    let pace = reversed_at - before;
+    assert!(pace > 0.0, "fading in: {pace}");
+
+    tree.pointer_leave();
+    tree.advance_motion(50.0);
+    assert!(
+        (opacity(&tree) - reversed_at).abs() < 1e-4,
+        "no jump on the reversal"
+    );
+    tree.advance_motion(51.0);
+    let step = opacity(&tree) - reversed_at;
+    assert!(
+        (step - pace).abs() < pace * 0.25,
+        "goes on at its pace before turning back: {step} vs {pace}"
+    );
+    tree.advance_motion(80.0);
+    assert!(opacity(&tree) < reversed_at, "turned back");
+
+    // Half-way back is half the trip: done well inside the 100 ms a fresh start takes.
+    tree.advance_motion(110.0);
+    assert_eq!(tree.active_motion_count(), 0);
+    assert_eq!(tree.next_motion_tick_ms(), None, "no frames once settled");
+}
+
+#[test]
+fn a_press_that_keeps_a_hover_target_leaves_its_running_transition_alone() {
+    let hovered = || {
+        let card = node(
+            "card",
+            "pressable",
+            json!({
+                "width": 120, "height": 60, "opacity": 0.2, "background": "#000000",
+                "hover": {"opacity": 1.0},
+                "active": {"background": "#ffffff"},
+                "transition": {"opacity": {"duration": 150}}
+            }),
+            vec![],
+        );
+        let mut tree = Tree::new(root(vec![card]));
+        tree.compute(400.0, 200.0).unwrap();
+        tree.advance_motion(0.0);
+        tree.pointer_move(20.0, 15.0);
+        tree.advance_motion(0.0);
+        tree.advance_motion(120.0);
+        tree
+    };
+    let mut alone = hovered();
+    let mut pressed = hovered();
+    pressed.pointer_down();
+    assert_eq!(
+        pressed.resolved_visual_string("card", "background", "#00000000"),
+        "#ffffff",
+        "pressed"
+    );
+    for now in 121..=150 {
+        alone.advance_motion(f64::from(now));
+        pressed.advance_motion(f64::from(now));
+        let (a, b) = (
+            alone.motion_values("card", "opacity"),
+            pressed.motion_values("card", "opacity"),
+        );
+        assert_eq!(a, b, "the press changes nothing at {now} ms");
+        assert!(
+            b.as_ref().is_none_or(|b| b[0] <= 1.0),
+            "no overshoot: {b:?}"
+        );
+    }
+    assert_eq!(pressed.motion_values("card", "opacity"), None);
+    assert_eq!(pressed.next_motion_tick_ms(), None, "settles on time");
+}
+
+#[test]
+fn a_reversal_never_coasts_past_where_its_trip_ended() {
+    let mut tree = Tree::new(root(vec![node(
+        "panel",
+        "view",
+        json!({"width":100,"height":40}),
+        vec![],
+    )]));
+    tree.compute(400.0, 200.0).unwrap();
+    let transition = json!({"width":{"duration":200,"easing":"easeIn"}});
+    tree.patch(vec![node(
+        "panel",
+        "view",
+        json!({"width":0,"height":40,"transition":transition}),
+        vec![],
+    )])
+    .unwrap();
+    tree.compute(400.0, 200.0).unwrap();
+    tree.advance_motion(190.0);
+    tree.compute(400.0, 200.0).unwrap();
+    let reversed_at = tree.motion_values("panel", "width").unwrap()[0];
+    assert!(reversed_at > 0.0 && reversed_at < 20.0, "{reversed_at}");
+
+    tree.patch(vec![node(
+        "panel",
+        "view",
+        json!({"width":100,"height":40,"transition":transition}),
+        vec![],
+    )])
+    .unwrap();
+    tree.compute(400.0, 200.0).unwrap();
+    for now in 191..=400 {
+        tree.advance_motion(f64::from(now));
+        tree.compute(400.0, 200.0).unwrap();
+        if let Some(width) = tree.motion_values("panel", "width") {
+            assert!(
+                (0.0..=100.0).contains(&width[0]),
+                "stays between the ends at {now} ms: {}",
+                width[0]
+            );
+        }
+    }
+    assert!((tree.entries["panel"].rect.width() - 100.0).abs() < 0.01);
+    assert_eq!(tree.active_motion_count(), 0);
 }
 
 #[test]
@@ -9315,6 +9587,35 @@ fn only_wheel_notches_wait_for_the_frame_and_a_held_frame_waits() {
     );
     assert!(spins_paused(false, true));
     assert!(!spins_paused(false, false));
+}
+
+#[test]
+fn pointer_moves_wait_for_the_frame_and_any_other_input_applies_them_first() {
+    use crate::runtime::joins_pending_move;
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    let device_id = DeviceId::dummy();
+    assert!(joins_pending_move(&WindowEvent::CursorMoved {
+        device_id,
+        position: winit::dpi::PhysicalPosition::new(4.0, 5.0),
+    }));
+    assert!(
+        joins_pending_move(&WindowEvent::AxisMotion {
+            device_id,
+            axis: 0,
+            value: 4.0,
+        }),
+        "X11 reports each move's axes too: they do not apply the move"
+    );
+    assert!(
+        !joins_pending_move(&WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        }),
+        "a press lands where the pointer last moved"
+    );
+    assert!(!joins_pending_move(&WindowEvent::CursorLeft { device_id }));
+    assert!(!joins_pending_move(&WindowEvent::RedrawRequested));
 }
 
 #[cfg(target_os = "windows")]

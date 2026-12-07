@@ -82,6 +82,7 @@ export const SCENARIOS: Scenario[] = [
   bun("html", "scripts/smoke-html.tsx", ["text", "html", "examples"], { ...ex, script: "smoke:html" }),
   // Rendering, frames and parity
   bun("steady-frames", "scripts/smoke-steady-frames.tsx", ["render", "perf"], { script: "smoke:steady-frames" }),
+  bun("emoji-cache", "scripts/smoke-emoji-cache.tsx", ["render", "text"], { platforms: WIN }),
   bun("idle", "scripts/smoke-idle.tsx", ["render", "perf"], { script: "smoke:idle" }),
   bun("renderer-parity", "scripts/renderer-parity.tsx", ["render", "parity"], { script: "test:renderer-parity" }),
   bun("css-layout", "scripts/css-layout-parity.ts", ["layout", "parity"], { ...ex, args: ["check"], script: "test:css-layout" }),

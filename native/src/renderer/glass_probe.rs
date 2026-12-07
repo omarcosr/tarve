@@ -309,7 +309,10 @@ fn a_region_over_cached_glass_paints_what_a_full_frame_paints() {
             scale,
         );
         assert_eq!(reusable, over_only, "{label} {under}: backdrop reusable");
-        let damage = crate::cpu_display::damage(&previous, &list).expect("something changed");
+        let damage = crate::cpu_display::damage(&previous, &list)
+            .into_iter()
+            .reduce(|all, rect| all.union(rect))
+            .expect("something changed");
         let region = cpu_redraw_region(damage, u32::from(w), u32::from(h));
         if reusable {
             assert_ne!(region, full, "{label}: a region, not the frame");

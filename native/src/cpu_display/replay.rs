@@ -112,111 +112,61 @@ impl DisplayList {
         glass_composited: bool,
         skip: Option<&[bool]>,
     ) {
-        let mut depth = 0_usize;
+        let end = range.end.min(self.ops.len());
+        // Painted over by a later opaque box: left out. Whole-pixel origins only, where the
+        // frame's pixels are the context's.
+        let [_, _, _, _, x, y] = origin.as_coeffs();
+        let culled = (x.fract() == 0.0 && y.fract() == 0.0)
+            .then(|| self.occluded(region, range.start..end))
+            .flatten();
+        let mut opened = Vec::new();
         // Starting inside layers: open the ones that hold the start.
         let mut index = 0;
         while index < range.start.min(self.ops.len()) {
             let recorded = &self.ops[index];
-            let visible = recorded.bounds.intersect(region).area() > 0.0;
             match &recorded.op {
                 DisplayItem::PushClip { close, .. }
                 | DisplayItem::PushOpacity { close, .. }
-                | DisplayItem::PushMask { close, .. }
-                    if index + *close < range.start || !visible =>
-                {
-                    index += close + 1;
-                    continue;
-                }
-                DisplayItem::PushClip {
-                    rule,
-                    transform,
-                    path,
-                    ..
-                } => {
-                    context.set_fill_rule(*rule);
-                    context.set_transform(origin * *transform);
-                    context.push_clip_layer(&path.bez());
-                    depth += 1;
-                }
-                DisplayItem::PushOpacity {
-                    alpha,
-                    transform,
-                    path,
-                    ..
-                } => {
-                    context.set_fill_rule(Fill::NonZero);
-                    context.set_transform(origin * *transform);
-                    context.push_layer(Some(&path.bez()), None, Some(*alpha), None, None);
-                    depth += 1;
-                }
-                DisplayItem::PushMask {
-                    transform, path, ..
-                } => {
-                    context.set_fill_rule(Fill::NonZero);
-                    context.set_transform(origin * *transform);
-                    context.push_layer(Some(path), Some(mask_blend()), None, None, None);
-                    depth += 1;
+                | DisplayItem::PushMask { close, .. } => {
+                    if index + *close < range.start {
+                        index += close + 1;
+                        continue;
+                    }
+                    // One the region misses still pairs with its pop in the range.
+                    opened.push(if recorded.bounds.intersect(region).area() > 0.0 {
+                        self.open(context, origin, index)
+                    } else {
+                        Opened::Nothing
+                    });
                 }
                 _ => {}
             }
             index += 1;
         }
         let mut index = range.start;
-        while index < range.end.min(self.ops.len()) {
+        while index < end {
             let recorded = &self.ops[index];
-            if skip.is_some_and(|skip| skip.get(index) == Some(&true)) {
+            if skip.is_some_and(|skip| skip.get(index) == Some(&true))
+                || culled.as_ref().is_some_and(|culled| culled[index])
+            {
                 index += 1;
                 continue;
             }
             let visible = recorded.bounds.intersect(region).area() > 0.0;
             match &recorded.op {
-                DisplayItem::PushClip {
-                    rule,
-                    transform,
-                    path,
-                    close,
-                } => {
+                DisplayItem::PushClip { close, .. }
+                | DisplayItem::PushOpacity { close, .. }
+                | DisplayItem::PushMask { close, .. } => {
                     if !visible {
                         index += close + 1;
                         continue;
                     }
-                    context.set_fill_rule(*rule);
-                    context.set_transform(origin * *transform);
-                    context.push_clip_layer(&path.bez());
-                    depth += 1;
-                }
-                DisplayItem::PushOpacity {
-                    alpha,
-                    transform,
-                    path,
-                    close,
-                } => {
-                    if !visible {
-                        index += close + 1;
-                        continue;
-                    }
-                    context.set_fill_rule(Fill::NonZero);
-                    context.set_transform(origin * *transform);
-                    context.push_layer(Some(&path.bez()), None, Some(*alpha), None, None);
-                    depth += 1;
-                }
-                DisplayItem::PushMask {
-                    transform,
-                    path,
-                    close,
-                } => {
-                    if !visible {
-                        index += close + 1;
-                        continue;
-                    }
-                    context.set_fill_rule(Fill::NonZero);
-                    context.set_transform(origin * *transform);
-                    context.push_layer(Some(path), Some(mask_blend()), None, None, None);
-                    depth += 1;
+                    opened.push(self.open(context, origin, index));
                 }
                 DisplayItem::Pop => {
-                    context.pop_layer();
-                    depth = depth.saturating_sub(1);
+                    if let Some(push) = opened.pop() {
+                        push.close(context);
+                    }
                 }
                 DisplayItem::Glass { call, .. } => {
                     if !glass_composited {
@@ -392,8 +342,63 @@ impl DisplayList {
             index += 1;
         }
         // A replay that stops inside a layer (the backdrop) still closes it.
-        for _ in 0..depth {
-            context.pop_layer();
+        for push in opened.into_iter().rev() {
+            push.close(context);
+        }
+    }
+
+    /// Opens the push at `index`. Clips stay layers: vello_cpu's clip paths and rects
+    /// (`push_clip_path`, `push_clip_rect`) can panic intersecting a rect fill that crosses
+    /// the context's edge (vello_common `clip.rs` `RowIterator`).
+    fn open(&self, context: &mut RenderContext, origin: Affine, index: usize) -> Opened {
+        match &self.ops[index].op {
+            DisplayItem::PushClip {
+                rule,
+                transform,
+                path,
+                ..
+            } => {
+                context.set_fill_rule(*rule);
+                context.set_transform(origin * *transform);
+                context.push_clip_layer(&path.bez());
+                Opened::Layer
+            }
+            DisplayItem::PushOpacity {
+                alpha,
+                transform,
+                path,
+                ..
+            } => {
+                context.set_fill_rule(Fill::NonZero);
+                context.set_transform(origin * *transform);
+                context.push_layer(Some(&path.bez()), None, Some(*alpha), None, None);
+                Opened::Layer
+            }
+            DisplayItem::PushMask {
+                transform, path, ..
+            } => {
+                context.set_fill_rule(Fill::NonZero);
+                context.set_transform(origin * *transform);
+                context.push_layer(Some(path), Some(mask_blend()), None, None, None);
+                Opened::Layer
+            }
+            _ => Opened::Nothing,
+        }
+    }
+}
+
+/// How the replay opened a push, to close it the same way at its pop.
+#[derive(Clone, Copy)]
+enum Opened {
+    Layer,
+    Nothing,
+}
+
+impl Opened {
+    fn close(self, context: &mut RenderContext) {
+        match self {
+            Opened::Layer => context.pop_layer(),
+            Opened::Nothing => {}
         }
     }
 }
@@ -506,5 +511,235 @@ mod tests {
             full[32 * 80 * 4..] == part[..],
             "the region matches a full redraw"
         );
+    }
+
+    /// Pixels vello_cpu draws for `region` from direct calls.
+    fn render(region: Rect, paint: impl FnOnce(&mut RenderContext)) -> Vec<u8> {
+        let (width, height) = (region.width() as u16, region.height() as u16);
+        let mut context = crate::paint::single_threaded_context(width, height);
+        context.set_transform(Affine::translate((-region.x0, -region.y0)));
+        paint(&mut context);
+        context.flush();
+        let mut bytes = vec![0_u8; usize::from(width) * usize::from(height) * 4];
+        if let Some(pixmap) = vello_cpu::PixmapMut::new(width, height, &mut bytes) {
+            context.render(pixmap, &mut Resources::new());
+        }
+        bytes
+    }
+
+    fn worst(a: &[u8], b: &[u8]) -> u8 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn record(paint: impl FnOnce(&mut CpuRecorder<'_>)) -> DisplayList {
+        let mut images = HashMap::new();
+        let mut recorder = CpuRecorder::new(&mut images);
+        paint(&mut recorder);
+        recorder.finish()
+    }
+
+    #[test]
+    fn a_rounded_clip_around_one_box_crossing_the_region_edge_redraws_it() {
+        use crate::paint::PaintTarget;
+        use vello::kurbo::RoundedRect;
+        let scale = Affine::scale(1.5);
+        let clip = RoundedRect::from_rect(Rect::new(152.0, 104.5, 170.0, 137.5), 8.0);
+        let card = Rect::new(147.0, 99.5, 175.0, 142.5);
+        let list = record(|target| {
+            target.push_clip(Fill::NonZero, scale, &clip);
+            target.fill(Fill::NonZero, scale, Color::from_rgb8(30, 30, 200), &card);
+            target.pop_layer();
+        });
+        let full = draw(&list, Rect::new(0.0, 0.0, 272.0, 224.0));
+        let part = draw(&list, Rect::new(208.0, 128.0, 240.0, 224.0));
+        assert!(part.iter().any(|&byte| byte != 0), "the box shows in the region");
+        let crop: Vec<u8> = (128..224)
+            .flat_map(|y| full[(y * 272 + 208) * 4..(y * 272 + 240) * 4].iter().copied())
+            .collect();
+        let off = worst(&part, &crop);
+        assert!(off <= 1, "the region matches a full redraw, off by {off}");
+    }
+
+    #[test]
+    fn ops_under_a_later_opaque_box_are_left_out_and_change_no_pixel() {
+        use crate::paint::PaintTarget;
+        use vello::kurbo::{Circle, RoundedRect};
+        let background = Rect::new(0.0, 0.0, 180.0, 100.0);
+        let dot = Circle::new((90.0, 50.0), 20.0);
+        let faded = Rect::new(40.0, 20.0, 140.0, 80.0);
+        let under = Rect::new(50.0, 30.0, 120.0, 70.0);
+        let edge = Rect::new(10.0, 40.0, 60.0, 60.0);
+        let ring = Circle::new((150.2, 50.0), 6.0);
+        let card = RoundedRect::new(30.4, 10.6, 150.2, 90.3, 8.0);
+        let glaze = Rect::new(60.0, 40.0, 170.0, 60.0);
+        let (grey, red, blue, green, black, white, tint) = (
+            Color::from_rgb8(240, 240, 240),
+            Color::from_rgb8(200, 30, 30),
+            Color::from_rgb8(30, 30, 200),
+            Color::from_rgb8(20, 160, 60),
+            Color::from_rgb8(10, 10, 10),
+            Color::from_rgb8(255, 255, 255),
+            Color::from_rgba8(255, 0, 0, 90),
+        );
+        let list = record(|target| {
+            target.fill(Fill::NonZero, Affine::IDENTITY, grey, &background);
+            target.fill(Fill::NonZero, Affine::IDENTITY, red, &dot);
+            target.push_opacity(0.5, Affine::IDENTITY, &faded);
+            target.fill(Fill::NonZero, Affine::IDENTITY, blue, &under);
+            target.pop_layer();
+            target.fill(Fill::NonZero, Affine::IDENTITY, green, &edge);
+            target.stroke(&Stroke::new(2.0), Affine::IDENTITY, black, &ring);
+            target.fill(Fill::NonZero, Affine::IDENTITY, white, &card);
+            target.fill(Fill::NonZero, Affine::IDENTITY, tint, &glaze);
+        });
+        let region = Rect::new(0.0, 0.0, 192.0, 112.0);
+        let expected = render(region, |context| {
+            context.set_paint(grey);
+            context.fill_rect(&background);
+            context.set_paint(red);
+            context.fill_path(&dot.to_path(0.1));
+            context.push_layer(Some(&faded.to_path(0.1)), None, Some(0.5), None, None);
+            context.set_paint(blue);
+            context.fill_rect(&under);
+            context.pop_layer();
+            context.set_paint(green);
+            context.fill_rect(&edge);
+            context.set_stroke(Stroke::new(2.0));
+            context.set_paint(black);
+            context.stroke_path(&ring.to_path(0.1));
+            context.set_paint(white);
+            context.fill_path(&card.to_path(0.1));
+            context.set_paint(tint);
+            context.fill_rect(&glaze);
+        });
+        assert!(
+            draw(&list, region) == expected,
+            "leaving them out changes no pixel"
+        );
+    }
+
+    #[test]
+    fn glyph_runs_under_a_whole_pixel_clip_blend_from_masks_inside_it() {
+        use crate::paint::PaintTarget;
+        let bytes = include_bytes!("../../../packages/headless/fonts/InterVariable.ttf").to_vec();
+        let charmap = swash::FontRef::from_index(&bytes, 0)
+            .expect("font")
+            .charmap();
+        let glyphs: Vec<PaintGlyph> = "Hello"
+            .chars()
+            .enumerate()
+            .map(|(index, c)| PaintGlyph {
+                id: u32::from(charmap.map(c)),
+                x: 4.0 + 11.0 * index as f32,
+                y: 30.0,
+            })
+            .collect();
+        let font = FontData::new(vello::peniko::Blob::new(Arc::new(bytes)), 0);
+        let background = Rect::new(0.0, 0.0, 80.0, 48.0);
+        let clip = Rect::new(12.0, 10.0, 50.0, 40.0);
+        let grey = Color::from_rgb8(240, 240, 240);
+        let list = record(|target| {
+            target.fill(Fill::NonZero, Affine::IDENTITY, grey, &background);
+            target.push_clip(Fill::NonZero, Affine::IDENTITY, &clip);
+            target.draw_glyphs(&font, 20.0, &[], Affine::IDENTITY, Color::BLACK, &glyphs);
+            target.pop_layer();
+        });
+        let region = background;
+        let blits = list.plan_glyph_blits(region, region, &mut GlyphMasks::new());
+        let mut pixels = draw_skipping(&list, region, blits.skip());
+        blits.blend(&mut pixels, region);
+        let plain = render(region, |context| {
+            context.set_paint(grey);
+            context.fill_rect(&background);
+        });
+        let width = region.width() as usize;
+        let (mut inside, mut outside) = (0, 0);
+        for (index, (got, bare)) in pixels.chunks(4).zip(plain.chunks(4)).enumerate() {
+            let (x, y) = ((index % width) as f64, (index / width) as f64);
+            let within = x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1;
+            if got != bare {
+                if within {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+        assert!(inside > 0, "the run shows inside the clip");
+        assert_eq!(outside, 0, "nothing of the run shows outside the clip");
+    }
+
+    /// The ops from the first glass box on, drawn in a region away from a clip that holds the
+    /// box: the clip is not opened there, and its pop must not close anything.
+    #[test]
+    fn a_replay_starting_inside_a_clip_the_region_misses_draws_the_rest() {
+        let op = |op: DisplayItem<'static>, bounds: Rect| {
+            Arc::new(Recorded {
+                op,
+                hash: 0,
+                content: 0,
+                bounds,
+            })
+        };
+        let fill = |rect: Rect, color: Color| DisplayItem::Fill {
+            rule: Fill::NonZero,
+            transform: Affine::IDENTITY,
+            paint: ItemPaint::Solid(color),
+            path: ItemShape::Rect(rect),
+        };
+        let red = Color::from_rgb8(200, 30, 30);
+        let square = Rect::new(40.0, 40.0, 60.0, 60.0);
+        let list = DisplayList {
+            ops: vec![
+                op(
+                    DisplayItem::PushClip {
+                        rule: Fill::NonZero,
+                        transform: Affine::IDENTITY,
+                        path: ItemShape::Path(Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)),
+                        close: 2,
+                    },
+                    Rect::new(-1.0, -1.0, 11.0, 11.0),
+                ),
+                op(
+                    fill(Rect::new(2.0, 2.0, 8.0, 8.0), Color::BLACK),
+                    Rect::new(1.0, 1.0, 9.0, 9.0),
+                ),
+                op(DisplayItem::Pop, Rect::ZERO),
+                op(fill(square, red), square.inflate(1.0, 1.0)),
+            ],
+            first_glass: 1,
+            ..Default::default()
+        };
+        let frame = Rect::new(32.0, 32.0, 64.0, 64.0);
+        let mut context = crate::paint::single_threaded_context(32, 32);
+        let mut resources = Resources::new();
+        assert!(list.replay_around_glass(&mut context, &mut resources, frame, None, false));
+        context.flush();
+        let mut got = vec![0_u8; 32 * 32 * 4];
+        if let Some(pixmap) = vello_cpu::PixmapMut::new(32, 32, &mut got) {
+            context.render(pixmap, &mut resources);
+        }
+        let expected = render(frame, |context| {
+            context.set_paint(red);
+            context.fill_rect(&square);
+        });
+        assert!(got == expected, "the square drawn, nothing else");
+    }
+
+    fn draw_skipping(list: &DisplayList, region: Rect, skip: &[bool]) -> Vec<u8> {
+        let (width, height) = (region.width() as u16, region.height() as u16);
+        let mut context = crate::paint::single_threaded_context(width, height);
+        let mut resources = Resources::new();
+        list.replay_skipping(&mut context, &mut resources, region, None, Some(skip));
+        context.flush();
+        let mut bytes = vec![0_u8; usize::from(width) * usize::from(height) * 4];
+        if let Some(pixmap) = vello_cpu::PixmapMut::new(width, height, &mut bytes) {
+            context.render(pixmap, &mut resources);
+        }
+        bytes
     }
 }

@@ -64,7 +64,10 @@ use vello::{
 };
 use vello_cpu::Pixmap;
 
-use super::{GlassParams, GradientGeometry, PaintGlyph, PaintGradient, PaintTarget};
+use super::{
+    FauxBold, GlassParams, GradientGeometry, PaintGlyph, PaintGradient, PaintTarget,
+    draw_bold_passes,
+};
 use crate::glass::GlassCall;
 use crate::video::VideoFrame;
 
@@ -798,6 +801,21 @@ pub(crate) trait ItemOut {
     /// items come draws a layer past the window.
     fn begin_beyond_root(&mut self, _id: &str, _region: &[Rect]) {}
     fn end_beyond_root(&mut self) {}
+    /// `PaintTarget::draw_bold_glyphs`: a backend painting as items come draws the run itself
+    /// (true); a list records its two passes as `Glyphs` items.
+    #[allow(clippy::too_many_arguments)]
+    fn bold_glyphs(
+        &mut self,
+        _font: &FontData,
+        _font_size: f32,
+        _normalized_coords: &[i16],
+        _transform: Affine,
+        _color: Color,
+        _glyphs: &[PaintGlyph],
+        _bold: &FauxBold,
+    ) -> bool {
+        false
+    }
 }
 
 /// Turns the painter's calls into display items, each kept as the call was made (see the
@@ -1049,6 +1067,38 @@ impl<O: ItemOut> PaintTarget for ItemWriter<O> {
             glyphs: Cow::Borrowed(glyphs),
         });
     }
+
+    fn draw_bold_glyphs(
+        &mut self,
+        font: &FontData,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: Affine,
+        color: Color,
+        glyphs: &[PaintGlyph],
+        bold: &FauxBold,
+    ) {
+        if !self.0.bold_glyphs(
+            font,
+            font_size,
+            normalized_coords,
+            transform,
+            color,
+            glyphs,
+            bold,
+        ) {
+            draw_bold_passes(
+                self,
+                font,
+                font_size,
+                normalized_coords,
+                transform,
+                color,
+                glyphs,
+                bold,
+            );
+        }
+    }
 }
 
 /// Paints each item on `target` as it is made: a backend that keeps its own retained frame
@@ -1089,6 +1139,27 @@ impl<P: PaintTarget> ItemOut for Encoder<'_, P> {
     }
     fn end_beyond_root(&mut self) {
         self.target.end_beyond_root();
+    }
+    fn bold_glyphs(
+        &mut self,
+        font: &FontData,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: Affine,
+        color: Color,
+        glyphs: &[PaintGlyph],
+        bold: &FauxBold,
+    ) -> bool {
+        self.target.draw_bold_glyphs(
+            font,
+            font_size,
+            normalized_coords,
+            transform,
+            color,
+            glyphs,
+            bold,
+        );
+        true
     }
 }
 

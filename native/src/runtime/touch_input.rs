@@ -5,8 +5,35 @@ use super::*;
 /// How far (dp) beside a control a finger still presses it: half of Material's 48 dp target
 /// around a 24 dp icon.
 const TOUCH_REACH: f64 = 12.0;
+/// How long a tap shows its control pressed (ViewConfiguration's pressed state duration): a
+/// tap's press and release come together, and no frame would show the press between them.
+const PRESSED_STATE: Duration = Duration::from_millis(64);
 
 impl App {
+    /// Notes when a finger's press reaches the tree; for its release, the `:active` node to keep
+    /// showing pressed when the press was too short to see.
+    fn track_touch_press(&mut self, event: &WindowEvent) -> Option<String> {
+        let WindowEvent::MouseInput { state, .. } = event else {
+            return None;
+        };
+        if *state == ElementState::Pressed {
+            self.touch_pressed_at = Some(Instant::now());
+            return None;
+        }
+        self.touch_pressed_at
+            .take()
+            .filter(|at| at.elapsed() < PRESSED_STATE)
+            .and_then(|_| self.tree.active_id())
+    }
+
+    /// The tapped node stays `:active` until PRESSED_STATE has passed (`tick_input_deadlines`);
+    /// its click went out already.
+    fn linger_touch_active(&mut self, id: String) {
+        self.tree.linger_active(Some(id));
+        self.active_linger_at = Some(Instant::now() + PRESSED_STATE);
+        self.redraw();
+    }
+
     /// The event to handle, or None when it was a touch, handled here as the pointer.
     pub(super) fn touch_input(
         &mut self,
@@ -42,12 +69,16 @@ impl App {
             }
             let synthesized = crate::touch::translate(touch, scale, |at| {
                 self.tree.place_pointer(at.x / scale, at.y / scale);
-                self.tree.drags_at_pointer()
+                self.tree.drag_axes_at_pointer()
             });
             self.touch_dispatch = true;
             for event in synthesized {
                 self.place_scroll_pointer(&event);
+                let released = self.track_touch_press(&event);
                 self.window_event(event_loop, window_id, event);
+                if let Some(active) = released {
+                    self.linger_touch_active(active);
+                }
             }
             self.touch_dispatch = false;
             return None;

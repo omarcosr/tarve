@@ -1,5 +1,5 @@
 use crate::{
-    paint::{PaintGlyph, PaintTarget},
+    paint::{FauxBold, PaintGlyph, PaintTarget},
     protocol::{Node, NodeKey, NodeKind},
     rich::{
         DiffRow, DiffRowKind, MarkdownBlock, MarkdownBlockKind, RichContent, Span, TaskMarker,
@@ -848,6 +848,9 @@ struct MeasureCache {
     natural: Option<(f32, (f32, f32))>,
 }
 
+/// A paint width's ellipsized layout (`None` when the text fits), with the ellipsis advance.
+type Truncated = (u32, Option<f32>, Option<Layout<TextBrush>>);
+
 pub struct TextEngine {
     measure_cache: HashMap<NodeKey, MeasureCache>,
     fonts: FontContext,
@@ -924,8 +927,13 @@ pub struct TextEngine {
     prealigned: HashSet<NodeKey>,
     /// `style_hash`: each text's style and its hash.
     style_hashes: HashMap<NodeKey, (crate::protocol::NodeStyle, u64)>,
-    /// Ellipsized layout per text node and paint width; `None` when it fits.
-    pub(crate) truncated: HashMap<NodeKey, (u32, Option<Layout<TextBrush>>)>,
+    /// Ellipsized layout per text node and paint width (`None` when it fits), with the
+    /// advance of the ellipsis in the node's style once measured.
+    pub(crate) truncated: HashMap<NodeKey, Truncated>,
+    /// Per text, the index a hit test (`index_at`: End, a click past a line) placed at the end
+    /// of a softly wrapped line, which the next line starts with too: a caret there is drawn
+    /// at the end of the line. Dropped once that text's caret is asked for at another index.
+    upstream_hits: HashMap<NodeKey, usize>,
     /// A copy of a layout equal texts share, broken for measures (`measure`), with the shared
     /// one's address: measuring them never breaks (and so copies) the shared one.
     measure_scratch: Option<(std::sync::Weak<Layout<TextBrush>>, Layout<TextBrush>)>,
@@ -1100,6 +1108,31 @@ pub(super) fn break_aligned<B: parley::Brush>(
     layout.break_all_lines(width);
 }
 
+/// Whether `break_aligned(layout, width, align)` would leave the lines and their positions as they
+/// are: broken so already, or start-aligned left to right with no line wrapped and every line
+/// within `width` (lines that did not wrap stay whole at any width they fit).
+fn breaks_as_is<B: parley::Brush>(
+    layout: &parley::Layout<B>,
+    width: Option<f32>,
+    align: parley::Alignment,
+) -> bool {
+    if layout.alignment() != Some(align) {
+        return false;
+    }
+    if layout.layout_max_advance().to_bits() == width.unwrap_or(f32::MAX).to_bits() {
+        return true;
+    }
+    matches!(align, parley::Alignment::Start | parley::Alignment::Left)
+        && !layout.is_rtl()
+        && width.is_none_or(|width| width >= layout.width())
+        && layout.lines().all(|line| {
+            !matches!(
+                line.break_reason(),
+                parley::BreakReason::Regular | parley::BreakReason::Emergency
+            )
+        })
+}
+
 /// Applies `align` to an already broken `layout`, breaking it again at the width it was last
 /// broken at only when its lines carry another alignment.
 fn realign<B: parley::Brush>(layout: &mut parley::Layout<B>, align: parley::Alignment) {
@@ -1242,6 +1275,42 @@ fn draw_layout<P: PaintTarget>(
     draw_layout_with(target, layout, origin, fallback, scale, false);
 }
 
+/// The transform of a run's glyphs. A run in a face its family lacks slants for italic
+/// (`synthesis`) about its baseline: the slant rides in the transform every target receives,
+/// including the shadow and gradient rasterizer (`shadow::rasterize`).
+fn synthetic_glyph_transform(
+    transform: Affine,
+    synthesis: parley::fontique::Synthesis,
+    baseline: f32,
+) -> Affine {
+    match synthesis.skew() {
+        Some(degrees) => {
+            let baseline = f64::from(baseline);
+            transform
+                * Affine::translate((0.0, baseline))
+                * Affine::skew(-f64::from(degrees).to_radians().tan(), 0.0)
+                * Affine::translate((0.0, -baseline))
+        }
+        None => transform,
+    }
+}
+
+/// How far sideways a faux bold run is drawn a second time: Chrome's (Skia's) faux bold
+/// widens a glyph by 1/24 of its size up to 9px, easing to 1/32 from 36px.
+fn synthetic_bold_offset(font_size: f32) -> f64 {
+    let t = ((font_size - 9.0) / 27.0).clamp(0.0, 1.0);
+    f64::from(font_size * (1.0 / 24.0 + (1.0 / 32.0 - 1.0 / 24.0) * t))
+}
+
+/// Whether `font` draws colour glyphs (emoji): a faux bold second pass would smear them.
+fn is_color_font(font: &parley::FontData) -> bool {
+    swash::FontRef::from_index(font.data.data(), font.index as usize).is_some_and(|font| {
+        [b"COLR", b"CBDT", b"sbix", b"SVG "]
+            .into_iter()
+            .any(|tag| font.table(swash::tag_from_bytes(tag)).is_some())
+    })
+}
+
 /// `solid` paints every run in `fallback`, ignoring per-span brushes; used
 /// for text shadows so rich spans keep one shadow colour.
 fn draw_layout_with<P: PaintTarget>(
@@ -1284,16 +1353,46 @@ fn draw_layout_with<P: PaintTarget>(
                     .iter()
                     .map(|coord| coord.to_bits())
                     .collect();
-                target.draw_glyphs(
-                    run.font(),
-                    run.font_size(),
-                    &coords,
+                let transform = synthetic_glyph_transform(
                     Affine::scale(scale) * Affine::translate(origin),
-                    color,
-                    &glyphs,
+                    run.synthesis(),
+                    glyph_run.baseline(),
                 );
+                let embolden = run.synthesis().embolden() && !is_color_font(run.font());
                 let x0 = origin.0 + f64::from(glyph_run.offset());
                 let x1 = x0 + f64::from(glyph_run.advance());
+                if embolden {
+                    let size = f64::from(run.font_size());
+                    let metrics = run.font_metrics();
+                    let baseline = origin.1 + f64::from(glyph_run.baseline());
+                    target.draw_bold_glyphs(
+                        run.font(),
+                        run.font_size(),
+                        &coords,
+                        transform,
+                        color,
+                        &glyphs,
+                        &FauxBold {
+                            offset: synthetic_bold_offset(run.font_size()),
+                            bounds: Rect::new(
+                                x0 - size,
+                                baseline - f64::from(metrics.ascent.abs()) - size,
+                                x1 + size,
+                                baseline + f64::from(metrics.descent.abs()) + size,
+                            ),
+                            bounds_transform: Affine::scale(scale),
+                        },
+                    );
+                } else {
+                    target.draw_glyphs(
+                        run.font(),
+                        run.font_size(),
+                        &coords,
+                        transform,
+                        color,
+                        &glyphs,
+                    );
+                }
                 if x1 > x0 {
                     let baseline = origin.1 + f64::from(glyph_run.baseline());
                     let thickness = f64::from((run.font_size() * 0.07).clamp(1.0, 2.0));
@@ -1548,6 +1647,7 @@ impl TextEngine {
             nowrap: HashSet::default(),
             clamps: HashMap::default(),
             truncated: HashMap::default(),
+            upstream_hits: HashMap::default(),
             measure_scratch: None,
             drawn: HashMap::default(),
             unwrapped: HashSet::default(),
@@ -1591,6 +1691,9 @@ impl TextEngine {
             && self.signatures.get(&node.key) == Some(&signature)
         {
             return;
+        }
+        if !self.upstream_hits.is_empty() {
+            self.upstream_hits.remove(&node.key);
         }
         if node.kind == "markdown" {
             if self
@@ -1794,7 +1897,7 @@ impl TextEngine {
     #[cfg(test)]
     pub(crate) fn truncated_metrics(&mut self, node: &Node, width: f32) -> Option<(f32, usize)> {
         self.ensure_truncated(node, width);
-        let (_, layout) = self.truncated.get_mut(&node.key)?;
+        let (_, _, layout) = self.truncated.get_mut(&node.key)?;
         let layout = layout.as_mut()?;
         Some((layout.width(), layout.len()))
     }
@@ -1806,15 +1909,15 @@ impl TextEngine {
         }
     }
     /// `text-overflow: ellipsis` and `lineClamp`: the longest prefix that,
-    /// followed by "…", fits the clamp (or the width for a nowrap line).
+    /// followed by "…", fits the clamp (or the width for a nowrap line). The cut is read off
+    /// the glyphs of the line the ellipsis ends, as laid out already, so the ellipsized text is
+    /// shaped once (again only where shaping across the cut widens it past the width).
     fn ensure_truncated(&mut self, node: &Node, width: f32) {
-        if self
-            .truncated
-            .get(&node.key)
-            .is_some_and(|(bits, _)| *bits == width.to_bits())
-        {
+        let cached = self.truncated.get(&node.key);
+        if cached.is_some_and(|(bits, _, _)| *bits == width.to_bits()) {
             return;
         }
+        let known_advance = cached.and_then(|(_, advance, _)| *advance);
         let nowrap = self.nowrap.contains(&node.key);
         let clamp = self.clamps.get(&node.key).copied().unwrap_or(1);
         let wrap = if nowrap { None } else { Some(width) };
@@ -1826,49 +1929,81 @@ impl TextEngine {
         };
         layout.break_all_lines(wrap);
         let too_wide = layout.width() > width + 0.5 && (nowrap || layout.len() == 1);
-        let needs = layout.len() > clamp || too_wide;
-        let end = if layout.len() > clamp {
-            layout
-                .get(clamp - 1)
-                .map(|line| line.text_range().end)
-                .unwrap_or(0)
-        } else {
-            node.text.len()
-        };
-        let mut result = None;
-        if needs {
-            let text = node.display_text();
-            let mut end = end.min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let bounds: Vec<usize> = (0..=end).filter(|i| text.is_char_boundary(*i)).collect();
-            let (mut lo, mut hi) = (0usize, bounds.len().saturating_sub(1));
-            let mut best = None;
-            while lo <= hi {
-                let mid = (lo + hi) / 2;
-                let cut = bounds[mid];
-                let candidate = format!("{}…", text[..cut].trim_end());
-                let mut built =
-                    self.build_text_layout(node, &candidate, text[..cut].trim_end().len());
-                built.break_all_lines(wrap);
-                let fits = built.len() <= clamp && (!nowrap || built.width() <= width + 0.5);
-                if fits {
-                    best = Some(built);
-                    lo = mid + 1;
-                } else if mid == 0 {
-                    break;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            result = Some(best.unwrap_or_else(|| {
-                let mut built = self.build_text_layout(node, "…", 0);
-                built.break_all_lines(wrap);
-                built
-            }));
+        if layout.len() <= clamp && !too_wide {
+            self.truncated
+                .insert(node.key, (width.to_bits(), known_advance, None));
+            return;
         }
-        self.truncated.insert(node.key, (width.to_bits(), result));
+        let text = node.display_text();
+        // The ellipsis ends the last line kept, or a nowrap text's first line too wide.
+        let kept = layout.len().min(clamp);
+        let last = (0..kept)
+            .find(|&index| {
+                nowrap
+                    && layout.get(index).is_some_and(|line| {
+                        line.metrics().advance - line.metrics().hanging_advance > width + 0.5
+                    })
+            })
+            .unwrap_or_else(|| kept.saturating_sub(1));
+        // Each cluster end of that line, with the advance of its text before it (trailing
+        // whitespace trimmed, as the ellipsized text trims it).
+        let mut cuts: Vec<(usize, f32)> = Vec::new();
+        if let Some(line) = layout.get(last) {
+            let mut clusters: Vec<(Range<usize>, f32)> = line
+                .runs()
+                .flat_map(|run| run.clusters())
+                .map(|cluster| (cluster.text_range(), cluster.advance()))
+                .collect();
+            clusters.sort_unstable_by_key(|(range, _)| range.start);
+            cuts.push((line.text_range().start, 0.0));
+            let (mut advance, mut trimmed) = (0.0_f32, 0.0_f32);
+            for (range, cluster_advance) in clusters {
+                advance += cluster_advance;
+                if !text[range.clone()].chars().all(char::is_whitespace) {
+                    trimmed = advance;
+                }
+                cuts.push((range.end, trimmed));
+            }
+        }
+        let mut ellipsis = None;
+        let ellipsis_advance = match known_advance {
+            Some(advance) => advance,
+            None => {
+                let mut built = self.build_text_layout(node, "…", 0);
+                built.break_all_lines(None);
+                let advance = built.full_width();
+                ellipsis = Some(built);
+                advance
+            }
+        };
+        let limit = if nowrap { width + 0.5 } else { width };
+        let mut index = cuts
+            .iter()
+            .rposition(|(_, advance)| advance + ellipsis_advance <= limit)
+            .unwrap_or(0);
+        let mut result = None;
+        while let Some(&(cut, _)) = cuts.get(index) {
+            let prefix = text[..cut].trim_end();
+            let mut built = self.build_text_layout(node, &format!("{prefix}…"), prefix.len());
+            built.break_all_lines(wrap);
+            if built.len() <= clamp && (!nowrap || built.width() <= width + 0.5) {
+                result = Some(built);
+                break;
+            }
+            if index == 0 {
+                break;
+            }
+            index -= 1;
+        }
+        let result = result.unwrap_or_else(|| {
+            let mut built = ellipsis.unwrap_or_else(|| self.build_text_layout(node, "…", 0));
+            built.break_all_lines(wrap);
+            built
+        });
+        self.truncated.insert(
+            node.key,
+            (width.to_bits(), Some(ellipsis_advance), Some(result)),
+        );
     }
     /// One layout per source line. A line whose text, spans and wrapping are those of a line
     /// of the previous content (same style) keeps that line's layout: a document that grows
@@ -2486,7 +2621,7 @@ impl TextEngine {
             && self
                 .truncated
                 .get(&node.key)
-                .is_some_and(|(_, layout)| layout.is_some());
+                .is_some_and(|(_, _, layout)| layout.is_some());
         let wrap = if matches!(
             node.kind.as_str(),
             "text" | "markdown" | "textarea" | "input"
@@ -2519,7 +2654,7 @@ impl TextEngine {
             let layout = if truncated {
                 self.truncated
                     .get_mut(&node.key)
-                    .and_then(|(_, layout)| layout.as_mut())
+                    .and_then(|(_, _, layout)| layout.as_mut())
             } else {
                 self.layouts.get_mut(&node.key).map(Arc::make_mut)
             };
@@ -2527,9 +2662,10 @@ impl TextEngine {
                 return;
             };
             // An `Input` aligns in its content box, not at its own width: always break it there.
-            let fits = unwrapped
+            let fits = (unwrapped
                 && node.kind != "input"
-                && wrap.is_none_or(|width| width >= layout.width());
+                && wrap.is_none_or(|width| width >= layout.width()))
+                || breaks_as_is(layout, wrap, align);
             if !fits {
                 break_aligned(layout, wrap, align);
             }
@@ -2551,7 +2687,7 @@ impl TextEngine {
             match self
                 .truncated
                 .get(&node.key)
-                .and_then(|(_, layout)| layout.as_ref())
+                .and_then(|(_, _, layout)| layout.as_ref())
             {
                 Some(layout) => layout,
                 None => return,
@@ -3207,23 +3343,35 @@ impl TextEngine {
         if self.chunked.contains_key(&id) {
             return self.chunk_caret_rect(id, index, width);
         }
-        let align = self
-            .alignments
-            .get(&id)
-            .copied()
-            .unwrap_or(parley::Alignment::Start);
-        let width = self.wrap_width(id, width);
-        self.drawn.remove(&id);
-        self.unwrapped.remove(&id);
-        self.prealigned.remove(&id);
-        let layout = self.layouts.get_mut(&id).map(Arc::make_mut)?;
-        break_aligned(layout, width.map(|width| width.max(0.0)), align);
-        let mut rect =
-            Cursor::from_byte_index(layout, index, Affinity::Downstream).geometry(layout, 1.0);
+        let affinity = match self.upstream_hits.get(&id) {
+            Some(&hit) if hit == index => Affinity::Upstream,
+            Some(_) => {
+                self.upstream_hits.remove(&id);
+                Affinity::Downstream
+            }
+            None => Affinity::Downstream,
+        };
+        let layout = self.broken_layout(id, width)?;
+        let mut rect = Cursor::from_byte_index(layout, index, affinity).geometry(layout, 1.0);
         let dy = shifted_y(layout, rect.y0) - rect.y0;
         rect.y0 += dy;
         rect.y1 += dy;
         Some(rect)
+    }
+    /// The caret box at `index` for a lookup (assistive tools) that must not move where the
+    /// field's own caret is drawn.
+    pub fn position_rect(
+        &mut self,
+        id: NodeKey,
+        index: usize,
+        width: Option<f32>,
+    ) -> Option<parley::BoundingBox> {
+        let hit = self.upstream_hits.remove(&id);
+        let rect = self.caret_rect(id, index, width);
+        if let Some(hit) = hit {
+            self.upstream_hits.insert(id, hit);
+        }
+        rect
     }
     pub fn range_rects(
         &mut self,
@@ -3284,19 +3432,9 @@ impl TextEngine {
             }
             return result;
         }
-        let align = self
-            .alignments
-            .get(&id)
-            .copied()
-            .unwrap_or(parley::Alignment::Start);
-        let width = self.wrap_width(id, width);
-        self.drawn.remove(&id);
-        self.unwrapped.remove(&id);
-        self.prealigned.remove(&id);
-        let Some(layout) = self.layouts.get_mut(&id).map(Arc::make_mut) else {
+        let Some(layout) = self.broken_layout(id, width) else {
             return vec![];
         };
-        break_aligned(layout, width.map(|width| width.max(0.0)), align);
         let anchor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
         let focus = Cursor::from_byte_index(layout, end, Affinity::Upstream);
         Selection::new(anchor, focus)
@@ -3328,18 +3466,38 @@ impl TextEngine {
             let local = Cursor::from_point(&line.layout, x + scroll, (y - line.y).max(0.0)).index();
             return Some((line.range.start + local).min(line.content_end));
         }
+        let layout = self.broken_layout(id, width)?;
+        let cursor = Cursor::from_point(layout, x, y);
+        // Only a soft wrap gives one index two caret places; past a hard break the caret
+        // belongs where typing inserts, on the next line.
+        let soft_end = cursor.affinity() == Affinity::Upstream
+            && cursor
+                .upstream_cluster(layout)
+                .is_some_and(|cluster| cluster.is_soft_line_break());
+        if soft_end {
+            self.upstream_hits.insert(id, cursor.index());
+        } else if !self.upstream_hits.is_empty() {
+            self.upstream_hits.remove(&id);
+        }
+        Some(cursor.index())
+    }
+    /// The layout of `id` broken at `width` (unless it never wraps) with its alignment. One
+    /// already broken into those lines at those positions is used as it is: breaking it again
+    /// would cost as much and copy a layout shared with an equal text.
+    fn broken_layout(&mut self, id: NodeKey, width: Option<f32>) -> Option<&Layout<TextBrush>> {
         let align = self
             .alignments
             .get(&id)
             .copied()
             .unwrap_or(parley::Alignment::Start);
-        let width = self.wrap_width(id, width);
-        self.drawn.remove(&id);
-        self.unwrapped.remove(&id);
-        self.prealigned.remove(&id);
-        let layout = self.layouts.get_mut(&id).map(Arc::make_mut)?;
-        break_aligned(layout, width.map(|width| width.max(0.0)), align);
-        Some(Cursor::from_point(layout, x, y).index())
+        let width = self.wrap_width(id, width).map(|width| width.max(0.0));
+        if !breaks_as_is(self.layouts.get(&id)?, width, align) {
+            self.drawn.remove(&id);
+            self.unwrapped.remove(&id);
+            self.prealigned.remove(&id);
+            break_aligned(Arc::make_mut(self.layouts.get_mut(&id)?), width, align);
+        }
+        self.layouts.get(&id).map(|layout| &**layout)
     }
 
     pub(crate) fn accessibility_lines(
@@ -3475,5 +3633,7 @@ fn diff_gutter_width(node: &Node, max_line_number: u32) -> f32 {
     (digits * node.font_size(13.0) * 0.56 + 14.0).max(32.0)
 }
 
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod rich_measure_tests;

@@ -370,8 +370,15 @@ fn a_set_with_style_and_text_is_one_record() {
     };
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].text.as_deref(), Some("x"));
+    let style: Map<String, Value> = nodes[0]
+        .style
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(name, value)| (name.to_owned(), value.clone()))
+        .collect();
     assert_eq!(
-        Value::Object(nodes[0].style.clone().unwrap()),
+        Value::Object(style),
         json!({ "background": "#ff0000", "opacity": 0.25 })
     );
 }

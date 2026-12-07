@@ -146,7 +146,7 @@ fn a_finger_moves_the_window_from_a_drag_region_but_scrolls_a_list_inside_it() {
     tree.compute(300.0, 200.0).unwrap();
     let drags = |tree: &mut Tree, x, y| {
         tree.place_pointer(x, y);
-        tree.drags_at_pointer()
+        tree.drag_axes_at_pointer() == (true, true)
     };
     assert!(
         drags(&mut tree, 150.0, 140.0),
@@ -793,6 +793,92 @@ pub(super) fn a_wheel_notch_eases_to_its_offset_and_notches_that_follow_extend_t
         tree.advance_motion(3000.0 + frame as f64 * 1000.0 / 60.0);
     }
     assert_eq!(offset(&tree), 1900.0);
+}
+
+#[test]
+pub(super) fn a_small_notch_mid_trip_never_slows_the_scroll_and_settles_sooner() {
+    let notched = || {
+        let root: Node = serde_json::from_value(json!({
+            "id":"root","kind":"window","children":[
+                {"id":"scroll","kind":"scroll","style":{"width":200,"height":100},"children":[
+                    {"id":"content","kind":"view","style":{"width":200,"height":2000,"shrink":0},"children":[]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let mut tree = Tree::new(root);
+        tree.compute(240.0, 120.0).unwrap();
+        tree.pointer_move(20.0, 20.0);
+        tree.advance_motion(1000.0);
+        tree.wheel_notch(0.0, 100.0);
+        tree
+    };
+    let frame = |n: u32| 1000.0 + f64::from(n) * 1000.0 / 60.0;
+    let offset = |tree: &Tree| tree.entries["scroll"].scroll;
+    let mut alone = notched();
+    let mut extended = notched();
+    for n in 1..=2 {
+        alone.advance_motion(frame(n));
+        extended.advance_motion(frame(n));
+    }
+    let at = offset(&extended);
+    extended.wheel_notch(0.0, 5.0);
+    alone.advance_motion(frame(3));
+    extended.advance_motion(frame(3));
+    assert!(
+        offset(&extended) - at >= offset(&alone) - at,
+        "a notch the same way never brakes: {} < {}",
+        offset(&extended) - at,
+        offset(&alone) - at
+    );
+    // Frame 10 is 8 frames (133 ms) after the second notch, short of a fresh notch's 140 ms.
+    for n in 4..=10 {
+        extended.advance_motion(frame(n));
+    }
+    assert_eq!(offset(&extended), 105.0);
+    assert!(extended.next_motion_tick_ms().is_none());
+}
+
+#[test]
+pub(super) fn a_smooth_scroll_to_sent_back_mid_trip_turns_around_instead_of_restarting() {
+    let root: Node = serde_json::from_value(json!({
+        "id":"root","kind":"window","children":[
+            {"id":"scroll","kind":"scroll","style":{"width":200,"height":100},"children":[
+                {"id":"content","kind":"view","style":{"width":200,"height":2000,"shrink":0},"children":[]}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let mut tree = Tree::new(root);
+    tree.compute(240.0, 120.0).unwrap();
+    let offset = |tree: &Tree| tree.entries["scroll"].scroll;
+    tree.advance_motion(0.0);
+    tree.request_scroll_to("scroll", None, Some(1000.0), true)
+        .unwrap();
+    tree.compute(240.0, 120.0).unwrap();
+    tree.advance_motion(199.0);
+    let before = offset(&tree);
+    tree.advance_motion(200.0);
+    let at = offset(&tree);
+    let pace = at - before;
+    assert!(pace > 1.0, "scrolling down: {pace}");
+
+    tree.request_scroll_to("scroll", None, Some(0.0), true)
+        .unwrap();
+    tree.compute(240.0, 120.0).unwrap();
+    assert_eq!(offset(&tree), at, "no jump on the new request");
+    tree.advance_motion(201.0);
+    let step = offset(&tree) - at;
+    assert!(
+        step > pace * 0.75,
+        "goes on at its pace before turning back: {step} vs {pace}"
+    );
+    for now in (210..=1500).step_by(10) {
+        tree.advance_motion(f64::from(now));
+        assert!(offset(&tree) <= 1000.0, "never past where it was headed");
+    }
+    assert_eq!(offset(&tree), 0.0);
+    assert!(tree.next_motion_tick_ms().is_none());
 }
 
 /// A text area under an overlay that covers the window; `overlay` adds to the overlay

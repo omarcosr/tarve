@@ -126,7 +126,7 @@ fn assert_retained_matches_fresh(
     assert_eq!(retained.len(), fresh.len());
     assert_eq!(
         damage(&retained, &fresh),
-        None,
+        Vec::new(),
         "retained paint differs from a fresh one"
     );
     retained
@@ -164,7 +164,7 @@ fn simple_paint_records_what_the_full_paint_records() {
     assert_eq!(full.len(), simple.len());
     assert_eq!(
         damage(&full, &simple),
-        None,
+        Vec::new(),
         "the simple paint differs from the full one"
     );
     let mut cells = crate::tree::Tree::new(document(300, 7));
@@ -172,7 +172,7 @@ fn simple_paint_records_what_the_full_paint_records() {
     let full = paint(&mut cells, false);
     let simple = paint(&mut cells, true);
     assert_eq!(full.len(), simple.len());
-    assert_eq!(damage(&full, &simple), None);
+    assert_eq!(damage(&full, &simple), Vec::new());
 }
 
 #[test]

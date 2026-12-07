@@ -30,13 +30,14 @@ impl Tree {
         self.pointer_hovers = false;
     }
 
-    /// Whether a finger moving from the pointer drags what is under it (a slider, a splitter,
-    /// a `draggable`, a desktop window's TitleBar) instead of scrolling.
+    /// The axes, (horizontal, vertical), along which a finger moving from the pointer drags
+    /// what is under it (a slider or a splitter along its orientation; a `draggable` or a
+    /// desktop window's TitleBar every way); a swipe along neither scrolls.
     #[cfg_attr(
         not(any(target_os = "android", target_os = "windows")),
         allow(dead_code)
     )]
-    pub(crate) fn drags_at_pointer(&self) -> bool {
+    pub(crate) fn drag_axes_at_pointer(&self) -> (bool, bool) {
         let mut id = self.hit_root(false);
         // The TitleBar itself, as the press that moves the window (`App::titlebar_pressed`): a
         // control inside it (a strip of tabs) still scrolls, and so does a list in its open
@@ -48,18 +49,29 @@ impl Tree {
                     .is_some_and(|entry| entry.node.drag_region)
             })
         {
-            return !self.scrolls_inside(region);
+            let drags = !self.scrolls_inside(region);
+            return (drags, drags);
         }
         while let Some(current) = id {
             let Some(entry) = self.entries.get(&current) else {
-                return false;
+                return (false, false);
             };
-            if matches!(entry.node.kind.as_str(), "slider" | "splitter") || entry.node.draggable {
-                return true;
+            if matches!(entry.node.kind.as_str(), "slider" | "splitter") {
+                let vertical = entry
+                    .node
+                    .extra()
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.orientation == "vertical");
+                return (!vertical, vertical);
+            }
+            // A `draggable` names no axis: it goes any way (a card to another column).
+            if entry.node.draggable {
+                return (true, true);
             }
             id = self.entries.parent_id(entry);
         }
-        false
+        (false, false)
     }
 
     /// A scroll area under the pointer, inside `region`, with room to scroll.
@@ -166,11 +178,11 @@ impl Tree {
             } else {
                 1.0
             };
-            let base = self
-                .scroll_animations
-                .get(&id)
+            let running = self.scroll_animations.get(&id);
+            let base = running
                 .filter(|animation| animation.wheel)
                 .map_or(entry.scroll, |animation| animation.to);
+            let velocity = running.map_or(0.0, |animation| animation.at(self.motion_time_ms).1);
             let to = (base + delta_y * speed).clamp(0.0, entry.scroll_max.max(0.0));
             let from = entry.scroll;
             self.scroll_animations.clear();
@@ -181,8 +193,9 @@ impl Tree {
                         from,
                         to,
                         start_ms: f64::NAN,
-                        duration_ms: WHEEL_EASE_MS,
+                        duration_ms: wheel_ease_ms(to - from, velocity),
                         wheel: true,
+                        carry: 0.0,
                     },
                 );
                 self.dirty.paint = true;
@@ -296,6 +309,61 @@ mod tests {
     fn node(id: &str, kind: &str, style: Value, children: Vec<Node>) -> Node {
         serde_json::from_value(json!({"id":id,"kind":kind,"style":style,"children":children}))
             .unwrap()
+    }
+
+    #[test]
+    fn a_finger_drags_a_slider_along_it_and_a_card_any_way() {
+        let card = |id: &str| {
+            let mut card = node(
+                id,
+                "pressable",
+                json!({"width":60,"height":40,"shrink":0}),
+                vec![],
+            );
+            card.draggable = true;
+            card
+        };
+        // A kanban board: cards stacked in columns move sideways to another column.
+        let todo = node(
+            "todo",
+            "column",
+            json!({"width":80,"height":100,"shrink":0}),
+            vec![card("a"), card("b")],
+        );
+        let done = node(
+            "done",
+            "column",
+            json!({"width":80,"height":100,"shrink":0}),
+            vec![card("c")],
+        );
+        let board = node(
+            "board",
+            "row",
+            json!({"width":200,"height":100,"shrink":0}),
+            vec![todo, done],
+        );
+        let mut slider = node(
+            "volume",
+            "slider",
+            json!({"width":200,"height":20,"shrink":0}),
+            vec![],
+        );
+        slider.extra_mut().control =
+            Some(serde_json::from_value(json!({"role":"slider","value":5})).unwrap());
+        let mut tree = Tree::new(node("root", "window", json!({}), vec![board, slider]));
+        tree.compute(240.0, 200.0).unwrap();
+        tree.place_pointer(20.0, 20.0);
+        assert_eq!(
+            tree.drag_axes_at_pointer(),
+            (true, true),
+            "a card in a column drags sideways to the next column"
+        );
+        tree.place_pointer(20.0, 110.0);
+        assert_eq!(
+            tree.drag_axes_at_pointer(),
+            (true, false),
+            "a horizontal slider: a vertical swipe scrolls"
+        );
     }
 
     #[test]
