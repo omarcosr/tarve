@@ -120,6 +120,48 @@ fn a_hover_a_scroll_moves_transitions_from_where_it_was() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_finger_moves_the_window_from_a_drag_region_but_scrolls_a_list_inside_it() {
+    let rows = (0..6)
+        .map(|i| {
+            node(
+                &format!("row{i}"),
+                "view",
+                json!({"height":40,"shrink":0}),
+                vec![],
+            )
+        })
+        .collect();
+    let list = node("list", "scroll", json!({"height":80}), rows);
+    let tab = node("tab", "button", json!({"width":40,"height":20}), vec![]);
+    let mut body = node(
+        "body",
+        "column",
+        json!({"width":200,"height":150}),
+        vec![tab, list],
+    );
+    body.drag_region = true;
+    let mut tree = Tree::new(root(vec![body]));
+    tree.compute(300.0, 200.0).unwrap();
+    let drags = |tree: &mut Tree, x, y| {
+        tree.place_pointer(x, y);
+        tree.drags_at_pointer()
+    };
+    assert!(
+        drags(&mut tree, 150.0, 140.0),
+        "the open area moves the window"
+    );
+    assert!(
+        !drags(&mut tree, 10.0, 10.0),
+        "a control inside it does not"
+    );
+    assert!(
+        !drags(&mut tree, 20.0, 60.0),
+        "nor does a list that scrolls"
+    );
+}
+
 pub(super) fn drag_fixture(disabled_b: bool) -> Tree {
     let card: Node = serde_json::from_value(json!({
         "id": "card", "kind": "pressable", "draggable": true, "children": [],

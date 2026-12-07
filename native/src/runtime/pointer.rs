@@ -1,5 +1,5 @@
 //! Pointer input the tree does not see as is: DOM-style `pointer` events, and two-finger
-//! pinches from a trackpad (macOS) or a touch screen (android::touch).
+//! pinches from a trackpad (macOS) or a touch screen (`crate::touch`).
 use super::*;
 
 impl App {

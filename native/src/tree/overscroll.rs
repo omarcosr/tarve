@@ -115,14 +115,20 @@ impl Tree {
     }
 
     /// Marks the scroll events that follow as a fling's (true) or the finger's (false).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) fn set_momentum(&mut self, momentum: bool) {
         self.overscroll.momentum = momentum;
     }
 
     /// Whether a fling ran into an end since the last call: the caller stops it, and the
     /// overscroll it left springs back at once.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) fn take_momentum_hit_end(&mut self) -> bool {
         let hit = std::mem::take(&mut self.overscroll.hit_end);
         if hit {

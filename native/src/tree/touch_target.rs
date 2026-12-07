@@ -26,7 +26,10 @@ impl Tree {
     /// Where a finger at (x, y) presses: there, or when nothing there takes a press, the
     /// nearest point within `reach` (logical px) that falls on an interactive node. A control
     /// smaller than a fingertip then answers as a 48 dp target does on Android.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) fn touch_target(&mut self, x: f64, y: f64, reach: f64) -> (f64, f64) {
         let saved = self.mouse;
         self.mouse = (x, y);

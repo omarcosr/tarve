@@ -2358,8 +2358,12 @@ impl D3d11Graphics {
             reason = "TARVE_TRACE_GPU timing trace to stderr"
         )]
         if std::env::var_os("TARVE_TRACE_GPU").is_some() {
+            let redrawn = damage.as_ref().map_or(1.0, |rects| {
+                rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<f32>()
+                    / (self.width as f32 * self.height as f32)
+            });
             eprintln!(
-                "gpu bounds={:.2} damage={:.2} draw+copy={:.2} commands={} partial={partial}",
+                "gpu bounds={:.2} damage={:.2} draw+copy={:.2} commands={} partial={partial} redrawn={redrawn:.4}",
                 trace_bounds.as_secs_f64() * 1e3,
                 (trace_damage - trace_bounds).as_secs_f64() * 1e3,
                 (trace_started.elapsed() - trace_damage).as_secs_f64() * 1e3,
@@ -2379,8 +2383,9 @@ impl D3d11Graphics {
     /// redraws its rectangle from scratch. `None`: redraw everything.
     fn damage_rects(&mut self, bounds: &[[f32; 4]], bg: [f32; 4]) -> Option<Vec<[f32; 4]>> {
         let (width, height) = (self.width, self.height);
-        let columns = width.div_ceil(DAMAGE_TILE) as usize;
-        let tiles = columns * height.div_ceil(DAMAGE_TILE) as usize;
+        let edge = damage_tile();
+        let columns = width.div_ceil(edge) as usize;
+        let tiles = columns * height.div_ceil(edge) as usize;
         // Most of the frame painted anew (an animation of everything): the damage would cover
         // it anyway, so hashing every command's vertices (~4 ms for 12,000) buys nothing.
         if self.reused_commands * 2 < self.commands.len() && !gpu_damage_check() {
@@ -2397,15 +2402,15 @@ impl D3d11Graphics {
         let tile_hashes = self.tile_hashes_of(bounds, &command_hashes, bg, columns);
         // TARVE_GPU_DAMAGE_CHECK=1 also checks the one-pass tile hashes against a pass per tile.
         if gpu_damage_check() {
-            for y in (0..height).step_by(DAMAGE_TILE as usize) {
-                for x in (0..width).step_by(DAMAGE_TILE as usize) {
+            for y in (0..height).step_by(edge as usize) {
+                for x in (0..width).step_by(edge as usize) {
                     let area = [
                         x as f32,
                         y as f32,
-                        (x + DAMAGE_TILE).min(width) as f32,
-                        (y + DAMAGE_TILE).min(height) as f32,
+                        (x + edge).min(width) as f32,
+                        (y + edge).min(height) as f32,
                     ];
-                    let slot = (y / DAMAGE_TILE) as usize * columns + (x / DAMAGE_TILE) as usize;
+                    let slot = (y / edge) as usize * columns + (x / edge) as usize;
                     assert_eq!(
                         tile_hashes[slot],
                         self.tile_hash(area, bounds, &command_hashes, bg),
@@ -2415,15 +2420,15 @@ impl D3d11Graphics {
             }
         }
         let mut rects = Vec::new();
-        for y in (0..height).step_by(DAMAGE_TILE as usize) {
-            for x in (0..width).step_by(DAMAGE_TILE as usize) {
+        for y in (0..height).step_by(edge as usize) {
+            for x in (0..width).step_by(edge as usize) {
                 let area = [
                     x as f32,
                     y as f32,
-                    (x + DAMAGE_TILE).min(width) as f32,
-                    (y + DAMAGE_TILE).min(height) as f32,
+                    (x + edge).min(width) as f32,
+                    (y + edge).min(height) as f32,
                 ];
-                let slot = (y / DAMAGE_TILE) as usize * columns + (x / DAMAGE_TILE) as usize;
+                let slot = (y / edge) as usize * columns + (x / edge) as usize;
                 let hash = tile_hashes[slot];
                 if hashes[slot] != hash {
                     hashes[slot] = hash;
@@ -2669,13 +2674,14 @@ impl D3d11Graphics {
         columns: usize,
     ) -> Vec<u64> {
         let (width, height) = (self.width, self.height);
-        let rows = height.div_ceil(DAMAGE_TILE) as usize;
+        let edge = damage_tile();
+        let rows = height.div_ceil(edge) as usize;
         let mut start = 0_u64;
         for channel in background {
             start = mix_hash(start, u64::from(channel.to_bits()));
         }
         let mut hashes = vec![start; columns * rows];
-        let tile = DAMAGE_TILE as f32;
+        let tile = edge as f32;
         let mut clip_depth = 0_u64;
         for (index, command) in self.commands.iter().enumerate() {
             let b = bounds[index];
@@ -2693,7 +2699,7 @@ impl D3d11Graphics {
                 for row in row0..=row1 {
                     let (y0, y1) = (
                         row as f32 * tile,
-                        ((row as u32 + 1) * DAMAGE_TILE).min(height) as f32,
+                        ((row as u32 + 1) * edge).min(height) as f32,
                     );
                     if !(b[1] < y1 && b[3] > y0) {
                         continue;
@@ -2701,7 +2707,7 @@ impl D3d11Graphics {
                     for column in column0..=column1.min(columns - 1) {
                         let (x0, x1) = (
                             column as f32 * tile,
-                            ((column as u32 + 1) * DAMAGE_TILE).min(width) as f32,
+                            ((column as u32 + 1) * edge).min(width) as f32,
                         );
                         if b[0] < x1 && b[2] > x0 {
                             let slot = row * columns + column;
@@ -6684,8 +6690,17 @@ mod shader_tests {
 const HALF_RES_BLUR_SIGMA: f32 = 3.0;
 
 /// Edge of the square tiles whose command hashes decide what the single-sample
-/// path redraws.
-const DAMAGE_TILE: u32 = 128;
+/// path redraws; TARVE_GPU_DAMAGE_TILE overrides it (for A/B measurements).
+fn damage_tile() -> u32 {
+    static EDGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *EDGE.get_or_init(|| {
+        std::env::var("TARVE_GPU_DAMAGE_TILE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|edge| *edge > 0)
+            .unwrap_or(128)
+    })
+}
 
 /// The retained single-sample frame.
 #[derive(Clone)]

@@ -1,4 +1,4 @@
-//! Touch as a mouse, with Android's gestures: a tap clicks; a finger that moves past the touch
+//! Touch as a mouse (Android, and a Windows touch screen or pen), with Android's gestures: a tap clicks; a finger that moves past the touch
 //! slop scrolls along the axis it started on (or drags a slider, a splitter or a `draggable`
 //! under it); a finger held still for a long press presses and drags (text selection); a swipe
 //! keeps scrolling after the finger lifts with Android's fling curve.
@@ -122,14 +122,16 @@ fn other_finger(g: &mut Gesture, touch: &Touch) -> Vec<WindowEvent> {
     }
 }
 
-/// A fling: the platform's OverScroller (`android::fling`), or AOSP's curve without a JVM.
+/// A fling: Android's OverScroller (`android::fling`), or AOSP's curve without a JVM (and
+/// on Windows).
 struct Fling {
     device: DeviceId,
     curve: Curve,
 }
 
 enum Curve {
-    Platform(super::fling::PlatformFling),
+    #[cfg(target_os = "android")]
+    Platform(crate::android::fling::PlatformFling),
     Spline(Spline),
 }
 
@@ -191,6 +193,7 @@ pub(crate) fn fling_step() -> Vec<WindowEvent> {
         return vec![];
     };
     let ((dx, dy), ended) = match &mut f.curve {
+        #[cfg(target_os = "android")]
         Curve::Platform(platform) => platform.step(),
         Curve::Spline(spline) => spline.step(),
     };
@@ -436,13 +439,17 @@ pub(crate) fn translate(
                         return vec![rest, scroll(device, 0.0, 0.0, TouchPhase::Ended), leave];
                     }
                     // A fling continues the finger's direction, as its moves did.
-                    let capped = speed.min(FLING_MAX) / speed;
-                    let velocity = (vx * capped, vy * capped);
                     let direction = (vx / vx.hypot(vy), vy / vx.hypot(vy));
-                    let curve = super::fling::PlatformFling::start(velocity).map_or_else(
-                        || Curve::Spline(Spline::new(speed.min(FLING_MAX), direction, scale)),
-                        Curve::Platform,
-                    );
+                    let spline =
+                        || Curve::Spline(Spline::new(speed.min(FLING_MAX), direction, scale));
+                    #[cfg(target_os = "android")]
+                    let curve = {
+                        let capped = speed.min(FLING_MAX) / speed;
+                        crate::android::fling::PlatformFling::start((vx * capped, vy * capped))
+                            .map_or_else(spline, Curve::Platform)
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let curve = spline();
                     *FLING.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(Fling { device, curve });
                     vec![rest]

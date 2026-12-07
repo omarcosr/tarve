@@ -158,6 +158,8 @@ use os_window::{
 use viewport::{layout_viewport, request_frame, set_ime_allowed};
 #[cfg(target_os = "android")]
 mod android_input;
+#[cfg(any(target_os = "android", target_os = "windows"))]
+mod touch_input;
 pub(crate) use graphics_startup::{
     graphics_fault_action, graphics_recoveries_after_stability, graphics_recovery_circuit_action,
     graphics_recovery_delay, graphics_recovery_failure_action,
@@ -1304,6 +1306,9 @@ impl App {
             frame_deferred: false,
             long_press_at: None,
             pointer_held: false,
+            touch_dispatch: false,
+            #[cfg(any(target_os = "android", target_os = "windows"))]
+            touch_window_drag: None,
             memory_dirty: std::cell::Cell::new(false),
             trim_at: std::cell::Cell::new(None),
             startup_trim_pending: std::cell::Cell::new(true),
@@ -1514,6 +1519,17 @@ struct App {
     long_press_at: Option<Instant>,
     /// The OS's left-button press is down: its release has not reached the window.
     pointer_held: bool,
+    /// The pointer events being handled stand for a finger or pen (`touch_input`): the OS
+    /// cursor is not where they are.
+    touch_dispatch: bool,
+    /// A finger moving the window by its TitleBar (`begin_touch_window_drag`): where the window
+    /// and the finger started, and whether it waits for the next touch (see there).
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    touch_window_drag: Option<(
+        winit::dpi::PhysicalPosition<i32>,
+        winit::dpi::PhysicalPosition<f64>,
+        bool,
+    )>,
     motion_epoch: Instant,
     motion_test_clock: bool,
     graphics_recovery_episodes: usize,
@@ -3334,6 +3350,9 @@ impl App {
         }
     }
     fn sync_pointer_from_os(&mut self) -> Vec<serde_json::Value> {
+        if self.touch_dispatch {
+            return vec![];
+        }
         let Some(window) = &self.window else {
             return vec![];
         };
@@ -3358,7 +3377,10 @@ impl App {
         let Some(window) = &self.window else {
             return;
         };
-        if let Some(direction) = self.resize_direction() {
+        // winit's move and resize loops follow the mouse, which a finger does not move.
+        if !self.touch_dispatch
+            && let Some(direction) = self.resize_direction()
+        {
             let _ = window.drag_resize_window(direction);
             return;
         }
@@ -3382,7 +3404,13 @@ impl App {
             self.last_titlebar_click = None;
         } else {
             self.last_titlebar_click = Some((now, position));
-            let _ = window.drag_window();
+            if !self.touch_dispatch {
+                let _ = window.drag_window();
+            }
+            #[cfg(any(target_os = "android", target_os = "windows"))]
+            if self.touch_dispatch {
+                self.begin_touch_window_drag();
+            }
         }
     }
     fn handle_window_actions(
@@ -4544,6 +4572,11 @@ impl ApplicationHandler<Command> for App {
         let Some(event) = self.android_input(event_loop, id, event) else {
             return;
         };
+        // winit takes touch and pen pointer messages itself, so Windows sends no mouse for them.
+        #[cfg(target_os = "windows")]
+        let Some(event) = self.touch_input(event_loop, id, event) else {
+            return;
+        };
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
         if let (Some(accessibility), Some(window)) = (&mut self.accessibility, &self.window) {
             accessibility.process_event(window.as_ref(), &event);
@@ -4727,12 +4760,17 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 // The move shows the button up: its release went elsewhere.
                 if self.pointer_held
+                    && !self.touch_dispatch
                     && self
                         .window
                         .as_deref()
                         .is_some_and(activation::moved_with_left_up)
                 {
                     self.end_lost_press();
+                }
+                #[cfg(any(target_os = "android", target_os = "windows"))]
+                if self.touch_dispatch {
+                    self.move_window_by_touch(position);
                 }
                 let scale = self.window.as_ref().unwrap().scale_factor();
                 events = self.tree_pointer_move(position.x / scale, position.y / scale);
@@ -4756,17 +4794,18 @@ impl ApplicationHandler<Command> for App {
                 // another app activated, capture moved) keeps the hover, as the DOM does.
                 // Over an overlay the window shows past itself (its popup hands the moves on),
                 // the pointer is still the window's.
-                let still_over = self.window.as_deref().is_some_and(|window| {
-                    let size = window.inner_size();
-                    (os_cursor_over_window(window)
-                        && os_cursor_in_client(window).is_some_and(|(x, y)| {
-                            x >= 0.0
-                                && y >= 0.0
-                                && x < f64::from(size.width)
-                                && y < f64::from(size.height)
-                        }))
-                        || os_cursor_over_popup(window)
-                });
+                let still_over = !self.touch_dispatch
+                    && self.window.as_deref().is_some_and(|window| {
+                        let size = window.inner_size();
+                        (os_cursor_over_window(window)
+                            && os_cursor_in_client(window).is_some_and(|(x, y)| {
+                                x >= 0.0
+                                    && y >= 0.0
+                                    && x < f64::from(size.width)
+                                    && y < f64::from(size.height)
+                            }))
+                            || os_cursor_over_popup(window)
+                    });
                 if !still_over {
                     events = self.tree.pointer_leave();
                 }
@@ -4790,6 +4829,10 @@ impl ApplicationHandler<Command> for App {
                     // since the press must not lose the click.
                     events = self.sync_pointer_from_os();
                     self.pointer_held = false;
+                    #[cfg(any(target_os = "android", target_os = "windows"))]
+                    {
+                        self.touch_window_drag = None;
+                    }
                     events.extend(self.tree_pointer_up());
                     self.handle_window_actions(event_loop, &events);
                 }

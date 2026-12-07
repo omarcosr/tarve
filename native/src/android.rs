@@ -553,7 +553,6 @@ pub(crate) mod cpu_surface;
 pub(crate) mod fling;
 pub(crate) mod frame_rate;
 pub(crate) mod perf_hint;
-pub(crate) mod touch;
 pub(crate) mod vsync;
 
 pub(crate) fn read_asset(app: &AndroidApp, name: &str) -> Option<Vec<u8>> {

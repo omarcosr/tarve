@@ -21,17 +21,35 @@ fn axes(node: &Node) -> (bool, bool) {
 impl Tree {
     /// Puts the pointer at (x, y) for the scroll events that follow without hovering anything
     /// (a finger on a touch screen).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) fn place_pointer(&mut self, x: f64, y: f64) {
         self.mouse = (x, y);
         self.pointer_hovers = false;
     }
 
     /// Whether a finger moving from the pointer drags what is under it (a slider, a splitter,
-    /// a `draggable`) instead of scrolling.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// a `draggable`, a desktop window's TitleBar) instead of scrolling.
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) fn drags_at_pointer(&self) -> bool {
         let mut id = self.hit_root(false);
+        // The TitleBar itself, as the press that moves the window (`App::titlebar_pressed`): a
+        // control inside it (a strip of tabs) still scrolls, and so does a list in its open
+        // area (a widget's body).
+        if cfg!(target_os = "windows")
+            && let Some(region) = id.as_deref().filter(|id| {
+                self.entries
+                    .get(*id)
+                    .is_some_and(|entry| entry.node.drag_region)
+            })
+        {
+            return !self.scrolls_inside(region);
+        }
         while let Some(current) = id {
             let Some(entry) = self.entries.get(&current) else {
                 return false;
@@ -42,6 +60,33 @@ impl Tree {
             id = self.entries.parent_id(entry);
         }
         false
+    }
+
+    /// A scroll area under the pointer, inside `region`, with room to scroll.
+    fn scrolls_inside(&self, region: &str) -> bool {
+        let Some(mut current) = self.hit_root(true) else {
+            return false;
+        };
+        if self
+            .entries
+            .get(&current)
+            .is_none_or(|entry| entry.scroll_max <= 0.0 && entry.scroll_max_x <= 0.0)
+        {
+            return false;
+        }
+        loop {
+            if current == region {
+                return true;
+            }
+            let Some(parent) = self
+                .entries
+                .get(&current)
+                .and_then(|entry| self.entries.parent_id(entry))
+            else {
+                return false;
+            };
+            current = parent;
+        }
     }
 
     /// A text block under the pointer that scrolls its own long lines took the delta.

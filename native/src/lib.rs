@@ -23,6 +23,8 @@ mod accessibility_adapter;
 use accesskit_winit as accessibility_adapter;
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", target_os = "windows"))]
+mod touch;
 // The Android plugin FFI's call path (same ABIs on Linux), tested where `cargo test` runs.
 #[cfg(not(target_arch = "wasm32"))]
 mod bridge;

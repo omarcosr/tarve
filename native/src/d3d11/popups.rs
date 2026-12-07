@@ -43,9 +43,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_NCDESTROY, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::{HashMap, create_depth_target, win_error};
@@ -185,8 +185,9 @@ unsafe extern "system" fn proc(
                 return SendMessageW(owner, message, wparam, lparam_of(point));
             }
         }
-        // Screen coordinates: the same for the owner.
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+        // Screen coordinates: the same for the owner. A touch or pen reads its pointer's frames
+        // there, as a touch on the owner itself (and then sends no mouse messages).
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
             return unsafe { SendMessageW(owner, message, wparam, lparam) };
         }
         // The owner's cursor, as over its own client area.
