@@ -114,6 +114,31 @@ describe("signals", () => {
     }
   });
 
+  test("a slider signal patches the current native edit once", async () => {
+    let emit: (event: NativeEvent) => void = () => {};
+    const bridge = new FakeBridge();
+    const start = bridge.start.bind(bridge);
+    bridge.start = (document, onEvent) => { emit = onEvent; start(document, onEvent); };
+    const position = signal(0);
+    const app = createApp(() => (
+      <Window><Slider id="seek" value={position} onValueChange={value => { position.value = value + 1; }} /></Window>
+    ), { bridge });
+    try {
+      await app.ready;
+      position.value = 1;
+      await flush();
+      bridge.commands.length = 0;
+      emit({ type: "valueChange", id: "seek", value: 2 });
+      await flush();
+      expect(position.value).toBe(3);
+      const patches = bridge.commands.filter(command => command.type === "patch");
+      expect(patches.map(command => command.nodes.map(node => [node.id, node.control?.value]))).toEqual([[["seek", 3]]]);
+      expect(bridge.commands.some(command => command.type === "mutate" || command.type === "update")).toBe(false);
+    } finally {
+      app.close();
+    }
+  });
+
   test("a bare signal child is its own text", async () => {
     const bridge = new FakeBridge();
     const name = signal("a");

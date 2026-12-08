@@ -44,7 +44,7 @@ function sameChildren(a: NativeNode, b: NativeNode): boolean {
 
 // Object-valued properties are compared deeply only when not the same reference: on
 // QuickJS a call per property costs more than the identity check that usually settles it.
-function nodePropertiesChanged(old: NativeNode, node: NativeNode): boolean {
+function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = false): boolean {
   return old.text !== node.text || old.source !== node.source || old.language !== node.language || old.path !== node.path
     || old.showLineNumbers !== node.showLineNumbers || (old.syntaxTheme !== node.syntaxTheme && !sameValue(old.syntaxTheme, node.syntaxTheme))
     || old.wordDiff !== node.wordDiff || (old.collapsedPaths !== node.collapsedPaths && !sameValue(old.collapsedPaths, node.collapsedPaths)) || old.maxLines !== node.maxLines
@@ -54,7 +54,9 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode): boolean {
     || old.src !== node.src || old.fit !== node.fit || (old.svg !== node.svg && !sameValue(old.svg, node.svg))
     // Image bytes: the serialized string is shared per source object, so equal sources compare by identity.
     || old.image?.key !== node.image?.key || old.image?.kind !== node.image?.kind || old.image?.data !== node.image?.data
-    || old.value !== node.value || old.placeholder !== node.placeholder || old.inputType !== node.inputType || old.submitOnEnter !== node.submitOnEnter || old.readOnly !== node.readOnly || old.maxLength !== node.maxLength || old.scrollSpeed !== node.scrollSpeed || old.scrollOrientation !== node.scrollOrientation || old.followTail !== node.followTail || (old.virtualList !== node.virtualList && !sameValue(old.virtualList, node.virtualList)) || old.disabled !== node.disabled
+    // An omitted value leaves an uncontrolled field's native text in place.
+    || (old.value !== node.value && (!nativeEdit || node.value !== undefined || (node.kind !== "input" && node.kind !== "textarea")))
+    || old.placeholder !== node.placeholder || old.inputType !== node.inputType || old.submitOnEnter !== node.submitOnEnter || old.readOnly !== node.readOnly || old.maxLength !== node.maxLength || old.scrollSpeed !== node.scrollSpeed || old.scrollOrientation !== node.scrollOrientation || old.followTail !== node.followTail || (old.virtualList !== node.virtualList && !sameValue(old.virtualList, node.virtualList)) || old.disabled !== node.disabled
     || old.modal !== node.modal || old.rovingGroup !== node.rovingGroup || old.portal !== node.portal || old.dismissOnOutside !== node.dismissOnOutside || (old.labelledBy !== node.labelledBy && !sameValue(old.labelledBy, node.labelledBy)) || old.closeIntercept !== node.closeIntercept || old.focusable !== node.focusable
     || old.dragRegion !== node.dragRegion || old.draggable !== node.draggable || old.dropTarget !== node.dropTarget || old.fileDropTarget !== node.fileDropTarget || old.reportSize !== node.reportSize || old.longPress !== node.longPress || old.pinch !== node.pinch || old.reportPointer !== node.reportPointer || old.keepFocus !== node.keepFocus || old.focusTarget !== node.focusTarget || old.reportKeys !== node.reportKeys || old.windowAction !== node.windowAction || (old.motionFrom !== node.motionFrom && !sameValue(old.motionFrom, node.motionFrom))
     || (old.highlight !== node.highlight && !sameValue(old.highlight, node.highlight))
@@ -103,14 +105,15 @@ export function diffTrees(previous: CompiledTree, next: CompiledTree): NativeNod
  *
  * Walks the tree from the root and stops at a node object both sides share: compiled nodes are
  * never written once made, so the whole subtree under it is the same (a memoized row costs one
- * lookup, not one per node). `edited` names the nodes whose entry in `previous.nodes` is not the
- * tree's own object (a shadow's native edits): those are compared wherever they are.
+ * lookup, not one per node). Native edits override individual entries in the previous node index
+ * and are also compared when the walk skips their reused ancestors.
  */
 export function diffTreeMutations(
-  previous: CompiledTree, next: CompiledTree, unchanged?: (old: NativeNode, node: NativeNode) => boolean,
+  previous: Pick<CompiledTree, "document" | "nodes">, next: CompiledTree,
+  unchanged?: (old: NativeNode, node: NativeNode) => boolean,
   /** Collects nodes whose text alone changed (`textOnly`) instead of patching them. */
   texts?: { ids: string[]; texts: string[] },
-  edited?: Iterable<string>,
+  edited?: ReadonlyMap<string, NativeNode>,
 ): TreeMutation[] | null {
   if (previous.document.root.id !== next.document.root.id) return null;
 
@@ -119,13 +122,11 @@ export function diffTreeMutations(
   const children: TreeMutation[] = [];
   const removes: TreeMutation[] = [];
   const before = previous.nodes, after = next.nodes;
-  const extra = edited ? [...edited] : [];
-  const compared = extra.length > 0 ? new Set<string>() : undefined;
+  const compared = edited?.size ? new Set<string>() : undefined;
   let incompatible = false;
 
   /** Compares one node present on both sides; false when its kind changed. */
-  const compare = (id: string, node: NativeNode, old: NativeNode): boolean => {
-    compared?.add(id);
+  const compare = (id: string, node: NativeNode, old: NativeNode, nativeEdit: boolean): boolean => {
     // The same compiled node (a memoized subtree, or a shadow sharing it): nothing changed.
     if (old === node || unchanged?.(old, node)) return true;
     if (old.kind !== node.kind) return false;
@@ -134,7 +135,7 @@ export function diffTreeMutations(
       texts.texts.push(node.text as string);
       return true;
     }
-    if (nodePropertiesChanged(old, node)) patches.push({ type: "patch", node: flatNode(node) });
+    if (nodePropertiesChanged(old, node, nativeEdit)) patches.push({ type: "patch", node: flatNode(node) });
     if (!sameChildren(old, node)) children.push({ type: "children", id, children: node.children.map(child => child.id) });
     return true;
   };
@@ -166,13 +167,15 @@ export function diffTreeMutations(
   };
   const walk = (id: string): void => {
     const node = after.get(id)!;
-    const old = before.get(id);
+    const edit = edited?.get(id);
+    const old = edit ?? before.get(id);
     if (!old) {
       if (created(node)) creates.push({ type: "create", node });
       return;
     } else {
       if (old === node) return;
-      if (!compare(id, node, old)) { incompatible = true; return; }
+      if (edit) compared!.add(id);
+      if (!compare(id, node, old, edit !== undefined)) { incompatible = true; return; }
       const oldList = old.children;
       // The same children list holds the same child nodes: nothing below changed.
       if (oldList === node.children) return;
@@ -184,10 +187,12 @@ export function diffTreeMutations(
   };
   walk(next.document.root.id);
   if (incompatible) return null;
-  for (const id of extra) {
-    if (compared!.has(id)) continue;
-    const node = after.get(id), old = before.get(id);
-    if (node && old && !compare(id, node, old)) return null;
+  if (edited) {
+    for (const [id, old] of edited) {
+      if (compared!.has(id)) continue;
+      const node = after.get(id);
+      if (node && !compare(id, node, old, true)) return null;
+    }
   }
 
   return [...creates, ...patches, ...children, ...removes];

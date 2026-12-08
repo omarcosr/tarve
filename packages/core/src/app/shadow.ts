@@ -2,48 +2,35 @@ import type { NativeCommand, NativeNode, TreeMutation, WindowOptions } from "../
 import { diffTreeMutations, type CompiledTree } from "../reconciler";
 import { NodeSetsCommand } from "./node-sets";
 
-/**
- * The tree native is known to hold: the committed compiled tree plus the edits native
- * made since (typed text, a dragged slider). Nodes are shared with the compiled tree;
- * one is copied only when native changed it (`editShadowNode`) or when an
- * uncontrolled field keeps the value native has, so a render costs no copy.
- */
-/**
- * Node maps the shadow owns (copied from a compiled tree), with the ids written in them: there
- * the map and the document's nodes differ. Other maps are shared and never written.
- */
-const ownedNodeMaps = new WeakMap<Map<string, NativeNode>, Set<string>>();
+/** The committed tree plus the individual node values changed by native input. */
+export interface ShadowTree extends Pick<CompiledTree, "document" | "nodes"> {
+  edits?: Map<string, NativeNode>;
+}
+
+export function shadowNode(shadow: ShadowTree, id: string): NativeNode | undefined {
+  return shadow.edits?.get(id) ?? shadow.nodes.get(id);
+}
 /** The compiled node a carried-value copy stands for: while that node is reused (memo), nothing changed. */
 const carriedFrom = new WeakMap<NativeNode, NativeNode>();
 
-function setOwnNode(shadow: CompiledTree, id: string, node: NativeNode): void {
-  let written = ownedNodeMaps.get(shadow.nodes);
-  if (!written) {
-    shadow.nodes = new Map(shadow.nodes);
-    ownedNodeMaps.set(shadow.nodes, written = new Set());
-  }
-  shadow.nodes.set(id, node);
-  written.add(id);
-}
-
 /** A native edit (typing, a slider drag) changed a node: the shadow now holds that value. */
-export function editShadowNode(shadow: CompiledTree, id: string, changes: Pick<NativeNode, "value"> | Pick<NativeNode, "control">): void {
-  const node = shadow.nodes.get(id);
+export function editShadowNode(shadow: ShadowTree, id: string, changes: Pick<NativeNode, "value"> | Pick<NativeNode, "control">): void {
+  const node = shadowNode(shadow, id);
   if (!node) return;
-  setOwnNode(shadow, id, { ...node, ...changes });
+  (shadow.edits ??= new Map()).set(id, { ...node, ...changes });
 }
 
-export function nativeShadow(tree: CompiledTree, previous?: CompiledTree): CompiledTree {
-  const shadow: CompiledTree = { document: tree.document, handlers: tree.handlers, nodes: tree.nodes };
+export function nativeShadow(tree: CompiledTree, previous?: ShadowTree): ShadowTree {
+  const shadow: ShadowTree = { document: tree.document, nodes: tree.nodes };
   if (!previous) return shadow;
   const carry = (id: string, node: NativeNode) => {
     // An uncontrolled field (no `value` prop) keeps the text native has.
     if ((node.kind === "input" || node.kind === "textarea") && node.value === undefined) {
-      const old = previous.nodes.get(id);
+      const old = shadowNode(previous, id);
       if (old?.kind === node.kind && old.value !== undefined) {
         const carried = { ...node, value: old.value };
         carriedFrom.set(carried, node);
-        setOwnNode(shadow, id, carried);
+        (shadow.edits ??= new Map()).set(id, carried);
       }
     }
   };
@@ -53,8 +40,8 @@ export function nativeShadow(tree: CompiledTree, previous?: CompiledTree): Compi
 }
 
 /** The smallest native command that turns `previous` into `next`; undefined when nothing changed. */
-export function reconciliationCommand(previous: CompiledTree, next: CompiledTree): NativeCommand | undefined {
-  const mutations = diffTreeMutations(previous, next, carried, undefined, ownedNodeMaps.get(previous.nodes));
+export function reconciliationCommand(previous: ShadowTree, next: CompiledTree): NativeCommand | undefined {
+  const mutations = diffTreeMutations(previous, next, carried, undefined, previous.edits);
   return mutations === null ? { type: "update", root: next.document.root } : commandOf(mutations);
 }
 
@@ -63,9 +50,9 @@ export function reconciliationCommand(previous: CompiledTree, next: CompiledTree
  * new labels) split off as the `setNodes` op signals use: no node or style per text, and
  * native sets each text in place. Sent before `command`.
  */
-export function reconciliationCommands(previous: CompiledTree, next: CompiledTree): { command: NativeCommand | undefined; texts: NodeSetsCommand | undefined } {
+export function reconciliationCommands(previous: ShadowTree, next: CompiledTree): { command: NativeCommand | undefined; texts: NodeSetsCommand | undefined } {
   const collected = { ids: [] as string[], texts: [] as string[] };
-  const mutations = diffTreeMutations(previous, next, carried, collected, ownedNodeMaps.get(previous.nodes));
+  const mutations = diffTreeMutations(previous, next, carried, collected, previous.edits);
   if (mutations === null) return { command: { type: "update", root: next.document.root }, texts: undefined };
   let texts: NodeSetsCommand | undefined;
   for (let index = 0; index < collected.ids.length; index++) (texts ??= new NodeSetsCommand()).add(collected.ids[index]!, undefined, collected.texts[index]);

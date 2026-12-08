@@ -15,7 +15,7 @@ import { textBindingBatch } from "./reconciler/bindings";
 import { createMediaSync, mediaController } from "./app/media";
 import { surfaceController, trackSurfaceHandles, type SurfaceController } from "./surface";
 import { createNativeRequests } from "./app/requests";
-import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, windowOptionCommands } from "./app/shadow";
+import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, shadowNode, windowOptionCommands, type ShadowTree } from "./app/shadow";
 import { createTrayController, type TrayHandle, type TrayOptions } from "./app/tray";
 import { createMenuBarController, withMenuBar, type MenuBarItem, type MenuBarOptions } from "./app/menu-bar";
 import { onToastsChange, withToasts } from "./toast";
@@ -229,7 +229,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     update();
   }
   let committed: CompiledTree | undefined;
-  let observed: CompiledTree | undefined;
+  let observed: ShadowTree | undefined;
   const jsStats = { render: new PhaseSamples(), diff: new PhaseSamples(), shadow: new PhaseSamples(), send: new PhaseSamples(), update: new PhaseSamples() };
   const jsSummary = (): AppJsStats => ({
     render: jsStats.render.summary(), diff: jsStats.diff.summary(), shadow: jsStats.shadow.summary(),
@@ -420,7 +420,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       return;
     }
     if (!command) return;
-    let restoredObserved: CompiledTree;
+    let restoredObserved: ShadowTree;
     try {
       restoredObserved = nativeShadow(committed, observed);
     } catch (error) {
@@ -438,15 +438,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     queueMicrotask(() => { if (queued) renderQueued(); });
   }
 
-  /** A node a signal sets: its id and the binding. `nodes`/`node` and `shadows`/`shadow`: the
-   * node found in that node map last (a flush looks it up again only once the map changed). */
+  /** A node a signal sets, with a lookup cached until its compiled node map changes. */
   type BoundTarget = {
     id: string;
     binding: NodeBinding;
     nodes?: Map<string, NativeNode>;
     node?: NativeNode;
-    shadows?: Map<string, NativeNode>;
-    shadow?: NativeNode;
   };
   /** Signals the committed tree binds, with the node (or nodes) each one sets. `queued`: the
    * signal changed since the last flush (in `changedSignals` once). `listener`: what the signal
@@ -519,7 +516,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     const setIds = command.ids, setKeys = command.keys, setValues = command.values;
     /** Nodes whose control a signal set: sent as a patch (`setNodes` carries style and text). */
     let patched: NativeNode[] | undefined;
-    const nodes = committed.nodes, shadows = observed?.nodes, bindings = committed.bindings;
+    const nodes = committed.nodes, edits = observed?.edits, bindings = committed.bindings;
     for (const entry of changed) {
       const targets = entry.targets;
       for (let index = 0; index < targets.length; index++) {
@@ -531,12 +528,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         }
         const node = target.node;
         if (!node) continue;
-        if (target.shadows !== shadows) {
-          target.shadows = shadows;
-          target.shadow = shadows?.get(id);
-        }
-        const shadow = target.shadow;
-        const ownShadow = shadow && shadow !== node ? shadow : undefined;
+        const ownShadow = edits?.get(id);
         if (binding.control) {
           if (!node.control) continue;
           const value = boundControlValue(binding.signal.value, node.control);
@@ -641,7 +633,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       return;
     }
 
-    let nextObserved: CompiledTree;
+    let nextObserved: ShadowTree;
     try {
       const current = observed;
       nextObserved = jsStats.shadow.time(() => nativeShadow(next, current));
@@ -934,14 +926,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (handlers) invalidateMemos(renderScope, event.id);
       let optimisticEdit = false;
       if (event.type === "change") {
-        const node = observed.nodes.get(event.id);
+        const node = shadowNode(observed, event.id);
         if (node && (node.kind === "input" || node.kind === "textarea")) {
           editShadowNode(observed, event.id, { value: event.value });
           optimisticEdit = true;
         }
       }
       if (event.type === "valueChange") {
-        const node = observed.nodes.get(event.id);
+        const node = shadowNode(observed, event.id);
         if (node?.control) {
           editShadowNode(observed, event.id, { control: { ...node.control, value: event.value } });
           optimisticEdit = true;
