@@ -557,17 +557,20 @@ struct GlyphKey {
 
 /// Glyph-cache entries holding no atlas space (blank glyphs, glyphs in textures of their own,
 /// ones a rasterizer declined), with the last frame each was looked up. An entry goes once a
-/// frame passes without a lookup: keys that change every frame (an animated skew or scale)
-/// would otherwise pile up, as no page eviction ever reaches them. A reused span's draw holds
-/// the texture it samples.
+/// frame that added entries passes without its lookup: keys that change every frame (an
+/// animated skew or scale) would otherwise pile up, as no page eviction ever reaches them.
+/// A frame adding none keeps them all: one reusing spans draws their glyphs without looking
+/// them up. A reused span's draw holds the texture it samples.
 struct UnpagedGlyphs<V> {
     entries: HashMap<GlyphKey, (V, u64)>,
+    added: bool,
 }
 
 impl<V> Default for UnpagedGlyphs<V> {
     fn default() -> Self {
         Self {
             entries: HashMap::default(),
+            added: false,
         }
     }
 }
@@ -580,12 +583,15 @@ impl<V: Clone> UnpagedGlyphs<V> {
     }
 
     fn insert(&mut self, key: GlyphKey, value: V, frame: u64) {
+        self.added = true;
         self.entries.insert(key, (value, frame));
     }
 
-    /// At the start of `frame`: drops what the frame before did not look up.
+    /// At the start of `frame`: drops what the frame before did not look up, if it added any.
     fn prune(&mut self, frame: u64) {
-        self.entries.retain(|_, (_, used)| *used + 1 >= frame);
+        if std::mem::take(&mut self.added) {
+            self.entries.retain(|_, (_, used)| *used + 1 >= frame);
+        }
     }
 }
 
@@ -6922,6 +6928,36 @@ fn win_error(error: windows::core::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blank_glyphs_outlive_frames_that_reuse_their_spans() {
+        use super::{GlyphKey, UnpagedGlyphs};
+        let key = |glyph_id| GlyphKey {
+            font_id: 1,
+            font_index: 0,
+            font_size_64: 896,
+            glyph_id,
+            subpixel_x: 0,
+            subpixel_y: 0,
+            coords: 0,
+            skew: 0,
+            bold: 0,
+        };
+        let mut glyphs = UnpagedGlyphs::<()>::default();
+        glyphs.prune(1);
+        glyphs.insert(key(3), (), 1);
+        // Frame 2 reuses the span drawing glyph 3: nothing looked up, nothing added.
+        glyphs.prune(2);
+        glyphs.prune(3);
+        assert!(glyphs.get(&key(3), 3).is_some());
+        // A key added every frame (an animated scale) goes once a frame passes without it.
+        glyphs.insert(key(4), (), 3);
+        glyphs.prune(4);
+        glyphs.insert(key(5), (), 4);
+        glyphs.prune(5);
+        assert!(glyphs.get(&key(4), 5).is_none());
+        assert!(glyphs.get(&key(5), 5).is_some());
+    }
+
     #[test]
     fn round_dots_and_rounded_rects_take_the_quad_path() {
         use super::{dot_centers, sdf_round_rect, uniform_scale};

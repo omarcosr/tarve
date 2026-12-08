@@ -41,6 +41,65 @@ fn uses_percentages(style: &taffy::Style) -> bool {
 }
 
 impl Tree {
+    /// The one change is a plain text that a single-line flex column stretches across a width
+    /// nothing inside sets (`stretched_across_fixed_width`), its old text on one line within
+    /// that width at the height it was laid out at. Its handle, layout node, width and height:
+    /// a new text within that width at that height keeps the box (`compute_layout`).
+    pub(super) fn stretched_text_line(&self) -> Option<(NodeKey, NodeId, f32, f32)> {
+        if self.dirty_entries.len() != 1
+            || !self.index.virtual_lists.is_empty()
+            || !self.index.report_sizes.is_empty()
+        {
+            return None;
+        }
+        let id = *self.dirty_entries.iter().next()?;
+        let entry = self.entries.get(id)?;
+        if !entry.measure_dirty
+            || entry.layout_dirty
+            || entry.structure_dirty
+            || entry.node.kind != NodeKind::Text
+            || entry.node.rich.is_some()
+            || !entry.node.extra().runs.is_null()
+            || entry.node.extra().highlight.is_some()
+            || entry.node.portal
+            || !entry.children.is_empty()
+            || !entry.motions.is_empty()
+            || self.deferred_texts.contains(&id)
+            || self.left_out(id).is_some()
+            || self.baseline_above(id)
+        {
+            return None;
+        }
+        let parent = entry.parent?;
+        let layout_id = entry.layout_id?;
+        let style = self.layout.style(layout_id).ok()?;
+        if style.display == Display::None
+            || style.position != taffy::style::Position::Relative
+            || style.aspect_ratio.is_some()
+            || !style.flex_basis.is_auto()
+            || !style.size.height.is_auto()
+            || !style.min_size.height.is_auto()
+            || !style.max_size.height.is_auto()
+            || style.padding != Rect::zero()
+            || style.border != Rect::zero()
+            || style.margin != Rect::zero()
+            || !self.stretched_across_fixed_width(style, parent)
+        {
+            return None;
+        }
+        let parent_box = self
+            .layout
+            .unrounded_layout(self.entries.get(parent)?.layout_id?);
+        let laid = self.layout.unrounded_layout(layout_id);
+        let (old_width, old_height) = self.text.size_in_shaped_style(&entry.node)?;
+        let fixed_width = parent_box.content_box_width() - parent_box.scrollbar_size.width;
+        (fixed_width > 0.0
+            && fixed_width == laid.size.width
+            && old_width <= fixed_width
+            && old_height == laid.size.height)
+            .then_some((id, layout_id, fixed_width, old_height))
+    }
+
     /// Texts whose new content measures exactly as the box they have (a counter going from
     /// "12" to "13" in tabular digits) need no layout: they keep their box. Only single words
     /// laid out at their natural size qualify, whose min- and max-content are that size, so
@@ -269,8 +328,9 @@ impl Tree {
                 .is_ok_and(|style| style.position == taffy::style::Position::Absolute)
     }
 
-    /// A box with an automatic width that a single-line flex column `parent` stretches across
-    /// itself, where the column's own width depends on nothing it holds (see `width_independent`).
+    /// A box in flow with an automatic width that a single-line flex column `parent` stretches
+    /// across itself, where the column's own width depends on nothing it holds (see
+    /// `width_independent`). Taffy sizes an absolutely positioned one to its content instead.
     pub(super) fn stretched_across_fixed_width(
         &self,
         style: &taffy::Style,
@@ -295,6 +355,7 @@ impl Tree {
             )
             && parent_style.flex_wrap == taffy::FlexWrap::NoWrap
             && stretched
+            && style.position == taffy::style::Position::Relative
             && style.size.width.is_auto()
             && style.min_size.width.is_auto()
             && style.max_size.width.is_auto()
@@ -304,7 +365,8 @@ impl Tree {
     }
 
     /// The width of `id` follows from the window and fixed widths alone, never from content:
-    /// a fixed width, the window itself, or a box stretched across such a column.
+    /// a fixed width no flex row shrinks, the window itself, or a box stretched across such a
+    /// column.
     pub(super) fn width_independent(&self, id: NodeKey) -> bool {
         if let Some(known) = self
             .width_independent_memo
@@ -331,11 +393,35 @@ impl Tree {
         else {
             return false;
         };
-        if style.size.width.into_option().is_some()
+        if let Some(width) = style.size.width.into_option()
             && style.min_size.width.is_auto()
             && style.max_size.width.is_auto()
         {
-            return true;
+            // A flex row that may shrink it stops at its automatic minimum, read from its
+            // content, unless it cannot shrink below its width (Taffy's `fixed_main`) or clips
+            // along the row (a minimum of 0).
+            let fixed = style.position == taffy::style::Position::Absolute
+                || style.overflow.x.is_scroll_container()
+                || (style.flex_shrink == 0.0
+                    && (style.flex_basis.is_auto()
+                        || style
+                            .flex_basis
+                            .into_option()
+                            .is_some_and(|basis| basis >= width)));
+            let in_row = entry.parent.is_some_and(|parent| {
+                self.entries
+                    .get(parent)
+                    .and_then(|parent| parent.layout_id)
+                    .and_then(|layout_id| self.layout.style(layout_id).ok())
+                    .is_none_or(|parent_style| {
+                        parent_style.display == Display::Flex
+                            && matches!(
+                                parent_style.flex_direction,
+                                taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse
+                            )
+                    })
+            });
+            return fixed || !in_row;
         }
         match entry.parent {
             None => true,

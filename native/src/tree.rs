@@ -4756,7 +4756,23 @@ impl Tree {
             self.defer_offscreen_texts(width, height);
         }
         self.mark_dirty_paths();
+        let stable_text = if !self.dirty.full && self.laid_out_size == Some((width, height)) {
+            self.stretched_text_line()
+        } else {
+            None
+        };
         self.prepare_dirty_texts();
+        if let Some((id, layout_id, width, height)) = stable_text {
+            let (new_width, new_height) = self.text.measure(id, None);
+            if new_width <= width && new_height == height {
+                // It keeps its box, but Taffy's cached measurements of the old text would size
+                // it in a later layout at another width.
+                self.layout
+                    .mark_dirty(layout_id)
+                    .map_err(|e| e.to_string())?;
+                self.entries[id].measure_dirty = false;
+            }
+        }
         if !self.dirty.full && self.laid_out_size == Some((width, height)) {
             self.settle_same_size_texts();
         }

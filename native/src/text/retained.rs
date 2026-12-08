@@ -196,4 +196,14 @@ impl TextEngine {
             _ => None,
         }
     }
+
+    /// The natural size `node`'s text was last shaped at, while it keeps the very style it
+    /// was shaped in.
+    pub(crate) fn size_in_shaped_style(&self, node: &Node) -> Option<(f32, f32)> {
+        let (style, _) = self.style_hashes.get(&node.key)?;
+        if !std::ptr::eq::<serde_json::Value>(&**style, &*node.style) {
+            return None;
+        }
+        self.cached_size(node.key, None)
+    }
 }

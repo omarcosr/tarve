@@ -30,6 +30,7 @@ mod rich_async;
 mod slider;
 mod style_inheritance;
 mod text_align;
+mod text_geometry;
 mod window_options;
 
 #[test]
