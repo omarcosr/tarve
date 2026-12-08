@@ -228,6 +228,11 @@ pub trait RoundTree: TraverseTree {
     fn rounds_children(&self, _node_id: NodeId) -> bool {
         true
     }
+    /// Tarve patch: what changed at or below the node since the last rounding: `None` for
+    /// nothing, else whether the node's own location changed (which moves its whole subtree).
+    fn round_change(&self, _node_id: NodeId) -> Option<bool> {
+        Some(true)
+    }
 }
 
 /// Trait used by the `print_tree` method which prints a debug representation

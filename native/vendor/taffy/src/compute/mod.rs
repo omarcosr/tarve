@@ -223,10 +223,38 @@ pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
 /// Tarve patch: rounds the subtree of `node_id` exactly as `round_layout` of the whole tree
 /// would, given the unrounded absolute position of its parent.
 pub fn round_subtree_layout(tree: &mut impl RoundTree, node_id: NodeId, parent_x: f32, parent_y: f32) {
-    return round_layout_inner(tree, node_id, parent_x, parent_y);
+    round_layout_impl::<false>(tree, node_id, parent_x, parent_y);
+}
+
+/// Tarve patch: rounds again only what `RoundTree::round_change` names, from the root `node_id`;
+/// the rest keeps the final layout the last rounding gave it, which is what rounding it would give.
+pub(crate) fn round_changed_layout(tree: &mut impl RoundTree, node_id: NodeId) {
+    round_layout_impl::<true>(tree, node_id, 0.0, 0.0);
+}
+
+fn round_layout_impl<const INCREMENTAL: bool>(
+    tree: &mut impl RoundTree,
+    node_id: NodeId,
+    parent_x: f32,
+    parent_y: f32,
+) {
+    round_layout_inner::<INCREMENTAL>(tree, node_id, parent_x, parent_y, false);
 
     /// Recursive function to apply rounding to all descendents
-    fn round_layout_inner(tree: &mut impl RoundTree, node_id: NodeId, cumulative_x: f32, cumulative_y: f32) {
+    fn round_layout_inner<const INCREMENTAL: bool>(
+        tree: &mut impl RoundTree,
+        node_id: NodeId,
+        cumulative_x: f32,
+        cumulative_y: f32,
+        ancestor_moved: bool,
+    ) {
+        // Below a node that moved every cumulative position changed, so everything is rounded.
+        let moved = if INCREMENTAL && !ancestor_moved {
+            let Some(moved) = tree.round_change(node_id) else { return };
+            moved
+        } else {
+            ancestor_moved
+        };
         let unrounded_layout = tree.get_unrounded_layout(node_id);
         let mut layout = unrounded_layout;
 
@@ -268,7 +296,7 @@ pub fn round_subtree_layout(tree: &mut impl RoundTree, node_id: NodeId, parent_x
         let child_count = tree.child_count(node_id);
         for index in 0..child_count {
             let child = tree.get_child_id(node_id, index);
-            round_layout_inner(tree, child, cumulative_x, cumulative_y);
+            round_layout_inner::<INCREMENTAL>(tree, child, cumulative_x, cumulative_y, moved);
         }
     }
 

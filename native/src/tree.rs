@@ -1743,7 +1743,7 @@ pub struct Tree {
     index: NodeIndex,
     /// The index changed since `refresh_stacking`.
     stacking_stale: bool,
-    layout: TaffyTree<NodeKey>,
+    pub(crate) layout: TaffyTree<NodeKey>,
     pub text: TextEngine,
     pub(crate) highlight_ranges: HashMap<String, Vec<TextPaintHighlight>>,
     highlight_counts: HashMap<String, usize>,
@@ -1898,7 +1898,7 @@ pub struct Tree {
     pub(crate) deferred_subtrees_at: Option<std::time::Instant>,
     /// Since when the whole layouts of a resize have left subtrees out without a break
     /// (`MAX_DEFERRAL`).
-    deferring_since: Option<std::time::Instant>,
+    pub(crate) deferring_since: Option<std::time::Instant>,
     /// While a whole layout builds: the new subtrees it builds under nodes laid out before
     /// (`defer_new_subtrees`).
     created_subtrees: Option<Vec<NodeKey>>,
@@ -2616,6 +2616,7 @@ impl Tree {
             painted_nodes: 0,
             warnings: Vec::new(),
         };
+        tree.layout.set_reuse_rounding(true);
         tree.update(root);
         tree
     }

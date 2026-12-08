@@ -18,8 +18,8 @@ use crate::util::debug::{debug_log, debug_log_node};
 use crate::util::sys::{new_vec_with_capacity, ChildrenVec, Vec};
 
 use crate::compute::{
-    compute_cached_layout, compute_hidden_layout, compute_leaf_layout, compute_root_layout, round_layout,
-    round_subtree_layout,
+    compute_cached_layout, compute_hidden_layout, compute_leaf_layout, compute_root_layout, round_changed_layout,
+    round_layout, round_subtree_layout,
 };
 use crate::CacheTree;
 
@@ -117,6 +117,10 @@ struct NodeData {
     /// (`TaffyTree::set_deferred`).
     pub(crate) deferred: bool,
 
+    /// Tarve patch: what changed at or below this node since the last rounding
+    /// (`RoundTree::round_change`), listed in `TaffyTree::round_changed`.
+    pub(crate) round_change: Option<bool>,
+
     /// The computation result from layout algorithm
     #[cfg(feature = "detailed_layout_info")]
     pub(crate) detailed_layout_info: DetailedLayoutInfo,
@@ -139,6 +143,7 @@ impl NodeData {
             final_layout: Layout::new(),
             has_context: false,
             deferred: false,
+            round_change: None,
             #[cfg(feature = "detailed_layout_info")]
             detailed_layout_info: DetailedLayoutInfo::None,
         }
@@ -177,6 +182,18 @@ pub struct TaffyTree<NodeContext = ()> {
 
     /// Layout mode configuration
     config: TaffyConfig,
+
+    /// Tarve patch: whether a layout of the root rounded last rounds only what changed since
+    /// (`TaffyTree::set_reuse_rounding`).
+    reuse_rounding: bool,
+
+    /// Tarve patch: the root the last full or partial rounding rounded, while nothing but
+    /// layouts changed since; changes are recorded only then.
+    rounded_root: Option<NodeId>,
+
+    /// Tarve patch: the nodes with a `NodeData::round_change`, so clearing them costs as many
+    /// steps as there are.
+    round_changed: Vec<DefaultKey>,
 }
 
 impl Default for TaffyTree {
@@ -407,7 +424,15 @@ where
 
     #[inline(always)]
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        self.taffy.nodes[node_id.into()].unrounded_layout = *layout;
+        let key = node_id.into();
+        let previous = &mut self.taffy.nodes[key].unrounded_layout;
+        if self.taffy.rounded_root.is_none() || *previous == *layout {
+            *previous = *layout;
+            return;
+        }
+        let moved = previous.location != layout.location;
+        *previous = *layout;
+        self.taffy.mark_round_change(key, moved);
     }
 
     #[inline(always)]
@@ -553,6 +578,11 @@ where
     fn rounds_children(&self, node_id: NodeId) -> bool {
         !self.taffy.nodes[node_id.into()].deferred
     }
+
+    #[inline(always)]
+    fn round_change(&self, node_id: NodeId) -> Option<bool> {
+        self.taffy.nodes[node_id.into()].round_change
+    }
 }
 
 #[allow(clippy::iter_cloned_collect)] // due to no-std support, we need to use `iter_cloned` instead of `collect`
@@ -576,6 +606,52 @@ impl<NodeContext> TaffyTree<NodeContext> {
             parents: SlotMap::with_capacity(capacity),
             node_context_data: SecondaryMap::with_capacity(capacity),
             config: TaffyConfig::default(),
+            reuse_rounding: false,
+            rounded_root: None,
+            round_changed: Vec::new(),
+        }
+    }
+
+    /// Tarve patch: whether a layout of the root rounded last rounds again only the nodes whose
+    /// unrounded layout changed, with their ancestors and the subtrees of those that moved; the
+    /// rest keeps its final layout. Any change to the tree's structure rounds it all once.
+    pub fn set_reuse_rounding(&mut self, enabled: bool) {
+        self.reuse_rounding = enabled;
+        self.invalidate_rounded_root();
+    }
+
+    /// Tarve patch: the next layout rounds the whole tree.
+    #[inline]
+    fn invalidate_rounded_root(&mut self) {
+        if self.rounded_root.take().is_some() {
+            self.clear_round_changes();
+        }
+    }
+
+    /// Tarve patch: records a changed unrounded layout of `key` for the next rounding, and the
+    /// ancestors it is reached through. Every recorded node's ancestors are recorded already.
+    fn mark_round_change(&mut self, key: DefaultKey, moved: bool) {
+        if let Some(previous) = &mut self.nodes[key].round_change {
+            *previous |= moved;
+            return;
+        }
+        self.nodes[key].round_change = Some(moved);
+        self.round_changed.push(key);
+        let mut parent = self.parents[key];
+        while let Some(id) = parent {
+            let key = id.into();
+            if self.nodes[key].round_change.is_some() {
+                break;
+            }
+            self.nodes[key].round_change = Some(false);
+            self.round_changed.push(key);
+            parent = self.parents[key];
+        }
+    }
+
+    fn clear_round_changes(&mut self) {
+        for key in self.round_changed.drain(..) {
+            self.nodes[key].round_change = None;
         }
     }
 
@@ -587,6 +663,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// Disable rounding of layout values. Rounding is enabled by default.
     pub fn disable_rounding(&mut self) {
         self.config.use_rounding = false;
+        self.invalidate_rounded_root();
     }
 
     /// Creates and adds a new unattached leaf node to the tree, and returns the node of the new node
@@ -616,6 +693,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Creates and adds a new node, which may have any number of `children`
     pub fn new_with_children(&mut self, layout: Style, children: &[NodeId]) -> TaffyResult<NodeId> {
+        self.invalidate_rounded_root();
         let id = NodeId::from(self.nodes.insert(NodeData::new(layout)));
 
         for child in children {
@@ -630,6 +708,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Drops all nodes in the tree
     pub fn clear(&mut self) {
+        self.invalidate_rounded_root();
         self.nodes.clear();
         self.children.clear();
         self.parents.clear();
@@ -639,6 +718,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     ///
     /// Returns the id of the node removed.
     pub fn remove(&mut self, node: NodeId) -> TaffyResult<NodeId> {
+        self.invalidate_rounded_root();
         let key = node.into();
         if let Some(parent) = self.parents[key] {
             if let Some(children) = self.children.get_mut(parent.into()) {
@@ -700,6 +780,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Adds a `child` node under the supplied `parent`
     pub fn add_child(&mut self, parent: NodeId, child: NodeId) -> TaffyResult<()> {
+        self.invalidate_rounded_root();
         let parent_key = parent.into();
         let child_key = child.into();
         self.parents[child_key] = Some(parent);
@@ -711,6 +792,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Inserts a `child` node at the given `child_index` under the supplied `parent`, shifting all children after it to the right.
     pub fn insert_child_at_index(&mut self, parent: NodeId, child_index: usize, child: NodeId) -> TaffyResult<()> {
+        self.invalidate_rounded_root();
         let parent_key = parent.into();
 
         let child_count = self.children[parent_key].len();
@@ -727,6 +809,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Directly sets the `children` of the supplied `parent`
     pub fn set_children(&mut self, parent: NodeId, children: &[NodeId]) -> TaffyResult<()> {
+        self.invalidate_rounded_root();
         let parent_key = parent.into();
 
         // Remove node as parent from all its current children.
@@ -764,6 +847,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     ///
     /// The child is not removed from the tree entirely, it is simply no longer attached to its previous parent.
     pub fn remove_child_at_index(&mut self, parent: NodeId, child_index: usize) -> TaffyResult<NodeId> {
+        self.invalidate_rounded_root();
         let parent_key = parent.into();
         let child_count = self.children[parent_key].len();
         if child_index >= child_count {
@@ -787,6 +871,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     where
         R: core::ops::RangeBounds<usize>,
     {
+        self.invalidate_rounded_root();
         let parent_key = parent.into();
         for child in self.children[parent_key].drain(range) {
             self.parents[child.into()] = None;
@@ -805,6 +890,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         child_index: usize,
         new_child: NodeId,
     ) -> TaffyResult<NodeId> {
+        self.invalidate_rounded_root();
         let parent_key = parent.into();
 
         let child_count = self.children[parent_key].len();
@@ -878,7 +964,11 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Tarve patch: whether layouts leave the subtree of `node` as it is (see `compute_child_layout`).
     pub fn set_deferred(&mut self, node: NodeId, deferred: bool) {
-        self.nodes[node.into()].deferred = deferred;
+        let key = node.into();
+        if self.nodes[key].deferred != deferred {
+            self.invalidate_rounded_root();
+        }
+        self.nodes[key].deferred = deferred;
     }
 
     /// Tarve patch: the shared style of a node.
@@ -963,6 +1053,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     where
         MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
     {
+        self.invalidate_rounded_root();
         use crate::geometry::Line;
         use crate::tree::{LayoutPartialTreeExt, SizingMode};
         let previous = self.nodes[node_id.into()].unrounded_layout;
@@ -1035,6 +1126,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         node_id: NodeId,
         inset: crate::geometry::Rect<crate::style::LengthPercentageAuto>,
     ) -> bool {
+        self.invalidate_rounded_root();
         use crate::geometry::Point;
         use crate::style::{LengthPercentage, LengthPercentageAuto, Overflow, Position};
         use crate::util::MaybeResolve;
@@ -1107,10 +1199,22 @@ impl<NodeContext> TaffyTree<NodeContext> {
         MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
     {
         let use_rounding = self.config.use_rounding;
+        let reuse = self.rounded_root == Some(node_id);
+        if !reuse {
+            self.invalidate_rounded_root();
+        }
         let mut taffy_view = TaffyView { taffy: self, measure_function };
         compute_root_layout(&mut taffy_view, node_id, available_space);
         if use_rounding {
-            round_layout(&mut taffy_view, node_id);
+            if reuse {
+                round_changed_layout(&mut taffy_view, node_id);
+                self.clear_round_changes();
+            } else {
+                round_layout(&mut taffy_view, node_id);
+                if self.reuse_rounding {
+                    self.rounded_root = Some(node_id);
+                }
+            }
         }
         Ok(())
     }
@@ -1145,6 +1249,36 @@ mod tests {
     use crate::style::{Dimension, Display, FlexDirection};
     use crate::style_helpers::*;
     use crate::util::sys;
+
+    #[test]
+    fn reused_rounding_matches_full_rounding_after_fractional_changes() {
+        let fixed = |width, height| Style {
+            size: Size { width: length(width), height: length(height) },
+            ..Style::default()
+        };
+        let mut incremental = TaffyTree::<()>::new();
+        let sidebar = incremental.new_leaf(fixed(110.125, 80.5)).unwrap();
+        let child = incremental.new_leaf(fixed(210.25, 50.375)).unwrap();
+        let pane = incremental.new_with_children(fixed(230.5, 80.5), &[child]).unwrap();
+        let root = incremental.new_with_children(Style::default(), &[sidebar, pane]).unwrap();
+        let mut full = incremental.clone();
+        incremental.set_reuse_rounding(true);
+        for (index, width) in [110.125, 110.375, 109.5, 109.5, 110.125, 110.125].into_iter().enumerate() {
+            for tree in [&mut full, &mut incremental] {
+                tree.set_style(sidebar, fixed(width, 80.5)).unwrap();
+                if index == 4 {
+                    tree.set_children(root, &[pane, sidebar]).unwrap();
+                }
+                if index == 5 {
+                    tree.set_deferred(pane, true);
+                }
+                tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            }
+            for node in [root, sidebar, pane, child] {
+                assert_eq!(incremental.layout(node).unwrap(), full.layout(node).unwrap());
+            }
+        }
+    }
 
     fn size_measure_function(
         inputs: LayoutInput,

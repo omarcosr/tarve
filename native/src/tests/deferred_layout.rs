@@ -260,3 +260,198 @@ fn a_document_style_table_gives_nodes_their_styles() {
     assert!(serde_json::from_str::<crate::protocol::Document>(&bad).is_err());
     crate::protocol::clear_style_table();
 }
+
+#[test]
+fn rounding_only_what_a_layout_changed_ends_where_rounding_everything_does() {
+    let label = |i: usize| format!("Record {i}");
+    let mut full = Tree::new(list(&label));
+    full.layout.set_reuse_rounding(false);
+    let mut trees = vec![full, Tree::new(list(&label))];
+    let row = |i: usize, height: f64| {
+        node(
+            &format!("r{i}"),
+            "row",
+            json!({"direction":"row","align":"center","gap":12,"height":height,"shrink":0}),
+            vec![],
+        )
+    };
+    let button = |i: usize, width: f64| {
+        let mut button = node(
+            &format!("b{i}"),
+            "button",
+            json!({"height":28.25,"shrink":0,"width":width}),
+            vec![],
+        );
+        button.text = "Open".into();
+        button
+    };
+    let check = |trees: &[Tree], step: &str| {
+        assert_eq!(rects(&trees[0]), rects(&trees[1]), "{step}");
+    };
+    for tree in &mut trees {
+        // A button's rounded height depends on where its row is.
+        tree.patch((0..60).map(|i| button(i, 60.0)).collect())
+            .unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+        tree.scene(1.0);
+    }
+    // Fractional sizes move the rows below by fractions of a pixel.
+    for (height, width) in [(36.375, 61.25), (35.625, 60.5), (35.625, 60.75)] {
+        for tree in &mut trees {
+            tree.patch(vec![row(3, height), button(10, width)]).unwrap();
+            tree.compute(400.0, 300.0).unwrap();
+        }
+        check(&trees, &format!("height {height}, width {width}"));
+    }
+    for tree in &mut trees {
+        tree.mutate(vec![
+            TreeMutation::Children {
+                id: "r5".into(),
+                children: vec!["t5".into()],
+            },
+            TreeMutation::Children {
+                id: "r6".into(),
+                children: vec!["t6".into(), "b5".into(), "b6".into()],
+            },
+        ])
+        .unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    check(&trees, "reparented");
+    for tree in &mut trees {
+        tree.patch(vec![button(5, 40.5), row(6, 36.75)]).unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    check(&trees, "after reparenting");
+    let changed = |i: usize| format!("Record {i}: changed");
+    for tree in &mut trees {
+        tree.patch(texts(&changed)).unwrap();
+        tree.defer_offscreen = true;
+        tree.compute(400.0, 300.0).unwrap();
+        tree.defer_offscreen = false;
+        assert!(!tree.deferred_boundaries.is_empty());
+    }
+    check(&trees, "deferred");
+    for tree in &mut trees {
+        assert!(tree.finish_deferred_layout().unwrap());
+    }
+    check(&trees, "deferred subtrees laid out");
+    for tree in &mut trees {
+        tree.patch(vec![row(40, 36.875), row(2, 36.125)]).unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    check(&trees, "after the deferred subtrees");
+
+    let mut full = Tree::new(fractional_rows());
+    full.layout.set_reuse_rounding(false);
+    let mut trees = vec![full, Tree::new(fractional_rows())];
+    let bar = |height: f64| node("bar", "view", json!({"height":height,"shrink":0}), vec![]);
+    for tree in &mut trees {
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    for (step, height) in [("bar grown", 20.375), ("bar unchanged", 20.375)] {
+        for tree in &mut trees {
+            tree.patch(vec![bar(height)]).unwrap();
+            tree.dirty.layout = true;
+            tree.compute(400.0, 300.0).unwrap();
+        }
+        check(&trees, step);
+    }
+    // The dot keeps its place in its parent, whose own offset differs by a fraction.
+    for tree in &mut trees {
+        tree.mutate(vec![
+            TreeMutation::Children {
+                id: "a".into(),
+                children: vec![],
+            },
+            TreeMutation::Children {
+                id: "b".into(),
+                children: vec!["dot".into()],
+            },
+        ])
+        .unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    check(&trees, "dot moved into b");
+    for tree in &mut trees {
+        tree.mutate(vec![TreeMutation::Children {
+            id: "root".into(),
+            children: ["bar", "b", "a", "list"].map(String::from).to_vec(),
+        }])
+        .unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    check(&trees, "holders swapped");
+    // Far rows wait while the bar moves them by a fraction.
+    for tree in &mut trees {
+        tree.patch(vec![bar(20.0)]).unwrap();
+        tree.dirty.full = true;
+        tree.defer_offscreen = true;
+        tree.compute(400.0, 300.0).unwrap();
+        assert!(tree.deferred_subtrees.contains(&tree.key_of("row-30")));
+    }
+    check(&trees, "rows deferred");
+    // Past the bound of a resize's deferrals the next whole layout lays every row out, as it
+    // was: nothing inside the rows changed.
+    for tree in &mut trees {
+        tree.deferring_since =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        tree.dirty.layout = true;
+        tree.dirty.full = true;
+        tree.compute(400.0, 301.0).unwrap();
+        tree.defer_offscreen = false;
+        assert!(tree.deferred_subtrees.is_empty());
+    }
+    check(&trees, "rows undeferred");
+    for tree in &mut trees {
+        tree.patch(vec![bar(20.625)]).unwrap();
+        tree.compute(400.0, 301.0).unwrap();
+    }
+    check(&trees, "after the undeferred rows");
+}
+
+/// Boxes whose rounded heights depend on where they are: a bar, two holders at different
+/// fractional offsets (`a` holds a dot) and rows a whole layout may leave out (a column that
+/// clips).
+fn fractional_rows() -> Node {
+    let rows = (0..60)
+        .map(|i| {
+            node(
+                &format!("row-{i}"),
+                "row",
+                json!({"width":"100%","height":40,"shrink":0}),
+                vec![
+                    node(
+                        &format!("left-{i}"),
+                        "view",
+                        json!({"width":30,"height":10.25}),
+                        vec![],
+                    ),
+                    node(
+                        &format!("fill-{i}"),
+                        "view",
+                        json!({"flex":1,"height":10.25}),
+                        vec![],
+                    ),
+                ],
+            )
+        })
+        .collect();
+    let dot = node("dot", "view", json!({"width":10,"height":10.25}), vec![]);
+    root(vec![
+        node("bar", "view", json!({"height":20,"shrink":0}), vec![]),
+        node("a", "view", json!({"height":30.375,"shrink":0}), vec![dot]),
+        node("b", "view", json!({"height":30.625,"shrink":0}), vec![]),
+        node(
+            "list",
+            "scroll",
+            json!({"flex":1,"minHeight":0}),
+            vec![node(
+                "rows",
+                "column",
+                json!({"direction":"column","overflow":"hidden","shrink":0}),
+                rows,
+            )],
+        ),
+    ])
+}
