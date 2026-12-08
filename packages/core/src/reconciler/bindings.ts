@@ -12,9 +12,32 @@ export interface NodeBinding {
   /** The style key, and the theme and viewport the node compiled with (`resolveBoundStyle`). */
   style?: { key: string; theme: ThemeDefinition; viewport: [number, number] };
   text?: unknown[];
+  /** Computed the first time this text is sent. False for a text with one binding. */
+  textBatch?: TextBindingBatch | false;
   /** A control field (a slider's `value`), set by a patch of the node. */
   control?: "value";
 }
+interface TextBindingBatch {
+  lastFlush: number;
+}
+
+/** A node's text bindings share its pieces and send the resulting text once per flush. */
+export function textBindingBatch(binding: NodeBinding, bindings: NodeBinding[] | undefined): TextBindingBatch | false {
+  let batch: TextBindingBatch | undefined;
+  let first: NodeBinding | undefined;
+  if (bindings && bindings.length > 1) {
+    for (const other of bindings) {
+      if (other.text !== binding.text) continue;
+      if (other.textBatch) return binding.textBatch = other.textBatch;
+      if (first) {
+        batch ??= first.textBatch = { lastFlush: 0 };
+        other.textBatch = batch;
+      } else first = other;
+    }
+  }
+  return binding.textBatch = batch ?? false;
+}
+
 /** A bound control value as the control takes it: a number within its `min` and `max`. */
 export function boundControlValue(value: unknown, control: { min?: number; max?: number }): number {
   const number = Number(value);

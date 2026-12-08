@@ -11,6 +11,7 @@ import { resolveStyleString } from "./theme";
 import { normalizeHotkey, type HotkeyHandler } from "./hotkeys";
 import { jsx, type VNode } from "./jsx-runtime";
 import { createElementDispatcher } from "./app/element-events";
+import { textBindingBatch } from "./reconciler/bindings";
 import { createMediaSync, mediaController } from "./app/media";
 import { surfaceController, trackSurfaceHandles, type SurfaceController } from "./surface";
 import { createNativeRequests } from "./app/requests";
@@ -455,6 +456,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let changedSignals: BoundEntry[] = [];
   const scratchStyle = new Map<string, unknown>();
   let signalFlushQueued = false;
+  let signalFlushEpoch = 0;
   function syncBindings(tree: CompiledTree): void {
     const next = new Map<Signal<unknown>, BoundTarget[]>();
     if (tree.bindings) {
@@ -512,11 +514,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     changedSignals = [];
     for (const entry of changed) entry.queued = false;
     if (ended || closing || !committed) return;
+    const epoch = ++signalFlushEpoch;
     const command = new NodeSetsCommand();
     const setIds = command.ids, setKeys = command.keys, setValues = command.values;
     /** Nodes whose control a signal set: sent as a patch (`setNodes` carries style and text). */
     let patched: NativeNode[] | undefined;
-    const nodes = committed.nodes, shadows = observed?.nodes;
+    const nodes = committed.nodes, shadows = observed?.nodes, bindings = committed.bindings;
     for (const entry of changed) {
       const targets = entry.targets;
       for (let index = 0; index < targets.length; index++) {
@@ -545,7 +548,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         }
         let text: string | undefined;
         if (binding.text) {
+          const textBatch = binding.textBatch ?? textBindingBatch(binding, bindings?.get(id));
+          if (textBatch && textBatch.lastFlush === epoch) continue;
           text = boundText(binding.text);
+          if (textBatch) textBatch.lastFlush = epoch;
           node.text = text;
           if (ownShadow) ownShadow.text = text;
         }

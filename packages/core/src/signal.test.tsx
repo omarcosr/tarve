@@ -84,6 +84,36 @@ describe("signals", () => {
     app.close();
   });
 
+  test("several changed signals send each bound text once per flush", async () => {
+    const bridge = new FakeBridge();
+    const a = signal(1);
+    const b = signal(2);
+    const foreground = signal("#112233");
+    const parts = [a, " / ", b, " / ", a];
+    const app = createApp(() => (
+      <Window><Text id="first" style={{ foreground }}>{parts}</Text><Text id="second">{parts}</Text></Window>
+    ), { bridge });
+    try {
+      await app.ready;
+      bridge.commands.length = 0;
+      batch(() => { a.value = 3; b.value = 4; foreground.value = "#445566"; });
+      await flush();
+      expect(bridge.commands).toEqual([{ type: "setNodes", nodes: [
+        { id: "first", text: "3 / 4 / 3" }, { id: "second", text: "3 / 4 / 3" },
+        { id: "first", style: { foreground: "#445566" } },
+      ] }]);
+      bridge.commands.length = 0;
+      a.value = 6;
+      b.value = 5;
+      await flush();
+      expect(bridge.commands).toEqual([{ type: "setNodes", nodes: [
+        { id: "first", text: "6 / 5 / 6" }, { id: "second", text: "6 / 5 / 6" },
+      ] }]);
+    } finally {
+      app.close();
+    }
+  });
+
   test("a bare signal child is its own text", async () => {
     const bridge = new FakeBridge();
     const name = signal("a");
