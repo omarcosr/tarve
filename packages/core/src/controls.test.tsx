@@ -432,6 +432,48 @@ describe("control kit", () => {
     expect(regrownContent?.children[0]?.style.height).toBe(4_040);
   });
 
+  test("windowed spacer offsets follow measurements and keys moving across the loaded window", () => {
+    let count = 8;
+    let start = 0;
+    let items = ["a", "b"];
+    const id = "windowed-spacer-cache";
+    const view = () => compileTree(
+      <Window><VirtualList id={id} itemCount={count} windowStart={start}
+        items={items} estimatedItemHeight={40.5} height={50} offset={0}
+        keyForItem={item => item} onScroll={() => {}} renderItem={item => <Text>{item}</Text>} /></Window>,
+    );
+    const leading = (tree: ReturnType<typeof view>) => tree.nodes.get(id)?.children[0]?.children[0]?.style.height;
+    const first = view();
+    first.handlers.get(id)?.onVirtualListLayout?.([
+      { key: "s:a", height: 62.5 }, { key: "s:b", height: 77.5 },
+    ]);
+
+    start = 2;
+    items = ["c", "d"];
+    const shifted = view();
+    expect(leading(shifted)).toBe(140);
+    shifted.handlers.get(id)?.onVirtualListLayout?.([{ key: "s:c", height: 75.25 }]);
+    expect(leading(view())).toBe(140);
+    first.handlers.get(id)?.onVirtualListLayout?.([{ key: "s:a", height: 70.5 }]);
+    expect(leading(view())).toBe(148);
+
+    items = ["a", "d"];
+    const rebound = view();
+    expect(leading(rebound)).toBe(118);
+
+    count = 2;
+    start = 0;
+    items = ["x"];
+    view();
+    // A late measurement from the previous provider window also needs pruning.
+    rebound.handlers.get(id)?.onVirtualListLayout?.([{ key: "s:a", height: 91.5 }]);
+    view();
+    count = 8;
+    start = 3;
+    items = ["e"];
+    expect(leading(view())).toBe(158.5);
+  });
+
   test("keeps List and VirtualList as separate public list models", () => {
     const items = [24, 48, 72];
     const regular = compileTree(

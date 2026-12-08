@@ -2,7 +2,7 @@ import { jsx, type BaseProps, type Child, type SizeEvent, type VNode } from "./j
 import type { ScrollInfo, VirtualListMeasurement } from "./protocol";
 import { Column, Row, Scroll } from "./components";
 import { currentRenderScope } from "./render-scope";
-import { forgetHeight, itemLayout, itemToken, layoutIndex, observeLogicalKey, rememberHeight, variableState, variableStore } from "./variable-list-state";
+import { forgetHeight, itemLayout, itemToken, layoutIndex, observeLogicalKey, pruneLogicalHeights, rememberHeight, variableState, variableStore, windowedOffsets } from "./variable-list-state";
 
 export interface VirtualListProps<T> extends BaseProps {
   items: readonly T[];
@@ -309,9 +309,7 @@ function windowedVariableVirtualList<T>({
   const keySet = new Set(keys);
   const store = variableStore();
   const state = variableState(store, id);
-  for (const [key, logicalIndex] of [...state.logicalIndexByKey]) {
-    if (logicalIndex >= itemCount) forgetHeight(state, key);
-  }
+  pruneLogicalHeights(state, itemCount);
   if (state.retainedRow && state.retainedRow.index >= itemCount) {
     if (state.focusedKey === state.retainedRow.key) state.focusedKey = undefined;
     state.retainedRow = undefined;
@@ -327,18 +325,7 @@ function windowedVariableVirtualList<T>({
       + (state.heights.get(keys[localIndex]!) ?? estimatedItemHeight);
   }
   const windowEnd = windowStart + items.length;
-  let beforeCorrection = 0;
-  let afterCorrection = 0;
-  for (const [key, logicalIndex] of state.logicalIndexByKey) {
-    if (logicalIndex < 0 || logicalIndex >= itemCount) continue;
-    const measured = state.heights.get(key);
-    if (measured === undefined) continue;
-    const correction = measured - estimatedItemHeight;
-    if (logicalIndex < windowStart) beforeCorrection += correction;
-    else if (logicalIndex >= windowEnd) afterCorrection += correction;
-  }
-  const before = windowStart * estimatedItemHeight + beforeCorrection;
-  const after = (itemCount - windowEnd) * estimatedItemHeight + afterCorrection;
+  const { before, after } = windowedOffsets(state, windowStart, windowEnd, itemCount, estimatedItemHeight);
   const total = before + localPrefix[items.length]! + after;
   const max = Math.max(0, total - height);
 

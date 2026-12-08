@@ -15,9 +15,21 @@ export interface VariableListState {
   retainedRow?: { key: string; index: number; vnode: VNode };
   logicalIndexByKey: Map<string, number>;
   keyByLogicalIndex: Map<number, string>;
+  /** Upper bound on assigned indexes, even after a measurement is removed. */
+  largestMeasuredIndex?: number;
+  windowOffsets?: WindowOffsets;
   lastSeenEpoch: number;
   heightsVersion: number;
   layout?: VariableLayout;
+}
+
+interface WindowOffsets {
+  start: number;
+  end: number;
+  count: number;
+  estimate: number;
+  before: number;
+  after: number;
 }
 
 export interface VariableLayout {
@@ -218,10 +230,45 @@ export function layoutIndex(layout: VariableLayout, token: string): number | und
   return `${value}` === rest ? indexedAt(layout, value) : undefined;
 }
 
+/** A changed measurement inside the loaded window only affects its local prefix. */
+function invalidateWindowOffsets(state: VariableListState, index: number | undefined): void {
+  const cached = state.windowOffsets;
+  if (cached && index !== undefined && (index < cached.start || index >= cached.end)) state.windowOffsets = undefined;
+}
+
+/** Bounds checks are needed only if a measurement can be beyond the new end. */
+export function pruneLogicalHeights(state: VariableListState, count: number): void {
+  if ((state.largestMeasuredIndex ?? -1) < count) return;
+  let largest = -1;
+  for (const [key, index] of state.logicalIndexByKey) {
+    if (index >= count) forgetHeight(state, key);
+    else if (index > largest) largest = index;
+  }
+  state.largestMeasuredIndex = largest;
+}
+
+/** Exact offsets for the spacers around a provider window, reused while they stay valid. */
+export function windowedOffsets(state: VariableListState, start: number, end: number, count: number, estimate: number): WindowOffsets {
+  const cached = state.windowOffsets;
+  if (cached?.start === start && cached.end === end && cached.count === count && cached.estimate === estimate) return cached;
+  let beforeCorrection = 0;
+  let afterCorrection = 0;
+  for (const [key, index] of state.logicalIndexByKey) {
+    const measured = state.heights.get(key);
+    if (measured === undefined) continue;
+    if (index < start) beforeCorrection += measured - estimate;
+    else if (index >= end) afterCorrection += measured - estimate;
+  }
+  const before = start * estimate + beforeCorrection;
+  const after = (count - end) * estimate + afterCorrection;
+  return state.windowOffsets = { start, end, count, estimate, before, after };
+}
+
 export function forgetHeight(state: VariableListState, key: string): void {
   if (state.heights.delete(key)) state.heightsVersion++;
   const logicalIndex = state.logicalIndexByKey.get(key);
   state.logicalIndexByKey.delete(key);
+  invalidateWindowOffsets(state, logicalIndex);
   if (logicalIndex !== undefined && state.keyByLogicalIndex.get(logicalIndex) === key) {
     state.keyByLogicalIndex.delete(logicalIndex);
   }
@@ -229,26 +276,29 @@ export function forgetHeight(state: VariableListState, key: string): void {
 
 function setLogicalIndex(state: VariableListState, key: string, logicalIndex: number): void {
   const previousKey = state.keyByLogicalIndex.get(logicalIndex);
-  if (previousKey !== undefined && previousKey !== key) {
-    state.logicalIndexByKey.delete(previousKey);
-    state.keyByLogicalIndex.delete(logicalIndex);
-  }
+  if (previousKey === key) return;
+  if (previousKey !== undefined) state.logicalIndexByKey.delete(previousKey);
   const previousIndex = state.logicalIndexByKey.get(key);
+  invalidateWindowOffsets(state, previousIndex);
+  invalidateWindowOffsets(state, logicalIndex);
   if (previousIndex !== undefined && previousIndex !== logicalIndex
     && state.keyByLogicalIndex.get(previousIndex) === key) {
     state.keyByLogicalIndex.delete(previousIndex);
   }
   state.logicalIndexByKey.set(key, logicalIndex);
   state.keyByLogicalIndex.set(logicalIndex, key);
+  state.largestMeasuredIndex = Math.max(state.largestMeasuredIndex ?? -1, logicalIndex);
 }
 
 export function observeLogicalKey(state: VariableListState, key: string, logicalIndex: number): void {
   const previousKey = state.keyByLogicalIndex.get(logicalIndex);
-  if (previousKey !== undefined && previousKey !== key) {
+  if (previousKey === key) return;
+  if (state.heights.has(key)) setLogicalIndex(state, key, logicalIndex);
+  else if (previousKey !== undefined) {
     state.logicalIndexByKey.delete(previousKey);
     state.keyByLogicalIndex.delete(logicalIndex);
+    invalidateWindowOffsets(state, logicalIndex);
   }
-  if (state.heights.has(key)) setLogicalIndex(state, key, logicalIndex);
 }
 
 export function rememberHeight(state: VariableListState, key: string, height: number, logicalIndex?: number): void {
@@ -259,6 +309,9 @@ export function rememberHeight(state: VariableListState, key: string, height: nu
     if (oldest !== undefined) forgetHeight(state, oldest);
   }
   state.heights.set(key, height);
-  if (previous !== height) state.heightsVersion++;
+  if (previous !== height) {
+    state.heightsVersion++;
+    if (state.windowOffsets) invalidateWindowOffsets(state, state.logicalIndexByKey.get(key));
+  }
   if (logicalIndex !== undefined) setLogicalIndex(state, key, logicalIndex);
 }
