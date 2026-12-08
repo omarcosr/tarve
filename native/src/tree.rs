@@ -1979,6 +1979,14 @@ pub struct Tree {
     /// Scroll containers whose content is painting unscrolled (`PaintTarget::scroll_begin`).
     paint_retained_scroll: usize,
     paint_reuse: bool,
+    /// Per parent of a long list (`children_in_y`): whether its children lie in layout order.
+    /// `positions` writing bounds, and a child's filter or transform changing, drop it.
+    child_ranges: std::cell::RefCell<HashMap<NodeKey, bool>>,
+    /// Tests compare `children_in_y` with walking every child, and count the lists it narrows.
+    #[cfg(test)]
+    pub(crate) child_ranges_off: bool,
+    #[cfg(test)]
+    pub(crate) child_ranges_used: std::cell::Cell<u64>,
     /// What the last Vello frame recorded (`glass::paint_scene`).
     pub(crate) scene_cache: crate::glass::SceneCache,
     /// `paint_simple` for plain boxes and texts (TARVE_SIMPLE_PAINT=0 turns it off).
@@ -2605,6 +2613,11 @@ impl Tree {
             paint_moves: false,
             paint_retained_scroll: 0,
             paint_reuse: false,
+            child_ranges: Default::default(),
+            #[cfg(test)]
+            child_ranges_off: false,
+            #[cfg(test)]
+            child_ranges_used: Default::default(),
             scene_cache: Default::default(),
             simple_paint_enabled: std::env::var_os("TARVE_SIMPLE_PAINT")
                 .is_none_or(|value| value != "0"),
@@ -3425,6 +3438,15 @@ impl Tree {
             self.dirty_entries.insert(key);
         }
         let flags = NodeFlags::of(&node);
+        // A filter or a transform paints past the bounds and lays nothing out: no `positions`
+        // drops the parent's range (`children_in_y`).
+        if let Some(prev) = &previous
+            && let Some(parent) = prev.parent
+            && ((prev.flags.bits ^ flags.bits) & NodeFlags::TRANSFORM != 0
+                || prev.node.style.get("filter") != node.style.get("filter"))
+        {
+            self.child_ranges.get_mut().remove(&parent);
+        }
         self.reindex(
             &node.id,
             previous
@@ -5067,6 +5089,8 @@ impl Tree {
         Ok(layout_id)
     }
     fn positions(&mut self, id: NodeKey, parent: (f64, f64)) -> Result<BoxRect, String> {
+        // Bounds change here, also outside a layout (a deferred subtree finishing).
+        self.child_ranges.get_mut().clear();
         let origin = self.layout_origin(id, parent)?;
         let entry = &mut self.entries[id];
         let layout = self
@@ -5970,18 +5994,78 @@ impl Tree {
 
     /// The children of `id` to paint at `offset` inside `clip`, in paint order (by stacking
     /// level, ties in document order): portals only when `portals`, and none `paint_node`
-    /// would paint nothing of. A long list costs a bounds test per row, not a paint call.
+    /// would paint nothing of. A long list in layout order costs a binary search
+    /// (`children_in_y`), any other a bounds test per row, not a paint call.
     fn paint_children(&self, id: &str, offset: Vec2, clip: BoxRect, portals: bool) -> Vec<String> {
         let entry = &self.entries[id];
-        self.hit_order(id, &entry.children)
-            .iter()
-            .map(|&child| &self.entries[child])
-            .filter(|child| {
-                (portals || !child.node.portal)
-                    && !self.paint_culled(&child.node.id, child, offset, clip)
+        let children = self.hit_order(id, &entry.children);
+        self.children_in_y(
+            entry.node.key,
+            &children,
+            clip.y0 + offset.y,
+            clip.y1 + offset.y,
+        )
+        .iter()
+        .map(|&child| &self.entries[child])
+        .filter(|child| {
+            (portals || !child.node.portal)
+                && !self.paint_culled(&child.node.id, child, offset, clip)
+        })
+        .map(|child| child.node.id.clone())
+        .collect()
+    }
+
+    /// The children of `id` whose bounds may reach from `min` to `max` (vertically, in its
+    /// content's coordinates): a binary search when a long list's bounds lie top to bottom in
+    /// order and none of its children paints or takes the pointer past them (a filter, a
+    /// transform, a state one too, or a running motion), with no layout pending; every child
+    /// otherwise. Each one left out is one `paint_culled` culls and no hit test reaches.
+    /// Whether a list lies so is kept per parent (`child_ranges`).
+    fn children_in_y<'a>(
+        &self,
+        id: NodeKey,
+        children: &'a [NodeKey],
+        min: f64,
+        max: f64,
+    ) -> &'a [NodeKey] {
+        #[cfg(test)]
+        if self.child_ranges_off {
+            return children;
+        }
+        if children.len() < 128
+            || self.dirty.text
+            || self.dirty.layout
+            || self.stacked_parents.contains(&id)
+            // Motions start and end without a patch: looked up each time (there are few).
+            || self.animating.iter().any(|child| {
+                self.entries
+                    .get(child)
+                    .is_some_and(|entry| entry.parent == Some(id))
             })
-            .map(|child| child.node.id.clone())
-            .collect()
+        {
+            return children;
+        }
+        let ordered = *self.child_ranges.borrow_mut().entry(id).or_insert_with(|| {
+            let mut previous = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            children.iter().all(|key| {
+                let entry = &self.entries[*key];
+                let next = (entry.bounds.y0, entry.bounds.y1);
+                let in_order = next.0 >= previous.0 && next.1 >= previous.1;
+                previous = next;
+                in_order
+                    && entry.flags.bits & NodeFlags::TRANSFORM == 0
+                    && entry.node.style.get("filter").is_none()
+            })
+        });
+        if !ordered {
+            return children;
+        }
+        #[cfg(test)]
+        self.child_ranges_used.set(self.child_ranges_used.get() + 1);
+        let start = children.partition_point(|key| self.entries[*key].bounds.y1 < min);
+        let visible = &children[start..];
+        let end = visible.partition_point(|key| self.entries[*key].bounds.y0 <= max);
+        &visible[..end]
     }
 
     /// Whether a node and its subtree lie wholly outside `clip` and nothing can bring them in:
@@ -7678,6 +7762,8 @@ impl Tree {
             return None;
         }
         let children = self.hit_order(id, &entry.children);
+        let y = mouse.y + offset.y + entry.scroll;
+        let children = self.children_in_y(entry.node.key, &children, y, y);
         for child in children.iter().rev() {
             if self.entries[child].node.portal && !entry.node.portal {
                 continue;
@@ -7827,6 +7913,8 @@ impl Tree {
             return None;
         }
         let children = self.hit_order(id, &entry.children);
+        let y = mouse.y + offset.y + entry.scroll;
+        let children = self.children_in_y(entry.node.key, &children, y, y);
         for child in children.iter().rev() {
             if self.entries[child].node.portal && !entry.node.portal {
                 continue;
