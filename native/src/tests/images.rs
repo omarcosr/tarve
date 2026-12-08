@@ -341,16 +341,18 @@ fn big_decodes_take_turns_and_a_scaled_baseline_jpeg_never_holds_its_full_size()
         )),
         image::ImageFormat::Png,
     );
-    let start = std::sync::Barrier::new(3);
+    // A PNG thumbnail, averaged from the rows as they decode, waits as its full decode would.
+    let start = std::sync::Barrier::new(4);
     std::thread::scope(|scope| {
-        for _ in 0..3 {
-            scope.spawn(|| {
+        for target in [DecodeTarget::Side(96), DecodeTarget::FULL].repeat(2) {
+            let (start, png) = (&start, &png);
+            scope.spawn(move || {
                 start.wait();
-                decode_remote_sized(&png, DecodeTarget::FULL).unwrap();
+                decode_remote_sized(png, target).unwrap();
             });
         }
     });
-    assert_eq!(big_probe::TOTAL.load(Ordering::SeqCst), turns + 3);
+    assert_eq!(big_probe::TOTAL.load(Ordering::SeqCst), turns + 4);
     assert_eq!(big_probe::MOST.load(Ordering::SeqCst), 1, "one at a time");
 }
 

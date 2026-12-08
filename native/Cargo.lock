@@ -4081,6 +4081,7 @@ dependencies = [
  "ndk-context",
  "notify-rust",
  "parley",
+ "png",
  "pollster",
  "rayon",
  "resvg",

@@ -40,6 +40,11 @@ multiple-versions = "allow"
 wildcards = "deny"
 # Workspace crates and the vendored patches are path dependencies without a version.
 allow-wildcard-paths = true
+deny = [
+  # PNG thumbnails read by rows (native/src/tree/image_decode/png_rows.rs) must decode with the
+  # png that image's full decode uses.
+  { crate = "png", deny-multiple-versions = true },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -4,6 +4,7 @@ use super::*;
 use std::io::{Read, Seek};
 
 mod jpeg;
+mod png_rows;
 use jpeg::{jpeg_dimensions, jpeg_scaled};
 
 /// Decoded sizes step through these longest sides (×1.5, ×1.33, …): a picture drawn a little
@@ -264,7 +265,8 @@ pub(crate) mod big_probe {
 }
 
 /// Decodes PNG, JPEG, WebP or ICO bytes at `target`: a JPEG straight at a reduced size where its
-/// DCT allows, anything else at its own size and then shrunk.
+/// DCT allows, a PNG averaged down row by row as it decodes, anything else at its own size and
+/// then shrunk.
 pub(crate) fn decode_raster_sized(
     bytes: &[u8],
     target: DecodeTarget,
@@ -277,7 +279,9 @@ pub(crate) fn decode_raster_sized(
         return decode_raster_image(bytes).map(DecodedImage::full);
     }
     let size = scaled_size(natural, side);
-    if let Some(image) = jpeg_scaled(bytes, size) {
+    if let Some(image) =
+        jpeg_scaled(bytes, size).or_else(|| png_rows::thumbnail(bytes, natural, size))
+    {
         return Ok(DecodedImage {
             image,
             natural,
