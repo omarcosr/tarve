@@ -109,6 +109,265 @@ impl PaintTarget for ProbeTarget {
     }
 }
 
+#[cfg(feature = "markdown")]
+#[test]
+fn streamed_markdown_lines_match_lines_shaped_from_scratch() {
+    // Appends that change earlier lines: a link whose reference comes later, a fence and a
+    // table still open, a last line without its line break going on.
+    let source = "[later][ref] and **bold** text\n\n```ts\nlet a = 1;\nlet b = 2;\n```\n\n\
+                  - one\n- two\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nLast line goes on\n\n\
+                  [ref]: https://example.com\n";
+    // Measured unwrapped first, as a flex layout does, then placed where it paints; the
+    // streamed one is measured at another width once placed, and placed again.
+    let lines = |engine: &mut TextEngine, node: &Node, remeasured: bool| {
+        let unwrapped = engine.measure(node.key, None);
+        let wrapped = engine.measure(node.key, Some(120.0));
+        engine.layout_markdown_lines(node.key, Some(120.0));
+        if remeasured {
+            engine.measure(node.key, Some(60.0));
+            engine.layout_markdown_lines(node.key, Some(120.0));
+        }
+        let lines = engine.markdown_lines[&node.key]
+            .iter()
+            .map(|line| {
+                let MarkdownLine {
+                    key,
+                    range,
+                    content_end,
+                    nowrap,
+                    block_start,
+                    layout,
+                    y,
+                    height,
+                    ..
+                } = line;
+                (
+                    *key,
+                    range.clone(),
+                    *content_end,
+                    *nowrap,
+                    *block_start,
+                    layout.len(),
+                    *y,
+                    *height,
+                )
+            })
+            .collect::<Vec<_>>();
+        (unwrapped, wrapped, lines)
+    };
+    let mut streamed = TextEngine::new();
+    let mut fresh = TextEngine::new();
+    let mut check = |source: &str, style: serde_json::Value| {
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "id":"markdown", "kind":"markdown", "style":style
+        }))
+        .unwrap();
+        let (text, rich) = crate::rich::markdown(source);
+        node.text = text;
+        node.rich = Some(Arc::new(rich));
+        // As a rendering landing does: the same text may come with other spans.
+        streamed.layouts.remove(&node.key);
+        streamed.prepare(&node);
+        fresh.forget(node.key, NodeKind::Markdown);
+        fresh.prepare(&node);
+        assert_eq!(
+            lines(&mut streamed, &node, true),
+            lines(&mut fresh, &node, false),
+            "after {source:?} in {style}"
+        );
+    };
+    for end in 1..=source.len() {
+        check(&source[..end], serde_json::json!({}));
+    }
+    // Edits and deletions before the end, then the same text in a larger font, and grown back.
+    let bold_gone = source.replacen("**bold** text", "text", 1);
+    let fence_edited = bold_gone.replacen("let b = 2;", "let b = 22; // edited", 1);
+    let item_gone = fence_edited.replacen("- one\n", "", 1);
+    for (version, style) in [
+        (bold_gone.as_str(), serde_json::json!({})),
+        (fence_edited.as_str(), serde_json::json!({})),
+        (item_gone.as_str(), serde_json::json!({})),
+        (item_gone.as_str(), serde_json::json!({"fontSize": 18})),
+        (source, serde_json::json!({"fontSize": 18})),
+    ] {
+        check(version, style);
+    }
+}
+
+/// A worker tells where a landed rendering first differs (`note_markdown_change`): the lines
+/// take it for that rendering only, and match lines shaped from scratch either way.
+#[cfg(feature = "markdown")]
+#[test]
+fn a_told_markdown_change_holds_only_for_the_rendering_it_was_told_for() {
+    let node_for = |text: &str, rich: RichContent| {
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "id":"markdown", "kind":"markdown", "style":{}
+        }))
+        .unwrap();
+        node.text = text.into();
+        node.rich = Some(Arc::new(rich));
+        node
+    };
+    let keys = |engine: &TextEngine, node: &Node| {
+        engine.markdown_lines[&node.key]
+            .iter()
+            .map(|line| (line.key, line.range.clone()))
+            .collect::<Vec<_>>()
+    };
+    // The same text, its first word bold in the later rendering.
+    let (text, rich) = crate::rich::markdown("first line\n\nmore\n");
+    let mut bold = rich.clone();
+    let RichContent::Text { spans, .. } = &mut bold else {
+        unreachable!("markdown renders text")
+    };
+    spans.insert(
+        0,
+        crate::rich::Span {
+            range: 0..5,
+            size: None,
+            weight: Some(700.0),
+            italic: false,
+            mono: false,
+            font_family: None,
+            role: None,
+            syntax: None,
+            underline: false,
+            strike: false,
+            href: None,
+        },
+    );
+    let (before, after) = (node_for(&text, rich), node_for(&text, bold));
+    let (from, to) = (before.rich.clone().unwrap(), after.rich.clone().unwrap());
+    let mut fresh = TextEngine::new();
+    fresh.prepare(&after);
+    for (told_to, first) in [
+        // Told for another rendering that changed nothing: not this one's.
+        (
+            Arc::new(to.as_ref().clone()),
+            crate::rich::FirstChange {
+                span: usize::MAX,
+                block: usize::MAX,
+            },
+        ),
+        (to.clone(), to.first_change_from(&from)),
+    ] {
+        let mut engine = TextEngine::new();
+        engine.prepare(&before);
+        engine.layouts.remove(&after.key);
+        engine.note_markdown_change(after.key, Arc::downgrade(&from), &told_to, first);
+        engine.prepare(&after);
+        assert_eq!(keys(&engine, &after), keys(&fresh, &after));
+    }
+}
+
+/// An older result lands and is shaped (a source streamed faster than it parses), then the
+/// newest, which the worker rendered from an earlier rendering than the shaped one: where it
+/// first differs from that one says nothing of the lines shaped since.
+#[cfg(feature = "markdown")]
+#[test]
+fn a_told_markdown_change_from_another_rendering_is_not_used() {
+    let node_for = |text: &str, rich: RichContent| {
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "id":"markdown", "kind":"markdown", "style":{}
+        }))
+        .unwrap();
+        node.text = text.into();
+        node.rich = Some(Arc::new(rich));
+        node
+    };
+    let keys = |engine: &TextEngine, node: &Node| {
+        engine.markdown_lines[&node.key]
+            .iter()
+            .map(|line| (line.key, line.range.clone()))
+            .collect::<Vec<_>>()
+    };
+    // The worker's base, the older result shaped since (its first word bold), and the newest,
+    // grown from the base: it first differs from the base past the first line.
+    let (base_text, base) = crate::rich::markdown("first line\n\nmore\n");
+    let mut older = base.clone();
+    let RichContent::Text { spans, .. } = &mut older else {
+        unreachable!("markdown renders text")
+    };
+    spans.insert(
+        0,
+        crate::rich::Span {
+            range: 0..5,
+            size: None,
+            weight: Some(700.0),
+            italic: false,
+            mono: false,
+            font_family: None,
+            role: None,
+            syntax: None,
+            underline: false,
+            strike: false,
+            href: None,
+        },
+    );
+    let (newest_text, newest) = crate::rich::markdown("first line\n\nmore\n\nnew\n");
+    let first = newest.first_change_from(&base);
+    let base = Arc::new(base);
+    let (older, newest) = (node_for(&base_text, older), node_for(&newest_text, newest));
+    let mut fresh = TextEngine::new();
+    fresh.prepare(&newest);
+    let mut engine = TextEngine::new();
+    engine.prepare(&older);
+    engine.layouts.remove(&newest.key);
+    engine.note_markdown_change(
+        newest.key,
+        Arc::downgrade(&base),
+        newest.rich.as_ref().unwrap(),
+        first,
+    );
+    engine.prepare(&newest);
+    assert_eq!(keys(&engine, &newest), keys(&fresh, &newest));
+}
+
+/// A first line whose larger last word wraps away at a narrow width: measured narrow and wide
+/// again from cached sizes, it reports the wide baseline it is measured at.
+#[cfg(feature = "markdown")]
+#[test]
+fn a_markdown_baseline_is_the_one_at_the_width_last_measured() {
+    let mut node: Node = serde_json::from_value(serde_json::json!({
+        "id":"markdown", "kind":"markdown", "style":{}
+    }))
+    .unwrap();
+    let (text, mut rich) = crate::rich::markdown("aaaa bbbb cccc\n\nnext\n");
+    let RichContent::Text { spans, .. } = &mut rich else {
+        unreachable!("markdown renders text")
+    };
+    let big = text.find("cccc").unwrap();
+    spans.push(crate::rich::Span {
+        range: big..big + 4,
+        size: Some(2.0),
+        weight: None,
+        italic: false,
+        mono: false,
+        font_family: None,
+        role: None,
+        syntax: None,
+        underline: false,
+        strike: false,
+        href: None,
+    });
+    node.text = text;
+    node.rich = Some(Arc::new(rich));
+    let baseline_at = |widths: &[f32]| {
+        let mut engine = TextEngine::new();
+        engine.prepare(&node);
+        for width in widths {
+            engine.measure(node.key, Some(*width));
+        }
+        engine.first_baseline(node.key).expect("a first line")
+    };
+    let (wide, narrow) = (baseline_at(&[300.0]), baseline_at(&[60.0]));
+    assert!(
+        wide > narrow,
+        "the larger word raises the wide first line: {wide} vs {narrow}"
+    );
+    assert_eq!(baseline_at(&[300.0, 60.0, 300.0]), wide);
+}
+
 #[test]
 fn a_code_gutter_number_shares_its_lines_baseline() {
     // Every number is its own Parley layout, but it must use the same font

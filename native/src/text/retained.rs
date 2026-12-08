@@ -7,9 +7,11 @@ impl TextEngine {
         self.layouts.retain(|id, _| keep(*id));
         self.measure_cache.retain(|id, _| keep(*id));
         self.markdown_lines.retain(|id, _| keep(*id));
-        self.markdown_styles.retain(|id, _| keep(*id));
+        self.markdown_shaped.retain(|id, _| keep(*id));
         self.markdown_scroll.retain(|(id, _), _| keep(*id));
+        self.markdown_changes.retain(|id, _| keep(*id));
         self.markdown_metrics.retain(|id, _| keep(*id));
+        self.markdown_measured.retain(|id, _| keep(*id));
         self.markdown_block_widths.retain(|id, _| keep(*id));
         self.signatures
             .retain(|id, _| self.layouts.contains_key(id));
@@ -57,10 +59,12 @@ impl TextEngine {
         match kind {
             NodeKind::Markdown => {
                 self.markdown_lines.remove(&id);
-                self.markdown_styles.remove(&id);
+                self.markdown_shaped.remove(&id);
                 self.markdown_scroll
                     .retain(|(markdown, _), _| *markdown != id);
+                self.markdown_changes.remove(&id);
                 self.markdown_metrics.remove(&id);
+                self.markdown_measured.remove(&id);
                 self.markdown_block_widths.remove(&id);
             }
             NodeKind::Code | NodeKind::Diff => {

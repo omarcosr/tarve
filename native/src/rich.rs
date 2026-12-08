@@ -69,7 +69,11 @@ pub enum MarkdownBlockKind {
         rows: Vec<Range<usize>>,
         header: Option<usize>,
     },
-    Code,
+    Code {
+        /// The language it is highlighted as, with its text's `syntax::hash64`: a later
+        /// rendering of a grown source reuses the highlight of a block of the same length.
+        highlight: Option<(syntax::LanguageId, u64)>,
+    },
     Quote,
 }
 
@@ -207,20 +211,24 @@ pub enum RichContent {
     },
 }
 
-struct Writer {
+#[cfg(feature = "markdown")]
+struct Writer<'a> {
     text: String,
     spans: Vec<Span>,
     task_markers: Vec<TaskMarker>,
     blocks: Vec<MarkdownBlock>,
+    code_reuse: Option<CodeReuse<'a>>,
 }
 
-impl Writer {
+#[cfg(feature = "markdown")]
+impl Writer<'_> {
     fn new() -> Self {
         Self {
             text: String::new(),
             spans: Vec::new(),
             task_markers: Vec::new(),
             blocks: Vec::new(),
+            code_reuse: None,
         }
     }
     fn push(&mut self, value: &str) {
@@ -244,6 +252,56 @@ impl Writer {
         if range.start < range.end {
             self.task_markers.push(TaskMarker { range, checked });
         }
+    }
+}
+
+/// The code blocks of the previous rendering, in order, with its syntax spans: the blocks of a
+/// grown source keep their order, so each new block is compared with the next previous one.
+#[cfg(feature = "markdown")]
+struct CodeReuse<'a> {
+    blocks: std::slice::Iter<'a, MarkdownBlock>,
+    syntax_spans: std::iter::Peekable<std::slice::Iter<'a, Span>>,
+}
+
+#[cfg(feature = "markdown")]
+impl CodeReuse<'_> {
+    /// Copies the syntax spans of the next previous block to `start` when it has the same
+    /// highlight and length as the new one.
+    fn reuse(
+        &mut self,
+        len: usize,
+        highlight: Option<(syntax::LanguageId, u64)>,
+        start: usize,
+        spans: &mut Vec<Span>,
+    ) -> bool {
+        let Some(block) = self
+            .blocks
+            .find(|block| matches!(block.kind, MarkdownBlockKind::Code { .. }))
+        else {
+            return false;
+        };
+        if highlight.is_none()
+            || block.kind != (MarkdownBlockKind::Code { highlight })
+            || block.range.len() != len
+        {
+            return false;
+        }
+        while let Some(span) = self.syntax_spans.peek() {
+            if span.syntax.is_some() && span.range.start >= block.range.end {
+                break;
+            }
+            let span = self.syntax_spans.next().expect("peeked span");
+            if span.syntax.is_some()
+                && span.range.start >= block.range.start
+                && span.range.end <= block.range.end
+            {
+                let shift = |at| at - block.range.start + start;
+                let mut copy = Span::at(shift(span.range.start)..shift(span.range.end));
+                copy.syntax = span.syntax;
+                spans.push(copy);
+            }
+        }
+        true
     }
 }
 
@@ -454,14 +512,23 @@ fn render_node<'a>(node: &'a AstNode<'a>, writer: &mut Writer, depth: usize) {
             // to retint it without reparsing.
             span.role = Some(ToneRole::Code);
             writer.span(span);
-            let language = block.info.split_whitespace().next().unwrap_or("");
-            for mut span in code_spans(literal, (!language.is_empty()).then_some(language), None) {
-                span.range = (span.range.start + start)..(span.range.end + start);
-                writer.span(span);
+            let hint = block.info.split_whitespace().next();
+            let highlight = syntax::detect_language(hint, None, literal.lines().next())
+                .map(|language| (language, syntax::hash64(literal)));
+            // An empty block is left out of the rendering: it has no previous block to match.
+            let reused = !literal.is_empty()
+                && writer.code_reuse.as_mut().is_some_and(|reuse| {
+                    reuse.reuse(literal.len(), highlight, start, &mut writer.spans)
+                });
+            if !reused
+                && let Some((language, hash)) = highlight
+                && let Some(document) = syntax::highlight_cached_language(literal, language, hash)
+            {
+                extend_code_spans(&mut writer.spans, literal, &document, start);
             }
             writer.blocks.push(MarkdownBlock {
                 range: start..writer.text.len(),
-                kind: MarkdownBlockKind::Code,
+                kind: MarkdownBlockKind::Code { highlight },
             });
             writer.breaks(2);
         }
@@ -522,6 +589,16 @@ fn render_node<'a>(node: &'a AstNode<'a>, writer: &mut Writer, depth: usize) {
 
 #[cfg(feature = "markdown")]
 pub fn markdown(source: &str) -> (String, RichContent) {
+    markdown_with_previous(source, None)
+}
+
+/// `markdown` of a source grown from the one `previous` rendered: code blocks it rendered the
+/// same keep their highlight instead of being highlighted again.
+#[cfg(feature = "markdown")]
+pub(super) fn markdown_with_previous(
+    source: &str,
+    previous: Option<&RichContent>,
+) -> (String, RichContent) {
     let arena = Arena::new();
     let mut options = Options::default();
     options.extension.table = true;
@@ -530,6 +607,12 @@ pub fn markdown(source: &str) -> (String, RichContent) {
     options.extension.autolink = true;
     let root = parse_document(&arena, source, &options);
     let mut writer = Writer::new();
+    if let Some(RichContent::Text { blocks, spans, .. }) = previous {
+        writer.code_reuse = Some(CodeReuse {
+            blocks: blocks.iter(),
+            syntax_spans: spans.iter().peekable(),
+        });
+    }
     render_node(root, &mut writer, 0);
     let len = writer.text.trim_end_matches('\n').len();
     writer.text.truncate(len);
@@ -583,12 +666,21 @@ pub fn markdown(source: &str) -> (String, RichContent) {
     )
 }
 
-fn code_spans(code: &str, language: Option<&str>, path: Option<&str>) -> Vec<Span> {
-    let Some(document) = syntax::highlight_cached(code, language, path) else {
-        return Vec::new();
-    };
-    let mut spans = Vec::new();
-    let mut line_start = 0usize;
+#[cfg(not(feature = "markdown"))]
+pub(super) fn markdown_with_previous(
+    source: &str,
+    _previous: Option<&RichContent>,
+) -> (String, RichContent) {
+    markdown(source)
+}
+
+fn extend_code_spans(
+    spans: &mut Vec<Span>,
+    code: &str,
+    document: &syntax::HighlightedDocument,
+    start: usize,
+) {
+    let mut line_start = start;
     for (line_index, line) in code.split_inclusive('\n').enumerate() {
         if let Some(line_spans) = document.lines.get(line_index) {
             spans.extend(line_spans.iter().map(|highlight| {
@@ -600,18 +692,73 @@ fn code_spans(code: &str, language: Option<&str>, path: Option<&str>) -> Vec<Spa
         }
         line_start += line.len();
     }
-    spans
 }
 
 pub fn code(code: &str, language: Option<&str>, path: Option<&str>) -> RichContent {
+    let mut spans = Vec::new();
+    if let Some(document) = syntax::highlight_cached(code, language, path) {
+        // Sized once: grown a push at a time, a long file's spans held up to twice the memory
+        // they fill, and allocated up to four times that while growing.
+        spans.reserve_exact(document.lines.iter().map(Vec::len).sum());
+        extend_code_spans(&mut spans, code, &document, 0);
+    }
     RichContent::Text {
-        spans: code_spans(code, language, path),
+        spans,
         task_markers: Vec::new(),
         blocks: Vec::new(),
     }
 }
 
+/// Where a rendering first differs from an earlier one: the start of the first span and of the
+/// first block that differ (`usize::MAX` for none). Everything before both is the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FirstChange {
+    pub(crate) span: usize,
+    pub(crate) block: usize,
+}
+
+/// Where the first item of `old` or `new` that differs starts (`usize::MAX` for none): every
+/// item before the longest equal start is the same in both.
+fn first_change<T: PartialEq>(old: &[T], new: &[T], start: impl Fn(&T) -> usize) -> usize {
+    let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    old[same..]
+        .iter()
+        .chain(&new[same..])
+        .map(start)
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
 impl RichContent {
+    /// Where this rendering first differs from `previous`.
+    pub(crate) fn first_change_from(&self, previous: &RichContent) -> FirstChange {
+        fn parts(rich: &RichContent) -> (&[Span], &[MarkdownBlock]) {
+            match rich {
+                RichContent::Text { spans, blocks, .. } => (spans, blocks),
+                _ => (&[], &[]),
+            }
+        }
+        let ((old_spans, old_blocks), (spans, blocks)) = (parts(previous), parts(self));
+        FirstChange {
+            span: first_change(old_spans, spans, |span| span.range.start),
+            block: first_change(old_blocks, blocks, |block| block.range.start),
+        }
+    }
+
+    /// More code blocks than the syntax cache keeps: rendering it again highlights them all
+    /// again, unless they are reused (`markdown_with_previous`).
+    pub(super) fn markdown_fences_exceed_cache(&self) -> bool {
+        let Self::Text { blocks, .. } = self else {
+            return false;
+        };
+        blocks.len() > syntax::MAX_CACHE_DOCUMENTS
+            && blocks
+                .iter()
+                .filter(|block| matches!(block.kind, MarkdownBlockKind::Code { .. }))
+                .nth(syntax::MAX_CACHE_DOCUMENTS)
+                .is_some()
+    }
+
     /// Text without any styling.
     pub fn plain() -> Self {
         Self::Text {

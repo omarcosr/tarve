@@ -6,13 +6,15 @@
 use super::RichContent;
 use crate::image_loader::Notify;
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 /// WebAssembly has no threads: everything parses with the update there.
 pub(crate) const BACKGROUND: bool = cfg!(not(target_arch = "wasm32"));
 
 pub(crate) enum Input {
-    Markdown(String),
+    /// The source, and the rendering of the source it grew from: past the syntax cache's limit
+    /// its highlights are reused, and where the new rendering first differs from it is told.
+    Markdown(String, Option<Arc<RichContent>>),
     Code {
         text: String,
         language: Option<String>,
@@ -21,8 +23,13 @@ pub(crate) enum Input {
 }
 
 pub(crate) enum Output {
-    /// The rendered text and its styling.
-    Markdown(String, RichContent),
+    /// The rendered text and its styling, with where it first differs from the rendering it
+    /// grew from: found here, its landing need not compare the two.
+    Markdown(
+        String,
+        RichContent,
+        Option<(Weak<RichContent>, super::FirstChange)>,
+    ),
     Code(RichContent),
 }
 
@@ -277,17 +284,22 @@ fn run(job: Job) -> Done {
     let mut source = String::new();
     let (language, path) = match &job.input {
         Input::Code { language, path, .. } => (language.clone(), path.clone()),
-        Input::Markdown(_) => (None, None),
+        Input::Markdown(..) => (None, None),
     };
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.input {
-        Input::Markdown(markdown) => {
+        Input::Markdown(markdown, previous) => {
             #[cfg(test)]
             assert!(!markdown.contains(PANIC_PROBE), "the parser panics");
             #[cfg(test)]
             stall::check(&markdown);
-            let (text, rich) = super::markdown(&markdown);
+            let reused = previous
+                .as_deref()
+                .filter(|previous| previous.markdown_fences_exceed_cache());
+            let (text, rich) = super::markdown_with_previous(&markdown, reused);
+            let change = previous
+                .map(|previous| (Arc::downgrade(&previous), rich.first_change_from(&previous)));
             source = markdown;
-            Output::Markdown(text, rich)
+            Output::Markdown(text, rich, change)
         }
         Input::Code {
             text,
@@ -329,7 +341,7 @@ mod tests {
 
     #[test]
     fn a_waited_job_goes_ahead_of_those_queued_before_it() {
-        let markdown = |source: String| Input::Markdown(source);
+        let markdown = |source: String| Input::Markdown(source, None);
         let mut worker = Worker::default();
         let job = |id: &str, input| Job {
             id: id.into(),
@@ -405,16 +417,16 @@ mod tests {
             source.push_str(&format!("let markdown_resume_probe_{i} = {i};\n"));
         }
         let mut worker = Worker::default();
-        let first = finish(&mut worker, 1, Input::Markdown(source.clone()));
+        let first = finish(&mut worker, 1, Input::Markdown(source.clone(), None));
         assert_eq!(first.lines_parsed, 300);
         source.push_str("let markdown_resume_probe_300 = 300;\n");
-        let grown = finish(&mut worker, 2, Input::Markdown(source.clone()));
+        let grown = finish(&mut worker, 2, Input::Markdown(source.clone(), None));
         assert!(
             grown.lines_parsed < first.lines_parsed,
             "parsed {} of 301 fence lines again",
             grown.lines_parsed
         );
-        let Ok(Output::Markdown(text, rich)) = grown.output else {
+        let Ok(Output::Markdown(text, rich, _)) = grown.output else {
             panic!("a Markdown job gives Markdown");
         };
         assert_eq!((text, rich), super::super::markdown(&source));

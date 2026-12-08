@@ -125,13 +125,17 @@ impl Tree {
             return None;
         }
         let previous = previous
-            .map(|entry| &*entry.node)
-            .filter(|prev| prev.kind == node.kind)
+            .filter(|entry| entry.node.kind == node.kind)
             .filter(|_| !waited.is_some_and(|pending| pending.unrendered));
         let (input, appended_ms) = if node.kind == "markdown" {
-            let input = Input::Markdown(node.extra().source.clone());
+            let appended = previous
+                .filter(|entry| node.extra().source.starts_with(&entry.node.extra().source));
+            let input = Input::Markdown(
+                node.extra().source.clone(),
+                appended.and_then(|entry| entry.node.rich.clone()),
+            );
             // Appended to: the last rendering is the start of the new one.
-            match previous.filter(|prev| node.extra().source.starts_with(&prev.extra().source)) {
+            match appended.map(|entry| &*entry.node) {
                 Some(prev) => {
                     node.text.clone_from(&prev.text);
                     node.rich.clone_from(&prev.rich);
@@ -153,7 +157,7 @@ impl Tree {
                 path: (!node.extra().path.is_empty()).then(|| node.extra().path.clone()),
             };
             // Appended to: the last highlight still styles the text it had.
-            match previous.filter(|prev| {
+            match previous.map(|entry| &*entry.node).filter(|prev| {
                 prev.extra().language == node.extra().language
                     && prev.extra().path == node.extra().path
                     && node.text.starts_with(&prev.text)
@@ -279,9 +283,14 @@ impl Tree {
                 continue;
             }
             match output {
-                Output::Markdown(text, rich) => {
+                Output::Markdown(text, rich, change) => {
+                    let rich = Arc::new(rich);
+                    if let Some((from, first)) = change {
+                        self.text
+                            .note_markdown_change(entry.node.key, from, &rich, first);
+                    }
                     entry.node.text = text;
-                    entry.node.rich = Some(Arc::new(rich));
+                    entry.node.rich = Some(rich);
                 }
                 Output::Code(rich) => entry.node.rich = Some(Arc::new(rich)),
             }

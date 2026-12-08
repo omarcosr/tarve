@@ -2140,6 +2140,109 @@ mod tests {
         );
     }
 
+    /// A box that clips a text growing in it (a streamed answer): the clips grow, what they
+    /// hold stays the same.
+    #[test]
+    fn cpu_a_clip_that_grows_redraws_only_what_it_uncovers() {
+        let clipped = |height: f64| {
+            record(|target| {
+                target.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(250, 250, 250),
+                    &Rect::new(0.0, 0.0, 256.0, 192.0),
+                );
+                let scale = Affine::scale(1.25);
+                target.push_clip(
+                    Fill::NonZero,
+                    scale,
+                    &RoundedRect::new(8.0, 8.0, 160.0, 8.0 + height, 0.0),
+                );
+                target.push_clip(
+                    Fill::NonZero,
+                    scale,
+                    &Rect::new(10.0, 10.0, 158.0, 6.0 + height),
+                );
+                for row in 0..12 {
+                    let y = 12.0 + f64::from(row) * 12.0;
+                    target.fill(
+                        Fill::NonZero,
+                        scale,
+                        Color::from_rgb8(40, 40, 200),
+                        &Rect::new(12.0, y, 150.0, y + 8.0),
+                    );
+                }
+                target.pop_layer();
+                target.pop_layer();
+            })
+        };
+        let grown = assert_partial_matches(&clipped(100.0), &clipped(400.0))
+            .expect("the rows it uncovered redraw");
+        assert!(
+            grown.y0 >= 1.25 * 100.0,
+            "the rows it showed before redraw: {grown:?}"
+        );
+        assert_partial_matches(&clipped(400.0), &clipped(60.0)).expect("the rows it hides redraw");
+        assert!(
+            damage(&clipped(400.0), &clipped(800.0))
+                .iter()
+                .all(|rect| rect.y0 >= H as f64),
+            "grown out of the frame, nothing in it changes"
+        );
+    }
+
+    /// Text in a clip that grows from whole device pixels to a fraction of one (125%): blended
+    /// from cached masks in the one, rasterized in the other, so it all redraws.
+    #[test]
+    fn cpu_text_in_a_clip_that_grows_to_a_fractional_edge_redraws() {
+        let bytes = include_bytes!("../../packages/headless/fonts/InterVariable.ttf").to_vec();
+        let charmap = swash::FontRef::from_index(&bytes, 0)
+            .expect("font")
+            .charmap();
+        let ids: Vec<u32> = "Hamburgefonstiv"
+            .chars()
+            .map(|c| u32::from(charmap.map(c)))
+            .collect();
+        let font =
+            vello::peniko::FontData::new(vello::peniko::Blob::new(std::sync::Arc::new(bytes)), 0);
+        let clipped = |bottom: f64| {
+            record(|target| {
+                target.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(250, 250, 250),
+                    &Rect::new(0.0, 0.0, 256.0, 192.0),
+                );
+                let scale = Affine::scale(1.25);
+                target.push_clip(Fill::NonZero, scale, &Rect::new(8.0, 8.0, 160.0, bottom));
+                for row in 0..4 {
+                    let glyphs: Vec<crate::paint::PaintGlyph> = ids
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &id)| crate::paint::PaintGlyph {
+                            id,
+                            x: 10.3 + 9.1 * index as f32,
+                            y: 24.35 + 22.0 * row as f32,
+                        })
+                        .collect();
+                    target.draw_glyphs(
+                        &font,
+                        14.0,
+                        &[],
+                        scale,
+                        Color::from_rgb8(20, 20, 20),
+                        &glyphs,
+                    );
+                }
+                target.pop_layer();
+            })
+        };
+        // 128 and 136 end on whole pixels at 125%, 129 and 137 a quarter into one.
+        assert_partial_matches(&clipped(128.0), &clipped(129.0)).expect("the text redraws");
+        assert_partial_matches(&clipped(129.0), &clipped(136.0)).expect("the text redraws");
+        assert_partial_matches(&clipped(129.0), &clipped(137.0)).expect("the edge redraws");
+    }
+
     /// A glyph run crossing two damage regions, covered by a later box in one of them only:
     /// each region draws it as the whole frame does (blended from masks or rasterized).
     #[test]

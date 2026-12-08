@@ -2,8 +2,8 @@ use crate::{
     paint::{FauxBold, PaintGlyph, PaintTarget},
     protocol::{Node, NodeKey, NodeKind},
     rich::{
-        DiffRow, DiffRowKind, MarkdownBlock, MarkdownBlockKind, RichContent, Span, TaskMarker,
-        ToneRole,
+        DiffRow, DiffRowKind, FirstChange, MarkdownBlock, MarkdownBlockKind, RichContent, Span,
+        TaskMarker, ToneRole,
     },
     syntax::HighlightKind,
 };
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use unicode_segmentation::UnicodeSegmentation;
 use vello::{
     kurbo::{Affine, BezPath, Rect, RoundedRect, Stroke},
@@ -362,7 +362,7 @@ fn draw_markdown_blocks<P: PaintTarget>(
             continue;
         };
         match &block.kind {
-            MarkdownBlockKind::Code => target.fill(
+            MarkdownBlockKind::Code { .. } => target.fill(
                 Fill::NonZero,
                 transform,
                 crate::tree::color(node.string("markdownCodeBackground", "#f6f8fa")),
@@ -851,6 +851,9 @@ struct MeasureCache {
 /// A paint width's ellipsized layout (`None` when the text fits), with the ellipsis advance.
 type Truncated = (u32, Option<f32>, Option<Layout<TextBrush>>);
 
+/// A width a markdown was measured at (`None`: unbounded), and its size there.
+type MarkdownSizeAt = (Option<f32>, (f32, f32));
+
 pub struct TextEngine {
     measure_cache: HashMap<NodeKey, MeasureCache>,
     fonts: FontContext,
@@ -862,6 +865,9 @@ pub struct TextEngine {
     /// is presented (`Tree::release_retired_text`): freeing a list's worth of them held up the
     /// update that replaced them.
     pub(crate) retired: Vec<Arc<Layout<TextBrush>>>,
+    /// Renderings markdown lines were shaped from before, freed with `retired`: the last hold
+    /// on a large one would otherwise free it in the layout that replaced it.
+    pub(crate) retired_rich: Vec<Arc<RichContent>>,
     /// Texts whose layout was dropped while far offscreen (`evict`), with their first
     /// baseline: their sizes stay in `measure_cache`, and `prepare` shapes them again when
     /// they are needed (`Tree::ensure_text`).
@@ -870,10 +876,15 @@ pub struct TextEngine {
     /// a layout reaches them or they paint, as `evicted` ones.
     pub(crate) unshaped: HashSet<NodeKey>,
     markdown_lines: HashMap<NodeKey, Vec<MarkdownLine>>,
-    /// The style hash each markdown's lines were shaped with.
-    markdown_styles: HashMap<NodeKey, u64>,
+    /// What each markdown's lines were shaped from.
+    markdown_shaped: HashMap<NodeKey, MarkdownShaped>,
+    /// The rendering each markdown's worker result landed with, not shaped yet.
+    markdown_changes: HashMap<NodeKey, MarkdownChange>,
     markdown_scroll: HashMap<(NodeKey, usize), f32>,
-    markdown_metrics: HashMap<NodeKey, (Option<f32>, (f32, f32))>,
+    markdown_metrics: HashMap<NodeKey, MarkdownSizeAt>,
+    /// The widths each markdown's lines were measured at since they were shaped, the last
+    /// first, with their size there: its first baseline is the one at the last.
+    markdown_measured: HashMap<NodeKey, Vec<MarkdownSizeAt>>,
     markdown_block_widths: HashMap<NodeKey, HashMap<usize, f32>>,
     pub(crate) diff_layouts: HashMap<NodeKey, HashMap<usize, DiffRowLayouts>>,
     pub(crate) code_gutter_layouts: HashMap<NodeKey, Vec<Layout<TextBrush>>>,
@@ -946,8 +957,11 @@ pub struct TextEngine {
 /// A shared layout's size at a width (`TextEngine::shared_sizes`), with its line width there.
 type SharedSize = (std::sync::Weak<Layout<TextBrush>>, f32, (f32, f32));
 
-/// A markdown line's layout, the width it is broken at and its height, kept for reuse.
-type ReusedLine = (Layout<TextBrush>, Option<Option<u32>>, f32);
+/// A markdown line's size broken at a wrap width (`None`: unwrapped), and its first baseline.
+type LineSize = (Option<u32>, (f32, f32), f32);
+
+/// A markdown line's layout, the width it is broken at and its sizes, kept for reuse.
+type ReusedLine = (Layout<TextBrush>, Option<Option<u32>>, Vec<LineSize>);
 
 struct MarkdownLine {
     /// Hash of what shaped `layout` (its text, spans and wrapping): an equal line of the
@@ -960,8 +974,64 @@ struct MarkdownLine {
     nowrap: bool,
     block_start: Option<usize>,
     layout: Layout<TextBrush>,
+    /// Its sizes at the last few widths it was broken at: measuring the lines at another width
+    /// breaks only those not measured there before, and leaves the rest broken where they paint.
+    sizes: Vec<LineSize>,
     y: f32,
     height: f32,
+}
+
+impl MarkdownLine {
+    fn break_at(&mut self, wrap: Option<f32>) {
+        let key = wrap.map(f32::to_bits);
+        if self.broken != Some(key) {
+            self.layout.break_all_lines(wrap);
+            self.broken = Some(key);
+        }
+    }
+    /// Its width and height broken at `wrap`.
+    fn size(&mut self, wrap: Option<f32>) -> (f32, f32) {
+        let key = wrap.map(f32::to_bits);
+        if let Some((_, size, _)) = self.sizes.iter().find(|(width, ..)| *width == key) {
+            return *size;
+        }
+        self.break_at(wrap);
+        let size = (self.layout.width(), self.layout.height().max(1.0));
+        let baseline = self
+            .layout
+            .lines()
+            .next()
+            .map_or(0.0, |line| line.metrics().baseline);
+        if self.sizes.len() >= 4 {
+            self.sizes.remove(0);
+        }
+        self.sizes.push((key, size, baseline));
+        size
+    }
+    /// Its first line's baseline broken at `wrap`, if it was measured there.
+    fn baseline(&self, wrap: Option<f32>) -> Option<f32> {
+        let key = wrap.map(f32::to_bits);
+        self.sizes
+            .iter()
+            .find(|(width, ..)| *width == key)
+            .map(|(.., baseline)| *baseline)
+    }
+}
+
+/// What a markdown's lines were shaped from: the next content compares with it directly.
+struct MarkdownShaped {
+    /// The node's style hash.
+    style: u64,
+    content: String,
+    rich: Arc<RichContent>,
+}
+
+/// A rendering of a markdown landed from the worker, with where it first differs from the one
+/// it grew from (`TextEngine::note_markdown_change`).
+struct MarkdownChange {
+    from: Weak<RichContent>,
+    to: Weak<RichContent>,
+    first: FirstChange,
 }
 
 pub(crate) struct DiffRowLayouts {
@@ -1632,12 +1702,15 @@ impl TextEngine {
             context: LayoutContext::new(),
             layouts: HashMap::default(),
             retired: Vec::new(),
+            retired_rich: Vec::new(),
             evicted: HashMap::default(),
             unshaped: HashSet::default(),
             markdown_lines: HashMap::default(),
-            markdown_styles: HashMap::default(),
+            markdown_shaped: HashMap::default(),
+            markdown_changes: HashMap::default(),
             markdown_scroll: HashMap::default(),
             markdown_metrics: HashMap::default(),
+            markdown_measured: HashMap::default(),
             markdown_block_widths: HashMap::default(),
             diff_layouts: HashMap::default(),
             code_gutter_layouts: HashMap::default(),
@@ -1725,6 +1798,7 @@ impl TextEngine {
             self.unwrapped.remove(&node.key);
             self.prealigned.remove(&node.key);
             self.markdown_lines.remove(&node.key);
+            self.markdown_shaped.remove(&node.key);
             // No span reaches into an empty window: none is pushed.
             let empty = Arc::new(self.build_text_layout_at(node, "", 0, Some((0, true))));
             self.layouts.insert(node.key, empty);
@@ -1845,6 +1919,7 @@ impl TextEngine {
         self.prealigned.insert(node.key);
         self.layouts.insert(node.key, layout);
         self.markdown_lines.remove(&node.key);
+        self.markdown_shaped.remove(&node.key);
         self.set_signature(node.key, signature);
         self.alignments.insert(node.key, alignment_for_node(node));
         self.shapes += 1;
@@ -2005,28 +2080,100 @@ impl TextEngine {
             (width.to_bits(), Some(ellipsis_advance), Some(result)),
         );
     }
-    /// One layout per source line. A line whose text, spans and wrapping are those of a line
-    /// of the previous content (same style) keeps that line's layout: a document that grows
-    /// (a streamed answer) shapes only its new lines.
+    /// One layout per source line. With the style it was shaped with, the lines before the
+    /// first change from the previous content keep their layouts as they are, and a later line
+    /// whose text, spans and wrapping are those of a previous line keeps that line's layout:
+    /// a document that grows (a streamed answer) shapes only its new lines, and looks at no
+    /// line before them.
+    /// A markdown's rendering `to` landed from the worker, which found where it first differs
+    /// from `from`, the rendering it grew from.
+    pub(crate) fn note_markdown_change(
+        &mut self,
+        id: NodeKey,
+        from: Weak<RichContent>,
+        to: &Arc<RichContent>,
+        first: FirstChange,
+    ) {
+        self.markdown_changes.insert(
+            id,
+            MarkdownChange {
+                from,
+                to: Arc::downgrade(to),
+                first,
+            },
+        );
+    }
     fn prepare_markdown_lines(&mut self, node: &Node, content: &str, style: u64) {
-        let Some(RichContent::Text { spans, blocks, .. }) = node.rich.as_deref() else {
+        let Some(rich) = node.rich.as_ref() else {
             return;
         };
-        let mut reusable: HashMap<u64, Vec<ReusedLine>> = HashMap::default();
-        if self.markdown_styles.get(&node.key) == Some(&style)
-            && let Some(old) = self.markdown_lines.remove(&node.key)
+        let RichContent::Text { spans, blocks, .. } = &**rich else {
+            return;
+        };
+        let old = self.markdown_lines.remove(&node.key);
+        let change = self.markdown_changes.remove(&node.key);
+        let shaped = self.markdown_shaped.remove(&node.key);
+        let (mut lines, kept) = match (old, shaped.as_ref().filter(|shaped| shaped.style == style))
         {
-            for line in old.into_iter().rev() {
-                reusable
-                    .entry(line.key)
-                    .or_default()
-                    .push((line.layout, line.broken, line.height));
+            (Some(old), Some(shaped)) => {
+                let first = if Arc::ptr_eq(&shaped.rich, rich) {
+                    FirstChange {
+                        span: usize::MAX,
+                        block: usize::MAX,
+                    }
+                } else {
+                    // Told by the worker that rendered it, the spans need no comparing here.
+                    match change.filter(|change| {
+                        std::ptr::eq(change.from.as_ptr(), Arc::as_ptr(&shaped.rich))
+                            && std::ptr::eq(change.to.as_ptr(), Arc::as_ptr(rich))
+                    }) {
+                        Some(change) => change.first,
+                        None => rich.first_change_from(&shaped.rich),
+                    }
+                };
+                let common = chunks::common_prefix(&shaped.content, content);
+                // A line ending with its line break: one ending the content may go on.
+                let kept = old
+                    .iter()
+                    .take_while(|line| {
+                        line.content_end < line.range.end
+                            && line.range.end <= common
+                            && line.content_end <= first.span
+                            && line.range.start < first.block
+                    })
+                    .count();
+                (old, kept)
             }
+            _ => (Vec::new(), 0),
+        };
+        let mut reusable: HashMap<u64, Vec<ReusedLine>> = HashMap::default();
+        for line in lines.drain(kept..).rev() {
+            reusable
+                .entry(line.key)
+                .or_default()
+                .push((line.layout, line.broken, line.sizes));
         }
-        self.markdown_styles.insert(node.key, style);
+        let mut source = match shaped {
+            Some(shaped) => {
+                self.retired_rich.push(shaped.rich);
+                shaped.content
+            }
+            None => String::new(),
+        };
+        source.clear();
+        source.push_str(content);
+        self.markdown_shaped.insert(
+            node.key,
+            MarkdownShaped {
+                style,
+                content: source,
+                rich: rich.clone(),
+            },
+        );
+        let tail = lines.last().map_or(0, |line| line.range.end);
         let parts: Vec<(usize, usize, usize)> = {
-            let mut start = 0;
-            content
+            let mut start = tail;
+            content[tail..]
                 .split_inclusive('\n')
                 .map(|part| {
                     let end = start + part.len();
@@ -2038,7 +2185,7 @@ impl TextEngine {
         };
         // Spans and code/table blocks by line, in the order they were pushed before: each
         // line looks at its own instead of every span after it.
-        let mut spans_by_end: Vec<_> = spans.iter().collect();
+        let mut spans_by_end: Vec<_> = spans.iter().filter(|span| span.range.end > tail).collect();
         spans_by_end.sort_by_key(|span| span.range.end);
         let mut line_spans: Vec<Vec<&Span>> = vec![Vec::new(); parts.len()];
         for span in spans_by_end {
@@ -2054,10 +2201,11 @@ impl TextEngine {
         let mut blocks_by_end: Vec<_> = blocks
             .iter()
             .filter(|block| {
-                matches!(
-                    block.kind,
-                    MarkdownBlockKind::Code | MarkdownBlockKind::Table { .. }
-                )
+                block.range.end > tail
+                    && matches!(
+                        block.kind,
+                        MarkdownBlockKind::Code { .. } | MarkdownBlockKind::Table { .. }
+                    )
             })
             .collect();
         blocks_by_end.sort_by_key(|block| block.range.end);
@@ -2069,7 +2217,7 @@ impl TextEngine {
                 slot.get_or_insert(block.range.start);
             }
         }
-        let mut lines = Vec::with_capacity(parts.len() + 1);
+        lines.reserve(parts.len() + 1);
         for (index, (start, end, content_end)) in parts.iter().copied().enumerate() {
             let value = &content[start..content_end];
             let block_start = line_blocks[index];
@@ -2084,7 +2232,7 @@ impl TextEngine {
                 })
                 .collect();
             let key = markdown_line_key(value, nowrap, &local);
-            let (layout, broken, height) = match reusable.get_mut(&key).and_then(Vec::pop) {
+            let (layout, broken, sizes) = match reusable.get_mut(&key).and_then(Vec::pop) {
                 Some(reused) => reused,
                 None => {
                     let mut builder =
@@ -2104,7 +2252,7 @@ impl TextEngine {
                     for span in &local {
                         push_span(&mut builder, span, node, node.font_size(14.0));
                     }
-                    (compact(builder.build(value)), None, 0.0)
+                    (compact(builder.build(value)), None, Vec::new())
                 }
             };
             lines.push(MarkdownLine {
@@ -2115,13 +2263,14 @@ impl TextEngine {
                 nowrap,
                 block_start,
                 layout,
+                sizes,
                 y: 0.0,
-                height,
+                height: 0.0,
             });
         }
         if content.is_empty() || content.ends_with('\n') {
             let key = !markdown_line_key("", false, &[]);
-            let (layout, broken, height) = match reusable.get_mut(&key).and_then(Vec::pop) {
+            let (layout, broken, sizes) = match reusable.get_mut(&key).and_then(Vec::pop) {
                 Some(reused) => reused,
                 None => {
                     let mut builder = self.context.ranged_builder(&mut self.fonts, "", 1.0, true);
@@ -2129,7 +2278,7 @@ impl TextEngine {
                     builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
                         node.number("lineHeight", 1.5),
                     )));
-                    (builder.build(""), None, 0.0)
+                    (builder.build(""), None, Vec::new())
                 }
             };
             lines.push(MarkdownLine {
@@ -2140,12 +2289,14 @@ impl TextEngine {
                 nowrap: false,
                 block_start: None,
                 layout,
+                sizes,
                 y: 0.0,
-                height,
+                height: 0.0,
             });
         }
         self.markdown_lines.insert(node.key, lines);
         self.markdown_metrics.remove(&node.key);
+        self.markdown_measured.remove(&node.key);
         self.markdown_block_widths.remove(&node.key);
         self.markdown_scroll.retain(|(id, start), _| {
             id != &node.key || blocks.iter().any(|block| block.range.start == *start)
@@ -2163,20 +2314,17 @@ impl TextEngine {
         let mut block_widths = HashMap::<usize, f32>::default();
         for line in lines {
             let wrap = if line.nowrap { None } else { width };
-            let key = wrap.map(f32::to_bits);
-            if line.broken != Some(key) {
-                line.layout.break_all_lines(wrap);
-                line.broken = Some(key);
-                line.height = line.layout.height().max(1.0);
-            }
+            line.break_at(wrap);
+            let (line_width, height) = line.size(wrap);
+            line.height = height;
             line.y = y;
-            y += line.height;
-            max_width = max_width.max(line.layout.width());
+            y += height;
+            max_width = max_width.max(line_width);
             if let Some(block) = line.block_start {
                 block_widths
                     .entry(block)
-                    .and_modify(|width| *width = width.max(line.layout.width()))
-                    .or_insert_with(|| line.layout.width());
+                    .and_modify(|width| *width = width.max(line_width))
+                    .or_insert(line_width);
             }
         }
         if let Some(viewport_width) = width {
@@ -2293,9 +2441,44 @@ impl TextEngine {
         let last = lines.partition_point(|line| f64::from(line.y) <= visible_y.1);
         (first < last).then(|| lines[first].range.start..lines[last - 1].range.end)
     }
+    /// The size of a markdown's lines broken at `width`, leaving them broken where they were.
+    fn measure_markdown_lines(&mut self, id: NodeKey, width: Option<f32>) -> Option<(f32, f32)> {
+        if !self.markdown_lines.contains_key(&id) {
+            return None;
+        }
+        let measured = self.markdown_measured.entry(id).or_default();
+        if let Some(index) = measured.iter().position(|(at, _)| *at == width) {
+            let found = measured.remove(index);
+            measured.insert(0, found);
+            return Some(found.1);
+        }
+        let size = match self.markdown_metrics.get(&id) {
+            Some((placed, dimensions)) if *placed == width => *dimensions,
+            _ => {
+                let (mut max_width, mut height, mut broken) = (0.0_f32, 0.0_f32, false);
+                for line in self.markdown_lines.get_mut(&id)? {
+                    let before = line.broken;
+                    let size = line.size(if line.nowrap { None } else { width });
+                    broken |= line.broken != before;
+                    max_width = max_width.max(size.0);
+                    height += size.1;
+                }
+                // A line broken at this width no longer paints where the lines were placed.
+                if broken {
+                    self.markdown_metrics.remove(&id);
+                }
+                (max_width.ceil(), height.ceil())
+            }
+        };
+        // Layout measures a few widths over and over (content sizes, then the one it gets).
+        let measured = self.markdown_measured.entry(id).or_default();
+        measured.insert(0, (width, size));
+        measured.truncate(4);
+        Some(size)
+    }
     pub fn measure(&mut self, id: NodeKey, width: Option<f32>) -> (f32, f32) {
         if let Some((measured_width, height)) =
-            self.layout_markdown_lines(id, width.map(|w| w.max(0.0)))
+            self.measure_markdown_lines(id, width.map(|w| w.max(0.0)))
         {
             return (
                 width.map_or(measured_width, |w| measured_width.min(w)),
@@ -2830,7 +3013,7 @@ impl TextEngine {
                     continue;
                 }
                 match &block.kind {
-                    MarkdownBlockKind::Code | MarkdownBlockKind::Quote => {
+                    MarkdownBlockKind::Code { .. } | MarkdownBlockKind::Quote => {
                         let quote = matches!(block.kind, MarkdownBlockKind::Quote);
                         let background = if quote {
                             node.string("markdownQuoteBackground", "#f6f8fa")
@@ -3582,7 +3765,19 @@ impl TextEngine {
         }
         if let Some(lines) = self.markdown_lines.get(&id) {
             let line = lines.first()?;
-            return Some(line.y + line.layout.lines().next()?.metrics().baseline);
+            // Measured from cached sizes, it may be broken at another width.
+            let measured = self
+                .markdown_measured
+                .get(&id)
+                .and_then(|measured| measured.first())
+                .and_then(|&(width, _)| line.baseline(if line.nowrap { None } else { width }));
+            return Some(
+                line.y
+                    + match measured {
+                        Some(baseline) => baseline,
+                        None => line.layout.lines().next()?.metrics().baseline,
+                    },
+            );
         }
         let layout = self.layouts.get(&id)?;
         let baseline = layout.lines().next()?.metrics().baseline;

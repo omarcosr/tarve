@@ -1042,6 +1042,7 @@ impl Tree {
     /// Frees the layouts of texts set in place since the last frame (`TextEngine::retired`).
     pub(crate) fn release_retired_text(&mut self) {
         self.text.retired = Vec::new();
+        self.text.retired_rich = Vec::new();
         self.release_retired_entries();
         self.text.prune_shared_sizes();
     }

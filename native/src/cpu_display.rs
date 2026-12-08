@@ -1029,26 +1029,120 @@ fn damage_into(
         }
     }
     let mut matched = vec![false; previous.ops.len()];
+    let mut found_at = vec![None; next.ops.len()];
     let mut last = None;
     for (index, op) in next.ops.iter().enumerate() {
         if !keep_next(index) {
             continue;
         }
-        match available.get_mut(&op.hash).and_then(VecDeque::pop_front) {
-            Some(found) => {
-                matched[found] = true;
-                if last.is_some_and(|last| found < last) {
-                    out.push(op.bounds);
-                    out.push(previous.ops[found].bounds);
-                }
-                last = Some(last.map_or(found, |last: usize| last.max(found)));
+        if let Some(found) = available.get_mut(&op.hash).and_then(VecDeque::pop_front) {
+            matched[found] = true;
+            found_at[index] = Some(found);
+            if last.is_some_and(|last| found < last) {
+                out.push(op.bounds);
+                out.push(previous.ops[found].bounds);
+            }
+            last = Some(last.map_or(found, |last: usize| last.max(found)));
+        }
+    }
+    // Innermost first: a clip resized around one resized too still holds the same ops.
+    let unmatched = out.len();
+    for (index, op) in next.ops.iter().enumerate().rev() {
+        if !keep_next(index) || found_at[index].is_some() {
+            continue;
+        }
+        let resized = match &op.op {
+            // The same ops in the same order, clipped to another box: only between the
+            // two boxes' edges can a pixel change (a text that grows out of sight).
+            DisplayItem::PushClip { close, .. } => found_at
+                .get(index + 1)
+                .copied()
+                .flatten()
+                .and_then(|first| first.checked_sub(1))
+                .filter(|&clip| {
+                    keep_previous(clip)
+                        && !matched[clip]
+                        && (1..=*close)
+                            .all(|item| found_at.get(index + item) == Some(&Some(clip + item)))
+                })
+                .and_then(|clip| Some((clip, clip_change(&previous.ops[clip].op, &op.op)?))),
+            _ => None,
+        };
+        match resized {
+            Some((clip, change)) => {
+                matched[clip] = true;
+                found_at[index] = Some(clip);
+                out.extend(change);
             }
             None => out.push(op.bounds),
         }
     }
+    // In paint order, as the ops: a clip's rect ahead of what it holds is the one most ops
+    // meet first (`glyph_blit::grow_to_glyph_runs`).
+    out[unmatched..].reverse();
     for (index, op) in previous.ops.iter().enumerate() {
         if keep_previous(index) && !matched[index] {
             out.push(op.bounds);
         }
     }
+}
+
+/// Where two clips of the same ops paint differently when both are boxes of the same kind
+/// (`pixel_clip`) under the same transform (scaled and moved, not turned): the strips between
+/// their edges, the antialiased
+/// pixel on either side included. None for any other pair.
+fn clip_change(previous: &DisplayItem<'static>, next: &DisplayItem<'static>) -> Option<Vec<Rect>> {
+    let (
+        DisplayItem::PushClip {
+            rule,
+            transform,
+            path,
+            close,
+        },
+        DisplayItem::PushClip {
+            rule: next_rule,
+            transform: next_transform,
+            path: next_path,
+            close: next_close,
+        },
+    ) = (previous, next)
+    else {
+        return None;
+    };
+    let [_, b, c, _, _, _] = transform.as_coeffs();
+    // Text inside a whole-pixel clip is drawn from cached masks, inside any other clip by the
+    // rasterizer: a fraction of a pixel apart, so a clip that changes kind repaints it all.
+    if rule != next_rule
+        || transform != next_transform
+        || close != next_close
+        || b != 0.0
+        || c != 0.0
+        || pixel_clip(*transform, path).is_some() != pixel_clip(*transform, next_path).is_some()
+    {
+        return None;
+    }
+    let shape_rect = |shape: &ItemShape| match shape {
+        ItemShape::Rect(rect) => Some(*rect),
+        ItemShape::Path(path) => path_rect(path),
+        _ => None,
+    };
+    let before = transform.transform_rect_bbox(shape_rect(path)?);
+    let after = transform.transform_rect_bbox(shape_rect(next_path)?);
+    let inside = before.intersect(after);
+    if inside.area() <= 0.0 {
+        return None;
+    }
+    let around = before.union(after);
+    Some(
+        [
+            Rect::new(around.x0, around.y0, around.x1, inside.y0),
+            Rect::new(around.x0, inside.y1, around.x1, around.y1),
+            Rect::new(around.x0, inside.y0, inside.x0, inside.y1),
+            Rect::new(inside.x1, inside.y0, around.x1, inside.y1),
+        ]
+        .into_iter()
+        .filter(|strip| strip.area() > 0.0)
+        .map(|strip| strip.inflate(1.0, 1.0))
+        .collect(),
+    )
 }

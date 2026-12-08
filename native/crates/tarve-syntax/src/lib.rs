@@ -24,7 +24,7 @@ use syntect::{
 
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_SPANS: usize = 200_000;
-const MAX_CACHE_DOCUMENTS: usize = 96;
+pub const MAX_CACHE_DOCUMENTS: usize = 96;
 const MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -179,10 +179,14 @@ impl SyntaxCache {
         Some(self.documents.get(&key)?.document.clone())
     }
 
-    fn insert(&mut self, key: CacheKey, document: Arc<HighlightedDocument>) {
-        if let Some(previous) = self.documents.pop(&key) {
-            self.retained_bytes = self.retained_bytes.saturating_sub(previous.retained_bytes);
+    fn remove(&mut self, key: CacheKey) {
+        if let Some(removed) = self.documents.pop(&key) {
+            self.retained_bytes = self.retained_bytes.saturating_sub(removed.retained_bytes);
         }
+    }
+
+    fn insert(&mut self, key: CacheKey, document: Arc<HighlightedDocument>) {
+        self.remove(key);
         let spans = document.lines.iter().map(Vec::len).sum::<usize>();
         let retained_bytes = std::mem::size_of::<HighlightedDocument>()
             + document.lines.len() * std::mem::size_of::<Vec<HighlightSpan>>()
@@ -212,7 +216,7 @@ fn global_cache() -> &'static Mutex<SyntaxCache> {
     CACHE.get_or_init(|| Mutex::new(SyntaxCache::default()))
 }
 
-fn hash64(value: &str) -> u64 {
+pub fn hash64(value: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
@@ -379,7 +383,7 @@ const RESUMABLE_SOURCES: usize = 8;
 
 #[cfg(feature = "highlight")]
 struct Resumable {
-    language: LanguageId,
+    key: CacheKey,
     line_hashes: Vec<u64>,
     lines: Vec<Vec<HighlightSpan>>,
     /// The parser before line `index * CHECKPOINT_LINES`.
@@ -413,7 +417,8 @@ pub fn lines_parsed() -> u64 {
 }
 
 #[cfg(feature = "highlight")]
-fn highlight(language: LanguageId, source: &str) -> Option<HighlightedDocument> {
+fn highlight(key: CacheKey, source: &str) -> Option<HighlightedDocument> {
+    let language = key.language;
     if source.len() > DEFAULT_MAX_SOURCE_BYTES {
         return None;
     }
@@ -436,7 +441,7 @@ fn highlight(language: LanguageId, source: &str) -> Option<HighlightedDocument> 
     if let Some((index, shared)) = sources
         .iter()
         .enumerate()
-        .filter(|(_, earlier)| earlier.language == language)
+        .filter(|(_, earlier)| earlier.key.language == language)
         .map(|(index, earlier)| {
             let shared = earlier
                 .line_hashes
@@ -450,6 +455,18 @@ fn highlight(language: LanguageId, source: &str) -> Option<HighlightedDocument> 
         && shared >= CHECKPOINT_LINES
     {
         let earlier = sources.remove(index);
+        // All of it starts this source, to the byte (a streamed token mostly extends the last,
+        // unfinished line): an earlier version of a growing source, whose document leaves the
+        // cache rather than keep every version. A source that only shares a start (the other
+        // side of a diff) may still be shown, and stays.
+        let prefix = earlier.key.source_len;
+        if prefix < source.len()
+            && source.is_char_boundary(prefix)
+            && hash64(&source[..prefix]) == earlier.key.source_hash
+            && let Ok(mut cache) = global_cache().lock()
+        {
+            cache.remove(earlier.key);
+        }
         let resume = (shared / CHECKPOINT_LINES).min(earlier.checkpoints.len() - 1);
         let start = resume * CHECKPOINT_LINES;
         let mut earlier_lines = earlier.lines;
@@ -496,7 +513,7 @@ fn highlight(language: LanguageId, source: &str) -> Option<HighlightedDocument> 
     sources.insert(
         0,
         Resumable {
-            language,
+            key,
             line_hashes,
             lines,
             checkpoints,
@@ -509,7 +526,7 @@ fn highlight(language: LanguageId, source: &str) -> Option<HighlightedDocument> 
 
 /// Built without the "highlight" feature (tarve_native's "syntax"): code renders unhighlighted.
 #[cfg(not(feature = "highlight"))]
-fn highlight(_language: LanguageId, _source: &str) -> Option<HighlightedDocument> {
+fn highlight(_key: CacheKey, _source: &str) -> Option<HighlightedDocument> {
     None
 }
 
@@ -519,9 +536,18 @@ pub fn highlight_cached(
     path: Option<&str>,
 ) -> Option<Arc<HighlightedDocument>> {
     let language = detect_language(explicit_language, path, source.lines().next())?;
+    highlight_cached_language(source, language, hash64(source))
+}
+
+/// `highlight_cached` for a detected language and the source's `hash64`.
+pub fn highlight_cached_language(
+    source: &str,
+    language: LanguageId,
+    source_hash: u64,
+) -> Option<Arc<HighlightedDocument>> {
     let key = CacheKey {
         language,
-        source_hash: hash64(source),
+        source_hash,
         source_len: source.len(),
     };
     if let Ok(mut cache) = global_cache().lock()
@@ -529,7 +555,7 @@ pub fn highlight_cached(
     {
         return Some(document);
     }
-    let document = Arc::new(highlight(language, source)?);
+    let document = Arc::new(highlight(key, source)?);
     if let Ok(mut cache) = global_cache().lock() {
         cache.insert(key, document.clone());
     }
@@ -587,6 +613,60 @@ mod tests {
     }
 
     #[test]
+    fn a_growing_source_keeps_only_its_latest_document_cached() {
+        let line = |i: usize| format!("fn cache_growth_probe_{i}() -> u32 {{ {i} }}\n");
+        let mut source: String = (0..200).map(line).collect();
+        let first = highlight_cached(&source, Some("rust"), None).unwrap();
+        for i in 200..210 {
+            source.push_str(&line(i));
+            highlight_cached(&source, Some("rust"), None).unwrap();
+        }
+        let first_source: String = (0..200).map(line).collect();
+        let again = highlight_cached(&first_source, Some("rust"), None).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &again),
+            "the version it grew from stayed cached"
+        );
+        assert_eq!(first, again);
+    }
+
+    #[test]
+    fn a_source_streamed_into_its_last_line_keeps_only_its_latest_document_cached() {
+        let line = |i: usize| format!("fn cache_stream_probe_{i}() -> u32 {{ {i} }}\n");
+        let mut source: String = (0..200).map(line).collect();
+        source.push_str("fn tail");
+        let first_source = source.clone();
+        let first = highlight_cached(&source, Some("rust"), None).unwrap();
+        for token in ["_a", "_b", "() {", " 1 }"] {
+            source.push_str(token);
+            highlight_cached(&source, Some("rust"), None).unwrap();
+        }
+        let again = highlight_cached(&first_source, Some("rust"), None).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &again),
+            "the version it grew from stayed cached"
+        );
+        assert_eq!(first, again);
+    }
+
+    #[test]
+    fn two_sources_sharing_a_start_both_stay_cached() {
+        let line = |i: usize| format!("fn shared_start_probe_{i}() -> u32 {{ {i} }}\n");
+        let start: String = (0..200).map(line).collect();
+        let before = format!("{start}fn before_side() {{}}\n");
+        let after = format!("{start}fn after_side() {{}}\nfn added() {{}}\n");
+        let first_before = highlight_cached(&before, Some("rust"), None).unwrap();
+        let first_after = highlight_cached(&after, Some("rust"), None).unwrap();
+        let again_before = highlight_cached(&before, Some("rust"), None).unwrap();
+        let again_after = highlight_cached(&after, Some("rust"), None).unwrap();
+        assert!(
+            Arc::ptr_eq(&first_before, &again_before),
+            "the other side left the cache"
+        );
+        assert!(Arc::ptr_eq(&first_after, &again_after));
+    }
+
+    #[test]
     fn a_resumed_highlight_matches_a_fresh_one() {
         let line = |i: usize| match i % 5 {
             0 => format!("/* comment {i}\n"),
@@ -596,22 +676,30 @@ mod tests {
             _ => format!("string\"#; // {i}\n"),
         };
         let source: String = (0..400).map(line).collect();
+        let rust = |source: &str| {
+            let key = CacheKey {
+                language: LanguageId::Rust,
+                source_hash: hash64(source),
+                source_len: source.len(),
+            };
+            highlight(key, source).unwrap()
+        };
         let fresh = |source: &str| {
             RESUMABLE.with(|sources| sources.borrow_mut().clear());
-            highlight(LanguageId::Rust, source).unwrap()
+            rust(source)
         };
         let mut grown = source.clone();
         let first = fresh(&grown);
         for i in 400..470 {
             grown.push_str(&line(i));
-            let resumed = highlight(LanguageId::Rust, &grown).unwrap();
+            let resumed = rust(&grown);
             assert_eq!(resumed, fresh(&grown), "after appending line {i}");
-            highlight(LanguageId::Rust, &grown).unwrap();
+            rust(&grown);
         }
         // An edit that opens a comment changes every line after it.
         let edited = source.replacen("fn f202", "/* fn f202", 1);
-        highlight(LanguageId::Rust, &source).unwrap();
-        let resumed = highlight(LanguageId::Rust, &edited).unwrap();
+        rust(&source);
+        let resumed = rust(&edited);
         assert_eq!(resumed, fresh(&edited));
         assert_ne!(
             resumed.lines[203], first.lines[203],

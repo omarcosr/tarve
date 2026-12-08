@@ -37,9 +37,9 @@ const cells = process.env.CELLS
   : (process.env.SCENES ?? "empty,fixed,components").split(",").flatMap(scene => (process.env.RENDERERS ?? "cpu,auto").split(",").map(renderer => ({ scene, renderer })));
 const scenes = cells.map(cell => cell.scene);
 const runs = Number(process.env.RUNS ?? 3);
-const keys = ["firstFrameMs", "wsMb", "privateMb", "wsPeakMb", "threads", "handles", "idleCpuPct", "idleFrames", "busyCpuPct", "busyFrames", "minWsMb", "minPrivateMb", "minThreads", "minCpuPct", "minFrames", "gpuMb", "minGpuMb", "requests", "imageDecodedMb", "imageEncodedMb", "presents"] as const;
-/** [p50, p95, p99] milliseconds from app.stats(), and per data update in the vlist/grid scenes; absent on older builds. */
-const phaseKeys = ["jsUpdateMs", "applyMs", "layoutMs", "paintMs", "presentMs", "frameMs", "newArrayMs", "mutateMs", "sortMs", "filterMs", "appendMs", "sparseMs"] as const;
+const keys = ["firstFrameMs", "wsMb", "privateMb", "wsPeakMb", "threads", "handles", "idleCpuPct", "idleFrames", "busyCpuPct", "busyCpuMs", "busyMs", "busyFrames", "minWsMb", "minPrivateMb", "minThreads", "minCpuPct", "minFrames", "gpuMb", "minGpuMb", "requests", "imageDecodedMb", "imageEncodedMb", "presents"] as const;
+/** [p50, p95, p99] milliseconds from app.stats() or per workload update. */
+const phaseKeys = ["jsUpdateMs", "applyMs", "layoutMs", "paintMs", "presentMs", "frameMs", "newArrayMs", "mutateMs", "sortMs", "filterMs", "appendMs", "sparseMs", "markdownMs"] as const;
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
 const mb = (bytes: number) => Math.round(bytes / 1048576);
 
@@ -103,11 +103,13 @@ async function measure(exe: string, scene: string, renderer: string): Promise<Re
     return undefined;
   }
   const idle = marks["idle-start"], min = marks["min-end"];
+  const busyStart = marks["busy-start"], busyEnd = marks["busy-end"];
   Object.assign(result, {
     wsMb: idle && mb(idle.ws), privateMb: idle && mb(idle.priv), threads: idle?.threads, handles: idle?.handles,
     wsPeakMb: marks["busy-end"] && mb(marks["busy-end"].peak),
     idleCpuPct: cpuPct(idle, marks["idle-end"]),
-    busyCpuPct: cpuPct(marks["busy-start"], marks["busy-end"]),
+    busyCpuPct: cpuPct(busyStart, busyEnd),
+    busyCpuMs: busyStart && busyEnd && busyEnd.cpuMs - busyStart.cpuMs,
     minWsMb: min && mb(min.ws), minPrivateMb: min && mb(min.priv), minThreads: min?.threads,
     minCpuPct: cpuPct(marks["min-start"], min),
     requests: imageServer ? imageRequests : undefined,

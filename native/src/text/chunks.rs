@@ -596,7 +596,7 @@ fn spans_of(rich: Option<&RichContent>) -> &[Span] {
 }
 
 /// Bytes `a` and `b` share from the start, compared a block at a time.
-fn common_prefix(a: &str, b: &str) -> usize {
+pub(super) fn common_prefix(a: &str, b: &str) -> usize {
     const BLOCK: usize = 4096;
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut at = 0;

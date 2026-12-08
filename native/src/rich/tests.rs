@@ -1,5 +1,66 @@
 use super::*;
 
+#[cfg(all(feature = "markdown", feature = "syntax"))]
+#[test]
+fn markdown_fence_reuse_matches_a_full_render() {
+    let source = "[reference][later]\n\n```ts\nlet count = 1;\n```\n\n```rust\nfn main() {}";
+    let (_, previous) = markdown(source);
+    for new_source in [
+        format!("{source}\nlet answer = 42;\n```\n\n[later]: https://example.com\n"),
+        source.replace("```ts", "```python"),
+        // Same length, highlighted differently: only the hash tells the blocks apart.
+        source.replace("let count = 1", "let count = x"),
+        format!("A new heading\n\n{source}"),
+    ] {
+        assert_eq!(
+            markdown_with_previous(&new_source, Some(&previous)),
+            markdown(&new_source)
+        );
+    }
+}
+
+#[cfg(all(feature = "markdown", feature = "syntax"))]
+#[test]
+fn markdown_fence_reuse_matches_a_full_render_while_streamed() {
+    for source in [
+        "- item\n\n  ```ts\n  let listed = 1;\n  ```\n- next\n\n> ```rust\n> fn quoted() {}\n> ```\n\n```python\nafter = 2\n```\n",
+        "Intro\r\n\r\n```ts\r\nlet first = 1;\r\nlet second = 2;\r\n```\r\n\r\n```rust\r\nfn crlf() {}\r\n```\r\n",
+        "```ts\n```\n\n```ts\nlet after_empty = 1;\n```\n\n```rust\nfn later() {}\n```\n",
+    ] {
+        let mut previous = markdown("").1;
+        for end in (1..=source.len()).filter(|end| source.is_char_boundary(*end)) {
+            let grown = &source[..end];
+            let rendered = markdown_with_previous(grown, Some(&previous));
+            assert_eq!(rendered, markdown(grown), "after {grown:?}");
+            previous = rendered.1;
+        }
+    }
+}
+
+#[cfg(all(feature = "markdown", feature = "syntax"))]
+#[test]
+fn markdown_fence_reuse_goes_on_after_an_empty_fence() {
+    let source = "```ts\n```\n\n```ts\nlet reused = 1;\n```\n";
+    let (_, mut previous) = markdown(source);
+    let RichContent::Text { spans, .. } = &mut previous else {
+        panic!("Markdown renders text");
+    };
+    // Highlights no TypeScript statement gets: a reused one keeps it.
+    for span in spans.iter_mut().filter(|span| span.syntax.is_some()) {
+        span.syntax = Some(HighlightKind::Tag);
+    }
+    let (_, rich) = markdown_with_previous(&format!("{source}\nMore text.\n"), Some(&previous));
+    let RichContent::Text { spans, .. } = rich else {
+        panic!("Markdown renders text");
+    };
+    let kinds: Vec<_> = spans.iter().filter_map(|span| span.syntax).collect();
+    assert!(!kinds.is_empty());
+    assert!(
+        kinds.iter().all(|kind| *kind == HighlightKind::Tag),
+        "{kinds:?}"
+    );
+}
+
 #[test]
 fn markdown_keeps_gfm_structure_and_styled_ranges() {
     let (text, content) = markdown(
@@ -142,7 +203,7 @@ fn markdown_records_code_quote_and_table_paint_ranges_inside_one_text_leaf() {
     assert!(
         blocks
             .iter()
-            .any(|block| matches!(block.kind, MarkdownBlockKind::Code))
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Code { .. }))
     );
     assert!(
         blocks

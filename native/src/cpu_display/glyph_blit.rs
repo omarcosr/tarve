@@ -436,8 +436,12 @@ impl DisplayList {
 /// then be drawn the new way, or its untouched part keeps the old pixels.
 pub(super) fn grow_to_glyph_runs(list: &DisplayList, rects: &mut Vec<Rect>) {
     let touched = rects.clone();
+    let Some(reach) = touched.iter().copied().reduce(|all, rect| all.union(rect)) else {
+        return;
+    };
     for op in &list.ops {
         if matches!(op.op, DisplayItem::Glyphs { .. })
+            && reach.intersect(op.bounds).area() > 0.0
             && touched
                 .iter()
                 .any(|rect| rect.intersect(op.bounds).area() > 0.0)
