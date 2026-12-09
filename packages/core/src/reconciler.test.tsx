@@ -6,6 +6,7 @@ import type { ComponentAdapter } from "./component-adapter";
 import type { VNode } from "./jsx-runtime";
 import { PROTOCOL_VERSION } from "./protocol";
 import { AnimatePresence } from "./motion";
+import { editShadowNode, nativeShadow, reconciliationCommand } from "./app/shadow";
 
 describe("native TSX protocol", () => {
   test("custom-chrome window border follows a background darker or lighter than the theme", () => {
@@ -323,6 +324,37 @@ describe("native TSX protocol", () => {
     intrinsic.handlers.get("notes")?.onChange?.("Updated");
     expect(clicked).toBe(1);
     expect(changed).toBe("Updated");
+  });
+  test("intrinsic input and textarea defaultValue keep the user's text across renders", () => {
+    const scope = {};
+    const view = () => (
+      <Window>
+        <input id="name" defaultValue="Ada" />
+        <textarea id="bio" defaultValue="Hello" />
+      </Window>
+    );
+    const first = compileTree(view(), false, "auto", [], scope);
+    expect(first.nodes.get("name")?.value).toBe("Ada");
+    expect(first.nodes.get("bio")?.value).toBe("Hello");
+    const shadow = nativeShadow(first);
+    // Native typing: the shadow takes the text, then the field's change handler runs.
+    editShadowNode(shadow, "name", { value: "Grace" });
+    first.handlers.get("name")?.onChange?.("Grace");
+    editShadowNode(shadow, "bio", { value: "Hello there" });
+    first.handlers.get("bio")?.onChange?.("Hello there");
+    const second = compileTree(view(), false, "auto", [], scope);
+    expect(reconciliationCommand(shadow, second)).toBeUndefined();
+    expect(second.nodes.get("name")?.value).toBe("Grace");
+    expect(second.nodes.get("bio")?.value).toBe("Hello there");
+  });
+  test("a removed defaultValue field remounts at its new defaultValue", () => {
+    const scope = {};
+    const dialog = (title?: string) => <Window>{title !== undefined && <input id="title" defaultValue={title} />}</Window>;
+    const opened = compileTree(dialog("First"), false, "auto", [], scope);
+    opened.handlers.get("title")?.onChange?.("typed for first");
+    expect(compileTree(dialog("First"), false, "auto", [], scope).nodes.get("title")?.value).toBe("typed for first");
+    compileTree(dialog(), false, "auto", [], scope);
+    expect(compileTree(dialog("Second"), false, "auto", [], scope).nodes.get("title")?.value).toBe("Second");
   });
   test("intrinsic svg accepts HTML-like lowercase geometry and nested groups", () => {
     const tree = compileTree(

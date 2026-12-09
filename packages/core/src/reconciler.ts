@@ -14,7 +14,7 @@ import { openExternal } from "./bridge";
 import { compileInline, type InlineContext } from "./inline-text";
 import type { MediaRequest } from "./media-element";
 import type { FormContext } from "./html-elements";
-import { DIV_SHORTHANDS, expandIntrinsic, textContent } from "./reconciler/intrinsics";
+import { DIV_SHORTHANDS, expandIntrinsic, noteCompiledNodes, textContent } from "./reconciler/intrinsics";
 import { sameValue } from "./reconciler/diff";
 import { environmentKey, initialViewport, setViewportHook } from "./viewport";
 import { BREAKPOINTS, foldVariants, luminance, type Position, type VariantContext } from "./reconciler/variants";
@@ -910,7 +910,7 @@ export function compileTree(
     else if (nativeType === "titlebar") titleBars++;
     return [node];
   }
-  const roots = withRenderScope(renderScope, () => visit(element, "root"));
+  const roots = withRenderScope(renderScope, () => { noteCompiledNodes(nodes); return visit(element, "root"); });
   if (memoStore) retireMemos(renderScope!, memoStore, epoch, memoOrder.length);
   if (unstored && renderScope) {
     // Kept only while their items are rendered.

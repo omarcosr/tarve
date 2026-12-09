@@ -14,6 +14,8 @@ import { INLINE_TAG_NAMES } from "../inline-text";
 import { expandCanvas } from "../canvas";
 import { expandAudio, expandVideo, mediaRequest, type MediaElementProps, type MediaRequest, type VideoElementProps } from "../media-element";
 import { expandHtml, expandInput, formValues, HTML_ELEMENTS, HTML_INPUT_TYPES, storedValue, storeValue, type FormContext } from "../html-elements";
+import { currentRenderEpoch, currentRenderScope, onRenderScopeEnd, scopedState } from "../render-scope";
+import type { NativeNode } from "../protocol";
 
 /**
  * HTML intrinsic elements (`<h1>`, `<form>`, `<select>`, `<div style={{ overflow }}>`…)
@@ -61,6 +63,63 @@ export interface IntrinsicExpansion {
 }
 
 const expand = (element: VNode): IntrinsicExpansion => ({ element });
+
+type FieldKind = "input" | "textarea";
+interface FieldTexts {
+  texts: Map<string, { kind: FieldKind; value: string }>;
+  /** The node maps compiled in the pass of `epoch`. */
+  compiled: ReadonlyMap<string, NativeNode>[];
+  epoch: number;
+}
+const FIELD_TEXTS = Symbol("tarve.fieldTexts");
+/** The stores by scope, read without creating one: apps without defaultValue fields pay one branch per compile. */
+const fieldTextStores = new WeakMap<object, FieldTexts>();
+let anyFieldTexts = false;
+function fieldTexts(): FieldTexts {
+  const scope = currentRenderScope();
+  return scopedState(FIELD_TEXTS, () => {
+    const store: FieldTexts = { texts: new Map(), compiled: [], epoch: 0 };
+    onRenderScopeEnd(scope, epoch => dropAbsentFieldTexts(store, epoch));
+    fieldTextStores.set(scope, store);
+    anyFieldTexts = true;
+    return store;
+  }, scope);
+}
+
+/**
+ * A field the pass's trees no longer hold forgets its text, as a removed DOM element does: mounted
+ * again it starts at its defaultValue. A field of a reused memo subtree is in the nodes, not expanded.
+ */
+function dropAbsentFieldTexts(store: FieldTexts, epoch: number): void {
+  if (store.epoch !== epoch) return;
+  for (const [id, text] of store.texts) {
+    if (!store.compiled.some(nodes => nodes.get(id)?.kind === text.kind)) store.texts.delete(id);
+  }
+  store.compiled = [];
+}
+
+/**
+ * Called as a compile starts, with the map its nodes will fill. A store made later in the pass
+ * keeps epoch 0, so that pass prunes nothing.
+ */
+export function noteCompiledNodes(nodes: ReadonlyMap<string, NativeNode>): void {
+  if (!anyFieldTexts) return;
+  const store = fieldTextStores.get(currentRenderScope());
+  if (!store) return;
+  const epoch = currentRenderEpoch();
+  if (store.epoch !== epoch) { store.epoch = epoch; store.compiled = []; }
+  store.compiled.push(nodes);
+}
+
+/**
+ * An uncontrolled text field's value: its defaultValue, then the user's text, kept across
+ * renders as the DOM keeps it. The store is taken at render time: change handlers run outside it.
+ */
+function fieldText(kind: FieldKind, id: string, defaultValue: string): { value: string; set(value: string): void } {
+  const { texts } = fieldTexts();
+  const kept = texts.get(id);
+  return { value: kept?.kind === kind ? kept.value : defaultValue, set: value => { texts.set(id, { kind, value }); } };
+}
 
 /** The component element an intrinsic `child` compiles as; undefined when `child` is a native kind. */
 export function expandIntrinsic(child: VNode, path: string, context: IntrinsicContext): IntrinsicExpansion | undefined {
@@ -145,11 +204,12 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
       if (props.required) form.required.add(name);
     }
     const { name: _name, required: _required, defaultValue, ...rest } = props;
+    const text = rest.value === undefined && defaultValue !== undefined ? fieldText("input", props.id ?? path, defaultValue) : undefined;
     return expand(Input({
       ...rest,
-      ...(rest.value === undefined && defaultValue !== undefined ? { value: defaultValue } : {}),
+      ...(text ? { value: text.value } : {}),
       style: canonicalizeIntrinsicStyle(props.style),
-      onChange: value => { if (form && name) form.values.set(name, value); props.onChange?.(value); },
+      onChange: value => { text?.set(value); if (form && name) form.values.set(name, value); props.onChange?.(value); },
       onSubmit: value => { props.onSubmit?.(value); if (form) { if (name) form.values.set(name, value); form.submit(); } },
     }));
   }
@@ -163,11 +223,12 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
       if (props.required) form.required.add(name);
     }
     const { name: _name, required: _required, defaultValue, ...rest } = props;
+    const text = rest.value === undefined && defaultValue !== undefined ? fieldText("textarea", props.id ?? path, defaultValue) : undefined;
     return expand(TextArea({
       ...rest,
-      ...(rest.value === undefined && defaultValue !== undefined ? { value: defaultValue } : {}),
+      ...(text ? { value: text.value } : {}),
       style: canonicalizeIntrinsicStyle(props.style),
-      onChange: value => { if (form && name) form.values.set(name, value); props.onChange?.(value); },
+      onChange: value => { text?.set(value); if (form && name) form.values.set(name, value); props.onChange?.(value); },
     }));
   }
   if (child.type === "button") {
