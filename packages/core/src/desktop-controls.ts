@@ -200,13 +200,28 @@ function gridCell<T>(column: DataGridColumn<T>, entry: GridEntry<T>): Child {
   return jsx(Text, { size: 13, children: String(value) });
 }
 
+declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | undefined;
+
+const gridTextSort = { numeric: true, sensitivity: "base" } as const;
+let compareGridText: Intl.Collator["compare"] | null | undefined;
+
 function compareGridValues(a: unknown, b: unknown): number {
   if (a == null && b == null) return 0;
   if (a == null) return -1;
   if (b == null) return 1;
   if (typeof a === "number" && typeof b === "number") return a - b;
   if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b);
-  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+  // txiki.js's localeCompare ignores these options, unlike its Intl shim's Collator;
+  // its grids keep the localeCompare order, as do Node builds without Intl.
+  if (compareGridText === undefined) {
+    compareGridText = typeof TARVE_TXIKI_PLATFORM === "undefined" && typeof Intl !== "undefined"
+      ? new Intl.Collator(undefined, gridTextSort).compare
+      : null;
+  }
+  const left = String(a), right = String(b);
+  return compareGridText === null
+    ? left.localeCompare(right, undefined, gridTextSort)
+    : compareGridText(left, right);
 }
 
 /** Virtualized controlled data grid with local/manual sort, filtering and row selection. */

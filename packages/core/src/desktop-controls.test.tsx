@@ -90,6 +90,29 @@ describe("desktop controls", () => {
     }
   });
 
+  test("DataGrid sorts text in txiki.js's localeCompare order, not its Intl.Collator's", async () => {
+    const localeCompare = String.prototype.localeCompare;
+    const globals = globalThis as { TARVE_TXIKI_PLATFORM?: string };
+    // QuickJS-ng's localeCompare ignores locales and options.
+    String.prototype.localeCompare = function (this: string, that: string) {
+      const self = String(this);
+      return self < that ? -1 : self > that ? 1 : 0;
+    };
+    globals.TARVE_TXIKI_PLATFORM = "linux";
+    try {
+      const specifier = "./desktop-controls?txiki";
+      const txiki: typeof import("./desktop-controls") = await import(specifier);
+      const rows = ["item10", "Item2", "item1"].map((name, id) => ({ id, name }));
+      const tree = compileTree(<Window><txiki.DataGrid id="grid" rows={rows} rowKey={row => row.id} height={400} rowHeight={40}
+        sort={{ column: "name", direction: "asc" }} columns={[{ key: "name", header: "Name", sortable: true }]} /></Window>);
+      expect([...tree.nodes.keys()].filter(id => /^grid-row-\d+$/.test(id)).map(id => Number(id.slice("grid-row-".length))))
+        .toEqual([...rows].sort((a, b) => a.name.localeCompare(b.name)).map(row => row.id));
+    } finally {
+      String.prototype.localeCompare = localeCompare;
+      delete globals.TARVE_TXIKI_PLATFORM;
+    }
+  });
+
   test("DataGrid shows rows mutated in place in sort and filter order", () => {
     type Item = { id: number; name: string };
     const rows: Item[] = ["item10", "Item2", "beta", "item1", "Alpha"].map((name, id) => ({ id, name }));
