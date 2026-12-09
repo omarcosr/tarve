@@ -40,4 +40,20 @@ describe("Style helpers", () => {
     });
     expect(merged.hover).toEqual({ background: "#222222", borderColor: "#333333" });
   });
+
+  test("Style.merge keeps inherited states and clears explicit undefined overrides", () => {
+    const base = Object.freeze({
+      hover: Object.freeze({ background: "#222222" }),
+      active: Object.freeze({ opacity: 0.5 }),
+    });
+    const overlay = Object.assign(Object.create({ hover: { borderColor: "#333333" } }) as Style, {
+      active: undefined,
+    });
+
+    const merged = Style.merge(base, false, overlay);
+    expect(merged.hover).toEqual({ background: "#222222", borderColor: "#333333" });
+    expect(merged.active).toBeUndefined();
+    expect(Object.hasOwn(merged, "active")).toBe(true);
+    expect(base.hover).toEqual({ background: "#222222" });
+  });
 });

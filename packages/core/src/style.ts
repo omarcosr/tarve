@@ -2,19 +2,17 @@ import type { Style as ProtocolStyle } from "./protocol";
 
 export type Style = ProtocolStyle;
 
-const stateKeys = ["hover", "focus", "focusVisible", "active", "disabled"] as const;
-
 function mergeStyles(styles: readonly (ProtocolStyle | null | undefined | false)[]): ProtocolStyle {
   const result: ProtocolStyle = {};
   for (const style of styles) {
     if (!style) continue;
-    const previousStates = Object.fromEntries(
-      stateKeys.map(key => [key, result[key]]),
-    ) as Pick<ProtocolStyle, (typeof stateKeys)[number]>;
+    const { hover, focus, focusVisible, active, disabled } = result;
     Object.assign(result, style);
-    for (const key of stateKeys) {
-      if (style[key]) result[key] = { ...previousStates[key], ...style[key] };
-    }
+    if (style.hover) result.hover = { ...hover, ...style.hover };
+    if (style.focus) result.focus = { ...focus, ...style.focus };
+    if (style.focusVisible) result.focusVisible = { ...focusVisible, ...style.focusVisible };
+    if (style.active) result.active = { ...active, ...style.active };
+    if (style.disabled) result.disabled = { ...disabled, ...style.disabled };
   }
   return result;
 }
