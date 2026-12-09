@@ -18,6 +18,19 @@ class FakeBridge implements NativeBridge {
 }
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+/** The texts the commands set on node `id`, in the order native applies them. */
+const sentTexts = (commands: NativeCommand[], id: string): string[] => {
+  const texts: string[] = [];
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) { for (const item of value) visit(item); return; }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (record.id === id && typeof record.text === "string") texts.push(record.text);
+    for (const item of Object.values(record)) visit(item);
+  };
+  for (const command of commands) visit(JSON.parse(JSON.stringify(command)));
+  return texts;
+};
 const find = (node: NativeNode, kind: string): NativeNode | undefined =>
   node.kind === kind ? node : node.children.map(child => find(child, kind)).find(Boolean);
 
@@ -151,5 +164,50 @@ describe("signals", () => {
     expect(bridge.commands).toHaveLength(1);
     expect((bridge.commands[0] as { nodes: { text?: string }[] }).nodes[0]!.text).toBe("b");
     app.close();
+  });
+
+  test("a render that drops a label's signals before their flush keeps the rendered text", async () => {
+    const bridge = new FakeBridge();
+    const a = signal(1);
+    const b = signal(2);
+    let finished = false;
+    const app = createApp(() => (
+      <Window><Text id="label">{finished ? "done" : [a, "-", b]}</Text></Window>
+    ), { bridge });
+    try {
+      await app.ready;
+      bridge.commands.length = 0;
+      finished = true;
+      app.update();
+      a.value = 7;
+      b.value = 8;
+      await flush();
+      expect(sentTexts(bridge.commands, "label").at(-1)).toBe("done");
+    } finally {
+      app.close();
+    }
+  });
+
+  test("inspect right after a signal set sees the new text", async () => {
+    // Native answers `inspect` with the label text it was sent before the request.
+    let emit: (event: NativeEvent) => void = () => {};
+    const bridge = new FakeBridge();
+    const start = bridge.start.bind(bridge);
+    bridge.start = (document, onEvent) => { emit = onEvent; start(document, onEvent); };
+    bridge.send = command => {
+      bridge.commands.push(command);
+      if (command.type !== "inspect") return;
+      const label = sentTexts(bridge.commands, "label").at(-1) ?? find(bridge.document!.root, "text")?.text;
+      queueMicrotask(() => emit({ type: "inspect", requestId: command.requestId, snapshot: { label } } as unknown as NativeEvent));
+    };
+    const count = signal(1);
+    const app = createApp(() => <Window><Text id="label">{count}</Text></Window>, { bridge });
+    try {
+      await app.ready;
+      count.value = 2;
+      expect(await app.inspect()).toEqual({ label: "2" } as never);
+    } finally {
+      app.close();
+    }
   });
 });

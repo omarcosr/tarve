@@ -451,6 +451,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   type BoundEntry = { targets: BoundTarget[]; queued: boolean; listener: () => void };
   const boundSignals = new Map<Signal<unknown>, BoundEntry>();
   let changedSignals: BoundEntry[] = [];
+  const noTargets: BoundTarget[] = [];
   const scratchStyle = new Map<string, unknown>();
   let signalFlushQueued = false;
   let signalFlushEpoch = 0;
@@ -467,7 +468,13 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       }
     }
     for (const [signal, entry] of boundSignals) {
-      if (!next.has(signal)) { signal.unsubscribe(entry.listener); boundSignals.delete(signal); }
+      if (!next.has(signal)) {
+        signal.unsubscribe(entry.listener);
+        boundSignals.delete(signal);
+        // A change queued before this render may still be in `changedSignals`: it must not set
+        // the nodes the signal no longer binds.
+        entry.targets = noTargets;
+      }
     }
     for (const [signal, targets] of next) {
       const entry = boundSignals.get(signal);
@@ -672,9 +679,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   }
 
   async function flushQueuedUpdate(): Promise<void> {
-    while (queued && !ended && !closing) {
-      // `update()` batches rendering in a microtask. Request-style APIs that
-      // inspect or advance native state must cross that boundary first so the
+    while ((queued || signalFlushQueued) && !ended && !closing) {
+      // `update()` batches rendering, and signals their `setNodes`, in a microtask. Request-style
+      // APIs that inspect or advance native state must cross that boundary first so the
       // request is ordered after the declarative patch on the bridge.
       await Promise.resolve();
     }
@@ -1309,7 +1316,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       return () => { listeners.delete(listener); };
     },
     async inspect(): Promise<Snapshot> {
-      if (queued) await flushQueuedUpdate();
+      if (queued || signalFlushQueued) await flushQueuedUpdate();
       const event = await requests.request({ type: "inspect", requestId: crypto.randomUUID() });
       if (event.type !== "inspect") {
         const error = reportError(new Error("Unexpected native response"), { source: "request", event: "inspect" });
@@ -1318,7 +1325,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       return event.snapshot;
     },
     async stats(statsOptions: { reset?: boolean } = {}): Promise<AppStats> {
-      if (queued) await flushQueuedUpdate();
+      if (queued || signalFlushQueued) await flushQueuedUpdate();
       const reset = statsOptions.reset === true;
       const native = await nativeStats(reset);
       const js = jsSummary();
@@ -1326,7 +1333,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       return { js, native };
     },
     async performance(): Promise<AppPerformance> {
-      if (queued) await flushQueuedUpdate();
+      if (queued || signalFlushQueued) await flushQueuedUpdate();
       return perf.read();
     },
     onPerformance(listener: (reading: AppPerformance) => void, intervalMs?: number): () => void {
@@ -1334,7 +1341,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     async capture(path: string): Promise<void> {
       if (!options.debug) throw new Error("Enable debug to capture the rendered scene");
-      if (queued) await flushQueuedUpdate();
+      if (queued || signalFlushQueued) await flushQueuedUpdate();
       const event = await requests.request({ type: "capture", path, requestId: crypto.randomUUID() });
       if (event.type !== "captured") {
         const error = reportError(new Error("Unexpected native capture response"), { source: "request", event: "capture" });
@@ -1350,7 +1357,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds > 60_000) {
         throw new RangeError("advanceMotion milliseconds must be finite and between 0 and 60000");
       }
-      if (queued) await flushQueuedUpdate();
+      if (queued || signalFlushQueued) await flushQueuedUpdate();
       const event = await requests.request({ type: "motionAdvance", milliseconds, requestId: crypto.randomUUID() });
       if (event.type !== "motionAdvanced") {
         const error = reportError(new Error("Unexpected native motion response"), { source: "request", event: "motionAdvance" });
