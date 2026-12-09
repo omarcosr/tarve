@@ -357,6 +357,22 @@ fn snapped_dotted_lines_are_painted_where_they_land() {
 /// CPU frames of `doc` after each of `changes`, each recorded reusing the last one: each must
 /// record what a fresh frame does.
 fn assert_cpu_frames_match_fresh(doc: Node, changes: Vec<Vec<NodeSet>>) {
+    assert_cpu_changes_match_fresh(
+        doc,
+        changes
+            .into_iter()
+            .map(|sets| {
+                Box::new(move |tree: &mut Tree| tree.set_nodes(sets).unwrap())
+                    as Change
+            })
+            .collect(),
+    );
+}
+
+type Change = Box<dyn FnOnce(&mut Tree)>;
+
+/// [`assert_cpu_frames_match_fresh`] for changes of any kind (the pointer's too).
+fn assert_cpu_changes_match_fresh(doc: Node, changes: Vec<Change>) {
     use crate::cpu_display::{CpuRecorder, damage};
     let mut tree = Tree::new(doc);
     tree.compute(320.0, 260.0).unwrap();
@@ -366,8 +382,8 @@ fn assert_cpu_frames_match_fresh(doc: Node, changes: Vec<Vec<NodeSet>>) {
         tree.paint(1.5, &mut recorder);
         recorder.finish()
     };
-    for (index, sets) in changes.into_iter().enumerate() {
-        tree.set_nodes(sets).unwrap();
+    for (index, change) in changes.into_iter().enumerate() {
+        change(&mut tree);
         tree.compute(320.0, 260.0).unwrap();
         let retained = {
             let mut recorder = CpuRecorder::after(&mut images, Some(&previous));
@@ -523,6 +539,79 @@ fn a_portal_repaints_when_what_it_inherits_changes() {
     let mut pair = Pair::new(inherited_colour_doc);
     pair.sets(recolour);
     pair.frame("trigger recoloured");
+}
+
+/// A pressable whose label takes its colour and fades with it, beside a group whose caption
+/// recolours while the group is hovered.
+fn hover_doc() -> Node {
+    let mut label = node(
+        "label",
+        "text",
+        json!({"foreground":"currentColor","fontSize":14}),
+        vec![],
+    );
+    label.text = "Press".into();
+    let pressable = node(
+        "press",
+        "pressable",
+        json!({"position":"absolute","left":20,"top":20,"width":120,"height":40,"padding":6,
+            "background":"#ffffff","foreground":"#202020","opacity":0.9,
+            "hover":{"background":"#dceaff","foreground":"#1d4ed8","opacity":0.6}}),
+        vec![node("inner", "column", json!({"gap":2}), vec![label])],
+    );
+    let mut caption = node(
+        "caption",
+        "text",
+        json!({"fontSize":14,"foreground":"#202020","groupHover":{"foreground":"#c026d3"}}),
+        vec![],
+    );
+    caption.text = "Group".into();
+    let group = node(
+        "group",
+        "view",
+        json!({"position":"absolute","left":20,"top":100,"width":120,"height":40,
+            "group":true,"background":"#eeeeee"}),
+        vec![caption],
+    );
+    stage(vec![pressable, group, ball("a", 200.0, 20.0, json!({}))])
+}
+
+#[test]
+fn hover_repaints_what_inherits_it_as_painted_afresh() {
+    let moves = [
+        ("onto the pressable", Some((80.0, 40.0))),
+        ("onto the group", Some((80.0, 120.0))),
+        ("back onto the pressable", Some((80.0, 40.0))),
+        ("off both", Some((250.0, 200.0))),
+        ("onto the group again", Some((80.0, 120.0))),
+        ("out of the window from the group", None),
+        ("onto the pressable again", Some((80.0, 40.0))),
+        ("out of the window from the pressable", None),
+    ];
+    let step = |tree: &mut Tree, at: Option<(f64, f64)>| {
+        let _ = match at {
+            Some((x, y)) => tree.pointer_move(x, y),
+            None => tree.pointer_leave(),
+        };
+        assert!(
+            !tree.dirty.full_paint,
+            "hover repaints what it changes only"
+        );
+    };
+    let mut pair = Pair::new(hover_doc);
+    for (what, at) in moves {
+        pair.change(|tree| step(tree, at));
+        pair.frame(what);
+    }
+    assert_cpu_changes_match_fresh(
+        hover_doc(),
+        moves
+            .into_iter()
+            .map(|(_, at)| {
+                Box::new(move |tree: &mut Tree| step(tree, at)) as Change
+            })
+            .collect(),
+    );
 }
 
 #[test]

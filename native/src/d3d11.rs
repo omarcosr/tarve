@@ -500,7 +500,9 @@ enum DrawCommand {
         blur_h: (u32, u32),
         blur_v: (u32, u32),
         quad: (u32, u32),
-        /// Window pixels the blur reads and writes (the quad plus three sigmas).
+        /// Window pixels the blur reads and writes (`glass_region`): the box plus six
+        /// sigmas, the refraction and two pixels (and the blend when merged); a plain
+        /// blur's lies inside the box, its straddled edge pixels left out.
         region: [u32; 4],
         /// sigma, saturate, refraction, highlight, magnify (sigma and refraction in device pixels).
         params: [f32; 5],
@@ -2682,7 +2684,6 @@ impl D3d11Graphics {
         if fresh || partial_redraw_disabled() {
             return None;
         }
-        // Per glass: where it draws, and what it reads (its backdrop region).
         let glass: Vec<([f32; 4], [f32; 4])> = self
             .commands
             .iter()
@@ -2694,22 +2695,7 @@ impl D3d11Graphics {
                 _ => None,
             })
             .collect();
-        let mut rects = merge_rects(rects);
-        loop {
-            let mut grown = false;
-            for rect in &mut rects {
-                for region in &glass {
-                    if overlaps(*rect, region.0) && !contains(*rect, region.1) {
-                        *rect = union(*rect, region.1);
-                        grown = true;
-                    }
-                }
-            }
-            if !grown {
-                break;
-            }
-            rects = merge_rects(rects);
-        }
+        let rects = grow_damage_over_glass(merge_rects(rects), &glass);
         let damaged: f32 = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
         (damaged <= 0.6 * width as f32 * height as f32).then_some(rects)
     }
@@ -3879,30 +3865,8 @@ impl D3d11Graphics {
         merge: u64,
         blend: f32,
     ) {
-        // The copy must hold what the lens reaches past the edge, plus the blur taps around
-        // that, plus the bridge to a merged neighbour.
-        // A plain backdrop blur (CSS `backdrop-filter: blur()`: no lens, rim or bridge)
-        // blurs only what lies under the box, its edges repeated as CSS does: reading
-        // past them pulled the page around the box in, a dark fringe inside its border.
-        let plain = params[2] <= 0.0 && params[3] <= 0.0 && params[4] <= 0.0 && merge == 0;
-        let reach = if plain {
-            0.0
-        } else {
-            params[2].ceil()
-                + (params[0] * 6.0).ceil()
-                + 2.0
-                + if merge == 0 { 0.0 } else { blend.ceil() }
-        };
-        let (width, height) = (self.width.max(1) as f32, self.height.max(1) as f32);
-        // A plain blur reads whole pixels inside the box only: a pixel it straddles holds
-        // the antialiased border around it.
-        let round = |value: f32, up: bool| if up { value.ceil() } else { value.floor() };
-        let low = |value: f32| round(value, plain);
-        let high = |value: f32| round(value, !plain);
-        let x0 = low(center[0] - half[0] - reach).clamp(0.0, width);
-        let y0 = low(center[1] - half[1] - reach).clamp(0.0, height);
-        let x1 = high(center[0] + half[0] + reach).clamp(0.0, width);
-        let y1 = high(center[1] + half[1] + reach).clamp(0.0, height);
+        let size = [self.width.max(1) as f32, self.height.max(1) as f32];
+        let [x0, y0, x1, y1] = glass_region(center, half, params, merge, blend, size);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -7326,6 +7290,36 @@ mod shader_tests {
     }
 
     #[test]
+    fn damage_beside_a_glass_quad_but_under_its_blur_redraws_the_glass() {
+        let size = [1000.0, 800.0];
+        // Liquid glass over 100..200: its quad reaches a pixel past the box, its blur far more.
+        let params = [10.0, 1.5, 12.0, 0.8, 0.0];
+        let region = glass_region([150.0; 2], [50.0; 2], params, 0, 0.0, size);
+        let glass = [([99.0, 99.0, 201.0, 201.0], region)];
+        let beside = [210.0, 120.0, 220.0, 130.0];
+        assert!(!overlaps(beside, glass[0].0) && overlaps(beside, region));
+        let grown = grow_damage_over_glass(vec![beside], &glass);
+        assert!(grown.iter().any(|rect| contains(*rect, region)), "{grown:?}");
+        let apart = [region[2] + 10.0, 120.0, region[2] + 20.0, 130.0];
+        assert_eq!(grow_damage_over_glass(vec![apart], &glass), vec![apart]);
+    }
+
+    #[test]
+    fn a_damage_tile_over_a_plain_blur_s_edge_pixel_redraws_its_backdrop() {
+        // `backdrop-filter: blur()` over 27.6..127.6: it reads the whole pixels 28..127, its
+        // quad draws to 128.6, into the next 128-pixel tile.
+        let params = [8.0, 1.0, 0.0, 0.0, 0.0];
+        let region = glass_region([77.6, 60.0], [50.0, 30.0], params, 0, 0.0, [1000.0, 800.0]);
+        let glass = [([26.6, 29.0, 128.6, 91.0], region)];
+        let tile = [128.0, 0.0, 256.0, 128.0];
+        assert!(overlaps(tile, glass[0].0) && !overlaps(tile, region));
+        let grown = grow_damage_over_glass(vec![tile], &glass);
+        assert!(grown.iter().any(|rect| contains(*rect, region)), "{grown:?}");
+        let apart = [256.0, 0.0, 384.0, 128.0];
+        assert_eq!(grow_damage_over_glass(vec![apart], &glass), vec![apart]);
+    }
+
+    #[test]
     fn tile_transform_maps_window_pixels_onto_the_tile() {
         let (width, height) = (1300_u32, 900_u32);
         let ndc = |x: f32, y: f32| [x * 2.0 / width as f32 - 1.0, 1.0 - y * 2.0 / height as f32];
@@ -7494,6 +7488,71 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         a[2].max(b[2]),
         a[3].max(b[3]),
     ]
+}
+
+/// The window pixels a glass's blur passes read and write (`DrawCommand::Glass::region`),
+/// clamped to the window `size`.
+fn glass_region(
+    center: [f32; 2],
+    half: [f32; 2],
+    params: [f32; 5],
+    merge: u64,
+    blend: f32,
+    size: [f32; 2],
+) -> [f32; 4] {
+    // The copy must hold what the lens reaches past the edge, plus the blur taps around
+    // that, plus the bridge to a merged neighbour.
+    // A plain backdrop blur (CSS `backdrop-filter: blur()`: no lens, rim or bridge)
+    // blurs only what lies under the box, its edges repeated as CSS does: reading
+    // past them pulled the page around the box in, a dark fringe inside its border.
+    let plain = params[2] <= 0.0 && params[3] <= 0.0 && params[4] <= 0.0 && merge == 0;
+    let reach = if plain {
+        0.0
+    } else {
+        params[2].ceil()
+            + (params[0] * 6.0).ceil()
+            + 2.0
+            + if merge == 0 { 0.0 } else { blend.ceil() }
+    };
+    // A plain blur reads whole pixels inside the box only: a pixel it straddles holds
+    // the antialiased border around it.
+    let round = |value: f32, up: bool| if up { value.ceil() } else { value.floor() };
+    let low = |value: f32| round(value, plain);
+    let high = |value: f32| round(value, !plain);
+    [
+        low(center[0] - half[0] - reach).clamp(0.0, size[0]),
+        low(center[1] - half[1] - reach).clamp(0.0, size[1]),
+        high(center[0] + half[0] + reach).clamp(0.0, size[0]),
+        high(center[1] + half[1] + reach).clamp(0.0, size[1]),
+    ]
+}
+
+/// Damage reaching a glass changes it wherever it draws, so the damage grows over the
+/// whole region its blur reads: damage over that region (`glass`: draw bounds, region)
+/// changes what it blurs, and damage over its draw bounds alone (the rim around a plain
+/// blur's region, which lies inside the box) redraws it from a backdrop copy that must
+/// not be last frame's glass.
+fn grow_damage_over_glass(
+    mut rects: Vec<[f32; 4]>,
+    glass: &[([f32; 4], [f32; 4])],
+) -> Vec<[f32; 4]> {
+    loop {
+        let mut grown = false;
+        for rect in &mut rects {
+            for &(bounds, region) in glass {
+                if (overlaps(*rect, bounds) || overlaps(*rect, region))
+                    && !contains(*rect, region)
+                {
+                    *rect = union(*rect, region);
+                    grown = true;
+                }
+            }
+        }
+        if !grown {
+            return rects;
+        }
+        rects = merge_rects(rects);
+    }
 }
 
 /// Merges rectangles that overlap or share an edge into their bounding boxes

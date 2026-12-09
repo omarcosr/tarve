@@ -263,6 +263,35 @@ fn a_dragged_slider_repaints_alone_and_matches_a_fresh_paint() {
     assert_retained_matches_fresh(&mut tree, &list);
 }
 
+#[test]
+fn hovering_a_scroll_repaints_the_text_inheriting_its_colour() {
+    let rows: Vec<Value> = (0..4)
+        .map(|i| json!({"id": format!("row{i}"), "kind": "view", "style": {"height": 30}, "children": [
+            {"id": format!("label{i}"), "kind": "text", "text": format!("Row {i}"), "style": {"fontSize": 14, "foreground": "currentColor"}, "children": []}
+        ]}))
+        .collect();
+    let doc: Node = serde_json::from_value(json!({"id": "root", "kind": "window", "style": {}, "children": [
+        {"id": "list", "kind": "scroll", "style": {"width": 300, "height": 200, "foreground": "#202020",
+            "hover": {"foreground": "#ff0000"}}, "children": rows}
+    ]}))
+    .unwrap();
+    let mut tree = crate::tree::Tree::new(doc);
+    tree.compute(WIDTH, HEIGHT).unwrap();
+    let idle = record(&mut tree);
+    let label = tree.entries["label1"].rect;
+    tree.pointer_move(label.x0 + 2.0, label.y0 + 2.0);
+    tree.compute(WIDTH, HEIGHT).unwrap();
+    let hovered = assert_retained_matches_fresh(&mut tree, &idle);
+    assert_ne!(
+        damage(&idle, &hovered),
+        Vec::new(),
+        "the hover colour shows"
+    );
+    tree.pointer_move(f64::from(WIDTH) - 1.0, f64::from(HEIGHT) - 1.0);
+    tree.compute(WIDTH, HEIGHT).unwrap();
+    assert_retained_matches_fresh(&mut tree, &hovered);
+}
+
 /// Live heap bytes of the native tree for the cells scene, stage by stage:
 ///   CELLS=3000 cargo test --release --lib --no-default-features --features fxhash memory_probe -- --ignored --nocapture
 #[cfg(not(feature = "mimalloc"))]

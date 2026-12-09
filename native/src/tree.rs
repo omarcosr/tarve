@@ -122,8 +122,8 @@ const LAYOUT_KEYS: &[&str] = &[
 /// Node kinds whose paint depends only on their own state, their ancestors' and their
 /// layout: their subtrees may reuse what they recorded the last frame (`Tree::paint_node`).
 /// An `svg` paints its compiled scene in its box with the inherited foreground (an ancestor
-/// that changes re-records its subtree); a `pressable` paints as a view, its pressed and
-/// hovered states repainting the frame whole.
+/// that changes re-records its subtree); a `pressable` paints as a view, its pressed state
+/// repainting the frame whole and its hovered state its own subtree (`invalidate_hover_paint`).
 const RETAINED_KINDS: &[&str] = &[
     "view",
     "row",
@@ -134,6 +134,12 @@ const RETAINED_KINDS: &[&str] = &[
     "svg",
     "pressable",
 ];
+
+/// Whether `paint_node` retains `entry`: one it does not retain repaints itself but passes
+/// no change of its own on to the subtrees under it.
+fn paints_retained(entry: &Entry) -> bool {
+    RETAINED_KINDS.contains(&entry.node.kind.as_str()) && entry.motions.is_empty()
+}
 
 /// Whether a `LAYOUT_KEYS` and whether a `TEXT_KEYS` value differs between two styles (an
 /// absent key reads as null). Interned equal styles share one allocation; otherwise only
@@ -6125,7 +6131,7 @@ impl Tree {
         let Some(entry) = self.entries.get(id) else {
             return;
         };
-        if !RETAINED_KINDS.contains(&entry.node.kind.as_str()) || !entry.motions.is_empty() {
+        if !paints_retained(entry) {
             target.cache_taint();
             self.paint_node_now(id, offset, scale, clip, target);
             return;
@@ -7668,6 +7674,34 @@ impl Tree {
             target.pop_layer();
         }
     }
+    /// Hover changes the paint of the entering and leaving nodes and of what inherits from
+    /// them (`currentColor`, `groupHover`, `textDecoration`, opacity). A retained node's
+    /// change repaints its subtree; one `paint_node` does not retain (`paints_retained`)
+    /// would leave its children reused, so its change repaints the frame whole.
+    fn invalidate_hover_paint(&mut self, previous: &[String], next: &[String]) {
+        self.dirty.paint = true;
+        if self.dirty.full_paint {
+            return;
+        }
+        let previous_set: HashSet<&str> = previous.iter().map(String::as_str).collect();
+        let next_set: HashSet<&str> = next.iter().map(String::as_str).collect();
+        let changed = previous_set
+            .iter()
+            .filter(|id| !next_set.contains(*id))
+            .chain(next_set.iter().filter(|id| !previous_set.contains(*id)));
+        for &id in changed {
+            if self
+                .entries
+                .get(id)
+                .is_some_and(|entry| !entry.children.is_empty() && !paints_retained(entry))
+            {
+                self.dirty.full_paint = true;
+                return;
+            }
+            self.mark_paint_changed(id);
+        }
+    }
+
     /// Recomputes `hover_styled`; repaints only when that set changes.
     fn refresh_hover_chain(&mut self) {
         let path = self.hover_path();
@@ -7682,9 +7716,9 @@ impl Tree {
             .cloned()
             .collect();
         if next != self.hover_styled {
+            let previous = std::mem::take(&mut self.hover_styled);
+            self.invalidate_hover_paint(&previous, &next);
             self.hover_styled = next;
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
         }
         // `group-hover:`: every `groupHover`-styled node inside a hovered `group` ancestor.
         let mut groups: Vec<String> = Vec::new();
@@ -7711,9 +7745,9 @@ impl Tree {
             }
         }
         if groups != self.group_hovered {
+            let previous = std::mem::take(&mut self.group_hovered);
+            self.invalidate_hover_paint(&previous, &groups);
             self.group_hovered = groups;
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
         }
     }
 
@@ -8698,9 +8732,9 @@ impl Tree {
             if let Some(id) = &next {
                 events.push(json!({"type":"hover", "id":id, "entered":true}));
             }
+            let previous = self.hovered.take();
+            self.invalidate_hover_paint(previous.as_slice(), next.as_slice());
             self.hovered = next;
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
         }
         self.refresh_hover_chain();
         events
@@ -8821,8 +8855,7 @@ impl Tree {
         self.mouse = (-1.0, -1.0);
         self.refresh_hover_chain();
         if let Some(id) = self.hovered.take() {
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
+            self.invalidate_hover_paint(std::slice::from_ref(&id), &[]);
             events.push(json!({"type":"hover", "id":id, "entered":false}));
         }
         events
