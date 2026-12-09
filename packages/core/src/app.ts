@@ -408,7 +408,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   const syncLoadedMedia = createMediaSync((command, event, targetId) => sendInternal(command, { source: "bridge", event, targetId }));
   /** `TarveFrames` handles of the live `<surface>` elements, for `app.surface(id).present`. */
   const surfaceHandles = new Map<string, bigint>();
-  const dispatchElementEvent = createElementDispatcher(invokeHandler, id => committed?.handlers.get(id));
+  const dispatchElementEvent = createElementDispatcher(invokeHandler, id => committed?.handlers.get(id), id => invalidateMemos(renderScope, id));
 
   function restoreCommitted(): void {
     if (ended || closing || !committed || !observed) return;

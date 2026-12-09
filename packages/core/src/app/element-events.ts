@@ -24,9 +24,10 @@ function pastePayload(event: Extract<NativeEvent, { type: "paste" }>): PastePayl
 
 /**
  * Routes a native event addressed to an element id to the handlers its node
- * declared. `handlersOf` resolves other nodes (drop targets).
+ * declared. `handlersOf` resolves other nodes (drop targets); `invalidate` drops the memos
+ * holding such a node before its handler runs, as the caller does for the event's own id.
  */
-export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: string) => Handlers | undefined): (event: ElementEvent, handlers: Handlers | undefined) => DispatchResult {
+export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: string) => Handlers | undefined, invalidate: (id: string) => void): (event: ElementEvent, handlers: Handlers | undefined) => DispatchResult {
   /**
    * Last known pointer position and drop target per in-flight drag source, and the source's
    * handlers at dragStart: a render that removes or re-keys the source mid-drag still gets its
@@ -40,6 +41,7 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
     const call = (name: string, id: string, handler: ((...args: never[]) => void) | undefined, arg?: unknown) => {
       if (!handler) return;
       handled = true;
+      if (id !== source) invalidate(id);
       succeeded = invoke(name, id, handler, arg as never) && succeeded;
     };
     const source = event.id;

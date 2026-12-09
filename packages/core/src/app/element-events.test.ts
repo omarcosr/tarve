@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { Handlers } from "../reconciler";
+import { Column, Pressable, Text, Window } from "../components";
+import { jsx } from "../jsx-runtime";
+import { memo } from "../memo";
+import { compileTree, invalidateMemos, type Handlers } from "../reconciler";
 import { createElementDispatcher, type ElementEvent, type InvokeHandler } from "./element-events";
 
 function harness(table: Record<string, Handlers>) {
@@ -8,7 +11,7 @@ function harness(table: Record<string, Handlers>) {
     calls.push(`${event}@${targetId}`);
     try { handler(...args); return true; } catch { return false; }
   };
-  const dispatch = createElementDispatcher(invoke, id => table[id]);
+  const dispatch = createElementDispatcher(invoke, id => table[id], () => {});
   return { calls, dispatch: (event: ElementEvent) => dispatch(event, table[event.id]) };
 }
 
@@ -118,6 +121,27 @@ describe("createElementDispatcher", () => {
     delete table.card;
     dispatch({ type: "dragCancel", id: "card" } as ElementEvent);
     expect(log).toEqual(["end"]);
+  });
+
+  test("drag enter and drop handlers inside a memoized subtree re-render it", () => {
+    let state = "idle";
+    const Slot = memo(() => jsx(Column, {
+      id: "slot",
+      onDragEnter: (source: string) => { state = `over ${source}`; },
+      onDrop: ({ source }: { source: string }) => { state = `dropped ${source}`; },
+      children: jsx(Text, { id: "label", children: state }),
+    }));
+    const scope = {};
+    const view = () => jsx(Window, { title: "d", children: [jsx(Pressable, { id: "card", draggable: true }), jsx(Slot, {})] });
+    let tree = compileTree(view(), false, "auto", [], scope);
+    const dispatch = createElementDispatcher((_event, _target, handler, ...args) => { handler(...args); return true; }, id => tree.handlers.get(id), id => invalidateMemos(scope, id));
+    dispatch({ type: "dragStart", id: "card", x: 0, y: 0 }, tree.handlers.get("card"));
+    dispatch({ type: "dragMove", id: "card", x: 1, y: 1, over: "slot" }, tree.handlers.get("card"));
+    tree = compileTree(view(), false, "auto", [], scope);
+    expect(tree.nodes.get("label")!.text).toBe("over card");
+    dispatch({ type: "drop", id: "card", target: "slot", x: 2, y: 2 }, tree.handlers.get("card"));
+    tree = compileTree(view(), false, "auto", [], scope);
+    expect(tree.nodes.get("label")!.text).toBe("dropped card");
   });
 
   test("onSize carries the content box and the border box", () => {
