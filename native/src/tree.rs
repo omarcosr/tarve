@@ -756,25 +756,39 @@ pub(crate) fn find_literal(content: &str, query: &str, case_sensitive: bool) -> 
         }
     }
     let needle: String = query.chars().map(fold).collect();
-    let mut folded = String::with_capacity(content.len());
-    let mut folded_starts = Vec::with_capacity(content.len());
-    let mut original_starts = Vec::with_capacity(content.len());
-    for (offset, ch) in content.char_indices() {
-        folded_starts.push(folded.len());
-        original_starts.push(offset);
-        folded.push(fold(ch));
-    }
-    folded_starts.push(folded.len());
-    original_starts.push(content.len());
-    let original = |folded_offset: usize| {
-        folded_starts
-            .binary_search(&folded_offset)
-            .ok()
-            .map(|index| original_starts[index])
+    let mut offsets = Vec::new();
+    let folded = if content.is_ascii() {
+        content.to_ascii_lowercase()
+    } else {
+        let mut folded = String::with_capacity(content.len());
+        for (start, ch) in content.char_indices() {
+            let lower = fold(ch);
+            folded.push(lower);
+            if lower.len_utf8() != ch.len_utf8() {
+                offsets.push((folded.len(), start + ch.len_utf8()));
+            }
+        }
+        folded
     };
-    folded
+    let matches = folded
         .match_indices(needle.as_str())
-        .filter_map(|(start, found)| Some(original(start)?..original(start + found.len())?))
+        .map(|(start, found)| start..start + found.len());
+    if offsets.is_empty() {
+        return matches.collect();
+    }
+    // A match at a UTF-8 boundary uses the byte shift from the last character
+    // whose folded form changed width.
+    let original = |at| {
+        let index = offsets.partition_point(|&(folded_end, _)| folded_end <= at);
+        if index == 0 {
+            at
+        } else {
+            let (folded_end, original_end) = offsets[index - 1];
+            original_end + (at - folded_end)
+        }
+    };
+    matches
+        .map(|found| original(found.start)..original(found.end))
         .collect()
 }
 

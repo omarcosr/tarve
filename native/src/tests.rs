@@ -6830,6 +6830,10 @@ fn find_literal_matches_regex_semantics_without_regex() {
         vec![0..1, 7..10]
     );
     assert_eq!(find_literal("İx", "x", false), vec![2..3]);
+    assert_eq!(find_literal("KELVIN", "K", false), vec![0..1]);
+    assert_eq!(find_literal("aKZȺz K", "kzⱥz", false), vec![1..8]);
+    assert_eq!(find_literal("aKZȺz K", "z", false), vec![4..5, 7..8]);
+    assert_eq!(find_literal("aKZȺz K", "k", false), vec![1..4, 9..12]);
     assert_eq!(
         find_literal("abc", "", false),
         Vec::<std::ops::Range<usize>>::new()
