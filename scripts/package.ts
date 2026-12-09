@@ -148,6 +148,8 @@ for (const result of results) {
 await cp(join(root, "packages/core/txiki"), join(output, "txiki"), { recursive: true });
 // tarve build --target android bundles the app with the Android prelude and shims.
 await cp(join(root, "packages/core/android"), join(output, "android"), { recursive: true });
+// tarve skill prints it (cli.ts reads it beside cli.js).
+await copyFile(join(root, "packages/core/SKILL.md"), join(output, "SKILL.md"));
 await writeNativeCompatibilityManifest(
   join(output, NATIVE_COMPATIBILITY_MANIFEST_NAME),
   compatibility,

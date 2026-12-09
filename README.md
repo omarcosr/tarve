@@ -81,6 +81,7 @@ Run it with the `tarve` CLI, under Bun or Node.js 26.10+ — the same commands w
 bunx tarve run app.tsx      # Bun
 npx tarve run app.tsx       # Node.js
 bunx tarve dev app.tsx      # hot reload into the same window (npx tarve dev on Node)
+bunx tarve snapshot app.tsx # run, save the first settled frame as app.png, close
 ```
 
 `tarve` uses the runtime that launched it: `bunx`/`bun run` pick Bun, `npx`/`npm run` pick Node (Bun, as before, when Node is older than 26.10). `--runtime bun|node` overrides it. With Bun you can still run the source directly with `bun app.tsx`.
@@ -719,6 +720,46 @@ test.close();
 `advanceMotion(milliseconds)` first flushes any queued declarative update, then advances the native motion clock without sleeping. Once used, that app instance stays on deterministic motion time, which makes intermediate geometry and captures reproducible. `waitForIdle()` also waits for `activeMotions === 0`.
 
 Use `launchTestProcess` to isolate CPU/GPU test runs in child processes. `readPngRgba`, `comparePngCaptures`, and `assertPngMatches` are reusable pixel-regression helpers; Tarve's own visual smoke tests use the same public PNG decoder.
+
+### From the command line: `tarve snapshot`
+
+`tarve snapshot` runs an app without changing its code, optionally plays a short script once the first frame is drawn, saves the last frame as a PNG and closes:
+
+```powershell
+bunx tarve snapshot app.tsx                                   # app.png in the current directory
+bunx tarve snapshot app.tsx --outfile shots/saved.png `
+  --script "click:Settings;type:Ada;key:Enter;wait:200;capture:shots/mid.png" `
+  --tree shots/tree.json                                      # also the node tree as JSON
+```
+
+Script steps are separated by `;` and each waits until the frame settles: `click:<text>` and `hover:<text>` target the node whose text or control label matches (exact first, then substring; the smallest box wins), `move:<x>,<y>` moves the pointer to a window point in logical pixels, `down` and `up` press and release the button (a drag is `move`, `down`, `move`, `up`), `wheel:<px>` scrolls under the pointer (positive is down), `type:<text>` types into the focused field, `key:<name>` presses a key (`Enter`, `Tab`, `Esc`, `Space`, arrows, `PageUp`, …), `wait:<ms>` sleeps and `capture:<path>` saves a PNG mid-script. `--keep` leaves the window open afterwards. A failing step prints its error and exits with code 1.
+
+Built executables accept the same automation as flags or environment variables: `--tarve-script=…` / `TARVE_SCRIPT`, `--tarve-snapshot=shot.png` / `TARVE_SNAPSHOT`, `--tarve-inspect=tree.json` / `TARVE_INSPECT`, and `--tarve-keep` / `TARVE_KEEP=1`:
+
+```powershell
+dist/App.exe --tarve-script="click:Tasks;type:Hi;key:Enter" --tarve-snapshot=shot.png
+```
+
+### Coding agents: `tarve skill`
+
+`tarve skill` prints an agent skill (`SKILL.md`) with Tarve's authoring API, CLI and the snapshot verification loop, so a coding agent (Claude Code, Codex, Cursor, …) can learn it in one command. Save it as a project skill with:
+
+```powershell
+bunx tarve skill --outfile .claude/skills/tarve/SKILL.md
+```
+
+A prompt to paste into an agent:
+
+```text
+Build a native desktop app with Tarve (@tarve/core).
+1. Run `bunx tarve skill` and follow it.
+2. Scaffold with `bun create tarve my-app --template basic --yes` (or reuse this project) and implement the app in TSX.
+3. Run `bunx tarve snapshot app.tsx --outfile check.png` (add --script to reach other screens), look at the PNGs,
+   fix clipped or overlapping text and empty states, then delete the temporary PNGs.
+4. Tell me how to run it with `bunx tarve dev app.tsx`.
+
+App brief: <what it does, main screens, style>
+```
 
 ### Without a window: `@tarve/headless`
 

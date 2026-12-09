@@ -1,0 +1,408 @@
+---
+name: tarve
+description: Build, change and verify native desktop (and Android) apps written in TSX with Tarve (`@tarve/core`, CLI `tarve`). Use when a project imports `@tarve/core`, uses `jsxImportSource: "@tarve/core"`, runs `tarve run|dev|build|snapshot`, or when asked to create a native desktop app in TypeScript/TSX without Electron, a browser or React.
+---
+
+# Tarve: native desktop apps in TSX
+
+Tarve turns a TSX tree into a retained native UI. There is no browser, no DOM, no CSS engine and no
+React runtime: JSX compiles through `@tarve/core`'s own JSX runtime into native nodes, Rust lays them
+out with Taffy (Flexbox/Grid), shapes and edits text with Parley, and renders with D3D11 (Windows),
+Vello/WGPU or a CPU renderer. Targets: Windows x64, Linux x64, Android. Runtimes: Bun 1.4+ or
+Node.js 26.10+ (`tarve build --runtime txiki` for small executables). macOS is not a target.
+
+What this means for you:
+- No `useState`, `useEffect`, `useRef`, context or hooks of any kind. Components are plain functions
+  that run again on every render. State lives in module variables, `store()` or signals.
+- No HTML/CSS files, no `document`, no `window`. Styling is a typed `style` object (or Tailwind
+  classes compiled at the call site). React component libraries do not work.
+- Everything below is exported from `@tarve/core` unless another package is named.
+
+## Setup
+
+```sh
+bun create tarve my-app                       # or: npm create tarve my-app
+bun create tarve my-app --template tailwind --yes   # templates: basic, tailwind, svelte, tray
+```
+
+The project gets `package.json` scripts `dev` (`tarve dev app.tsx`), `start` (`tarve run`), `build`
+(`tarve build`) and `typecheck` (`tsc --noEmit`). For an existing project: `bun add @tarve/core` and
+`bun add -d typescript @types/bun`, then this `tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ESNext", "module": "ESNext", "moduleResolution": "Bundler",
+    "strict": true, "noEmit": true, "skipLibCheck": true,
+    "jsx": "react-jsx", "jsxImportSource": "@tarve/core",
+    "types": ["bun", "@tarve/core/assets"]
+  }
+}
+```
+
+```sh
+bunx tarve run app.tsx        # run once (npx tarve … under Node.js)
+bunx tarve dev app.tsx        # hot reload into the same window; --inspect opens the inspector
+bunx tarve build app.tsx --outfile dist/App.exe   # standalone executable, no Rust needed
+bunx tarve snapshot app.tsx   # run, save app.png, close (see "Verify your work")
+```
+
+App name, icon and publisher go in `package.json` under `"tarve": { "name", "icon", "publisher", "appId" }`.
+
+## App entry and the update model
+
+```tsx
+import { Button, Column, Row, Text, Window, createApp } from "@tarve/core";
+
+// State is plain variables: Tarve re-renders after every event handler.
+let count = 0;
+
+function App() {
+  return (
+    <Window title="Counter" width={520} height={360}>
+      <Column flex={1} align="center" justify="center" gap={16}>
+        <Text size={42} weight={700}>{count}</Text>
+        <Row gap={8}>
+          <Button variant="outline" onClick={() => count--}>Decrease</Button>
+          <Button onClick={() => count++}>Increase</Button>
+        </Row>
+      </Column>
+    </Window>
+  );
+}
+
+const app = createApp(App);   // or: await render(App), which also remounts under hot reload
+await app.ready;
+await app.closed;
+```
+
+- The view must return exactly one `<Window>` root (at most one `TitleBar` inside it).
+- After a synchronous event handler (or hotkey) returns, the app renders again. Code that changes
+  state **later** (after `await`, in `setTimeout`, a socket callback) must call `app.update()`, or
+  keep that state in a `store()`.
+- `store(obj)` returns a tracking proxy: assigning to it (also nested arrays, Maps, Sets) from
+  anywhere re-renders the views that read it, batched per microtask. Mutate what `store()` returns,
+  not the original object. Compare identities with `toRaw(a) === toRaw(b)`.
+- `signal(v)` binds one value to a node's text or style without any render: pass the signal itself
+  as a child or style value (`<Text>{seconds}</Text>`), then set `seconds.value`. Reading `.value`
+  inside a component does not subscribe.
+- `memo(Component)` reuses a subtree while its props are shallow-equal; it must render only from
+  props (module state read inside a memo shows stale values).
+
+```tsx
+import { Button, Checkbox, Column, Empty, Input, Row, Text, Window, createApp, signal, store } from "@tarve/core";
+
+const state = store({ todos: [] as { id: number; title: string; done: boolean }[], draft: "", loading: false });
+const seconds = signal(0);
+setInterval(() => { seconds.value++; }, 1000);          // updates the bound Text only
+
+async function reload() {
+  state.loading = true;
+  const response = await fetch("https://example.com/todos.json");
+  state.todos = await response.json() as typeof state.todos;   // store: no app.update() needed
+  state.loading = false;
+}
+
+function App() {
+  return (
+    <Window title="Todos" width={480} height={600}>
+      <Column flex={1} padding={16} gap={12}>
+        <Row gap={8}>
+          <Input id="draft" style={{ flex: 1 }} placeholder="What needs doing?" value={state.draft}
+            onChange={value => { state.draft = value; }}
+            onSubmit={title => { state.todos.push({ id: Date.now(), title, done: false }); state.draft = ""; }} />
+          <Button onClick={() => void reload()} disabled={state.loading}>Reload</Button>
+        </Row>
+        <Text>Open for {seconds}s</Text>
+        {state.todos.length === 0
+          ? <Empty title="Nothing to do" description="Add a task above." />
+          : state.todos.map(todo => (
+            <Checkbox key={todo.id} id={`todo-${todo.id}`} label={todo.title} checked={todo.done}
+              onCheckedChange={checked => { todo.done = checked; }} />
+          ))}
+      </Column>
+    </Window>
+  );
+}
+
+createApp(App);
+```
+
+## Layout
+
+`View`, `Row` (`direction: "row"`, `align: "center"` by default) and `Column` (`direction: "column"`)
+are flex boxes. Shorthand props: `gap`, `padding`, `flex`, `align`, `justify`; everything else goes in
+`style`. `Scroll` (and `ScrollArea`, `List`, `VirtualList`) are the only boxes that scroll.
+
+```tsx
+<Window title="Notes" width={960} height={640} minWidth={640} minHeight={400}>
+  <TitleBar title="Notes" />                     {/* optional: Tarve-drawn title bar */}
+  <Row flex={1} align="stretch">
+    <Column gap={4} padding={12} style={{ width: 220, background: theme.colors.muted,
+      borderWidth: { right: 1 }, borderColor: theme.colors.border }}>
+      <Text weight={600}>Folders</Text>
+    </Column>
+    <Scroll flex={1} padding={24} gap={12}>
+      <Text size={20} weight={600}>Title</Text>
+      <Text color={theme.colors.mutedForeground} style={{ lineClamp: 2, textOverflow: "ellipsis" }}>Body</Text>
+    </Scroll>
+  </Row>
+</Window>
+```
+
+Main `style` keys (numbers are logical px; lengths also take `"50%"`):
+- Box: `width height minWidth minHeight maxWidth maxHeight flex grow shrink basis aspectRatio padding margin`
+  (`padding`/`margin`/`borderWidth` take a number or `{ top, right, bottom, left }`; margin sides take `"auto"`).
+- Flex/grid: `direction wrap gap rowGap columnGap align justify alignSelf display` (`"flex" | "grid" | "block" | "none"`),
+  `columns rows gridColumn gridRow`; `position: "absolute"` with `top right bottom left zIndex`; `overflow: "hidden"`.
+  `align`: `start center end stretch baseline`; `justify`: `start center end between around evenly`.
+- Paint: `background` (colour or gradient string/object), `foreground` (text colour), `borderColor`,
+  `radius`, `opacity`, `boxShadow`, `textShadow`, `transform`, `cursor`, `pointerEvents`, `userSelect`.
+- Text: `fontSize fontWeight fontFamily fontStyle lineHeight` (a multiple, not px) `letterSpacing textAlign
+  whiteSpace textOverflow lineClamp textTransform textDecoration`.
+- States and variants: `hover focus focusVisible active disabled groupHover` (with `group: true` on an
+  ancestor) `focusWithin dark first last odd even sm md lg xl 2xl portrait landscape motionReduce`.
+
+`Window` props: `title width height minWidth minHeight resizable maximized position frameless backdrop
+theme visible onCloseRequest` (call `event.preventDefault()` to cancel a close).
+
+## Text and components
+
+`Text` takes `size`, `weight`, `color` and `style`. Controls are controlled: pass the value and
+update your state in the callback.
+
+| Component | Key props |
+| --- | --- |
+| `Button` | `variant` (`default secondary outline ghost destructive`), `size` (`sm default lg`), `disabled`, `onClick` |
+| `Pressable` | any clickable box: `onClick onContextMenu onLongPress onHover disabled focusable` |
+| `Input` | `value onChange onSubmit placeholder type` (`text password email number search tel url`) `readOnly maxLength autoFocus` |
+| `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus` |
+| `Checkbox`, `Switch` | `checked label onCheckedChange disabled` (`label` is required) |
+| `Select` | `id` (required) `value options={[{ value, label }]} onValueChange placeholder` |
+| `RadioGroup` | `value options onValueChange orientation` |
+| `Slider` | `value min max step onValueChange label` |
+| `Tabs` | `value items={[{ value, label, content }]} onValueChange` |
+| `Accordion` | `value items={[{ value, title, content }]} onValueChange` |
+| `Modal` / `Dialog` | `open onOpenChange title description footer width`; children are the body |
+| `Card` | `title description footer` + layout props |
+| `Field` | `label description error required`; wraps one input |
+| `Badge`, `Alert`, `Empty`, `Progress`, `Spinner`, `Skeleton`, `Separator` | display |
+| `Tooltip`, `Popover`, `DropdownMenu`, `ContextMenu`, `CommandPalette` | popups; `Tooltip`/`DropdownMenu` need an `id` |
+| `Table`, `DataTable`, `DataGrid`, `TreeView`, `Sidebar`, `Breadcrumb`, `Pagination` | data and navigation |
+| `Icon` | `name` (`check x plus minus search info settings user bell star trash-2 folder …`), `size`, `color` |
+
+Notifications in the window: call `toast("Saved", { tone: "ok", description })` from anywhere; the
+app draws and re-renders the toasts itself. Plain HTML-like intrinsics (`<div>`, `<span>`, `<p>`,
+`<button>`, `<input>`, `<ul>`, `<table>`…) also work and accept Tailwind classes.
+
+```tsx
+let tab = "general", dark = false, size = "m", open = false;
+
+<Window title="Settings" theme={dark ? darkTheme : lightTheme}>
+  <Column padding={24} gap={16}>
+    <Tabs value={tab} onValueChange={value => { tab = value; }} items={[
+      { value: "general", label: "General", content: (
+        <Card title="Appearance" description="How the app looks">
+          <Switch label="Dark mode" checked={dark} onCheckedChange={value => { dark = value; }} />
+          <Field label="Size">
+            <Select id="size" value={size} onValueChange={value => { size = value; }}
+              options={[{ value: "s", label: "Small" }, { value: "m", label: "Medium" }]} />
+          </Field>
+        </Card>
+      ) },
+      { value: "about", label: "About", content: <Badge variant="secondary">v1.0</Badge> },
+    ]} />
+    <Row gap={8} justify="end">
+      <Button variant="ghost" onClick={() => toast("Saved", { tone: "ok" })}><Icon name="check" size={16} />Save</Button>
+      <Button variant="destructive" onClick={() => { open = true; }}>Delete…</Button>
+    </Row>
+    <Modal open={open} onOpenChange={value => { open = value; }} title="Delete project?"
+      footer={<Button variant="destructive" onClick={() => { open = false; }}>Delete</Button>}>
+      <Text>All files will be removed.</Text>
+    </Modal>
+  </Column>
+</Window>
+```
+
+## Events
+
+- Pointer: `onClick` (Button, Pressable, intrinsics), `onHover`, `onContextMenu({ x, y })`, `onLongPress`,
+  `onPointerMove({ x, y })`, `onPointerLeave`; drag and drop with `draggable onDragStart onDragMove onDragEnd`
+  and `onDrop`; files from the OS with `onFileDrop({ paths })`.
+- Values: `onChange`/`onSubmit` (Input, TextArea), `onCheckedChange`, `onValueChange`, `onOpenChange`.
+- Keyboard: `onKeyDown(key)` and `onEscape` on fields and on boxes with `focusable`; `onFocus`/`onBlur`;
+  `app.focus(id)`, `app.blur()`; global hotkeys with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister).
+- Layout: `onSize({ width, height })`, `Scroll` `onScroll(offset, max)`; `app.layout(ids)` reads boxes.
+- Desktop (`AppHandle`): `openFileDialog({ title, filters })`, `openFilesDialog`, `openFolderDialog`,
+  `saveFileDialog({ fileName })`, `notify({ title, body, onClick })`, `clipboard`, `tray`, `close()`.
+- Errors: `createApp(App, { onError(event) {} })` receives render/handler/listener failures.
+
+## Theming
+
+Use semantic tokens instead of hard-coded colours so light and dark both work:
+`theme.colors.{background card foreground muted mutedForeground border input primary primaryForeground
+secondary destructive ring …}`, `theme.space.{xs sm md lg xl xxl}`, `theme.radius.{sm md lg}`.
+Pick a theme per window with `<Window theme={darkTheme}>`; derive one with
+`createTheme({ colors: { primary: "#2563eb" } }, lightTheme)`. Colours accept hex, `rgb()`, `hsl()`,
+a few names and tokens; anything else throws when the view compiles.
+
+```tsx
+<View style={{
+  background: theme.colors.card, radius: theme.radius.lg, padding: theme.space.lg,
+  boxShadow: { y: 2, blur: 6, color: "#0f172a22" },
+  hover: { background: theme.colors.muted },
+  dark: { borderColor: theme.colors.border, borderWidth: 1 },
+  transition: { all: { duration: 160, easing: "easeOut" } },
+}} />
+<div class="flex flex-col gap-2 p-4 rounded-xl bg-card border border-border hover:shadow-lg">
+  <span class="text-sm font-semibold text-foreground">Tailwind classes compile to style</span>
+  <Text style={tw("text-xs text-muted-foreground")}>tw() gives a Style for component props</Text>
+</div>
+```
+
+## Motion
+
+Rust animates; JS sends the new target once. `style.transition` animates `width height top right
+bottom left opacity radius` and paint properties (`background`, `foreground`, `borderColor`,
+`boxShadow`, `textShadow`, `transform`) on updates and hover/active changes. `motionFrom` gives the
+initial numeric values at mount. For exits, keep an `AnimatePresence` rendered and toggle `present`:
+
+```tsx
+<View id="panel" motionFrom={{ opacity: 0 }} style={{ width: expanded ? 420 : 280, opacity: 1,
+  transition: { width: { duration: 220, easing: "easeOut" }, opacity: { duration: 160 } } }} />
+<AnimatePresence id="details" present={detailsOpen} enter={{ opacity: 0 }} exit={{ opacity: 0 }}
+  transition={{ opacity: { duration: 180, easing: "easeOut" } }}>
+  <Card id="details-card" style={{ opacity: 1 }}><Text>Details</Text></Card>
+</AnimatePresence>
+```
+
+Easings: `linear ease easeIn easeOut easeInOut`. `style.spin` rotates continuously (spinners).
+
+## Large lists
+
+`List` mounts every item. `VirtualList` mounts only visible rows; its scroll `offset` is controlled:
+
+```tsx
+let offset = 0;
+const RowView = memo(({ label }: { label: string }) =>
+  <Row padding={{ left: 12 }} style={{ height: 32 }}><Text>{label}</Text></Row>);
+
+<VirtualList id="rows" items={rows} itemHeight={32} offset={offset}
+  onScroll={next => { offset = next; }} keyForItem={row => row.id}
+  renderItem={row => <RowView label={row.label} />} />
+
+// Variable-height rows (chat, logs): id + estimatedItemHeight + keyForItem are required.
+<VirtualList id="messages" items={messages} estimatedItemHeight={52} height={420} offset={chatOffset}
+  keyForItem={message => message.id} alignment="bottom" followTail
+  onScroll={next => { chatOffset = next; }} renderItem={message => <Text>{message.body}</Text>} />
+```
+
+Omit `height` (with an `id`) to fill the parent like `flex: 1`. `app.scrollToItem` scrolls to a row.
+
+## Rich content
+
+`Markdown`, `Code` and `Diff` are native leaves (no children) that stay fast on large documents:
+
+```tsx
+<Markdown source={"# Hello\n\n- [x] done"} onLinkClick={href => console.log(href)} />
+<Code code={source} language="tsx" showLineNumbers />
+<Diff source={unifiedPatch} wordDiff maxLines={80} />
+<Diff oldText={before} newText={after} />
+```
+
+Markdown is GFM (tables, task lists, fenced code); embedded HTML shows as text. A parent's
+`highlight={{ query, activeIndex }}` with `onHighlight` highlights matches inside them.
+
+## Images and assets
+
+```tsx
+import logo from "./logo.png" with { type: "file" };   // typed by "@tarve/core/assets"; embedded by tarve build
+
+<Image src={logo} width={64} height={64} fit="contain" />
+<Image src="https://example.com/cover.webp" width={152} height={152} fit="cover" fallbackSrc={logo} />
+```
+
+`Image` also takes data URLs, encoded bytes and raw RGBA (`{ rgba, width, height, cacheKey }`). URLs load
+lazily off the UI thread and show `placeholderBackground` until decoded. Fonts: `createApp(App,
+{ fontFaces: [fontPath] })`, then use the family in `fontFamily`. `<video>`/`<audio>` play media.
+
+## Verify your work
+
+Type-check first (`bunx tsc --noEmit`), then look at the real window. `tarve snapshot` runs the app
+without code changes, optionally plays a script after the first frame, saves the last frame as a PNG
+and closes the app:
+
+```sh
+tarve snapshot <app.tsx> [--outfile app.png] [--script "click:Save;type:Hi;key:Enter;wait:200;capture:mid.png"] [--tree tree.json] [--keep]
+```
+
+- Default outfile: the entry's base name with `.png`, in the current directory (`app.tsx` → `./app.png`).
+- `--tree tree.json` writes the node tree as JSON: `nodes` lists each node's `id`, `kind`,
+  `x y width height`, `text` and `control` (role, label, value); the top-level `focused` and `hovered` hold
+  node ids, and `width height scale` describe the window. Use it to check text and geometry exactly.
+- `--keep` leaves the window open afterwards; otherwise the app closes.
+- Script steps, separated by `;`, each wait until the frame settles:
+  `click:<text>` / `hover:<text>` target the node whose text or control label matches (exact first, then
+  substring; the smallest box wins); `move:<x>,<y>` moves the pointer to a window point (logical px);
+  `down` / `up` press and release (a drag: `move`, `down`, `move`, `up`); `wheel:<px>` scrolls under the
+  pointer (positive is down); `type:<text>` types into the **focused** field; `key:<name>` presses a key
+  (`Enter Tab Esc Space Backspace Delete Home End PageUp PageDown Up Down Left Right`); `wait:<ms>`
+  sleeps; `capture:<path>` saves a PNG mid-script.
+- A failing step prints the error (e.g. `tarve-script: no node shows "Save"`), exits with code 1 and
+  writes no final PNG. Fix the text or the app, then rerun.
+- `type:` needs focus first: give the field `autoFocus`, press `key:Tab`, or click it with
+  `move:<x>,<y>;down;up` using coordinates from `--tree`.
+
+The loop after every visible change:
+1. `bunx tarve snapshot app.tsx --outfile check.png` (add `--script` to reach other screens, dialogs and
+   states; `capture:` each one).
+2. Open every PNG and actually look at it: clipped or truncated text, overlapping boxes, content outside
+   the window, unreadable contrast (check `dark` too), empty or loading states, misaligned rows,
+   unwanted scrollbars, nothing where content should be.
+3. Fix, rerun, compare. When done, delete the temporary PNGs and tree JSON files you created.
+
+Built executables accept the same automation: `App.exe --tarve-script="click:Tasks" --tarve-snapshot=shot.png`.
+
+**Automated tests.** Keep the view in its own module (no `createApp` at import) so tests can render it.
+`createTestRenderer` drives the real renderer; `@tarve/headless` runs the same tree in WebAssembly with no
+window or GPU (`createHeadlessTestRenderer`, `renderToPng`, `matchImageSnapshot`); `@tarve/test` adds
+Testing Library-style queries.
+
+```tsx
+import { createTestRenderer } from "@tarve/core";
+
+const test = await createTestRenderer(App, { renderer: "cpu", headless: true });
+await test.getById("draft").fill("Buy milk");
+await test.getById("draft").press("Enter");
+await test.getByText("Buy milk").waitFor();
+await test.getByRole("button", { name: "Reload" }).click();
+await test.capture("todo.png");
+test.close();
+```
+
+`test.advanceMotion(ms)` steps animations deterministically; `test.waitForIdle()` waits for them to end.
+
+**MCP.** `@tarve/mcp` lets an MCP client see and drive the running app (tree, screenshots, clicks,
+typing, logs, metrics, reload). Config: `{ "mcpServers": { "tarve": { "command": "bunx", "args":
+["tarve-mcp", "app.tsx"] } } }`. Prefer it over repeated snapshots when it is configured.
+
+## Pitfalls
+
+- No hooks and no React: do not import `react`, do not write `useState`. Module variables, `store()`,
+  `signal()` and `app.update()` are the whole state model.
+- State changed after an `await` or in a timer does not show until `app.update()` (or use `store()`).
+- One `<Window>` root per view; node `id`s must be unique (a duplicate throws). `Select`, `Tooltip`,
+  `DropdownMenu`, `AnimatePresence` and variable-height `VirtualList` require an `id`.
+- Style keys are Tarve's: text colour is `foreground` (or `Text`'s `color` prop), corners are `radius`,
+  `justify: "between"` not `"space-between"`, `lineHeight` is a multiple. No `em`, `rem`, `vw`, `calc()`.
+  Intrinsic HTML elements also accept `color`, `backgroundColor`, `borderRadius`, `alignItems`.
+- Flex items do not shrink below their content unless `minWidth: 0` / `minHeight: 0`: long text in a
+  `Row` overflows otherwise. Give text a width, `flex: 1` plus `minWidth: 0`, or `lineClamp`.
+- Only scroll containers scroll. Content taller than the window is cut off unless wrapped in `Scroll`.
+- `Row` centres its children vertically by default; pass `align="stretch"` for full-height columns.
+- Inputs are controlled: store the value in `onChange`. `type="number"` requires a valid numeric string.
+- `Markdown`, `Code` and `Diff` take no children. `VirtualList` needs `offset` updated in `onScroll`.
+- `AnimatePresence` must stay rendered; removing the boundary itself skips the exit animation.
+- `memo` components must not read module state. Lists need a stable `key`.
+- Users resize windows: set `minWidth`/`minHeight`, snapshot at small sizes, and adapt with the
+  `sm`/`md`/`lg` style variants or `viewport()` (a view that reads it re-renders on size changes).

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { resolveAppMetadata, runtimeMetadata } from "./package-metadata";
 import { build, smolExecArgv } from "./build";
@@ -10,16 +10,19 @@ import { frameworkPreloads } from "./framework-plugins";
 import { generateUpdateKeys, release } from "./updates-build";
 import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
 import { ANDROID_TARGETS, isAndroidTarget } from "./android-build";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { runtimeHost } from "./src/host";
+import { prepareSnapshotOutputs, snapshotEnvironment } from "./snapshot-command";
 
-const COMMANDS = ["run", "dev", "build"] as const;
+const COMMANDS = ["run", "dev", "build", "snapshot"] as const;
 const KEY_FILE = "tarve-update.key";
 
 function usage(target?: BuildTarget): string {
   const output = `dist/App${target ? targetConfig(target).executableSuffix : ""}`;
   return [
     "Usage: tarve <run|dev|build> <app.tsx> [options]",
+    "       tarve snapshot <app.tsx> [--outfile app.png] [--script \"click:Save;key:Enter\"] [--tree tree.json] [--keep]",
+    "       tarve skill [--outfile .claude/skills/tarve/SKILL.md]",
     "       tarve keygen",
     "       tarve pack <app.tsx> --version 1.2.1 [--runtime bun|node|txiki] [--target ...]",
     "       tarve release --version 1.2.0 --artifact win32-x64=dist/App.exe [--pack dist/App.tarve] [...]",
@@ -29,6 +32,10 @@ function usage(target?: BuildTarget): string {
     "  dev      run with hot reload into the same window (--inspect: open the visual inspector window);",
     "           --target android*: install a dev APK once, then push the rebundled JS on every save and restart the app",
     "  build    compile a standalone executable (a .app bundle for darwin-* targets)",
+    "  snapshot run the app, play --script once the first frame is drawn, save the last frame as a PNG",
+    "           (default: <app>.png here), write the node tree as JSON with --tree, then close (--keep: stay open)",
+    "           script steps: click:<text> hover:<text> move:<x>,<y> down up wheel:<px> type:<text> key:<name> wait:<ms> capture:<path>",
+    "  skill    print the coding-agent skill (SKILL.md) for Tarve, or write it to --outfile",
     `  keygen   create an update signing key pair (writes ${KEY_FILE}, prints the public key)`,
     "  pack     build a signed, encrypted app pack (.tarve): the app's code and files, without the runtime",
     "  release  copy built executables and packs to --out and write the signed latest.json",
@@ -125,6 +132,7 @@ async function main(): Promise<number> {
       notarize: { type: "boolean" }, "notary-profile": { type: "string" }, entitlements: { type: "string" },
       categories: { type: "string" }, entry: { type: "string" }, protocol: { type: "string", multiple: true }, "file-type": { type: "string", multiple: true },
       inspect: { type: "boolean" }, packs: { type: "boolean" }, pack: { type: "string", multiple: true }, device: { type: "string" },
+      script: { type: "string" }, tree: { type: "string" }, keep: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -134,6 +142,7 @@ async function main(): Promise<number> {
     return 0;
   }
   if (command === "keygen") return keygen(values.out);
+  if (command === "skill") return skill(values.outfile);
   if (command === "release") {
     if (!values.version) throw new Error("tarve release needs --version.");
     const privateKey = updateKey(values.key, "tarve release");
@@ -167,10 +176,10 @@ async function main(): Promise<number> {
     return 0;
   }
   if (!COMMANDS.includes(command as typeof COMMANDS[number]) || !entrypoint || positionals.length !== 2) {
-    throw new Error("Expected: tarve <run|dev|build> <app.tsx>. Use --help for options.");
+    throw new Error("Expected: tarve <run|dev|build|snapshot> <app.tsx>. Use --help for options.");
   }
   if (values.target !== undefined && isAndroidTarget(values.target)) {
-    if (command === "run") throw new Error("Android targets are supported by tarve build and tarve dev.");
+    if (command === "run" || command === "snapshot") throw new Error("Android targets are supported by tarve build and tarve dev.");
     // Bun or Node.js only bundles: on the device the app runs on the runtime's QuickJS-ng (or as Go).
     const android = {
       entrypoint, outfile: values.outfile, name: values.name, version: values.version,
@@ -222,6 +231,17 @@ async function main(): Promise<number> {
   // The app opens its inspector window (component tree, picker, render counts, events) from this.
   // Not TARVE_INSPECT: that one is the automation's path for the node tree (app/automation.ts).
   if (values.inspect) process.env.TARVE_INSPECTOR = "1";
+  if (command === "snapshot") {
+    const snapshot = snapshotEnvironment(entrypoint, { outfile: values.outfile, script: values.script, tree: values.tree, keep: values.keep }, process.env);
+    prepareSnapshotOutputs([snapshot.outfile, snapshot.tree]);
+    for (const key of Object.keys(process.env)) if (!(key in snapshot.env)) delete process.env[key];
+    Object.assign(process.env, snapshot.env);
+    const code = runtime === "node"
+      ? await runNode(entrypoint, values.smol ? smolExecArgv("node") : [])
+      : await forward(process.execPath, [...(values.smol ? smolExecArgv("bun") : []), ...frameworkPreloads(resolve(entrypoint)), resolve(entrypoint)], bunRunEnv());
+    if (code === 0 && existsSync(snapshot.outfile)) console.log(`snapshot: ${snapshot.outfile}`);
+    return code;
+  }
   if (runtime === "node") {
     if (command === "dev") {
       await devNode(entrypoint, values.smol ? smolExecArgv("node") : []);
@@ -231,13 +251,33 @@ async function main(): Promise<number> {
   }
   const app = resolve(entrypoint);
   const smol = values.smol ? smolExecArgv("bun") : [];
-  // Bun's runtime transpiler cache has handed back modules as they were before an edit (seen on
-  // Windows, e.g. framework sources reached through a linked package): the app ran stale code. Off
-  // for tarve run and dev unless set; a build bundles from source and is not affected.
-  const env = { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH ?? "0" };
+  const env = bunRunEnv();
   return command === "dev"
     ? forward(process.execPath, [...smol, ...frameworkPreloads(app), "--hot", app], { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
     : forward(process.execPath, [...smol, ...frameworkPreloads(app), app], env);
+}
+
+/**
+ * Bun's runtime transpiler cache has handed back modules as they were before an edit (seen on
+ * Windows, e.g. framework sources reached through a linked package): the app ran stale code. Off
+ * for tarve run, dev and snapshot unless set; a build bundles from source and is not affected.
+ */
+function bunRunEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH ?? "0" };
+}
+
+/** `tarve skill`: SKILL.md sits beside this file in the source tree and in dist/npm (scripts/package.ts). */
+function skill(outfile: string | undefined): number {
+  const text = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
+  if (outfile === undefined) {
+    process.stdout.write(text);
+    return 0;
+  }
+  const path = resolve(outfile);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+  console.log(`skill: ${path}`);
+  return 0;
 }
 
 try {
