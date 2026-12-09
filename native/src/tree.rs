@@ -673,6 +673,48 @@ fn utf16_to_byte(text: &str, offset: usize) -> Option<usize> {
     (units == offset).then_some(text.len())
 }
 
+#[derive(Clone, Copy, Default)]
+struct Utf16Position {
+    bytes: usize,
+    units: usize,
+}
+
+impl Utf16Position {
+    fn seek(&mut self, text: &str, units: usize) -> Option<usize> {
+        if units < self.units {
+            *self = Self::default();
+        }
+        self.bytes += utf16_to_byte(&text[self.bytes..], units - self.units)?;
+        self.units = units;
+        Some(self.bytes)
+    }
+}
+
+fn explicit_highlight_ranges(
+    content: &str,
+    ranges: &[crate::protocol::TextHighlightRange],
+) -> Vec<Range<usize>> {
+    let mut starts = Utf16Position::default();
+    let mut ends = starts;
+    ranges
+        .iter()
+        .filter_map(|range| {
+            if range.start >= range.end {
+                return None;
+            }
+            let start = starts.seek(content, range.start)?;
+            // Scan forward from the closer known boundary. Keep the input order,
+            // including when ranges overlap or the caller gives them out of order.
+            if ends.units < starts.units || ends.units > range.end {
+                ends = starts;
+            }
+            let end = ends.seek(content, range.end)?;
+            Some(start..end)
+        })
+        .take(50_000)
+        .collect()
+}
+
 /// Non-overlapping literal matches as byte ranges of `content`.
 ///
 /// Case-insensitive search folds each char to a single lowercase char (the
@@ -5346,16 +5388,7 @@ impl Tree {
                             .take(50_000)
                             .collect()
                     } else {
-                        highlight
-                            .ranges
-                            .iter()
-                            .filter_map(|range| {
-                                let start = utf16_to_byte(&content, range.start)?;
-                                let end = utf16_to_byte(&content, range.end)?;
-                                (start < end).then_some(start..end)
-                            })
-                            .take(50_000)
-                            .collect()
+                        explicit_highlight_ranges(&content, &highlight.ranges)
                     };
                 self.highlight_match_cache.insert(
                     owner_id.clone(),

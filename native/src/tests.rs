@@ -3448,6 +3448,40 @@ fn explicit_highlight_ranges_use_utf16_boundaries() {
 }
 
 #[test]
+fn explicit_highlights_keep_overlapping_and_unordered_unicode_ranges() {
+    let mut text = node("text", "text", json!({}), vec![]);
+    text.text = "é😀X🚀z".into();
+    text.extra_mut().highlight = Some(
+        serde_json::from_value(json!({
+            "activeIndex":0,
+            "ranges":[
+                {"start":6,"end":7},
+                {"start":1,"end":4},
+                {"start":2,"end":3},
+                {"start":3,"end":6},
+                {"start":0,"end":1},
+                {"start":4,"end":5},
+                {"start":6,"end":20},
+                {"start":3,"end":3}
+            ]
+        }))
+        .unwrap(),
+    );
+    let mut tree = Tree::new(root(vec![text]));
+    tree.compute(300.0, 80.0).unwrap();
+    tree.scene(1.0);
+    let ranges = &tree.highlight_ranges["text"];
+    assert_eq!(
+        ranges
+            .iter()
+            .map(|highlight| highlight.range.clone())
+            .collect::<Vec<_>>(),
+        vec![0..2, 2..7, 6..11, 11..12]
+    );
+    assert_ne!(ranges[0].color, ranges[3].color);
+}
+
+#[test]
 fn diff_explicit_highlights_are_sorted_for_visible_row_lookup() {
     let mut diff = node("diff", "diff", json!({"width":300}), vec![]);
     diff.extra_mut().source = "--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new\n".into();
