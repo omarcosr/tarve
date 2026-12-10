@@ -38,7 +38,7 @@ Os dois foram separados com `git subtree split` (histórico preservado: 49 e 5 c
 
 ## Fronteiras aplicadas hoje
 
-- **CI:** `ci.yml` e `macos.yml` usam filtro `paths` que ignora `bench/**`, `go/**`, `docs/**` e `reports/**`. `android.yml` já tinha lista positiva de caminhos (`native/**`, `packages/core/**`…).
+- **CI:** `ci.yml` usa filtro `paths` que ignora `bench/**`, `go/**`, `docs/**` e `reports/**`. `macos.yml` e `android.yml` usam lista positiva de caminhos (`native/**`, `packages/core/**`…): só rodam quando muda o que eles compilam ou testam.
 - **Release:** `release.yml` reaproveita os runtimes do CI do commit da tag. Se esse commit não teve CI (só mexeu em pastas ignoradas), o release dispara `ci.yml` na tag (`gh workflow run`, permissão `actions: write`) e espera ficar verde.
 - **TypeScript:** `tsconfig.json` inclui apenas `packages` e `scripts`; `go/` e `bench/` não entram.
 - **Workspace Bun:** `workspaces: ["packages/*"]`.

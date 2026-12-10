@@ -3,22 +3,32 @@ name: macOS
 # macOS port gate (reports/gap/apple.md, reports/gap/macos-ts.md, reports/gap/macos-ci.md):
 # native lint/tests on darwin, the release .dylib, the darwin TS tests, an example .app and its
 # app-zip. Signing/notarization runs only when the Apple secrets exist.
+#
+# Runs only for changes to what it builds and tests: the native crate and what it compiles in or
+# reads (headless fonts, tests/fixtures), @tarve/core and the packages it or the example apps
+# load (protocol, react-icons, svelte's build plugin), the scripts, the examples and the root
+# build files. The release does not use this workflow (release.yml waits on ci.yml).
 on:
   push:
     branches: ["main", "master"]
-    paths:
-      - "**"
-      - "!bench/**"
-      - "!go/**"
-      - "!docs/**"
-      - "!reports/**"
+    paths: &macos-paths
+      - "native/**"
+      - ".cargo/**"
+      - "packages/core/**"
+      - "packages/protocol/**"
+      - "packages/react-icons/**"
+      - "packages/svelte/**"
+      - "packages/headless/fonts/**"
+      - "tests/**"
+      - "scripts/**"
+      - "examples/**"
+      - "package.json"
+      - "bun.lock"
+      - "bunfig.toml"
+      - "tsconfig*.json"
+      - ".github/workflows/macos.yml"
   pull_request:
-    paths:
-      - "**"
-      - "!bench/**"
-      - "!go/**"
-      - "!docs/**"
-      - "!reports/**"
+    paths: *macos-paths
   workflow_dispatch:
 
 concurrency:
@@ -33,7 +43,7 @@ jobs:
   # `zig cc` as the C compiler (no Xcode SDK). The same command runs on a Windows workstation.
   apple-cross-check:
     name: Apple cross-compile gate (zig)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
 
     steps:
@@ -50,7 +60,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Setup Zig
@@ -65,6 +75,7 @@ jobs:
           prefix-key: v1-rust
           shared-key: apple-cross-check
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: cargo check (aarch64/x86_64-apple-darwin)
         run: bun scripts/check-apple.ts
@@ -104,7 +115,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           components: clippy
 
       - name: Cache Cargo
@@ -114,6 +125,7 @@ jobs:
           prefix-key: v1-rust
           shared-key: macos-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile

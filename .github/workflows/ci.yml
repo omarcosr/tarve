@@ -30,18 +30,20 @@ permissions:
 jobs:
   linux-x64-native:
     name: Linux x64 native runtime (${{ matrix.part }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
-    # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each:
-    # four jobs build them side by side and the package jobs merge their outputs.
+    # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each, one
+    # job each so the package jobs wait for one build; the package jobs merge their outputs.
+    # core has no cache of its own (the repository's cache space is capped): it starts from rich's.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { part: full, parts: "full" }
-          - { part: rich, parts: "core,rich" }
-          - { part: media, parts: "media" }
-          - { part: rich-media, parts: "rich-media" }
+          - { part: full, parts: "full", cache: full, save: true }
+          - { part: core, parts: "core", cache: rich, save: false }
+          - { part: rich, parts: "rich", cache: rich, save: true }
+          - { part: media, parts: "media", cache: media, save: true }
+          - { part: rich-media, parts: "rich-media", cache: rich-media, save: true }
 
     steps:
       - name: Checkout
@@ -64,7 +66,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -73,8 +75,9 @@ jobs:
             native -> target
             native -> target-variants
           prefix-key: v1-rust
-          shared-key: linux-x64-native-${{ matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-x64-native-${{ matrix.cache }}
+          save-if: ${{ matrix.save && github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       # Cached .deb contents (no apt-get update on a hit): the mirror alone took up to 3 min.
       - name: Install Linux native dependencies
@@ -92,7 +95,7 @@ jobs:
       - name: Size budget
         run: bun scripts/size-budget.ts --native "${{ matrix.parts }}"
 
-      # Only this job's parts are in native/linux-x64; the package jobs merge the three artifacts.
+      # Only this job's parts are in native/linux-x64; the package jobs merge the five artifacts.
       - name: Upload Linux runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -106,18 +109,20 @@ jobs:
   # package job starts once both are ready instead of building it after waiting for Linux.
   windows-x64-native:
     name: Windows x64 native runtime (${{ matrix.part }})
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
-    # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each:
-    # four jobs build them side by side and the package jobs merge their outputs.
+    # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each, one
+    # job each so the package jobs wait for one build; the package jobs merge their outputs.
+    # core has no cache of its own (the repository's cache space is capped): it starts from rich's.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { part: full, parts: "full" }
-          - { part: rich, parts: "core,rich" }
-          - { part: media, parts: "media" }
-          - { part: rich-media, parts: "rich-media" }
+          - { part: full, parts: "full", cache: full, save: true }
+          - { part: core, parts: "core", cache: rich, save: false }
+          - { part: rich, parts: "rich", cache: rich, save: true }
+          - { part: media, parts: "media", cache: media, save: true }
+          - { part: rich-media, parts: "rich-media", cache: rich-media, save: true }
 
     steps:
       - name: Checkout
@@ -140,7 +145,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -149,8 +154,9 @@ jobs:
             native -> target
             native -> target-variants
           prefix-key: v1-rust
-          shared-key: windows-x64-native-${{ matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: windows-x64-native-${{ matrix.cache }}
+          save-if: ${{ matrix.save && github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -161,7 +167,7 @@ jobs:
       - name: Size budget
         run: bun scripts/size-budget.ts --native "${{ matrix.parts }}"
 
-      # Only this job's parts are in native/win32-x64; the package jobs merge the three artifacts.
+      # Only this job's parts are in native/win32-x64; the package jobs merge the five artifacts.
       - name: Upload Windows runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -173,7 +179,7 @@ jobs:
 
   linux-x64:
     name: Linux x64 gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
 
     steps:
@@ -202,7 +208,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
       - name: Cache Cargo
@@ -212,6 +218,7 @@ jobs:
           prefix-key: v1-rust
           shared-key: linux-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install Linux native and virtual display dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi
@@ -271,7 +278,7 @@ jobs:
 
   windows-x64:
     name: Windows x64 release gate
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 45
 
     steps:
@@ -297,13 +304,11 @@ jobs:
         with:
           node-version: "26.13.1"
 
-      # wasm32 + wasm-bindgen: the release gate's smoke:headless-runtimes builds @tarve/headless.
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -312,10 +317,7 @@ jobs:
           prefix-key: v1-rust
           shared-key: windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Must match the wasm-bindgen crate version in native/Cargo.lock.
-      - name: Install wasm-bindgen
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+          cache-on-failure: true
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -325,19 +327,6 @@ jobs:
 
       - name: Rust formatting
         run: cargo fmt --manifest-path native/Cargo.toml -- --check
-
-      # txiki.js builds the --runtime txiki executables the txiki and runtime-parity
-      # smokes run (a single tjs.exe; the build reads TARVE_TXIKI).
-      - name: Install txiki.js
-        shell: pwsh
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          Invoke-WebRequest https://github.com/saghul/txiki.js/releases/download/v26.11.0/txiki-windows-x86_64.zip -OutFile "$env:RUNNER_TEMP\txiki.zip"
-          Expand-Archive "$env:RUNNER_TEMP\txiki.zip" -DestinationPath "$env:RUNNER_TEMP\txiki"
-          $tjs = "$env:RUNNER_TEMP\txiki\txiki-windows-x86_64\tjs.exe"
-          & $tjs --version
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          "TARVE_TXIKI=$tjs" >> $env:GITHUB_ENV
 
       # With no GPU here the Vello GPU tests render on WARP, and the WARP built into this
       # image (10.0.26100) crashes in Vello's coarse shader. D3D12 loads d3d10warp.dll from the
@@ -364,8 +353,9 @@ jobs:
       - name: Full release gate
         env:
           TARVE_SMOKE_FORCED_WGPU: "0"
-          # smoke:headless-runtimes and smoke:runtime-parity (~15 min) run beside this job in windows-x64-runtimes.
-          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:runtime-parity
+          # smoke:runtime-parity, smoke:txiki-shims and smoke:headless-runtimes run beside this job
+          # (windows-x64-runtimes, windows-x64-headless-runtimes).
+          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:runtime-parity,smoke:txiki-shims
           # No one works on the runner: windows may take the foreground, so the
           # accessibility smoke (keyboard focus) runs too.
           TARVE_BACKGROUND: "0"
@@ -386,16 +376,20 @@ jobs:
             work/*.png
           retention-days: 14
 
-  # The release gate's two longest steps, each in a job of its own beside it: the same app under
-  # every runtime (Bun, Node SEA, txiki.js) and the headless runtimes (native + WebAssembly).
+  # The release gate's longest steps, each in a job of its own beside it: the same app under every
+  # runtime (Bun, Node SEA, txiki.js) and the node:* shims inside a txiki.js executable.
   windows-x64-runtimes:
-    name: Windows x64 ${{ matrix.smoke == 'smoke:runtime-parity' && 'runtime parity' || 'headless runtimes' }}
-    runs-on: windows-latest
+    name: Windows x64 ${{ matrix.title }}
+    runs-on: windows-2025
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        smoke: ["smoke:runtime-parity", "smoke:headless-runtimes"]
+        include:
+          # The release gate saves windows-x64: it builds the same debug library.
+          - { smoke: "smoke:runtime-parity", title: runtime parity, cache: windows-x64, save: false, profile: "" }
+          # The shims do not depend on how the library is optimized: thin LTO halves its build.
+          - { smoke: "smoke:txiki-shims", title: txiki.js shims, cache: windows-x64-txiki, save: true, profile: release-dev }
 
     steps:
       - name: Checkout
@@ -423,22 +417,16 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown
+          toolchain: "1.100.1"
 
-      # The release gate saves this cache; it builds the same debug and release libraries.
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
           prefix-key: v1-rust
-          shared-key: windows-x64
-          save-if: false
-
-      # Must match the wasm-bindgen crate version in native/Cargo.lock.
-      - name: Install wasm-bindgen
-        if: matrix.smoke == 'smoke:headless-runtimes'
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+          shared-key: ${{ matrix.cache }}
+          save-if: ${{ matrix.save && github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -464,6 +452,7 @@ jobs:
           TARVE_GPU_DAMAGE_CHECK: "1"
           TARVE_REDUCED_MOTION: "0"
           TARVE_SMOKE_FORCED_WGPU: "0"
+          TARVE_NATIVE_PROFILE: ${{ matrix.profile }}
         run: bun run ${{ matrix.smoke }}
 
       - name: Upload runtime parity captures
@@ -475,12 +464,92 @@ jobs:
           path: work/runtime-parity/*.png
           retention-days: 14
 
+  # Node.js and txiki.js run every @tarve/headless scenario on the WebAssembly the wasm job built
+  # (smoke:headless-runtimes without its build:wasm).
+  windows-x64-headless-runtimes:
+    name: Windows x64 headless runtimes
+    needs: wasm
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+
+      # The release gate saves windows-x64: it builds the same debug library.
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          prefix-key: v1-rust
+          shared-key: windows-x64
+          save-if: false
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install example dependencies
+        run: bun run install:examples
+
+      - name: Install txiki.js
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest https://github.com/saghul/txiki.js/releases/download/v26.11.0/txiki-windows-x86_64.zip -OutFile "$env:RUNNER_TEMP\txiki.zip"
+          Expand-Archive "$env:RUNNER_TEMP\txiki.zip" -DestinationPath "$env:RUNNER_TEMP\txiki"
+          $tjs = "$env:RUNNER_TEMP\txiki\txiki-windows-x86_64\tjs.exe"
+          & $tjs --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "TARVE_TXIKI=$tjs" >> $env:GITHUB_ENV
+
+      - name: Download the WebAssembly runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-headless-wasm
+          path: packages/headless/wasm
+
+      - name: Build the native library
+        run: bun run build:native
+
+      # The environment scripts/verify.ts gives its steps.
+      - name: Smoke
+        env:
+          TARVE_BACKGROUND: "0"
+          TARVE_GPU_DAMAGE_CHECK: "1"
+          TARVE_REDUCED_MOTION: "0"
+          TARVE_SMOKE_FORCED_WGPU: "0"
+        run: bun scripts/smoke-headless-runtimes.ts
+
   # Packaging takes seconds once both runtimes exist (--prebuilt), so each group of package
   # smokes packages on its own and they run side by side.
   windows-x64-package:
     name: Package (${{ matrix.group }})
     needs: [linux-x64-native, windows-x64-native]
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -513,7 +582,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -524,6 +593,7 @@ jobs:
           prefix-key: v1-rust
           shared-key: windows-x64-package
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -582,16 +652,12 @@ jobs:
         if: matrix.group == 'node-cli'
         run: bun run smoke:node-cli-package
 
-  # @tarve/headless renders with the WebAssembly build: no window, GPU or native library. Running
-  # it on every OS (macOS on ARM included) checks that the stored image snapshots are byte-identical
-  # everywhere, which is the package's promise.
-  headless:
-    name: Headless (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  # The WebAssembly runtime @tarve/headless ships (packages/headless/wasm, both builds), built once
+  # on the host the release builds it on (scripts/release.ts): the headless jobs on every OS and the
+  # Windows headless runtimes run this same build.
+  wasm:
+    name: WebAssembly build
+    runs-on: windows-2025
     timeout-minutes: 30
 
     steps:
@@ -615,7 +681,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo
@@ -623,8 +689,9 @@ jobs:
         with:
           workspaces: native
           prefix-key: v1-rust
-          shared-key: wasm-${{ matrix.os }}
+          shared-key: wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       # Must match the wasm-bindgen crate version in native/Cargo.lock.
       - name: Install wasm-bindgen
@@ -636,11 +703,59 @@ jobs:
       - name: Build the WebAssembly runtime
         run: bun run build:wasm
 
+      - name: Upload the WebAssembly runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-headless-wasm
+          if-no-files-found: error
+          retention-days: 7
+          path: packages/headless/wasm/
+
+  # @tarve/headless renders with the WebAssembly build: no window, GPU or native library. Running
+  # it on every OS (macOS on ARM included) checks that the stored image snapshots are byte-identical
+  # everywhere, which is the package's promise.
+  headless:
+    name: Headless (${{ matrix.os }})
+    needs: wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download the WebAssembly runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-headless-wasm
+          path: packages/headless/wasm
+
       - name: Headless tests and image snapshots
         run: bun run test:headless
 
       - name: Verify the packed package
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-26.04'
         run: bun packages/headless/scripts/verify-pack.ts
 
       - name: Upload snapshot differences
@@ -656,7 +771,7 @@ jobs:
   # advisories only warn; cargo audit fails on a vulnerability.
   audit:
     name: Dependency audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
 
     steps:
@@ -679,6 +794,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
 
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11

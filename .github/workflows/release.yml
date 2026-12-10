@@ -18,7 +18,7 @@ jobs:
   # again. The release job still checks them against the tagged sources before packaging.
   ci-runtimes:
     name: CI runtimes of the tagged commit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       # write: dispatches ci.yml when the tagged commit has no CI run (ci.yml path filters).
@@ -64,7 +64,7 @@ jobs:
           # Each runtime comes in one artifact per part of ci.yml's native matrix (keep in sync).
           live=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name')
           for name in tarve-ci-linux-x64-native tarve-ci-windows-x64-native; do
-            for part in full rich media rich-media; do
+            for part in full core rich media rich-media; do
               if ! grep -qx "$name-$part" <<< "$live"; then
                 echo "::error::CI run $id has no live $name-$part artifact (expired after 14 days?). Re-run CI for $GITHUB_SHA, then re-run this release."
                 exit 1
@@ -78,7 +78,7 @@ jobs:
   # package (package.json "files" lists native/android); build both ABIs from the tag.
   android-native:
     name: Android native runtimes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
 
     steps:
@@ -95,7 +95,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: aarch64-linux-android,x86_64-linux-android
 
       - name: Cache Cargo
@@ -104,6 +104,7 @@ jobs:
           workspaces: native -> target-android
           shared-key: android-native
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -128,7 +129,7 @@ jobs:
   windows-x64-release:
     name: Windows x64 release
     needs: [ci-runtimes, android-native]
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 60
     permissions:
       # write: creates the GitHub release; actions read: CI's runtimes from its run.
@@ -150,7 +151,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
 
       # The WebAssembly runtime and the example builds compile against CI's package job cache.
       - name: Cache Cargo
@@ -282,7 +283,7 @@ jobs:
   npm-publish:
     name: Publish npm packages
     needs: windows-x64-release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: npm
     permissions:
@@ -342,7 +343,7 @@ jobs:
   site-deploy:
     name: Deploy tarve.dev
     needs: npm-publish
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
 

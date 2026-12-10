@@ -1,6 +1,6 @@
 # Versions published less than a week ago are skipped when Cargo resolves (versions already in
 # native/Cargo.lock are kept), so a compromised release has time to be caught and yanked first.
-# Needs Cargo 1.100 or newer (CI's stable); older Cargo warns and ignores the key. A fix that can't wait:
+# Needs Cargo 1.100 or newer (CI pins 1.100.1); older Cargo warns and ignores the key. A fix that can't wait:
 #   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update --manifest-path native/Cargo.toml -p <crate> --precise <version>
 # Dependabot waits the same 7 days (.github/dependabot.yml).
 [registry]

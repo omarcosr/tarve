@@ -59,7 +59,7 @@ concurrency:
 jobs:
   build:
     name: Build bench (${{ matrix.side }})
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     strategy:
       fail-fast: true
@@ -97,7 +97,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
 
       # `tarve build` compiles the trimmed library the bench app needs into native/target-features.
       - name: Cache Cargo
@@ -107,6 +107,7 @@ jobs:
           prefix-key: v1-rust
           shared-key: perf-release-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install JS and example dependencies
         run: |
@@ -134,7 +135,7 @@ jobs:
     name: Compare base and PR builds
     needs: build
     if: github.event_name != 'push'
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 10
     outputs:
       same: ${{ steps.compare.outputs.same }}
@@ -172,7 +173,7 @@ jobs:
     name: Benchmark base vs PR (${{ matrix.scene }})
     needs: identity
     if: github.event_name != 'push' && needs.identity.outputs.same != 'true'
-    runs-on: windows-latest
+    runs-on: windows-2025
     # 10 rounds of 2 runs take about 9 minutes.
     timeout-minutes: 30
     strategy:

@@ -1,10 +1,11 @@
 // Builds scripts/txiki-shims-entry.ts as a txiki.js executable and checks every node:* shim inside it.
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { build } from "../packages/core/build";
 import { buildNative } from "./native";
 
 const root = resolve(import.meta.dir, "..");
+await mkdir(join(root, "work"), { recursive: true });
 const directory = await mkdtemp(join(root, "work/txiki shims "));
 try {
   const executable = join(directory, "Shims.exe");

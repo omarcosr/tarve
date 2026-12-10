@@ -38,7 +38,7 @@ permissions:
 jobs:
   emulator:
     name: Android emulator smoke (x86_64, API 34)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -54,7 +54,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: x86_64-linux-android
 
       - name: Cache Cargo
@@ -63,6 +63,7 @@ jobs:
           workspaces: native -> target-android
           shared-key: android-native
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
