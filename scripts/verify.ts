@@ -9,7 +9,6 @@ const allSteps = [
   "release:policy",
   "check",
   "lint",
-  "check:lines",
   "test",
   "test:package-clean",
   "test:release-policy",

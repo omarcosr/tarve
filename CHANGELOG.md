@@ -23,6 +23,10 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 - `app.stats().native.images`: the megabytes of image pixels held decoded (`decodedMb`, not those only a GPU texture holds) and of remote images' bytes kept for a sharper decode (`encodedMb`).
 - Benchmark app scenes `images` (a VirtualList of photo thumbnails) and `remote` (the same over HTTP; `bun run bench:compare` serves them and reports `requests`). `bench:compare` alternates the executables run by run, and the phase percentiles cover the busy run only. Scenes `markdown` (135 KB of Markdown beside 138 KB of TypeScript, both streamed to every tick: a stress test the synchronous parser could not finish) and `markdown-small` (the same at 1–3 KB).
 
+### Removed
+
+- Tooling: `bun run check:lines` and its baseline `scripts/lines-baseline.json`; `bun run verify` no longer runs it.
+
 ## 0.14.0 — 2026-11-29
 
 The stable release of 0.14.0-alpha, with the same runtime: the changes are listed under 0.14.0-alpha below. The packages move from the `next` npm dist-tag to `latest`.

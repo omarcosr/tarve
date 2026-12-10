@@ -57,8 +57,7 @@ Os dois foram separados com `git subtree split` (histórico preservado: 49 e 5 c
 1. **Site sem caminhos relativos ao core** (para não exigir o clone aninhado): trocar a leitura de `packages/core/src` (extração de API, playground) e `native/` (WebAssembly) por `@tarve/core`/`@tarve/headless` publicados ou por artefatos da release (ex.: `api.json`, `.wasm`).
 2. **Bench e Go sem caminhos relativos.** `bench/render/*`, `go/parity/*` e `go/bench/ts-bench.tsx` importam `../../packages/core/src/...`; trocar por `@tarve/core` (APIs internas como `compileTree`/`nativeShadow` precisam de um export interno estável, ex.: `@tarve/core-internal`).
 3. **Biblioteca nativa para Go.** `go/tarve/locate.go` procura `native/bin/current.json` subindo diretórios; no repo separado, baixar o runtime da release (ou exigir `TARVE_NATIVE`) e documentar.
-4. **Linhas:** `scripts/lines-baseline.json` lista arquivos de `go/`; limpar quando o Go sair.
-5. **Histórico:** separar com `git subtree split --prefix=<pasta>` (ou `git filter-repo`) numa worktree — nunca no checkout compartilhado.
-6. **Versões:** definir como site/Go/bench fixam a versão do core (tag ou faixa semver) e quem atualiza.
+4. **Histórico:** separar com `git subtree split --prefix=<pasta>` (ou `git filter-repo`) numa worktree — nunca no checkout compartilhado.
+5. **Versões:** definir como site/Go/bench fixam a versão do core (tag ou faixa semver) e quem atualiza.
 
 Qualquer mudança que crie um novo acoplamento entre o core e um satélite deve atualizar este documento.
