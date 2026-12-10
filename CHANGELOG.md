@@ -2,6 +2,12 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte` and `@tarve/mcp` are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## 0.15.1
+
+### Fixed
+
+- A `Text` wider than its text (a set `width`, or stretched by its parent) follows `textAlign`: `center`, `right` and `end` painted it at the left edge, and so did `start` for right-to-left text.
+
 ## 0.15.0 — 2026-12-10
 
 ### Changed (breaking)

@@ -1,5 +1,5 @@
-//! An input's text and box: CSS `text-align` (physical left/right, logical start/end,
-//! match-parent) and its automatic minimum width.
+//! CSS `text-align` (physical left/right, logical start/end, match-parent) in texts and inputs,
+//! and an input's automatic minimum width.
 use super::*;
 
 fn line_x(kind: &str, value: &str, text_align: &str) -> f64 {
@@ -264,6 +264,77 @@ fn an_overflowing_input_scrolls_its_line_to_keep_the_caret_visible() {
             tree.entries["field"].input_scroll_x, 0.0,
             "{align}: Home scrolls back to the start"
         );
+    }
+}
+
+fn label(value: &str, style: serde_json::Value) -> Node {
+    let mut label = node("label", "text", style, vec![]);
+    label.text = value.into();
+    label
+}
+
+/// The width of `value` on one line, from a row that sizes the text to it.
+fn natural_width(value: &str) -> f64 {
+    let row = node(
+        "row",
+        "row",
+        json!({}),
+        vec![label(value, json!({"fontSize":24}))],
+    );
+    let mut tree = Tree::new(root(vec![row]));
+    tree.compute(300.0, 100.0).unwrap();
+    tree.entries["label"].rect.width()
+}
+
+/// How far from its box's left edge the label in `scene` paints its first glyph.
+fn painted_start(scene: Node) -> f64 {
+    let mut tree = Tree::new(root(vec![scene]));
+    tree.compute(300.0, 100.0).unwrap();
+    let mut recorder = PaintRecorder::default();
+    tree.paint(1.0, &mut recorder);
+    recorder.glyph_left[0] - tree.entries["label"].rect.x0
+}
+
+#[test]
+fn a_text_wider_than_its_line_aligns_the_line_in_its_box() {
+    const BOX: f64 = 240.0;
+    for value in ["Hi", HEBREW] {
+        let slack = BOX - natural_width(value);
+        let (start, end) = if value == "Hi" {
+            (0.0, slack)
+        } else {
+            (slack, 0.0)
+        };
+        for (align, expected) in [
+            ("left", 0.0),
+            ("center", slack / 2.0),
+            ("right", slack),
+            ("start", start),
+            ("end", end),
+        ] {
+            let style = json!({"fontSize":24,"textAlign":align});
+            let mut fixed = style.clone();
+            fixed["width"] = json!(BOX);
+            let scenes = [
+                ("a set width", label(value, fixed)),
+                (
+                    "stretched by its column",
+                    node(
+                        "column",
+                        "column",
+                        json!({"width":BOX,"alignItems":"stretch"}),
+                        vec![label(value, style)],
+                    ),
+                ),
+            ];
+            for (case, scene) in scenes {
+                let painted = painted_start(scene);
+                assert!(
+                    (painted - expected).abs() < 1.0,
+                    "{value} {align}, {case}: painted at {painted}, expected {expected}"
+                );
+            }
+        }
     }
 }
 

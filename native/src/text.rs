@@ -2845,8 +2845,12 @@ impl TextEngine {
                 return;
             };
             // An `Input` aligns in its content box, not at its own width: always break it there.
+            // Lines aligned at their own width sit where the box puts them only when they are
+            // start-aligned left to right.
             let fits = (unwrapped
                 && node.kind != "input"
+                && matches!(align, parley::Alignment::Start | parley::Alignment::Left)
+                && !layout.is_rtl()
                 && wrap.is_none_or(|width| width >= layout.width()))
                 || breaks_as_is(layout, wrap, align);
             if !fits {

@@ -6961,6 +6961,8 @@ fn perf_probe() {
 struct PaintRecorder {
     strokes: Vec<(f64, bool, vello::peniko::Color)>,
     glyphs: Vec<(vello::peniko::Color, vello::kurbo::Affine)>,
+    /// Per glyph run, the window x of its leftmost glyph origin.
+    glyph_left: Vec<f64>,
     clips: Vec<Option<vello::kurbo::Rect>>,
     glyph_clips: Vec<Option<vello::kurbo::Rect>>,
     fills: Vec<(vello::peniko::Color, vello::kurbo::Rect)>,
@@ -7073,8 +7075,16 @@ impl crate::paint::PaintTarget for PaintRecorder {
         _: &[i16],
         transform: vello::kurbo::Affine,
         color: vello::peniko::Color,
-        _: &[crate::paint::PaintGlyph],
+        glyphs: &[crate::paint::PaintGlyph],
     ) {
+        self.glyph_left.push(
+            glyphs
+                .iter()
+                .map(|glyph| {
+                    (transform * vello::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y))).x
+                })
+                .fold(f64::INFINITY, f64::min),
+        );
         self.glyphs.push((color, transform));
         self.glyph_clips
             .push(self.clips.iter().rev().find_map(|clip| *clip));
