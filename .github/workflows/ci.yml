@@ -339,6 +339,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "TARVE_TXIKI=$tjs" >> $env:GITHUB_ENV
 
+      # With no GPU here the Vello GPU tests render on WARP, and the WARP built into this
+      # image (10.0.26100) crashes in Vello's coarse shader. D3D12 loads d3d10warp.dll from the
+      # test executable's directory first, so a newer one goes next to each native test binary;
+      # WARP 1.0.23 accepts that location only with Developer Mode on, as this image has it.
+      - name: Install WARP next to the native tests
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $package = "$env:RUNNER_TEMP\warp.zip"
+          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/1.0.23 -OutFile $package
+          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
+          if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "unexpected WARP package hash $hash" }
+          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\warp"
+          $warp = "$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll"
+          $built = cargo test --manifest-path native/Cargo.toml --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
+          if (-not $tests) { throw "no native test executables" }
+          foreach ($test in $tests) { Copy-Item $warp (Split-Path $test) -Force; "WARP -> $(Split-Path $test)" }
+
       # Packaging needs the Linux runtime; it runs in windows-x64-package so this
       # gate does not wait for the Linux build.
       - name: Full release gate
