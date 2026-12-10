@@ -600,6 +600,7 @@ jobs:
 
       # smoke:package copies the example app and its installed icon packages.
       - name: Install example dependencies
+        if: matrix.group == 'install'
         run: bun run install:examples
 
       - name: Download Linux native runtime
@@ -644,12 +645,19 @@ jobs:
         if: matrix.group == 'install'
         run: bun scripts/smoke-node-package.ts
 
+      # TARVE_NATIVE_PREBUILT: the runtime windows-x64-native built, checked against this checkout.
       - name: Standalone executable smoke
         if: matrix.group == 'executable'
+        env:
+          TARVE_NATIVE_PREBUILT: "1"
         run: bun run smoke:exe
 
+      # From the checkout `tarve package` compiles the app's trimmed library (the only main-push
+      # coverage of that path); thin LTO halves that build, which ships nowhere.
       - name: Node-only tarve package smoke (deb, tar, zip, app-zip, setup)
         if: matrix.group == 'node-cli'
+        env:
+          TARVE_NATIVE_PROFILE: release-dev
         run: bun run smoke:node-cli-package
 
   # The WebAssembly runtime @tarve/headless ships (packages/headless/wasm, both builds), built once

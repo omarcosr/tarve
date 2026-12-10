@@ -301,10 +301,28 @@ fn a_document_too_long_to_parse_within_the_wait_is_not_waited_for() {
     let source = markdown_of("many_fences", 120 * 150);
     let mut tree = Tree::new(root(vec![markdown(&source)]));
     frame(&mut tree);
-    let grown = format!("{source}One more line.\n");
+    // Held at its gate, it cannot be done before the frame unless the frame waits for it.
+    let grown = format!("{source}{}One more line.\n", stall::probe(47));
     tree.update(root(vec![markdown(&grown)]));
+    // A frame that waits for it would hang at the gate: past a deadline, the gate opens.
+    let (framed, deadline) = std::sync::mpsc::channel::<()>();
+    let opened = std::thread::spawn(move || {
+        let opened = deadline
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err();
+        if opened {
+            stall::release(47);
+        }
+        opened
+    });
     frame(&mut tree);
+    framed.send(()).ok();
+    assert!(
+        !opened.join().unwrap(),
+        "the frame waited for a parse too long to wait for"
+    );
     assert_eq!(shown(&tree), rich::markdown(&source));
+    stall::release(47);
     settle(&mut tree);
     assert_eq!(shown(&tree), rich::markdown(&grown));
 }

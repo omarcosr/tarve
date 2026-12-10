@@ -2,9 +2,9 @@ use super::payload::{CopyData, WM_COPYDATA};
 use super::tests::{options, take, until};
 use super::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetMessageW, HWND_TOPMOST, IDI_APPLICATION, LoadIconW, PostThreadMessageW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos, WM_APP, WM_QUIT, WS_CHILD,
-    WS_POPUP,
+    FindWindowExW, GWL_EXSTYLE, GetMessageW, GetWindowLongPtrW, HWND_BOTTOM, IDI_APPLICATION,
+    LoadIconW, PostThreadMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
+    SetWindowPos, WM_APP, WM_QUIT, WS_CHILD, WS_EX_TOPMOST, WS_POPUP,
 };
 
 fn send(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> isize {
@@ -25,8 +25,13 @@ fn first(class: &str) -> usize {
     }
 }
 
-/// The stand-in shell: its tray answers WM_APP + n with 100 + n, its band with 200 + n, and
-/// WM_COPYDATA with ten times dwData.
+/// To the stand-in tray: another window of its class, topmost, takes the first place (as the
+/// shell's does when it starts again) from the window in wParam. Answers that window when it has
+/// the place.
+const TAKE_PLACE: u32 = WM_APP + 9;
+
+/// The stand-in shell: its tray answers WM_APP + n with 100 + n (but `TAKE_PLACE`), its band with
+/// 200 + n, and WM_COPYDATA with ten times dwData.
 unsafe extern "system" fn twin_proc(
     hwnd: HWND,
     message: u32,
@@ -37,6 +42,40 @@ unsafe extern "system" fn twin_proc(
     match message {
         WM_COPYDATA if lparam != 0 => unsafe {
             (*(lparam as *const CopyData)).data as LRESULT * 10
+        },
+        // Created topmost, not raised: in a process without SetForegroundWindow permission, which
+        // a test process may lack, Windows silently ignores raising a window to the top, and lets
+        // the other window above a topmost one only from the bottom.
+        TAKE_PLACE if tray => unsafe {
+            SetWindowPos(
+                wparam as HWND,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            );
+            let taker = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                wide("TarveTwinTestTray").as_ptr(),
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                GetModuleHandleW(wide("kernel32.dll").as_ptr()),
+                ptr::null(),
+            );
+            let topmost = GetWindowLongPtrW(taker, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            if topmost && first("TarveTwinTestTray") == taker as usize {
+                taker as LRESULT
+            } else {
+                0
+            }
         },
         _ if (WM_APP..WM_APP + 16).contains(&message) => {
             (if tray { 100 } else { 200 }) + (message - WM_APP) as LRESULT
@@ -212,20 +251,10 @@ fn forwards_to_the_twin_reads_icons_and_keeps_its_window_first() {
             .iter()
             .any(|pixel| pixel[3] != 0)
     );
-    // Another window takes the place: the timer gives it back.
-    // SAFETY: the stand-in's own window.
-    unsafe {
-        SetWindowPos(
-            twin_tray as HWND,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
-        )
-    };
-    assert_eq!(first("TarveTwinTestTray"), twin_tray);
+    // Another window takes the place, sent through this window: its thread runs no timer until
+    // the answer. The timer gives it back.
+    let taker = send(top, TAKE_PLACE, top, 0) as usize;
+    assert_ne!(taker, 0, "a topmost window took the place");
     for _ in 0..100 {
         if first("TarveTwinTestTray") == top {
             break;
@@ -236,6 +265,7 @@ fn forwards_to_the_twin_reads_icons_and_keeps_its_window_first() {
     assert!(close(id));
     threadsafe::close(callback);
     take(&mut calls);
+    send(taker, WM_CLOSE, 0, 0);
     // SAFETY: the stand-in's thread.
     unsafe { PostThreadMessageW(twin_thread, WM_QUIT, 0, 0) };
     twin.join().unwrap();

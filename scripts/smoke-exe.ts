@@ -8,9 +8,10 @@ import { buildNative } from "./native";
 import { buildPack } from "../packages/core/pack-build";
 import { generateUpdateKeys } from "../packages/core/updates-build";
 import { encodePng } from "../packages/core/src/png";
+import { assertNativeRuntimeCompatible, createNativeCompatibilityManifest } from "../packages/core/native-runtime";
 
 const root = resolve(import.meta.dir, "..");
-const { values } = parseArgs({ args: process.argv.slice(2), options: { runtime: { type: "string" }, pack: { type: "boolean" } } });
+const { values } = parseArgs({ args: process.argv.slice(2), options: { runtime: { type: "string" }, pack: { type: "boolean" }, prebuilt: { type: "boolean" } } });
 // --pack: the executable is built with --packs, and the same app runs from a signed v1.2.4 app pack.
 const runtime = values.runtime as "bun" | "node" | "txiki" | undefined;
 const hostTarget = hostBuildTarget();
@@ -19,7 +20,13 @@ const hostConfig = targetConfig(hostTarget);
 await mkdir(join(root, "work"), { recursive: true });
 const directory = await mkdtemp(join(root, "work/exe smoke "));
 const executable = join(directory, `Tarve${hostConfig.executableSuffix}`);
-const nativeLibrary = await buildNative(true);
+// --prebuilt (or TARVE_NATIVE_PREBUILT=1): the runtime staged by `package:native`, checked against this checkout.
+const prebuilt = values.prebuilt === true || process.env.TARVE_NATIVE_PREBUILT === "1";
+const nativeLibrary = prebuilt ? join(root, "native", hostConfig.nativeDirectory, hostConfig.nativeName) : await buildNative(true);
+if (prebuilt) {
+  const { version } = await Bun.file(join(root, "package.json")).json() as { version: string };
+  await assertNativeRuntimeCompatible(nativeLibrary, hostTarget, await createNativeCompatibilityManifest(root, version));
+}
 const updateKey = values.pack ? generateUpdateKeys().privateKey : undefined;
 // App metadata: icon, version details and app id reach the executable (Windows) or a desktop entry (Linux).
 const iconDirectory = await mkdtemp(join(root, "work/exe smoke icon "));
