@@ -609,8 +609,7 @@ struct GlyphSynthesis {
 impl GlyphSynthesis {
     /// swash's transform for the slant: its outlines run y up.
     fn transform(self) -> Option<swash::zeno::Transform> {
-        (self.skew != 0.0)
-            .then(|| swash::zeno::Transform::new(1.0, 0.0, -self.skew, 1.0, 0.0, 0.0))
+        (self.skew != 0.0).then(|| swash::zeno::Transform::new(1.0, 0.0, -self.skew, 1.0, 0.0, 0.0))
     }
 }
 
@@ -2603,7 +2602,10 @@ impl D3d11Graphics {
         )]
         if std::env::var_os("TARVE_TRACE_GPU").is_some() {
             let redrawn = damage.as_ref().map_or(1.0, |rects| {
-                rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<f32>()
+                rects
+                    .iter()
+                    .map(|r| (r[2] - r[0]) * (r[3] - r[1]))
+                    .sum::<f32>()
                     / (self.width as f32 * self.height as f32)
             });
             eprintln!(
@@ -3240,8 +3242,7 @@ impl D3d11Graphics {
                         }
                     };
                     let cleartype = matches!(texture, TextureRef::ClearType(_));
-                    if let Some((batch_first, batch_count, batch_key, batch_cleartype)) =
-                        &mut batch
+                    if let Some((batch_first, batch_count, batch_key, batch_cleartype)) = &mut batch
                         && *batch_first + *batch_count == *first
                         && (*batch_key == key
                             || (!cleartype && !*batch_cleartype && (key == 0 || *batch_key == 0)))
@@ -6091,13 +6092,7 @@ impl D3d11PaintTarget<'_> {
             let subpixel_y = 0u8;
             let cleartype_entry = if cleartype {
                 self.graphics.cleartype_entry(
-                    font,
-                    font_size,
-                    glyph.id,
-                    subpixel_x,
-                    subpixel_y,
-                    scale,
-                    synthesis,
+                    font, font_size, glyph.id, subpixel_x, subpixel_y, scale, synthesis,
                 )
             } else {
                 None
@@ -6665,9 +6660,11 @@ fn outline_ring<S: Shape>(stroke: &Stroke, shape: &S, transform: Affine) -> Opti
     if !stroke.dash_pattern.is_empty() || stroke.width <= 0.0 {
         return None;
     }
-    let rounded = shape
-        .as_rounded_rect()
-        .or_else(|| shape.as_rect().map(|rect| RoundedRect::from_rect(rect, 0.0)))?;
+    let rounded = shape.as_rounded_rect().or_else(|| {
+        shape
+            .as_rect()
+            .map(|rect| RoundedRect::from_rect(rect, 0.0))
+    })?;
     if rounded.width() <= 0.0 || rounded.height() <= 0.0 {
         return None;
     }
@@ -7068,7 +7065,11 @@ mod tests {
         );
         // Last frame's spans draw page 3: a page neither frame draws goes first.
         assert_eq!(
-            page_to_evict(pages, &[false, true, false, false], &[false, false, false, true]),
+            page_to_evict(
+                pages,
+                &[false, true, false, false],
+                &[false, false, false, true]
+            ),
             Some(0)
         );
         assert_eq!(page_to_evict(pages, &[true; 4], &[false; 4]), None);
@@ -7086,14 +7087,20 @@ mod tests {
         // A hairline: the ring, its outer edge half the width outside the path.
         let (center, half, radii, width) =
             outline_ring(&css(0.5), &rounded, Affine::scale(1.5)).expect("hairline ring");
-        assert_eq!((center, half, width), ([75.0, 57.0], [60.375, 42.375], 0.75));
+        assert_eq!(
+            (center, half, width),
+            ([75.0, 57.0], [60.375, 42.375], 0.75)
+        );
         assert_eq!(radii, [17.625; 4]);
         assert!(outline_ring(&css(0.5), &rounded, Affine::scale(2.0)).is_none());
         // Sharp corners with a miter join stay sharp at any width.
         let sharp = Rect::new(10.0, 10.0, 90.0, 66.0);
         let (center, half, radii, width) =
             outline_ring(&css(4.0), &sharp, Affine::IDENTITY).expect("sharp ring");
-        assert_eq!((center, half, radii, width), ([50.0, 38.0], [42.0, 30.0], [0.0; 4], 4.0));
+        assert_eq!(
+            (center, half, radii, width),
+            ([50.0, 38.0], [42.0, 30.0], [0.0; 4], 4.0)
+        );
         // A round join rounds them: a path again.
         let round = Stroke::new(4.0).with_join(Join::Round);
         assert!(outline_ring(&round, &sharp, Affine::IDENTITY).is_none());
@@ -7299,7 +7306,10 @@ mod shader_tests {
         let beside = [210.0, 120.0, 220.0, 130.0];
         assert!(!overlaps(beside, glass[0].0) && overlaps(beside, region));
         let grown = grow_damage_over_glass(vec![beside], &glass);
-        assert!(grown.iter().any(|rect| contains(*rect, region)), "{grown:?}");
+        assert!(
+            grown.iter().any(|rect| contains(*rect, region)),
+            "{grown:?}"
+        );
         let apart = [region[2] + 10.0, 120.0, region[2] + 20.0, 130.0];
         assert_eq!(grow_damage_over_glass(vec![apart], &glass), vec![apart]);
     }
@@ -7314,7 +7324,10 @@ mod shader_tests {
         let tile = [128.0, 0.0, 256.0, 128.0];
         assert!(overlaps(tile, glass[0].0) && !overlaps(tile, region));
         let grown = grow_damage_over_glass(vec![tile], &glass);
-        assert!(grown.iter().any(|rect| contains(*rect, region)), "{grown:?}");
+        assert!(
+            grown.iter().any(|rect| contains(*rect, region)),
+            "{grown:?}"
+        );
         let apart = [256.0, 0.0, 384.0, 128.0];
         assert_eq!(grow_damage_over_glass(vec![apart], &glass), vec![apart]);
     }
@@ -7540,8 +7553,7 @@ fn grow_damage_over_glass(
         let mut grown = false;
         for rect in &mut rects {
             for &(bounds, region) in glass {
-                if (overlaps(*rect, bounds) || overlaps(*rect, region))
-                    && !contains(*rect, region)
+                if (overlaps(*rect, bounds) || overlaps(*rect, region)) && !contains(*rect, region)
                 {
                     *rect = union(*rect, region);
                     grown = true;

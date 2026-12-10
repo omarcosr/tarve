@@ -1952,6 +1952,7 @@ pub struct Tree {
     dirty_entries: HashSet<NodeKey>,
     /// Entries removed since the last frame, with their layout nodes (detached): freeing a
     /// list's worth of them would hold up the update that removed them.
+    #[expect(clippy::vec_box, reason = "removed entries are not moved")]
     retired_entries: Vec<Box<Entry>>,
     /// Removed texts whose text engine state is still to drop, with their kind.
     text_forget: HashMap<NodeKey, NodeKind>,
@@ -3018,6 +3019,7 @@ impl Tree {
         ((self.motion_time_ms / frame + 1e-6).floor() + 1.0) * frame
     }
     /// The compositor did not take the spinners the last paint handed it: they paint again.
+    #[cfg(target_os = "windows")]
     pub(crate) fn forget_composed_spins(&mut self) {
         for id in std::mem::take(&mut self.composed_spins) {
             self.mark_paint_changed(&id);
@@ -3681,9 +3683,9 @@ impl Tree {
         }
         let mut changed = false;
         let placed = set.style.as_ref().is_some_and(|style| {
-            style.iter().any(|(key, value)| {
-                PLACEMENT.contains(&key) && node.style.get(key) != Some(value)
-            })
+            style
+                .iter()
+                .any(|(key, value)| PLACEMENT.contains(&key) && node.style.get(key) != Some(value))
         });
         let resized = set.style.as_ref().is_some_and(|style| {
             style.iter().any(|(key, value)| {
@@ -8737,6 +8739,7 @@ impl Tree {
         best.map(|(_, id)| id.clone())
     }
     /// How far (logical px) a press may travel and still click rather than drag.
+    #[cfg(any(target_os = "windows", test))]
     pub fn set_drag_threshold(&mut self, threshold: f64) {
         self.drag_threshold = threshold;
     }
@@ -11046,9 +11049,9 @@ impl Tree {
                 return vec![];
             };
             self.text.prepare(&self.entries[id].node.clone());
-            if let Some(cursor) = self
-                .text
-                .position_rect(self.key_of(id), display_byte, Some(width))
+            if let Some(cursor) =
+                self.text
+                    .position_rect(self.key_of(id), display_byte, Some(width))
             {
                 let current = self.entries[id].scroll;
                 let next = match alignment {

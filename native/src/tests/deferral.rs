@@ -750,8 +750,7 @@ fn highlighted_rows(count: usize, highlight: bool) -> Node {
 fn match_count(tree: &mut Tree) -> Option<serde_json::Value> {
     tree.take_layout_events()
         .iter()
-        .filter(|event| event["type"] == "highlight")
-        .last()
+        .rfind(|event| event["type"] == "highlight")
         .map(|event| event["matchCount"].clone())
 }
 

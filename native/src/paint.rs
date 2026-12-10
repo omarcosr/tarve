@@ -312,7 +312,11 @@ pub(crate) fn draw_bold_passes<P: PaintTarget + ?Sized>(
 ) {
     let alpha = color.components[3];
     let layered = alpha < 1.0;
-    let ink = if layered { color.with_alpha(1.0) } else { color };
+    let ink = if layered {
+        color.with_alpha(1.0)
+    } else {
+        color
+    };
     if layered {
         target.push_opacity(alpha, bold.bounds_transform, &bold.bounds);
     }
@@ -405,6 +409,7 @@ impl std::hash::Hasher for KeyHasher {
 
 /// A `spin` subtree handed to the system compositor (`PaintTarget::spin_layer`): painted once,
 /// unturned, and turned by the compositor at the display's rate with no frames from the app.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) struct SpinLayer<'a> {
     /// The subtree's pixels, premultiplied RGBA, and what they hash to.
     pub image: &'a ImageData,

@@ -427,7 +427,7 @@ mod tests {
                 def.name
             );
             let value = sample(def);
-            let style = round_trip(&NodeStyle::new(json!({ def.name: value.clone() })));
+            let style = round_trip(&NodeStyle::new(json!({ def.name: value })));
             assert_eq!(style.get_key(key), Some(&value), "{}", def.name);
             assert_eq!(style.get(def.name), Some(&value), "{}", def.name);
             all.insert(def.name.into(), value);

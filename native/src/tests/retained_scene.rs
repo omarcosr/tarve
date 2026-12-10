@@ -361,10 +361,7 @@ fn assert_cpu_frames_match_fresh(doc: Node, changes: Vec<Vec<NodeSet>>) {
         doc,
         changes
             .into_iter()
-            .map(|sets| {
-                Box::new(move |tree: &mut Tree| tree.set_nodes(sets).unwrap())
-                    as Change
-            })
+            .map(|sets| Box::new(move |tree: &mut Tree| tree.set_nodes(sets).unwrap()) as Change)
             .collect(),
     );
 }
@@ -607,9 +604,7 @@ fn hover_repaints_what_inherits_it_as_painted_afresh() {
         hover_doc(),
         moves
             .into_iter()
-            .map(|(_, at)| {
-                Box::new(move |tree: &mut Tree| step(tree, at)) as Change
-            })
+            .map(|(_, at)| Box::new(move |tree: &mut Tree| step(tree, at)) as Change)
             .collect(),
     );
 }

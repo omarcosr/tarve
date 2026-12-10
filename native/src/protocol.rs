@@ -1585,10 +1585,7 @@ impl IntoIterator for StyleSet {
         std::vec::IntoIter<StyleSetEntry>,
     >;
     fn into_iter(self) -> Self::IntoIter {
-        self.inline
-            .into_iter()
-            .take(self.len)
-            .chain(self.more)
+        self.inline.into_iter().take(self.len).chain(self.more)
     }
 }
 

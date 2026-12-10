@@ -226,6 +226,7 @@ impl Entries {
 
     /// Takes the entries of `keys` out for good, still boxed. Most of the tables going (a page
     /// replaced): they are built again from what stays, without hashing the ids that go.
+    #[expect(clippy::vec_box, reason = "removed entries are not moved")]
     pub(crate) fn remove_all(&mut self, keys: &HashSet<NodeKey>) -> Vec<Box<Entry>> {
         if keys.len() * 2 <= self.map.len() {
             return keys.iter().filter_map(|&key| self.remove(key)).collect();

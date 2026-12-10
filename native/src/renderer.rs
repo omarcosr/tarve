@@ -1354,6 +1354,7 @@ impl Graphics {
     }
 
     /// Spinner layers could not be made for the frame just prepared: paint them in the next.
+    #[cfg(target_os = "windows")]
     pub(crate) fn take_spin_fallback(&mut self) -> bool {
         match &mut self.backend {
             #[cfg(target_os = "windows")]

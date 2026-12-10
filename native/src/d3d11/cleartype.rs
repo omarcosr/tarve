@@ -15,11 +15,12 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 
 use super::{
-    D3d11Graphics, GLYPH_ATLAS_SIZE, GlyphAtlas, GlyphEntry, GlyphKey, MAX_GLYPH_ATLASES,
-    GlyphSynthesis, UnpagedGlyphs, create_glyph_atlas,
+    D3d11Graphics, GLYPH_ATLAS_SIZE, GlyphAtlas, GlyphEntry, GlyphKey, GlyphSynthesis,
+    MAX_GLYPH_ATLASES, UnpagedGlyphs, create_glyph_atlas,
     dwrite_glyphs::{DWriteGlyphs, Mask},
-    evict_glyph_page, union_masks,
-    text_rendering::cleartype_requested, win_error,
+    evict_glyph_page,
+    text_rendering::cleartype_requested,
+    union_masks, win_error,
 };
 
 /// DXBC of `ps_cleartype` in `shaders/ui.hlsl`, regenerated with the other shaders.
@@ -191,7 +192,13 @@ impl D3d11Graphics {
         {
             let (left, top, width, height, rgba) = union_masks(
                 (mask.left, mask.top, mask.width, mask.height, &mask.rgba),
-                (second.left, second.top, second.width, second.height, &second.rgba),
+                (
+                    second.left,
+                    second.top,
+                    second.width,
+                    second.height,
+                    &second.rgba,
+                ),
                 4,
             );
             mask = Mask {

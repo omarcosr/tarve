@@ -359,8 +359,10 @@ impl PaintTarget for BoldLog {
         _: &[PaintGlyph],
         bold: &crate::paint::FauxBold,
     ) {
-        self.0
-            .push(format!("bold {} alpha {}", bold.offset, color.components[3]));
+        self.0.push(format!(
+            "bold {} alpha {}",
+            bold.offset, color.components[3]
+        ));
     }
 }
 
@@ -381,7 +383,15 @@ fn a_streaming_target_draws_a_faux_bold_run_once_and_a_list_holds_its_two_passes
     let alpha = half.components[3];
     // Streamed (D3D11): the target draws the run itself, so it can blend it once.
     let mut streamed = BoldLog::default();
-    stream(&mut streamed).draw_bold_glyphs(&font, 20.0, &[], Affine::IDENTITY, half, &glyphs, &bold);
+    stream(&mut streamed).draw_bold_glyphs(
+        &font,
+        20.0,
+        &[],
+        Affine::IDENTITY,
+        half,
+        &glyphs,
+        &bold,
+    );
     assert_eq!(streamed.0, [format!("bold 0.75 alpha {alpha}")]);
     // A list (Vello with glass) keeps the passes the CPU renderer paints: opaque in a layer.
     let mut recorder = ItemList::recorder();

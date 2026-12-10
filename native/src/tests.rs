@@ -5909,7 +5909,8 @@ fn a_round_button_takes_no_press_in_the_corners_of_its_box() {
         "the corner of a round button"
     );
     assert_eq!(
-        tree.pointer_target_at((dot.center().x, dot.center().y)).as_deref(),
+        tree.pointer_target_at((dot.center().x, dot.center().y))
+            .as_deref(),
         Some("dot")
     );
     let clip = tree.entries["avatar"].rect;
@@ -5919,7 +5920,8 @@ fn a_round_button_takes_no_press_in_the_corners_of_its_box() {
         "a press beside a round clip does not reach what it clips"
     );
     assert_eq!(
-        tree.pointer_target_at((clip.center().x, clip.center().y)).as_deref(),
+        tree.pointer_target_at((clip.center().x, clip.center().y))
+            .as_deref(),
         Some("photo")
     );
 }

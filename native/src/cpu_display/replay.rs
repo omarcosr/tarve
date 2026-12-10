@@ -556,9 +556,16 @@ mod tests {
         });
         let full = draw(&list, Rect::new(0.0, 0.0, 272.0, 224.0));
         let part = draw(&list, Rect::new(208.0, 128.0, 240.0, 224.0));
-        assert!(part.iter().any(|&byte| byte != 0), "the box shows in the region");
+        assert!(
+            part.iter().any(|&byte| byte != 0),
+            "the box shows in the region"
+        );
         let crop: Vec<u8> = (128..224)
-            .flat_map(|y| full[(y * 272 + 208) * 4..(y * 272 + 240) * 4].iter().copied())
+            .flat_map(|y| {
+                full[(y * 272 + 208) * 4..(y * 272 + 240) * 4]
+                    .iter()
+                    .copied()
+            })
             .collect();
         let off = worst(&part, &crop);
         assert!(off <= 1, "the region matches a full redraw, off by {off}");

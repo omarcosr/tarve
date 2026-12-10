@@ -638,7 +638,7 @@ unsafe fn upload_spin(
     pixels: &[u8],
 ) -> Result<(), String> {
     let mut bgra = pixels.to_vec();
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let mut offset = windows::Win32::Foundation::POINT::default();
