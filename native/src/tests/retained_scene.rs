@@ -460,10 +460,13 @@ fn a_moved_transformed_box_paints_what_its_new_place_shows() {
         let _kept = pair.frame(&format!("{transform} moved by {moved}"));
         #[cfg(feature = "vello-gpu")]
         {
-            use crate::renderer::occlusion_tests::render_scene;
+            use crate::renderer::occlusion_tests::{render_scene, renders_alike};
             let direct = pair.fresh.scene(pair.scale);
             assert!(
-                render_scene(&_kept, 600, 488) == render_scene(&direct, 600, 488),
+                renders_alike(
+                    &render_scene(&_kept, 600, 488),
+                    &render_scene(&direct, 600, 488)
+                ),
                 "{transform}: other pixels than a direct paint"
             );
         }
@@ -681,10 +684,13 @@ fn a_pinned_paint_added_in_place_still_paints_again_when_its_box_moves() {
         let _kept = pair.frame(&format!("{what}: its box moved"));
         #[cfg(feature = "vello-gpu")]
         if what == "fade" {
-            use crate::renderer::occlusion_tests::render_scene;
+            use crate::renderer::occlusion_tests::{render_scene, renders_alike};
             let direct = pair.fresh.scene(pair.scale);
             assert!(
-                render_scene(&_kept, 600, 488) == render_scene(&direct, 600, 488),
+                renders_alike(
+                    &render_scene(&_kept, 600, 488),
+                    &render_scene(&direct, 600, 488)
+                ),
                 "{what}: other pixels than a direct paint"
             );
         }
@@ -695,7 +701,7 @@ fn a_pinned_paint_added_in_place_still_paints_again_when_its_box_moves() {
 #[cfg(feature = "vello-gpu")]
 #[test]
 fn a_moved_translucent_box_keeps_its_far_shadow() {
-    use crate::renderer::occlusion_tests::render_scene;
+    use crate::renderer::occlusion_tests::{render_scene, renders_alike};
     let doc = || {
         stage(vec![ball(
             "far",
@@ -709,7 +715,10 @@ fn a_moved_translucent_box_keeps_its_far_shadow() {
     let kept = pair.frame("moved");
     let direct = pair.fresh.scene(pair.scale);
     assert!(
-        render_scene(&kept, 600, 488) == render_scene(&direct, 600, 488),
+        renders_alike(
+            &render_scene(&kept, 600, 488),
+            &render_scene(&direct, 600, 488)
+        ),
         "the far shadow is cut"
     );
 }
@@ -764,11 +773,12 @@ fn another_renderer_lets_the_scene_cache_go() {
 }
 
 /// The pixels: a frame of moved boxes added from the last one renders as one painted afresh
-/// and as one painted without retained painting at all.
+/// (the same encoding) and alike one painted without retained painting at all, which encodes
+/// shapes in the window's coordinates instead of their boxes'.
 #[cfg(feature = "vello-gpu")]
 #[test]
 fn moved_boxes_render_the_pixels_of_a_fresh_paint() {
-    use crate::renderer::occlusion_tests::render_scene;
+    use crate::renderer::occlusion_tests::{pixel_differences, render_scene, renders_alike};
     let mut pair = Pair::new(scene_doc);
     pair.sets(|| {
         vec![
@@ -794,8 +804,10 @@ fn moved_boxes_render_the_pixels_of_a_fresh_paint() {
         pixels.chunks(4).any(|pixel| pixel[0] > 200),
         "nothing painted"
     );
+    let direct_pixels = render_scene(&direct, width, height);
     assert!(
-        pixels == render_scene(&direct, width, height),
-        "the retained frame renders other pixels than a direct paint"
+        renders_alike(&pixels, &direct_pixels),
+        "the retained frame renders other pixels than a direct paint: {}",
+        pixel_differences(&pixels, &direct_pixels, width)
     );
 }

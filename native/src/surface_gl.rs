@@ -1057,6 +1057,7 @@ pub unsafe extern "C" fn tarve_surface_gl_begin(
                 return Ok(-4);
             };
             state.writing = Some(image.id);
+            drop(state);
             (index, image)
         };
         // Images and surfaces that went away since: their GL objects go too.

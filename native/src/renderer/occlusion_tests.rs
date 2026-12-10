@@ -64,11 +64,56 @@ fn render() -> Vec<u8> {
     render_scene(&scene(), SIZE, SIZE)
 }
 
+fn adapter() -> wgpu::Adapter {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    pollster::block_on(instance.request_adapter(&Default::default()))
+        .expect("a GPU adapter for Vello")
+}
+
+/// Whether two renders of one picture, encoded in other coordinates (so rounded otherwise on
+/// the GPU), show it alike: no channel apart by more than one step.
+pub(crate) fn renders_alike(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)
+}
+
+/// Where two renders of `width` px rows differ and by how much, and on which adapter.
+pub(crate) fn pixel_differences(a: &[u8], b: &[u8], width: u32) -> String {
+    let at = |index: usize| (index as u32 % width, index as u32 / width);
+    let differing: Vec<_> = a
+        .chunks(4)
+        .zip(b.chunks(4))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(index, (a, b))| {
+            let most = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+            (at(index), a, b, most.unwrap_or(0))
+        })
+        .collect();
+    let most = differing.iter().map(|d| d.3).max().unwrap_or(0);
+    let over_one = differing.iter().filter(|d| d.3 > 1).count();
+    let xs = differing.iter().map(|d| d.0.0);
+    let ys = differing.iter().map(|d| d.0.1);
+    let first: Vec<String> = differing
+        .iter()
+        .take(16)
+        .map(|(at, a, b, _)| format!("{at:?} {a:?}/{b:?}"))
+        .collect();
+    format!(
+        "{} pixels differ, {over_one} by more than 1, at most by {most}, in x {:?}..={:?} \
+         y {:?}..={:?}; first: {}; adapter {:?}",
+        differing.len(),
+        xs.clone().min(),
+        xs.max(),
+        ys.clone().min(),
+        ys.max(),
+        first.join(", "),
+        adapter().get_info()
+    )
+}
+
 /// `scene` rendered by Vello on the GPU over black: RGBA rows of `width` × `height`.
 pub(crate) fn render_scene(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
-        .expect("a GPU adapter for Vello");
+    let adapter = adapter();
     let features = adapter.features() & wgpu::Features::SHADER_F16;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: features,
