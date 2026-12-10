@@ -8,6 +8,7 @@
  * the inspector) drive their feature instead and their `result` must match Bun's too.
  *
  *   bun run smoke:runtime-parity [example|scenario ...]     (RUNTIME_PARITY_VARIANTS=node,txiki,txiki-c)
+ *   RUNTIME_PARITY_SHARD=2/3 bun run smoke:runtime-parity   (every 3rd view from the 2nd: CI splits the run)
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -19,7 +20,14 @@ const examples = join(root, "examples");
 // The repository CLI, as examples run it (scripts/setup-examples.ts).
 const cli = join(root, "packages/core/cli.ts");
 const VIEWS = ["basic","components","diff","drag-and-drop","forms","glass","gradients","html","intrinsics","large-list","liquid","motion","performance","rich-content","tailwind","text"];
-const views = process.argv.slice(2).length ? process.argv.slice(2) : [...VIEWS, ...Object.keys(SCENARIOS)];
+const listed = process.argv.slice(2).length ? process.argv.slice(2) : [...VIEWS, ...Object.keys(SCENARIOS)];
+const shardSpec = process.env.RUNTIME_PARITY_SHARD?.trim();
+const shard = shardSpec ? /^(\d+)\/(\d+)$/.exec(shardSpec) : null;
+if (shardSpec && (!shard || Number(shard[1]) < 1 || Number(shard[1]) > Number(shard[2]))) {
+  throw new Error(`RUNTIME_PARITY_SHARD must be i/n with 1 <= i <= n, got ${shardSpec}`);
+}
+const views = shard ? listed.filter((_, index) => index % Number(shard[2]) === Number(shard[1]) - 1) : listed;
+if (views.length === 0) throw new Error(`RUNTIME_PARITY_SHARD ${shardSpec} selects no view`);
 const variants = (process.env.RUNTIME_PARITY_VARIANTS ?? "node,node-c,txiki,txiki-c,bun-c").split(",");
 const out = join(root, "work/runtime-parity");
 const scenarioOf = (view: string): Scenario => SCENARIOS[view] ?? { source: viewEntry(view) };

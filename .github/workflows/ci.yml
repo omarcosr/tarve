@@ -34,15 +34,16 @@ jobs:
     timeout-minutes: 30
     # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each, one
     # job each so the package jobs wait for one build; the package jobs merge their outputs.
-    # core has no cache of its own (the repository's cache space is capped): it starts from rich's.
+    # The repository's cache space is capped (10 GB): the trimmed variants all build into
+    # target-variants, so they share rich-media's cache, whose features cover theirs.
     strategy:
       fail-fast: false
       matrix:
         include:
           - { part: full, parts: "full", cache: full, save: true }
-          - { part: core, parts: "core", cache: rich, save: false }
-          - { part: rich, parts: "rich", cache: rich, save: true }
-          - { part: media, parts: "media", cache: media, save: true }
+          - { part: core, parts: "core", cache: rich-media, save: false }
+          - { part: rich, parts: "rich", cache: rich-media, save: false }
+          - { part: media, parts: "media", cache: rich-media, save: false }
           - { part: rich-media, parts: "rich-media", cache: rich-media, save: true }
 
     steps:
@@ -113,15 +114,16 @@ jobs:
     timeout-minutes: 30
     # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each, one
     # job each so the package jobs wait for one build; the package jobs merge their outputs.
-    # core has no cache of its own (the repository's cache space is capped): it starts from rich's.
+    # The repository's cache space is capped (10 GB): the trimmed variants all build into
+    # target-variants, so they share rich-media's cache, whose features cover theirs.
     strategy:
       fail-fast: false
       matrix:
         include:
           - { part: full, parts: "full", cache: full, save: true }
-          - { part: core, parts: "core", cache: rich, save: false }
-          - { part: rich, parts: "rich", cache: rich, save: true }
-          - { part: media, parts: "media", cache: media, save: true }
+          - { part: core, parts: "core", cache: rich-media, save: false }
+          - { part: rich, parts: "rich", cache: rich-media, save: false }
+          - { part: media, parts: "media", cache: rich-media, save: false }
           - { part: rich-media, parts: "rich-media", cache: rich-media, save: true }
 
     steps:
@@ -386,10 +388,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The release gate saves windows-x64: it builds the same debug library.
-          - { smoke: "smoke:runtime-parity", title: runtime parity, cache: windows-x64, save: false, profile: "" }
+          # The release gate saves windows-x64: it builds the same debug library. The parity views
+          # run one after another, so three jobs take a third of them each (RUNTIME_PARITY_SHARD).
+          - { smoke: "smoke:runtime-parity", title: runtime parity 1/3, shard: "1/3", cache: windows-x64, save: false, profile: "" }
+          - { smoke: "smoke:runtime-parity", title: runtime parity 2/3, shard: "2/3", cache: windows-x64, save: false, profile: "" }
+          - { smoke: "smoke:runtime-parity", title: runtime parity 3/3, shard: "3/3", cache: windows-x64, save: false, profile: "" }
           # The shims do not depend on how the library is optimized: thin LTO halves its build.
-          - { smoke: "smoke:txiki-shims", title: txiki.js shims, cache: windows-x64-txiki, save: true, profile: release-dev }
+          - { smoke: "smoke:txiki-shims", title: txiki.js shims, shard: "", cache: windows-x64-txiki, save: true, profile: release-dev }
 
     steps:
       - name: Checkout
@@ -453,13 +458,14 @@ jobs:
           TARVE_REDUCED_MOTION: "0"
           TARVE_SMOKE_FORCED_WGPU: "0"
           TARVE_NATIVE_PROFILE: ${{ matrix.profile }}
+          RUNTIME_PARITY_SHARD: ${{ matrix.shard }}
         run: bun run ${{ matrix.smoke }}
 
       - name: Upload runtime parity captures
         if: failure() && matrix.smoke == 'smoke:runtime-parity'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tarve-runtime-parity-${{ github.run_id }}
+          name: tarve-runtime-parity-${{ github.run_id }}-${{ strategy.job-index }}
           if-no-files-found: ignore
           path: work/runtime-parity/*.png
           retention-days: 14

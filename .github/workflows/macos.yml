@@ -90,11 +90,16 @@ jobs:
           - os: macos-15
             arch: arm64
             target: darwin-arm64
+            tests: true
           # The Intel macos-13 image is retired (its jobs stayed queued and the run never
           # finished): macos-15-intel is the Intel image now (reports/gap/macos-ci.md).
+          # Intel builds and checks its dylib and .app and runs the darwin TypeScript tests: clippy,
+          # the native tests and the smokes run on arm64 for darwin, and on the Windows/Linux x64
+          # CI for x86_64.
           - os: macos-15-intel
             arch: x64
             target: darwin-x64
+            tests: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -136,13 +141,16 @@ jobs:
       # Warnings do not fail this step yet: native/src/tray.rs still has two imports unused on
       # macOS (reports/gap/apple.md). The strict variant below reports them.
       - name: Clippy (darwin)
+        if: matrix.tests
         run: cargo clippy --manifest-path native/Cargo.toml --locked --lib
 
       - name: Clippy -D warnings (informational)
+        if: matrix.tests
         continue-on-error: true
         run: cargo clippy --manifest-path native/Cargo.toml --locked --lib -- -D warnings
 
       - name: Native unit tests (darwin)
+        if: matrix.tests
         run: cargo test --manifest-path native/Cargo.toml --locked --lib
 
       # scripts/package.ts --native-only -> scripts/native.ts buildNative(): release
@@ -173,6 +181,7 @@ jobs:
 
       # Whole packages/core suite on a Mac: some tests still assume win32/linux hosts.
       - name: Full packages/core tests (informational)
+        if: matrix.tests
         continue-on-error: true
         timeout-minutes: 20
         run: bun test packages/core
@@ -218,6 +227,7 @@ jobs:
       # OPTIONAL SMOKE (does not fail the job): hosted runners have a logged-in GUI session but
       # a virtual GPU; a crash here is a signal to investigate, not yet a gate.
       - name: "[optional smoke] launch the .app for 8 s"
+        if: matrix.tests
         continue-on-error: true
         timeout-minutes: 3
         run: |
@@ -241,6 +251,7 @@ jobs:
 
       # scripts/smoke.ts: real window, Vello frame, layout and synthetic input via the debug channel.
       - name: "[optional smoke] bun run smoke"
+        if: matrix.tests
         continue-on-error: true
         timeout-minutes: 10
         env:
@@ -248,7 +259,7 @@ jobs:
         run: bun run smoke
 
       - name: Upload smoke output
-        if: always()
+        if: always() && matrix.tests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-macos-${{ matrix.arch }}-smoke-${{ github.run_id }}
@@ -260,10 +271,35 @@ jobs:
 
   # Developer ID signing + notarization of the arm64 .app. Runs only when the secrets exist
   # (never on pull requests from forks, which do not receive secrets).
+  # Which signing secrets exist, checked on Linux: without them no macOS runner is queued for
+  # macos-sign (a macOS runner can wait minutes for nothing).
+  signing-secrets:
+    name: macOS signing secrets
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      sign: ${{ steps.secrets.outputs.sign }}
+      notarize: ${{ steps.secrets.outputs.notarize }}
+    # Only whether each set of secrets exists reaches this runner, not their values.
+    env:
+      SIGN_SECRETS: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
+      NOTARIZE_SECRETS: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+
+    steps:
+      - name: Check signing secrets
+        id: secrets
+        run: |
+          echo "sign=$SIGN_SECRETS" >> "$GITHUB_OUTPUT"
+          echo "notarize=$NOTARIZE_SECRETS" >> "$GITHUB_OUTPUT"
+          if [ "$SIGN_SECRETS" != "true" ]; then
+            echo "::notice::MACOS_CERTIFICATE_P12 / MACOS_CERTIFICATE_PASSWORD / MACOS_SIGN_IDENTITY not set: skipping signing."
+          fi
+
   macos-sign:
     name: macOS sign + notarize (secrets)
-    needs: macos
-    if: github.event_name != 'pull_request'
+    needs: [macos, signing-secrets]
+    if: github.event_name != 'pull_request' && needs.signing-secrets.outputs.sign == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     env:
@@ -276,46 +312,26 @@ jobs:
       TARVE_UPDATE_PRIVATE_KEY: ${{ secrets.TARVE_UPDATE_PRIVATE_KEY }}
 
     steps:
-      - name: Check signing secrets
-        id: secrets
-        run: |
-          if [ -n "$MACOS_CERTIFICATE_P12" ] && [ -n "$MACOS_CERTIFICATE_PASSWORD" ] && [ -n "$TARVE_MACOS_SIGN_IDENTITY" ]; then
-            echo "sign=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "sign=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::MACOS_CERTIFICATE_P12 / MACOS_CERTIFICATE_PASSWORD / MACOS_SIGN_IDENTITY not set: skipping signing."
-          fi
-          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
-            echo "notarize=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "notarize=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Checkout
-        if: steps.secrets.outputs.sign == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Bun
-        if: steps.secrets.outputs.sign == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       - name: Install JS dependencies
-        if: steps.secrets.outputs.sign == 'true'
         run: bun install --frozen-lockfile
 
       - name: Download .app zip
-        if: steps.secrets.outputs.sign == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tarve-macos-arm64-app
           path: dist/unsigned
 
       - name: Import certificate into a temporary keychain
-        if: steps.secrets.outputs.sign == 'true'
         run: |
           keychain="$RUNNER_TEMP/tarve-signing.keychain-db"
           keychain_password=$(uuidgen)
@@ -330,7 +346,6 @@ jobs:
           security find-identity -v -p codesigning "$keychain"
 
       - name: Sign (and notarize) with tarve release
-        if: steps.secrets.outputs.sign == 'true'
         run: |
           ditto -x -k dist/unsigned/*.zip dist/app
           app=$(ls -d dist/app/*.app | head -n 1)
@@ -341,27 +356,25 @@ jobs:
           fi
           version=$(bun -e 'console.log(require("./package.json").version)')
           notarize=""
-          if [ "${{ steps.secrets.outputs.notarize }}" = "true" ]; then notarize="--notarize"; fi
+          if [ "${{ needs.signing-secrets.outputs.notarize }}" = "true" ]; then notarize="--notarize"; fi
           bun packages/core/cli.ts release --version "$version" \
             --artifact "darwin-arm64=$app" --sign "$TARVE_MACOS_SIGN_IDENTITY" $notarize \
             --out dist/signed
           ls -la dist/signed
 
       - name: Verify signature
-        if: steps.secrets.outputs.sign == 'true'
         run: |
           mkdir -p dist/verify
           ditto -x -k dist/signed/*.zip dist/verify
           app=$(ls -d dist/verify/*.app | head -n 1)
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv --verbose=4 "$app" 2>&1 | grep -E "Authority|TeamIdentifier|flags"
-          if [ "${{ steps.secrets.outputs.notarize }}" = "true" ]; then
+          if [ "${{ needs.signing-secrets.outputs.notarize }}" = "true" ]; then
             xcrun stapler validate "$app"
             spctl --assess --type execute -vv "$app"
           fi
 
       - name: Upload signed .app
-        if: steps.secrets.outputs.sign == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-macos-arm64-app-signed
@@ -372,5 +385,5 @@ jobs:
             dist/signed/latest.json
 
       - name: Remove the temporary keychain
-        if: always() && steps.secrets.outputs.sign == 'true'
+        if: always()
         run: security delete-keychain "$RUNNER_TEMP/tarve-signing.keychain-db" || true
