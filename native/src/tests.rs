@@ -31,6 +31,7 @@ mod slider;
 mod style_inheritance;
 mod text_align;
 mod text_geometry;
+mod titlebar_index;
 mod window_options;
 
 #[test]

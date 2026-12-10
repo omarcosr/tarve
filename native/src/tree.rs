@@ -2244,6 +2244,7 @@ pub(crate) struct NodeIndex {
     portals: HashSet<String>,
     modals: HashSet<String>,
     dismissers: HashSet<String>,
+    titlebars: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
 }
@@ -2297,12 +2298,16 @@ impl Tree {
         self.spinning.clear();
         self.transformed.clear();
         self.run_texts.clear();
-        let flags: Vec<(String, NodeFlags)> = self
-            .entries
-            .iter()
-            .map(|(id, entry)| (id.clone(), NodeFlags::of(&entry.node)))
-            .filter(|(_, flags)| *flags != NodeFlags::default())
-            .collect();
+        let mut flags = Vec::new();
+        for (id, entry) in self.entries.iter() {
+            if entry.node.kind == "titlebar" {
+                self.index.titlebars.insert(id.clone());
+            }
+            let node_flags = NodeFlags::of(&entry.node);
+            if node_flags != NodeFlags::default() {
+                flags.push((id.clone(), node_flags));
+            }
+        }
         for (id, flags) in flags {
             self.reindex(&id, NodeFlags::default(), flags);
         }
@@ -2472,6 +2477,7 @@ impl Tree {
                     index.portals.clone(),
                     index.modals.clone(),
                     index.dismissers.clone(),
+                    index.titlebars.clone(),
                 ],
                 index
                     .z_index
@@ -3501,6 +3507,9 @@ impl Tree {
         {
             self.dirty_entries.insert(key);
         }
+        if previous.is_none() && node.kind == "titlebar" {
+            self.index.titlebars.insert(node.id.clone());
+        }
         let flags = NodeFlags::of(&node);
         // A filter or a transform paints past the bounds and lays nothing out: no `positions`
         // drops the parent's range (`children_in_y`).
@@ -4120,6 +4129,9 @@ impl Tree {
         for removed in removed {
             let key = removed.node.key;
             let id = removed.node.id.as_str();
+            if removed.node.kind == "titlebar" {
+                self.index.titlebars.remove(id);
+            }
             self.reindex(id, removed.flags, NodeFlags::default());
             // Only texts (and diffs) hold anything in the text engine; forgotten after the
             // frame too (`release_retired_text`).
@@ -5734,12 +5746,14 @@ impl Tree {
     /// The solid background of a TitleBar laid out at the top of the viewport, if there is one:
     /// on Android the app's top bar, which the status bar above it takes the colour of.
     pub(crate) fn top_bar_background(&self) -> Option<&str> {
-        if self.viewport.1 <= 0.0 {
+        if self.viewport.1 <= 0.0 || self.index.titlebars.is_empty() {
             return None;
         }
         let top = f64::from(self.viewport.1);
-        self.entries
-            .values()
+        self.index
+            .titlebars
+            .iter()
+            .filter_map(|id| self.entries.get(id))
             .filter(|entry| entry.node.kind == "titlebar" && (entry.rect.y0 - top).abs() < 0.5)
             .map(|entry| entry.node.string("background", ""))
             .find(|background| background.starts_with('#'))
