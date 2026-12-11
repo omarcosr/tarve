@@ -70,10 +70,10 @@
   "dependencies": {
     "@heroicons/react": "^2.2.0",
     "@phosphor-icons/react": "^2.1.10",
-    "@tabler/icons-react": "^3.48.0",
+    "@tabler/icons-react": "^3.55.0",
     "@tarve/react-icons": "file:../packages/react-icons",
     "@tarve/svelte": "file:../packages/svelte",
-    "lucide-react": "^1.47.0"
+    "lucide-react": "^1.87.0"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
