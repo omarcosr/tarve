@@ -112,6 +112,36 @@ describe("automatic memo against entries", () => {
     expect(again.nodes.get("list/k:1")).toBe(changed.nodes.get("list/k:1"));
   });
 
+  test("a row never reads an object it passes to an app component, getters included", () => {
+    const scope = {};
+    let reads = 0;
+    const host = { get app(): unknown { reads++; throw new Error("app not ready"); } };
+    function Widget(props: { host: typeof host; i: number }) {
+      return <Text>{String(props.i)}</Text>;
+    }
+    const view = () => <Window title="g"><Column id="list">{[0, 1, 2].map(i => <Row key={i}><Widget host={host} i={i} /></Row>)}</Column></Window>;
+    for (let render = 0; render < 3; render++) {
+      const tree = compileTree(view(), false, "auto", [], scope);
+      expect(tree.nodes.get("list/k:1")).toBeDefined();
+    }
+    expect(reads).toBe(0);
+  });
+
+  test("a row holding data it cannot copy (a getter that throws, a cycle) renders and follows changes", () => {
+    const scope = {};
+    const host = { get app(): unknown { throw new Error("app not ready"); } };
+    const cyclic: Record<string, unknown> = { flex: 1 };
+    cyclic.self = cyclic;
+    const styles = [{ host }, cyclic];
+    let label = "a";
+    const view = () => <Window title="u"><Column id="list">{styles.map((style, i) => <Row key={i} style={style as never}><Text>{label}</Text></Row>)}</Column></Window>;
+    for (const next of ["a", "a", "b", "c"]) {
+      label = next;
+      const tree = compileTree(view(), false, "auto", [], scope);
+      expect([...tree.nodes.values()].filter(node => node.kind === "text" && node.text === next)).toHaveLength(2);
+    }
+  });
+
   test("rows with inline handlers are reused, and a click calls the latest closure", () => {
     const scope = {};
     const calls: string[] = [];

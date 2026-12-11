@@ -259,30 +259,37 @@ export function compileTree(
     context.firstShared = false;
     context.swapped.length = 0;
     if (known) context.compiledAt = previous.compiled;
-    if (known && previous.texts) {
-      // One walk tells equal, texts-only changes (patched in place) and anything else apart.
-      const slots = previous.texts;
-      const found: (VNode | undefined)[] = new Array(slots.owners.length);
-      const children: unknown[] = new Array(slots.owners.length);
-      if (sameVNodeExceptText(previous.props as VNode, item, pureElement, slots.owners, found, children, context)) {
-        let changed = false;
-        for (let slot = 0; slot < children.length; slot++) if (children[slot] !== undefined) { changed = true; break; }
-        if (changed) patch = { owners: found, children };
-        else { same = true; owners = found; }
-      }
-    } else if (known) same = sameVNode(previous.props as VNode, item, pureElement, context);
-    // New handler closures (`onClick={() => select(item.id)}`) take their old ones' places in the
-    // entry's handler table; one that is not a node's handler itself compiles the item again.
     let liveHandlers: [string, Handlers][] | undefined;
-    if ((same || patch) && context.old.length > 0) {
-      liveHandlers = remapHandlers(previous!.handlers, context.old, context.next);
-      if (!liveHandlers) { same = false; patch = undefined; owners = undefined; }
+    // Data the comparison cannot read (a getter that throws, a cycle): the item cannot be compared.
+    let unreadable = false;
+    try {
+      if (known && previous.texts) {
+        // One walk tells equal, texts-only changes (patched in place) and anything else apart.
+        const slots = previous.texts;
+        const found: (VNode | undefined)[] = new Array(slots.owners.length);
+        const children: unknown[] = new Array(slots.owners.length);
+        if (sameVNodeExceptText(previous.props as VNode, item, pureElement, slots.owners, found, children, context)) {
+          let changed = false;
+          for (let slot = 0; slot < children.length; slot++) if (children[slot] !== undefined) { changed = true; break; }
+          if (changed) patch = { owners: found, children };
+          else { same = true; owners = found; }
+        }
+      } else if (known) same = sameVNode(previous.props as VNode, item, pureElement, context);
+      // New handler closures (`onClick={() => select(item.id)}`) take their old ones' places in the
+      // entry's handler table; one that is not a node's handler itself compiles the item again.
+      if ((same || patch) && context.old.length > 0) {
+        liveHandlers = remapHandlers(previous!.handlers, context.old, context.next);
+        if (!liveHandlers) { same = false; patch = undefined; owners = undefined; }
+      }
+      // The entry takes this item's objects in place of the ones it compiled with.
+      if ((same || patch) && context.swapped.length > 0) noteSwapped(context);
+    } catch {
+      same = false; patch = undefined; owners = undefined; liveHandlers = undefined;
+      unreadable = true;
     }
-    // The entry takes this item's objects in place of the ones it compiled with.
-    if ((same || patch) && context.swapped.length > 0) noteSwapped(context);
-    if (known && !same && !patch && comparedImpure()) {
-      // It holds an element that is not pure (a section with state-reading components): it is
-      // never the same, so it keeps no entry from now on.
+    if (known && !same && !patch && (unreadable || comparedImpure())) {
+      // It holds an element that is not pure (a section with state-reading components), or data
+      // it cannot read: it is never the same, so it keeps no entry from now on.
       state.tries--;
       memoStore!.delete(path);
       (unstored ??= new Set()).add(path);
@@ -397,7 +404,17 @@ export function compileTree(
     }
     // Labels and windows tie a subtree to nodes outside it; such subtrees always recompile.
     const selfContained = labelAssociations.size === before.labels && labelableTargets.size === before.labelable && windowOptions === before.window;
-    if (selfContained) {
+    // Compared by content later: the copies of the shared objects in it are taken as of now. Data
+    // that cannot be copied (a getter that throws, a cycle) leaves nothing to compare it by.
+    let comparable = selfContained;
+    if (comparable && autoProps) {
+      try {
+        noteSharedAt(autoProps.vnode, epoch, pureElement);
+      } catch {
+        comparable = false;
+      }
+    }
+    if (comparable) {
       const entry: MemoEntry = {
         render: info.render, props, group, theme, font, form, result,
         ...claimedSince(before.log),
@@ -412,11 +429,10 @@ export function compileTree(
       };
       store.set(path, entry);
       keepEntry(entry);
-      // Compared by content later: the copies of the shared objects in it are taken as of now.
-      if (autoProps) noteSharedAt(autoProps.vnode, epoch);
     } else {
       store.delete(path);
-      // Not kept (it reaches outside itself): it compiles every time, so its children keep entries.
+      // Not kept (it reaches outside itself, or holds data it cannot copy): it compiles every
+      // time, so its children keep entries.
       if (autoProps) {
         (unstored ??= new Set()).add(path);
         (unstoredSeen ??= new Set()).add(path);

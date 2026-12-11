@@ -76,7 +76,7 @@ interface SharedCopy { [CHECKED]: number; [CHANGED]: number; [HELD]?: unknown }
 const sharedCopies = new WeakMap<object, SharedCopy>();
 
 function newCopy(value: object, now: number): SharedCopy {
-  const data = copyData(value);
+  const data = copyData(value, 0);
   const copy = (data === value ? { [HELD]: value } : data) as SharedCopy;
   copy[CHECKED] = now;
   copy[CHANGED] = now;
@@ -87,14 +87,37 @@ function copied(copy: SharedCopy): unknown {
   return HELD in copy ? copy[HELD] : copy;
 }
 
-/** A copy of plain data: arrays and plain objects copied, anything else (VNodes, functions) by reference. */
-function copyData(value: unknown): unknown {
+/**
+ * Plain data in props nests a few levels (a style's state styles, a shadow): deeper is taken for a
+ * cycle, found here rather than by overflowing the stack (milliseconds per item on Bun). The same
+ * bound as `qjs_sets.rs`, for the same reason.
+ */
+const DATA_DEPTH = 64;
+
+/**
+ * A copy of plain data: arrays and plain objects copied, anything else (VNodes, functions) by
+ * reference. Throws on data nested deeper than `DATA_DEPTH`, as a getter that throws does.
+ */
+function copyData(value: unknown, depth: number): unknown {
   if (typeof value !== "object" || value === null || isVNodeLike(value)) return value;
-  if (Array.isArray(value)) return value.map(copyData);
+  if (depth > DATA_DEPTH) throw new RangeError("Data nested too deep to copy");
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (let index = 0; index < value.length; index++) {
+      const item = value[index];
+      out.push(typeof item === "object" && item !== null ? copyData(item, depth + 1) : item);
+    }
+    return out;
+  }
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) return value;
   const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) out[key] = copyData((value as Record<string, unknown>)[key]);
+  const keys = Object.keys(value);
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]!, field = (value as Record<string, unknown>)[key];
+    // Inline: most fields are strings and numbers, and a call per leaf is the cost.
+    out[key] = typeof field === "object" && field !== null ? copyData(field, depth + 1) : field;
+  }
   return out;
 }
 
@@ -113,7 +136,9 @@ function sameAsCopy(value: unknown, copy: unknown): boolean {
   if (keys.length !== Object.keys(copy).length) return false;
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index]!;
-    if (!hasOwn.call(copy, key) || !sameAsCopy((value as Record<string, unknown>)[key], (copy as Record<string, unknown>)[key])) return false;
+    if (!hasOwn.call(copy, key)) return false;
+    const field = (value as Record<string, unknown>)[key], kept = (copy as Record<string, unknown>)[key];
+    if (typeof field === "object" && field !== null ? !sameAsCopy(field, kept) : !Object.is(field, kept)) return false;
   }
   return true;
 }
@@ -146,8 +171,11 @@ export function noteSwapped(at: CompareContext): void {
 /** Compares a shared object with its copy once per compile; a change takes a new copy, marked `now`. The copy now. */
 function checkShared(value: object, known: SharedCopy, now: number): SharedCopy {
   if (known[CHECKED] === now) return known;
-  known[CHECKED] = now;
-  if (sameAsCopy(value, copied(known))) return known;
+  // Marked once compared: an object whose comparison threw is never taken for unchanged.
+  if (sameAsCopy(value, copied(known))) {
+    known[CHECKED] = now;
+    return known;
+  }
   const fresh = newCopy(value, now);
   sharedCopies.set(value, fresh);
   return fresh;
@@ -158,24 +186,43 @@ function checkShared(value: object, known: SharedCopy, now: number): SharedCopy 
  * taking one for each object not yet copied: a later comparison reads the entry's objects as
  * they were when it compiled, not as changed in place since (or as an older copy held them).
  */
-export function noteSharedAt(value: unknown, now: number): void {
+export function noteSharedAt(value: unknown, now: number, pureElement: (vnode: VNode) => boolean): void {
   if (typeof value !== "object" || value === null) return;
-  if (isVNodeLike(value)) {
-    const props = value.props as Record<string, unknown>;
-    const keys = Object.keys(props);
-    for (let index = 0; index < keys.length; index++) noteSharedAt(props[keys[index]!], now);
+  const props = (value as { props?: unknown }).props;
+  // Inline `isVNodeLike`: a call per object walked is the cost on QuickJS.
+  if (props !== undefined ? "type" in value && "key" in value : "props" in value && "type" in value && "key" in value) {
+    const vnode = value as VNode, fields = props as Record<string, unknown>;
+    const keys = Object.keys(fields);
+    let pure = false;
+    for (let index = 0; index < keys.length; index++) {
+      const prop = fields[keys[index]!];
+      // Inline: most props are strings and numbers, and a call per leaf is the cost.
+      if (typeof prop !== "object" || prop === null) continue;
+      // `sameNode` stops at a VNode that is not pure, so nothing under it is ever compared: its
+      // props are an app component's own objects, whose getters copying would run. Asked at
+      // the first object prop (inline `pureRoot`), so a VNode of strings and numbers never pays.
+      if (!pure) {
+        const type = vnode.type;
+        if (typeof type === "function" ? (type as unknown as Record<symbol, unknown>)[PURE] !== true : typeof type !== "string" || !pureElement(vnode)) return;
+        pure = true;
+      }
+      noteSharedAt(prop, now, pureElement);
+    }
     return;
   }
   if (Array.isArray(value)) {
     noteCopy(value, now);
-    for (let index = 0; index < value.length; index++) noteSharedAt(value[index], now);
+    for (let index = 0; index < value.length; index++) noteSharedAt(value[index], now, pureElement);
     return;
   }
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) return;
   noteCopy(value, now);
   const keys = Object.keys(value);
-  for (let index = 0; index < keys.length; index++) noteSharedAt((value as Record<string, unknown>)[keys[index]!], now);
+  for (let index = 0; index < keys.length; index++) {
+    const field = (value as Record<string, unknown>)[keys[index]!];
+    if (typeof field === "object" && field !== null) noteSharedAt(field, now, pureElement);
+  }
 }
 
 function noteCopy(value: object, now: number): void {

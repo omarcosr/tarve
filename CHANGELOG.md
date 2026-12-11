@@ -2,6 +2,12 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte` and `@tarve/mcp` are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## 0.15.2
+
+### Fixed
+
+- The data in a keyed list row no longer fails its render. Since 0.15.0, compiling a row copied its objects field by field to notice later changes made in place: that ran the getters of objects passed to the app's own components (one that threw, such as a getter reading an app not created yet, failed the render), and data holding a cycle overflowed the stack. Objects passed to the app's own components are no longer copied, so rows holding an app component also compile faster; only what the row's pure elements (`View`, `Text`, `Button`…) receive is. A row whose data cannot be copied (a getter that throws, a cycle, data nested over 64 levels deep) compiles every time instead of being reused.
+
 ## 0.15.1 — 2026-12-11
 
 ### Fixed
