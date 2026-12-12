@@ -3,7 +3,6 @@ package tarve
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +23,7 @@ import (
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
 const (
 	ProtocolVersion  = 66
-	NativeABIVersion = 12
+	NativeABIVersion = 13
 )
 
 // AppIdentity names the app in media controls, notifications and the taskbar (Windows AppUserModelID).
@@ -53,18 +53,37 @@ type Point struct{ X, Y float64 }
 type UpdateTiming struct{ Render, Diff, Encode, Send time.Duration }
 
 type nativeBridge interface {
-	start([]byte) error
+	// start opens the window from doc, a JSON object; windowIcon (nil for none) goes in as its
+	// "windowIcon" byte handle.
+	start(doc, windowIcon []byte) error
 	send([]byte) error
 	wait([]byte) ([]byte, []byte, error)
 	join() error
+	// putBytes holds a copy of b in native under a handle a command names in place of base64;
+	// native has read it once the send naming it returned, so releaseBytes can follow.
+	putBytes(b []byte) (uint32, error)
+	releaseBytes(handle uint32)
 }
 
 type libBridge struct{ lib *library }
 
-func (b libBridge) start(p []byte) error                    { return b.lib.call(b.lib.start, p) }
+func (b libBridge) start(doc, windowIcon []byte) error {
+	if windowIcon == nil {
+		return b.lib.call(b.lib.start, doc)
+	}
+	handle, err := b.lib.putBytes(windowIcon)
+	if err != nil {
+		return err
+	}
+	defer b.lib.releaseBytes(handle)
+	doc = append(strconv.AppendUint(append(doc[:len(doc)-1], `,"windowIcon":`...), uint64(handle), 10), '}')
+	return b.lib.call(b.lib.start, doc)
+}
 func (b libBridge) send(p []byte) error                     { return b.lib.call(b.lib.send, p) }
 func (b libBridge) wait(buf []byte) ([]byte, []byte, error) { return b.lib.waitEvent(buf) }
 func (b libBridge) join() error                             { return b.lib.joinThread() }
+func (b libBridge) putBytes(p []byte) (uint32, error)       { return b.lib.putBytes(p) }
+func (b libBridge) releaseBytes(handle uint32)              { b.lib.releaseBytes(handle) }
 
 // App is a running Tarve app. Handlers, posted functions and renders all run on the goroutine
 // that calls Run; other goroutines hand work to it with Post.
@@ -81,8 +100,10 @@ type App struct {
 	edited      map[string]bool
 	loadedMedia map[string]*MediaRequest
 	identity    S
-	buf         []byte
-	Timings     []UpdateTiming
+	// windowIcon is the icon file's bytes until start puts them into native.
+	windowIcon []byte
+	buf        []byte
+	Timings    []UpdateTiming
 
 	queued atomic.Bool
 	// updatesSent counts the update commands renders sent: one answers a held input.
@@ -163,13 +184,13 @@ type lazyBridge[T any] struct {
 	libBridge
 }
 
-func (b *lazyBridge[T]) start(p []byte) error {
+func (b *lazyBridge[T]) start(doc, windowIcon []byte) error {
 	lib, err := b.take(<-b.arrive)
 	if err != nil {
 		return err
 	}
 	b.lib = lib
-	return b.libBridge.start(p)
+	return b.libBridge.start(doc, windowIcon)
 }
 
 func newApp(view func() Child, options Options, bridge nativeBridge) *App {
@@ -189,7 +210,9 @@ func startApp(view func() Child, options Options, bridge nativeBridge) (*App, er
 	a.committed, a.observed = tree, tree
 	doc := a.encodeDocument(tree)
 	trace("encoded")
-	if err := bridge.start(doc); err != nil {
+	err = bridge.start(doc, a.windowIcon)
+	a.windowIcon = nil
+	if err != nil {
 		return nil, err
 	}
 	trace("started")
@@ -233,7 +256,7 @@ func (a *App) identityDocument() S {
 	}
 	if icon != "" {
 		if bytes, err := os.ReadFile(nativeAssetPath(icon)); err == nil {
-			a.identity["windowIcon"] = base64.StdEncoding.EncodeToString(bytes)
+			a.windowIcon = bytes
 		}
 	}
 	if id := a.options.AppIdentity; id != nil {

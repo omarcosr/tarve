@@ -60,6 +60,49 @@ unsafe fn output(bytes: &[u8], ptr: *mut u8, capacity: u32) -> Result<i32, Strin
     Ok(length)
 }
 
+/// Copies the `len` bytes at `ptr` (at most 128 MiB) into a byte handle (crate::byte_handles),
+/// which commands and documents name in place of base64: an image's `data`, an app font, the
+/// window icon, the tray's `iconData`, secureStore `data`. It holds them until tarve_bytes_release or tarve_join. The
+/// handle (never 0), or 0 with tarve_last_error set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_bytes_put(ptr: *const u8, len: u32) -> u32 {
+    if len > MAX_JSON_INPUT_BYTES {
+        set_last_error(format!(
+            "tarve_bytes_put: more than {MAX_JSON_INPUT_BYTES} bytes"
+        ));
+        return 0;
+    }
+    match unsafe { input(ptr, len) } {
+        Ok(bytes) => crate::byte_handles::put(std::sync::Arc::from(bytes)),
+        Err(message) => {
+            set_last_error(message);
+            0
+        }
+    }
+}
+
+/// Copies the bytes of `handle` (an event's `{ handle, length }`) into `out` and releases it:
+/// their length, below -1 minus the capacity they need (the handle stays), or -1 with
+/// tarve_last_error set when no such handle is held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_bytes_take(handle: u32, out: *mut u8, capacity: u32) -> i32 {
+    guard(
+        || match crate::byte_handles::take(handle, capacity as usize) {
+            Ok(bytes) => unsafe { output(&bytes, out, capacity) },
+            Err(Some(length)) => Ok(-i32::try_from(length).unwrap_or(i32::MAX).max(2)),
+            Err(None) => Err(format!(
+                "No byte handle {handle}: never put, or already taken"
+            )),
+        },
+    )
+}
+
+/// Releases `handle`: 1, or 0 when none is held (released, taken, or dropped by tarve_join).
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_bytes_release(handle: u32) -> i32 {
+    i32::from(crate::byte_handles::release(handle))
+}
+
 /// node:zlib's `deflateSync` where the runtime lacks it (txiki.js, packages/core/txiki/shims/zlib.ts):
 /// the zlib stream of the input at `level` (0–9) into `out`. Returns its length, below -1 the
 /// capacity it needs (call again with a buffer that large), or -1 with tarve_last_error set.

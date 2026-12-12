@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { environmentKey, initialViewport, setEnvironment, trackViewport } from "./viewport";
 import { applyMediaEvent, quietMediaEvent, type MediaController } from "./media-element";
 import { BunFfiBridge, type NativeBridge } from "./bridge";
+import { NativeBytes } from "./bridge/bytes";
 import { boundControlValue, boundText, compileTree, resolveBoundStyle, type CompiledTree, type NodeBinding, invalidateMemos } from "./reconciler";
 import type { Signal } from "./signal";
 import { NodeSetsCommand } from "./app/node-sets";
@@ -145,7 +146,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     const identity = options.appIdentity ?? (metadata.appId ? { id: metadata.appId, name: metadata.name ?? metadata.appId, ...(icon ? { icon } : {}) } : undefined);
     const shellIcon = identity?.icon ? iconFileForShell(identity.icon) : undefined;
     identityDocument = {
-      ...(icon ? { windowIcon: Buffer.from(iconBytes(icon)).toString("base64") } : {}),
+      ...(icon ? { windowIcon: new NativeBytes(iconBytes(icon), undefined, true) } : {}),
       ...(identity ? { appIdentity: { id: identity.id, name: identity.name, ...(shellIcon ? { icon: shellIcon } : {}) } } : {}),
     };
     return identityDocument;
@@ -1440,7 +1441,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     }
   }
   try {
-    const fonts = options.fontFaces?.map(path => Buffer.from(readFileSync(nativeAssetPath(path))).toString("base64"));
+    const fonts = options.fontFaces?.map(path => new NativeBytes(readFileSync(nativeAssetPath(path)), undefined, true));
     bridge.start(fonts?.length ? { ...committed.document, fonts } : committed.document, onNativeEvent);
     syncMedia();
     syncBindings(committed);

@@ -1,3 +1,4 @@
+pub(crate) use crate::byte_handles::Payload;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
@@ -128,13 +129,13 @@ fn default_virtual_list_alignment() -> String {
 pub enum ImageSource {
     Encoded {
         key: String,
-        data: String,
+        data: Payload,
         #[serde(default)]
         media_type: String,
     },
     Rgba {
         key: String,
-        data: String,
+        data: Payload,
         width: u32,
         height: u32,
         #[serde(default)]
@@ -1389,9 +1390,9 @@ pub struct Document {
     styles: (),
     #[serde(default)]
     pub renderer: RendererPreference,
-    /// App fonts (CSS `@font-face`): base64 font files, usable by family name.
+    /// App fonts (CSS `@font-face`): font files (base64 or byte handles), usable by family name.
     #[serde(default)]
-    pub fonts: Vec<String>,
+    pub fonts: Vec<Payload>,
     /// D3D11 multisampling: 0 (default) draws edges with a coverage fringe
     /// instead of MSAA; 2, 4 or 8 use that many samples where supported.
     #[serde(default)]
@@ -1413,9 +1414,14 @@ pub struct Document {
     #[serde(default, rename = "appIdentity")]
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub app_identity: Option<AppIdentity>,
-    /// Window and taskbar icon: base64 PNG, ICO, JPEG or WebP bytes.
+    /// Window and taskbar icon: PNG, ICO, JPEG or WebP bytes (base64 or a byte handle).
     #[serde(default, rename = "windowIcon")]
-    pub window_icon: Option<String>,
+    pub window_icon: Option<Payload>,
+    /// The host takes the bytes of events (a pasted image, secureStore data) by handle
+    /// (`tarve_bytes_take`) instead of as base64.
+    #[serde(default, rename = "byteHandles")]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub byte_handles: bool,
     /// Report every key press and release as a DOM-style `keyboard` event
     /// (`key`, `code`, modifiers), before Tarve's own key handling.
     #[serde(default, rename = "keyboardEvents")]
@@ -1424,6 +1430,9 @@ pub struct Document {
     /// `pointer` event on the deepest node under the pointer.
     #[serde(default, rename = "pointerEvents")]
     pub pointer_events: bool,
+    /// The host reads the frequent events as binary records (`crate::event`), not JSON.
+    #[serde(default, rename = "binaryEvents")]
+    pub binary_events: bool,
     pub window: WindowOptions,
     #[serde(deserialize_with = "root_then_clear")]
     pub root: Node,
@@ -1442,7 +1451,7 @@ pub enum TreeMutation {
 #[serde(rename_all = "camelCase")]
 pub struct TrayOptions {
     #[serde(default)]
-    pub icon_data: Option<String>,
+    pub icon_data: Option<Payload>,
     #[serde(default)]
     pub tooltip: Option<String>,
     #[serde(default)]

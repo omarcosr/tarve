@@ -1,5 +1,6 @@
 import type { NativeNode, TreeMutation } from "../protocol";
 import type { CompiledTree } from "../reconciler";
+import { NativeBytes } from "../bridge/bytes";
 
 /** Structural equality of plain data (styles, controls, memo props). */
 // Plain loops: this runs for every style of every node on each update, where
@@ -34,6 +35,10 @@ function sameFields(a: object, b: object): boolean {
 function sameStyle(a: NativeNode["style"], b: NativeNode["style"]): boolean {
   return sameValue(a, b);
 }
+/** Two image payloads of the same bytes: a new source object of the pixels already shown. */
+function sameBytes(a: unknown, b: unknown): boolean {
+  return a instanceof NativeBytes && b instanceof NativeBytes && a.equals(b);
+}
 
 function sameChildren(a: NativeNode, b: NativeNode): boolean {
   const left = a.children, right = b.children;
@@ -52,8 +57,8 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = f
     // Styled runs: the same text bolded, or a rich text area's formatting.
     || (old.runs !== node.runs && !sameValue(old.runs, node.runs))
     || old.src !== node.src || old.fit !== node.fit || (old.svg !== node.svg && !sameValue(old.svg, node.svg))
-    // Image bytes: the serialized string is shared per source object, so equal sources compare by identity.
-    || old.image?.key !== node.image?.key || old.image?.kind !== node.image?.kind || old.image?.data !== node.image?.data
+    // Image bytes: base64 compares by value; a payload (one per source object) by identity, or by its bytes.
+    || old.image?.key !== node.image?.key || old.image?.kind !== node.image?.kind || (old.image?.data !== node.image?.data && !sameBytes(old.image?.data, node.image?.data))
     // An omitted value leaves an uncontrolled field's native text in place.
     || (old.value !== node.value && (!nativeEdit || node.value !== undefined || (node.kind !== "input" && node.kind !== "textarea")))
     || old.placeholder !== node.placeholder || old.inputType !== node.inputType || old.submitOnEnter !== node.submitOnEnter || old.readOnly !== node.readOnly || old.maxLength !== node.maxLength || old.scrollSpeed !== node.scrollSpeed || old.scrollOrientation !== node.scrollOrientation || old.followTail !== node.followTail || (old.virtualList !== node.virtualList && !sameValue(old.virtualList, node.virtualList)) || old.disabled !== node.disabled

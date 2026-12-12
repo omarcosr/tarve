@@ -23,13 +23,16 @@ pub(super) fn load_image_data(node: &Node) -> Result<ImageData, String> {
                 premultiplied,
                 ..
             } => {
-                if data.len() > MAX_IMAGE_BASE64_BYTES {
+                if data
+                    .base64_len()
+                    .is_some_and(|len| len > MAX_IMAGE_BASE64_BYTES)
+                {
                     return Err(format!(
                         "base64 RGBA data exceeds the {MAX_IMAGE_BASE64_BYTES} byte transport limit"
                     ));
                 }
-                let bytes = BASE64_STANDARD
-                    .decode(data)
+                let bytes = data
+                    .bytes()
                     .map_err(|error| format!("invalid base64 RGBA data: {error}"))?;
                 rgba_image_data(*width, *height, bytes, *premultiplied)
             }

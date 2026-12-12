@@ -8,9 +8,11 @@ import (
 // scriptedBridge hands out fixed native events, one per wait, then reports the queue closed.
 type scriptedBridge struct{ events []string }
 
-func (b *scriptedBridge) start([]byte) error { return nil }
-func (b *scriptedBridge) send([]byte) error  { return nil }
-func (b *scriptedBridge) join() error        { return nil }
+func (b *scriptedBridge) start(_, _ []byte) error         { return nil }
+func (b *scriptedBridge) send([]byte) error               { return nil }
+func (b *scriptedBridge) join() error                     { return nil }
+func (b *scriptedBridge) putBytes([]byte) (uint32, error) { return 1, nil }
+func (b *scriptedBridge) releaseBytes(uint32)             {}
 func (b *scriptedBridge) wait(buf []byte) ([]byte, []byte, error) {
 	if len(b.events) == 0 {
 		select {}

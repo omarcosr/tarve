@@ -3,13 +3,13 @@
 //! a canvas. Window chrome, clipboard, dialogs and accessibility stay desktop-only.
 
 use crate::{
+    event::{Event, json_event},
     paint::{CpuCachedImage, CpuPaintTarget},
     protocol::{Command, Document},
     text::web_fonts,
     tree::{Tree, color},
 };
 use parley::fontique::GenericFamily;
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use vello::kurbo::Rect;
 use vello_cpu::{PixmapMut, RenderContext, Resources};
@@ -50,7 +50,7 @@ pub struct WebTree {
     width: f32,
     height: f32,
     scale: f64,
-    events: Vec<Value>,
+    events: Vec<Event>,
     painted: bool,
     frames: u64,
     /// Clock time of each frame painted in the last second, for `inspect().fps`.
@@ -101,30 +101,30 @@ impl WebTree {
         match command {
             Command::Patch { nodes } => {
                 if let Err(error) = self.tree.patch(nodes) {
-                    self.events.push(crate::protocol::error(error));
+                    self.events.push(crate::protocol::error(error).into());
                 }
             }
             Command::SetNodes { nodes } => {
                 if let Err(error) = self.tree.set_nodes(nodes) {
-                    self.events.push(crate::protocol::error(error));
+                    self.events.push(crate::protocol::error(error).into());
                 }
             }
             Command::Mutate { mutations } => {
                 if let Err(error) = self.tree.mutate(mutations) {
-                    self.events.push(crate::protocol::error(error));
+                    self.events.push(crate::protocol::error(error).into());
                 }
             }
             Command::Update { root } => self.tree.update(*root),
             Command::Focus { id } => {
                 if let Some(blurred) = self.tree.focus(&id) {
-                    self.events.push(json!({"type":"blur", "id":blurred}));
+                    self.events.push(json_event!({"type":"blur", "id":blurred}));
                 }
             }
             Command::Blur { id } => {
                 if (id.is_none() || self.tree.focused == id)
                     && let Some(blurred) = self.tree.release_focus()
                 {
-                    self.events.push(json!({"type":"blur", "id":blurred}));
+                    self.events.push(json_event!({"type":"blur", "id":blurred}));
                 }
             }
             Command::CapturePointer { id } => {
@@ -144,12 +144,12 @@ impl WebTree {
                     smooth,
                 ) {
                     Ok(events) => self.events.extend(events),
-                    Err(message) => self.events.push(crate::protocol::error(message)),
+                    Err(message) => self.events.push(crate::protocol::error(message).into()),
                 }
             }
             Command::ScrollTo { id, x, y, smooth } => {
                 if let Err(message) = self.tree.request_scroll_to(&id, x, y, smooth) {
-                    self.events.push(crate::protocol::error(message));
+                    self.events.push(crate::protocol::error(message).into());
                 }
             }
             Command::FrameOverlay { enabled } => {
@@ -160,7 +160,7 @@ impl WebTree {
             }
             // No window, renderer or process to measure in the browser build.
             Command::Stats { request_id, .. } => {
-                self.events.push(json!({"type":"stats", "requestId":request_id, "stats": {"phases": null, "memory": null}}));
+                self.events.push(json_event!({"type":"stats", "requestId":request_id, "stats": {"phases": null, "memory": null}}));
             }
             Command::Inspect { request_id } => {
                 self.tree
@@ -168,7 +168,7 @@ impl WebTree {
                     .map_err(|error| JsError::new(&error))?;
                 let layout_events = self.tree.take_layout_events();
                 self.events.extend(layout_events);
-                self.events.push(json!({"type":"inspect", "requestId":request_id, "snapshot": {
+                self.events.push(json_event!({"type":"inspect", "requestId":request_id, "snapshot": {
                     "frames":self.frames, "fps":self.frame_times.len(), "layouts":self.tree.layouts, "shapes":self.tree.text.shapes,
                     "paints":self.tree.paints, "hovered":self.tree.hovered, "focused":self.tree.focused,
                     "nodes":self.tree.snapshots(), "width":self.width, "height":self.height, "scale":self.scale,
@@ -205,7 +205,7 @@ impl WebTree {
                 request_id,
             } => {
                 if !milliseconds.is_finite() || !(0.0..=60_000.0).contains(&milliseconds) {
-                    self.events.push(json!({
+                    self.events.push(json_event!({
                         "type":"motionAdvanced", "requestId":request_id, "milliseconds":milliseconds,
                         "activeMotions":self.tree.active_motion_count(),
                         "error":"motionAdvance milliseconds must be finite and between 0 and 60000"
@@ -214,7 +214,7 @@ impl WebTree {
                     let next = self.tree.motion_time_ms() + milliseconds;
                     self.tree.advance_motion(next);
                     self.events.extend(self.tree.take_motion_events());
-                    self.events.push(json!({
+                    self.events.push(json_event!({
                         "type":"motionAdvanced", "requestId":request_id, "milliseconds":milliseconds,
                         "activeMotions":self.tree.active_motion_count()
                     }));
@@ -260,7 +260,7 @@ impl WebTree {
         let layout_events = self.tree.take_layout_events();
         self.events.extend(layout_events);
         for message in self.tree.warnings.drain(..) {
-            self.events.push(crate::protocol::error(message));
+            self.events.push(crate::protocol::error(message).into());
         }
         if self.painted && !self.tree.dirty.paint {
             return Ok(false);
@@ -409,7 +409,7 @@ impl WebTree {
         let handled = !events.is_empty();
         if name == "Escape" && !handled {
             self.events
-                .push(json!({"type":"escape", "target":self.tree.focused}));
+                .push(json_event!({"type":"escape", "target":self.tree.focused}));
         }
         self.events.extend(events);
         handled
@@ -423,7 +423,7 @@ impl WebTree {
 
     pub fn blur(&mut self) {
         if let Some(blurred) = self.tree.blur() {
-            self.events.push(json!({"type":"blur", "id":blurred}));
+            self.events.push(json_event!({"type":"blur", "id":blurred}));
         }
     }
 

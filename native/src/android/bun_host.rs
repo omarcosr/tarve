@@ -3,7 +3,7 @@
 //! as `lib/<abi>/libtarvebun.so`, so the package manager extracts it where an app may execute
 //! files. It runs as a child process of the activity: the window, the GPU surface and the JNI
 //! services stay in this process, and the child calls the C ABI (`tarve_start`, `tarve_send`,
-//! `tarve_poll_event`, …) over a socket pair on its fd 3 (packages/core/src/bridge/remote.ts).
+//! `tarve_poll_events`, …) over a socket pair on its fd 3 (packages/core/src/bridge/remote.ts).
 //! Events wake it through the bridge's usual Unix socket (`tarve_event_pipe_name`), which the
 //! child connects to as Bun does on Linux.
 //!
@@ -32,6 +32,12 @@ const OP_PIPE_NAME: u8 = 4;
 const OP_LAST_ERROR: u8 = 5;
 const OP_OPEN_EXTERNAL: u8 = 6;
 const OP_JOIN: u8 = 7;
+/// The payload is the bytes; the result their handle (`tarve_bytes_put`, as u32).
+const OP_BYTES_PUT: u8 = 8;
+/// The payload is the handle and the capacity (u32 LE each); the answer the bytes.
+const OP_BYTES_TAKE: u8 = 9;
+/// The payload is the handle (u32 LE), then four ignored bytes.
+const OP_BYTES_RELEASE: u8 = 10;
 
 unsafe extern "C" {
     fn dup2(old: i32, new: i32) -> i32;
@@ -131,13 +137,13 @@ fn serve(stream: &mut UnixStream) -> std::io::Result<()> {
 /// One C ABI call; `out` receives the bytes a buffer-filling call wrote.
 fn call(op: u8, payload: &[u8], out: &mut Vec<u8>) -> i32 {
     use crate::bridge;
+    let word = |at: usize| {
+        payload.get(at..at + 4).map_or(0, |bytes| {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        })
+    };
     let fill = |out: &mut Vec<u8>, f: unsafe extern "C" fn(*mut u8, u32) -> i32| -> i32 {
-        let capacity = payload
-            .get(..4)
-            .map_or(0, |bytes| {
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-            })
-            .clamp(1, 64 << 20);
+        let capacity = word(0).clamp(1, 64 << 20);
         out.resize(capacity as usize, 0);
         // SAFETY: `out` holds `capacity` writable bytes.
         let result = unsafe { f(out.as_mut_ptr(), capacity) };
@@ -149,13 +155,28 @@ fn call(op: u8, payload: &[u8], out: &mut Vec<u8>) -> i32 {
         OP_ABI => bridge::tarve_abi_version() as i32,
         OP_START => unsafe { bridge::tarve_start(payload.as_ptr(), payload.len() as u32) },
         OP_SEND => unsafe { bridge::tarve_send(payload.as_ptr(), payload.len() as u32) },
-        OP_POLL => fill(out, bridge::tarve_poll_event),
+        OP_POLL => fill(out, bridge::tarve_poll_events),
         OP_PIPE_NAME => fill(out, bridge::tarve_event_pipe_name),
         OP_LAST_ERROR => fill(out, bridge::tarve_last_error),
         OP_OPEN_EXTERNAL => unsafe {
             bridge::tarve_open_external(payload.as_ptr(), payload.len() as u32)
         },
         OP_JOIN => bridge::tarve_join(),
+        OP_BYTES_PUT => unsafe {
+            bridge::entry_points::tarve_bytes_put(payload.as_ptr(), payload.len() as u32) as i32
+        },
+        OP_BYTES_TAKE => {
+            // At most what tarve_bytes_put takes: no handle holds more.
+            let capacity = word(4).min(128 << 20);
+            out.resize(capacity as usize, 0);
+            // SAFETY: `out` holds `capacity` writable bytes.
+            let result = unsafe {
+                bridge::entry_points::tarve_bytes_take(word(0), out.as_mut_ptr(), capacity)
+            };
+            out.truncate(result.max(0) as usize);
+            result
+        }
+        OP_BYTES_RELEASE => bridge::entry_points::tarve_bytes_release(word(0)),
         _ => -1,
     }
 }

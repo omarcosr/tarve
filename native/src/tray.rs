@@ -61,13 +61,20 @@ pub fn menu_event(ids: &[String], command: usize) -> Option<Value> {
     (!id.is_empty()).then(|| json!({"type":"trayMenu", "id":id}))
 }
 
-/// Decodes a PNG/JPEG/WebP icon sent from JS as base64 bytes.
-pub fn decode_icon(data: &str) -> Result<image::RgbaImage, String> {
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
+/// The icon bytes a tray command carries; None when it carries none or empty ones.
+pub fn icon_bytes(
+    data: Option<&crate::protocol::Payload>,
+) -> Result<Option<crate::byte_handles::Bytes>, String> {
+    let Some(data) = data else { return Ok(None) };
+    let bytes = data
+        .bytes()
         .map_err(|error| format!("tray icon: invalid base64: {error}"))?;
-    image::load_from_memory(&bytes)
+    Ok((!bytes.is_empty()).then_some(bytes))
+}
+
+/// Decodes PNG/JPEG/WebP icon bytes.
+pub fn decode_icon(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    image::load_from_memory(bytes)
         .map(|image| image.to_rgba8())
         .map_err(|error| format!("tray icon: {error}"))
 }
@@ -227,10 +234,10 @@ mod windows_impl {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    fn load_icon(data: &str) -> Result<HICON, String> {
+    fn load_icon(bytes: &[u8]) -> Result<HICON, String> {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
         let rgba = image::imageops::resize(
-            &decode_icon(data)?,
+            &decode_icon(bytes)?,
             size,
             size,
             image::imageops::FilterType::Lanczos3,
@@ -359,11 +366,10 @@ mod windows_impl {
             };
             self.ensure_window()?;
             if options.icon_data.is_some() || self.icon.is_null() {
-                let (icon, owned) =
-                    match options.icon_data.as_deref().filter(|data| !data.is_empty()) {
-                        Some(data) => (load_icon(data)?, true),
-                        None => (unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }, false),
-                    };
+                let (icon, owned) = match icon_bytes(options.icon_data.as_ref())? {
+                    Some(bytes) => (load_icon(&bytes)?, true),
+                    None => (unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }, false),
+                };
                 self.release_icon();
                 self.icon = icon;
                 self.owns_icon = owned;
@@ -488,5 +494,25 @@ mod tests {
         );
         assert_eq!(menu_event(&ids, 0), None, "0 means the menu was dismissed");
         assert_eq!(menu_event(&ids, 9), None);
+    }
+
+    #[test]
+    fn tray_icon_bytes_come_from_a_byte_handle_or_base64() {
+        let parse = |value: Value| {
+            let options: TrayOptions = serde_json::from_value(value).unwrap();
+            icon_bytes(options.icon_data.as_ref()).map(|bytes| bytes.map(|bytes| bytes.to_vec()))
+        };
+        let handle = crate::byte_handles::put(std::sync::Arc::from(&[1u8, 2, 3][..]));
+        let options: TrayOptions = serde_json::from_value(json!({"iconData": handle})).unwrap();
+        crate::byte_handles::release(handle);
+        assert_eq!(
+            icon_bytes(options.icon_data.as_ref()).unwrap().as_deref(),
+            Some(&[1u8, 2, 3][..]),
+            "the bytes outlive the handle the host released after sending"
+        );
+        assert_eq!(parse(json!({"iconData": "AQID"})), Ok(Some(vec![1, 2, 3])));
+        assert_eq!(parse(json!({"iconData": ""})), Ok(None));
+        assert_eq!(parse(json!({})), Ok(None));
+        assert!(parse(json!({"iconData": "%%%"})).is_err());
     }
 }

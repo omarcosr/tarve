@@ -29,6 +29,8 @@ mimalloc = ["dep:mimalloc"]
 fxhash = ["dep:rustc-hash"]
 # Prototype host (examples/qjs_host.rs): Tarve on an embedded QuickJS-ng, no Bun/Node/txiki.
 qjs-prototype = ["dep:rquickjs"]
+# bench:seam's event queue it fills without an app (native/src/bridge/seam_entry.rs).
+seam-bench = []
 
 [dependencies]
 vello = { version = "=0.12.0", default-features = false }

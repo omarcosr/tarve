@@ -26,7 +26,7 @@ fn available_bytes(file: &std::fs::File) -> u32 {
 
 #[test]
 fn named_pipe_wakes_once_per_empty_to_nonempty_queue_transition() {
-    let events = Events::new().expect("wake pipe");
+    let events = Events::new(false).expect("wake pipe");
     let name = events.wake_pipe_name();
     let mut client = OpenOptions::new()
         .read(true)
@@ -50,6 +50,7 @@ fn named_pipe_wakes_once_per_empty_to_nonempty_queue_transition() {
         .queue
         .lock()
         .unwrap_or_else(|p| p.into_inner())
+        .events
         .clear();
     events.push(serde_json::json!({"type":"third"}));
     client.read_exact(&mut byte).expect("read rearmed wake");
@@ -58,7 +59,7 @@ fn named_pipe_wakes_once_per_empty_to_nonempty_queue_transition() {
 
 #[test]
 fn named_pipe_survives_wake_backpressure() {
-    let events = Events::new().expect("wake pipe");
+    let events = Events::new(false).expect("wake pipe");
     let name = events.wake_pipe_name();
     let client = OpenOptions::new()
         .read(true)
@@ -75,6 +76,7 @@ fn named_pipe_survives_wake_backpressure() {
             .queue
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .events
             .clear();
     }
 
@@ -92,7 +94,7 @@ fn named_pipe_survives_wake_backpressure() {
 #[test]
 fn named_pipe_large_fifo_has_no_lost_wake() {
     const TOTAL: usize = 50_000;
-    let events = Arc::new(Events::new().expect("wake pipe"));
+    let events = Arc::new(Events::new(false).expect("wake pipe"));
     let name = events.wake_pipe_name();
     let mut client = OpenOptions::new()
         .read(true)
@@ -117,14 +119,14 @@ fn named_pipe_large_fifo_has_no_lost_wake() {
         client.read_exact(&mut byte).expect("read wake");
         assert_eq!(byte, [1]);
         let mut queue = events.queue.lock().unwrap_or_else(|p| p.into_inner());
-        drained += queue.len();
-        queue.clear();
+        drained += queue.events.len();
+        queue.events.clear();
     }
     producer.join().expect("producer");
     if drained < TOTAL {
         let mut queue = events.queue.lock().unwrap_or_else(|p| p.into_inner());
-        drained += queue.len();
-        queue.clear();
+        drained += queue.events.len();
+        queue.events.clear();
     }
     assert_eq!(drained, TOTAL, "every queued event must remain drainable");
 }

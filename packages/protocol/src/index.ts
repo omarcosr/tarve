@@ -1,5 +1,5 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
-export const NATIVE_ABI_VERSION = 12;
+export const NATIVE_ABI_VERSION = 13;
 export const PROTOCOL_VERSION = 66;
 export * from "./values";
 import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
@@ -311,9 +311,17 @@ export interface VirtualListLayout {
 }
 export interface VirtualListMeasurement { key: string; height: number }
 export interface VirtualListAnchor { index: number; key: string; offset: number }
+/**
+ * Bytes a command or document carries: base64 text, or a payload object (`NativeBytes` in
+ * packages/core/src/bridge/bytes.ts) that JSON writes as base64 and a frame as the byte handle
+ * native holds a copy under (`tarve_bytes_put`).
+ */
+export type NativeByteData = string | { readonly bytes: Uint8Array; toJSON(): unknown };
+/** Bytes an event carries: base64 for a host that takes no byte handles, else the bytes themselves. */
+export type NativeEventBytes = string | Uint8Array;
 export type NativeImageSource =
-  | { kind: "encoded"; key: string; data: string; mediaType?: string }
-  | { kind: "rgba"; key: string; data: string; width: number; height: number; premultiplied?: boolean };
+  | { kind: "encoded"; key: string; data: NativeByteData; mediaType?: string }
+  | { kind: "rgba"; key: string; data: NativeByteData; width: number; height: number; premultiplied?: boolean };
 /** A styled range of a text node, in UTF-8 byte offsets; `id` makes it a click target. */
 export interface TextRun {
   start: number; end: number; id?: string;
@@ -477,16 +485,20 @@ export interface SceneDocument {
   memoryTrimDelay?: number;
   /** `AppOptions.lowPower`: a minimized window gives its renderer back. */
   lowPower?: boolean;
-  /** App font files as base64 (CSS `@font-face`), usable by their family name. */
-  fonts?: string[];
+  /** App font files (CSS `@font-face`), usable by their family name. */
+  fonts?: NativeByteData[];
   /** Windows app identity (AppUserModelID): names the app in media controls and notifications. */
   appIdentity?: { id: string; name: string; icon?: string };
-  /** Window and taskbar icon: base64 PNG, ICO, JPEG or WebP bytes. */
-  windowIcon?: string;
+  /** Window and taskbar icon: PNG, ICO, JPEG or WebP bytes. */
+  windowIcon?: NativeByteData;
+  /** The host takes the bytes of events (a pasted image, secureStore data) by handle (`tarve_bytes_take`), not as base64. */
+  byteHandles?: boolean;
   /** Report every key press and release as a `keyboard` event (DOM `key`/`code` names), before Tarve's own key handling. */
   keyboardEvents?: boolean;
   /** Report every mouse button press/release and wheel turn as a `pointer` event on the deepest node under the pointer. */
   pointerEvents?: boolean;
+  /** The host reads the frequent events as binary records (bridge/events.ts), not JSON. */
+  binaryEvents?: boolean;
 }
 export type TreeMutation =
   | { type: "create"; node: NativeNode }
@@ -511,7 +523,7 @@ export type WindowAction = "show" | "hide" | "minimize" | "focus" | "activate" |
 export interface NativeTrayMenuItem {
   id?: string; label?: string; /** Shown next to the label in a menu bar (`Ctrl+S`). */ accelerator?: string; separator?: boolean; checked?: boolean; disabled?: boolean; items?: NativeTrayMenuItem[];
 }
-export interface NativeTrayOptions { /** Base64 PNG/JPEG/WebP bytes. */ iconData?: string; tooltip?: string; menu: NativeTrayMenuItem[] }
+export interface NativeTrayOptions { /** PNG/JPEG/WebP bytes. */ iconData?: NativeByteData; tooltip?: string; menu: NativeTrayMenuItem[] }
 /** New values for an existing node: style keys merged into its style, and its text. */
 export interface NativeNodeSet { id: string; style?: Record<string, unknown>; text?: string }
 export type NativeCommand =
@@ -595,8 +607,8 @@ export type NativeCommand =
   | { type: "authenticate"; requestId: string; reason: string }
   /** Android: keep the process running in the background (a foreground service and its notification) while `active`; answered by `keepAlive`. */
   | { type: "keepAlive"; requestId: string; active: boolean; title?: string; text?: string }
-  /** Seal (`data`, base64) with a key only this app and device can use, open what was sealed, or delete the key; answered by `secureStore`. */
-  | { type: "secureStore"; requestId: string; action: "seal" | "open" | "delete"; alias: string; data?: string }
+  /** Seal `data` with a key only this app and device can use, open what was sealed, or delete the key; answered by `secureStore`. */
+  | { type: "secureStore"; requestId: string; action: "seal" | "open" | "delete"; alias: string; data?: NativeByteData }
   /** The system clipboard's text: `read` it or `write` `text`; answered by `clipboard`. */
   | { type: "clipboard"; requestId: string; action: "read" | "write"; text?: string }
   | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string };
@@ -709,7 +721,7 @@ type NativeEventBody =
   | { type: "outside"; id: string }
   | { type: "change"; id: string; value: string }
   | { type: "submit"; id: string; value: string }
-  | { type: "paste"; id: string; files?: string[]; image?: { width: number; height: number; rgba: string } }
+  | { type: "paste"; id: string; files?: string[]; image?: { width: number; height: number; rgba: NativeEventBytes } }
   | { type: "valueChange"; id: string; value: number }
   | { type: "scroll"; id: string; offset: number; max: number; offsetX?: number; offsetY?: number; maxX?: number; maxY?: number; source?: ScrollSource }
   | { type: "virtualListLayout"; id: string; items: VirtualListMeasurement[] }
@@ -777,8 +789,8 @@ type NativeEventBody =
   | { type: "speech"; sessionId: string; phase: "ready" | "partial" | "level" | "end" | "result"; supported?: boolean; text?: string; level?: number; code?: SpeechErrorCode; error?: string }
   | { type: "authenticate"; requestId: string; supported: boolean; success: boolean; code?: AuthErrorCode; error?: string }
   | { type: "keepAlive"; requestId: string; supported: boolean; error?: string }
-  /** `data` (base64): the sealed bytes for "seal", the plain ones for "open". */
-  | { type: "secureStore"; requestId: string; supported: boolean; data?: string; error?: string }
+  /** `data`: the sealed bytes for "seal", the plain ones for "open". */
+  | { type: "secureStore"; requestId: string; supported: boolean; data?: NativeEventBytes; error?: string }
   /** `text`: what `read` found (absent when the clipboard holds no text). */
   | { type: "clipboard"; requestId: string; supported: boolean; text?: string; error?: string }
   /** A plugin's native library called `tarve_plugin_emit` (`data`: base64). */

@@ -1,5 +1,6 @@
 import type { NativeCommand, NativeEvent, NativeTrayMenuItem } from "../protocol";
 import { iconBytes } from "../app-metadata";
+import { NativeBytes } from "../bridge/bytes";
 
 export type TrayMenuItem =
   | { type: "separator" }
@@ -60,7 +61,7 @@ export function createTrayController(appIcon: () => string | undefined, send: (c
   let owner: object | undefined;
   let options: TrayOptions | undefined;
   let iconPath: string | undefined;
-  let iconData: string | undefined;
+  let iconData: NativeBytes | undefined;
   let iconSent = false;
   // The native tray outlives a replaced TrayHandle (it is updated in place), so this does too.
   let availability: TrayAvailability | undefined;
@@ -84,7 +85,8 @@ export function createTrayController(appIcon: () => string | undefined, send: (c
     // assets (`import icon from "./tray.png" with { type: "file" }`) only exist in JS.
     const icon = options.icon ?? appIcon();
     if (icon !== iconPath) {
-      iconData = icon ? Buffer.from(iconBytes(icon)).toString("base64") : undefined;
+      const bytes = icon ? iconBytes(icon) : undefined;
+      iconData = bytes?.byteLength ? new NativeBytes(bytes, undefined, true) : undefined;
       iconPath = icon;
       iconSent = false;
     }

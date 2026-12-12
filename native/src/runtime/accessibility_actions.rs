@@ -18,10 +18,7 @@ pub(super) fn accessibility_scroll_alignment(
 }
 
 impl App {
-    pub(super) fn handle_accessibility_action(
-        &mut self,
-        request: ActionRequest,
-    ) -> Vec<serde_json::Value> {
+    pub(super) fn handle_accessibility_action(&mut self, request: ActionRequest) -> Vec<Event> {
         let text_run_start = self
             .accessibility
             .as_ref()

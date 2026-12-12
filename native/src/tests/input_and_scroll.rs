@@ -70,8 +70,8 @@ fn a_scroll_hovers_what_it_brings_under_the_resting_pointer() {
         "the row now under the pointer, not the one scrolled away"
     );
     let events = tree.take_motion_events();
-    assert!(events.contains(&json!({"type":"hover", "id":"row1", "entered":false})));
-    assert!(events.contains(&json!({"type":"hover", "id":"row2", "entered":true})));
+    assert!(events.contains(&json_event!({"type":"hover", "id":"row1", "entered":false})));
+    assert!(events.contains(&json_event!({"type":"hover", "id":"row2", "entered":true})));
 
     // A finger placed for a touch scroll hovers nothing it scrolls under itself.
     tree.pointer_leave();
@@ -200,7 +200,7 @@ pub(super) fn pointer_drag_waits_for_the_threshold_and_a_short_press_still_click
 
 #[test]
 fn pointer_drag_starts_past_the_system_drag_distance() {
-    let started = |events: Vec<serde_json::Value>| events.iter().any(|e| e["type"] == "dragStart");
+    let started = |events: Vec<Event>| events.iter().any(|e| e["type"] == "dragStart");
     let mut tree = drag_fixture(false);
     tree.set_drag_threshold(10.0);
     tree.pointer_move(10.0, 10.0);
@@ -291,7 +291,7 @@ pub(super) fn pointer_drag_reports_the_innermost_target_and_drops_without_clicki
         serde_json::Value::Null,
         "the source is not its own target"
     );
-    let over = |events: Vec<serde_json::Value>| events.last().unwrap()["over"].clone();
+    let over = |events: Vec<Event>| events.last().unwrap()["over"].clone();
     assert_eq!(
         over(tree.pointer_move(80.0, 20.0)),
         json!("a-slot"),

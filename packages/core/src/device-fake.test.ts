@@ -111,6 +111,12 @@ const opened = await secureStore.open("vault.password");
 result.opened = { ...opened, data: opened.data && new TextDecoder().decode(opened.data) };
 result.missing = await secureStore.open("nothing");
 result.unsupported = await secureStore.seal("unsupported", new Uint8Array([1]));
+// Every byte value, past the 64 KiB a poll buffer starts with: what comes back is what went in.
+const binary = Uint8Array.from({ length: 70_001 }, (_, index) => (index * 31 + 7) & 255);
+await secureStore.seal("vault.binary", binary);
+const reopened = (await secureStore.open("vault.binary")).data;
+result.binary = reopened?.length === binary.length && reopened.every((byte, index) => byte === binary[index]);
+await secureStore.delete("vault.binary");
 result.deleted = await secureStore.delete("vault.password");
 result.hasAfterDelete = secureStore.has("vault.password");
 result.badAlias = await secureStore.seal("../escape", "x").then(() => "sealed", (error: Error) => error.name);
@@ -120,7 +126,8 @@ await app.closed;
 process.exit(0);
 `;
 
-test.skipIf(!hasNative)("TARVE_DEVICE=fake: keepAlive holds and secureStore seals to the app's config directory", async () => {
+// Frames carry secureStore's bytes by byte handle; TARVE_WIRE=json as base64 both ways.
+test.skipIf(!hasNative).each(["frames", "json"])("TARVE_DEVICE=fake: keepAlive holds and secureStore seals to the app's config directory (%s)", async wire => {
   const work = join(root, "work");
   mkdirSync(work, { recursive: true });
   const directory = mkdtempSync(join(work, "device-store-"));
@@ -128,9 +135,10 @@ test.skipIf(!hasNative)("TARVE_DEVICE=fake: keepAlive holds and secureStore seal
     const file = join(directory, "device-store.ts");
     writeFileSync(file, storeEntry(resolve(import.meta.dirname).replaceAll("\\", "/")));
     const config = join(directory, "config");
-    const child = Bun.spawn([process.execPath, file], {
-      cwd: root, env: { ...process.env, TARVE_DEVICE: "fake", APPDATA: config, XDG_CONFIG_HOME: config, HOME: config }, stdout: "pipe", stderr: "pipe",
-    });
+    const env: Record<string, string | undefined> = { ...process.env, TARVE_DEVICE: "fake", APPDATA: config, XDG_CONFIG_HOME: config, HOME: config };
+    if (wire === "json") env.TARVE_WIRE = "json";
+    else delete env.TARVE_WIRE;
+    const child = Bun.spawn([process.execPath, file], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 30_000);
     const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     clearTimeout(timer);
@@ -145,6 +153,7 @@ test.skipIf(!hasNative)("TARVE_DEVICE=fake: keepAlive holds and secureStore seal
       opened: { supported: true, data: "hunter2" },
       missing: { supported: true },
       unsupported: { supported: false, error: "secure storage is not available on this platform" },
+      binary: true,
       deleted: { supported: true },
       hasAfterDelete: false,
       badAlias: "TypeError",

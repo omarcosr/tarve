@@ -50,7 +50,7 @@ impl Tree {
         id: &str,
         horizontal: bool,
         delta: f64,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         let entry = &self.entries[id];
         let size = if horizontal {
             entry.rect.width()

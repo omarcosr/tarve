@@ -112,8 +112,9 @@ pub struct KeepAlive {
     pub text: String,
 }
 
-/// `secureStore`: `seal` encrypts `data` (base64) with a key only this app and device can use,
-/// `open` decrypts what `seal` made, `delete` drops the key. Answered by a `secureStore` event.
+/// `secureStore`: `seal` encrypts `data` (base64 or a byte handle) with a key only this app and
+/// device can use, `open` decrypts what `seal` made, `delete` drops the key. Answered by a
+/// `secureStore` event.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecureStore {
@@ -121,7 +122,7 @@ pub struct SecureStore {
     pub action: String,
     pub alias: String,
     #[serde(default)]
-    pub data: Option<String>,
+    pub data: Option<crate::byte_handles::Payload>,
 }
 
 /// `clipboard.readText()` / `writeText(text)`: the system clipboard's text (arboard on desktops,

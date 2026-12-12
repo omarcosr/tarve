@@ -1,7 +1,6 @@
 //! Input deadlines: the frame held for a click's patch, and the long-press clock that turns a
 //! press held still into `Tree::fire_long_press`.
 use super::*;
-use serde_json::Value;
 
 /// How long a press is held still before `longPress` (Android's default long-press timeout).
 const LONG_PRESS: Duration = Duration::from_millis(500);
@@ -27,19 +26,19 @@ impl App {
         }
     }
     /// `Tree::pointer_move`; a press that travels stops waiting for a long press.
-    pub(super) fn tree_pointer_move(&mut self, x: f64, y: f64) -> Vec<Value> {
+    pub(super) fn tree_pointer_move(&mut self, x: f64, y: f64) -> Vec<Event> {
         let events = self.tree.pointer_move(x, y);
         self.sync_long_press(false);
         events
     }
     /// `Tree::pointer_down`, starting the long-press clock when the press can become one.
-    pub(super) fn tree_pointer_down(&mut self) -> Vec<Value> {
+    pub(super) fn tree_pointer_down(&mut self) -> Vec<Event> {
         let events = self.tree.pointer_down();
         self.sync_long_press(true);
         events
     }
     /// `Tree::pointer_up`; the release stops the long-press clock.
-    pub(super) fn tree_pointer_up(&mut self) -> Vec<Value> {
+    pub(super) fn tree_pointer_up(&mut self) -> Vec<Event> {
         let events = self.tree.pointer_up();
         self.sync_long_press(false);
         events

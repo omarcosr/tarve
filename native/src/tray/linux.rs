@@ -162,8 +162,8 @@ impl Tray {
             }
             return Ok(None);
         };
-        if let Some(data) = options.icon_data.as_deref().filter(|data| !data.is_empty()) {
-            self.icon = pixmaps(&decode_icon(data)?);
+        if let Some(bytes) = icon_bytes(options.icon_data.as_ref())? {
+            self.icon = pixmaps(&decode_icon(&bytes)?);
         }
         let tooltip = options.tooltip.unwrap_or_default();
         let menu = options.menu;

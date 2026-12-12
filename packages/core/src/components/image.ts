@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { NativeImageSource } from "../protocol";
+import { base64, NativeBytes, rawBytePayloads } from "../bridge/bytes";
 import { jsx, type BaseProps, type VNode } from "../jsx-runtime";
 import { theme } from "../theme";
 
@@ -97,8 +98,15 @@ function contentKey(prefix: string, bytes: Uint8Array, suffix = ""): string {
   return `${prefix}:${digest}${suffix}`;
 }
 
-function base64(bytes: Uint8Array): string {
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+/**
+ * A source's bytes as they are now (the caller may change its array in place and render it
+ * again): a copy for a bridge with byte handles, else their base64. `hashed`: the key is their digest.
+ */
+function payload(bytes: Uint8Array, key: string, hashed: boolean): NativeBytes | string {
+  if (!rawBytePayloads()) return base64(bytes);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new NativeBytes(copy, hashed ? key : undefined);
 }
 
 function percentDecodedBytes(value: string): Uint8Array {
@@ -141,7 +149,10 @@ function dataUrlSource(value: string): ImageBytesSource {
 export type SerializedImageSource = { path: string } | { image: NativeImageSource };
 
 /** Protocol normalization shared by Image and intrinsic img reconciliation. */
-/** Serialized byte sources, so re-mounting the same image does not base64 it again. */
+/**
+ * Serialized byte sources: re-mounting the same image neither hashes nor copies it again, and
+ * names the byte handle its payload got the first time it was sent.
+ */
 const serializedSources = new WeakMap<object, SerializedImageSource>();
 
 export function serializeImageSource(source: ImageSource): SerializedImageSource {
@@ -170,7 +181,7 @@ function serializeImageSourceNow(source: ImageSource): SerializedImageSource {
       image: {
         kind: "rgba",
         key,
-        data: base64(source.rgba),
+        data: payload(source.rgba, key, source.cacheKey === undefined),
         width: source.width,
         height: source.height,
         ...(source.premultiplied ? { premultiplied: true } : {}),
@@ -183,7 +194,7 @@ function serializeImageSourceNow(source: ImageSource): SerializedImageSource {
     image: {
       kind: "encoded",
       key,
-      data: base64(source.bytes),
+      data: payload(source.bytes, key, source.cacheKey === undefined),
       ...(source.mediaType ? { mediaType: source.mediaType } : {}),
     },
   };

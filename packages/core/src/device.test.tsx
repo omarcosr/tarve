@@ -142,7 +142,8 @@ describe("device services", () => {
     const sealed = secureStore.seal("vault", "secret");
     await tick();
     const command = bridge.last("secureStore");
-    expect([command.action, command.alias, command.data]).toEqual(["seal", "vault", Buffer.from("secret").toString("base64")]);
+    // What a JSON host reads; the FFI bridge sends the bytes by handle (bridge/bytes.test.ts).
+    expect([command.action, command.alias, JSON.parse(JSON.stringify(command)).data]).toEqual(["seal", "vault", Buffer.from("secret").toString("base64")]);
     bridge.emit({ type: "secureStore", requestId: command.requestId, supported: false });
     expect(await sealed).toMatchObject({ supported: false });
     expect(() => app.secureStore.has("bad alias!")).toThrow(TypeError);

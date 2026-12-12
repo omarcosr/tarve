@@ -18,7 +18,7 @@ enum Source {
     /// A remote image's bytes, kept after a decode below its size.
     Kept,
     Path(String),
-    /// Base64 bytes on this node.
+    /// Encoded bytes on this node.
     Encoded(String),
 }
 
@@ -341,7 +341,7 @@ impl Tree {
             .filter(|url| !self.remote_images.contains_key(*url))
     }
 
-    /// The bytes of a base64 image, kept until its decode is done.
+    /// The bytes of an encoded image a node carries, kept until its decode is done.
     pub(super) fn encoded_source(&mut self, key: &str, id: &str) -> Option<Arc<[u8]>> {
         if let Some(bytes) = self.image_sources.get(key) {
             return Some(bytes.clone());
@@ -514,7 +514,7 @@ impl Tree {
             self.warnings.push(format!("Image '{key}': {message}"));
         }
         for (id, src) in nodes {
-            self.pending_layout_events.push(json!({
+            self.pending_layout_events.push(json_event!({
                 "type":"imageError", "id":id, "src":src, "message":message
             }));
         }

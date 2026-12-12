@@ -147,6 +147,7 @@
     "smoke:idle": "bun run build:native && bun scripts/smoke-idle.tsx",
     "bench:compare": "bun scripts/bench-compare.ts",
     "bench:ffi": "bun scripts/bench-ffi.ts",
+    "bench:seam": "bun scripts/bench-seam.ts",
     "test:renderer-parity": "bun run build:native && bun scripts/renderer-parity.tsx",
     "smoke:devtools": "bun run build:native && bun scripts/smoke-devtools.ts",
     "smoke:mcp": "bun run build:native && bun scripts/smoke-mcp.ts",

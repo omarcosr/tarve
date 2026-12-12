@@ -182,10 +182,10 @@ fn validate_image_shape(width: u32, height: u32, byte_len: usize) -> Result<(), 
 pub(super) fn rgba_image_data(
     width: u32,
     height: u32,
-    bytes: Vec<u8>,
+    bytes: impl AsRef<[u8]> + Send + Sync + 'static,
     premultiplied: bool,
 ) -> Result<ImageData, String> {
-    validate_image_shape(width, height, bytes.len())?;
+    validate_image_shape(width, height, bytes.as_ref().len())?;
     Ok(ImageData {
         width,
         height,
@@ -405,14 +405,17 @@ pub(super) fn decodes_off_thread(path: &str) -> bool {
     !svg && !icon && !is_remote_url(path)
 }
 
-pub(super) fn encoded_bytes(data: &str) -> Result<Vec<u8>, String> {
-    if data.len() > MAX_IMAGE_BASE64_BYTES {
+pub(super) fn encoded_bytes(data: &Payload) -> Result<Bytes, String> {
+    if data
+        .base64_len()
+        .is_some_and(|len| len > MAX_IMAGE_BASE64_BYTES)
+    {
         return Err(format!(
             "base64 image data exceeds the {MAX_IMAGE_BASE64_BYTES} byte transport limit"
         ));
     }
-    let bytes = BASE64_STANDARD
-        .decode(data)
+    let bytes = data
+        .bytes()
         .map_err(|error| format!("invalid base64 image data: {error}"))?;
     if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
         return Err(format!(

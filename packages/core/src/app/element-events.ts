@@ -2,6 +2,7 @@ import type { NativeEvent } from "../protocol";
 import type { PastePayload } from "../jsx-runtime";
 import type { Handlers } from "../reconciler";
 import { surfaceEvent } from "../surface";
+import { eventBytes } from "../bridge/bytes";
 
 /** Runs one user handler, reporting a throw; true when it returned normally. */
 export type InvokeHandler = (event: string, targetId: string | undefined, handler: (...args: never[]) => void, ...args: never[]) => boolean;
@@ -15,10 +16,7 @@ export interface DispatchResult {
 
 function pastePayload(event: Extract<NativeEvent, { type: "paste" }>): PastePayload | undefined {
   if (event.files?.length) return { kind: "files", files: [...event.files] };
-  if (event.image) {
-    const bytes = Buffer.from(event.image.rgba, "base64");
-    return { kind: "image", width: event.image.width, height: event.image.height, rgba: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
-  }
+  if (event.image) return { kind: "image", width: event.image.width, height: event.image.height, rgba: eventBytes(event.image.rgba) };
   return undefined;
 }
 

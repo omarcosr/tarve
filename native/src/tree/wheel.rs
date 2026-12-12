@@ -159,7 +159,7 @@ impl Tree {
     /// scroll area under the pointer eases to its new offset over a few frames
     /// instead of jumping, and notches that follow extend the trip from where
     /// the last one was headed. Everything else scrolls as `wheel_2d`.
-    pub fn wheel_notch(&mut self, delta_x: f64, delta_y: f64) -> Vec<Value> {
+    pub fn wheel_notch(&mut self, delta_x: f64, delta_y: f64) -> Vec<Event> {
         let over_markdown = self
             .hit_root(false)
             .and_then(|id| self.entries.get(&id))
@@ -209,7 +209,7 @@ impl Tree {
     /// The wheel notches of a frame, summed per axis (`App::flush_wheel`): each axis applies as
     /// a notch of its own, so a touchpad's diagonal neither loses its vertical part over a
     /// sideways area or a text block nor skips the vertical easing.
-    pub fn wheel_notches(&mut self, delta_x: f64, delta_y: f64) -> Vec<Value> {
+    pub fn wheel_notches(&mut self, delta_x: f64, delta_y: f64) -> Vec<Event> {
         let mut events = Vec::new();
         if delta_y.abs() > f64::EPSILON {
             events.extend(self.wheel_notch(0.0, delta_y));
@@ -221,7 +221,7 @@ impl Tree {
     }
 
     /// A touchpad's or a finger's scroll; `ended` (the input lifted) lets overscroll spring back.
-    pub fn wheel_pixels(&mut self, delta_x: f64, delta_y: f64, ended: bool) -> Vec<Value> {
+    pub fn wheel_pixels(&mut self, delta_x: f64, delta_y: f64, ended: bool) -> Vec<Event> {
         let events = self.wheel_pixels_by(delta_x, delta_y);
         if ended {
             self.wheel_latch = None;
@@ -254,7 +254,7 @@ impl Tree {
         self.scroller_for(id, horizontal)
     }
 
-    fn wheel_pixels_by(&mut self, delta_x: f64, delta_y: f64) -> Vec<Value> {
+    fn wheel_pixels_by(&mut self, delta_x: f64, delta_y: f64) -> Vec<Event> {
         self.scroll_animations.clear();
         if self.wheel_markdown(delta_x, delta_y) {
             return vec![];

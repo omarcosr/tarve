@@ -1,9 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { rawBytePayloads, setRawBytePayloads } from "./bridge/bytes";
 import { Image, Window } from "./components";
 import { clearImageSourceCache, loadImageSource, serializeImageSource } from "./components/image";
 import { compileTree, diffTreeMutations } from "./reconciler";
 
 afterEach(() => clearImageSourceCache());
+
+/** What JSON carries (`TARVE_WIRE=json`, the Go host): image bytes as base64. */
+const asJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
 
 describe("dynamic image sources", () => {
   test("serializes encoded bytes, data URLs and raw RGBA without a temporary file", () => {
@@ -12,19 +16,19 @@ describe("dynamic image sources", () => {
     ).nodes.get("bytes")!;
     expect(bytes.src).toBeUndefined();
     expect(bytes.image?.kind).toBe("encoded");
-    expect(bytes.image?.data).toBe("AQID");
+    expect(asJson(bytes.image?.data)).toBe("AQID");
 
     const dataUrl = compileTree(
       <Window><Image id="data-url" src="data:image/png;base64,AQID" width={10} height={10}/></Window>,
     ).nodes.get("data-url")!;
     expect(dataUrl.image?.kind).toBe("encoded");
-    expect(dataUrl.image?.data).toBe("AQID");
+    expect(asJson(dataUrl.image?.data)).toBe("AQID");
     expect(dataUrl.image?.kind === "encoded" ? dataUrl.image.mediaType : undefined).toBe("image/png");
 
     const rgba = compileTree(
       <Window><Image id="rgba" src={{ rgba: Uint8Array.of(255, 0, 0, 255), width: 1, height: 1, cacheKey: "preview" }}/></Window>,
     ).nodes.get("rgba")!;
-    expect(rgba.image).toEqual({
+    expect(asJson(rgba.image)).toEqual({
       kind: "rgba",
       key: "preview",
       data: "/wAA/w==",
@@ -141,7 +145,7 @@ describe("image source validation", () => {
   test("percent-encoded data URLs decode bytes and UTF-8 text", () => {
     const source = serializeImageSource("data:image/svg+xml,%3Csvg%3E\u00e9");
     expect(source).toMatchObject({ image: { kind: "encoded", mediaType: "image/svg+xml" } });
-    const data = "image" in source ? Buffer.from(source.image.data, "base64").toString("utf8") : "";
+    const data = "image" in source ? Buffer.from(asJson(source.image.data) as string, "base64").toString("utf8") : "";
     expect(data).toBe("<svg>\u00e9");
     expect(() => serializeImageSource("data:")).toThrow("Invalid image data URL");
   });
@@ -157,11 +161,36 @@ describe("image source validation", () => {
   });
 });
 
-test("changing an image's bytes or cache key patches the node", () => {
-  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
-  const view = (key: string) => <Window title="i"><Image id="img" src={{ bytes: png, cacheKey: key }} width={10} height={10} /></Window>;
-  const a = compileTree(view("a"));
-  const b = compileTree(view("b"));
-  expect(diffTreeMutations(a, b)!.map(m => m.type === "patch" ? m.node.id : m.type)).toEqual(["img"]);
-  expect(diffTreeMutations(b, compileTree(view("b")))).toEqual([]);
+// Sources serialize as base64 (JSON, the Go host, a bridge without byte handles) or as a payload
+// a bridge puts into native by handle: both behave alike.
+describe.each([["base64", false], ["byte handles", true]] as const)("image sources as %s", (_, raw) => {
+  const previous = rawBytePayloads();
+  beforeAll(() => setRawBytePayloads(raw));
+  afterAll(() => setRawBytePayloads(previous));
+
+  test("changing an image's bytes or cache key patches the node", () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const view = (key: string) => <Window title="i"><Image id="img" src={{ bytes: png, cacheKey: key }} width={10} height={10} /></Window>;
+    const a = compileTree(view("a"));
+    const b = compileTree(view("b"));
+    expect(typeof b.nodes.get("img")?.image?.data).toBe(raw ? "object" : "string");
+    expect(diffTreeMutations(a, b)!.map(m => m.type === "patch" ? m.node.id : m.type)).toEqual(["img"]);
+    expect(diffTreeMutations(b, compileTree(view("b")))).toEqual([]);
+  });
+
+  test("the same bytes rendered again from a new array leave the node alone", () => {
+    const view = () => <Window title="i"><Image id="img" src={new Uint8Array([0x89, 0x50, 0x4e, 0x47, 4, 5])} width={10} height={10} /></Window>;
+    expect(diffTreeMutations(compileTree(view()), compileTree(view()))).toEqual([]);
+  });
+
+  test("pixels changed in place and rendered again under their cache key patch the node", () => {
+    const rgba = new Uint8Array([255, 0, 0, 255]);
+    const view = () => <Window title="i"><Image id="img" src={{ rgba, width: 1, height: 1, cacheKey: "live" }} width={10} height={10} /></Window>;
+    const red = compileTree(view());
+    expect(diffTreeMutations(red, compileTree(view()))).toEqual([]);
+    rgba.set([0, 255, 0, 255]);
+    const green = compileTree(view());
+    const patched = diffTreeMutations(red, green)!.map(m => m.type === "patch" ? asJson(m.node.image?.data) : m.type);
+    expect(patched).toEqual([Buffer.from([0, 255, 0, 255]).toString("base64")]);
+  });
 });

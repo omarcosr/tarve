@@ -11,7 +11,7 @@ import { remoteLibrary } from "./remote";
 const keepOpen: unknown[] = [];
 
 
-type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_event" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_wait_event_ready?(timeoutMs: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_media_session_control?(action: number, appId: Uint8Array, length: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number; tarve_send_sets?: SendSets };
+type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_events" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_bytes_put(bytes: Uint8Array, length: number): number; tarve_bytes_take(handle: number, out: Uint8Array, capacity: number): number; tarve_bytes_release(handle: number): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_wait_event_ready?(timeoutMs: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_media_session_control?(action: number, appId: Uint8Array, length: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number; tarve_send_sets?: SendSets };
 
 /**
  * Android's QuickJS host only (android/prelude.ts): sends a `NodeSetsCommand`'s lists, read off
@@ -115,7 +115,7 @@ export function openLibrary(path: string): NativeLibrary {
     tarve_start: { args: ["buffer", "u32"], returns: "i32" },
     tarve_send: { args: ["buffer", "u32"], returns: "i32" },
     tarve_event_pipe_name: { args: ["buffer", "u32"], returns: "i32" },
-    tarve_poll_event: { args: ["buffer", "u32"], returns: "i32" },
+    tarve_poll_events: { args: ["buffer", "u32"], returns: "i32" },
     tarve_open_external: { args: ["buffer", "u32"], returns: "i32" },
     tarve_last_error: { args: ["buffer", "u32"], returns: "i32" },
     tarve_join: { args: [], returns: "i32" },
@@ -125,6 +125,9 @@ export function openLibrary(path: string): NativeLibrary {
     tarve_media_sessions: { args: ["buffer", "u32"], returns: "i32" },
     tarve_media_session_control: { args: ["u32", "buffer", "u32"], returns: "i32" },
     tarve_fatal_dialog: { args: ["buffer", "u32", "buffer", "u32"], returns: "i32" },
+    tarve_bytes_put: { args: ["buffer", "u32"], returns: "u32" },
+    tarve_bytes_take: { args: ["u32", "buffer", "u32"], returns: "i32" },
+    tarve_bytes_release: { args: ["u32"], returns: "i32" },
   } as const;
   // Bun on Android: the activity process holds the library and answers over a socket.
   const remoteFd = process.platform === "android" ? Number(process.env.TARVE_ANDROID_BRIDGE_FD) : NaN;

@@ -4,6 +4,7 @@ import { isAbsolute, resolve, join } from "node:path";
 import type { AuthErrorCode, GeoErrorCode, GeoPosition, NativeCommand, NativeEvent, PermissionState, SpeechErrorCode } from "../protocol";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appConfigDirectory } from "../window-state";
+import { eventBytes, NativeBytes } from "../bridge/bytes";
 
 export type { AuthErrorCode, GeoErrorCode, GeoPosition, SpeechErrorCode } from "../protocol";
 
@@ -173,7 +174,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
 
   const sealedPath = (alias: string) => join(secureDirectory ?? join(appConfigDirectory(), "secure-store"), `${alias}.sealed`);
   async function store(action: "seal" | "open" | "delete", alias: string, data?: Uint8Array) {
-    const command = { type: "secureStore", requestId: crypto.randomUUID(), action, alias, ...data ? { data: Buffer.from(data).toString("base64") } : {} } as const;
+    const command = { type: "secureStore", requestId: crypto.randomUUID(), action, alias, ...data ? { data: new NativeBytes(data, undefined, true) } : {} } as const;
     return result<Extract<NativeEvent, { type: "secureStore" }>>(await request(command, 30_000), "secureStore");
   }
   const outcome = (event: { supported: boolean; error?: string }): SecureStoreResult => ({ supported: event.supported, ...event.error ? { error: event.error } : {} });
@@ -185,7 +186,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
       if (event.data === undefined || event.error) return outcome(event);
       const path = sealedPath(alias);
       mkdirSync(join(path, ".."), { recursive: true });
-      writeFileSync(`${path}.tmp`, Buffer.from(event.data, "base64"));
+      writeFileSync(`${path}.tmp`, eventBytes(event.data));
       renameSync(`${path}.tmp`, path);
       return outcome(event);
     },
@@ -194,7 +195,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
       const path = sealedPath(alias);
       if (!existsSync(path)) return { supported: true };
       const event = await store("open", alias, new Uint8Array(readFileSync(path)));
-      return { ...outcome(event), ...event.data !== undefined && !event.error ? { data: new Uint8Array(Buffer.from(event.data, "base64")) } : {} };
+      return { ...outcome(event), ...event.data !== undefined && !event.error ? { data: eventBytes(event.data) } : {} };
     },
     has(alias) {
       checkAlias(alias);

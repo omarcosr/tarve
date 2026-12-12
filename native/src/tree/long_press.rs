@@ -31,7 +31,7 @@ impl Tree {
         self.long_press.pending.is_some()
     }
     /// The press was held long enough: a `longPress` event, and its release will not click.
-    pub fn fire_long_press(&mut self) -> Vec<Value> {
+    pub fn fire_long_press(&mut self) -> Vec<Event> {
         let Some((id, _)) = self.long_press.pending.take() else {
             return vec![];
         };
@@ -39,7 +39,7 @@ impl Tree {
             return vec![];
         }
         self.long_press.pressed = Some(id.clone());
-        vec![json!({"type":"longPress", "id":id})]
+        vec![json!({"type":"longPress", "id":id}).into()]
     }
     /// A new press (`pressed` is set): it may become a long press.
     pub(super) fn long_press_down(&mut self) {
@@ -67,7 +67,7 @@ impl Tree {
     /// capture, or a move shows the button already up): nothing it armed stays armed. A drag
     /// past its threshold is cancelled; nothing clicks, `:active` ends, and a selection dragged
     /// so far stays as a release would leave it.
-    pub fn cancel_press(&mut self) -> Vec<Value> {
+    pub fn cancel_press(&mut self) -> Vec<Event> {
         let events = self.cancel_pointer_drag();
         self.long_press.pressed = None;
         self.scroll_drag = None;
@@ -90,14 +90,14 @@ impl Tree {
     }
     /// Abandons an in-flight pointer drag (Escape, focus loss, source removed).
     /// A drag that never crossed the threshold ends silently.
-    pub fn cancel_pointer_drag(&mut self) -> Vec<Value> {
+    pub fn cancel_pointer_drag(&mut self) -> Vec<Event> {
         self.long_press.pending = None;
         match self.pointer_drag.take() {
             Some(drag) if drag.active => {
                 self.pressed = None;
                 self.dirty.paint = true;
                 self.dirty.full_paint = true;
-                vec![json!({"type":"dragCancel", "id":drag.id})]
+                vec![json!({"type":"dragCancel", "id":drag.id}).into()]
             }
             _ => vec![],
         }

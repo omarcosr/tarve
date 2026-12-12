@@ -23,7 +23,7 @@ installIntl();
 
 // The FFI library the bridge opens (bridge/binding.ts), over the runtime's C ABI.
 const encoder = new globals.TextEncoder() as TextEncoder;
-let pendingEvent: Uint8Array | undefined;
+let pendingEvents: Uint8Array | undefined;
 // pointerFunction's entry points (plugins/pointer.ts) are plain C calls: the runtime's own exports,
 // bound once through the host's FFI.
 type OwnFfi = { tarve_ffi_check(frame: Uint8Array): number; tarve_ffi_call(frame: Uint8Array, ...buffers: ArrayBufferView[]): number };
@@ -46,16 +46,17 @@ const symbols = {
   tarve_send: (buffer: Uint8Array, length: number) => host.send(buffer.subarray(0, length)),
   tarve_send_sets: host.sendSets,
   tarve_event_pipe_name: (buffer: Uint8Array, capacity: number) => copyOut(encoder.encode(WAKE_PIPE), buffer, capacity),
-  tarve_poll_event(buffer: Uint8Array, capacity: number): number {
-    const event = pendingEvent ?? host.poll();
-    if (!event) return 0;
-    if (event.length > capacity) {
-      pendingEvent = event;
-      return -event.length;
+  // A batch the host took (tarve_poll_events) goes whole into the bridge's buffer, which grows for it.
+  tarve_poll_events(buffer: Uint8Array, capacity: number): number {
+    const events = pendingEvents ?? host.poll();
+    if (!events) return 0;
+    if (events.length > capacity) {
+      pendingEvents = events;
+      return -events.length;
     }
-    pendingEvent = undefined;
-    buffer.set(event);
-    return event.length;
+    pendingEvents = undefined;
+    buffer.set(events);
+    return events.length;
   },
   tarve_open_external: (buffer: Uint8Array, length: number) => host.openExternal(host.decode(buffer.subarray(0, length))),
   tarve_last_error(buffer: Uint8Array, capacity: number): number {
@@ -63,7 +64,6 @@ const symbols = {
     buffer.set(error);
     return error.length;
   },
-  tarve_join: () => 0,
   tarve_plugin_emit_address: () => BigInt(host.pluginEmitAddress()),
   tarve_allow_foreground: () => 0,
   tarve_ffi_check: (frame: Uint8Array) => own().tarve_ffi_check(frame),

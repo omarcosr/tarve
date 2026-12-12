@@ -5,7 +5,7 @@ impl Tree {
     /// A pinch step (`phase`: "start", "move", "end", "cancel"; `delta`: the scale change since
     /// the last step) as a `pinch` event for the node with `pinch` under the pointer, which
     /// keeps it for the whole gesture. `scale` is cumulative, 1 at the start.
-    pub fn pinch(&mut self, phase: &str, delta: f64) -> Vec<Value> {
+    pub fn pinch(&mut self, phase: &'static str, delta: f64) -> Vec<Event> {
         if phase == "start" || self.pinch_target.is_none() {
             let mut node = self.hit_root(false).and_then(|id| self.entries.key(&id));
             while let Some(id) = node {
@@ -31,12 +31,19 @@ impl Tree {
         }
         events
     }
-    fn pinch_event(&self, phase: &str) -> Vec<Value> {
+    fn pinch_event(&self, phase: &'static str) -> Vec<Event> {
         let Some((id, scale)) = &self.pinch_target else {
             return vec![];
         };
         vec![
-            json!({"type":"pinch", "id":id, "phase":phase, "scale":scale, "x":self.mouse.0, "y":self.mouse.1}),
+            Frequent::Pinch {
+                id: id.clone(),
+                phase,
+                scale: *scale,
+                x: self.mouse.0,
+                y: self.mouse.1,
+            }
+            .into(),
         ]
     }
 }

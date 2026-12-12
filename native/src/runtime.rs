@@ -1,5 +1,6 @@
 use crate::{
     bridge::Events,
+    event::{Event, Frequent, Keys, PointerExtra, json_event},
     protocol::{
         Command, Document, FileDialogOptions, Node, WindowPosition, WindowPositionPreset, error,
     },
@@ -842,10 +843,9 @@ pub(crate) struct WindowIcons {
 }
 
 /// Decodes the app icon (PNG, ICO, JPEG or WebP) into a title-bar and a taskbar size.
-pub(crate) fn window_icons(base64: &str) -> Result<WindowIcons, String> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64)
+pub(crate) fn window_icons(data: &crate::byte_handles::Payload) -> Result<WindowIcons, String> {
+    let bytes = data
+        .bytes()
         .map_err(|error| format!("invalid base64: {error}"))?;
     if bytes.len() > 16 * 1024 * 1024 {
         return Err("the icon file exceeds 16 MB".into());
@@ -928,11 +928,17 @@ pub(crate) struct EventSink {
 }
 
 impl EventSink {
-    pub(crate) fn push(&self, mut event: serde_json::Value) {
-        if let (Some(window), Some(object)) = (&self.window, event.as_object_mut()) {
-            object.insert("window".into(), serde_json::Value::from(window.as_ref()));
+    pub(crate) fn push(&self, event: impl Into<Event>) {
+        let mut event = event.into();
+        if let Some(window) = &self.window {
+            event.set_window(window);
         }
         self.events.push(event);
+    }
+
+    /// Bytes for an event: a handle the host takes, or base64 (`crate::byte_handles::event_value`).
+    pub(crate) fn bytes_value(&self, bytes: &[u8]) -> serde_json::Value {
+        crate::byte_handles::event_value(bytes, self.events.byte_handles())
     }
 }
 
@@ -1436,8 +1442,7 @@ pub fn run(
         .send(Ok(event_proxy.clone()))
         .map_err(|e| e.to_string())?;
     for font in std::mem::take(&mut document.fonts) {
-        use base64::Engine as _;
-        match base64::engine::general_purpose::STANDARD.decode(font) {
+        match font.bytes() {
             Ok(bytes) => crate::text::app_fonts::register(bytes),
             Err(error) => events.push(crate::protocol::error(format!(
                 "font: invalid base64: {error}"
@@ -2000,7 +2005,7 @@ impl App {
             None => {}
         }
     }
-    fn emit(&self, events: Vec<serde_json::Value>) {
+    fn emit(&self, events: impl IntoIterator<Item = impl Into<Event>>) {
         for event in events {
             self.events.push(event);
         }
@@ -2120,7 +2125,7 @@ impl App {
         let mut events = self.tree_pointer_move(position.x / scale, position.y / scale);
         let dragged = events
             .iter()
-            .any(|event| matches!(event["type"].as_str(), Some("valueChange" | "scroll")));
+            .any(|event| matches!(event.kind(), "valueChange" | "scroll"));
         // A dragged scrollbar thumb or slider moves on every frame: updating the accessibility
         // tree (a layout pass and the whole tree for assistive technology) on each one made the
         // drag stutter. Like app updates, it reaches assistive technology at most every
@@ -3403,7 +3408,7 @@ impl App {
             _ => None,
         }
     }
-    fn sync_pointer_from_os(&mut self) -> Vec<serde_json::Value> {
+    fn sync_pointer_from_os(&mut self) -> Vec<Event> {
         if self.touch_dispatch {
             return vec![];
         }
@@ -3467,15 +3472,11 @@ impl App {
             }
         }
     }
-    fn handle_window_actions(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        events: &[serde_json::Value],
-    ) {
+    fn handle_window_actions(&mut self, event_loop: &ActiveEventLoop, events: &[Event]) {
         let Some(window) = self.window.clone() else {
             return;
         };
-        for event in events {
+        for event in events.iter().filter_map(Event::json) {
             if event["type"] != "click" {
                 continue;
             }
@@ -3557,7 +3558,7 @@ impl ApplicationHandler<Command> for App {
             keep_at_bottom(level == crate::protocol::WindowLevel::AlwaysOnBottom);
         }
         crate::stats::trace("resumed");
-        let icon = self.document.window_icon.as_deref().map(window_icons);
+        let icon = self.document.window_icon.as_ref().map(window_icons);
         if let Some(Err(message)) = &icon {
             self.events.push(error(format!("window icon: {message}")));
         }
@@ -4445,9 +4446,10 @@ impl ApplicationHandler<Command> for App {
             Command::Speech(request) => self.speech(request),
             Command::Authenticate(request) => self.authenticate(request),
             Command::KeepAlive(request) => self.events.push(crate::device::keep_alive(&request)),
-            Command::SecureStore(request) => {
-                self.events.push(crate::device::secure_store(&request))
-            }
+            Command::SecureStore(request) => self.events.push(crate::device::secure_store(
+                &request,
+                self.events.events.byte_handles(),
+            )),
             Command::Clipboard(request) => self.events.push(clipboard::request(&request)),
             Command::FileDialog(crate::protocol::requests::FileDialog {
                 mode,
@@ -4465,7 +4467,8 @@ impl ApplicationHandler<Command> for App {
             } if self.document.window.debug => {
                 // A scripted press is a real one: DOM pointerdown/pointerup reach the app too.
                 if self.document.pointer_events && matches!(action.as_str(), "down" | "up") {
-                    let event = self.dom_pointer_event(&action, json!({ "button": 0 }));
+                    let phase = if action == "down" { "down" } else { "up" };
+                    let event = self.dom_pointer_event(phase, PointerExtra::Button(0));
                     self.events.push(event);
                 }
                 let events = match action.as_str() {
@@ -4659,9 +4662,9 @@ impl ApplicationHandler<Command> for App {
                 ..
             } | WindowEvent::KeyboardInput { .. }
         );
-        let mut events = vec![];
+        let mut events: Vec<Event> = vec![];
         // DOM-style input events go first; the match below may replace `events`.
-        let mut dom_events = vec![];
+        let mut dom_events: Vec<Event> = vec![];
         let mut accessibility_changed = false;
         // Apps that listen to every key (a DOM `keydown`) get both phases first,
         // whatever is focused; Tarve's own key handling still follows.
@@ -4670,11 +4673,9 @@ impl ApplicationHandler<Command> for App {
                 event: key_event, ..
             } = &event
         {
-            dom_events.push(dom_keyboard_event(
-                key_event,
-                self.modifiers,
-                self.tree.focused.as_deref(),
-            ));
+            dom_events.push(
+                dom_keyboard_event(key_event, self.modifiers, self.tree.focused.as_deref()).into(),
+            );
         }
         if self.document.pointer_events
             && let WindowEvent::MouseInput { state, button, .. } = &event
@@ -4692,7 +4693,7 @@ impl ApplicationHandler<Command> for App {
             } else {
                 "up"
             };
-            dom_events.push(self.dom_pointer_event(phase, json!({ "button": button })));
+            dom_events.push(self.dom_pointer_event(phase, PointerExtra::Button(button)));
         }
         // A press whose release went to another window ends before this event.
         self.end_press_if_capture_lost();
@@ -4909,9 +4910,13 @@ impl ApplicationHandler<Command> for App {
                     dy = 0.0;
                 }
                 if self.document.pointer_events {
-                    dom_events.push(
-                        self.dom_pointer_event("wheel", json!({ "deltaX": dx, "deltaY": dy })),
-                    );
+                    dom_events.push(self.dom_pointer_event(
+                        "wheel",
+                        PointerExtra::Wheel {
+                            delta_x: dx,
+                            delta_y: dy,
+                        },
+                    ));
                 }
                 events = if notch {
                     // Applied once before the next frame or other input (`flush_wheel`).
@@ -4951,7 +4956,7 @@ impl ApplicationHandler<Command> for App {
                     && !(editing && editing_shortcut(&event.logical_key, self.modifiers))
                     && let Some(shortcut) = shortcut_name(&event.logical_key, self.modifiers)
                 {
-                    events.push(json!({"type":"shortcut", "shortcut":shortcut}));
+                    events.push(json_event!({"type":"shortcut", "shortcut":shortcut}));
                 }
                 let key = match &event.logical_key {
                     Key::Named(NamedKey::Tab) => Some(if self.modifiers.shift_key() {
@@ -5079,13 +5084,18 @@ impl ApplicationHandler<Command> for App {
                 }
             }
             WindowEvent::Focused(true) => {
-                events.push(json!({"type":"windowFocus", "focused":true}));
+                events.push(json_event!({"type":"windowFocus", "focused":true}));
                 // The work area may have changed meanwhile (the taskbar moved or resized).
                 self.sync_overlay_area();
             }
             WindowEvent::Focused(false) => {
-                events.push(activation::blur_event(self.focus_handoff.take()));
-                events.extend(self.tree.outside_dismissal_on_deactivate());
+                events.push(activation::blur_event(self.focus_handoff.take()).into());
+                events.extend(
+                    self.tree
+                        .outside_dismissal_on_deactivate()
+                        .into_iter()
+                        .map(Event::from),
+                );
                 self.ime_enabled = false;
                 // The field blurs below: a `whileEditing` window is non-activating again.
                 if self.ime_target.is_some()
@@ -5096,7 +5106,7 @@ impl ApplicationHandler<Command> for App {
                 self.ime_target = None;
                 events.extend(self.tree.cancel_pointer_drag());
                 if let Some(blurred) = self.tree.blur() {
-                    events.push(json!({"type":"blur", "id":blurred}));
+                    events.push(json_event!({"type":"blur", "id":blurred}));
                 }
                 accessibility_changed = true;
             }
@@ -5116,7 +5126,7 @@ impl ApplicationHandler<Command> for App {
             self.input_latency.arrived(arrived);
             // The app answers after the last of them, with an update or an empty patch when
             // nothing changes, so the hold ends then instead of at its deadline.
-            if let Some(serde_json::Value::Object(last)) = events.last_mut() {
+            if let Some(last) = events.last_mut().and_then(Event::as_object_mut) {
                 last.insert("held".into(), serde_json::Value::Bool(true));
                 // When the input came, on the wall clock JS reads too (`Date.now`): JS waits for
                 // a handler's promise only within the hold's first part, counted from then.

@@ -1575,7 +1575,7 @@ pub(crate) mod app_fonts {
 
     static FONTS: Mutex<Vec<Blob<u8>>> = Mutex::new(Vec::new());
 
-    pub(crate) fn register(bytes: Vec<u8>) {
+    pub(crate) fn register(bytes: impl AsRef<[u8]> + Send + Sync + 'static) {
         FONTS.lock().unwrap().push(Blob::new(Arc::new(bytes)));
     }
 

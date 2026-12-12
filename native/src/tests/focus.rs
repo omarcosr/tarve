@@ -12,7 +12,7 @@ fn plain_button(id: &str, children: Vec<Node>) -> Node {
     button
 }
 
-fn press(tree: &mut Tree, id: &str) -> Vec<serde_json::Value> {
+fn press(tree: &mut Tree, id: &str) -> Vec<Event> {
     tree.compute(400.0, 400.0).unwrap();
     let rect = tree.entries[id].rect;
     tree.pointer_move(rect.x0 + 2.0, rect.y0 + 2.0);
@@ -56,8 +56,8 @@ fn focus_reports_a_focus_event_once_per_change() {
 fn pressing_a_non_focusable_pressable_blurs_the_field_and_still_clicks() {
     let mut tree = focused_tree(vec![field(), plain_button("plain", vec![])]);
     let events = press(&mut tree, "plain");
-    assert!(events.contains(&json!({"type":"blur", "id":"field"})));
-    assert!(events.contains(&json!({"type":"click", "id":"plain"})));
+    assert!(events.contains(&json_event!({"type":"blur", "id":"field"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"plain"})));
     assert_eq!(tree.focused, None);
     assert!(tree.type_text("x").is_empty());
 }
@@ -75,7 +75,7 @@ fn keep_focus_and_drag_regions_leave_focus_where_it_is() {
     bar.drag_region = true;
     let mut tree = focused_tree(vec![field(), toolbar, bar]);
     let events = press(&mut tree, "bold");
-    assert!(events.contains(&json!({"type":"click", "id":"bold"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"bold"})));
     assert_eq!(tree.focused.as_deref(), Some("field"));
     press(&mut tree, "minimize");
     assert_eq!(tree.focused.as_deref(), Some("field"));
@@ -103,7 +103,7 @@ fn a_press_inside_a_focusable_control_focuses_that_ancestor() {
     tree.focus("trigger");
     tree.take_interaction_events();
     let events = press(&mut tree, "option");
-    assert!(events.contains(&json!({"type":"click", "id":"option"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"option"})));
     assert!(!events.iter().any(|event| event["type"] == "blur"));
     assert_eq!(tree.focused.as_deref(), Some("trigger"));
 }
@@ -122,9 +122,9 @@ fn a_focus_target_takes_focus_from_a_press_and_tab_without_clicking() {
     let pane = plain_button("pane", vec![surface]);
     let mut tree = focused_tree(vec![field(), pane]);
     let events = press(&mut tree, "terminal");
-    assert!(events.contains(&json!({"type":"blur", "id":"field"})));
-    assert!(events.contains(&json!({"type":"focus", "id":"terminal"})));
-    assert!(events.contains(&json!({"type":"click", "id":"pane"})));
+    assert!(events.contains(&json_event!({"type":"blur", "id":"field"})));
+    assert!(events.contains(&json_event!({"type":"focus", "id":"terminal"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"pane"})));
     assert_eq!(tree.focused.as_deref(), Some("terminal"));
     assert!(tree.key("Enter").is_empty(), "Enter is no click");
     assert!(tree.key("Space").is_empty(), "Space is no click");
@@ -163,8 +163,8 @@ fn a_focusable_surface_inside_a_focusable_pressable_takes_focus_and_the_pressabl
     );
     let mut tree = focused_tree(vec![field(), pane]);
     let events = press(&mut tree, "terminal");
-    assert!(events.contains(&json!({"type":"blur", "id":"field"})));
-    assert!(events.contains(&json!({"type":"click", "id":"pane"})));
+    assert!(events.contains(&json_event!({"type":"blur", "id":"field"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"pane"})));
     assert_eq!(tree.focused.as_deref(), Some("terminal"));
 }
 
@@ -179,7 +179,7 @@ fn keep_focus_on_a_focusable_control_leaves_focus_where_it_is() {
     bold.keep_focus = true;
     let mut tree = focused_tree(vec![field(), bold]);
     let events = press(&mut tree, "bold");
-    assert!(events.contains(&json!({"type":"click", "id":"bold"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"bold"})));
     assert_eq!(tree.focused.as_deref(), Some("field"));
 }
 
@@ -198,7 +198,7 @@ fn a_decoration_painted_over_the_pressed_node_does_not_skip_its_keep_focus() {
     tree.compute(400.0, 400.0).unwrap();
     assert_eq!(tree.entries["shine"].rect, tree.entries["bold"].rect);
     let events = press(&mut tree, "bold");
-    assert!(events.contains(&json!({"type":"click", "id":"bold"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"bold"})));
     assert_eq!(tree.focused.as_deref(), Some("field"));
 }
 
@@ -230,14 +230,14 @@ fn a_focusable_surface_over_a_sibling_pressable_takes_focus_and_the_pressable_cl
         let mut tree = focused_tree(vec![field(), row]);
         let events = press(&mut tree, "terminal");
         assert!(
-            events.contains(&json!({"type":"click", "id":"select"})),
+            events.contains(&json_event!({"type":"click", "id":"select"})),
             "{focusable}"
         );
         assert_eq!(tree.focused.as_deref(), Some("terminal"), "{focusable}");
     }
 }
 
-fn press_at(tree: &mut Tree, x: f64, y: f64) -> Vec<serde_json::Value> {
+fn press_at(tree: &mut Tree, x: f64, y: f64) -> Vec<Event> {
     tree.pointer_move(x, y);
     let mut events = tree.pointer_down();
     events.extend(tree.pointer_up());
@@ -282,7 +282,7 @@ fn a_badge_overflowing_its_control_onto_a_neighbour_leaves_focus_to_the_pressed_
         Some("badge"),
         "the badge is the deepest node at the pointer"
     );
-    assert!(events.contains(&json!({"type":"click", "id":"b"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"b"})));
     assert_eq!(tree.focused.as_deref(), Some("b"));
 }
 
@@ -318,7 +318,7 @@ fn a_portal_pass_through_area_does_not_hand_focus_to_its_logical_ancestors() {
         vec!["tip-lane".to_string()],
         "the lane is the deepest node at the pointer"
     );
-    assert!(events.contains(&json!({"type":"click", "id":"below"})));
+    assert!(events.contains(&json_event!({"type":"click", "id":"below"})));
     assert_eq!(tree.focused.as_deref(), Some("below"));
 }
 

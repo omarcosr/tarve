@@ -2,6 +2,17 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte` and `@tarve/mcp` are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## Unreleased
+
+### Changed (breaking)
+
+- Native ABI 13 (protocol 66, unchanged). `tarve_poll_events` takes every queued event that fits in one call, each after its length and a flag that marks the one that emptied the queue, padded to 8 bytes; `tarve_poll_event` stays. A start document with `binaryEvents: true` gets the frequent events (`pointerMove`, `dragMove`, `pointer`, `pinch`, `scroll`, `size`) as fixed-layout binary records whose strings are named by slots of a table the earlier records filled (`native/src/event.rs`, read by `packages/core/src/bridge/events.ts`); other events stay JSON. `tarve_bytes_put` / `tarve_bytes_take` / `tarve_bytes_release` move large payloads as raw bytes by handle instead of base64: image `data`, app fonts, the window icon, the tray icon (`iconData`) and `secureStore` `data` going in, and, with `byteHandles: true`, a pasted image's `rgba` and `secureStore` `data` coming out as `{ handle, length }`. In the protocol types, `NativeImageSource.data`, `SceneDocument.fonts`/`windowIcon`, `NativeTrayOptions.iconData` and `secureStore` `data` accept a payload object besides base64, and the `paste` and `secureStore` events carry `string | Uint8Array`; what apps receive (`onPaste`'s `rgba`, `secureStore`'s `data`) is unchanged. `TARVE_WIRE=json` keeps JSON events and base64. Go keeps JSON events and sends its window and tray icons by byte handle; `NativeABIVersion` 13.
+
+### Changed
+
+- Events reach the app with less work: on Windows (`bun run bench:seam`, best of runs) a `pointerMove` costs 12 ns in Bun, 15 ns in Node.js and 931 ns in txiki.js (before: 168, 197 and 2,350 ns), a `pointer` 21, 27 and 1,341 ns (before: 264, 408 and 4,397 ns); native builds each such event in 26–38 ns instead of 170–500 ns.
+- A 32 MB pasted image reaches `onPaste` in 5–7 ms on every runtime (before: 24 ms in Bun, 45 ms in Node.js and 1,060 ms in txiki.js, most of it decoding base64), and sending a 32 MB image takes 15–26 ms in Bun and Node.js and 92–99 ms in txiki.js (before: 30–34 and 346 ms); the same image source sent again, as a remount does, costs no copy.
+
 ## 0.15.2 — 2026-12-11
 
 ### Fixed

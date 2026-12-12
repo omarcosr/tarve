@@ -53,7 +53,7 @@ fn write_text(text: &str) -> Result<(), String> {
 }
 
 impl App {
-    pub(super) fn clipboard_shortcut(&mut self, key: &Key) -> Vec<serde_json::Value> {
+    pub(super) fn clipboard_shortcut(&mut self, key: &Key) -> Vec<Event> {
         if !self.modifiers.control_key() {
             return vec![];
         }
@@ -91,7 +91,11 @@ impl App {
                 {
                     return self.tree.type_text(&text);
                 }
-                return self.rich_paste(&mut clipboard);
+                return self
+                    .rich_paste(&mut clipboard)
+                    .into_iter()
+                    .map(Event::from)
+                    .collect();
             }
             let Some(text) = self.tree.selected_text() else {
                 return vec![];
@@ -130,8 +134,7 @@ impl App {
                 .and_then(|pixels| pixels.checked_mul(4))
                 .is_some_and(|bytes| bytes == image.bytes.len() && bytes <= MAX_PASTE_IMAGE_BYTES)
         {
-            use base64::Engine as _;
-            let rgba = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+            let rgba = self.events.bytes_value(&image.bytes);
             return vec![json!({
                 "type":"paste",
                 "id":id,

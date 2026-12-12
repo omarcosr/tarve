@@ -3,7 +3,9 @@ import { openLibrary, setStartedLibrary } from "./binding";
 import { nativePath } from "#tarve/runtime";
 import { createConnection, type Socket } from "node:net";
 import { WireWriter, encodeCommand, encodeDocument } from "./wire";
+import { NativeEventReader } from "./events";
 import { NodeSetsCommand } from "../app/node-sets";
+import { setRawBytePayloads, type ByteHandles } from "./bytes";
 
 export interface NativeBridge {
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void;
@@ -58,33 +60,6 @@ export function openExternal(target: string): void {
   }
 }
 
-export interface PolledNativeEvent {
-  buffer: Uint8Array<ArrayBufferLike>;
-  event?: NativeEvent;
-}
-
-export function pollNativeEvent(
-  initialBuffer: Uint8Array<ArrayBufferLike>,
-  poll: (buffer: Uint8Array<ArrayBufferLike>, capacity: number) => number,
-  error: () => Error,
-  decoder = new TextDecoder(),
-): PolledNativeEvent {
-  let buffer = initialBuffer;
-  for (;;) {
-    const length = poll(buffer, buffer.length);
-    if (length < -1) {
-      buffer = new Uint8Array(-length);
-      continue;
-    }
-    if (length === 0) return { buffer };
-    if (length < 0) throw error();
-    return {
-      buffer,
-      event: JSON.parse(decoder.decode(buffer.subarray(0, length))) as NativeEvent,
-    };
-  }
-}
-
 /**
  * A document's JSON with each node style written once, in a `styles` table before the
  * root, and nodes naming theirs by index: equal styles are one object (the reconciler shares
@@ -112,19 +87,25 @@ export function jsonWireRequested(): boolean {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.TARVE_WIRE === "json";
 }
 
+/**
+ * Hands `onEvent` what native queued, until a batch emptied the queue (native wakes the bridge
+ * for what it queues after) or a poll finds none: the buffer, grown when an event needed it.
+ */
 export function drainNativeEvents(
   initialBuffer: Uint8Array<ArrayBufferLike>,
   poll: (buffer: Uint8Array<ArrayBufferLike>, capacity: number) => number,
   error: () => Error,
   onEvent: (event: NativeEvent) => void,
-  decoder = new TextDecoder(),
+  reader: NativeEventReader,
+  bytes?: ByteHandles,
 ): Uint8Array<ArrayBufferLike> {
   let buffer = initialBuffer;
   for (;;) {
-    const result = pollNativeEvent(buffer, poll, error, decoder);
+    const result = reader.poll(buffer, poll, error, bytes);
     buffer = result.buffer;
     if (!result.event) return buffer;
     onEvent(result.event);
+    if (reader.drained) return buffer;
   }
 }
 
@@ -145,6 +126,7 @@ export class BunFfiBridge implements NativeBridge {
   private eventSocket?: Socket;
   private eventBuffer: Uint8Array<ArrayBufferLike> = new Uint8Array(64 * 1024);
   private readonly decoder = new TextDecoder();
+  private readonly events = new NativeEventReader();
   private readonly encoder = new TextEncoder();
   private sendBuffer = new Uint8Array(4096);
   private wire?: WireWriter;
@@ -158,19 +140,51 @@ export class BunFfiBridge implements NativeBridge {
   private backlogScheduled = false;
   /** The library `prewarm` loaded, with its path; `start` takes it. */
   private prewarmed?: { library: ReturnType<typeof openLibrary>; path: string };
+  /** Byte payloads go to native raw, by handle (not with `TARVE_WIRE=json`: base64 there). */
+  private byteHandles?: ByteHandles;
+  /** tarve_join dropped every byte handle: none is released after it. */
+  private joined = false;
 
-  constructor(private readonly options: BunFfiBridgeOptions = {}) {}
+  constructor(private readonly options: BunFfiBridgeOptions = {}) {
+    // Before the app compiles its first view: its image sources are serialized for this bridge.
+    setRawBytePayloads(!this.json);
+  }
 
   private error(): Error {
     return nativeLibraryError(this.library!);
   }
 
+  private libraryByteHandles(library: ReturnType<typeof openLibrary>): ByteHandles {
+    const symbols = library.symbols;
+    return {
+      put: bytes => {
+        const handle = symbols.tarve_bytes_put(bytes, bytes.byteLength) >>> 0;
+        if (handle === 0) throw this.error();
+        return handle;
+      },
+      take: (handle, length) => {
+        // An FFI may pass an empty buffer as no buffer: nothing to copy, the handle just goes.
+        if (length === 0) {
+          symbols.tarve_bytes_release(handle);
+          return new Uint8Array(0);
+        }
+        const bytes = new Uint8Array(length);
+        const taken = symbols.tarve_bytes_take(handle, bytes, length);
+        if (taken === length) return bytes;
+        throw taken === -1 ? this.error() : new Error(`Native byte handle ${handle} holds ${-taken} bytes, not ${length}`);
+      },
+      release: handle => {
+        if (!this.joined) symbols.tarve_bytes_release(handle);
+      },
+    };
+  }
+
   private pollOne(): NativeEvent | undefined {
-    const result = pollNativeEvent(
+    const result = this.events.poll(
       this.eventBuffer,
-      (buffer, capacity) => this.library!.symbols.tarve_poll_event(buffer, capacity),
+      (buffer, capacity) => this.library!.symbols.tarve_poll_events(buffer, capacity),
       () => this.error(),
-      this.decoder,
+      this.byteHandles,
     );
     this.eventBuffer = result.buffer;
     return result.event;
@@ -190,6 +204,8 @@ export class BunFfiBridge implements NativeBridge {
       }
       onEvent(event);
       if (appClosed) return;
+      // The last event read emptied native's queue: native wakes the bridge for what comes next.
+      if (!this.backlog.length && this.events.drained) return;
     }
   }
 
@@ -338,9 +354,23 @@ export class BunFfiBridge implements NativeBridge {
     this.prewarmed = undefined;
     setStartedLibrary(path);
     assertNativeAbiVersion(this.library.symbols.tarve_abi_version());
-    const payload = this.json ? new TextEncoder().encode(documentJson(document)) : encodeDocument(document, (this.wire ??= new WireWriter())).frame();
-    if (this.library.symbols.tarve_start(payload, payload.length) !== 0) {
-      throw this.error();
+    // Frequent events come as binary records, which pollOne reads (bridge/events.ts).
+    const started: SceneDocument = { ...document, binaryEvents: true };
+    let payload: Uint8Array;
+    if (this.json) {
+      payload = new TextEncoder().encode(documentJson(started));
+    } else {
+      this.byteHandles = this.libraryByteHandles(this.library);
+      const wire = (this.wire ??= new WireWriter());
+      wire.byteHandles = this.byteHandles;
+      payload = encodeDocument({ ...started, byteHandles: true }, wire).frame();
+    }
+    try {
+      if (this.library.symbols.tarve_start(payload, payload.length) !== 0) {
+        throw this.error();
+      }
+    } finally {
+      this.wire?.releaseSent();
     }
     this.wire?.release();
     try {
@@ -368,12 +398,17 @@ export class BunFfiBridge implements NativeBridge {
         if (code < 0) throw this.error();
       }
       // One frame buffer reused for every command (native copies what it needs during the call).
-      const out = encodeCommand(command, (this.wire ??= new WireWriter()));
-      if (this.library.symbols.tarve_send(out.bytes, out.length) !== 0) {
-        out.forgetHandles();
-        throw this.error();
+      const wire = (this.wire ??= new WireWriter());
+      try {
+        const out = encodeCommand(command, wire);
+        if (this.library.symbols.tarve_send(out.bytes, out.length) !== 0) {
+          out.forgetHandles();
+          throw this.error();
+        }
+        out.release();
+      } finally {
+        wire.releaseSent();
       }
-      out.release();
       return;
     }
     const json = JSON.stringify(command);
@@ -393,5 +428,6 @@ export class BunFfiBridge implements NativeBridge {
     this.closeEventSocket();
     const result = this.library.symbols.tarve_join();
     if (result !== 0) throw this.error();
+    this.joined = true;
   }
 }

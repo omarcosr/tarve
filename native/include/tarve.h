@@ -17,13 +17,26 @@ int32_t tarve_send(const uint8_t *json, uint32_t length);
    Positive = bytes copied; < -1 = required capacity; -1 = error. */
 int32_t tarve_event_pipe_name(uint8_t *buffer, uint32_t capacity);
 /* Legacy blocking wait. Positive = bytes copied; < -1 = required capacity (event retained).
-   -1 = error. The current Bun bridge uses the named pipe above plus non-blocking dequeue below. */
+   -1 = error. The JS bridge uses the named pipe above plus tarve_poll_events below. */
 int32_t tarve_wait_event(uint8_t *buffer, uint32_t capacity);
 /* Non-blocking dequeue. Positive = bytes copied; < -1 = required capacity; 0 = empty. */
 int32_t tarve_poll_event(uint8_t *buffer, uint32_t capacity);
+/* Non-blocking dequeue of every queued event that fits, in order: each as its length (u32 LE),
+   a u32 LE that is 1 on the last when the batch emptied the queue, the event, then zeros to a
+   multiple of 8. Positive = bytes written; < -1 = what the first event needs; 0 = empty. */
+int32_t tarve_poll_events(uint8_t *buffer, uint32_t capacity);
 int32_t tarve_last_error(uint8_t *buffer, uint32_t capacity);
-/* Call after receiving closed. Joins the native window thread. */
+/* Call after receiving closed. Joins the native window thread and drops every byte handle. */
 int32_t tarve_join(void);
+/* Byte handles: payloads as raw bytes instead of base64 (an image's "data", an app font, the
+   window icon, the tray's "iconData", secureStore "data"). tarve_bytes_put copies up to 128 MiB and returns a handle a
+   document or command names where it would put base64 (0 = error); tarve_bytes_release drops it
+   (1, or 0 when none is held). A document with "byteHandles": true gets the bytes of events as
+   {"handle","length"}: tarve_bytes_take copies them out and releases the handle. Positive =
+   bytes copied; < -1 = required capacity (handle kept); -1 = error. */
+uint32_t tarve_bytes_put(const uint8_t *bytes, uint32_t length);
+int32_t tarve_bytes_take(uint32_t handle, uint8_t *buffer, uint32_t capacity);
+int32_t tarve_bytes_release(uint32_t handle);
 /* Blocking error dialog with one OK button, for an app that ended with an error and has no
    console (UTF-8 title and message, explicit lengths). Needs no running app.
    0 = dismissed; 1 = no dialog on this platform or none could be shown; -1 = error. */

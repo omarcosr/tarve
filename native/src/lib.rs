@@ -28,6 +28,7 @@ mod touch;
 // The Android plugin FFI's call path (same ABIs on Linux), tested where `cargo test` runs.
 #[cfg(not(target_arch = "wasm32"))]
 mod bridge;
+mod byte_handles;
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod cpu_display;
@@ -48,6 +49,7 @@ use tarve_downmix as downmix;
 #[cfg(target_os = "windows")]
 mod dwm;
 mod environment;
+mod event;
 #[cfg(target_os = "windows")]
 mod exe_icon;
 #[cfg(not(target_arch = "wasm32"))]

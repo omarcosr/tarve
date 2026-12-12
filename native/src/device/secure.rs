@@ -10,9 +10,8 @@
 //! `keepAlive` starts, updates or ends Android's `dev.tarve.TarveKeepAlive` foreground service.
 //! Desktops never suspend a running app: there it answers `supported: false` and nothing is
 //! needed.
+use crate::byte_handles::Bytes;
 use crate::protocol::requests::{KeepAlive, SecureStore};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 /// A `keepAlive` answer.
@@ -54,11 +53,12 @@ pub(crate) fn valid_alias(alias: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Answers a `secureStore` request: `data` (base64) for `seal` and `open`, none for `delete`.
-pub(crate) fn secure_store(request: &SecureStore) -> Value {
+/// Answers a `secureStore` request: `data` for `seal` and `open` (a byte handle where the host
+/// takes them, `handles`, else base64), none for `delete`.
+pub(crate) fn secure_store(request: &SecureStore, handles: bool) -> Value {
     let mut event = json!({"type":"secureStore", "requestId":request.request_id, "supported":true});
     match run(request) {
-        Ok(Some(bytes)) => event["data"] = json!(STANDARD.encode(bytes)),
+        Ok(Some(bytes)) => event["data"] = crate::byte_handles::event_value(&bytes, handles),
         Ok(None) => {}
         Err(Failure::Unsupported) => {
             event["supported"] = json!(false);
@@ -76,10 +76,13 @@ fn run(request: &SecureStore) -> Result<Option<Vec<u8>>, Failure> {
         ));
     }
     let data = match request.action.as_str() {
-        "seal" | "open" => STANDARD
-            .decode(request.data.as_deref().unwrap_or(""))
-            .map_err(|error| Failure::Failed(format!("secureStore data is not base64: {error}")))?,
-        "delete" => Vec::new(),
+        "seal" | "open" => match &request.data {
+            Some(data) => data.bytes().map_err(|error| {
+                Failure::Failed(format!("secureStore data is not base64: {error}"))
+            })?,
+            None => Bytes::Decoded(Vec::new()),
+        },
+        "delete" => Bytes::Decoded(Vec::new()),
         other => {
             return Err(Failure::Failed(format!(
                 "unknown secureStore action {other}"
@@ -245,14 +248,17 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::byte_handles::Payload;
     use crate::protocol::Command;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
 
     fn request(action: &str, alias: &str, data: Option<&[u8]>) -> SecureStore {
         SecureStore {
             request_id: "r".into(),
             action: action.into(),
             alias: alias.into(),
-            data: data.map(|data| STANDARD.encode(data)),
+            data: data.map(|data| Payload::Base64(STANDARD.encode(data))),
         }
     }
 
@@ -270,7 +276,16 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(store, Command::SecureStore(SecureStore { ref action, ref data, .. }) if action == "seal" && data.as_deref() == Some("AQI="))
+            matches!(store, Command::SecureStore(SecureStore { ref action, data: Some(ref data), .. }) if action == "seal" && *data.bytes().unwrap() == [1, 2])
+        );
+        let handle = crate::byte_handles::put(std::sync::Arc::from(&[1u8, 2][..]));
+        let store: Command = serde_json::from_value(
+            json!({"type":"secureStore", "requestId":"r", "action":"seal", "alias":"a", "data":handle}),
+        )
+        .unwrap();
+        crate::byte_handles::release(handle);
+        assert!(
+            matches!(store, Command::SecureStore(SecureStore { data: Some(Payload::Shared(ref data)), .. }) if **data == [1, 2])
         );
     }
 
@@ -282,10 +297,10 @@ mod tests {
         for alias in ["", "../x", "a/b", "a b", "ç", &"x".repeat(65)] {
             assert!(!valid_alias(alias), "{alias}");
         }
-        let event = secure_store(&request("seal", "../x", Some(b"s")));
+        let event = secure_store(&request("seal", "../x", Some(b"s")), false);
         assert_eq!(event["supported"], json!(true));
         assert!(event["error"].as_str().unwrap().contains("alias"));
-        let event = secure_store(&request("burn", "a", None));
+        let event = secure_store(&request("burn", "a", None), false);
         assert_eq!(event["error"], json!("unknown secureStore action burn"));
     }
 
@@ -324,7 +339,38 @@ mod tests {
             b"secret"
         );
         assert!(dpapi::call("other", &sealed, false).is_err());
-        let event = secure_store(&request("open", "termio.test", Some(&sealed)));
+        let event = secure_store(&request("open", "termio.test", Some(&sealed)), false);
         assert_eq!(event["data"], json!(STANDARD.encode(b"secret")));
+    }
+
+    /// A host that takes byte handles: what it seals goes in by handle, and what comes back is a
+    /// handle it takes, the same bytes as through base64.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn secure_store_bytes_go_both_ways_by_handle() {
+        use crate::byte_handles::{put, take};
+        let secret: Vec<u8> = (0..=255u8).cycle().take(4099).collect();
+        let by_handle = |action: &str, bytes: &[u8]| {
+            let handle = put(std::sync::Arc::from(bytes));
+            let request = SecureStore {
+                request_id: "r".into(),
+                action: action.into(),
+                alias: "termio.test".into(),
+                data: Some(Payload::Shared(crate::byte_handles::get(handle).unwrap())),
+            };
+            crate::byte_handles::release(handle);
+            let event = secure_store(&request, true);
+            let length = event["data"]["length"].as_u64().unwrap() as usize;
+            let handle = u32::try_from(event["data"]["handle"].as_u64().unwrap()).unwrap();
+            let bytes = take(handle, length).unwrap().to_vec();
+            assert_eq!(
+                take(handle, length),
+                Err(None),
+                "taking released the handle"
+            );
+            bytes
+        };
+        let sealed = by_handle("seal", &secret);
+        assert_eq!(by_handle("open", &sealed), secret);
     }
 }

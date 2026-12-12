@@ -1,5 +1,6 @@
 use crate::{
     bridge,
+    event::{Event, json_event},
     protocol::{self, Node, TreeMutation},
     renderer::{GraphicsFaultKind, SurfaceIssue, SurfaceRecoveryAction, surface_recovery_action},
     runtime::{
@@ -27,6 +28,7 @@ mod pointer_and_icons;
 mod popups;
 mod retained_scene;
 mod rich_async;
+mod seam_bench;
 mod slider;
 mod style_inheritance;
 mod text_align;
@@ -1016,7 +1018,7 @@ fn pointer_move_reaches_every_reporting_ancestor_and_leave_waits_for_its_box() {
     outer.report_pointer = true;
     let mut tree = Tree::new(root(vec![outer]));
     tree.compute(300.0, 300.0).unwrap();
-    let of = |events: &[serde_json::Value], kind: &str| -> Vec<String> {
+    let of = |events: &[Event], kind: &str| -> Vec<String> {
         events
             .iter()
             .filter(|event| event["type"] == kind)
@@ -3233,7 +3235,7 @@ fn virtual_list_search_excludes_the_parked_retained_row() {
 
     assert_eq!(tree.highlight_ranges["visible-text"].len(), 1);
     assert!(!tree.highlight_ranges.contains_key("parked-text"));
-    assert!(tree.take_layout_events().contains(&json!({
+    assert!(tree.take_layout_events().contains(&json_event!({
         "type":"highlight",
         "id":"list",
         "matchCount":1,
@@ -3254,7 +3256,7 @@ fn whole_word_highlight_skips_embedded_words() {
     assert_eq!(tree.highlight_ranges["text"].len(), 2);
     assert!(
         tree.take_layout_events()
-            .contains(&json!({"type":"highlight","id":"text","matchCount":2,"query":"cat","caseSensitive":false,"wholeWord":true}))
+            .contains(&json_event!({"type":"highlight","id":"text","matchCount":2,"query":"cat","caseSensitive":false,"wholeWord":true}))
     );
 }
 
@@ -3542,7 +3544,7 @@ fn highlight_patches_update_paint_without_rebuilding_text_layout() {
     assert_eq!(tree.text.shapes, shapes);
     assert!(
         tree.take_layout_events()
-            .contains(&json!({"type":"highlight","id":"text","matchCount":1,"query":"beta","caseSensitive":false,"wholeWord":false}))
+            .contains(&json_event!({"type":"highlight","id":"text","matchCount":1,"query":"beta","caseSensitive":false,"wholeWord":false}))
     );
     let mut missing = node("text", "text", json!({}), vec![]);
     missing.text = "alpha beta".into();
@@ -5113,6 +5115,96 @@ fn raw_rgba_updates_replace_pixels_under_a_stable_cache_key() {
     assert!(tree.warnings.is_empty());
 }
 
+fn image_node(id: &str, source: serde_json::Value) -> Node {
+    let mut image = node(id, "image", json!({"width":2,"height":1}), vec![]);
+    image.extra_mut().image = Some(serde_json::from_value(source).unwrap());
+    image
+}
+
+#[test]
+fn image_bytes_named_by_a_byte_handle_draw_as_their_base64_does() {
+    use crate::byte_handles::{put, release};
+    let pixels = [9u8, 8, 7, 255, 1, 2, 3, 128];
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_raw(1, 1, vec![12, 34, 56, 255]).unwrap(),
+    )
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    let png = png.into_inner();
+    let rgba = put(Arc::from(&pixels[..]));
+    let encoded = put(Arc::from(&png[..]));
+    let nodes = vec![
+        image_node(
+            "rgba",
+            json!({"kind":"rgba", "key":"rgba-handle", "data":rgba, "width":2, "height":1}),
+        ),
+        image_node(
+            "png",
+            json!({"kind":"encoded", "key":"png-handle", "data":encoded, "mediaType":"image/png"}),
+        ),
+        image_node(
+            "rgba64",
+            json!({"kind":"rgba", "key":"rgba-base64", "width":2, "height":1,
+            "data":base64::engine::general_purpose::STANDARD.encode(pixels)}),
+        ),
+    ];
+    // The host releases its handles once native read the frame: the nodes hold the bytes.
+    assert!(release(rgba) && release(encoded));
+    let mut tree = Tree::new(root(nodes));
+    tree.compute(100.0, 100.0).unwrap();
+    tree.scene(1.0);
+    assert_eq!(tree.image_cache_bytes("rgba-handle"), Some(pixels.to_vec()));
+    assert_eq!(
+        tree.image_cache_bytes("rgba-handle"),
+        tree.image_cache_bytes("rgba-base64")
+    );
+    assert_eq!(
+        tree.image_cache_bytes("png-handle"),
+        Some(vec![12, 34, 56, 255])
+    );
+    assert!(tree.warnings.is_empty());
+}
+
+#[test]
+fn image_size_limits_hold_for_bytes_by_handle() {
+    use crate::byte_handles::{put, release};
+    let large = put(Arc::from(vec![0u8; 64 * 1024 * 1024 + 1]));
+    let short = put(Arc::from(&[1u8, 2, 3][..]));
+    let nodes = vec![
+        image_node(
+            "large",
+            json!({"kind":"encoded", "key":"large", "data":large}),
+        ),
+        image_node(
+            "short",
+            json!({"kind":"rgba", "key":"short", "data":short, "width":1, "height":1}),
+        ),
+    ];
+    release(large);
+    release(short);
+    let mut tree = Tree::new(root(nodes));
+    assert_eq!(tree.image_cache_len(), 0);
+    let errors: Vec<String> = tree
+        .take_layout_events()
+        .iter()
+        .filter(|event| event["type"] == "imageError")
+        .map(|event| event["message"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("encoded image exceeds the 67108864 byte limit")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("RGBA image has 3 bytes; expected 4 for 1x1")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn encoded_png_bytes_decode_without_a_filesystem_source() {
     let pixels = image::RgbaImage::from_raw(1, 1, vec![12, 34, 56, 255]).unwrap();
@@ -5168,13 +5260,20 @@ fn dynamic_images_reject_oversized_dimensions_before_entering_the_cache() {
 
 #[test]
 fn window_icons_decode_png_and_ico_and_reject_garbage() {
-    use base64::Engine;
-    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    use crate::byte_handles::Payload;
+    let encode =
+        |bytes: &[u8]| Payload::Base64(base64::engine::general_purpose::STANDARD.encode(bytes));
     let mut png = Vec::new();
     image::RgbaImage::from_pixel(300, 300, image::Rgba([10, 20, 30, 255]))
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
     assert!(crate::runtime::window_icons(&encode(&png)).is_ok());
+    assert!(crate::runtime::window_icons(&Payload::Shared(Arc::from(&png[..]))).is_ok());
+    let too_large = Payload::Shared(Arc::from(vec![0u8; 16 * 1024 * 1024 + 1]));
+    assert_eq!(
+        crate::runtime::window_icons(&too_large).err().as_deref(),
+        Some("the icon file exceeds 16 MB")
+    );
     // A one-entry .ico wrapping a 32 px PNG, as the TypeScript side writes them.
     let mut small = Vec::new();
     image::RgbaImage::from_pixel(32, 32, image::Rgba([200, 0, 0, 255]))
@@ -5189,7 +5288,7 @@ fn window_icons_decode_png_and_ico_and_reject_garbage() {
     ico.extend_from_slice(&small);
     assert!(crate::runtime::window_icons(&encode(&ico)).is_ok());
     assert!(crate::runtime::window_icons(&encode(b"not an image")).is_err());
-    assert!(crate::runtime::window_icons("%%%").is_err());
+    assert!(crate::runtime::window_icons(&Payload::Base64("%%%".into())).is_err());
 }
 
 #[test]
@@ -5242,7 +5341,7 @@ fn image_failures_report_image_error_to_every_node_showing_the_source() {
     local.extra_mut().src = "Z:/tarve-missing/nothing.png".into();
     let mut tree = Tree::new(root(vec![a.clone(), b, local]));
     tree.compute(100.0, 100.0).unwrap();
-    let errors = |events: Vec<serde_json::Value>| -> Vec<String> {
+    let errors = |events: Vec<Event>| -> Vec<String> {
         let mut ids: Vec<String> = events
             .iter()
             .filter(|event| event["type"] == "imageError")
@@ -6861,7 +6960,7 @@ fn word_boundaries_skip_whitespace_and_respect_unicode_words() {
 
 #[test]
 fn word_keys_move_select_and_delete_by_word() {
-    let changed = |events: Vec<serde_json::Value>| events[0]["value"].as_str().unwrap().to_owned();
+    let changed = |events: Vec<Event>| events[0]["value"].as_str().unwrap().to_owned();
     let mut tree = editor_tree("input", "one two three");
     tree.key("End");
     tree.key("WordLeft");
@@ -9028,7 +9127,7 @@ fn bench_pointer_motion_tick() {
 
 #[test]
 fn delete_removes_the_grapheme_after_the_caret_or_the_selection() {
-    let value = |events: Vec<serde_json::Value>| events[0]["value"].as_str().unwrap().to_owned();
+    let value = |events: Vec<Event>| events[0]["value"].as_str().unwrap().to_owned();
     let mut tree = editor_tree("input", "ae\u{301}z");
     tree.key("Home");
     tree.key("ArrowRight");

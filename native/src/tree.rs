@@ -1,4 +1,6 @@
 use crate::{
+    byte_handles::{Bytes, Payload},
+    event::{Event, Frequent, json_event},
     paint::{GradientGeometry, PaintGradient, PaintTarget, inner_corner_radii},
     protocol::{ImageSource, Node, NodeKind, ScrollOrientation, TreeMutation},
     rich::{self, DiffRow, DiffRowKind, RichContent},
@@ -7,7 +9,6 @@ use crate::{
         TextPaintHighlight,
     },
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 #[cfg(feature = "fxhash")]
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde_json::{Value, json};
@@ -1830,7 +1831,7 @@ pub struct Tree {
     images: image_cache::ImageCache,
     /// Local images decoding on worker threads (`plan_images`).
     image_loader: image_decode::LocalLoader,
-    /// The bytes of base64 images until they are decoded.
+    /// The bytes of encoded images nodes carry, until they are decoded.
     image_sources: HashMap<String, Arc<[u8]>>,
     /// Markdown and code too large to parse with the update (`rich_async`).
     rich_worker: rich::worker::Worker,
@@ -1891,7 +1892,7 @@ pub struct Tree {
     image_generation: u64,
     svgs: HashMap<String, crate::svg::SvgScene>,
     virtual_measurements: HashMap<String, HashMap<String, f64>>,
-    pending_layout_events: Vec<Value>,
+    pending_layout_events: Vec<Event>,
     /// A scroll moved content under the resting pointer: the next frame hovers what is under
     /// it now, as a browser does, not what was.
     hover_after_scroll: bool,
@@ -1906,8 +1907,8 @@ pub struct Tree {
     /// The node holding pointer capture (DOM `setPointerCapture`): it alone gets `pointerMove`,
     /// wherever the pointer goes, until it releases it.
     pointer_capture: Option<String>,
-    pending_interaction_events: Vec<Value>,
-    pending_motion_events: Vec<Value>,
+    pending_interaction_events: Vec<Event>,
+    pending_motion_events: Vec<Event>,
     /// The node a filtered subtree is being rasterized for (painted unfiltered inside).
     filtering: Option<String>,
     /// Filtered subtrees as drawn last: pixel hash and image (same image, no upload).
@@ -2815,7 +2816,7 @@ impl Tree {
                 }
             }
             self.pending_motion_events
-                .push(json!({"type":"motionComplete", "id":id, "property":property}));
+                .push(json_event!({"type":"motionComplete", "id":id, "property":property}));
         }
         self.advance_scroll_animations();
         self.advance_overscroll();
@@ -2824,7 +2825,7 @@ impl Tree {
     }
     /// After a scroll moved content under the resting pointer: what is under it now hovers,
     /// its hover transitions starting this frame as a pointer move's would.
-    fn hover_scrolled_content(&mut self) -> Vec<Value> {
+    fn hover_scrolled_content(&mut self) -> Vec<Event> {
         if !std::mem::take(&mut self.hover_after_scroll)
             || !self.pointer_hovers
             || self.mouse.0 < 0.0
@@ -2866,7 +2867,7 @@ impl Tree {
             let mut events = self.scroll_to(&id, offset);
             if !animation.wheel {
                 for event in &mut events {
-                    event["source"] = json!("program");
+                    event.set_scroll_source("program");
                 }
             }
             self.pending_layout_events.extend(events);
@@ -3001,7 +3002,7 @@ impl Tree {
             )
             .min_by(f64::total_cmp)
     }
-    pub fn take_motion_events(&mut self) -> Vec<Value> {
+    pub fn take_motion_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.pending_motion_events)
     }
     pub fn motion_time_ms(&self) -> f64 {
@@ -3400,7 +3401,7 @@ impl Tree {
                         // The node hears it (`onError`); the host reports it to the app only
                         // when no handler takes it.
                         if previous.is_none() || source_changed {
-                            self.pending_layout_events.push(json!({
+                            self.pending_layout_events.push(json_event!({
                                 "type":"imageError", "id":node.id, "src":node.extra().src, "message":e
                             }));
                         } else {
@@ -3413,7 +3414,7 @@ impl Tree {
                 && self.remote_images.get(&node.extra().src) == Some(&RemoteImageState::Failed)
             {
                 // Failed before (another node, an earlier mount): it is not fetched again.
-                self.pending_layout_events.push(json!({
+                self.pending_layout_events.push(json_event!({
                     "type":"imageError", "id":node.id, "src":node.extra().src, "message":"image failed to load"
                 }));
             }
@@ -4495,12 +4496,12 @@ impl Tree {
                 .as_ref()
                 .is_none_or(|(next_list, _)| next_list != previous_list)
         {
-            self.pending_interaction_events.push(json!({
+            self.pending_interaction_events.push(json_event!({
                 "type":"virtualListFocus", "id":previous_list, "key":Value::Null
             }));
         }
         if let Some((list_id, key)) = &next {
-            self.pending_interaction_events.push(json!({
+            self.pending_interaction_events.push(json_event!({
                 "type":"virtualListFocus", "id":list_id, "key":key
             }));
         }
@@ -4663,11 +4664,19 @@ impl Tree {
             } else {
                 "layout"
             };
-            self.pending_layout_events.push(json!({
-                "type":"scroll", "id":list_id, "offset":next, "max":max_y,
-                "offsetX":scroll_x, "offsetY":next, "maxX":max_x, "maxY":max_y,
-                "source":source
-            }));
+            self.pending_layout_events.push(
+                Frequent::Scroll {
+                    id: list_id,
+                    offset: next,
+                    max: max_y,
+                    offset_x: scroll_x,
+                    offset_y: next,
+                    max_x,
+                    max_y,
+                    source,
+                }
+                .into(),
+            );
         }
     }
     fn measure_virtual_rows(&mut self) {
@@ -4708,17 +4717,17 @@ impl Tree {
                 changed.push(json!({"key":key,"height":height}));
             }
             if !changed.is_empty() {
-                self.pending_layout_events.push(json!({
+                self.pending_layout_events.push(json_event!({
                     "type":"virtualListLayout", "id":list_id, "items":changed
                 }));
             }
         }
     }
-    pub fn take_layout_events(&mut self) -> Vec<Value> {
+    pub fn take_layout_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.pending_layout_events)
     }
 
-    pub fn take_interaction_events(&mut self) -> Vec<Value> {
+    pub fn take_interaction_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.pending_interaction_events)
     }
     pub fn compute(&mut self, width: f32, height: f32) -> Result<(), String> {
@@ -4794,7 +4803,7 @@ impl Tree {
                 self.scroll_to_2d(&id, next_x, next_y)
             };
             for event in &mut events {
-                event["source"] = json!("program");
+                event.set_scroll_source("program");
             }
             self.pending_layout_events.extend(events);
         }
@@ -5058,11 +5067,18 @@ impl Tree {
                 continue;
             }
             self.reported_sizes.insert(id.clone(), size);
-            self.pending_layout_events.push(json!({
-                "type":"size", "id":id, "width":size.0, "height":size.1,
-                "x":size.2, "y":size.3,
-                "borderWidth":round(entry.rect.width()), "borderHeight":round(entry.rect.height())
-            }));
+            self.pending_layout_events.push(
+                Frequent::Size {
+                    id: id.clone(),
+                    width: size.0,
+                    height: size.1,
+                    x: size.2,
+                    y: size.3,
+                    border_width: round(entry.rect.width()),
+                    border_height: round(entry.rect.height()),
+                }
+                .into(),
+            );
         }
         self.reported_sizes.retain(|id, _| seen.contains(id));
     }
@@ -5257,13 +5273,19 @@ impl Tree {
             } else {
                 (entry.scroll, entry.scroll_max)
             };
-            let event = json!({
-                "type":"scroll", "id":entry.node.id, "offset":offset, "max":max,
-                "offsetX":entry.scroll_x, "offsetY":entry.scroll,
-                "maxX":entry.scroll_max_x, "maxY":entry.scroll_max,
-                "source":"layout"
-            });
-            self.pending_layout_events.push(event);
+            self.pending_layout_events.push(
+                Frequent::Scroll {
+                    id: entry.node.id.clone(),
+                    offset,
+                    max,
+                    offset_x: entry.scroll_x,
+                    offset_y: entry.scroll,
+                    max_x: entry.scroll_max_x,
+                    max_y: entry.scroll_max,
+                    source: "layout",
+                }
+                .into(),
+            );
             self.dirty.full_paint = true;
         }
         let clips = clips_overflow(&entry.node);
@@ -5483,7 +5505,7 @@ impl Tree {
                 || self.highlight_count_queries.get(id) != queries.get(id)
             {
                 let (query, case_sensitive, whole_word) = &queries[id];
-                self.pending_layout_events.push(json!({
+                self.pending_layout_events.push(json_event!({
                     "type":"highlight", "id":id, "matchCount":count,
                     "query":query, "caseSensitive":case_sensitive, "wholeWord":whole_word
                 }));
@@ -5492,7 +5514,7 @@ impl Tree {
         for id in self.highlight_counts.keys() {
             if !counts.contains_key(id) && self.entries.contains_key(id) {
                 let (query, case_sensitive, whole_word) = &self.highlight_count_queries[id];
-                self.pending_layout_events.push(json!({
+                self.pending_layout_events.push(json_event!({
                     "type":"highlight", "id":id, "matchCount":0,
                     "query":query, "caseSensitive":case_sensitive, "wholeWord":whole_word
                 }));
@@ -8237,7 +8259,7 @@ impl Tree {
             self.ime_cancel();
             blurred = self.focused.replace(id.to_string());
             self.pending_interaction_events
-                .push(json!({"type":"focus", "id":id}));
+                .push(json_event!({"type":"focus", "id":id}));
             self.selection_anchor = None;
             self.text_dragging = false;
             self.static_selection = None;
@@ -8471,7 +8493,7 @@ impl Tree {
     pub(crate) fn visible_rect(&self, id: &str) -> Option<BoxRect> {
         Some(self.entries.get(id)?.rect - self.ancestor_scroll_offset(id))
     }
-    fn set_slider(&mut self, id: &str, value: f64) -> Vec<Value> {
+    fn set_slider(&mut self, id: &str, value: f64) -> Vec<Event> {
         if !value.is_finite() {
             return vec![];
         }
@@ -8499,9 +8521,9 @@ impl Tree {
         // a dashboard's other widgets) is reused while it is dragged.
         self.dirty.paint = true;
         self.mark_paint_changed(id);
-        vec![json!({"type":"valueChange", "id":id, "value":next})]
+        vec![json_event!({"type":"valueChange", "id":id, "value":next})]
     }
-    fn slider_from_pointer(&mut self, id: &str) -> Vec<Value> {
+    fn slider_from_pointer(&mut self, id: &str) -> Vec<Event> {
         let Some(rect) = self.visible_rect(id) else {
             return vec![];
         };
@@ -8538,7 +8560,7 @@ impl Tree {
     /// the room its parent's content box leaves beside it that goes before it (`Resizable`'s
     /// panels share it as flex `value` and `100 - value`), so it moves as far as the pointer
     /// and, held past a limit, waits there until the pointer comes back to it.
-    fn splitter_from_pointer(&mut self, id: &str) -> Vec<Value> {
+    fn splitter_from_pointer(&mut self, id: &str) -> Vec<Event> {
         let Some((grab, start)) = self.splitter_grab else {
             return vec![];
         };
@@ -8757,7 +8779,7 @@ impl Tree {
     pub fn set_drag_threshold(&mut self, threshold: f64) {
         self.drag_threshold = threshold;
     }
-    fn pointer_drag_move(&mut self) -> Option<Vec<Value>> {
+    fn pointer_drag_move(&mut self) -> Option<Vec<Event>> {
         let drag = self.pointer_drag.as_ref()?;
         if !self.entries.contains_key(&drag.id) {
             return Some(self.cancel_pointer_drag());
@@ -8778,23 +8800,23 @@ impl Tree {
             self.static_selection = None;
             self.dirty.paint = true;
             self.dirty.full_paint = true;
-            events.push(json!({"type":"dragStart", "id":id, "x":origin_x, "y":origin_y}));
+            events.push(json_event!({"type":"dragStart", "id":id, "x":origin_x, "y":origin_y}));
         }
         let id = self.pointer_drag.as_ref()?.id.clone();
         let over = self.drop_target_at_pointer(&id);
-        events.push(json!({"type":"dragMove", "id":id, "x":x, "y":y, "over":over}));
+        events.push(Frequent::DragMove { id, x, y, over }.into());
         Some(events)
     }
     /// What the pointer rests on now: its hover styles, and `hover` events when that changed.
-    fn hover_at_pointer(&mut self) -> Vec<Value> {
+    fn hover_at_pointer(&mut self) -> Vec<Event> {
         let next = self.hit_root(false);
         let mut events = vec![];
         if next != self.hovered {
             if let Some(id) = &self.hovered {
-                events.push(json!({"type":"hover", "id":id, "entered":false}));
+                events.push(json_event!({"type":"hover", "id":id, "entered":false}));
             }
             if let Some(id) = &next {
-                events.push(json!({"type":"hover", "id":id, "entered":true}));
+                events.push(json_event!({"type":"hover", "id":id, "entered":true}));
             }
             let previous = self.hovered.take();
             self.invalidate_hover_paint(previous.as_slice(), next.as_slice());
@@ -8803,7 +8825,7 @@ impl Tree {
         self.refresh_hover_chain();
         events
     }
-    pub fn pointer_move(&mut self, x: f64, y: f64) -> Vec<Value> {
+    pub fn pointer_move(&mut self, x: f64, y: f64) -> Vec<Event> {
         // A mouse or touchpad moved: the next wheel event picks its area afresh.
         if self.mouse != (x, y) {
             self.wheel_latch = None;
@@ -8853,7 +8875,7 @@ impl Tree {
     /// the pointer leaves a node's box, as DOM `pointerleave` does. A child with its own
     /// handler does not take the pointer from its ancestors: a control bar's button keeps
     /// the screen's auto-hide timer alive and does not "leave" the screen.
-    fn report_pointer(&mut self) -> Vec<Value> {
+    fn report_pointer(&mut self) -> Vec<Event> {
         if self
             .pointer_capture
             .as_ref()
@@ -8878,7 +8900,7 @@ impl Tree {
         let previous = std::mem::take(&mut self.last_pointer_report);
         for (id, ..) in &previous {
             if !targets.contains(id) {
-                events.push(json!({"type":"pointerLeave", "id":id}));
+                events.push(json_event!({"type":"pointerLeave", "id":id}));
             }
         }
         for id in targets {
@@ -8888,7 +8910,7 @@ impl Tree {
             let y = ((self.mouse.1 - (entry.rect.y0 - offset.y)) * 10.0).round() / 10.0;
             let report = (id.clone(), x, y);
             if !previous.contains(&report) {
-                events.push(json!({"type":"pointerMove", "id":id, "x":x, "y":y}));
+                events.push(Frequent::PointerMove { id, x, y }.into());
             }
             self.last_pointer_report.push(report);
         }
@@ -8896,7 +8918,7 @@ impl Tree {
     }
     /// DOM `setPointerCapture` (`Some`) and `releasePointerCapture` (`None`): while a node holds
     /// it, pointer moves report to it alone, outside its box too, as a drag needs.
-    pub fn capture_pointer(&mut self, id: Option<String>) -> Vec<Value> {
+    pub fn capture_pointer(&mut self, id: Option<String>) -> Vec<Event> {
         self.pointer_capture = id.filter(|id| self.entries.contains_key(id));
         if self.mouse.0 < 0.0 {
             return vec![];
@@ -8907,20 +8929,20 @@ impl Tree {
     pub fn pointer_capture(&self) -> Option<&str> {
         self.pointer_capture.as_deref()
     }
-    pub fn pointer_leave(&mut self) -> Vec<Value> {
+    pub fn pointer_leave(&mut self) -> Vec<Event> {
         if self.pointer_capture.is_some() {
             // A captured drag keeps going outside the window, as browsers do.
             return vec![];
         }
         let mut events = vec![];
         for (id, ..) in std::mem::take(&mut self.last_pointer_report) {
-            events.push(json!({"type":"pointerLeave", "id":id}));
+            events.push(json_event!({"type":"pointerLeave", "id":id}));
         }
         self.mouse = (-1.0, -1.0);
         self.refresh_hover_chain();
         if let Some(id) = self.hovered.take() {
             self.invalidate_hover_paint(std::slice::from_ref(&id), &[]);
-            events.push(json!({"type":"hover", "id":id, "entered":false}));
+            events.push(json_event!({"type":"hover", "id":id, "entered":false}));
         }
         events
     }
@@ -9012,15 +9034,15 @@ impl Tree {
     /// Escape: Tarve's own use of it (cancelling a drag, closing a select), else an `escape`
     /// event for the app, naming the focused node (`target`) so that a focused field's own
     /// `onEscape` takes it before the topmost overlay's.
-    pub fn escape(&mut self) -> Vec<Value> {
+    pub fn escape(&mut self) -> Vec<Event> {
         let handled = self.key("Escape");
         if handled.is_empty() {
-            vec![json!({"type":"escape", "target":self.focused})]
+            vec![json_event!({"type":"escape", "target":self.focused})]
         } else {
             handled
         }
     }
-    pub fn pointer_down(&mut self) -> Vec<Value> {
+    pub fn pointer_down(&mut self) -> Vec<Event> {
         self.vertical_goal = None;
         self.pointer_drag = None;
         self.splitter_grab = None;
@@ -9032,7 +9054,7 @@ impl Tree {
             self.pressed = None;
             self.text_dragging = false;
             self.static_text_dragging = false;
-            return vec![json!({"type":"outside", "id":id})];
+            return vec![json_event!({"type":"outside", "id":id})];
         }
         if let Some((id, axis, grab)) = self.scrollbar_at_pointer() {
             self.pressed = None;
@@ -9080,7 +9102,7 @@ impl Tree {
             .is_some_and(|id| matches!(self.entries[id].node.kind.as_str(), "input" | "textarea"));
         if let Some(id) = self.hovered.clone().filter(|_| hovered_field) {
             if let Some(blurred) = self.focus_with_visibility(&id, false) {
-                events.push(json!({"type":"blur", "id":blurred}));
+                events.push(json_event!({"type":"blur", "id":blurred}));
             }
             {
                 if self.ime_target() == Some(id.as_str()) {
@@ -9125,7 +9147,7 @@ impl Tree {
                 PressFocus::Release => self.release_focus(),
             };
             if let Some(blurred) = blurred {
-                events.push(json!({"type":"blur", "id":blurred}));
+                events.push(json_event!({"type":"blur", "id":blurred}));
             }
         }
         if hovered_field {
@@ -9172,7 +9194,7 @@ impl Tree {
             self.dirty.full_paint = true;
         }
     }
-    pub fn pointer_up(&mut self) -> Vec<Value> {
+    pub fn pointer_up(&mut self) -> Vec<Event> {
         if let Some(drag) = self.pointer_drag.take()
             && drag.active
         {
@@ -9186,7 +9208,7 @@ impl Tree {
             self.dirty.paint = true;
             self.dirty.full_paint = true;
             let target = self.drop_target_at_pointer(&drag.id);
-            return vec![json!({
+            return vec![json_event!({
                 "type":"drop", "id":drag.id, "target":target, "x":self.mouse.0, "y":self.mouse.1
             })];
         }
@@ -9217,7 +9239,7 @@ impl Tree {
                 && self.hovered.as_ref() == Some(&id)
                 && matches!(self.entries[&id].node.kind.as_str(), "button" | "pressable")
             {
-                out.push(json!({"type":"click", "id":id}));
+                out.push(json_event!({"type":"click", "id":id}));
             }
             self.dirty.paint = true;
             self.dirty.full_paint = true;
@@ -9230,7 +9252,7 @@ impl Tree {
         {
             self.pressed_link = None;
             if !has_selection && self.text_run_at_pointer().as_ref().map(|(_, r)| r) == Some(&run) {
-                out.push(json!({"type":"click", "id":run}));
+                out.push(json_event!({"type":"click", "id":run}));
             }
         }
         if let Some((id, href)) = self.pressed_link.take()
@@ -9238,7 +9260,7 @@ impl Tree {
             && self.selectable_text_hit_root().as_deref() == Some(id.as_str())
             && self.markdown_link_at_pointer(&id).as_deref() == Some(href.as_str())
         {
-            out.push(json!({"type":"markdownLink", "id":id, "href":href}));
+            out.push(json_event!({"type":"markdownLink", "id":id, "href":href}));
         }
         if !has_selection
             && let Some((id, pressed_index)) = self.pressed_diff_row.take()
@@ -9249,17 +9271,17 @@ impl Tree {
         {
             if row.file_header {
                 if let Some(path) = &row.file_path {
-                    out.push(json!({"type":"diffToggleFile", "id":id, "path":path}));
+                    out.push(json_event!({"type":"diffToggleFile", "id":id, "path":path}));
                 }
             } else if row.kind == DiffRowKind::ShowMore {
                 if let Some(hidden) = row.hidden_lines {
-                    out.push(json!({"type":"diffShowMore", "id":id, "hidden":hidden, "path":row.file_path}));
+                    out.push(json_event!({"type":"diffShowMore", "id":id, "hidden":hidden, "path":row.file_path}));
                 }
             } else if matches!(
                 row.kind,
                 DiffRowKind::Added | DiffRowKind::Removed | DiffRowKind::Context
             ) {
-                out.push(json!({
+                out.push(json_event!({
                     "type":"diffLineClick", "id":id, "text":row.text,
                     "oldLine":row.old_line, "newLine":row.new_line, "path":row.file_path
                 }));
@@ -9269,22 +9291,22 @@ impl Tree {
         }
         out
     }
-    pub fn pointer_context(&mut self) -> Vec<Value> {
+    pub fn pointer_context(&mut self) -> Vec<Event> {
         if let Some(id) = self.outside_dismissal_at_pointer() {
-            return vec![json!({"type":"outside", "id":id})];
+            return vec![json_event!({"type":"outside", "id":id})];
         }
         self.hovered = self.hit_root(false);
         self.refresh_hover_chain();
         let Some(id) = self.hovered.clone() else {
             return vec![];
         };
-        vec![json!({"type":"context", "id":id, "x":self.mouse.0, "y":self.mouse.1})]
+        vec![json_event!({"type":"context", "id":id, "x":self.mouse.0, "y":self.mouse.1})]
     }
     #[cfg(test)]
-    pub fn wheel(&mut self, delta: f64) -> Vec<Value> {
+    pub fn wheel(&mut self, delta: f64) -> Vec<Event> {
         self.wheel_2d(0.0, delta)
     }
-    pub fn wheel_2d(&mut self, delta_x: f64, delta_y: f64) -> Vec<Value> {
+    pub fn wheel_2d(&mut self, delta_x: f64, delta_y: f64) -> Vec<Event> {
         // The user's own scrolling takes over from a smooth scrollToItem. A wheel's eased
         // vertical notches go on unless this scrolls their area vertically (below).
         self.scroll_animations
@@ -9388,7 +9410,7 @@ impl Tree {
         }
         None
     }
-    fn drag_scrollbar(&mut self, id: &str, axis: ScrollbarAxis, grab: f64) -> Vec<Value> {
+    fn drag_scrollbar(&mut self, id: &str, axis: ScrollbarAxis, grab: f64) -> Vec<Event> {
         self.scroll_animations.remove(id);
         let Some(entry) = self.entries.get(id) else {
             return vec![];
@@ -9422,7 +9444,7 @@ impl Tree {
             ScrollbarAxis::Horizontal => self.scroll_to_2d(id, offset, entry.scroll),
         }
     }
-    fn scroll_to(&mut self, id: &str, offset: f64) -> Vec<Value> {
+    fn scroll_to(&mut self, id: &str, offset: f64) -> Vec<Event> {
         let x = self.entries.get(id).map_or(0.0, |entry| entry.scroll_x);
         self.scroll_to_2d(id, x, offset)
     }
@@ -9432,7 +9454,7 @@ impl Tree {
         index: usize,
         offset: f64,
         smooth: bool,
-    ) -> Result<Vec<Value>, String> {
+    ) -> Result<Vec<Event>, String> {
         if !offset.is_finite() {
             return Err("VirtualList scrollToItem offset must be finite".into());
         }
@@ -9457,9 +9479,9 @@ impl Tree {
         if smooth {
             event["smooth"] = json!(true);
         }
-        Ok(vec![event])
+        Ok(vec![event.into()])
     }
-    pub(crate) fn scroll_to_2d(&mut self, id: &str, offset_x: f64, offset_y: f64) -> Vec<Value> {
+    pub(crate) fn scroll_to_2d(&mut self, id: &str, offset_x: f64, offset_y: f64) -> Vec<Event> {
         if !offset_x.is_finite() || !offset_y.is_finite() {
             return vec![];
         }
@@ -9500,12 +9522,19 @@ impl Tree {
             };
         // Wheel, scrollbar, keyboard and assistive technology; a smooth
         // scrollToItem relabels its steps as "program".
-        let events = vec![json!({
-            "type":"scroll", "id":id, "offset":offset, "max":max,
-            "offsetX":next_x, "offsetY":next_y,
-            "maxX":entry.scroll_max_x, "maxY":entry.scroll_max,
-            "source":"user"
-        })];
+        let events = vec![
+            Frequent::Scroll {
+                id: id.to_owned(),
+                offset,
+                max,
+                offset_x: next_x,
+                offset_y: next_y,
+                max_x: entry.scroll_max_x,
+                max_y: entry.scroll_max,
+                source: "user",
+            }
+            .into(),
+        ];
         if variable_list {
             self.refresh_virtual_anchor(id);
         }
@@ -9873,7 +9902,7 @@ impl Tree {
         self.ensure_focused_textarea_caret_visible();
     }
 
-    pub(crate) fn ime_commit(&mut self, target: &str, text: &str) -> Vec<Value> {
+    pub(crate) fn ime_commit(&mut self, target: &str, text: &str) -> Vec<Event> {
         self.vertical_goal = None;
         if self.focused.as_deref() != Some(target)
             || !self
@@ -9990,7 +10019,7 @@ impl Tree {
         }
         self.static_selected_text()
     }
-    pub fn key(&mut self, key: &str) -> Vec<Value> {
+    pub fn key(&mut self, key: &str) -> Vec<Event> {
         // `onKeyDown` of a focused field or focus target: queued, so it follows what the key did.
         if let Some(id) = self.focused.as_deref().filter(|id| {
             self.entries
@@ -9998,7 +10027,7 @@ impl Tree {
                 .is_some_and(|entry| entry.node.report_keys)
         }) {
             self.pending_interaction_events
-                .push(json!({"type":"key", "id":id, "key":key}));
+                .push(json_event!({"type":"key", "id":id, "key":key}));
         }
         if !matches!(
             key,
@@ -10046,7 +10075,7 @@ impl Tree {
                     index.map_or(0, |i| (i + 1) % ids.len())
                 };
                 if let Some(blurred) = self.focus(&ids[next]) {
-                    return vec![json!({"type":"blur", "id":blurred})];
+                    return vec![json_event!({"type":"blur", "id":blurred})];
                 }
             }
             return vec![];
@@ -10096,7 +10125,7 @@ impl Tree {
             .is_some_and(|control| control.role == "treeitem")
             && matches!(key, "ArrowLeft" | "ArrowRight")
         {
-            return vec![json!({"type":"key", "id":id, "key":key})];
+            return vec![json_event!({"type":"key", "id":id, "key":key})];
         }
         // Menus: a popup trigger (a button with `expanded`) opens on Up/Down, and an item
         // of a vertical menu moves to the next menu or into a submenu on Left/Right.
@@ -10112,7 +10141,7 @@ impl Tree {
                 && matches!(key, "ArrowDown" | "ArrowUp"))
                 || (vertical_menu && matches!(key, "ArrowLeft" | "ArrowRight"))
             {
-                return vec![json!({"type":"key", "id":id, "key":key})];
+                return vec![json_event!({"type":"key", "id":id, "key":key})];
             }
         }
         if self.entries[&id]
@@ -10123,7 +10152,7 @@ impl Tree {
             .is_some_and(|control| control.role == "select")
             && matches!(key, "ArrowDown" | "ArrowUp" | "Home" | "End" | "Escape")
         {
-            return vec![json!({"type":"key", "id":id, "key":key})];
+            return vec![json_event!({"type":"key", "id":id, "key":key})];
         }
         let node = &self.entries[&id].node;
         let is_link = node
@@ -10134,7 +10163,7 @@ impl Tree {
         if matches!(node.kind.as_str(), "button" | "pressable")
             && (key == "Enter" || (key == "Space" && !is_link))
         {
-            return vec![json!({"type":"click", "id": id})];
+            return vec![json_event!({"type":"click", "id": id})];
         }
         if self.entries[&id].node.kind == "slider" {
             let control = self.entries[&id].node.extra().control.as_ref().unwrap();
@@ -10199,9 +10228,9 @@ impl Tree {
                 _ => (index + 1) % choices.len(),
             };
             let blurred = self.focus(&choices[next].clone());
-            let mut events = vec![json!({"type":"click", "id":choices[next]})];
+            let mut events = vec![json_event!({"type":"click", "id":choices[next]})];
             if let Some(blurred) = blurred {
-                events.push(json!({"type":"blur", "id":blurred}));
+                events.push(json_event!({"type":"blur", "id":blurred}));
             }
             return events;
         }
@@ -10286,7 +10315,7 @@ impl Tree {
             return self
                 .focus(&choices[next].clone())
                 .map_or_else(Vec::new, |blurred| {
-                    vec![json!({"type":"blur", "id":blurred})]
+                    vec![json_event!({"type":"blur", "id":blurred})]
                 });
         }
         if !matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea") {
@@ -10316,7 +10345,7 @@ impl Tree {
             || (submit_on_enter && key == "Enter")
             || (!multiline && key == "ShiftEnter")
         {
-            return vec![json!({"type":"submit", "id":id, "value":value})];
+            return vec![json_event!({"type":"submit", "id":id, "value":value})];
         }
         let selecting =
             key.starts_with("Shift") && key != "ShiftEnter" && user_select != UserSelectMode::None;
@@ -10454,7 +10483,7 @@ impl Tree {
         self.dirty.full_paint = true;
         vec![]
     }
-    pub fn type_text(&mut self, text: &str) -> Vec<Value> {
+    pub fn type_text(&mut self, text: &str) -> Vec<Event> {
         self.vertical_goal = None;
         self.ime_cancel();
         let Some(id) = self.focused.clone() else {
@@ -10526,7 +10555,7 @@ impl Tree {
         value: String,
         kind: EditKind,
         boundary: bool,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         let node = &self.entries[&id].node;
         // A read-only field, or an edit that would grow a field past `maxLength`, keeps
         // its value and the caret it had (IME, accessibility and keys all land here).
@@ -10593,7 +10622,7 @@ impl Tree {
         history.last_kind = None;
         true
     }
-    fn undo_edit(&mut self, id: &str, redo: bool) -> Vec<Value> {
+    fn undo_edit(&mut self, id: &str, redo: bool) -> Vec<Event> {
         self.vertical_goal = None;
         if self.entries[id].node.read_only {
             return vec![];
@@ -10648,7 +10677,7 @@ impl Tree {
                 .sum()
         })
     }
-    fn set_input(&mut self, id: String, value: String) -> Vec<Value> {
+    fn set_input(&mut self, id: String, value: String) -> Vec<Event> {
         let entry = self.entries.get_mut(&id).unwrap();
         // Styled runs (a rich text area) stay on the text they styled until the app answers.
         let extra = entry.node.extra_mut();
@@ -10665,7 +10694,7 @@ impl Tree {
         self.dirty.paint = true;
         self.dirty.full_paint = true;
         self.touch_caret();
-        vec![json!({"type":"change", "id": id, "value": value})]
+        vec![json_event!({"type":"change", "id": id, "value": value})]
     }
 
     pub(crate) fn accessibility_text_selection(&self, id: &str) -> Option<(usize, usize)> {
@@ -10738,41 +10767,41 @@ impl Tree {
         self.text_dragging
     }
 
-    pub(crate) fn accessibility_focus(&mut self, id: &str) -> Vec<Value> {
+    pub(crate) fn accessibility_focus(&mut self, id: &str) -> Vec<Event> {
         self.focus(id).map_or_else(Vec::new, |blurred| {
-            vec![json!({"type":"blur", "id":blurred})]
+            vec![json_event!({"type":"blur", "id":blurred})]
         })
     }
 
-    pub(crate) fn accessibility_blur(&mut self, id: &str) -> Vec<Value> {
+    pub(crate) fn accessibility_blur(&mut self, id: &str) -> Vec<Event> {
         if self.focused.as_deref() != Some(id) {
             return vec![];
         }
         self.blur()
-            .map(|blurred| vec![json!({"type":"blur", "id":blurred})])
+            .map(|blurred| vec![json_event!({"type":"blur", "id":blurred})])
             .unwrap_or_default()
     }
 
-    pub(crate) fn accessibility_click(&self, id: &str) -> Vec<Value> {
+    pub(crate) fn accessibility_click(&self, id: &str) -> Vec<Event> {
         if !self.accessibility_interactive(id) {
             return vec![];
         }
         let node = &self.entries[id].node;
         if matches!(node.kind.as_str(), "button" | "pressable") {
-            vec![json!({"type":"click", "id":id})]
+            vec![json_event!({"type":"click", "id":id})]
         } else {
             vec![]
         }
     }
 
-    pub(crate) fn accessibility_context(&self, id: &str) -> Vec<Value> {
+    pub(crate) fn accessibility_context(&self, id: &str) -> Vec<Event> {
         if !self.accessibility_interactive(id) {
             return vec![];
         }
         let Some(rect) = self.visible_rect(id) else {
             return vec![];
         };
-        vec![json!({
+        vec![json_event!({
             "type":"context",
             "id":id,
             "x":rect.center().x,
@@ -10795,7 +10824,7 @@ impl Tree {
         entry.node.kind != "input" || entry.node.input_type != "number" || valid_number_edit(value)
     }
 
-    pub(crate) fn accessibility_set_text_value(&mut self, id: &str, value: &str) -> Vec<Value> {
+    pub(crate) fn accessibility_set_text_value(&mut self, id: &str, value: &str) -> Vec<Event> {
         self.vertical_goal = None;
         if !self.valid_accessibility_text_value(id, value) {
             return vec![];
@@ -10827,7 +10856,7 @@ impl Tree {
         &mut self,
         id: &str,
         replacement: &str,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         self.vertical_goal = None;
         if self.focused.as_deref() != Some(id) {
             return vec![];
@@ -10864,7 +10893,7 @@ impl Tree {
         id: &str,
         anchor_character: usize,
         focus_character: usize,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         self.vertical_goal = None;
         let Some(entry) = self.entries.get(id) else {
             return vec![];
@@ -10905,7 +10934,7 @@ impl Tree {
         events
     }
 
-    pub(crate) fn accessibility_set_numeric_value(&mut self, id: &str, value: f64) -> Vec<Value> {
+    pub(crate) fn accessibility_set_numeric_value(&mut self, id: &str, value: f64) -> Vec<Event> {
         if !self.accessibility_interactive(id)
             || !self
                 .entries
@@ -10917,7 +10946,7 @@ impl Tree {
         self.set_slider(id, value)
     }
 
-    pub(crate) fn accessibility_adjust_numeric(&mut self, id: &str, direction: f64) -> Vec<Value> {
+    pub(crate) fn accessibility_adjust_numeric(&mut self, id: &str, direction: f64) -> Vec<Event> {
         let Some(control) = self
             .entries
             .get(id)
@@ -10935,7 +10964,7 @@ impl Tree {
         direction_x: f64,
         direction_y: f64,
         page: bool,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         if !self.accessibility_in_scope(id) {
             return vec![];
         }
@@ -10970,7 +10999,7 @@ impl Tree {
         id: &str,
         offset_x: f64,
         offset_y: f64,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         if !self.accessibility_in_scope(id) {
             return vec![];
         }
@@ -10985,7 +11014,7 @@ impl Tree {
         self.scroll_to_2d(id, offset_x, offset_y)
     }
 
-    pub(crate) fn accessibility_scroll_into_view(&mut self, id: &str) -> Vec<Value> {
+    pub(crate) fn accessibility_scroll_into_view(&mut self, id: &str) -> Vec<Event> {
         if !self.accessibility_in_scope(id) {
             return vec![];
         }
@@ -11038,7 +11067,7 @@ impl Tree {
         id: &str,
         character: usize,
         alignment: Option<AccessibilityScrollAlignment>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         if !self.accessibility_in_scope(id) {
             return vec![];
         }

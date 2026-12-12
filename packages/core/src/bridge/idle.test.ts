@@ -59,13 +59,20 @@ function fakeNative(pipe: string) {
       tarve_start: () => 0,
       tarve_send: () => 0,
       tarve_event_pipe_name: (buffer: Uint8Array, capacity: number) => write(pipe, buffer, capacity),
-      tarve_poll_event: (buffer: Uint8Array, capacity: number) => {
+      // One event per batch: its length, whether it emptied the queue, then the event padded to 8.
+      tarve_poll_events: (buffer: Uint8Array, capacity: number) => {
         counts.polls++;
         const next = queue[0];
         if (!next) return 0;
-        const length = write(JSON.stringify(next), buffer, capacity);
-        if (length > 0) queue.shift();
-        return length;
+        const bytes = encoder.encode(JSON.stringify(next));
+        const size = 8 + ((bytes.length + 7) & ~7);
+        if (size > capacity) return -size;
+        queue.shift();
+        const view = new DataView(buffer.buffer, buffer.byteOffset);
+        view.setUint32(0, bytes.length, true);
+        view.setUint32(4, queue.length ? 0 : 1, true);
+        buffer.set(bytes, 8);
+        return size;
       },
       tarve_wait_event_ready: (ms: number) => {
         counts.waits++;
@@ -123,7 +130,7 @@ describe("native event delivery while idle", () => {
   });
 
   test("a synchronous request blocks on the native wait instead of sleeping between polls", async () => {
-    const { bridge, native, stop } = await startBridge();
+    const { bridge, native, received, wake, stop } = await startBridge();
     const cell = new Int32Array(new SharedArrayBuffer(4));
     try {
       // Native blocks until its timeout when nothing arrives.
@@ -138,6 +145,11 @@ describe("native event delivery while idle", () => {
       });
       expect(bridge.requestSync({ type: "measure", requestId: "soon" } as never, 1000)).toEqual({ type: "measured", requestId: "soon" } as never);
       expect(native.counts.waits).toBe(1);
+      // The answer emptied native's queue; what native queues next still reaches the app on its wake.
+      native.queue.push({ type: "ready" } as NativeEvent);
+      wake();
+      await until(() => received.length > 0);
+      expect(received.map(event => event.type)).toEqual(["ready"]);
     } finally {
       await stop();
     }

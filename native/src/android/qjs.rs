@@ -3,7 +3,7 @@
 //!
 //! The bundle's prelude (packages/core/android/prelude.ts) builds the globals the core
 //! expects from `__tarveHost`: an FFI library with the C ABI Bun and Node.js load
-//! (`tarve_start`, `tarve_poll_event`, …), timers, TextEncoder, fetch and synchronous
+//! (`tarve_start`, `tarve_poll_events`, …), timers, TextEncoder, fetch and synchronous
 //! files. This loop runs the engine's jobs and timers, and wakes the bridge when the
 //! native runtime queues an event (`notify_host`) instead of polling it.
 
@@ -320,17 +320,17 @@ fn install<'js>(
                     loop {
                         // SAFETY: a writable buffer of its full length.
                         let n = unsafe {
-                            crate::bridge::tarve_poll_event(
+                            crate::bridge::tarve_poll_events(
                                 buffer.as_mut_ptr(),
                                 buffer.len() as u32,
                             )
                         };
                         if n > 0 {
-                            let event = &buffer[..n as usize];
-                            if event == APP_CLOSED {
+                            let batch = &buffer[..n as usize];
+                            if crate::bridge::batch_events(batch).any(|event| event == APP_CLOSED) {
                                 state.closed.set(true);
                             }
-                            return Ok(Some(TypedArray::new_copy(ctx, event)?));
+                            return Ok(Some(TypedArray::new_copy(ctx, batch)?));
                         }
                         if n < -1 {
                             let size = n.unsigned_abs() as usize;

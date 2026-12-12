@@ -1,8 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { NATIVE_ABI_VERSION, PROTOCOL_VERSION } from "../protocol";
-import { assertNativeAbiVersion, BunFfiBridge, drainNativeEvents, pollNativeEvent , documentJson } from "./index";
+import { assertNativeAbiVersion, BunFfiBridge, drainNativeEvents, documentJson } from "./index";
 import { NodeSetsCommand } from "../app/node-sets";
 import { decodeWire } from "./wire";
+import { NativeEventReader } from "./events";
+
+/** A batch entry's size (tarve_poll_events): its length, a flag, then the event padded to 8. */
+const entry = (event: Uint8Array) => 8 + ((event.length + 7) & ~7);
+
+/** Writes `event` as a batch entry at `at`, flagged when it emptied the queue: where the next goes. */
+function put(target: Uint8Array<ArrayBufferLike>, at: number, event: Uint8Array, emptied: boolean): number {
+  const view = new DataView(target.buffer, target.byteOffset);
+  view.setUint32(at, event.length, true);
+  view.setUint32(at + 4, emptied ? 1 : 0, true);
+  target.set(event, at + 8);
+  return at + entry(event);
+}
 
 describe("a signal flush's sets on a library with tarve_send_sets (Android QuickJS)", () => {
   /** A bridge on a stand-in library whose tarve_send_sets answers `code`. */
@@ -74,27 +87,60 @@ describe("native ABI compatibility", () => {
     const received: string[] = [];
     let polls = 0;
     let buffer: Uint8Array<ArrayBufferLike> = new Uint8Array(4);
+    // tarve_poll_events: the events that fit, each after its length and whether it emptied the
+    // queue, padded to 8, else the room the first needs.
     const poll = (target: Uint8Array<ArrayBufferLike>, capacity: number) => {
-        polls += 1;
-        const event = encoded[0];
-        if (!event) return 0;
-        if (event.length > capacity) return -event.length;
-        target.set(event);
-        encoded.shift();
-        return event.length;
+      polls += 1;
+      let written = 0;
+      while (encoded[0] && entry(encoded[0]) <= capacity - written) {
+        const event = encoded.shift()!;
+        written = put(target, written, event, encoded.length === 0);
+      }
+      return written || (encoded[0] ? -entry(encoded[0]) : 0);
     };
-    buffer = drainNativeEvents(buffer, poll, () => new Error("poll failed"), event => received.push(event.type));
+    buffer = drainNativeEvents(buffer, poll, () => new Error("poll failed"), event => received.push(event.type), new NativeEventReader());
     expect(received).toEqual(["ready", "error", "closed"]);
     expect(buffer.length).toBeGreaterThan(4);
-    expect(polls).toBe(6);
+    // Room for "ready" (24 bytes), "ready", room for "error" (48), "error", then "closed" (32),
+    // which emptied the queue: no call to find it empty.
+    expect(polls).toBe(5);
+  });
+
+  test("events of one batch come one by one before native is polled again", () => {
+    const [ready, closed] = [{ type: "ready" }, { type: "closed" }].map(event => new TextEncoder().encode(JSON.stringify(event)));
+    const batch = new Uint8Array(64);
+    const length = put(batch, put(batch, 0, ready!, false), closed!, false);
+    let polls = 0;
+    const poll = (target: Uint8Array<ArrayBufferLike>) => { polls += 1; target.set(batch.subarray(0, length)); return length; };
+    const reader = new NativeEventReader();
+    const buffer = new Uint8Array(64);
+    expect(reader.poll(buffer, poll, () => new Error("poll failed")).event).toEqual({ type: "ready" });
+    expect(reader.poll(buffer, poll, () => new Error("poll failed")).event).toEqual({ type: "closed" });
+    expect(polls).toBe(1);
+  });
+
+  test("a batch that emptied native's queue ends a drain without a call, and the next drain asks native again", () => {
+    const ready = new TextEncoder().encode(JSON.stringify({ type: "ready" }));
+    let polls = 0;
+    const poll = (target: Uint8Array<ArrayBufferLike>) => { polls += 1; return put(target, 0, ready, true); };
+    const reader = new NativeEventReader();
+    const received: string[] = [];
+    drainNativeEvents(new Uint8Array(64), poll, () => new Error("poll failed"), event => received.push(event.type), reader);
+    expect(received).toEqual(["ready"]);
+    expect(polls).toBe(1);
+    // What native queued after woke the bridge: that drain asks for it.
+    drainNativeEvents(new Uint8Array(64), poll, () => new Error("poll failed"), event => received.push(event.type), reader);
+    expect(received).toEqual(["ready", "ready"]);
+    expect(polls).toBe(2);
   });
 
   test("empty polling returns immediately and native poll errors propagate", () => {
     let polls = 0;
     const buffer = new Uint8Array(16);
-    expect(pollNativeEvent(buffer, () => { polls += 1; return 0; }, () => new Error("poll failed"))).toEqual({ buffer });
+    const reader = new NativeEventReader();
+    expect(reader.poll(buffer, () => { polls += 1; return 0; }, () => new Error("poll failed"))).toEqual({ buffer });
     expect(polls).toBe(1);
-    expect(() => pollNativeEvent(buffer, () => -1, () => new Error("poll failed"))).toThrow("poll failed");
+    expect(() => reader.poll(buffer, () => -1, () => new Error("poll failed"))).toThrow("poll failed");
   });
 });
 

@@ -1,5 +1,6 @@
 //! C ABI: caller-owned UTF-8 buffers, no borrowed pointers retained across calls.
 use crate::{
+    event::{Event, Records},
     protocol::{self, Command, Document},
     runtime,
 };
@@ -306,26 +307,68 @@ fn note_event_taken() {
     }
 }
 
+/// What precedes each event `tarve_poll_events` copies out: its length, then whether it emptied
+/// the queue.
+const BATCH_HEADER: usize = 8;
+
+/// The events of a batch `tarve_poll_events` copied out, in order.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn batch_events(mut batch: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (length, rest) = batch.split_first_chunk::<4>()?;
+        let length = u32::from_le_bytes(*length) as usize;
+        let event = rest.get(BATCH_HEADER - 4..BATCH_HEADER - 4 + length)?;
+        batch = rest
+            .get(BATCH_HEADER - 4 + length.next_multiple_of(8)..)
+            .unwrap_or_default();
+        Some(event)
+    })
+}
+
 pub struct Events {
-    /// Each event with when it was queued: the wait until JS takes it is a stat (`eventWait`).
-    queue: Mutex<VecDeque<(std::time::Instant, Vec<u8>)>>,
+    queue: Mutex<Queue>,
     wake: Condvar,
     wake_pipe: Mutex<WakePipe>,
+    /// The host takes the bytes events carry by handle (the document's `byteHandles`).
+    byte_handles: bool,
+}
+struct Queue {
+    /// Each event with when it was queued: the wait until JS takes it is a stat (`eventWait`).
+    events: VecDeque<(std::time::Instant, Vec<u8>)>,
+    /// The frequent events as records, for a host that reads them (`binaryEvents`).
+    records: Option<Records>,
 }
 impl Events {
-    fn new() -> Result<Self, String> {
+    fn new(records: bool) -> Result<Self, String> {
         Ok(Self {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(Queue {
+                events: VecDeque::new(),
+                records: records.then(Records::default),
+            }),
             wake: Condvar::new(),
             wake_pipe: Mutex::new(WakePipe::new()?),
+            byte_handles: false,
         })
     }
 
-    pub fn push(&self, event: serde_json::Value) {
+    /// Whether an event's bytes go as a handle (`crate::byte_handles::event_value`).
+    pub(crate) fn byte_handles(&self) -> bool {
+        self.byte_handles
+    }
+
+    pub fn push(&self, event: impl Into<Event>) {
+        let event = event.into();
         let should_wake = {
             let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-            let was_empty = queue.is_empty();
-            queue.push_back((std::time::Instant::now(), event.to_string().into_bytes()));
+            // Under the lock: a record names the strings the records queued before it defined.
+            let bytes = match (&event, queue.records.as_mut()) {
+                (Event::Frequent(event, window), Some(records)) => {
+                    records.write(event, window.as_deref())
+                }
+                _ => event.to_json(),
+            };
+            let was_empty = queue.events.is_empty();
+            queue.events.push_back((std::time::Instant::now(), bytes));
             was_empty
         };
         // Every waiter (tarve_wait_event, tarve_wait_event_ready) sees the push; none waits on a timer.
@@ -348,10 +391,91 @@ impl Events {
             .wait_timeout_while(
                 self.queue.lock().unwrap_or_else(|p| p.into_inner()),
                 timeout,
-                |queue| queue.is_empty(),
+                |queue| queue.events.is_empty(),
             )
             .unwrap_or_else(|p| p.into_inner());
-        !queue.is_empty()
+        !queue.events.is_empty()
+    }
+
+    /// Copies the first queued event to `ptr` (tarve_poll_event): its length, what it needs when
+    /// it does not fit (it stays queued), or 0 when none is queued.
+    ///
+    /// # Safety
+    /// `ptr` is null or writable for `capacity` bytes.
+    unsafe fn take_one(&self, ptr: *mut u8, capacity: u32) -> Result<i32, String> {
+        if ptr.is_null() || capacity == 0 {
+            return Err("Invalid output buffer".into());
+        }
+        let mut queue = self.queue.lock().map_err(|e| e.to_string())?;
+        let Some((_, data)) = queue.events.front() else {
+            drop(queue);
+            // Idle: the pages of what the window freed for this thread go back now.
+            crate::collect_if_released();
+            return Ok(0);
+        };
+        if data.len() > capacity as usize {
+            return Ok(-(data.len() as i32));
+        }
+        let (queued, data) = queue.events.pop_front().unwrap();
+        drop(queue);
+        note_event_taken();
+        crate::stats::record_event_wait(queued);
+        // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        }
+        Ok(data.len() as i32)
+    }
+
+    /// Copies the queued events that fit to `ptr`, in order (tarve_poll_events): each as its
+    /// length (u32 LE), a u32 LE that is 1 on the last when it emptied the queue (else 0), the
+    /// event and zeros to a multiple of 8. The bytes written, what the first event needs when it
+    /// does not fit (all stay queued), or 0 when none is queued.
+    ///
+    /// # Safety
+    /// `ptr` is null or writable for `capacity` bytes.
+    unsafe fn take_batch(&self, ptr: *mut u8, capacity: u32) -> Result<i32, String> {
+        if ptr.is_null() || capacity == 0 {
+            return Err("Invalid output buffer".into());
+        }
+        let capacity = capacity as usize;
+        let mut queue = self.queue.lock().map_err(|e| e.to_string())?;
+        let mut written = 0;
+        while let Some((_, data)) = queue.events.front() {
+            let size = BATCH_HEADER + data.len().next_multiple_of(8);
+            if size > capacity - written {
+                if written == 0 {
+                    return Ok(-(size as i32));
+                }
+                break;
+            }
+            let (queued, data) = queue.events.pop_front().unwrap();
+            crate::stats::record_event_wait(queued);
+            let mut header = [0; BATCH_HEADER];
+            header[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            header[4] = u8::from(queue.events.is_empty());
+            // SAFETY: `size` bytes from `written` lie within the caller's `capacity` (checked above).
+            unsafe {
+                let at = ptr.add(written);
+                std::ptr::copy_nonoverlapping(header.as_ptr(), at, BATCH_HEADER);
+                let at = at.add(BATCH_HEADER);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len());
+                std::ptr::write_bytes(at.add(data.len()), 0, size - BATCH_HEADER - data.len());
+            }
+            written += size;
+        }
+        let emptied = queue.events.is_empty();
+        drop(queue);
+        // Idle: the pages of what the window freed for this thread go back now. A batch that
+        // emptied the queue is the bridge's last call until native wakes it again.
+        if emptied {
+            crate::collect_if_released();
+        }
+        if written == 0 {
+            return Ok(0);
+        }
+        note_event_taken();
+        Ok(written as i32)
     }
 
     fn wake_pipe_name(&self) -> String {
@@ -376,7 +500,7 @@ struct Host {
 }
 static HOST: OnceLock<Mutex<Option<Host>>> = OnceLock::new();
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
-pub const ABI_VERSION: u32 = 12;
+pub const ABI_VERSION: u32 = 13;
 fn host() -> &'static Mutex<Option<Host>> {
     HOST.get_or_init(|| Mutex::new(None))
 }
@@ -576,6 +700,8 @@ fn validate_command(command: &Command, routed: bool) -> Result<(), String> {
 
 pub(crate) mod entry_points;
 mod pin;
+#[cfg(feature = "seam-bench")]
+mod seam_entry;
 use pin::pin_library;
 
 #[unsafe(no_mangle)]
@@ -600,7 +726,10 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
         #[cfg(target_os = "windows")]
         crate::d3d11::set_text_rendering(document.text_rendering.as_deref());
         crate::renderer::prewarm(document.renderer);
-        let events = Arc::new(Events::new()?);
+        let events = Arc::new(Events {
+            byte_handles: document.byte_handles,
+            ..Events::new(document.binary_events)?
+        });
         for event in entry_points::take_pending_plugin_events() {
             events.push(event);
         }
@@ -648,7 +777,7 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
 
 /// Returns the UTF-8 local IPC path used only to wake the Bun event loop.
 /// Windows uses a named pipe; Unix platforms use a Unix domain socket.
-/// Events themselves remain in the native FIFO and are consumed by tarve_poll_event().
+/// Events themselves remain in the native FIFO and are consumed by tarve_poll_events().
 /// A negative value is the required capacity and leaves the name unchanged for retry.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tarve_event_pipe_name(ptr: *mut u8, capacity: u32) -> i32 {
@@ -736,14 +865,14 @@ pub unsafe extern "C" fn tarve_wait_event(ptr: *mut u8, capacity: u32) -> i32 {
             .events
             .clone();
         let mut queue = events.queue.lock().map_err(|e| e.to_string())?;
-        while queue.is_empty() {
+        while queue.events.is_empty() {
             queue = events.wake.wait(queue).map_err(|e| e.to_string())?;
         }
-        let data = &queue.front().unwrap().1;
+        let data = &queue.events.front().unwrap().1;
         if data.len() > capacity as usize {
             return Ok(-(data.len() as i32));
         }
-        let (queued, data) = queue.pop_front().unwrap();
+        let (queued, data) = queue.events.pop_front().unwrap();
         drop(queue);
         note_event_taken();
         crate::stats::record_event_wait(queued);
@@ -775,41 +904,33 @@ pub extern "C" fn tarve_wait_event_ready(timeout_ms: u32) -> i32 {
     })
 }
 
-/// Non-blocking event dequeue for the Bun main runtime.
+fn host_events() -> Result<Arc<Events>, String> {
+    Ok(host()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .ok_or("App not started")?
+        .events
+        .clone())
+}
+
+/// Non-blocking dequeue of one event, for hosts other than the JS bridge.
 /// Positive = bytes copied; < -1 = required capacity (event retained); 0 = no queued event.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tarve_poll_event(ptr: *mut u8, capacity: u32) -> i32 {
-    guard(|| {
-        if ptr.is_null() || capacity == 0 {
-            return Err("Invalid output buffer".into());
-        }
-        let events = host()
-            .lock()
-            .map_err(|e| e.to_string())?
-            .as_ref()
-            .ok_or("App not started")?
-            .events
-            .clone();
-        let mut queue = events.queue.lock().map_err(|e| e.to_string())?;
-        let Some((_, data)) = queue.front() else {
-            drop(queue);
-            // Idle: the pages of what the window freed for this thread go back now.
-            crate::collect_if_released();
-            return Ok(0);
-        };
-        if data.len() > capacity as usize {
-            return Ok(-(data.len() as i32));
-        }
-        let (queued, data) = queue.pop_front().unwrap();
-        drop(queue);
-        note_event_taken();
-        crate::stats::record_event_wait(queued);
-        // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-        }
-        Ok(data.len() as i32)
-    })
+    // SAFETY: the caller's buffer, as `take_one` asks.
+    guard(|| unsafe { host_events()?.take_one(ptr, capacity) })
+}
+
+/// Non-blocking dequeue of every queued event that fits, in order, for the JS bridge
+/// (packages/core/src/bridge/events.ts): each as its length (u32 LE), a u32 LE that is 1 on the
+/// last when the batch emptied the queue (the bridge then waits for the wake pipe instead of
+/// calling again), then the event and zeros to a multiple of 8, so each starts 8-byte aligned.
+/// Positive = bytes written; < -1 = what the first event needs (none taken); 0 = no queued event.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_poll_events(ptr: *mut u8, capacity: u32) -> i32 {
+    // SAFETY: the caller's buffer, as `take_batch` asks.
+    guard(|| unsafe { host_events()?.take_batch(ptr, capacity) })
 }
 
 #[unsafe(no_mangle)]
@@ -843,12 +964,16 @@ pub extern "C" fn tarve_join() -> i32 {
                 .map_err(|_| "Window thread failed".to_string())?;
         }
         events.close_wake_pipe();
+        crate::byte_handles::clear();
         Ok(0)
     })
 }
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests;
+
+#[cfg(test)]
+mod event_queue_tests;
 
 #[cfg(all(test, any(target_os = "windows", unix)))]
 pub(crate) mod idle_tests;

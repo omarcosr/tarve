@@ -22,7 +22,7 @@ describe("createTrayController", () => {
     expect(sent).toHaveLength(1);
     const first = sent[0]!.tray!;
     expect(first.tooltip).toBe("Player");
-    expect(typeof first.iconData).toBe("string");
+    expect(JSON.parse(JSON.stringify(first)).iconData).toBe(PNG.slice(PNG.indexOf(",") + 1));
     expect(first.menu).toEqual([
       { id: "play", label: "Play" },
       { separator: true },
@@ -48,7 +48,7 @@ describe("createTrayController", () => {
   test("falls back to the app icon", () => {
     const { trays, sent } = harness(() => PNG);
     trays.tray({ tooltip: "x" });
-    expect(typeof sent[0]!.tray!.iconData).toBe("string");
+    expect(JSON.parse(JSON.stringify(sent[0]!.tray)).iconData).toBe(PNG.slice(PNG.indexOf(",") + 1));
   });
 
   test("a replaced tray ignores the old handle; remove clears the shell icon", () => {

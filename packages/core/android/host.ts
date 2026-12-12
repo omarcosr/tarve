@@ -17,6 +17,7 @@ export interface AndroidHost {
   send(payload: Uint8Array): number;
   /** `tarve_send_sets` (bridge/binding.ts): a `NodeSetsCommand`'s lists, encoded in Rust (native/src/qjs_sets.rs). */
   sendSets(ids: readonly string[], keys: readonly (string | undefined)[], values: readonly unknown[]): number;
+  /** The events native queued, as one batch of `tarve_poll_events`. */
   poll(): Uint8Array | undefined;
   lastError(): string;
   openExternal(target: string): number;

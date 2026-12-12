@@ -59,7 +59,7 @@ pub(crate) fn pending(mut client: &std::os::unix::net::UnixStream) -> u32 {
 
 #[test]
 fn an_idle_wake_pipe_carries_nothing_and_the_first_event_wakes_it_once() {
-    let events = Events::new().expect("wake pipe");
+    let events = Events::new(false).expect("wake pipe");
     let client = connect(&events.wake_pipe_name());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(pending(&client), 0, "no periodic wake while idle");
@@ -69,7 +69,7 @@ fn an_idle_wake_pipe_carries_nothing_and_the_first_event_wakes_it_once() {
 
 #[test]
 fn waiting_for_an_event_times_out_when_idle_and_wakes_on_the_push() {
-    let events = Arc::new(Events::new().expect("wake pipe"));
+    let events = Arc::new(Events::new(false).expect("wake pipe"));
     let started = Instant::now();
     assert!(!events.wait_ready(Duration::from_millis(40)));
     assert!(started.elapsed() >= Duration::from_millis(40));
@@ -91,7 +91,7 @@ fn waiting_for_an_event_times_out_when_idle_and_wakes_on_the_push() {
         "an event already queued answers at once"
     );
     assert_eq!(
-        events.queue.lock().unwrap().len(),
+        events.queue.lock().unwrap().events.len(),
         1,
         "waiting takes nothing"
     );

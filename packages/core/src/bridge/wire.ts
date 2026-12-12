@@ -11,6 +11,7 @@
  */
 import type { NativeCommand, NativeNode, SceneDocument, TreeMutation } from "../protocol";
 import { NODE_PROPS, STYLE_KEYS } from "./wire-keys";
+import { jsonNamingHandles, NativeBytes, type ByteHandles } from "./bytes";
 
 export const WIRE_MAGIC = 0x42575654; // "TVWB" read little-endian
 export const WIRE_VERSION = 2;
@@ -79,6 +80,13 @@ export class WireWriter {
   private nested = 0;
   private shapeKeys: string[] = [];
   private shapeIds: number[] = [];
+  /**
+   * Where `NativeBytes` go (the bridge's library): a frame names their handle. Without it a
+   * frame carries them as base64, as JSON does.
+   */
+  byteHandles: ByteHandles | undefined;
+  /** Handles of `once` payloads the frames since `releaseSent` carry. */
+  private sentOnce: number[] = [];
 
   /** The frame's bytes (a view of the reused buffer). */
   frame(): Uint8Array {
@@ -88,6 +96,22 @@ export class WireWriter {
   /** Drops a buffer grown for one large frame (a first render). */
   release(): void {
     if (this.bytes.length > 4 * 1048576) this.resize(65536);
+  }
+
+  /** Native read the frame (or will never): the handles of its `once` payloads go. */
+  releaseSent(): void {
+    const sent = this.sentOnce;
+    if (!sent.length) return;
+    this.sentOnce = [];
+    for (const handle of sent) this.byteHandles!.release(handle);
+  }
+
+  /** A payload's handle, put into native first when it has none there. */
+  private bytesHandle(bytes: NativeBytes, handles: ByteHandles): number {
+    if (!bytes.once) return bytes.handleIn(handles);
+    const handle = handles.put(bytes.bytes);
+    this.sentOnce.push(handle);
+    return handle;
   }
 
   begin(): void {
@@ -291,7 +315,9 @@ export class WireWriter {
             else this.value(item, keyId);
           }
         } else if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
-          this.value((value as { toJSON(): unknown }).toJSON(), keyId, shared);
+          // Bytes go into native beside the frame, which names their handle; no bytes stay "".
+          if (value instanceof NativeBytes && this.byteHandles && value.bytes.byteLength) this.value(this.bytesHandle(value, this.byteHandles), 0);
+          else this.value((value as { toJSON(): unknown }).toJSON(), keyId, shared);
         } else {
           this.object(value as Record<string, unknown>);
         }
@@ -628,7 +654,8 @@ export class WireWriter {
       }
       default: {
         const start = this.beginOp(OP.JSON);
-        this.str(JSON.stringify(command), false);
+        const handles = this.byteHandles;
+        this.str(handles ? jsonNamingHandles(command, bytes => this.bytesHandle(bytes, handles)) : JSON.stringify(command), false);
         this.endOp(start);
       }
     }

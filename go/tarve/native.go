@@ -12,6 +12,7 @@ import (
 // purego.SyscallN (no cgo, no reflection wrapper).
 type library struct {
 	abi, start, send, wait, lastError, join uintptr
+	bytesPut, bytesRelease                  uintptr
 	// prewarm is optional (0 in older libraries).
 	prewarm uintptr
 }
@@ -28,6 +29,7 @@ func openLibrary(path string) (*library, error) {
 	}{
 		{"tarve_abi_version", &l.abi}, {"tarve_start", &l.start}, {"tarve_send", &l.send},
 		{"tarve_wait_event", &l.wait}, {"tarve_last_error", &l.lastError}, {"tarve_join", &l.join},
+		{"tarve_bytes_put", &l.bytesPut}, {"tarve_bytes_release", &l.bytesRelease},
 	} {
 		if *s.addr, err = dlsym(handle, s.name); err != nil {
 			return nil, err
@@ -82,6 +84,22 @@ func (l *library) waitEvent(buf []byte) ([]byte, []byte, error) {
 		}
 	}
 }
+
+// putBytes copies b into native under a handle a document or command names in place of base64.
+func (l *library) putBytes(b []byte) (uint32, error) {
+	var p uintptr
+	if len(b) > 0 {
+		p = uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	}
+	r, _, _ := purego.SyscallN(l.bytesPut, p, uintptr(len(b)))
+	runtime.KeepAlive(b)
+	if handle := uint32(r); handle != 0 {
+		return handle, nil
+	}
+	return 0, l.err()
+}
+
+func (l *library) releaseBytes(handle uint32) { purego.SyscallN(l.bytesRelease, uintptr(handle)) }
 
 func (l *library) joinThread() error {
 	r, _, _ := purego.SyscallN(l.join)

@@ -1,7 +1,6 @@
 package tarve
 
 import (
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
@@ -271,9 +270,17 @@ func (a *App) Tray(options TrayOptions) {
 			icon = a.options.AppIdentity.Icon
 		}
 	}
+	var iconHandle uint32
 	if icon != "" && icon != a.trayIconSent {
 		if bytes, err := os.ReadFile(nativeAssetPath(icon)); err == nil {
-			tray["iconData"] = base64.StdEncoding.EncodeToString(bytes)
+			if len(bytes) == 0 {
+				tray["iconData"] = ""
+			} else if iconHandle, err = a.bridge.putBytes(bytes); err != nil {
+				a.reportError("bridge", err)
+				return
+			} else {
+				tray["iconData"] = iconHandle
+			}
 			a.trayIconSent = icon
 		}
 	}
@@ -281,6 +288,9 @@ func (a *App) Tray(options TrayOptions) {
 		tray["tooltip"] = options.Tooltip
 	}
 	a.sendPublic(S{"type": "tray", "tray": tray})
+	if iconHandle != 0 {
+		a.bridge.releaseBytes(iconHandle)
+	}
 	// A replacing tray has no new answer coming (the native icon is updated in place).
 	if a.trayState != nil && options.OnAvailability != nil {
 		options.OnAvailability(*a.trayState)

@@ -7,7 +7,7 @@ use std::{
 
 #[test]
 fn unix_socket_wakes_once_per_empty_to_nonempty_queue_transition() {
-    let events = Events::new().expect("wake socket");
+    let events = Events::new(false).expect("wake socket");
     let name = events.wake_pipe_name();
     let mut client = UnixStream::connect(&name).expect("connect wake socket client");
     client
@@ -29,6 +29,7 @@ fn unix_socket_wakes_once_per_empty_to_nonempty_queue_transition() {
         .queue
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .events
         .clear();
     events.push(serde_json::json!({"type":"third"}));
     client.read_exact(&mut byte).expect("read rearmed wake");

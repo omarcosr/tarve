@@ -410,12 +410,12 @@ describe("controlled native reconciliation", () => {
     const app = createApp(() => <Window><TitleBar /></Window>, { bridge, icon: png });
     await app.ready;
     const tray = app.tray({ tooltip: "Tray" });
-    const sent = bridge.commands.at(-1) as { tray: { iconData?: string } };
-    expect(sent.tray.iconData).toBe(png.slice(png.indexOf(",") + 1));
+    const sentIcon = () => (JSON.parse(JSON.stringify(bridge.commands.at(-1))) as { tray: { iconData?: string } }).tray.iconData;
+    expect(sentIcon()).toBe(png.slice(png.indexOf(",") + 1));
     tray.update({ tooltip: "again" });
-    expect((bridge.commands.at(-1) as { tray: { iconData?: string } }).tray.iconData).toBeUndefined();
+    expect(sentIcon()).toBeUndefined();
     tray.update({ icon: "data:image/png;base64,AAAA" });
-    expect((bridge.commands.at(-1) as { tray: { iconData?: string } }).tray.iconData).toBe("AAAA");
+    expect(sentIcon()).toBe("AAAA");
     app.close();
   });
 
@@ -604,6 +604,8 @@ describe("controlled native reconciliation", () => {
     bridge.emit({ type: "submit", id: "chat", value: "hello" });
     bridge.emit({ type: "paste", id: "input", files: ["C:\\tmp\\a.png"] });
     bridge.emit({ type: "paste", id: "input", image: { width: 1, height: 1, rgba: Buffer.from([1, 2, 3, 4]).toString("base64") } });
+    // The FFI bridge took the pixels native left under a byte handle.
+    bridge.emit({ type: "paste", id: "input", image: { width: 1, height: 1, rgba: new Uint8Array([5, 6, 7, 8]) } });
     bridge.emit({ type: "paste", id: "input" });
     await Bun.sleep(0);
 
@@ -611,6 +613,7 @@ describe("controlled native reconciliation", () => {
     expect(pasted).toEqual([
       { kind: "files", files: ["C:\\tmp\\a.png"] },
       { kind: "image", width: 1, height: 1, rgba: new Uint8Array([1, 2, 3, 4]) },
+      { kind: "image", width: 1, height: 1, rgba: new Uint8Array([5, 6, 7, 8]) },
     ]);
     app.close();
   });
