@@ -26,6 +26,8 @@ allow = [
   "CDLA-Permissive-2.0",
   "ISC",
   "MIT",
+  # encase (Bevy's GPU buffer layouts): MIT without the attribution clause
+  "MIT-0",
   "MPL-2.0",
   "Unicode-3.0",
   # finl_unicode (comrak): Unicode data tables
