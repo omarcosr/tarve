@@ -488,6 +488,11 @@ fn a_scene_device_lost_each_time_it_is_made_is_reported_once_and_not_made_again(
             "reported before giving up: {reported:?}"
         );
         lose_own_device(&scenes);
+        // A remake rendering on a slow (software) GPU can outlast the window after which
+        // remakes are forgiven (tests.rs covers that decay): these losses come in a row.
+        if let Some(at) = scenes.own_remade_at.as_mut() {
+            *at = Instant::now();
+        }
         tree = moved_box(x);
         reported = settle(&mut scenes, &mut tree);
     }
@@ -980,13 +985,15 @@ fn a_texture_that_cannot_load_reports_an_error_and_its_mesh_draws_untextured() {
     let mut tree = document(entities);
     let mut scenes = Scenes::new();
     let mut events = Vec::new();
-    // The files are read on Bevy's IO threads: syncs until both report and the scene settles.
+    // The files are read on Bevy's IO threads: syncs until both report, then until the scene
+    // settles, which takes syncs, not time.
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    while events.len() < 2 || scenes.animating() {
+    while events.len() < 2 {
         events.extend(scenes.sync(&mut tree, None, 1.0));
-        assert!(Instant::now() < deadline, "no settled report: {events:?}");
+        assert!(Instant::now() < deadline, "no report: {events:?}");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    events.extend(settle(&mut scenes, &mut tree));
     let _ = std::fs::remove_file(&garbled);
     for id in ["box", "dots"] {
         let error = events
