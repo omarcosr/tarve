@@ -1,5 +1,5 @@
 {
-  "$comment": "Bytes, checked by scripts/size-budget.ts in ci.yml. Set to CI-built sizes plus 3%, rounded up to 100 kB: the native libraries and the tarball as CI packs it (111,381,467 bytes), both built after the changes since 0.14.0 (1ce2036 onwards), which added the weight over 0.14.0's. 0.16.0 raised the native budgets to its CI-built sizes plus 3%: the full libraries embed Bevy for <scene> (the scene3d feature, about +42.7 MB, accepted with a plan to slim it later), and every Windows variant grew with the bitmap Canvas 2D (vello_cpu), ImageBitmap/EXIF decoding and the D3D11 exact-coverage paths. Raising one is a deliberate change: do it in the change that adds the weight, with the reason. Shrinking never justifies a performance regression (AGENTS.md).",
+  "$comment": "Bytes, checked by scripts/size-budget.ts in ci.yml. Set to CI-built sizes plus 3%, rounded up to 100 kB: the native libraries and the tarball as CI packs it (111,381,467 bytes), both built after the changes since 0.14.0 (1ce2036 onwards), which added the weight over 0.14.0's. 0.16.0 raised the native budgets and the tarball's (141,845,565 bytes as CI packed it) to its CI-built sizes plus 3%: the full libraries embed Bevy for <scene> (the scene3d feature, about +42.7 MB, accepted with a plan to slim it later), and every Windows variant grew with the bitmap Canvas 2D (vello_cpu), ImageBitmap/EXIF decoding and the D3D11 exact-coverage paths. Raising one is a deliberate change: do it in the change that adds the weight, with the reason. Shrinking never justifies a performance regression (AGENTS.md).",
   "native": {
     "win32-x64": {
       "full": 76700000,
@@ -17,6 +17,6 @@
     }
   },
   "package": {
-    "tarve-core": 114800000
+    "tarve-core": 146200000
   }
 }
