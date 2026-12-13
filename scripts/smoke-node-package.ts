@@ -28,6 +28,20 @@ async function run(command: string[], timeoutMs = 60_000): Promise<void> {
   }
 }
 
+// Windows releases an exited process's executable and working directory a moment after its exit
+// is reported (CI removed this directory 1 ms after NodeApp.exe exited, and got EBUSY), and
+// Bun's rm ignores maxRetries: tries again on EBUSY alone, for up to 10 s.
+async function removeDirectory(path: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rm(path, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EBUSY" || attempt === 50) throw error;
+      await Bun.sleep(200);
+    }
+  }
+}
+
 try {
   await writeFile(join(directory, "package.json"), JSON.stringify({ name: "tarve-node-consumer", private: true, type: "module" }));
   await mkdir(join(directory, "assets"));
@@ -43,5 +57,5 @@ try {
   await run([executable]);
   console.log("Tarve Node-only package smoke PASS");
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await removeDirectory(directory);
 }
