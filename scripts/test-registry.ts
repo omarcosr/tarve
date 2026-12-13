@@ -165,4 +165,5 @@ export const SCENARIOS: Scenario[] = [
   bun("android-bun", "packages/core/cli.ts", ["android", "manual"], {
     ...plain, args: ["build", "scripts/android-bun-smoke.tsx", "--target", "android-x64", "--runtime", "bun", "--permission", "CAMERA"],
   }),
+  bun("android-features", "scripts/android-features-smoke.ts", ["android", "manual"], { ...plain, script: "smoke:android-features" }),
 ];
