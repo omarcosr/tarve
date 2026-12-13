@@ -357,7 +357,7 @@ jobs:
           TARVE_SMOKE_FORCED_WGPU: "0"
           # smoke:runtime-parity, smoke:txiki-shims and smoke:headless-runtimes run beside this job
           # (windows-x64-runtimes, windows-x64-headless-runtimes).
-          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:runtime-parity,smoke:txiki-shims
+          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:runtime-parity,smoke:txiki-shims,test:scene3d
           # No one works on the runner: windows may take the foreground, so the
           # accessibility smoke (keyboard focus) runs too.
           TARVE_BACKGROUND: "0"
@@ -377,6 +377,68 @@ jobs:
             dist/*-real.png
             work/*.png
           retention-days: 14
+
+  # The 3D scene tests (bun run test:scene3d), which the gates leave out: each makes a GPU device
+  # and a Bevy app, minutes apiece on these runners' software GPUs (WARP, lavapipe).
+  scene3d:
+    name: ${{ matrix.title }} 3D scene tests
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, title: "Windows x64", cache: windows-x64 }
+          - { os: ubuntu-26.04, title: "Linux x64", cache: linux-x64 }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          prefix-key: v1-rust
+          shared-key: ${{ matrix.cache }}
+          save-if: false
+
+      - name: Install Linux native and GPU dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers
+
+      # The newer WARP next to the test binary, as in the release gate (see there).
+      - name: Install WARP next to the native tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $package = "$env:RUNNER_TEMP\warp.zip"
+          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/1.0.23 -OutFile $package
+          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
+          if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "unexpected WARP package hash $hash" }
+          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\warp"
+          $warp = "$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll"
+          $built = cargo test --manifest-path native/Cargo.toml --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
+          if (-not $tests) { throw "no native test executables" }
+          foreach ($test in $tests) { Copy-Item $warp (Split-Path $test) -Force; "WARP -> $(Split-Path $test)" }
+
+      - name: 3D scene tests
+        run: bun run test:scene3d
 
   # The release gate's longest steps, each in a job of its own beside it: the same app under every
   # runtime (Bun, Node SEA, txiki.js) and the node:* shims inside a txiki.js executable.

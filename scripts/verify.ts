@@ -10,6 +10,9 @@ const allSteps = [
   "check",
   "lint",
   "test",
+  // Every 3D scene test makes a GPU device and a Bevy app: minutes on a software GPU, so CI
+  // runs them in a job of their own (ci.yml, scene3d).
+  "test:scene3d",
   "test:package-clean",
   "test:release-policy",
   "smoke",
