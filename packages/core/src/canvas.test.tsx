@@ -1317,9 +1317,11 @@ await app.closed;
 process.exit(0);
 `;
   // A GPU window starts on the CPU renderer until its device exists, unless TARVE_CPU_FIRST=0.
+  // Forced Vello needs a real GPU adapter: TARVE_SMOKE_FORCED_WGPU=0 leaves it out, as the smokes do.
+  const forcedWgpu = process.env.TARVE_SMOKE_FORCED_WGPU !== "0";
   const renderers = process.platform === "win32"
     ? [{ name: "CPU", renderer: "cpu", env: {}, backend: /^Cpu$/ }, { name: "D3D11", renderer: "gpu", env: { TARVE_CPU_FIRST: "0" }, backend: /^D3d11$/ },
-      { name: "Vello", renderer: "gpu", env: { WGPU_BACKEND: "dx12" }, backend: /^Gpu\(/ }]
+      ...(forcedWgpu ? [{ name: "Vello", renderer: "gpu", env: { WGPU_BACKEND: "dx12" }, backend: /^Gpu\(/ }] : [])]
     : [{ name: "CPU", renderer: "cpu", env: {}, backend: /^Cpu$/ }, { name: "Vello", renderer: "gpu", env: {}, backend: /^Gpu\(/ }];
   for (const { name, renderer, env, backend } of renderers) {
     test.skipIf(!hasNative)(name, async () => {

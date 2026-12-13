@@ -365,6 +365,8 @@ jobs:
 
       # Tests that need the native library the release gate built (they skip without it).
       - name: Node runtime, hot-reload and pointerFunction tests
+        env:
+          TARVE_SMOKE_FORCED_WGPU: "0"
         run: bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts
 
       - name: Upload visual captures
