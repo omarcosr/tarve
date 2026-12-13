@@ -2746,7 +2746,11 @@ impl TextEngine {
         cache.sizes.clear();
         cache.natural = None;
         if cache.inline_items == inline.items {
-            if let Some(at) = cache.inline.iter().position(|measured| measured.wrap == key) {
+            if let Some(at) = cache
+                .inline
+                .iter()
+                .position(|measured| measured.wrap == key)
+            {
                 // Most recent last: the content sizes every layout asks for stay.
                 let measured = cache.inline.remove(at);
                 inline.positions.clone_from(&measured.positions);

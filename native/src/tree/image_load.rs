@@ -1,8 +1,6 @@
 //! Images loaded whole while the update is applied (raw pixels, SVGs, shell icons), and the
 //! renderer of SVG sources.
-use super::image_decode::{
-    decode_raster_oriented, encoded_bytes, looks_like_svg, rgba_image_data,
-};
+use super::image_decode::{decode_raster_oriented, encoded_bytes, looks_like_svg, rgba_image_data};
 use super::*;
 
 pub(super) fn load_image_data(node: &Node) -> Result<ImageData, String> {

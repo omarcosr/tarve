@@ -60,7 +60,11 @@ fn assert_quadrants(rgba: &[u8], (width, height): (u32, u32), expected: [[u8; 3]
         let at = (y * width + x) as usize * 4;
         let pixel = &rgba[at..at + 4];
         assert!(
-            pixel[..3].iter().zip(colour).all(|(a, e)| a.abs_diff(e) <= 6) && pixel[3] == 255,
+            pixel[..3]
+                .iter()
+                .zip(colour)
+                .all(|(a, e)| a.abs_diff(e) <= 6)
+                && pixel[3] == 255,
             "{what}: quadrant {index} is {pixel:?}, expected {colour:?}"
         );
     }
@@ -97,7 +101,9 @@ fn quadrants_png(width: u32, height: u32, orientation: u8) -> Vec<u8> {
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().unwrap();
-    writer.write_chunk(png::chunk::eXIf, &exif(orientation)).unwrap();
+    writer
+        .write_chunk(png::chunk::eXIf, &exif(orientation))
+        .unwrap();
     writer
         .write_image_data(quadrants(width, height).as_raw())
         .unwrap();
@@ -127,13 +133,19 @@ fn jpeg_files_data_and_fetched_bytes_lay_out_and_show_turned_as_their_exif_orien
         ));
         let mut data = image_node(&format!("data {orientation}"), "", style());
         data.extra_mut().image = Some(
-            serde_json::from_value(json!({"kind": "encoded", "key": format!("data {orientation}"),
+            serde_json::from_value(
+                json!({"kind": "encoded", "key": format!("data {orientation}"),
                 "data": base64::engine::general_purpose::STANDARD.encode(fixture),
-                "mediaType": "image/jpeg"}))
+                "mediaType": "image/jpeg"}),
+            )
             .unwrap(),
         );
         children.push(data);
-        children.push(image_node(&format!("fetched {orientation}"), &url(orientation), style()));
+        children.push(image_node(
+            &format!("fetched {orientation}"),
+            &url(orientation),
+            style(),
+        ));
     }
     let mut tree = Tree::new(root(children));
     tree.compute(400.0, 3000.0).unwrap();
@@ -148,7 +160,11 @@ fn jpeg_files_data_and_fetched_bytes_lay_out_and_show_turned_as_their_exif_orien
     for orientation in 1..=8u8 {
         let size = turned((32, 16), orientation);
         let file = &files[usize::from(orientation) - 1];
-        for (id, key) in [("file", file.clone()), ("data", format!("data {orientation}")), ("fetched", url(orientation))] {
+        for (id, key) in [
+            ("file", file.clone()),
+            ("data", format!("data {orientation}")),
+            ("fetched", url(orientation)),
+        ] {
             let what = format!("{id} {orientation}");
             let rect = tree.entries[&what].rect;
             assert_eq!(
@@ -179,12 +195,23 @@ fn a_turned_jpeg_or_png_drawn_small_decodes_reduced_then_turned() {
             let mut tree = Tree::new(root(vec![image_node("photo", &src, json!({"width": 40}))]));
             tree.compute(400.0, 300.0).unwrap();
             let rect = tree.entries["photo"].rect;
-            assert_eq!(rect.height(), f64::from(40 * natural.1 / natural.0), "{what}");
+            assert_eq!(
+                rect.height(),
+                f64::from(40 * natural.1 / natural.0),
+                "{what}"
+            );
             repaint(&mut tree, 1.0);
             tree.finish_image_decodes();
             let size = tree.image_decoded_size(&src).unwrap().0;
-            assert!(size.0 < natural.0, "{what}: decoded at {size:?}, below its size");
-            assert_eq!(size.0 * natural.1, size.1 * natural.0, "{what}: {size:?} as turned");
+            assert!(
+                size.0 < natural.0,
+                "{what}: decoded at {size:?}, below its size"
+            );
+            assert_eq!(
+                size.0 * natural.1,
+                size.1 * natural.0,
+                "{what}: {size:?} as turned"
+            );
             let rgba = tree.image_cache_bytes(&src).unwrap();
             assert_quadrants(&rgba, size, shown(orientation), &what);
             let _ = std::fs::remove_file(src);

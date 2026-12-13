@@ -38,14 +38,13 @@ use windows::{
                 D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
                 D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-                D3D11_STENCIL_OP_DECR_SAT,
-                D3D11_STENCIL_OP_INCR_SAT, D3D11_STENCIL_OP_KEEP, D3D11_SUBRESOURCE_DATA,
-                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-                D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, D3D11CreateDevice,
-                ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView,
-                ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
-                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                D3D11_STENCIL_OP_DECR_SAT, D3D11_STENCIL_OP_INCR_SAT, D3D11_STENCIL_OP_KEEP,
+                D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
+                D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState,
+                ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout,
+                ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::{
                 Common::DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -3855,8 +3854,7 @@ impl D3d11Graphics {
                     continue;
                 }
             };
-            let absorbed =
-                Self::glass_to_merge(&self.commands, &self.beyond_requests, index, key);
+            let absorbed = Self::glass_to_merge(&self.commands, &self.beyond_requests, index, key);
             if absorbed.is_empty() {
                 index += 1;
                 continue;
@@ -8168,13 +8166,7 @@ mod tests {
             },
         );
         for at in [2, 1] {
-            D3d11Graphics::remove_command(
-                &mut commands,
-                &mut Vec::new(),
-                &mut [],
-                &mut spans,
-                at,
-            );
+            D3d11Graphics::remove_command(&mut commands, &mut Vec::new(), &mut [], &mut spans, at);
         }
         let (start, end) = spans[&7].commands;
         assert_eq!(firsts(&commands[start..end]), [12, 15]);

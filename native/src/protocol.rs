@@ -168,10 +168,18 @@ pub struct CanvasPayload {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum CanvasImageSource {
-    Path { path: String },
-    Image { image: Box<ImageSource> },
-    Canvas { canvas: String },
-    Bitmap { bitmap: crate::tree::offscreen::BitmapImage },
+    Path {
+        path: String,
+    },
+    Image {
+        image: Box<ImageSource>,
+    },
+    Canvas {
+        canvas: String,
+    },
+    Bitmap {
+        bitmap: crate::tree::offscreen::BitmapImage,
+    },
 }
 
 /// A node's style object, shared between nodes with equal styles.

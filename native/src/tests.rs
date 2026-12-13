@@ -7297,9 +7297,10 @@ impl crate::paint::PaintTarget for PaintRecorder {
                 })
                 .fold(f64::INFINITY, f64::min),
         );
-        self.glyph_baseline.push(glyphs.first().map_or(f64::NAN, |glyph| {
-            (transform * vello::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y))).y
-        }));
+        self.glyph_baseline
+            .push(glyphs.first().map_or(f64::NAN, |glyph| {
+                (transform * vello::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y))).y
+            }));
         self.glyphs.push((color, transform));
         self.glyph_clips
             .push(self.clips.iter().rev().find_map(|clip| *clip));

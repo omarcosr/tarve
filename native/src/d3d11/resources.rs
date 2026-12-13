@@ -299,10 +299,7 @@ pub(super) fn create_picture_texture(
     let mut view = None;
     unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
         .map_err(win_error)?;
-    Ok((
-        texture,
-        view.ok_or("D3D11 picture view was not created")?,
-    ))
+    Ok((texture, view.ok_or("D3D11 picture view was not created")?))
 }
 
 pub(super) fn create_rgba_texture(

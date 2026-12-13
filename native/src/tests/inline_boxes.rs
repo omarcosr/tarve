@@ -96,7 +96,12 @@ fn field_and_button(content: &str, field_width: f64) -> Node {
         json!({"width": field_width, "height": 24}),
         vec![],
     );
-    let mut button = node("go", "button", json!({"padding": 4, "fontSize": 16}), vec![]);
+    let mut button = node(
+        "go",
+        "button",
+        json!({"padding": 4, "fontSize": 16}),
+        vec![],
+    );
     button.text = "Go".into();
     let mut text = node("p", "text", json!({"fontSize": 16}), vec![field, button]);
     text.text = content.into();
@@ -120,7 +125,12 @@ const FIELD_AND_BUTTON: &str = "Name \u{FFFC} then \u{FFFC} end";
 #[test]
 fn a_control_resized_moves_the_controls_after_it() {
     let mut tree = laid_out(field_and_button(FIELD_AND_BUTTON, 80.0), 600.0);
-    let field = node("field", "input", json!({"width": 200, "height": 24}), vec![]);
+    let field = node(
+        "field",
+        "input",
+        json!({"width": 200, "height": 24}),
+        vec![],
+    );
     tree.patch(vec![field]).unwrap();
     tree.compute(600.0, 400.0).unwrap();
     let fresh = laid_out(field_and_button(FIELD_AND_BUTTON, 200.0), 600.0);
@@ -176,7 +186,12 @@ fn control_paragraph(id: &str) -> Node {
         controls.push(if index % 2 == 0 {
             inline_input(&key, "value")
         } else {
-            let mut button = node(&key, "button", json!({"padding": 4, "fontSize": 14}), vec![]);
+            let mut button = node(
+                &key,
+                "button",
+                json!({"padding": 4, "fontSize": 14}),
+                vec![],
+            );
             button.text = "Go".into();
             button
         });
@@ -303,13 +318,23 @@ fn a_text_holding_a_control_paints_the_same_back_from_far_offscreen() {
                     json!({"width": 40, "height": 16, "background": "#ff0000"}),
                     vec![],
                 );
-                let mut text = node(&format!("t{i}"), "text", json!({"fontSize": 14}), vec![mark]);
+                let mut text = node(
+                    &format!("t{i}"),
+                    "text",
+                    json!({"fontSize": 14}),
+                    vec![mark],
+                );
                 text.text = format!("Row {i} \u{FFFC} end");
                 text
             })
             .collect();
         let column = node("c", "column", json!({"direction": "column"}), rows);
-        let scroll = node("s", "scroll", json!({"flex": 1, "minHeight": 0}), vec![column]);
+        let scroll = node(
+            "s",
+            "scroll",
+            json!({"flex": 1, "minHeight": 0}),
+            vec![column],
+        );
         root(vec![scroll])
     };
     let mut tree = Tree::new(list());

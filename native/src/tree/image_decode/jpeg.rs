@@ -86,8 +86,7 @@ pub(super) fn jpeg_header(reader: &mut impl Read) -> Option<((u32, u32), Orienta
                 let [_precision, h0, h1, w0, w1, ..] = segment[..] else {
                     return None;
                 };
-                let (width, height) =
-                    (u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1]));
+                let (width, height) = (u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1]));
                 if width == 0 || height == 0 {
                     return None;
                 }

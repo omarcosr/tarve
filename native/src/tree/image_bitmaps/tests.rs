@@ -251,9 +251,17 @@ fn an_image_bitmap_as_it_is_shares_its_pixels_and_crops_as_any_image() {
 fn an_image_turns_as_its_exif_says_and_crops_and_flips_as_it_shows() {
     // Rotate 90° clockwise (EXIF 6): the left pixel ends on top. 90° counterclockwise (8): at the
     // bottom. Mirrored, then 90° clockwise (7): at the bottom.
-    for (orientation, shown) in [(6, [RED, BLUE, GREEN]), (8, [GREEN, BLUE, RED]), (7, [GREEN, BLUE, RED])] {
+    for (orientation, shown) in [
+        (6, [RED, BLUE, GREEN]),
+        (8, [GREEN, BLUE, RED]),
+        (7, [GREEN, BLUE, RED]),
+    ] {
         let file = png_turned(&rows(&[RED, BLUE, GREEN]), 3, 1, orientation);
-        assert_eq!(bitmap(json!({}), &file), (rows(&shown), 1, 3), "{orientation}");
+        assert_eq!(
+            bitmap(json!({}), &file),
+            (rows(&shown), 1, 3),
+            "{orientation}"
+        );
         let [top, middle, bottom] = shown;
         assert_eq!(
             bitmap(json!({"flipY": true}), &file),

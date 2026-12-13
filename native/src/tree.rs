@@ -30,10 +30,10 @@ use vello::{
 };
 mod boundaries;
 mod canvas_nodes;
-pub(crate) mod image_bitmaps;
-pub(crate) mod offscreen;
 mod css_layout;
 mod entries;
+pub(crate) mod image_bitmaps;
+pub(crate) mod offscreen;
 #[cfg(test)]
 pub(crate) use css_layout::css_track_list;
 pub(crate) use entries::{Entries, EntryKey, NodeKey};
