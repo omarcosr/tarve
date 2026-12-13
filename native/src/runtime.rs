@@ -1200,6 +1200,7 @@ impl ApplicationHandler<Command> for Host {
         match command {
             Command::OpenWindow { window, document } => self.open(event_loop, window, *document),
             // Every window's `about_to_wait`, which follows, takes the device.
+            #[cfg(windows)]
             Command::GpuReady => {}
             Command::ToWindow { window, command } => match *command {
                 // The tray, notifications and the media session are the app's, not a window's.

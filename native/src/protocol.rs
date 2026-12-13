@@ -1878,6 +1878,7 @@ pub enum Command {
     #[serde(skip)]
     RichReady,
     /// The GPU device the first frames were drawn without exists: windows switch to it.
+    #[cfg(windows)]
     #[serde(skip)]
     GpuReady,
     #[serde(skip)]

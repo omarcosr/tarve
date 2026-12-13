@@ -1186,9 +1186,8 @@ impl Tree {
     /// placing each alone.
     fn places_together(&self) -> bool {
         #[cfg(test)]
-        if self.placement_batches_off {
-            return false;
-        }
+        return !self.placement_batches_off;
+        #[cfg(not(test))]
         true
     }
 
