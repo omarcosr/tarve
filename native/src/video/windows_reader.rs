@@ -5,7 +5,7 @@
 
 use super::windows_shared::{SendCom, plane_array_view, win};
 use super::windows_stream::{RemoteStream, VIDEO_WINDOW, content_type, streamable};
-use crate::d3d11::VideoView;
+use crate::d3d11::{TextureView, VideoView};
 use crate::downmix::Downmix;
 use crate::media::OutputMix;
 use crate::media::remote::{Stream, is_remote};
@@ -69,6 +69,40 @@ pub(super) struct Info {
     pub duration: Option<f64>,
     /// Channels and rate of the sound, if any.
     audio: Option<(u16, u32)>,
+}
+
+/// What the app saw of a video that goes on in another player (on the renderer's next
+/// device, or the Media Engine standing in for a reader): the new one starts there and
+/// sends none of the events the app already had.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Resume {
+    pub time: f64,
+    pub playing: bool,
+    pub ended: bool,
+    /// An app seek still waiting for its `seeked`.
+    pub seeking: bool,
+    /// `waiting` was reported, and no `canplay` since.
+    pub waiting: bool,
+    /// The audio stream playing (`audioTracks`), when chosen; numbered as `ids` says.
+    pub track: Option<u32>,
+    /// Whose stream numbers the app's `audioTracks` ids are.
+    pub ids: TrackIds,
+    /// The app chose a track no `audiotracks` told it is playing yet.
+    pub announce: bool,
+    /// The time of the picture on screen, when known.
+    pub picture: Option<f64>,
+    /// `loadedmetadata` was reported.
+    pub metadata: bool,
+    /// `canplay` was reported.
+    pub can_play: bool,
+}
+
+/// The Source Reader and the Media Engine number a file's audio streams differently (the same
+/// stream can be 0 for one and 2 for the other): ids from one mean nothing to the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrackIds {
+    Reader,
+    Engine,
 }
 
 /// Decoded sound waiting for the output, and how much of it the output took.
@@ -232,6 +266,7 @@ struct Shown {
     /// `None` for a parked video's own copy of its picture.
     _sample: Option<SendCom<IMFSample>>,
     view: VideoView,
+    time: f64,
 }
 
 pub(super) struct ReaderPlayer {
@@ -286,6 +321,16 @@ pub(super) struct ReaderPlayer {
     waiting: bool,
     /// `canplay` was reported for this source.
     can_play: bool,
+    /// Goes on from a player that reported `loadedmetadata`: not sent again.
+    quiet_metadata: bool,
+    /// Whose numbers the app's `audioTracks` ids are: another player's until this one
+    /// reports its own.
+    ids: TrackIds,
+    /// `audiotracks` is due once the file's streams are known: the app chose one while
+    /// this player opened, or its ids are another player's.
+    announce_tracks: bool,
+    /// The picture the player it went on from showed, until this one shows its own.
+    resumed_picture: Option<f64>,
     /// The last `buffered` reported with `progress`.
     last_buffered: f64,
 }
@@ -301,17 +346,26 @@ impl ReaderPlayer {
         looped: bool,
         muted: bool,
         volume: f32,
+        resume: Option<Resume>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
         let manager = SendCom(manager.clone());
         // Muted from the start: the sound is never decoded.
-        let requests = if muted {
+        let mut requests = if muted {
             VecDeque::from([Request::Audio(false)])
         } else {
             VecDeque::new()
         };
+        let heard = resume.filter(|resume| resume.metadata);
+        let ids = heard.map_or(TrackIds::Reader, |resume| resume.ids);
+        let track = resume
+            .and_then(|resume| resume.track)
+            .filter(|_| ids == TrackIds::Reader);
+        if let Some(track) = track {
+            requests.push_back(Request::AudioTrack(track));
+        }
         let shared = spawn_reader(&url, &manager, &wake, requests)?;
-        Ok(Self {
+        let mut player = Self {
             shared,
             src: src.to_string(),
             device,
@@ -343,11 +397,45 @@ impl ReaderPlayer {
             reopening: false,
             rate: 1.0,
             starved_since: None,
-            audio_track: None,
-            waiting: false,
-            can_play: false,
+            audio_track: track,
+            waiting: resume.is_some_and(|resume| resume.waiting),
+            can_play: resume.is_some_and(|resume| resume.can_play),
+            quiet_metadata: heard.is_some(),
+            ids,
+            announce_tracks: heard.is_some_and(|resume| resume.announce || ids != TrackIds::Reader),
+            resumed_picture: resume.and_then(|resume| resume.picture),
             last_buffered: -1.0,
-        })
+        };
+        if let Some(resume) = resume {
+            player.seek_to(resume.time, resume.seeking);
+            player.ended = resume.ended;
+            if resume.playing {
+                player.playing = true;
+                player.paused_since = None;
+            }
+        }
+        Ok(player)
+    }
+
+    /// Where the app saw this video, for the player that goes on with it (see `Resume`).
+    pub(super) fn resume(&self) -> Resume {
+        Resume {
+            time: self.time(),
+            playing: self.playing,
+            ended: self.ended,
+            seeking: matches!(self.seeking, Some((_, true))),
+            waiting: self.waiting,
+            track: self.audio_track.filter(|_| self.ids == TrackIds::Reader),
+            ids: self.ids,
+            announce: self.announce_tracks,
+            picture: self
+                .shown
+                .as_ref()
+                .map(|shown| shown.time)
+                .or(self.resumed_picture),
+            metadata: self.info.is_some() || self.quiet_metadata,
+            can_play: self.can_play,
+        }
     }
 
     /// The media time the download reaches from the current one without a gap (the
@@ -368,7 +456,20 @@ impl ReaderPlayer {
 
     /// Plays audio stream `index` from where it is: the reader switches streams and
     /// seeks there; the sound's output is reattached if its format differs.
-    pub(super) fn set_audio_track(&mut self, index: u32) -> Result<(), String> {
+    /// Whether the stream plays now (`Ok(false)`: once the file is known, as the app's ids are
+    /// a player's it went on from; `audiotracks` tells it then).
+    pub(super) fn set_audio_track(&mut self, index: u32) -> Result<bool, String> {
+        if self.info.is_none() && self.quiet_metadata {
+            if self.ids == TrackIds::Reader {
+                self.audio_track = Some(index);
+                self.shared
+                    .lock()
+                    .requests
+                    .push_back(Request::AudioTrack(index));
+            }
+            self.announce_tracks = true;
+            return Ok(false);
+        }
         {
             let mut state = self.shared.lock();
             if !state.tracks.iter().any(|track| track.index == index) {
@@ -380,7 +481,7 @@ impl ReaderPlayer {
         }
         self.audio_track = Some(index);
         if self.parked {
-            return Ok(());
+            return Ok(true);
         }
         self.shared
             .lock()
@@ -390,7 +491,7 @@ impl ReaderPlayer {
         let ended = self.ended;
         self.seek_to(time, false);
         self.ended = ended;
-        Ok(())
+        Ok(true)
     }
 
     /// The served file's name (after redirects) for a remote source, else the path's.
@@ -522,12 +623,13 @@ impl ReaderPlayer {
                     source: Some((texture, slice)),
                     ..
                 },
+            time,
             ..
         }) = &self.shown
         else {
             return Ok(false);
         };
-        let (uv, texture, slice) = (*uv, texture.clone(), *slice);
+        let (uv, texture, slice, time) = (*uv, texture.clone(), *slice, *time);
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
         desc.ArraySize = 1;
@@ -544,7 +646,12 @@ impl ReaderPlayer {
             context.CopySubresourceRegion(&copy, 0, 0, 0, 0, &texture, slice, None);
         }
         let view = VideoView::Nv12 {
-            luma: plane_array_view(&self.device, &copy, DXGI_FORMAT_R8_UNORM, 0)?,
+            luma: TextureView::new(plane_array_view(
+                &self.device,
+                &copy,
+                DXGI_FORMAT_R8_UNORM,
+                0,
+            )?),
             chroma: plane_array_view(&self.device, &copy, DXGI_FORMAT_R8G8_UNORM, 0)?,
             uv,
             source: Some((copy, 0)),
@@ -553,6 +660,7 @@ impl ReaderPlayer {
         self.shown = Some(Shown {
             _sample: None,
             view,
+            time,
         });
         self.views.clear();
         self.copy = None;
@@ -793,7 +901,7 @@ impl ReaderPlayer {
             let direct = plane_array_view(&self.device, &texture, DXGI_FORMAT_R8_UNORM, slice)
                 .and_then(|luma| {
                     Ok(VideoView::Nv12 {
-                        luma,
+                        luma: TextureView::new(luma),
                         chroma: plane_array_view(
                             &self.device,
                             &texture,
@@ -835,7 +943,12 @@ impl ReaderPlayer {
             .map_err(win)?;
             let copy = copy.ok_or("video copy texture was not created")?;
             let view = VideoView::Nv12 {
-                luma: plane_array_view(&self.device, &copy, DXGI_FORMAT_R8_UNORM, 0)?,
+                luma: TextureView::new(plane_array_view(
+                    &self.device,
+                    &copy,
+                    DXGI_FORMAT_R8_UNORM,
+                    0,
+                )?),
                 chroma: plane_array_view(&self.device, &copy, DXGI_FORMAT_R8G8_UNORM, 0)?,
                 uv,
                 source: Some((copy.clone(), 0)),
@@ -869,7 +982,20 @@ impl ReaderPlayer {
         {
             self.info = Some(info);
             self.attach_output();
-            events.push("loadedmetadata");
+            if !std::mem::take(&mut self.quiet_metadata) {
+                events.push("loadedmetadata");
+            }
+            if std::mem::take(&mut self.announce_tracks) {
+                if self.ids == TrackIds::Reader
+                    && let Some(index) = self.audio_track
+                {
+                    for track in &mut self.shared.lock().tracks {
+                        track.enabled = track.index == index;
+                    }
+                }
+                self.ids = TrackIds::Reader;
+                events.push("audiotracks");
+            }
             self.resume_clock();
         }
         // Another audio track with another format: the output plays it as it is now.
@@ -953,11 +1079,12 @@ impl ReaderPlayer {
                 // A slot freed in the picture queue: the reader may decode the next one.
                 self.shared.changed.notify_one();
             }
-            if let Some((_, sample)) = next {
+            if let Some((time, sample)) = next {
                 let view = self.view(&sample.0)?;
                 self.shown = Some(Shown {
                     _sample: Some(sample),
                     view,
+                    time,
                 });
                 self.generation += 1;
                 changed = true;

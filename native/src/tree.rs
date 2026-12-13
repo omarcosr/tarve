@@ -29,6 +29,9 @@ use vello::{
     peniko::{Blob, Color, Fill, ImageAlphaType, ImageData, ImageFormat},
 };
 mod boundaries;
+mod canvas_nodes;
+pub(crate) mod image_bitmaps;
+pub(crate) mod offscreen;
 mod css_layout;
 mod entries;
 #[cfg(test)]
@@ -133,13 +136,14 @@ const RETAINED_KINDS: &[&str] = &[
     "button",
     "stack",
     "svg",
+    "canvas",
     "pressable",
 ];
 
 /// Whether `paint_node` retains `entry`: one it does not retain repaints itself but passes
 /// no change of its own on to the subtrees under it.
 fn paints_retained(entry: &Entry) -> bool {
-    RETAINED_KINDS.contains(&entry.node.kind.as_str()) && entry.motions.is_empty()
+    RETAINED_KINDS.contains(&entry.node.kind.as_str()) && !entry.animates()
 }
 
 /// Whether a `LAYOUT_KEYS` and whether a `TEXT_KEYS` value differs between two styles (an
@@ -500,6 +504,12 @@ pub(crate) fn corner_radii(value: &Value) -> Option<[f32; 4]> {
                 .max(0.0) as f32
         }),
     )
+}
+
+/// The first animation frame after `time_ms` on the grid of `frame_ms` frames from the clock's
+/// start: a frame that runs late does not push the next one back.
+pub(crate) fn next_frame_after(time_ms: f64, frame_ms: f64) -> f64 {
+    ((time_ms / frame_ms + 1e-6).floor() + 1.0) * frame_ms
 }
 
 /// A transform as a motion vector: x, y, scaleX, scaleY, rotate (deg), skewX (deg),
@@ -1189,8 +1199,7 @@ fn visual_state_overrides(node: &Node, key: &str, state: VisualState) -> bool {
 
 fn visual_motion_number(entry: &Entry, key: &str, fallback: f32, state: VisualState) -> f32 {
     entry
-        .motions
-        .get(key)
+        .motion(key)
         .filter(|track| track.state_driven || !visual_state_overrides(&entry.node, key, state))
         .and_then(|track| track.current.first().copied())
         .unwrap_or_else(|| visual_number(&entry.node, key, fallback, state))
@@ -1203,8 +1212,7 @@ fn visual_optional_number(node: &Node, key: &str, state: VisualState) -> Option<
 /// The box's four corner radii for `state`, following a running `radius` transition.
 fn visual_corner_radii(entry: &Entry, state: VisualState) -> [f64; 4] {
     let animated = entry
-        .motions
-        .get("radius")
+        .motion("radius")
         .filter(|track| track.state_driven || !visual_state_overrides(&entry.node, "radius", state))
         .and_then(|track| <[f32; 4]>::try_from(track.current.as_slice()).ok());
     let value = visual_value(&entry.node, "radius", state);
@@ -1234,6 +1242,22 @@ pub(crate) fn percent_corner_radii(value: &Value, side: f64) -> Option<[f32; 4]>
         ["topLeft", "topRight", "bottomRight", "bottomLeft"]
             .map(|corner| object.get(corner).and_then(one).unwrap_or(0.0)),
     )
+}
+
+/// `Node::display_text`, borrowed but for a password's bullets.
+fn shown_text(node: &Node) -> std::borrow::Cow<'_, str> {
+    if node.kind == "input"
+        && node.input_type == "password"
+        && node
+            .extra()
+            .value
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+    {
+        std::borrow::Cow::Owned(node.display_text())
+    } else {
+        std::borrow::Cow::Borrowed(node.text_value())
+    }
 }
 
 fn input_display_index(node: &Node, value: &str, actual_index: usize) -> usize {
@@ -1312,7 +1336,7 @@ pub struct SharedNode(
 /// version of the node (a colour or text write keeps it, `keep_simple_paint`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SimpleStyle {
-    radii: [f64; 4],
+    radii: [f32; 4],
     padding: [f32; 4],
     font_size: f32,
 }
@@ -1332,15 +1356,19 @@ impl SharedNode {
         )
     }
 
+    /// This version of the node: any write after it makes another (`DerefMut` copies a node
+    /// held here too), so holding it tells whether the node changed since.
+    pub(crate) fn version(&self) -> Arc<Node> {
+        self.0.clone()
+    }
+
     /// The node's `SimpleStyle`, parsed on first use.
     fn simple_style(&self) -> SimpleStyle {
         if let Some(style) = self.2.get() {
             return style;
         }
         let style = SimpleStyle {
-            radii: corner_radii(&self.0.style["radius"])
-                .unwrap_or([0.0; 4])
-                .map(f64::from),
+            radii: corner_radii(&self.0.style["radius"]).unwrap_or([0.0; 4]),
             padding: self.0.insets("padding"),
             font_size: self.0.font_size(14.0),
         };
@@ -1489,18 +1517,88 @@ pub struct Entry {
     pub scroll_max_x: f64,
     pub scroll: f64,
     pub scroll_max: f64,
+    /// What few entries hold (`EntryRare`): none for the others.
+    rare: Option<Box<EntryRare>>,
+    /// Visual state at the last state-transition sync.
+    last_state: VisualState,
+}
+
+/// What an entry holds that few have: a single-line field's scroll, a virtual list's anchoring,
+/// running motions. Apart from the entry (`Entry::rare`), so the others are smaller. Kept once
+/// made until the entry is made again: its motions' table is reused as it was.
+#[derive(Default)]
+struct EntryRare {
     /// Sideways scroll of a single-line `Input`'s text in its content box (see `input_scroll_x`).
-    pub(crate) input_scroll_x: f64,
+    input_scroll_x: f64,
     virtual_anchor: Option<VirtualRowAnchor>,
     virtual_following_tail: bool,
     virtual_initial_layout: bool,
     virtual_scroll_generation: u64,
     motions: HashMap<String, MotionTrack>,
-    /// Visual state at the last state-transition sync.
-    last_state: VisualState,
+}
+
+impl EntryRare {
+    /// Holds nothing an entry without one would not: every field as made, the motions' table
+    /// never grown.
+    fn is_default(&self) -> bool {
+        self.input_scroll_x.to_bits() == 0
+            && self.virtual_anchor.is_none()
+            && !self.virtual_following_tail
+            && !self.virtual_initial_layout
+            && self.virtual_scroll_generation == 0
+            && self.motions.capacity() == 0
+    }
+}
+
+impl Entry {
+    /// Its running transitions and animations by property (`motion_tracks_for_node`).
+    fn motions(&self) -> Option<&HashMap<String, MotionTrack>> {
+        self.rare.as_deref().map(|rare| &rare.motions)
+    }
+
+    fn motion(&self, property: &str) -> Option<&MotionTrack> {
+        self.motions()?.get(property)
+    }
+
+    /// Whether a transition or animation runs on it.
+    fn animates(&self) -> bool {
+        self.motions().is_some_and(|motions| !motions.is_empty())
+    }
+
+    fn rare_mut(&mut self) -> &mut EntryRare {
+        self.rare.get_or_insert_with(Box::default)
+    }
+
+    /// Sideways scroll of a single-line `Input`'s text in its content box (`Tree::input_scroll_x`).
+    pub(crate) fn input_scroll_x(&self) -> f64 {
+        self.rare.as_deref().map_or(0.0, |rare| rare.input_scroll_x)
+    }
+
+    fn virtual_anchor(&self) -> Option<&VirtualRowAnchor> {
+        self.rare.as_deref()?.virtual_anchor.as_ref()
+    }
+
+    fn virtual_following_tail(&self) -> bool {
+        self.rare
+            .as_deref()
+            .is_some_and(|rare| rare.virtual_following_tail)
+    }
+
+    fn virtual_initial_layout(&self) -> bool {
+        self.rare
+            .as_deref()
+            .is_some_and(|rare| rare.virtual_initial_layout)
+    }
+
+    fn virtual_scroll_generation(&self) -> u64 {
+        self.rare
+            .as_deref()
+            .map_or(0, |rare| rare.virtual_scroll_generation)
+    }
 }
 
 /// Taffy's measure of a leaf: text, diff, video and image intrinsic sizes.
+#[allow(clippy::too_many_arguments)]
 fn measure_leaf(
     text: &mut TextEngine,
     nodes: &Entries,
@@ -1509,6 +1607,7 @@ fn measure_leaf(
     inputs: taffy::tree::LayoutInput,
     context: Option<&mut NodeKey>,
     style: &Style,
+    inline: &mut taffy::InlineLayout,
 ) -> taffy::tree::LayoutOutput {
     let context = context.map(|key| *key);
     // A new text left unshaped (`Tree::prepare_dirty_texts`) is shaped once a layout reaches it.
@@ -1547,7 +1646,12 @@ fn measure_leaf(
                 if text.evicted.contains_key(&id) && text.cached_size(id, max_width).is_none() {
                     text.prepare(node);
                 }
-                let (w, h) = text.measure(id, max_width);
+                // Controls inside the text (`Tree::build_layout`) lie in its lines.
+                let (w, h) = if inline.items.is_empty() {
+                    text.measure(id, max_width)
+                } else {
+                    text.measure_inline(id, max_width, inline)
+                };
                 measured = Size {
                     width: w + text.code_gutter_inset(node),
                     height: h,
@@ -1591,9 +1695,14 @@ fn measure_leaf(
         && let Some(baseline) = text.first_baseline(id)
     {
         use taffy::ResolveOrZero;
-        let width = inputs.parent_size.width;
-        let top = style.padding.top.resolve_or_zero(width, |_, _| 0.0)
-            + style.border.top.resolve_or_zero(width, |_, _| 0.0);
+        let top = if matches!(nodes[id].node.kind, NodeKind::Button | NodeKind::Input) {
+            // Its line is painted centred in its box (`paint_node`), whatever its padding.
+            (output.size.height - text.measure(id, None).1) / 2.0
+        } else {
+            let width = inputs.parent_size.width;
+            style.padding.top.resolve_or_zero(width, |_, _| 0.0)
+                + style.border.top.resolve_or_zero(width, |_, _| 0.0)
+        };
         output.baselines.first = Some(top + baseline);
     }
     output
@@ -1619,7 +1728,8 @@ fn motion_tracks_for_node(
         return HashMap::default();
     }
     let mut motions = previous
-        .map(|entry| entry.motions.clone())
+        .and_then(Entry::motions)
+        .cloned()
         .unwrap_or_default();
     // JS updates animate the base style; state styles transition separately.
     let base = VisualState::default();
@@ -1861,6 +1971,8 @@ pub struct Tree {
     video_painted: HashSet<String>,
     /// `<surface>` pictures presented as frames, by node id.
     surface_frames: HashMap<String, (ImageData, bool)>,
+    /// `<scene>` pictures (src/scene3d.rs), by node id: each fills its box.
+    scene_frames: HashMap<String, ImageData>,
     /// Keys whose decoded pixels were dropped because a GPU texture holds them.
     released_images: HashSet<String>,
     /// Local image keys that failed to load: an unchanged node showing one is not read
@@ -1891,6 +2003,7 @@ pub struct Tree {
     image_last_used: HashMap<String, u64>,
     image_generation: u64,
     svgs: HashMap<String, crate::svg::SvgScene>,
+    canvases: canvas_nodes::Canvases,
     virtual_measurements: HashMap<String, HashMap<String, f64>>,
     pending_layout_events: Vec<Event>,
     /// A scroll moved content under the resting pointer: the next frame hovers what is under
@@ -1966,6 +2079,12 @@ pub struct Tree {
     /// While a whole layout builds: the new subtrees it builds under nodes laid out before
     /// (`defer_new_subtrees`).
     created_subtrees: Option<Vec<NodeKey>>,
+    /// Since the last whole layout, boxes may no longer be what its `positions` would make of
+    /// them: a node changed what places it or how far it paints without a layout, a subtree
+    /// was placed without its ancestors' bounds made exact (`grow_bounds_from`,
+    /// `move_placed_nodes`), or the tree started reading boxes. A tree reading boxes, whose
+    /// every layout used to be a whole one, lays out whole then (`compute_within_boundaries`).
+    pub(super) positions_stale: bool,
     window_chrome_suppressed: bool,
     /// The window is full screen: `TitleBar` nodes take no room, as the system caption does not.
     window_fullscreen: bool,
@@ -2051,6 +2170,13 @@ pub struct Tree {
     pub(crate) child_ranges_off: bool,
     #[cfg(test)]
     pub(crate) child_ranges_used: std::cell::Cell<u64>,
+    /// Tests compare placing subtrees side by side together (`place_in`) with placing each.
+    #[cfg(test)]
+    pub(crate) placement_batches_off: bool,
+    /// Layouts that placed every box (`compute_layout`): tests tell them from layouts within
+    /// boundaries.
+    #[cfg(test)]
+    pub(crate) whole_layouts: u64,
     /// What the last Vello frame recorded (`glass::paint_scene`).
     pub(crate) scene_cache: crate::glass::SceneCache,
     /// `paint_simple` for plain boxes and texts (TARVE_SIMPLE_PAINT=0 turns it off).
@@ -2151,8 +2277,25 @@ fn pins_layout(node: &Node) -> bool {
         || has_clickable_run(node)
         || matches!(
             node.kind.as_str(),
-            "video" | "surface" | "input" | "textarea" | "scroll" | "markdown" | "code" | "diff"
+            "video"
+                | "surface"
+                | "scene"
+                | "input"
+                | "textarea"
+                | "scroll"
+                | "markdown"
+                | "code"
+                | "diff"
         )
+}
+
+/// A textarea's text width and visible height inside its padding and border.
+fn textarea_viewport(node: &Node, rect: BoxRect) -> (f32, f64) {
+    let pad = node.insets("padding");
+    let border = node.insets("borderWidth");
+    let width = (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
+    let height = (rect.height() - (pad[0] + pad[2] + border[0] + border[2]) as f64).max(0.0);
+    (width, height)
 }
 
 fn is_link(node: &Node) -> bool {
@@ -2184,6 +2327,10 @@ impl NodeFlags {
     const PORTAL: u16 = 1 << 9;
     const MODAL: u16 = 1 << 10;
     const DISMISS: u16 = 1 << 11;
+    const SURFACE: u16 = 1 << 12;
+    const REPORT_POINTER: u16 = 1 << 13;
+    const GROUP_HOVER: u16 = 1 << 14;
+    const SCENE: u16 = 1 << 15;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
@@ -2214,6 +2361,15 @@ impl NodeFlags {
             (node.portal, Self::PORTAL),
             (node.modal, Self::MODAL),
             (node.dismiss_on_outside, Self::DISMISS),
+            (node.kind == NodeKind::Surface, Self::SURFACE),
+            (node.kind == NodeKind::Scene, Self::SCENE),
+            (node.report_pointer, Self::REPORT_POINTER),
+            (
+                node.style
+                    .get_key(StyleKey::GroupHover)
+                    .is_some_and(Value::is_object),
+                Self::GROUP_HOVER,
+            ),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2245,6 +2401,10 @@ pub(crate) struct NodeIndex {
     portals: HashSet<String>,
     modals: HashSet<String>,
     dismissers: HashSet<String>,
+    surfaces: HashSet<String>,
+    scenes: HashSet<String>,
+    pointer_reporters: HashSet<String>,
+    group_hover_styled: HashSet<String>,
     titlebars: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
@@ -2258,6 +2418,7 @@ impl Tree {
         }
         let changed = old.bits ^ new.bits;
         let index = &mut self.index;
+        let reading = !index.virtual_lists.is_empty() || !index.report_sizes.is_empty();
         for (bit, set) in [
             (NodeFlags::SPIN, &mut self.spinning),
             (NodeFlags::TRANSFORM, &mut self.transformed),
@@ -2271,6 +2432,10 @@ impl Tree {
             (NodeFlags::PORTAL, &mut index.portals),
             (NodeFlags::MODAL, &mut index.modals),
             (NodeFlags::DISMISS, &mut index.dismissers),
+            (NodeFlags::SURFACE, &mut index.surfaces),
+            (NodeFlags::SCENE, &mut index.scenes),
+            (NodeFlags::REPORT_POINTER, &mut index.pointer_reporters),
+            (NodeFlags::GROUP_HOVER, &mut index.group_hover_styled),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -2290,7 +2455,17 @@ impl Tree {
                     .insert(id.to_string(), f32::from_bits(new.z_index));
             }
         }
-        self.stacking_stale = true;
+        if !reading && (!index.virtual_lists.is_empty() || !index.report_sizes.is_empty()) {
+            self.positions_stale = true;
+        }
+        // Stacking reads none of these.
+        let unstacked = NodeFlags::SURFACE
+            | NodeFlags::SCENE
+            | NodeFlags::REPORT_POINTER
+            | NodeFlags::GROUP_HOVER;
+        if old.z_index != new.z_index || changed & !unstacked != 0 {
+            self.stacking_stale = true;
+        }
     }
 
     /// The index built again from every entry (a whole update replaces the tree).
@@ -2458,7 +2633,7 @@ impl Tree {
         let animating_ok = self
             .entries
             .iter()
-            .filter(|(_, entry)| !entry.motions.is_empty())
+            .filter(|(_, entry)| entry.animates())
             .all(|(id, _)| self.animating.contains(id));
         let snapshot = |tree: &Self| {
             let index = &tree.index;
@@ -2478,6 +2653,10 @@ impl Tree {
                     index.portals.clone(),
                     index.modals.clone(),
                     index.dismissers.clone(),
+                    index.surfaces.clone(),
+                    index.scenes.clone(),
+                    index.pointer_reporters.clone(),
+                    index.group_hover_styled.clone(),
                     index.titlebars.clone(),
                 ],
                 index
@@ -2583,6 +2762,7 @@ impl Tree {
             video_display: HashMap::default(),
             video_painted: HashSet::default(),
             surface_frames: HashMap::default(),
+            scene_frames: HashMap::default(),
             released_images: HashSet::default(),
             failed_images: HashSet::default(),
             scroll_animations: HashMap::default(),
@@ -2600,6 +2780,7 @@ impl Tree {
             image_last_used: HashMap::default(),
             image_generation: 0,
             svgs: HashMap::default(),
+            canvases: Default::default(),
             virtual_measurements: HashMap::default(),
             pending_layout_events: Vec::new(),
             hover_after_scroll: false,
@@ -2639,6 +2820,7 @@ impl Tree {
             deferred_subtrees_at: None,
             deferring_since: None,
             created_subtrees: None,
+            positions_stale: false,
             window_chrome_suppressed: false,
             window_fullscreen: false,
             viewport: (0.0, 0.0, 0.0, 0.0),
@@ -2688,6 +2870,10 @@ impl Tree {
             child_ranges_off: false,
             #[cfg(test)]
             child_ranges_used: Default::default(),
+            #[cfg(test)]
+            placement_batches_off: false,
+            #[cfg(test)]
+            whole_layouts: 0,
             scene_cache: Default::default(),
             simple_paint_enabled: std::env::var_os("TARVE_SIMPLE_PAINT")
                 .is_none_or(|value| value != "0"),
@@ -2780,9 +2966,16 @@ impl Tree {
                 self.animating.remove(&id);
                 continue;
             };
-            let properties: Vec<String> = entry.motions.keys().cloned().collect();
+            let properties: Vec<String> = entry
+                .motions()
+                .map(|motions| motions.keys().cloned().collect())
+                .unwrap_or_default();
             for property in properties {
-                let Some(track) = entry.motions.get_mut(&property) else {
+                let Some(track) = entry
+                    .rare
+                    .as_deref_mut()
+                    .and_then(|rare| rare.motions.get_mut(&property))
+                else {
                     continue;
                 };
                 let (value, done) = track.value_at(self.motion_time_ms);
@@ -2810,8 +3003,11 @@ impl Tree {
         }
         for (id, property) in completed {
             if let Some(entry) = self.entries.get_mut(&id) {
-                entry.motions.remove(&property);
-                if entry.motions.is_empty() {
+                let ended = entry.rare.as_deref_mut().is_none_or(|rare| {
+                    rare.motions.remove(&property);
+                    rare.motions.is_empty()
+                });
+                if ended {
                     self.animating.remove(&id);
                 }
             }
@@ -2923,8 +3119,7 @@ impl Tree {
                 for property in STATE_MOTION_PROPERTIES {
                     // A running `style.animation` owns its properties.
                     if entry
-                        .motions
-                        .get(*property)
+                        .motion(property)
                         .is_some_and(|track| track.repeat.is_some())
                     {
                         continue;
@@ -2935,7 +3130,7 @@ impl Tree {
                     let Some(to) = motion_value(&entry.node, property, new_state) else {
                         continue;
                     };
-                    let track = match entry.motions.get(*property) {
+                    let track = match entry.motion(property) {
                         Some(running) => {
                             MotionTrack::retarget(running, property, to, now_ms, config, true)
                         }
@@ -2955,16 +3150,17 @@ impl Tree {
             let entry = self.entries.get_mut(&id).expect("entry checked above");
             entry.last_state = new_state;
             for property in stopped {
-                if entry
-                    .motions
-                    .get(property)
-                    .is_some_and(|track| track.state_driven)
+                if let Some(rare) = entry.rare.as_deref_mut()
+                    && rare
+                        .motions
+                        .get(property)
+                        .is_some_and(|track| track.state_driven)
                 {
-                    entry.motions.remove(property);
+                    rare.motions.remove(property);
                 }
             }
             if !started.is_empty() {
-                entry.motions.extend(started);
+                entry.rare_mut().motions.extend(started);
                 self.animating.insert(id.clone());
                 self.dirty.paint = true;
                 self.dirty.full_paint = true;
@@ -2973,13 +3169,13 @@ impl Tree {
     }
     #[cfg(test)]
     pub(crate) fn motion_values(&self, id: &str, property: &str) -> Option<Vec<f32>> {
-        Some(self.entries.get(id)?.motions.get(property)?.current.clone())
+        Some(self.entries.get(id)?.motion(property)?.current.clone())
     }
     pub fn active_motion_count(&self) -> usize {
         self.animating
             .iter()
             .filter_map(|id| self.entries.get(id))
-            .map(|entry| entry.motions.len())
+            .map(|entry| entry.motions().map_or(0, HashMap::len))
             .sum::<usize>()
             + self.scroll_animations.len()
             + usize::from(self.overscroll_animating())
@@ -2988,7 +3184,7 @@ impl Tree {
         self.animating
             .iter()
             .filter_map(|id| self.entries.get(id))
-            .flat_map(|entry| entry.motions.values())
+            .flat_map(|entry| entry.motions().into_iter().flat_map(HashMap::values))
             .map(|track| {
                 if self.motion_time_ms < track.start_ms {
                     track.start_ms
@@ -3023,7 +3219,7 @@ impl Tree {
         self.next_frame_on(self.motion_frame_ms)
     }
     fn next_frame_on(&self, frame: f64) -> f64 {
-        ((self.motion_time_ms / frame + 1e-6).floor() + 1.0) * frame
+        next_frame_after(self.motion_time_ms, frame)
     }
     /// The compositor did not take the spinners the last paint handed it: they paint again.
     #[cfg(target_os = "windows")]
@@ -3336,7 +3532,7 @@ impl Tree {
             structure_dirty = prev.structure_dirty || child_ids != prev.children;
             let (layout_style_changed, text_style_changed) =
                 style_key_changes(&node.style, &prev.node.style);
-            let text_changed = node.display_text() != prev.node.display_text();
+            let text_changed = shown_text(&node) != shown_text(&prev.node);
             layout_dirty = prev.layout_dirty
                 || node.kind != prev.node.kind
                 || node.extra().virtual_list != prev.node.extra().virtual_list
@@ -3366,6 +3562,13 @@ impl Tree {
             if looks_changed || structure_dirty {
                 self.dirty.paint = true;
                 self.mark_paint_changed(key);
+            }
+            if looks_changed
+                && !self.positions_stale
+                && (!self.index.virtual_lists.is_empty() || !self.index.report_sizes.is_empty())
+                && places_otherwise(&prev.node, &node, prev.rect)
+            {
+                self.positions_stale = true;
             }
         } else {
             self.dirty = Dirty::all();
@@ -3437,10 +3640,19 @@ impl Tree {
         } else if !self.svgs.is_empty() {
             self.svgs.remove(&node.id);
         }
+        if node.kind == NodeKind::Canvas {
+            if previous.as_ref().is_none_or(|entry| {
+                entry.node.extra().canvas != node.extra().canvas || entry.node.kind != node.kind
+            }) {
+                self.sync_canvas_node(&node);
+            }
+        } else if !self.canvases.is_empty() {
+            self.canvases.remove(&node.id);
+        }
         let virtual_anchor = if node.extra().virtual_list.is_some() {
             previous
                 .as_ref()
-                .and_then(|entry| entry.virtual_anchor.clone())
+                .and_then(|entry| entry.virtual_anchor().cloned())
         } else {
             None
         };
@@ -3453,17 +3665,17 @@ impl Tree {
                         .virtual_list
                         .as_ref()
                         .is_some_and(|previous| previous.follow_tail)
-                        || entry.virtual_following_tail
+                        || entry.virtual_following_tail()
                 })
         });
         let virtual_initial_layout = node.extra().virtual_list.is_some()
             && previous.as_ref().is_none_or(|entry| {
-                entry.node.extra().virtual_list.is_none() || entry.virtual_initial_layout
+                entry.node.extra().virtual_list.is_none() || entry.virtual_initial_layout()
             });
         let virtual_scroll_generation = if node.extra().virtual_list.is_some() {
             previous
                 .as_ref()
-                .map_or(0, |entry| entry.virtual_scroll_generation)
+                .map_or(0, |entry| entry.virtual_scroll_generation())
         } else {
             0
         };
@@ -3528,6 +3740,14 @@ impl Tree {
                 .map_or_else(NodeFlags::default, |entry| entry.flags),
             flags,
         );
+        let rare = EntryRare {
+            input_scroll_x: previous.as_ref().map_or(0.0, Entry::input_scroll_x),
+            virtual_anchor,
+            virtual_following_tail,
+            virtual_initial_layout,
+            virtual_scroll_generation,
+            motions,
+        };
         let entry = Entry {
             node: SharedNode::new(node),
             children: child_ids,
@@ -3546,12 +3766,7 @@ impl Tree {
             scroll_max_x: previous.as_ref().map(|e| e.scroll_max_x).unwrap_or(0.0),
             scroll,
             scroll_max: previous.as_ref().map(|e| e.scroll_max).unwrap_or(0.0),
-            input_scroll_x: previous.as_ref().map(|e| e.input_scroll_x).unwrap_or(0.0),
-            virtual_anchor,
-            virtual_following_tail,
-            virtual_initial_layout,
-            virtual_scroll_generation,
-            motions,
+            rare: (!rare.is_default()).then(|| Box::new(rare)),
             last_state,
         };
         if listed {
@@ -3561,9 +3776,15 @@ impl Tree {
         }
     }
     pub fn patch(&mut self, nodes: Vec<Node>) -> Result<(), String> {
+        crate::protocol::validate_patch(&nodes)?;
+        self.patch_prevalidated(nodes)
+    }
+
+    /// `patch` of nodes `protocol::validate_patch` passed already: the window's command, which
+    /// the bridge validated before sending it.
+    pub(crate) fn patch_prevalidated(&mut self, nodes: Vec<Node>) -> Result<(), String> {
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
-        crate::protocol::validate_patch(&nodes)?;
         // Validate the whole patch before applying any part of it.
         for node in &nodes {
             if !self
@@ -3584,7 +3805,6 @@ impl Tree {
             self.reconcile_node(node, key, children, Some(previous), true);
         }
         self.prune_images();
-        self.prune_svgs();
         let (modal_changed, restore_focus) =
             self.modal_focus_transition(previous_modal, previous_focus);
         let keyboard = self.focus_visible;
@@ -3608,16 +3828,24 @@ impl Tree {
 
     pub fn set_nodes(&mut self, sets: Vec<crate::protocol::NodeSet>) -> Result<(), String> {
         // All or nothing: every node must exist before any changes.
+        let mut keys: Vec<NodeKey> = Vec::with_capacity(sets.len());
         for set in &sets {
-            if !self.entries.contains_key(&*set.id) {
-                return Err(format!("Node update references a missing node: {}", set.id));
+            match self
+                .entries
+                .key(&set.id)
+                .filter(|&key| self.entries.contains_key(key))
+            {
+                Some(key) => keys.push(key),
+                None => {
+                    return Err(format!("Node update references a missing node: {}", set.id));
+                }
             }
         }
         let mut nodes: Vec<Node> = Vec::new();
         // A node set twice (two signals of one node) takes both sets, the later on top.
-        let mut patched: HashMap<std::sync::Arc<str>, usize> = HashMap::default();
-        for mut set in sets {
-            if let Some(&at) = patched.get(&set.id) {
+        let mut patched: HashMap<NodeKey, usize> = HashMap::default();
+        for (mut set, key) in sets.into_iter().zip(keys) {
+            if let Some(&at) = patched.get(&key) {
                 let node = &mut nodes[at];
                 if let Some(style) = set.style {
                     let mut map = node.style.as_object().cloned().unwrap_or_default();
@@ -3631,11 +3859,11 @@ impl Tree {
                 }
                 continue;
             }
-            if self.set_node_in_place(&mut set) {
+            if self.set_node_in_place(&mut set, key) {
                 continue;
             }
-            patched.insert(set.id.clone(), nodes.len());
-            let entry = &self.entries[&*set.id];
+            patched.insert(key, nodes.len());
+            let entry = &self.entries[key];
             let mut node = (*entry.node).clone();
             node.children = Vec::new();
             if let Some(style) = set.style {
@@ -3662,16 +3890,16 @@ impl Tree {
     /// node (measure again). False when the update needs the whole patch path (a transition,
     /// another layout key, rich text…).
     /// Takes the style and text it applies.
-    fn set_node_in_place(&mut self, set: &mut crate::protocol::NodeSet) -> bool {
+    fn set_node_in_place(&mut self, set: &mut crate::protocol::NodeSet, key: NodeKey) -> bool {
         const PAINT_ONLY: &[&str] = &["background", "foreground", "borderColor", "opacity"];
         const PLACEMENT: &[&str] = &["left", "top", "right", "bottom", "width", "height"];
-        let Some(entry) = self.entries.get_mut(&*set.id) else {
+        let Some(entry) = self.entries.get_mut(key) else {
             return false;
         };
         let node = &entry.node;
         if node.style.get("transition").is_some()
             || node.style.get("animation").is_some()
-            || !entry.motions.is_empty()
+            || entry.animates()
         {
             return false;
         }
@@ -3751,20 +3979,30 @@ impl Tree {
             self.highlight_dirty = true;
             changed = true;
         }
-        if keeps_simple && let Some(entry) = self.entries.get(&*set.id) {
+        if keeps_simple && let Some(entry) = self.entries.get(key) {
             entry.node.keep_simple_paint(known_simple);
         }
         if changed {
             self.dirty.paint = true;
-            if looks || !self.entries[&*set.id].inset_only {
-                self.mark_paint_changed(&*set.id);
+            if looks || !self.entries[key].inset_only {
+                self.mark_paint_changed(key);
             }
         }
         true
     }
 
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     pub fn mutate(&mut self, mutations: Vec<TreeMutation>) -> Result<(), String> {
         crate::protocol::validate_mutations(&mutations)?;
+        self.mutate_prevalidated(mutations)
+    }
+
+    /// `mutate` of a batch `protocol::validate_mutations` passed already: the window's command,
+    /// which the bridge validated before sending it.
+    pub(crate) fn mutate_prevalidated(
+        &mut self,
+        mutations: Vec<TreeMutation>,
+    ) -> Result<(), String> {
         if mutations.is_empty() {
             return Ok(());
         }
@@ -3922,7 +4160,6 @@ impl Tree {
             self.order = std::cell::OnceCell::new();
         }
         self.prune_images();
-        self.prune_svgs();
         let (modal_changed, restore_focus) =
             self.modal_focus_transition(previous_modal, previous_focus);
         let keyboard = self.focus_visible;
@@ -4154,6 +4391,9 @@ impl Tree {
             if !self.svgs.is_empty() {
                 self.svgs.remove(id);
             }
+            if !self.canvases.is_empty() {
+                self.canvases.remove(id);
+            }
             if !self.rich_pending.is_empty() {
                 self.forget_rich(id);
             }
@@ -4297,19 +4537,38 @@ impl Tree {
     /// pictures read back into memory to it.
     /// Every `<surface>` and its laid-out box in device pixels at `scale`: x, y, width, height.
     pub(crate) fn surface_boxes(&self, scale: f64) -> Vec<(String, [i32; 4], bool)> {
+        if self.index.surfaces.is_empty() {
+            return Vec::new();
+        }
         let pixels = |length: f64| (length * scale).round() as i32;
+        // Layout rounds to whole layout pixels: at a fractional scale a box reaching the
+        // window's right or bottom edge can be painted up to a fraction of a device pixel past
+        // it (2560 px at 1.5 is 1706.67, laid out as 1707: 2560.5), into a pixel the window
+        // does not have. Such a box reaches the edge from where it is painted, and no further.
+        let (x, y, width, height) = self.viewport;
+        let length = |start: f64, end: f64, scrolled: f64, window_end: f32| {
+            let length = pixels(end - start);
+            let edge = f64::from(pixels(f64::from(window_end)));
+            let (shown_start, shown_end) = ((start - scrolled) * scale, (end - scrolled) * scale);
+            if shown_end > edge && shown_end < edge + 1.0 {
+                length.min((edge - shown_start).ceil() as i32)
+            } else {
+                length
+            }
+        };
         self.entries
             .iter()
             .filter(|(_, entry)| entry.node.kind == "surface")
             .map(|(id, entry)| {
                 let rect = entry.rect;
+                let scrolled = self.ancestor_scroll_offset(entry.node.key);
                 (
                     id.clone(),
                     [
                         pixels(rect.x0),
                         pixels(rect.y0),
-                        pixels(rect.width()).max(0),
-                        pixels(rect.height()).max(0),
+                        length(rect.x0, rect.x1, scrolled.x, x + width).max(0),
+                        length(rect.y0, rect.y1, scrolled.y, y + height).max(0),
                     ],
                     entry.node.native,
                 )
@@ -4330,6 +4589,86 @@ impl Tree {
         }
         self.dirty.paint = true;
         self.dirty.full_paint = true;
+    }
+
+    /// The `<scene>` nodes, by id.
+    pub(crate) fn scene_ids(&self) -> impl Iterator<Item = &String> {
+        self.index.scenes.iter()
+    }
+
+    /// The picture a `<scene>` shows in its box (`None`: nothing). A picture with the same
+    /// pixels (a GPU texture drawn again in place) asks for a frame without a repaint.
+    #[cfg(feature = "scene3d")]
+    pub(crate) fn set_scene_frame(&mut self, id: &str, frame: Option<ImageData>) {
+        let same = match (&frame, self.scene_frames.get(id)) {
+            (Some(next), Some(current)) => {
+                next.data.id() == current.data.id()
+                    && (next.width, next.height) == (current.width, current.height)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        match frame {
+            Some(frame) => {
+                self.scene_frames.insert(id.to_string(), frame);
+            }
+            None => {
+                self.scene_frames.remove(id);
+            }
+        }
+        self.dirty.paint = true;
+        self.dirty.full_paint = true;
+    }
+
+    #[cfg(all(test, feature = "scene3d"))]
+    pub(crate) fn scene_frame(&self, id: &str) -> Option<&ImageData> {
+        self.scene_frames.get(id)
+    }
+
+    /// The `<scene>` under the pointer and the pointer in its box (logical px, scroll and
+    /// transforms applied).
+    pub(crate) fn scene_at_pointer(&self) -> Option<(String, f64, f64)> {
+        if self.index.scenes.is_empty() {
+            return None;
+        }
+        self.hover_path()
+            .into_iter()
+            .rev()
+            .find(|id| self.index.scenes.contains(id))
+            .map(|id| {
+                let (x, y) = self.pointer_in_transformed(&id);
+                (id, x, y)
+            })
+    }
+
+    /// The pointer in `id`'s box (logical px) as hit testing finds it: undone by the transforms
+    /// of the box and of its ancestors up to the portal holding it.
+    fn pointer_in_transformed(&self, id: &str) -> (f64, f64) {
+        let Some(entry) = self.entries.get(id) else {
+            return (0.0, 0.0);
+        };
+        let mut chain = vec![entry.node.key];
+        let mut parent = entry.parent.filter(|_| !entry.node.portal);
+        while let Some(key) = parent {
+            chain.push(key);
+            let ancestor = &self.entries[key];
+            parent = ancestor.parent.filter(|_| !ancestor.node.portal);
+        }
+        let mut mouse = vello::kurbo::Point::from(self.mouse);
+        for key in chain.into_iter().rev() {
+            let offset = self.ancestor_scroll_offset(key);
+            if let Some(transform) = self.node_transform(&self.entries[key].node.id, offset) {
+                mouse = transform.inverse() * mouse;
+            }
+        }
+        let offset = self.ancestor_scroll_offset(id);
+        (
+            mouse.x - (entry.rect.x0 - offset.x),
+            mouse.y - (entry.rect.y0 - offset.y),
+        )
     }
 
     pub(crate) fn video_display_sizes(&self) -> &HashMap<String, (u32, u32)> {
@@ -4390,6 +4729,12 @@ impl Tree {
                 .get(id)
                 .is_some_and(|entry| entry.node.kind == "svg")
         });
+        let entries = &self.entries;
+        self.canvases.retain(|id| {
+            entries
+                .get(id)
+                .is_some_and(|entry| entry.node.kind == NodeKind::Canvas)
+        });
     }
     fn virtual_rows(&self, list_id: &str) -> Option<Vec<(String, String)>> {
         let list = self.entries.get(list_id)?;
@@ -4416,42 +4761,45 @@ impl Tree {
     }
 
     fn virtual_parked_row(&self, list_id: &str) -> Option<(String, String)> {
-        let list = self.entries.get(list_id)?;
-        let metadata = list.node.extra().virtual_list.as_ref()?;
-        let retained_key = metadata.retained_key.as_ref()?;
-        let content_id = list.children.first()?;
-        let content = self.entries.get(content_id)?;
-        let index = usize::from(metadata.window_start > 0)
-            + metadata.rendered_keys.len()
-            + usize::from(metadata.window_end < metadata.item_count);
+        let list = self.entries.key(list_id)?;
+        let row = self.virtual_parked_row_key(list)?;
+        let metadata = self.entries[list].node.extra().virtual_list.as_ref()?;
         Some((
-            retained_key.clone(),
-            self.entries.id(*content.children.get(index)?).to_string(),
+            metadata.retained_key.clone()?,
+            self.entries.id(row).to_string(),
         ))
     }
 
+    /// The handle of the row a list keeps parked (its `retainedKey`'s), if it keeps one.
+    fn virtual_parked_row_key(&self, list: NodeKey) -> Option<NodeKey> {
+        let list = self.entries.get(list)?;
+        let metadata = list.node.extra().virtual_list.as_ref()?;
+        metadata.retained_key.as_ref()?;
+        let content = self.entries.get(*list.children.first()?)?;
+        let index = usize::from(metadata.window_start > 0)
+            + metadata.rendered_keys.len()
+            + usize::from(metadata.window_end < metadata.item_count);
+        content.children.get(index).copied()
+    }
+
     pub(crate) fn is_virtual_parked(&self, id: &str) -> bool {
-        // Borrowed ids: this runs for every painted text.
-        let mut current = id;
+        // This runs for every painted text: no list, no walk.
+        if self.index.virtual_lists.is_empty() {
+            return false;
+        }
+        let Some(mut current) = self.entries.key(id) else {
+            return false;
+        };
         loop {
-            let Some(parent_id) = self
-                .entries
-                .get(current)
-                .and_then(|entry| self.entries.parent_of(entry))
-            else {
+            let Some(parent) = self.entries.get(current).and_then(|entry| entry.parent) else {
                 return false;
             };
-            if let Some(list_id) = self
-                .entries
-                .get(parent_id)
-                .and_then(|entry| self.entries.parent_of(entry))
-                && self
-                    .virtual_parked_row(list_id)
-                    .is_some_and(|(_, row_id)| row_id == current)
+            if let Some(list) = self.entries.get(parent).and_then(|entry| entry.parent)
+                && self.virtual_parked_row_key(list) == Some(current)
             {
                 return true;
             }
-            current = parent_id;
+            current = parent;
         }
     }
 
@@ -4552,9 +4900,12 @@ impl Tree {
     }
     fn refresh_virtual_anchor(&mut self, list_id: &str) {
         let anchor = self.current_virtual_anchor(list_id);
-        if let Some(list) = self.entries.get_mut(list_id) {
-            list.virtual_anchor = anchor;
-            list.virtual_initial_layout = false;
+        if let Some(list) = self.entries.get_mut(list_id)
+            && (anchor.is_some() || list.rare.is_some())
+        {
+            let rare = list.rare_mut();
+            rare.virtual_anchor = anchor;
+            rare.virtual_initial_layout = false;
         }
     }
     fn refresh_virtual_anchors(&mut self) {
@@ -4573,14 +4924,14 @@ impl Tree {
                 let metadata = entry.node.extra().virtual_list.as_ref()?;
                 Some(VirtualListRestore {
                     list_id: list_id.clone(),
-                    anchor: entry.virtual_anchor.clone(),
-                    following_tail: entry.virtual_following_tail,
-                    initial_layout: entry.virtual_initial_layout,
+                    anchor: entry.virtual_anchor().cloned(),
+                    following_tail: entry.virtual_following_tail(),
+                    initial_layout: entry.virtual_initial_layout(),
                     bottom_aligned: metadata.alignment == "bottom",
                     scroll_request: metadata
                         .scroll_request
                         .as_ref()
-                        .filter(|request| request.generation > entry.virtual_scroll_generation)
+                        .filter(|request| request.generation > entry.virtual_scroll_generation())
                         .cloned(),
                 })
             })
@@ -4623,8 +4974,9 @@ impl Tree {
             let list = self.entries.get_mut(&list_id).unwrap();
             if let Some(request) = &scroll_request {
                 if request.smooth && changed {
-                    list.virtual_scroll_generation = request.generation;
-                    list.virtual_following_tail = false;
+                    let rare = list.rare_mut();
+                    rare.virtual_scroll_generation = request.generation;
+                    rare.virtual_following_tail = false;
                     // Longer trips take longer, within what still reads as one gesture.
                     let duration_ms = (300.0 + (next - from).abs().sqrt() * 6.0).min(900.0);
                     let animation = ScrollAnimation::smooth(
@@ -4641,19 +4993,25 @@ impl Tree {
             }
             list.scroll = next;
             if let Some(request) = &scroll_request {
-                list.virtual_scroll_generation = request.generation;
-                list.virtual_following_tail = list
+                let following_tail = list
                     .node
                     .extra()
                     .virtual_list
                     .as_ref()
                     .is_some_and(|metadata| metadata.follow_tail)
                     && (next - max_y).abs() <= 0.5;
+                let rare = list.rare_mut();
+                rare.virtual_scroll_generation = request.generation;
+                rare.virtual_following_tail = following_tail;
             }
             if changed {
                 self.dirty.paint = true;
                 self.dirty.full_paint = true;
                 self.hover_after_scroll = true;
+            } else if next != from {
+                // Moved too little to report, but moved: painted where it is now, as a whole
+                // layout paints everything (a layout within boundaries does not).
+                self.dirty.full_paint = true;
             }
             if !changed && scroll_request.is_none() {
                 continue;
@@ -4745,6 +5103,7 @@ impl Tree {
             self.apply_scroll_requests();
             self.hold_rich_scrolls(held);
         }
+        self.reveal_canvas_boxes();
         // Subtrees a layout left out lay out once this layout, a scroll or a `scrollTo` brings
         // them near the window: before anything paints or hit-tests them.
         if self.defer_offscreen && !self.finish_near_deferred_subtrees(width, height)? {
@@ -4840,13 +5199,13 @@ impl Tree {
         {
             self.defer_offscreen_texts(width, height);
         }
-        self.mark_dirty_paths();
+        let pending = self.mark_dirty_paths_pending();
         let stable_text = if !self.dirty.full && self.laid_out_size == Some((width, height)) {
             self.stretched_text_line()
         } else {
             None
         };
-        self.prepare_dirty_texts();
+        self.prepare_dirty_texts(&pending);
         if let Some((id, layout_id, width, height)) = stable_text {
             let (new_width, new_height) = self.text.measure(id, None);
             if new_width <= width && new_height == height {
@@ -4859,11 +5218,11 @@ impl Tree {
             }
         }
         if !self.dirty.full && self.laid_out_size == Some((width, height)) {
-            self.settle_same_size_texts();
+            self.settle_same_size_texts(&pending);
         }
         if !self.dirty.full
             && self.laid_out_size == Some((width, height))
-            && self.compute_within_boundaries()?
+            && self.compute_within_boundaries(&pending)?
         {
             self.layouts += 1;
             self.dirty.layout = false;
@@ -4917,9 +5276,9 @@ impl Tree {
                     width: AvailableSpace::Definite(width),
                     height: AvailableSpace::Definite(height),
                 },
-                |inputs, _, context, style| {
+                |inputs, _, context, style, inline| {
                     *measure_calls += 1;
-                    measure_leaf(text, nodes, images, videos, inputs, context, style)
+                    measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -4927,6 +5286,11 @@ impl Tree {
             root_key,
             (f64::from(self.viewport.0), f64::from(self.viewport.1)),
         )?;
+        self.positions_stale = false;
+        #[cfg(test)]
+        {
+            self.whole_layouts += 1;
+        }
         // What the layout moved near the window lays out now.
         if !self.finish_near_deferred_subtrees(width, height)? {
             self.undefer_subtrees();
@@ -4952,10 +5316,32 @@ impl Tree {
     /// Marks the way from every changed entry up to the root (`subtree_dirty`), so a build
     /// goes only into subtrees holding a change.
     fn mark_dirty_paths(&mut self) {
+        self.mark_dirty_paths_into(None);
+    }
+
+    /// `mark_dirty_paths`, giving back the changes a layout takes now, in `dirty_entries`'
+    /// order: the entries still changed, but the texts left for after the frame
+    /// (`deferred_texts`).
+    fn mark_dirty_paths_pending(&mut self) -> Vec<NodeKey> {
+        let mut pending = Vec::new();
+        self.mark_dirty_paths_into(Some(&mut pending));
+        pending
+    }
+
+    fn mark_dirty_paths_into(&mut self, mut pending: Option<&mut Vec<NodeKey>>) {
         for &key in &self.dirty_entries {
             let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
+            if let Some(pending) = pending.as_deref_mut()
+                && (entry.layout_dirty
+                    || entry.structure_dirty
+                    || entry.measure_dirty
+                    || entry.layout_id.is_none())
+                && !self.deferred_texts.contains(&key)
+            {
+                pending.push(key);
+            }
             entry.subtree_dirty = true;
             let mut current = entry.parent;
             while let Some(node) = current {
@@ -5141,7 +5527,7 @@ impl Tree {
             // unless it animates, is the viewport or is a title bar: such nodes share one.
             let shareable = viewport.is_none()
                 && !suppress_root_chrome
-                && entry.motions.is_empty()
+                && !entry.animates()
                 && entry.node.kind != "titlebar";
             Some(if shareable {
                 shared_layout_style(&mut self.layout_styles, entry)
@@ -5188,6 +5574,12 @@ impl Tree {
             self.layout
                 .set_children(layout_id, &children)
                 .map_err(|e| e.to_string())?;
+            // A text's children are controls in its lines (HTML phrasing content): each sits at
+            // the U+FFFC of its turn in the text (`TextEngine::measure_inline`).
+            self.layout.set_inline_content(
+                layout_id,
+                entry.node.kind == NodeKind::Text && !children.is_empty(),
+            );
         }
         entry.layout_id = Some(layout_id);
         entry.layout_dirty = false;
@@ -5247,12 +5639,7 @@ impl Tree {
             ) {
             layout.scroll_height() as f64
         } else if entry.node.kind == NodeKind::Textarea {
-            let pad = entry.node.insets("padding");
-            let border = entry.node.insets("borderWidth");
-            let width = (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64)
-                .max(0.0) as f32;
-            let height =
-                (entry.rect.height() - (pad[0] + pad[2] + border[0] + border[2]) as f64).max(0.0);
+            let (width, height) = textarea_viewport(&entry.node, entry.rect);
             (self.text.measure(id, Some(width)).1 as f64 - height).max(0.0)
         } else {
             0.0
@@ -5288,23 +5675,8 @@ impl Tree {
             );
             self.dirty.full_paint = true;
         }
-        let clips = clips_overflow(&entry.node);
-        // A blurred box paints three standard deviations past its edge.
-        // Text paints past its box (accents over capitals, descenders under a tight line-height).
-        let ink = if matches!(entry.node.kind, NodeKind::Text | NodeKind::Markdown) && !clips {
-            f64::from(entry.node.font_size(14.0))
-        } else {
-            0.0
-        };
-        // A slider's thumb (and its shadow) may reach past the box.
-        let thumb = if entry.node.kind == NodeKind::Slider {
-            slider::slider_overflow(&entry.node, entry.rect)
-        } else {
-            0.0
-        };
-        let mut bounds = entry
-            .rect
-            .inset(3.0 + filter_blur(&entry.node) * 3.0 + ink + thumb);
+        let (reach, clips) = paint_reach(&entry.node, entry.rect);
+        let mut bounds = entry.rect.inset(reach);
         if entry.children.is_empty() {
             entry.bounds = bounds;
             return Ok(bounds);
@@ -6070,7 +6442,7 @@ impl Tree {
             None
         };
         let entry = &self.entries[id];
-        let radii = simple.radii;
+        let radii = simple.radii.map(f64::from);
         let shape = RoundedRect::from_rect(rect, (radii[0], radii[1], radii[2], radii[3]));
         let scrolled = Vec2::new(entry.scroll_x, entry.scroll) + self.overscroll_of(id);
         let children = self.paint_children(id, offset + scrolled, clip, false);
@@ -6183,7 +6555,7 @@ impl Tree {
             || bounds.x0 >= clip.x1
             || bounds.y1 <= clip.y0
             || bounds.y0 >= clip.y1)
-            && entry.motions.is_empty()
+            && !entry.animates()
             && entry.node.style.get("filter").is_none()
             && ((self.animating.is_empty() && self.transformed.is_empty())
                 || self.node_transform(id, offset).is_none())
@@ -6483,7 +6855,7 @@ impl Tree {
             })
         });
         if masked
-            || !entry.motions.is_empty()
+            || entry.animates()
             || node.string("display", "flex") == "none"
             || style_sets_anywhere(node, crate::protocol::StyleKey::Transform)
             || node.style.get("transformMatrix").is_some()
@@ -6567,7 +6939,8 @@ impl Tree {
             period_ms: period,
             angle: std::f64::consts::TAU * (self.motion_time_ms.rem_euclid(period) / period),
         };
-        if !target.spin_layer(id, &layer) {
+        let taken = target.spin_layer(id, &layer);
+        if !taken {
             return false;
         }
         self.painted_nodes += 1;
@@ -6676,13 +7049,12 @@ impl Tree {
             return None;
         }
         let entry = self.entries.get(id)?;
-        if !self.transformed.contains(id) && !entry.motions.contains_key("transform") {
+        if !self.transformed.contains(id) && entry.motion("transform").is_none() {
             return None;
         }
         let state = self.visual_state_for(id, &entry.node);
         let values = entry
-            .motions
-            .get("transform")
+            .motion("transform")
             .filter(|track| {
                 track.state_driven || !visual_state_overrides(&entry.node, "transform", state)
             })
@@ -6786,7 +7158,7 @@ impl Tree {
         let entry = &self.entries[id];
         if self.simple_paint_enabled
             && entry.node.simple_paint()
-            && entry.motions.is_empty()
+            && !entry.animates()
             && self.filtering.is_none()
             && id != self.root
             && self.paint_simple(id, offset, scale, clip, target)
@@ -6795,7 +7167,7 @@ impl Tree {
         }
         let entry = &self.entries[id];
         let node = entry.node.clone();
-        if node.string("display", "flex") == "none" {
+        if node.string("display", "flex") == "none" || node.kind.is_scene_entity() {
             return;
         }
         let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
@@ -6810,8 +7182,9 @@ impl Tree {
         // Paint-time values of running colour/shadow transitions. A state style
         // with no transition of its own still wins over a JS-driven track.
         let animated: HashMap<String, Vec<f32>> = entry
-            .motions
-            .iter()
+            .motions()
+            .into_iter()
+            .flatten()
             .filter(|(key, track)| track.state_driven || !visual_state_overrides(&node, key, state))
             .map(|(key, track)| (key.clone(), track.current.clone()))
             .collect();
@@ -7053,12 +7426,9 @@ impl Tree {
         }
         if node.is_text() {
             let ime_display = self.ime_display(id);
-            let render_node = ime_display
-                .as_ref()
-                .map(|display| display.node.clone())
-                .unwrap_or_else(|| (*node).clone());
+            let render_node: &Node = ime_display.as_ref().map_or(&*node, |display| &display.node);
             if ime_display.is_some() {
-                self.text.prepare(&render_node);
+                self.text.prepare(render_node);
             }
             let pad = node.insets("padding");
             let available_width =
@@ -7145,14 +7515,8 @@ impl Tree {
                     rect.y1 + dy.max(0.0) + reach,
                 );
                 target.push_clip(Fill::NonZero, transform, &shadow_clip);
-                self.text.draw_shadow(
-                    target,
-                    &render_node,
-                    (x + dx, y + dy),
-                    shadow.3,
-                    blur,
-                    scale,
-                );
+                self.text
+                    .draw_shadow(target, render_node, (x + dx, y + dy), shadow.3, blur, scale);
                 target.pop_layer();
             }
             // CSS: glyphs are ink overflow. A text box clips them only with `overflow: hidden`;
@@ -7191,7 +7555,7 @@ impl Tree {
             if node.kind == "markdown" {
                 self.text.draw_markdown_blocks(
                     target,
-                    &render_node,
+                    render_node,
                     (x, y),
                     available_width,
                     scale,
@@ -7337,17 +7701,11 @@ impl Tree {
                 scroll_x: if node.kind == "code" { scroll_x } else { 0.0 },
             };
             if let Some(gradient) = &foreground_gradient {
-                self.text.draw_gradient(
-                    target,
-                    &render_node,
-                    text_area,
-                    gradient,
-                    transform,
-                    scale,
-                );
+                self.text
+                    .draw_gradient(target, render_node, text_area, gradient, transform, scale);
             } else {
                 self.text
-                    .draw(target, &render_node, text_area, color(&foreground), scale);
+                    .draw(target, render_node, text_area, color(&foreground), scale);
             }
             let decoration = self.text_decoration_for(id);
             let decoration_style = self.text_decoration_style_for(id);
@@ -7445,6 +7803,9 @@ impl Tree {
                 ),
                 scale,
             );
+        }
+        if node.kind == NodeKind::Canvas {
+            self.paint_canvas(&node, rect, transform, target);
         }
         if node.kind == "slider" {
             slider::paint_slider(target, &node, rect, transform, state, &animated, radii);
@@ -7625,6 +7986,29 @@ impl Tree {
                 (rect.width(), rect.height()),
             );
         }
+        if node.kind == NodeKind::Scene
+            && rect.width() > 0.0
+            && rect.height() > 0.0
+            && let Some(frame) = self.scene_frames.get(&node.id)
+        {
+            // Rendered at the box's size in device pixels: it fills the box, cut to its corners.
+            let r = shape.radii();
+            let rounded = [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+                .iter()
+                .any(|v| *v > 0.0);
+            if rounded {
+                target.push_clip(Fill::NonZero, transform, &shape);
+            }
+            let place = Affine::translate((rect.x0, rect.y0))
+                * Affine::scale_non_uniform(
+                    rect.width() / f64::from(frame.width.max(1)),
+                    rect.height() / f64::from(frame.height.max(1)),
+                );
+            target.draw_image(&format!("scene:{}", node.id), frame, transform * place);
+            if rounded {
+                target.pop_layer();
+            }
+        }
         let clips_children = clips_overflow(&node);
         // CSS clips overflow to the padding box: inside the border, each corner's radius
         // shrunk by its borders. Clipping to the border box let a child (a poster scaled on
@@ -7789,6 +8173,13 @@ impl Tree {
 
     /// Recomputes `hover_styled`; repaints only when that set changes.
     fn refresh_hover_chain(&mut self) {
+        self.refresh_hover_chain_path();
+    }
+
+    /// `refresh_hover_chain`, giving back the hover path it walked while the hover state it
+    /// was walked in still holds (neither `hover_styled` nor `group_hovered` changed): a
+    /// transform styled by hover may move what the pointer is over.
+    fn refresh_hover_chain_path(&mut self) -> Option<Vec<String>> {
         let path = self.hover_path();
         let next: Vec<String> = path
             .iter()
@@ -7800,31 +8191,36 @@ impl Tree {
             })
             .cloned()
             .collect();
+        let mut unchanged = true;
         if next != self.hover_styled {
             let previous = std::mem::take(&mut self.hover_styled);
             self.invalidate_hover_paint(&previous, &next);
             self.hover_styled = next;
+            unchanged = false;
         }
         // `group-hover:`: every `groupHover`-styled node inside a hovered `group` ancestor.
         let mut groups: Vec<String> = Vec::new();
-        for id in path {
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|entry| entry.node.style["group"].as_bool() == Some(true))
-            {
-                let mut stack = vec![id];
+        if !self.index.group_hover_styled.is_empty() {
+            for id in &path {
+                let Some(group) = self
+                    .entries
+                    .get(id)
+                    .filter(|entry| entry.node.style["group"].as_bool() == Some(true))
+                else {
+                    continue;
+                };
+                let mut stack = vec![group.node.key];
                 while let Some(current) = stack.pop() {
-                    if let Some(entry) = self.entries.get(&current) {
+                    if let Some(entry) = self.entries.get(current) {
                         if entry
                             .node
                             .style
                             .get("groupHover")
                             .is_some_and(Value::is_object)
                         {
-                            groups.push(current.clone());
+                            groups.push(entry.node.id.clone());
                         }
-                        stack.extend(self.entries.child_ids(entry).map(str::to_string));
+                        stack.extend(&entry.children);
                     }
                 }
             }
@@ -7833,7 +8229,9 @@ impl Tree {
             let previous = std::mem::take(&mut self.group_hovered);
             self.invalidate_hover_paint(&previous, &groups);
             self.group_hovered = groups;
+            unchanged = false;
         }
+        unchanged.then_some(path)
     }
 
     /// Root-to-leaf ids of the deepest node under the pointer, whatever its kind.
@@ -7886,6 +8284,7 @@ impl Tree {
         };
         if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(mouse)
             || entry.node.string("display", "flex") == "none"
+            || entry.node.kind.is_scene_entity()
         {
             return None;
         }
@@ -8315,8 +8714,9 @@ impl Tree {
                     entry.scroll_x = next_x;
                     entry.scroll = next_y;
                     if variable_list {
-                        entry.virtual_following_tail =
+                        let following_tail =
                             follows_tail && (next_y - entry.scroll_max).abs() <= 0.5;
+                        entry.rare_mut().virtual_following_tail = following_tail;
                     }
                     self.dirty.paint = true;
                     self.dirty.full_paint = true;
@@ -8809,6 +9209,11 @@ impl Tree {
     }
     /// What the pointer rests on now: its hover styles, and `hover` events when that changed.
     fn hover_at_pointer(&mut self) -> Vec<Event> {
+        self.hover_at_pointer_path().0
+    }
+
+    /// `hover_at_pointer`, with the hover path while it still holds (`refresh_hover_chain_path`).
+    fn hover_at_pointer_path(&mut self) -> (Vec<Event>, Option<Vec<String>>) {
         let next = self.hit_root(false);
         let mut events = vec![];
         if next != self.hovered {
@@ -8822,8 +9227,8 @@ impl Tree {
             self.invalidate_hover_paint(previous.as_slice(), next.as_slice());
             self.hovered = next;
         }
-        self.refresh_hover_chain();
-        events
+        let path = self.refresh_hover_chain_path();
+        (events, path)
     }
     pub fn pointer_move(&mut self, x: f64, y: f64) -> Vec<Event> {
         // A mouse or touchpad moved: the next wheel event picks its area afresh.
@@ -8851,8 +9256,8 @@ impl Tree {
             return self.drag_scrollbar(&id, axis, grab);
         }
         self.hover_after_scroll = false;
-        let mut events = self.hover_at_pointer();
-        events.extend(self.report_pointer());
+        let (mut events, path) = self.hover_at_pointer_path();
+        events.extend(self.report_pointer_on(path));
         if let Some(drag_events) = self.pointer_drag_move() {
             events.extend(drag_events);
             return events;
@@ -8876,6 +9281,11 @@ impl Tree {
     /// handler does not take the pointer from its ancestors: a control bar's button keeps
     /// the screen's auto-hide timer alive and does not "leave" the screen.
     fn report_pointer(&mut self) -> Vec<Event> {
+        self.report_pointer_on(None)
+    }
+
+    /// `report_pointer` over `path` when it is the hover path already walked.
+    fn report_pointer_on(&mut self, path: Option<Vec<String>>) -> Vec<Event> {
         if self
             .pointer_capture
             .as_ref()
@@ -8885,8 +9295,10 @@ impl Tree {
         }
         let targets: Vec<String> = if let Some(id) = &self.pointer_capture {
             vec![id.clone()]
+        } else if self.index.pointer_reporters.is_empty() {
+            Vec::new()
         } else {
-            self.hover_path()
+            path.unwrap_or_else(|| self.hover_path())
                 .into_iter()
                 .rev()
                 .filter(|id| {
@@ -9496,13 +9908,14 @@ impl Tree {
         self.hover_after_scroll = true;
         let variable_list = entry.node.extra().virtual_list.is_some();
         if variable_list {
-            entry.virtual_following_tail = entry
+            let following_tail = entry
                 .node
                 .extra()
                 .virtual_list
                 .as_ref()
                 .is_some_and(|metadata| metadata.follow_tail)
                 && (next_y - entry.scroll_max).abs() <= 0.5;
+            entry.rare_mut().virtual_following_tail = following_tail;
         }
         if !entry
             .node
@@ -9697,7 +10110,7 @@ impl Tree {
         let border = entry.node.insets("borderWidth");
         let width =
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0);
-        let previous = entry.input_scroll_x;
+        let previous = entry.input_scroll_x();
         let focused = self.focused.as_deref() == Some(id);
         let Some(layout) = self.prepare_edit_layout(id) else {
             return 0.0;
@@ -9722,8 +10135,10 @@ impl Tree {
             }
         }
         let scroll = scroll.clamp(low, (high - width).max(low));
-        if let Some(entry) = self.entries.get_mut(id) {
-            entry.input_scroll_x = scroll;
+        if let Some(entry) = self.entries.get_mut(id)
+            && entry.input_scroll_x().to_bits() != scroll.to_bits()
+        {
+            entry.rare_mut().input_scroll_x = scroll;
         }
         scroll
     }
@@ -11418,7 +11833,12 @@ impl Tree {
                 .rich
                 .as_ref()
                 .and_then(|rich| rich.copy_text(&node.text, start..end))
-                .or_else(|| node.text.get(start..end).map(str::to_string));
+                .or_else(|| node.text.get(start..end).map(str::to_string))
+                // A text's U+FFFC is where a control in its lines lies, not text.
+                .map(|part| match node.kind {
+                    NodeKind::Text => part.replace(crate::text::INLINE_OBJECT, ""),
+                    _ => part,
+                });
             if let Some(part) = part
                 && !part.is_empty()
             {
@@ -11540,12 +11960,7 @@ impl Tree {
         if entry.node.kind != "textarea" {
             return None;
         }
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
-        let width =
-            (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
-        let height =
-            (entry.rect.height() - (pad[0] + pad[2] + border[0] + border[2]) as f64).max(0.0);
+        let (width, height) = textarea_viewport(&entry.node, entry.rect);
         Some((
             width,
             height,
@@ -11819,6 +12234,39 @@ fn box_shadows_of(node: &Node, key: &str, state: VisualState) -> Vec<BoxShadow> 
             })
         })
         .collect()
+}
+
+/// How far past its box `node` laid out at `rect` paints (`positions` widens its bounds by
+/// that), and whether it clips what it holds.
+fn paint_reach(node: &Node, rect: BoxRect) -> (f64, bool) {
+    let clips = clips_overflow(node);
+    // A blurred box paints three standard deviations past its edge.
+    // Text paints past its box (accents over capitals, descenders under a tight line-height).
+    let ink = if matches!(node.kind, NodeKind::Text | NodeKind::Markdown) && !clips {
+        f64::from(node.font_size(14.0))
+    } else {
+        0.0
+    };
+    // A slider's thumb (and its shadow) may reach past the box.
+    let thumb = if node.kind == NodeKind::Slider {
+        slider::slider_overflow(node, rect)
+    } else {
+        0.0
+    };
+    (3.0 + filter_blur(node) * 3.0 + ink + thumb, clips)
+}
+
+/// Whether `positions` places `next` otherwise than `previous`, at the same layout (`rect`):
+/// how far it paints and what it clips, how it scrolls and follows its end, where a popup sits.
+fn places_otherwise(previous: &Node, next: &Node, rect: BoxRect) -> bool {
+    previous.kind != next.kind
+        || previous.portal != next.portal
+        || previous.dismiss_on_outside != next.dismiss_on_outside
+        || previous.follow_tail != next.follow_tail
+        || previous.scroll_orientation != next.scroll_orientation
+        || previous.extra().virtual_list.is_some() != next.extra().virtual_list.is_some()
+        || previous.extra().show_line_numbers != next.extra().show_line_numbers
+        || paint_reach(previous, rect) != paint_reach(next, rect)
 }
 
 /// `style.filter.blur`: CSS `filter: blur(r)`, `r` the gaussian standard deviation in px.
@@ -12529,13 +12977,13 @@ fn limit(v: &Value) -> LengthPercentageAuto {
     auto()
 }
 fn motion_dimension(entry: &Entry, key: &str) -> Dimension {
-    entry.motions.get(key).map_or_else(
+    entry.motion(key).map_or_else(
         || dimension(&entry.node.style[key]),
         |track| length(track.current.first().copied().unwrap_or(0.0)),
     )
 }
 fn motion_limit(entry: &Entry, key: &str) -> LengthPercentageAuto {
-    entry.motions.get(key).map_or_else(
+    entry.motion(key).map_or_else(
         || limit(&entry.node.style[key]),
         |track| length(track.current.first().copied().unwrap_or(0.0)),
     )

@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { NATIVE_ABI_VERSION, PROTOCOL_VERSION } from "../protocol";
 import { assertNativeAbiVersion, BunFfiBridge, drainNativeEvents, documentJson } from "./index";
+import { libraryCanvasEngine } from "../canvas-engine";
+import { runtimeHost } from "../host";
+import type { HostLibrary } from "../host/types";
 import { NodeSetsCommand } from "../app/node-sets";
 import { decodeWire } from "./wire";
 import { NativeEventReader } from "./events";
@@ -78,6 +81,25 @@ describe("native ABI compatibility", () => {
     );
   });
 
+  test("an OffscreenCanvas drawn before the app starts refuses an older library as the app does", () => {
+    // A library of the ABI before: it lacks the OffscreenCanvas entry points.
+    const older = NATIVE_ABI_VERSION - 1;
+    let closed = 0;
+    const open = spyOn(runtimeHost().ffi, "open").mockImplementation((path: string, symbols: object): HostLibrary => {
+      const missing = Object.keys(symbols).find(name => name.startsWith("tarve_canvas_"));
+      if (missing) throw new Error(`${path}: no symbol ${missing}`);
+      return { symbols: { tarve_abi_version: () => older }, close: () => { closed++; } };
+    });
+    try {
+      expect(() => libraryCanvasEngine("tarve_native of an older ABI").create(4, 4)).toThrow(
+        `Native ABI mismatch; expected ${NATIVE_ABI_VERSION}, got ${older}. Rebuild the library.`,
+      );
+      expect(closed).toBe(1);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   test("drains a queued burst in FIFO order and grows the event buffer", () => {
     const encoded = [
       { type: "ready" },
@@ -114,8 +136,8 @@ describe("native ABI compatibility", () => {
     const poll = (target: Uint8Array<ArrayBufferLike>) => { polls += 1; target.set(batch.subarray(0, length)); return length; };
     const reader = new NativeEventReader();
     const buffer = new Uint8Array(64);
-    expect(reader.poll(buffer, poll, () => new Error("poll failed")).event).toEqual({ type: "ready" });
-    expect(reader.poll(buffer, poll, () => new Error("poll failed")).event).toEqual({ type: "closed" });
+    expect(reader.poll(buffer, poll, () => new Error("poll failed"))).toEqual({ type: "ready" });
+    expect(reader.poll(buffer, poll, () => new Error("poll failed"))).toEqual({ type: "closed" });
     expect(polls).toBe(1);
   });
 
@@ -138,7 +160,8 @@ describe("native ABI compatibility", () => {
     let polls = 0;
     const buffer = new Uint8Array(16);
     const reader = new NativeEventReader();
-    expect(reader.poll(buffer, () => { polls += 1; return 0; }, () => new Error("poll failed"))).toEqual({ buffer });
+    expect(reader.poll(buffer, () => { polls += 1; return 0; }, () => new Error("poll failed"))).toBeUndefined();
+    expect(reader.buffer).toBe(buffer);
     expect(polls).toBe(1);
     expect(() => reader.poll(buffer, () => -1, () => new Error("poll failed"))).toThrow("poll failed");
   });

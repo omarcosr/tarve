@@ -7,20 +7,26 @@ import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
 import { Text } from "./components/text";
 import { serializeImageSource } from "./components/image";
 import { parseTransform } from "./css-shadow";
-import { withRenderScope } from "./render-scope";
+import { currentRenderScope, requestFocus, withRenderScope } from "./render-scope";
 import { comparedImpure, MEMO, noteSharedAt, noteSwapped, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type CompareContext, type MemoInfo } from "./memo";
 import { isSignal, type Signal } from "./signal";
 import { openExternal } from "./bridge";
-import { compileInline, type InlineContext } from "./inline-text";
+import { compileInline, type InlineContext, type InlineLabel } from "./inline-text";
 import type { MediaRequest } from "./media-element";
-import type { FormContext } from "./html-elements";
+import { labelControl, labelText, textOf, type FormContext, type LabelActivation } from "./html-elements";
+import { View } from "./components/layout";
 import { DIV_SHORTHANDS, expandIntrinsic, noteCompiledNodes, textContent } from "./reconciler/intrinsics";
+import { compileSceneNode, SCENE_ENTITY_KINDS, SCENE_KINDS } from "./scene";
 import { sameValue } from "./reconciler/diff";
 import { environmentKey, initialViewport, setViewportHook } from "./viewport";
-import { BREAKPOINTS, foldVariants, luminance, type Position, type VariantContext } from "./reconciler/variants";
+import { BREAKPOINTS, foldsAt, foldVariants, luminance, type Position, type VariantContext } from "./reconciler/variants";
 
 const isPrimitive = (child: Child): child is string | number => typeof child === "string" || typeof child === "number";
 const isVNodeChild = (child: Child): child is VNode => typeof child === "object" && child !== null && !Array.isArray(child) && !isSignal(child);
+/** A `<button>` (or `Button`): a native button, or a pressable in the button role. */
+const isButtonNode = (node: NativeNode | undefined): node is NativeNode => node !== undefined && (node.kind === "button" || node.control?.role === "button");
+/** A text's controls as they compile (`inlineContext`): their nodes, and the font and roving group they take from it. */
+interface InlineObjects { nodes: NativeNode[]; font: Record<string, unknown>; group: string | undefined }
 const KEY_ESCAPES = /[%/#]/g;
 const KEY_ESCAPE: Record<string, string> = { "%": "%25", "/": "%2F", "#": "%23" };
 /**
@@ -29,18 +35,19 @@ const KEY_ESCAPE: Record<string, string> = { "%": "%25", "/": "%2F", "#": "%23" 
  */
 function keySegment(key: string | number): string {
   const text = String(key);
-  return "k:" + (typeof key === "number" || text.search(KEY_ESCAPES) < 0 ? text : text.replace(KEY_ESCAPES, ch => KEY_ESCAPE[ch]!));
+  return "k:" + (typeof key === "number" || (text.indexOf("%") < 0 && text.indexOf("/") < 0 && text.indexOf("#") < 0)
+    ? text : text.replace(KEY_ESCAPES, ch => KEY_ESCAPE[ch]!));
 }
 /** Children paths whose repeated `key` was already reported (warned once, not every render). */
 const warnedDuplicateKeys = new Set<string>();
 import { handlersOf, type Handlers } from "./reconciler/handlers";
-import { boundControlValue, boundText, signalParts, type NodeBinding } from "./reconciler/bindings";
+import { boundControlValue, boundLabel, boundText, signalParts, type NodeBinding } from "./reconciler/bindings";
 import { finishStyle, INHERITING_TEXT, TEXT_KINDS } from "./reconciler/fonts";
 import {
-  AUTO_MEMO, AUTO_MEMO_BACKOFF, autoMemoStates, componentTrace, EMPTY_ENTRIES, finalStyleCache, memoStores, nextMemoEpoch,
+  AUTO_MEMO, AUTO_MEMO_BACKOFF, autoMemoStates, componentTrace, EMPTY_ENTRIES, finalStyleCache, invalidateMemos, memoStores, nextMemoEpoch,
   NO_CHILDREN, patchNode, pureElement, remapHandlers, replacedNode, retireMemos, scratch, unstoredItems, type AutoMemoState, type FinalStyle, type MemoEntry, type TextPatch,
 } from "./reconciler/memo-entries";
-export { boundControlValue, boundText, resolveBoundStyle, type NodeBinding } from "./reconciler/bindings";
+export { boundControlValue, boundLabel, boundText, resolveBoundStyle, type NodeBinding } from "./reconciler/bindings";
 export { matchParentTextAlign } from "./reconciler/fonts";
 export { invalidateMemos, setComponentTrace, type ComponentTrace } from "./reconciler/memo-entries";
 
@@ -68,7 +75,8 @@ export interface CompiledTree {
   /** Ids of controls rendered with `autoFocus`: the app focuses each once, when it first appears. */
   autoFocus?: string[];
 }
-const kinds = new Set(["window", "titlebar", "view", "row", "column", "text", "markdown", "code", "diff", "button", "image", "svg", "scroll", "input", "textarea", "pressable", "slider", "splitter", "video", "surface"]);
+const kinds = new Set(["window", "titlebar", "view", "row", "column", "text", "markdown", "code", "diff", "button", "image", "svg", "scroll", "input", "textarea", "pressable", "slider", "splitter", "video", "surface", "canvas"]);
+for (const kind of SCENE_KINDS) kinds.add(kind);
 const interactiveKinds = new Set(["button", "input", "textarea", "pressable", "slider", "splitter"]);
 /** Kinds `focusable` turns into a focus target. */
 const FOCUS_TARGET_KINDS = new Set(["view", "row", "column", "surface"]);
@@ -88,6 +96,17 @@ const COPIED_PROPS = [
 ] as const;
 
 const COPIED_PROP_SET: ReadonlySet<string> = new Set(COPIED_PROPS);
+/** The memo entry lists of `ids` registered in `map`, or one shared empty list. */
+function claimedEntries<T>(map: Map<string, T>, ids: readonly string[]): [string, T][] {
+  if (map.size === 0) return EMPTY_ENTRIES as [string, T][];
+  let out: [string, T][] | undefined;
+  for (let index = 0; index < ids.length; index++) {
+    const id = ids[index]!;
+    const value = map.get(id);
+    if (value !== undefined) (out ??= []).push([id, value]);
+  }
+  return out ?? EMPTY_ENTRIES as [string, T][];
+}
 
 
 export function compileTree(
@@ -119,10 +138,16 @@ export function compileTree(
   let titleBars = 0;
   const labelAssociations = new Map<string, string[]>();
   const labelableTargets = new Map<string, string>();
+  /** What activating a label does to each labelable id (`labelableTargets`) that has an activation. */
+  const labelActivations = new Map<string, LabelActivation>();
+  /** `IntrinsicContext.control`'s controls by id: native node and activation, restored with a reused memo. */
+  const labelControls = new Map<string, [string, LabelActivation]>();
   let windowOptions: WindowOptions | undefined;
   let selectedTheme: ThemeDefinition = lightTheme;
   let inheritedFont: Record<string, unknown> = {};
   let currentForm: FormContext | undefined;
+  /** Compiling inside a `<scene>`: where its entity kinds may be. */
+  let inScene = false;
   const media = new Map<string, MediaRequest>();
   const autoFocus: string[] = [];
   let memoStore: Map<string, MemoEntry> | undefined;
@@ -174,17 +199,20 @@ export function compileTree(
     }
     return state.on ? state : undefined;
   }
-  /** What compiling a subtree registered: the ids claimed since `mark` and their nodes, handlers and media. */
-  function claimedSince(mark: number): Pick<MemoEntry, "ids" | "nodes" | "nodeIds" | "titleBars" | "handlers" | "media" | "bindings"> {
-    // Anonymous text logs its id twice (claimed, released, claimed again by its Text): keep one.
-    const own = [...new Set(idLog.slice(mark))].filter(id => ids.has(id) || nodes.has(id));
-    // Nothing registered (most subtrees have no handlers, media or bindings): one shared empty list.
-    const pick = <T>(map: Map<string, T>): [string, T][] => {
-      if (map.size === 0) return EMPTY_ENTRIES as [string, T][];
-      let out: [string, T][] | undefined;
-      for (const id of own) { const value = map.get(id); if (value !== undefined) (out ??= []).push([id, value]); }
-      return out ?? EMPTY_ENTRIES as [string, T][];
-    };
+  /** Writes into `entry` what compiling its subtree registered: the ids claimed since `mark` and their nodes, handlers and media. */
+  function claimSince(entry: MemoEntry, mark: number): void {
+    // An id can be logged twice: anonymous text under adapters (claimed, released, claimed again by
+    // its Text), or an inline run beside a reused memo's node (one kept in `ids`, the other in `nodes`). Keep one.
+    const unique = idLog.length - mark > 1 ? new Set<string>() : undefined;
+    const own: string[] = [];
+    for (let index = mark; index < idLog.length; index++) {
+      const id = idLog[index]!;
+      if (unique) {
+        const size = unique.size;
+        if (unique.add(id).size === size) continue;
+      }
+      if (ids.has(id) || nodes.has(id)) own.push(id);
+    }
     let ownNodes: NativeNode[] | undefined;
     let ownTitleBars = 0;
     for (let index = 0; index < own.length; index++) {
@@ -198,13 +226,27 @@ export function compileTree(
     // Most subtrees claim exactly their nodes' ids: those are not kept twice.
     let same = list.length === own.length;
     for (let index = 0; same && index < own.length; index++) same = list[index]!.id === own[index];
-    return {
-      ids: same ? undefined : own, nodes: list, nodeIds: same ? own.slice() : list.map(node => node.id),
-      handlers: pick(handlers), media: pick(media), bindings: pick(bindings),
-      ...ownTitleBars ? { titleBars: ownTitleBars } : {},
-    };
+    entry.ids = same ? undefined : own;
+    entry.nodes = list;
+    entry.nodeIds = same ? own.slice() : list.map(node => node.id);
+    // Nothing registered (most subtrees have no handlers, media or bindings): one shared empty list.
+    entry.handlers = claimedEntries(handlers, own);
+    entry.media = claimedEntries(media, own);
+    entry.bindings = claimedEntries(bindings, own);
+    entry.controls = claimedEntries(labelControls, own);
+    if (ownTitleBars) entry.titleBars = ownTitleBars;
   }
 
+  /**
+   * An adapter may compile anonymous text as something else: its id is claimed, then released for
+   * its Text. Without adapters the Text claims it at once, failing on a duplicate the same way.
+   */
+  function claimAnonymous(id: string): void {
+    if (ids.has(id)) throw new Error(`Duplicate node id: ${id}`);
+    ids.add(id);
+    if (compiling > 0) idLog.push(id);
+    ids.delete(id);
+  }
   function restore<T>(map: Map<string, T>, entries: [string, T][]): void {
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]!;
@@ -345,6 +387,7 @@ export function compileTree(
       restore(handlers, previous.handlers);
       restore(media, previous.media);
       restore(bindings, previous.bindings);
+      restore(labelControls, previous.controls);
       // Memoized components nested in a reused subtree stay cached too.
       keepEntry(previous);
       const nested = previous.nested;
@@ -363,7 +406,8 @@ export function compileTree(
       return previous.result;
     }
     const seenBefore = memoOrder.length;
-    const before = { log: idLog.length, labels: labelAssociations.size, labelable: labelableTargets.size, window: windowOptions, focus: autoFocus.length };
+    const logBefore = idLog.length, labelsBefore = labelAssociations.size, labelableBefore = labelableTargets.size;
+    const windowBefore = windowOptions, focusBefore = autoFocus.length;
     const font = inheritedFont;
     const theme = selectedTheme;
     const form = currentForm;
@@ -403,7 +447,7 @@ export function compileTree(
       exactViewport = outerExact || readExact;
     }
     // Labels and windows tie a subtree to nodes outside it; such subtrees always recompile.
-    const selfContained = labelAssociations.size === before.labels && labelableTargets.size === before.labelable && windowOptions === before.window;
+    const selfContained = labelAssociations.size === labelsBefore && labelableTargets.size === labelableBefore && windowOptions === windowBefore;
     // Compared by content later: the copies of the shared objects in it are taken as of now. Data
     // that cannot be copied (a getter that throws, a cycle) leaves nothing to compare it by.
     let comparable = selfContained;
@@ -415,18 +459,20 @@ export function compileTree(
       }
     }
     if (comparable) {
+      // Placeholders claimSince replaces.
+      const noEntries = EMPTY_ENTRIES as unknown as never[];
       const entry: MemoEntry = {
-        render: info.render, props, group, theme, font, form, result,
-        ...claimedSince(before.log),
+        render: info.render, props: autoProps ? autoProps.vnode : props, group, theme, font, form, result,
+        ids: undefined, nodes: noEntries, nodeIds: noEntries, handlers: noEntries, media: noEntries, bindings: noEntries, controls: noEntries,
         // Only reached on a cache miss: what this subtree's compile kept first.
         nested: memoOrder.length > seenBefore ? memoOrder.slice(seenBefore) : EMPTY_ENTRIES as unknown as MemoEntry[],
         seen: epoch, compiled: epoch,
-        ...readViewport ? { breakpoint: currentBreakpoint(readExact) } : {},
-        ...readPosition && position ? { position: position.index + "/" + position.count } : {},
-        ...autoFocus.length > before.focus ? { autoFocus: autoFocus.slice(before.focus) } : {},
-        ...autoProps && slotOwners.length > slotStart ? { texts: { owners: slotOwners.slice(slotStart), nodes: slotNodes.slice(slotStart) } } : {},
-        ...autoProps ? { props: autoProps.vnode } : {},
       };
+      claimSince(entry, logBefore);
+      if (readViewport) entry.breakpoint = currentBreakpoint(readExact);
+      if (readPosition && position) entry.position = position.index + "/" + position.count;
+      if (autoFocus.length > focusBefore) entry.autoFocus = autoFocus.slice(focusBefore);
+      if (autoProps && slotOwners.length > slotStart) entry.texts = { owners: slotOwners.slice(slotStart), nodes: slotNodes.slice(slotStart) };
       store.set(path, entry);
       keepEntry(entry);
     } else {
@@ -458,8 +504,9 @@ export function compileTree(
       if (children === undefined) continue;
       const old = slots.nodes[slot]!;
       const style = old.style as Record<string, unknown>;
-      const inline = compileInline(children as Child, String(style.whiteSpace ?? "normal"), style, () => inlineContext(old.id, style));
-      if (inline.runs.length) return undefined;
+      const labels: InlineLabel[] = [];
+      const inline = compileInline(children as Child, String(style.whiteSpace ?? "normal"), style, () => inlineContext(old.id, style, labels));
+      if (inline.runs.length || inline.bound || inline.objects || labels.length) return undefined;
       const node: NativeNode = { ...old, text: inline.text };
       replacedIds.push(old.id);
       replacedNodes.push(node);
@@ -479,16 +526,43 @@ export function compileTree(
     slots.nodes = nextNodes;
     return result;
   }
-  function inlineContext(textId: string, base: Record<string, unknown>): InlineContext {
+  /**
+   * The context of a text's phrasing content; its controls compile into `objects` (none compile
+   * without it: a text patched in place holding one compiles again instead).
+   */
+  function inlineContext(textId: string, base: Record<string, unknown>, labels?: InlineLabel[], objects?: InlineObjects): InlineContext {
     let runs = 0;
+    let controls = 0;
     return {
       base,
+      label: labels && ((htmlFor, labelId, children) => {
+        const id = labelId ?? `${textId}/label:${labels.length}`;
+        // Without `htmlFor` a label labels the first control inside it (HTML).
+        const nested = htmlFor === undefined ? labelControl(children, `${id}/control`) : undefined;
+        const target = htmlFor ?? nested?.id;
+        if (target === undefined) return undefined;
+        labels.push({ htmlFor: target, id, children: labelText(children) as Child });
+        return { activate: intrinsicContext.activateLabel(target), children: nested ? nested.children : children };
+      }),
+      object(node) {
+        if (!objects) return 1;
+        const outerFont = inheritedFont;
+        inheritedFont = objects.font;
+        try {
+          const compiled = visit(node, `${textId}/${controls++}`, objects.group);
+          for (let index = 0; index < compiled.length; index++) objects.nodes.push(compiled[index]!);
+          return compiled.length;
+        } finally {
+          inheritedFont = outerFont;
+        }
+      },
       linkColor: resolveStyleString("foreground", theme.colors.primary, selectedTheme),
       resolve: style => resolveThemeStyle(foldVariants(style, selectedTheme, { viewportWidth: viewportWidth(), viewportHeight: viewportHeight(), usedViewport: () => { usesViewport = true; } }) as never, selectedTheme) as Record<string, unknown>,
       register(id, onClick) {
         const runId = id ?? `${textId}/run:${runs++}`;
         if (ids.has(runId)) throw new Error(`Duplicate node id: ${runId}`);
-        ids.add(runId); idLog.push(runId);
+        ids.add(runId);
+        if (compiling > 0) idLog.push(runId);
         handlers.set(runId, { onClick });
         return runId;
       },
@@ -498,11 +572,30 @@ export function compileTree(
   // One context per compile instead of four closures per element (expandIntrinsic reads it synchronously).
   const intrinsicContext: Parameters<typeof expandIntrinsic>[2] = {
     form: undefined,
-    labelable: (id, nativeId) => { labelableTargets.set(id, nativeId); },
+    labelable: (id, nativeId, activate) => {
+      labelableTargets.set(id, nativeId);
+      if (activate) labelActivations.set(id, activate);
+    },
+    control: (id, nativeId, activate = "focus") => { labelControls.set(id, [nativeId, activate]); },
     label: (targetId, labelId) => {
       const labels = labelAssociations.get(targetId) ?? [];
       labels.push(labelId);
       labelAssociations.set(targetId, labels);
+    },
+    activateLabel: targetId => {
+      // Read at the click, once this compile has found every control: the target may come after the label.
+      const scope = currentRenderScope();
+      return () => {
+        const control = labelControls.get(targetId);
+        const nativeId = labelableTargets.get(targetId) ?? control?.[0] ?? targetId;
+        const node = nodes.get(nativeId);
+        if (!node || node.disabled) return;
+        const activate = labelActivations.get(targetId) ?? control?.[1];
+        if (activate === "focus") requestFocus(scope, nativeId);
+        else if (activate) activate();
+        // A button is found here, not registered: a label clicks it.
+        else if (isButtonNode(node)) handlers.get(nativeId)?.onClick?.();
+      };
     },
     media: (id, request) => { media.set(id, request); },
   };
@@ -510,6 +603,8 @@ export function compileTree(
   // Set while a template's own element compiles; true when its style read the list position.
   let positionRead = false;
   const usedPosition = () => { positionRead = true; };
+  // Filled in for each node whose style folds (foldVariants reads it synchronously).
+  const variants: VariantContext = { position: undefined, viewportWidth: 0, viewportHeight: 0, usedViewport, usedPosition };
   /** How many responsive breakpoints the viewport width passes, its orientation and the environment; the exact size too when `viewport()` was read. */
   const currentBreakpoint = (exact: boolean) => {
     const width = viewportWidth(), height = viewportHeight();
@@ -569,32 +664,38 @@ export function compileTree(
       /** This list's automatic memo state, fetched with its first memoized item (null: not yet). */
       let listState: AutoMemoState | undefined | null = null;
       const out: NativeNode[] = [];
+      let afterText = false;
       for (let index = 0; index < child.length; index++) {
         const item = child[index];
         // Signals are text pieces too (`Clicks: {count}`).
         const primitive = isPrimitive(item) || isSignal(item);
         // CSS: a contiguous run of text children (`Mark {count} as read`) is one
         // anonymous box, not one per JSX expression; later pieces joined the first.
-        if (primitive && index > 0 && (isPrimitive(child[index - 1]) || isSignal(child[index - 1]))) continue;
-        const element = typeof item === "object" && item !== null && !Array.isArray(item) && !isSignal(item);
+        const joined = primitive && afterText;
+        afterText = primitive;
+        if (joined) continue;
+        const element = !primitive && typeof item === "object" && item !== null && !Array.isArray(item);
         const key = element ? (item as VNode).key : undefined;
         let piece: Child = item;
         if (primitive) {
           let end = index + 1;
-          while (end < child.length && (isPrimitive(child[end]) || isSignal(child[end]))) end++;
-          const run = child.slice(index, end);
-          if (run.some(isSignal)) {
+          let signalRun = !isPrimitive(item);
+          for (; end < child.length; end++) {
+            const next = child[end];
+            if (isPrimitive(next)) continue;
+            if (!isSignal(next)) break;
+            signalRun = true;
+          }
+          if (signalRun) {
             const runPath = path + "/" + index;
-            if (run.length === 1) {
-              const nodes = visit(run[0] as Child, runPath, group);
+            if (end === index + 1) {
+              const nodes = visit(item, runPath, group);
               for (let n = 0; n < nodes.length; n++) out.push(nodes[n]!);
               continue;
             }
             // A run with a signal: one anonymous text bound to it.
-            if (ids.has(runPath)) throw new Error(`Duplicate node id: ${runPath}`);
-            ids.add(runPath); idLog.push(runPath);
-            ids.delete(runPath);
-            const bound = visit(Text({ id: runPath, children: run as never }), runPath, group);
+            if (componentAdapters.length > 0) claimAnonymous(runPath);
+            const bound = visit(Text({ id: runPath, children: child.slice(index, end) as never }), runPath, group);
             for (let n = 0; n < bound.length; n++) out.push(bound[n]!);
             continue;
           }
@@ -634,21 +735,17 @@ export function compileTree(
       return out;
     }
     if (typeof child === "string" || typeof child === "number") {
-      if (ids.has(path)) throw new Error(`Duplicate node id: ${path}`);
-      ids.add(path); idLog.push(path);
       // Anonymous text (a bare string child) inherits like any text node.
-      ids.delete(path);
+      if (componentAdapters.length > 0) claimAnonymous(path);
       return visit(Text({ id: path, children: String(child) }), path, group);
     }
     if (isSignal(child)) {
       // A bare signal child is anonymous text bound to it.
-      if (ids.has(path)) throw new Error(`Duplicate node id: ${path}`);
-      ids.add(path); idLog.push(path);
-      ids.delete(path);
+      if (componentAdapters.length > 0) claimAnonymous(path);
       return visit(Text({ id: path, children: child as never }), path, group);
     }
     if (child.type === Fragment || child.type === "fragment") return visit(child.props.children, path, group);
-    if (!adapterNative) {
+    if (!adapterNative && componentAdapters.length > 0) {
       for (const adapter of componentAdapters) {
         const adapted = adapter({ type: child.type, props: child.props, key: child.key });
         if (!adapted) continue;
@@ -687,9 +784,11 @@ export function compileTree(
     // Only buttons and pressables receive native clicks: a div with `onClick` (or `onLongPress`) is one.
     const nativeType = isIntrinsicDiv ? (p.onClick || p.onLongPress ? "pressable" : "view") : child.type;
     if (!kinds.has(nativeType)) throw new Error(`Unknown native component: ${child.type}`);
+    if (!inScene && SCENE_ENTITY_KINDS.has(nativeType)) throw new Error(`<${nativeType}> must be inside a <scene>.`);
     const id = p.id ?? path;
     if (ids.has(id)) throw new Error(`Duplicate node id: ${id}`);
-    ids.add(id); idLog.push(id);
+    ids.add(id);
+    if (compiling > 0) idLog.push(id);
     if (nativeType === "window") {
       if (windowOptions) throw new Error("This bootstrap supports one Window per app.");
       selectedTheme = p.theme ?? lightTheme;
@@ -744,25 +843,32 @@ export function compileTree(
       || control?.role === "tree" || control?.role === "grid" ? id : group;
     const semanticRoving = control && (control.role === "radio" || control.role === "tab" || control.role === "menuitem" || control.role === "toggle"
       || control.role === "treeitem" || control.role === "row");
-    if ((semanticRoving || p.rovingGroup === true) && control) control.group = group;
+    if (control && (semanticRoving || p.rovingGroup === true)) control.group = group;
     const rovingGroup = group && (p.rovingGroup === true || semanticRoving) ? group : undefined;
     const isText = nativeType === "text" || nativeType === "button";
     const isRichLeaf = nativeType === "markdown" || nativeType === "code" || nativeType === "diff";
     if (isRichLeaf && p.children != null) throw new Error(`${nativeType} is a native leaf and cannot have children.`);
     let rawStyle: Record<string, unknown>;
     if (isIntrinsicDiv) {
-      const divShorthands: Record<string, unknown> = {};
-      for (const key of DIV_SHORTHANDS) if (p[key] !== undefined) divShorthands[key] = p[key];
-      rawStyle = { ...divShorthands, ...canonicalizeIntrinsicStyle(p.style) };
+      let divShorthands: Record<string, unknown> | undefined;
+      for (let index = 0; index < DIV_SHORTHANDS.length; index++) {
+        const key = DIV_SHORTHANDS[index]!;
+        if (p[key] !== undefined) (divShorthands ??= {})[key] = p[key];
+      }
+      const canonical = canonicalizeIntrinsicStyle(p.style) as Record<string, unknown>;
+      rawStyle = divShorthands ? { ...divShorthands, ...canonical } : canonical;
     } else rawStyle = { ...p.style };
     // Style values bound to signals: the current value now, and a binding that resolves the next ones.
     let nodeBindings: NodeBinding[] | undefined;
+    let folds = false;
     for (const key in rawStyle) {
-      const value = rawStyle[key];
-      if (!isSignal(value)) continue;
-      // Plain data, no closure: thousands of bound nodes hold one each.
-      (nodeBindings ??= []).push({ signal: value, style: { key, theme: selectedTheme, viewport: [viewportWidth(), viewportHeight()] } });
-      rawStyle[key] = value.value;
+      let value = rawStyle[key];
+      if (isSignal(value)) {
+        // Plain data, no closure: thousands of bound nodes hold one each.
+        (nodeBindings ??= []).push({ signal: value, style: { key, theme: selectedTheme, viewport: [viewportWidth(), viewportHeight()] } });
+        value = rawStyle[key] = value.value;
+      }
+      if (!folds && foldsAt(key, value)) folds = true;
     }
     // CSS: `display: flex` lays a div's children in a row unless flex-direction says otherwise.
     if (isIntrinsicDiv && rawStyle.display === "flex" && rawStyle.direction === undefined) rawStyle.direction = "row";
@@ -782,8 +888,13 @@ export function compileTree(
       // active slot at all.
       if (control?.role === "otpSlot") rawStyle.focus = { ...rawStyle.focusVisible as object, ...p.style?.focus };
     }
-    const variants: VariantContext = { position, viewportWidth: viewportWidth(), viewportHeight: viewportHeight(), usedViewport, usedPosition };
-    const folded = foldVariants(rawStyle, selectedTheme, variants);
+    let folded = rawStyle;
+    if (folds) {
+      variants.position = position;
+      variants.viewportWidth = viewportWidth();
+      variants.viewportHeight = viewportHeight();
+      folded = foldVariants(rawStyle, selectedTheme, variants);
+    }
     const parentFont = inheritedFont;
     const uaMargin = p.uaMargin as { block: number; inline?: number } | undefined;
     // Equal styles under the same inherited font come out equal: nodes share one (a list's
@@ -825,6 +936,9 @@ export function compileTree(
       : undefined;
     // Plain assignments instead of ~30 conditional object spreads per node:
     // on a 6,000-node first render the spreads alone cost ~10 ms.
+    const ownFont = inheritedFont;
+    const outerScene = inScene;
+    if (nativeType === "scene") inScene = true;
     let children: NativeNode[];
     try {
       // Anonymous descendants are named from the nearest node, not the root: stable ids that
@@ -836,21 +950,33 @@ export function compileTree(
       if (children.length === 0) children = NO_CHILDREN;
     } finally {
       inheritedFont = parentFont;
+      inScene = outerScene;
     }
     const node: NativeNode = { id, kind: nativeType as NativeNode["kind"], style, children };
     const optional = node as unknown as Record<string, unknown>;
     // A text bound to signals: its pieces now, and a binding per signal that writes the text again.
     const parts = isText ? signalParts(p.children) : undefined;
     const textChildren = parts ? boundText(parts) : p.children;
+    const layout = parts && nativeType === "text" ? { whiteSpace: String(style.whiteSpace ?? "normal"), transform: (style as Record<string, unknown>).textTransform,
+      ...(p.collapseEmpty === true ? { collapse: true as const } : {}) } : undefined;
     if (parts) for (let index = 0; index < parts.length; index++) {
       const part = parts[index];
-      if (isSignal(part)) (nodeBindings ??= []).push({ signal: part, text: parts });
+      if (isSignal(part)) (nodeBindings ??= []).push({ signal: part, text: parts, layout });
     }
+    let labels: InlineLabel[] | undefined;
     if (nativeType === "text") {
-      const inline = compileInline(textChildren, String(style.whiteSpace ?? "normal"), style as Record<string, unknown>, () => inlineContext(id, style as Record<string, unknown>));
+      let objects: InlineObjects | undefined;
+      const inline = compileInline(textChildren, String(style.whiteSpace ?? "normal"), style as Record<string, unknown>,
+        () => inlineContext(id, style as Record<string, unknown>, labels = [], objects = { nodes: [], font: ownFont, group: childGroup }));
       node.text = inline.text;
+      // Its controls (phrasing content): children it lays out in its lines.
+      if (objects?.nodes.length) node.children = objects.nodes;
+      // An anonymous block of no text has no line box (CSS): it takes no space.
+      if (layout?.collapse) node.style = { ...style, display: node.text === "" ? "none" : "flex" };
+      // Signals among phrasing elements: a binding per signal that lays the text and runs out again.
+      if (inline.bound) for (const signal of inline.bound.signals) (nodeBindings ??= []).push({ signal, inline: inline.bound });
       if (inline.runs.length) node.runs = inline.runs;
-      else if (collecting > 0 && !parts && textOwner !== undefined && textOwner.props.children === p.children) {
+      else if (collecting > 0 && !parts && !inline.bound && !inline.objects && !labels?.length && textOwner !== undefined && textOwner.props.children === p.children) {
         // A plain text from a text component's own children: a slot its item can patch.
         slotOwners.push(textOwner); slotNodes.push(node);
         textOwner = undefined;
@@ -888,17 +1014,28 @@ export function compileTree(
     if (p.oldText !== undefined) node.oldText = p.oldText;
     if (p.newText !== undefined) node.newText = p.newText;
     if (p.svg !== undefined) node.svg = p.svg;
+    if (nativeType === "canvas" && p.canvas !== undefined) node.canvas = p.canvas;
     if (control) {
       if (isSignal(control.value)) {
         const signal = control.value as Signal<unknown>;
         (nodeBindings ??= []).push({ signal, control: "value" });
         control.value = boundControlValue(signal.value, control);
       }
+      // A label of a signal or of pieces holding signals (`Step {n}`): its text now, and a binding per signal.
+      const labelParts = signalParts(control.label);
+      if (labelParts) {
+        for (let index = 0; index < labelParts.length; index++) {
+          const part = labelParts[index];
+          if (isSignal(part)) (nodeBindings ??= []).push({ signal: part, control: "label", label: labelParts });
+        }
+        control.label = boundLabel(labelParts);
+      }
       node.control = control;
     }
     // CSS object-fit: a video keeps its ratio inside its box by default.
     if (nativeType === "video") node.fit = p.fit ?? "contain";
     if (nativeType === "surface" && p.native === true) node.native = true;
+    if (SCENE_KINDS.has(nativeType)) compileSceneNode(node, p);
     if (imageSource && "path" in imageSource) {
       node.src = nativeAssetPath(imageSource.path);
       node.fit = p.fit ?? "cover";
@@ -917,14 +1054,24 @@ export function compileTree(
         ? { ...p.motionFrom, transform: parseTransform(p.motionFrom.transform) }
         : { ...p.motionFrom };
     }
-    if (nativeType === "input" || nativeType === "textarea") labelableTargets.set(id, id);
+    if (nativeType === "input" || nativeType === "textarea") { labelableTargets.set(id, id); labelActivations.set(id, "focus"); }
     if (nodeBindings) bindings.set(id, nodeBindings);
     // A node of a reused memo entry is in `nodes` only: a repeat of its id leaves the size unchanged.
     const size = nodes.size;
     if (nodes.set(id, node).size === size) throw new Error(`Duplicate node id: ${id}`);
     if (nativeType === "input" || nativeType === "textarea") fields.push(id);
     else if (nativeType === "titlebar") titleBars++;
-    return [node];
+    if (!labels?.length) return [node];
+    // A `<label htmlFor>` among phrasing is a run of this text; its control is labelled by a node
+    // beside it that takes no space and holds the label's text as its name.
+    const out = [node];
+    for (const label of labels) {
+      intrinsicContext.label(label.htmlFor, label.id);
+      const name = textOf(label.children as Child);
+      const hidden = visit(View({ id: label.id, control: { role: "label", label: name || undefined }, style: { display: "none" } } as never), label.id, group);
+      for (let index = 0; index < hidden.length; index++) out.push(hidden[index]!);
+    }
+    return out;
   }
   const roots = withRenderScope(renderScope, () => { noteCompiledNodes(nodes); return visit(element, "root"); });
   if (memoStore) retireMemos(renderScope!, memoStore, epoch, memoOrder.length);
@@ -940,7 +1087,17 @@ export function compileTree(
     }
   }
   for (const [targetId, labelIds] of labelAssociations) {
-    const nativeTargetId = labelableTargets.get(targetId);
+    let nativeTargetId = labelableTargets.get(targetId);
+    const lazyTarget = nativeTargetId ? undefined : labelControls.get(targetId)?.[0] ?? (isButtonNode(nodes.get(targetId)) ? targetId : undefined);
+    if (lazyTarget !== undefined) {
+      // Buttons are found here and controls kept with their memo, instead of registered as
+      // labelables: a registered labelable keeps its memo from being reused, and most have no
+      // label. A labelled one's memo compiles again next time, so the relation is set on a node
+      // of this compile, never on a reused one.
+      nativeTargetId = lazyTarget;
+      if (renderScope) invalidateMemos(renderScope, lazyTarget);
+      if (!ids.has(lazyTarget)) continue;
+    }
     if (!nativeTargetId) throw new Error(`label htmlFor references unknown or unsupported target: ${targetId}`);
     const target = nodes.get(nativeTargetId);
     if (!target) throw new Error(`label htmlFor target did not compile: ${targetId}`);

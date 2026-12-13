@@ -188,11 +188,14 @@ impl GlassScene {
         }
     }
 
-    /// A frame without glass that reuses what `cache` recorded the frame before
-    /// (`PaintTarget::cache_begin_at`), painted at `scale`.
-    pub(crate) fn retained(cache: SceneCache, scale: f64) -> Self {
+    /// A frame without glass that reuses what `cache` recorded the frame before, encoded in
+    /// `previous` (`PaintTarget::cache_begin_at`), painted at `scale` into the cache's spare
+    /// scene.
+    pub(crate) fn retained(mut cache: SceneCache, previous: Scene, scale: f64) -> Self {
+        let full = std::mem::take(&mut cache.spare);
         let mut scene = Self {
-            retained: Some(Box::new(Retained::new(cache, scale))),
+            full,
+            retained: Some(Box::new(Retained::new(cache, previous, scale))),
             ..Self::new(None)
         };
         if let Some(retained) = &scene.retained {
@@ -484,8 +487,14 @@ impl PaintTarget for GlassScene {
         });
     }
     fn draw_video(&mut self, id: &str, frame: &crate::video::VideoFrame, transform: Affine) {
-        // A video's pictures change on their own: the backdrop is drawn again every frame.
-        self.note(10, |h| std::time::Instant::now().hash(h));
+        // Each new picture (a video's, a canvas bitmap's) comes with new pixels: the backdrop
+        // is drawn again for it, and not while it stays.
+        self.note(10, |h| {
+            id.hash(h);
+            frame.generation.hash(h);
+            frame.pixels.as_ref().map(|pixels| pixels.data.id()).hash(h);
+            hash_affine(h, transform);
+        });
         self.taint();
         self.draw(transform, false, |scene, t, _| {
             PaintTarget::draw_video(scene, id, frame, t);
@@ -589,32 +598,36 @@ impl PaintTarget for GlassScene {
     }
 }
 
-/// Paints `tree` into a Vello scene with its glass, from its display items. `seen` remembers
-/// whether the last frame had glass. Without, each item is encoded as it is made, and subtrees
-/// that did not change, or only moved, add what the last such frame encoded (`SceneCache`);
-/// with (or when glass turns up unannounced, painting the frame again), the frame is recorded
-/// once, its glass found in the list and the scene encoded from it.
+/// Paints `tree` into `scene`, a Vello scene, with its glass, from its display items. `scene`
+/// holds what the last call painted into it (or anything else, which is then not reused).
+/// `seen` remembers whether the last frame had glass. Without, each item is encoded as it is
+/// made, and subtrees that did not change, or only moved, add what the last such frame encoded
+/// (`SceneCache`); with (or when glass turns up unannounced, painting the frame again), the
+/// frame is recorded once, its glass found in the list and the scene encoded from it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn paint_scene(
     tree: &mut crate::tree::Tree,
     scale: f64,
     size: (u32, u32),
     seen: &mut bool,
-) -> (Scene, Option<GlassFrame>) {
+    scene: &mut Scene,
+) -> Option<GlassFrame> {
     use crate::paint::display_list::{ItemList, stream};
     // TARVE_GLASS=0 (Android: `setprop debug.tarve.glass 0`) paints glass as its tint only.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| std::env::var_os("TARVE_GLASS").is_some_and(|v| v == "0"));
     if !*seen || off {
-        let cache = std::mem::take(&mut tree.scene_cache).valid_for(tree.paints);
-        let mut target = GlassScene::retained(cache, scale);
+        let previous = std::mem::take(scene);
+        let cache = std::mem::take(&mut tree.scene_cache).valid_for(tree.paints, &previous);
+        let mut target = GlassScene::retained(cache, previous, scale);
         tree.paint(scale, &mut stream(&mut target));
         if target.calls == 0 || off {
             *seen = target.calls > 0;
-            let (scene, mut cache) = target.finish_retained();
+            let (full, mut cache) = target.finish_retained();
             cache.painted = Some(tree.paints);
             tree.scene_cache = cache;
-            return (scene, None);
+            *scene = full;
+            return None;
         }
     }
     let mut recorder = ItemList::recorder();
@@ -625,7 +638,9 @@ pub(crate) fn paint_scene(
     *seen = !probe.calls.is_empty();
     let mut target = GlassScene::new(super::plan(&probe.calls, size, super::gpu_scale(scale)));
     list.replay_into(&mut target);
-    target.finish()
+    let (full, frame) = target.finish();
+    *scene = full;
+    frame
 }
 
 /// A frame without glass painted with nothing retained, each item encoded as it is made (the

@@ -73,6 +73,34 @@ fn the_shade_shows_the_tinted_backdrop_inside_and_nothing_far_outside() {
     assert_eq!(shade(surface, [100.0, 140.0], 1.0, |_| [0.0; 3])[3], 0.0);
 }
 
+#[test]
+fn a_picture_under_glass_draws_the_backdrop_again_only_when_it_changes() {
+    use crate::paint::PaintTarget;
+    use vello::peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
+    let plan = plan(&[call(100.0, 0)], (800, 400), 1.0).unwrap();
+    // A canvas's bitmap (or a video's picture): a new generation brings new pixels.
+    let picture = |generation| crate::video::VideoFrame {
+        width: 2,
+        height: 2,
+        generation,
+        pixels: Some(ImageData {
+            data: Blob::new(std::sync::Arc::new(vec![255_u8; 16])),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: 2,
+            height: 2,
+        }),
+    };
+    let backdrop = |frame: &crate::video::VideoFrame| {
+        let mut scene = scene::GlassScene::new(Some(plan.clone()));
+        scene.draw_video("c", frame, Affine::IDENTITY);
+        scene.finish().1.unwrap().base_hash
+    };
+    let still = picture(1);
+    assert_eq!(backdrop(&still), backdrop(&still), "the same picture");
+    assert_ne!(backdrop(&still), backdrop(&picture(2)), "a new picture");
+}
+
 /// The frame as one Vello scene, for tests across the crate.
 impl crate::tree::Tree {
     pub fn scene(&mut self, scale: f64) -> vello::Scene {

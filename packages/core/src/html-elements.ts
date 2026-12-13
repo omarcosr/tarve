@@ -1,5 +1,7 @@
-import type { Child, VNode } from "./jsx-runtime";
+import type { BindableChild, Child, VNode } from "./jsx-runtime";
 import { INLINE_TAG_NAMES } from "./inline-text";
+import { isSignal } from "./signal";
+import { labelOr } from "./reconciler/bindings";
 import { jsx } from "./jsx-runtime";
 import { Button } from "./components/button";
 import { Text } from "./components/text";
@@ -50,6 +52,14 @@ export function resetHtmlState(): void {
     resetScopedState();
 }
 
+/**
+ * What activating a `<label>` does to its control (HTML): focus it, or run the control's own
+ * activation (a checkbox toggles, a button clicks).
+ */
+export type LabelActivation = "focus" | (() => void);
+/** Names the native node a `<label>` labels for `id`, and what activating the label does to it. */
+export type Labelable = (id: string, nativeId: string, activate?: LabelActivation) => void;
+
 export type FormValue = string | boolean | string[];
 export interface FormContext {
   values: Map<string, FormValue>;
@@ -80,7 +90,7 @@ function acceptFilters(accept: unknown): { name: string; extensions: string[] }[
 }
 
 /** `<input type="checkbox|radio|range|date|file">`. */
-export function expandInput(props: Record<string, any>, key: string, form: FormContext | undefined): VNode {
+export function expandInput(props: Record<string, any>, key: string, form: FormContext | undefined, labelable: Labelable): VNode {
   const state = htmlState();
   const id = String(props.id ?? key);
   const name = props.name as string | undefined;
@@ -91,8 +101,9 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
     case "checkbox": {
       const checked = uncontrolled<boolean>(id, props.checked, props.defaultChecked === true);
       if (!form?.values.has(name ?? "")) record(checked);
-      return Checkbox({ id, style, label: props.label ?? props.ariaLabel ?? "", checked, disabled: props.disabled,
-        onCheckedChange: next => { state.set(id, next); record(next); props.onCheckedChange?.(next); props.onChange?.(String(next)); } });
+      const change = (next: boolean) => { state.set(id, next); record(next); props.onCheckedChange?.(next); props.onChange?.(String(next)); };
+      labelable(id, id, () => { if (!props.disabled) change(!checked); });
+      return Checkbox({ id, style, label: props.label ?? props.ariaLabel ?? "", checked, disabled: props.disabled, onCheckedChange: change });
     }
     case "radio": {
       const group = `radio:${name ?? id}`;
@@ -100,9 +111,12 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       const selected = props.checked !== undefined ? (props.checked ? value : undefined) : uncontrolled<string | undefined>(group, undefined, props.defaultChecked ? value : undefined);
       if (props.checked === undefined && props.defaultChecked && !state.has(group)) state.set(group, value);
       if (selected === value) record(value);
+      const choose = (next: string) => { state.set(group, next); record(next); props.onChange?.(next); };
+      // Its label names the radio itself, not the group holding it.
+      const radio = `${id}/radio`;
+      labelable(id, radio, () => { if (!props.disabled) choose(value); });
       return RadioGroup({ id, style, value: selected === value ? value : "", disabled: props.disabled,
-        options: [{ value, label: props.label ?? props.ariaLabel ?? "" }],
-        onValueChange: next => { state.set(group, next); record(next); props.onChange?.(next); } });
+        options: [{ id: radio, value, label: props.label ?? props.ariaLabel ?? "" }], onValueChange: choose });
     }
     case "range": {
       // As a browser sanitizes them: a missing or non-numeric bound takes its default, a max below
@@ -118,6 +132,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       record(String(value));
       // `writing-mode: vertical-*` stands a range up (min at the bottom, as Chrome draws it).
       const vertical = /^vertical|^sideways/.test(String((style as Record<string, unknown>).writingMode ?? "")) || props.orient === "vertical";
+      labelable(id, id, "focus");
       return Slider({ id, style: rangeStyle(style), orientation: vertical ? "vertical" : "horizontal", value, min, max: max > min ? max : min + step, step, label: props.label ?? props.ariaLabel, disabled: props.disabled,
         onValueChange: next => { state.set(id, next); record(String(next)); props.onChange?.(String(next)); } });
     }
@@ -126,6 +141,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       if (value) record(value);
       const open = (state.get(`${id}:open`) as boolean | undefined) ?? false;
       const month = (state.get(`${id}:month`) as string | undefined) ?? (value ?? new Date().toISOString()).slice(0, 7);
+      labelable(id, `${id}-trigger`, "focus");
       return DatePicker({ id, style, value, open, month, min: props.min, max: props.max, disabled: props.disabled, placeholder: props.placeholder ?? "yyyy-mm-dd",
         onOpenChange: next => { state.set(`${id}:open`, next); },
         onMonthChange: next => { state.set(`${id}:month`, next); },
@@ -143,10 +159,13 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
         record(normalized);
         props.onChange?.(normalized);
       };
+      const toggle = () => { state.set(`${id}:open`, !open); };
+      // Its label opens the palette, as a click on the swatch does.
+      labelable(id, `${id}-swatch`, () => { if (!props.disabled) toggle(); });
       return Column({ id, gap: 6, style, children: [
         Row({ gap: 8, align: "center", children: [
           Pressable({ id: `${id}-swatch`, disabled: props.disabled, control: { role: "button", label: props.label ?? props.ariaLabel ?? "Choose colour", expanded: open } as never,
-            onClick: () => { state.set(`${id}:open`, !open); },
+            onClick: toggle,
             style: { width: 44, height: 24, radius: 4, borderWidth: 1, borderColor: theme.colors.border, background: value } }),
           Input({ id: `${id}-hex`, value, disabled: props.disabled, onChange: pick, style: { width: 100, fontFamily: "monospace" } }),
         ] }),
@@ -177,23 +196,26 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       const files = uncontrolled<string[]>(id, undefined, []);
       record(props.multiple ? files : files[0] ?? "");
       const label = files.length === 0 ? "No file chosen" : files.length === 1 ? files[0]!.split(/[\\/]/).pop()! : `${files.length} files`;
+      const choose = () => {
+        const app = activeApp();
+        if (!app) throw new Error("<input type=\"file\"> needs a running app");
+        const options = { filters: acceptFilters(props.accept) };
+        const done = (paths: string[]) => {
+          if (paths.length === 0) return;
+          state.set(id, paths);
+          record(props.multiple ? paths : paths[0]!);
+          props.onFiles?.(paths);
+          props.onChange?.(paths[0]!);
+          app.update();
+        };
+        if (props.multiple) void app.openFilesDialog(options).then(done);
+        else void app.openFileDialog(options).then(path => done(path ? [path] : []));
+      };
+      // Its label opens the file dialog, as a click on its button does.
+      labelable(id, `${id}-choose`, () => { if (!props.disabled) choose(); });
       return Row({ id, gap: 8, align: "center", style, children: [
         Button({ id: `${id}-choose`, variant: "outline", size: "sm", disabled: props.disabled, children: props.multiple ? "Choose files…" : "Choose file…",
-          onClick: () => {
-            const app = activeApp();
-            if (!app) throw new Error("<input type=\"file\"> needs a running app");
-            const options = { filters: acceptFilters(props.accept) };
-            const done = (paths: string[]) => {
-              if (paths.length === 0) return;
-              state.set(id, paths);
-              record(props.multiple ? paths : paths[0]!);
-              props.onFiles?.(paths);
-              props.onChange?.(paths[0]!);
-              app.update();
-            };
-            if (props.multiple) void app.openFilesDialog(options).then(done);
-            else void app.openFileDialog(options).then(path => done(path ? [path] : []));
-          } }),
+          onClick: choose }),
         Text({ id: `${id}-name`, color: theme.colors.mutedForeground, children: label }),
       ] });
     }
@@ -208,7 +230,7 @@ function isElement(child: Child, type: string): child is VNode {
   return typeof child === "object" && child != null && !Array.isArray(child) && (child as VNode).type === type;
 }
 function isInline(child: Child): boolean {
-  if (typeof child === "string" || typeof child === "number") return true;
+  if (typeof child === "string" || typeof child === "number" || isSignal(child)) return true;
   return typeof child === "object" && child != null && !Array.isArray(child) && typeof (child as VNode).type === "string" && INLINE_TAG_NAMES.has((child as VNode).type as string);
 }
 /**
@@ -218,7 +240,7 @@ function isInline(child: Child): boolean {
  */
 function flow(children: Child): Child {
   const items = childList(children);
-  if (!items.some(child => typeof child === "object") || items.every(child => !isInline(child))) return children;
+  if (!items.some(child => typeof child === "object" && !isSignal(child)) || items.every(child => !isInline(child))) return children;
   const out: Child[] = [];
   let run: Child[] = [];
   const flush = () => {
@@ -231,6 +253,30 @@ function flow(children: Child): Child {
   }
   flush();
   return out;
+}
+/** The elements a `<label>` can label (HTML "labelable elements"). */
+const LABELABLE = new Set(["button", "input", "meter", "progress", "select", "textarea"]);
+function isLabelable(child: Child): child is VNode {
+  return typeof child === "object" && child != null && !Array.isArray(child) && !isSignal(child) && LABELABLE.has((child as VNode).type as string);
+}
+/**
+ * The control a `<label>` without `htmlFor` labels, its first labelable child: its id, given
+ * `id` when it has none, and the label's children holding it so.
+ */
+export function labelControl(children: BindableChild, id: string): { id: string; children: Child[] } | undefined {
+  const items = childList(children as Child);
+  const index = items.findIndex(isLabelable);
+  if (index < 0) return undefined;
+  const control = items[index] as VNode;
+  if (control.props.id != null) return { id: String(control.props.id), children: items };
+  const out = items.slice();
+  out[index] = { ...control, props: { ...control.props, id } };
+  return { id, children: out };
+}
+/** A label's children without the controls among them: the text that names its control. */
+export function labelText(children: BindableChild): BindableChild {
+  const items = childList(children as Child);
+  return items.some(isLabelable) ? items.filter(item => !isLabelable(item)) : children;
 }
 function block(props: Record<string, any>, extra: Record<string, unknown>, children: Child, uaMargin?: { block: number; inline?: number }): VNode {
   return View({ ...(props.id ? { id: props.id } : {}), ...(uaMargin ? { uaMargin } : {}), style: { ...extra, ...canonicalizeIntrinsicStyle(props.style) }, children } as never);
@@ -300,7 +346,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       const rest = items.filter(child => child !== summary);
       const toggle = () => { const next = !open; state.set(id, next); props.onToggle?.(next); };
       return block({ ...props, id }, { direction: "column" }, [
-        Pressable({ id: `${id}-summary`, control: { role: "button", label: textOf(summary) || "Details", expanded: open } as never, onClick: toggle,
+        Pressable({ id: `${id}-summary`, control: { role: "button", label: textOf(summary, "Details"), expanded: open } as never, onClick: toggle,
           style: { direction: "row", gap: 6, align: "center", radius: 0 }, children: [
             Icon({ name: open ? "chevron-down" : "chevron-right", size: 12 } as never),
             ...(summary ? childList((summary.props as Record<string, any>).children).map(child => typeof child === "string" ? Text({ children: child }) : child) : [Text({ children: "Details" })]),
@@ -311,32 +357,61 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
     case "summary":
       return Text({ children });
     case "table":
-      return expandTable(props, key);
+      return expandTable(props);
     case "thead": case "tbody": case "tfoot": case "tr": case "th": case "td": case "caption":
       throw new Error(`<${type}> must be inside a <table>`);
   }
   throw new Error(`Unknown HTML element <${type}>`);
 }
 
-function textOf(child: Child | undefined): string {
-  if (child == null || typeof child === "boolean") return "";
-  if (typeof child === "string" || typeof child === "number") return String(child);
-  if (Array.isArray(child)) return child.map(textOf).join("");
-  return textOf((child as VNode).props?.children as Child);
+/**
+ * The text of `child` as a control label, `fallback` while it is empty: a string, or its pieces
+ * when a signal is part of it, which the reconciler keeps bound (the label follows the signal
+ * without a render).
+ */
+export function textOf(child: BindableChild | undefined, fallback = ""): string | unknown[] {
+  const parts: unknown[] = [];
+  let bound = false;
+  const collect = (item: BindableChild | undefined): void => {
+    if (item == null || typeof item === "boolean") return;
+    if (typeof item === "string" || typeof item === "number") parts.push(item);
+    else if (isSignal(item)) { parts.push(item); bound = true; }
+    else if (Array.isArray(item)) item.forEach(collect);
+    else collect((item as VNode).props?.children as BindableChild);
+  };
+  collect(child);
+  return bound ? labelOr(parts, fallback) : parts.join("") || fallback;
 }
 
 /** HTML tables lay out as a CSS grid of auto columns; `border-spacing: 2px`, cell padding 1px. */
-function expandTable(props: Record<string, any>, key: string): VNode {
+function expandTable(props: Record<string, any>): VNode {
   const rows: { cells: VNode[]; style: Record<string, unknown>; section: string }[] = [];
   let caption: VNode | undefined;
-  const collect = (children: Child, section: string) => {
+  // Text directly in a table, row group or row is no table content: the HTML parser moves each run
+  // of it holding more than white space before the table ("foster parenting"), all into one text node.
+  const fostered: unknown[] = [];
+  const elements = (children: Child): Child[] => {
+    const out: Child[] = [];
+    let run: unknown[] = [];
+    const end = () => {
+      if (run.some(piece => isSignal(piece) || /[^\t\n\f\r ]/.test(String(piece)))) fostered.push(...run);
+      run = [];
+    };
     for (const child of childList(children)) {
+      if (typeof child === "object" && !isSignal(child)) { end(); out.push(child); }
+      else run.push(child);
+    }
+    end();
+    return out;
+  };
+  const collect = (children: Child, section: string) => {
+    for (const child of elements(children)) {
       if (isElement(child, "caption")) caption = child;
       else if (isElement(child, "thead") || isElement(child, "tbody") || isElement(child, "tfoot")) collect((child.props as Record<string, any>).children, String(child.type));
       else if (isElement(child, "tr")) {
         const trProps = child.props as Record<string, any>;
         rows.push({ section, style: canonicalizeIntrinsicStyle(trProps.style) as Record<string, unknown>,
-          cells: childList(trProps.children).filter(cell => isElement(cell, "td") || isElement(cell, "th")) as VNode[] });
+          cells: elements(trProps.children).filter(cell => isElement(cell, "td") || isElement(cell, "th")) as VNode[] });
       } else throw new Error("table children must be caption, thead, tbody, tfoot or tr");
     }
   };
@@ -355,28 +430,31 @@ function expandTable(props: Record<string, any>, key: string): VNode {
       for (let c = 0; c < Number((cell.props as Record<string, any>).colSpan ?? 1); c++) if (span > 1) carried.push(span - 1);
     }
   }
-  const id = String(props.id ?? key);
   const cells = rows.flatMap((row, r) => row.cells.map((cell, c) => {
     const cellProps = cell.props as Record<string, any>;
     const header = cell.type === "th" || row.section === "thead";
     const { background } = row.style;
     const colSpan = Number(cellProps.colSpan ?? 1);
     const rowSpan = Number(cellProps.rowSpan ?? 1);
-    const content = typeof cellProps.children === "object" && cellProps.children !== null && !Array.isArray(cellProps.children) && typeof (cellProps.children as VNode).type !== "string"
+    const content = typeof cellProps.children === "object" && cellProps.children !== null && !Array.isArray(cellProps.children) && !isSignal(cellProps.children)
+      && typeof (cellProps.children as VNode).type !== "string"
       ? cellProps.children
       : Text({ ...(header ? { weight: 700 } : {}), style: { textAlign: header ? "center" : "start" }, children: cellProps.children });
     return View({ key: `${r}:${c}`, ...(cellProps.id ? { id: cellProps.id } : {}),
       style: { padding: 1, justify: "center", ...(colSpan > 1 ? { gridColumn: `span ${colSpan}` } : {}), ...(rowSpan > 1 ? { gridRow: `span ${rowSpan}` } : {}), ...(background ? { background } : {}), ...canonicalizeIntrinsicStyle(cellProps.style) },
       children: content } as never);
   }));
-  const grid = View({ id, control: { role: "grid", label: textOf(caption) || "Table" } as never,
+  const grid = View({ ...(props.id ? { id: props.id } : {}), control: { role: "grid", label: textOf(caption, "Table") } as never,
     style: { display: "grid", columns: `repeat(${columns}, auto)`, gap: 2, padding: 2, justify: "start", ...canonicalizeIntrinsicStyle(props.style) }, children: cells } as never);
   // The caption is centred over the table's own width, as in CSS.
   // A table is as wide as its content (CSS display: table), not its container's
   // width as a block would be; a caption is centred over it.
-  return Column({ align: "start", children: [caption
+  const table = caption
     ? View({ style: { display: "grid", columns: "auto", justify: "start" }, children: [Text({ style: { textAlign: "center", width: "100%" }, children: (caption.props as Record<string, any>).children }), grid] } as never)
-    : grid] } as never);
+    : grid;
+  // A signal's text may be empty: then, as in a browser, nothing stands before the table.
+  const before = fostered.length ? Text({ children: fostered, ...(fostered.some(isSignal) ? { collapseEmpty: true } : {}) } as never) : undefined;
+  return Column({ align: "start", children: before ? [before, table] : [table] } as never);
 }
 /**
  * A range input's CSS as the slider's paint: `accent-color` is the filled part and the thumb's ring,

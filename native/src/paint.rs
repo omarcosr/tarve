@@ -570,6 +570,18 @@ pub(crate) trait PaintTarget {
             );
         }
     }
+    /// A `<canvas>`'s bitmap: `frame`, as `draw_video` draws it, whose pixels `pixmap` holds too
+    /// (premultiplied). The CPU renderers draw `pixmap` as it is instead of converting `frame`'s.
+    fn draw_bitmap(
+        &mut self,
+        id: &str,
+        frame: &crate::video::VideoFrame,
+        pixmap: &Arc<Pixmap>,
+        transform: Affine,
+    ) {
+        let _ = pixmap;
+        self.draw_video(id, frame, transform);
+    }
     /// A `<surface>` of `size` (in the space `transform` maps): renderers that compose
     /// a producer's swap chain under the UI (D3D11) cut a hole for it; others paint nothing.
     fn draw_surface(&mut self, _id: &str, _transform: Affine, _size: (f64, f64)) {}
@@ -850,6 +862,17 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
         self.inner.draw_video(id, frame, self.map(transform));
     }
 
+    fn draw_bitmap(
+        &mut self,
+        id: &str,
+        frame: &crate::video::VideoFrame,
+        pixmap: &Arc<Pixmap>,
+        transform: Affine,
+    ) {
+        self.inner
+            .draw_bitmap(id, frame, pixmap, self.map(transform));
+    }
+
     fn draw_surface(&mut self, id: &str, transform: Affine, size: (f64, f64)) {
         self.inner.draw_surface(id, self.map(transform), size);
     }
@@ -1072,6 +1095,22 @@ impl<'a> CpuPaintTarget<'a> {
         }
     }
 
+    /// `pixmap`'s pixels, `transform` mapping them into place.
+    fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, transform: Affine) {
+        let rect = vello_cpu::kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(pixmap.width()),
+            f64::from(pixmap.height()),
+        );
+        self.context.set_transform(transform);
+        self.context.set_paint(CpuImage {
+            image: CpuImageSource::Pixmap(pixmap),
+            sampler: vello_cpu::peniko::ImageSampler::default(),
+        });
+        self.context.fill_rect(&rect);
+    }
+
     pub(crate) fn image_pixmap(image: &ImageData) -> Option<Pixmap> {
         let width = u16::try_from(image.width).ok()?;
         let height = u16::try_from(image.height).ok()?;
@@ -1117,9 +1156,23 @@ pub(crate) fn cached_cpu_pixmap(
     key: &str,
     image: &ImageData,
 ) -> Option<Arc<Pixmap>> {
+    cached_cpu_derived(images, used, key, image, || {
+        CpuPaintTarget::image_pixmap(image)
+    })
+}
+
+/// A pixmap `make` builds from an image, kept under `key` while used and built again when the
+/// image's data changes.
+pub(crate) fn cached_cpu_derived(
+    images: &mut HashMap<String, CpuCachedImage>,
+    used: &mut HashSet<String>,
+    key: &str,
+    image: &ImageData,
+    make: impl FnOnce() -> Option<Pixmap>,
+) -> Option<Arc<Pixmap>> {
     let stale = images.get(key).is_none_or(|cached| !cached.matches(image));
     if stale {
-        let Some(pixmap) = CpuPaintTarget::image_pixmap(image) else {
+        let Some(pixmap) = make() else {
             images.remove(key);
             return None;
         };
@@ -1237,17 +1290,17 @@ impl PaintTarget for CpuPaintTarget<'_> {
         let Some(pixmap) = cached_cpu_pixmap(self.images, &mut self.used_images, key, image) else {
             return;
         };
-        self.context.set_transform(transform);
-        self.context.set_paint(CpuImage {
-            image: CpuImageSource::Pixmap(pixmap),
-            sampler: vello_cpu::peniko::ImageSampler::default(),
-        });
-        self.context.fill_rect(&vello_cpu::kurbo::Rect::new(
-            0.0,
-            0.0,
-            f64::from(image.width),
-            f64::from(image.height),
-        ));
+        self.draw_pixmap(pixmap, transform);
+    }
+
+    fn draw_bitmap(
+        &mut self,
+        _id: &str,
+        frame: &crate::video::VideoFrame,
+        pixmap: &Arc<Pixmap>,
+        transform: Affine,
+    ) {
+        self.draw_pixmap(pixmap.clone(), frame.pixel_transform(transform));
     }
 
     fn draw_glyphs(

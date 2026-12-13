@@ -39,6 +39,27 @@ function sameStyle(a: NativeNode["style"], b: NativeNode["style"]): boolean {
 function sameBytes(a: unknown, b: unknown): boolean {
   return a instanceof NativeBytes && b instanceof NativeBytes && a.equals(b);
 }
+export function sameCanvas(a: NativeNode["canvas"], b: NativeNode["canvas"]): boolean {
+  if (!a || !b) return false;
+  if (a.list !== b.list && !sameBytes(a.list, b.list)) return false;
+  const left = a.images ?? [], right = b.images ?? [];
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    const p = left[index]!, q = right[index]!;
+    if (p === q) continue;
+    if ("path" in p || "path" in q) {
+      if (!("path" in p && "path" in q && p.path === q.path)) return false;
+    } else if ("canvas" in p || "canvas" in q) {
+      if (!("canvas" in p && "canvas" in q && p.canvas === q.canvas)) return false;
+    } else if (!("image" in p && "image" in q)) {
+      // Pixels by handle (an OffscreenCanvas, an ImageBitmap) are the same only as the same object.
+      return false;
+    } else if (p.image.key !== q.image.key || p.image.kind !== q.image.kind || (p.image.data !== q.image.data && !sameBytes(p.image.data, q.image.data))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function sameChildren(a: NativeNode, b: NativeNode): boolean {
   const left = a.children, right = b.children;
@@ -57,6 +78,8 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = f
     // Styled runs: the same text bolded, or a rich text area's formatting.
     || (old.runs !== node.runs && !sameValue(old.runs, node.runs))
     || old.src !== node.src || old.fit !== node.fit || (old.svg !== node.svg && !sameValue(old.svg, node.svg))
+    // A canvas drawn again: the same list and images send nothing.
+    || (old.canvas !== node.canvas && !sameCanvas(old.canvas, node.canvas))
     // Image bytes: base64 compares by value; a payload (one per source object) by identity, or by its bytes.
     || old.image?.key !== node.image?.key || old.image?.kind !== node.image?.kind || (old.image?.data !== node.image?.data && !sameBytes(old.image?.data, node.image?.data))
     // An omitted value leaves an uncontrolled field's native text in place.
@@ -65,6 +88,7 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = f
     || old.modal !== node.modal || old.rovingGroup !== node.rovingGroup || old.portal !== node.portal || old.dismissOnOutside !== node.dismissOnOutside || (old.labelledBy !== node.labelledBy && !sameValue(old.labelledBy, node.labelledBy)) || old.closeIntercept !== node.closeIntercept || old.focusable !== node.focusable
     || old.dragRegion !== node.dragRegion || old.draggable !== node.draggable || old.dropTarget !== node.dropTarget || old.fileDropTarget !== node.fileDropTarget || old.reportSize !== node.reportSize || old.longPress !== node.longPress || old.pinch !== node.pinch || old.reportPointer !== node.reportPointer || old.keepFocus !== node.keepFocus || old.focusTarget !== node.focusTarget || old.reportKeys !== node.reportKeys || old.windowAction !== node.windowAction || (old.motionFrom !== node.motionFrom && !sameValue(old.motionFrom, node.motionFrom))
     || (old.highlight !== node.highlight && !sameValue(old.highlight, node.highlight))
+    || (old.scene3d !== node.scene3d && !sameValue(old.scene3d, node.scene3d))
     || (old.control !== node.control && !sameFields(old.control ?? {}, node.control ?? {}))
     || (old.style !== node.style && !sameStyle(old.style, node.style));
 }
@@ -87,8 +111,26 @@ export function textOnly(old: NativeNode, node: NativeNode): boolean {
   return keys === 0;
 }
 
+/**
+ * Every field but the children the same value (a row copy `{ ...old, children }`): no property
+ * changed. A key `a` holds as undefined counts only when `a` has it, so the key sets match.
+ */
+function sameFieldsButChildren(a: NativeNode, b: NativeNode): boolean {
+  if (a.style !== b.style) return false;
+  const left = a as unknown as Record<string, unknown>, right = b as unknown as Record<string, unknown>;
+  let keys = 0;
+  for (const key in right) {
+    keys++;
+    if (key === "children") continue;
+    const value = right[key];
+    if (value !== left[key] || (value === undefined && !(key in left))) return false;
+  }
+  for (const key in left) if (key !== "") keys--;
+  return keys === 0;
+}
+
 /** A node without its children; a leaf is one already (compiled nodes are never written once made). */
-function flatNode(node: NativeNode): NativeNode {
+export function flatNode(node: NativeNode): NativeNode {
   return node.children.length === 0 ? node : { ...node, children: [] };
 }
 
@@ -104,14 +146,33 @@ export function diffTrees(previous: CompiledTree, next: CompiledTree): NativeNod
   return changed;
 }
 
+/** A mutation batch by kind, the patches as their nodes: `treeMutations` joins them in order. */
+export interface TreeDiff {
+  creates: TreeMutation[];
+  patches: NativeNode[];
+  children: TreeMutation[];
+  removes: TreeMutation[];
+}
+
+/** Takes the nodes whose text alone changed (`textOnly`) instead of their patches. */
+export interface TextSink {
+  text(id: string, text: string): void;
+}
+
+/** The batch's mutations: creates, patches, children lists, removes. */
+export function treeMutations(diff: TreeDiff): TreeMutation[] {
+  const mutations = diff.creates.slice();
+  const { patches, children, removes } = diff;
+  for (let index = 0; index < patches.length; index++) mutations.push({ type: "patch", node: patches[index]! });
+  for (let index = 0; index < children.length; index++) mutations.push(children[index]!);
+  for (let index = 0; index < removes.length; index++) mutations.push(removes[index]!);
+  return mutations;
+}
+
 /**
  * Computes one atomic retained-tree mutation batch. A null result is reserved for
  * identity-incompatible replacements (root ID or an existing keyed node kind changed).
- *
- * Walks the tree from the root and stops at a node object both sides share: compiled nodes are
- * never written once made, so the whole subtree under it is the same (a memoized row costs one
- * lookup, not one per node). Native edits override individual entries in the previous node index
- * and are also compared when the walk skips their reused ancestors.
+ * `unchanged`: whether a native edit still stands for the compiled node (asked of edits only).
  */
 export function diffTreeMutations(
   previous: Pick<CompiledTree, "document" | "nodes">, next: CompiledTree,
@@ -120,29 +181,51 @@ export function diffTreeMutations(
   texts?: { ids: string[]; texts: string[] },
   edited?: ReadonlyMap<string, NativeNode>,
 ): TreeMutation[] | null {
+  const sink = texts && { text(id: string, text: string) { texts.ids.push(id); texts.texts.push(text); } };
+  const diff = diffTree(previous, next, unchanged, sink, edited);
+  return diff === null ? null : treeMutations(diff);
+}
+
+/** `compare`: the kind changed, the node was compared, or compared with the same children ids. */
+const KIND_CHANGED = 0, COMPARED = 1, SAME_CHILD_IDS = 2;
+
+/**
+ * `diffTreeMutations` by kind. Walks the tree from the root and stops at a node object both
+ * sides share: compiled nodes are never written once made, so the whole subtree under it is the
+ * same (a memoized row costs one lookup, not one per node). A node map holds the objects its
+ * tree's children lists do. Native edits override individual entries in the previous node index
+ * and are also compared when the walk skips their reused ancestors.
+ */
+export function diffTree(
+  previous: Pick<CompiledTree, "document" | "nodes">, next: CompiledTree,
+  unchanged?: (old: NativeNode, node: NativeNode) => boolean,
+  texts?: TextSink,
+  edited?: ReadonlyMap<string, NativeNode>,
+): TreeDiff | null {
   if (previous.document.root.id !== next.document.root.id) return null;
 
   const creates: TreeMutation[] = [];
-  const patches: TreeMutation[] = [];
+  const patches: NativeNode[] = [];
   const children: TreeMutation[] = [];
   const removes: TreeMutation[] = [];
   const before = previous.nodes, after = next.nodes;
-  const compared = edited?.size ? new Set<string>() : undefined;
+  const edits = edited?.size ? edited : undefined;
+  const compared = edits ? new Set<string>() : undefined;
   let incompatible = false;
 
-  /** Compares one node present on both sides; false when its kind changed. */
-  const compare = (id: string, node: NativeNode, old: NativeNode, nativeEdit: boolean): boolean => {
+  /** Compares one node present on both sides. */
+  const compare = (id: string, node: NativeNode, old: NativeNode, nativeEdit: boolean): number => {
     // The same compiled node (a memoized subtree, or a shadow sharing it): nothing changed.
-    if (old === node || unchanged?.(old, node)) return true;
-    if (old.kind !== node.kind) return false;
+    if (old === node || (nativeEdit && unchanged !== undefined && unchanged(old, node))) return COMPARED;
+    if (old.kind !== node.kind) return KIND_CHANGED;
     if (texts !== undefined && old.text !== node.text && textOnly(old, node)) {
-      texts.ids.push(id);
-      texts.texts.push(node.text as string);
-      return true;
+      texts.text(id, node.text as string);
+      return COMPARED;
     }
-    if (nodePropertiesChanged(old, node, nativeEdit)) patches.push({ type: "patch", node: flatNode(node) });
-    if (!sameChildren(old, node)) children.push({ type: "children", id, children: node.children.map(child => child.id) });
-    return true;
+    if (!sameFieldsButChildren(old, node) && nodePropertiesChanged(old, node, nativeEdit)) patches.push(flatNode(node));
+    if (sameChildren(old, node)) return SAME_CHILD_IDS;
+    children.push({ type: "children", id, children: node.children.map(child => child.id) });
+    return COMPARED;
   };
   /**
    * A node `before` lacks: true when it and all below it are new, for the caller's create to carry
@@ -166,39 +249,45 @@ export function diffTreeMutations(
     for (let index = 0; index < list.length; index++) {
       const child = list[index]!;
       if (index < partial || whole![index]) creates.push({ type: "create", node: child });
-      else if (before.has(child.id)) walk(child.id);
+      else if (before.has(child.id)) walk(child);
     }
     return false;
   };
-  const walk = (id: string): void => {
-    const node = after.get(id)!;
-    const edit = edited?.get(id);
+  const walk = (node: NativeNode): void => {
+    const id = node.id;
+    const edit = edits?.get(id);
     const old = edit ?? before.get(id);
     if (!old) {
       if (created(node)) creates.push({ type: "create", node });
       return;
-    } else {
-      if (old === node) return;
-      if (edit) compared!.add(id);
-      if (!compare(id, node, old, edit !== undefined)) { incompatible = true; return; }
-      const oldList = old.children;
-      // The same children list holds the same child nodes: nothing below changed.
-      if (oldList === node.children) return;
-      // A removed node takes all below it but the nodes a children list of the batch moves elsewhere.
+    }
+    if (old === node) return;
+    if (edit) compared!.add(id);
+    const result = compare(id, node, old, edit !== undefined);
+    if (result === KIND_CHANGED) { incompatible = true; return; }
+    const oldList = old.children, list = node.children;
+    // The same children list holds the same child nodes: nothing below changed.
+    if (oldList === list) return;
+    // A removed node takes all below it but the nodes a children list of the batch moves elsewhere.
+    if (result !== SAME_CHILD_IDS) {
       for (let index = 0; index < oldList.length; index++) if (!after.has(oldList[index]!.id)) removes.push({ type: "remove", id: oldList[index]!.id });
     }
-    const list = node.children;
-    for (let index = 0; index < list.length && !incompatible; index++) walk(list[index]!.id);
+    for (let index = 0; index < list.length && !incompatible; index++) {
+      const child = list[index]!;
+      // The node `before` holds too (its own native edit aside): nothing at or below it changed.
+      if (child === oldList[index] && (edits === undefined || !edits.has(child.id))) continue;
+      walk(child);
+    }
   };
-  walk(next.document.root.id);
+  walk(after.get(next.document.root.id)!);
   if (incompatible) return null;
-  if (edited) {
-    for (const [id, old] of edited) {
+  if (edits) {
+    for (const [id, old] of edits) {
       if (compared!.has(id)) continue;
       const node = after.get(id);
-      if (node && !compare(id, node, old, true)) return null;
+      if (node && compare(id, node, old, true) === KIND_CHANGED) return null;
     }
   }
 
-  return [...creates, ...patches, ...children, ...removes];
+  return { creates, patches, children, removes };
 }

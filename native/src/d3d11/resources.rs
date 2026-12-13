@@ -207,7 +207,7 @@ pub(super) fn create_glyph_atlas(
         .map_err(win_error)?;
     Ok(GlyphAtlas {
         _texture: texture,
-        view: view.ok_or("D3D11 glyph atlas view was not created")?,
+        view: TextureView::new(view.ok_or("D3D11 glyph atlas view was not created")?),
         size,
         texel_bytes,
         x: 0,
@@ -224,7 +224,7 @@ pub(super) fn create_glyph_texture(
     height: u32,
     rgba: bool,
     pixels: &[u8],
-) -> Result<ID3D11ShaderResourceView, String> {
+) -> Result<TextureView, String> {
     let texel_bytes = if rgba { 4 } else { 1 };
     if width == 0
         || height == 0
@@ -262,7 +262,47 @@ pub(super) fn create_glyph_texture(
     let mut view = None;
     unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
         .map_err(win_error)?;
-    view.ok_or_else(|| "D3D11 glyph fallback view was not created".into())
+    view.map(TextureView::new)
+        .ok_or_else(|| "D3D11 glyph fallback view was not created".into())
+}
+
+/// A `width`×`height` RGBA texture holding `pixels`, which `Map(WRITE_DISCARD)` writes again.
+pub(super) fn create_picture_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: width.max(1) * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.map_err(win_error)?;
+    let texture = texture.ok_or("D3D11 picture texture was not created")?;
+    let mut view = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
+        .map_err(win_error)?;
+    Ok((
+        texture,
+        view.ok_or("D3D11 picture view was not created")?,
+    ))
 }
 
 pub(super) fn create_rgba_texture(
@@ -300,7 +340,7 @@ pub(super) fn create_rgba_texture(
         .map_err(win_error)?;
     Ok(CachedImage {
         _texture: texture,
-        view: view.ok_or("D3D11 image view was not created")?,
+        view: TextureView::new(view.ok_or("D3D11 image view was not created")?),
         signature,
     })
 }

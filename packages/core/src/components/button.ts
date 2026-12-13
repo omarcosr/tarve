@@ -1,13 +1,16 @@
 import type { Control, Gradient, Style } from "../protocol";
 import { GRADIENT, parseGradient } from "../css-shadow";
-import { _nativeJsx, jsx, type BaseProps, type Child, type VNode } from "../jsx-runtime";
+import { _nativeJsx, jsx, type BaseProps, type BindableChild, type VNode } from "../jsx-runtime";
 import { buttonVariants, theme, type ButtonVariant } from "../theme";
 import { Icon } from "./icon";
 import { Text } from "./text";
 import { glassControl, resolveGlass, type GlassProp } from "./glass";
 import { markPure } from "../memo";
+import { isSignal } from "../signal";
 
-export interface ButtonProps extends BaseProps {
+export interface ButtonProps extends Omit<BaseProps, "children"> {
+  /** The label; a signal in it (`{count}`) is text bound to it, updated without a render. */
+  children?: BindableChild;
   variant?: ButtonVariant;
   size?: "sm" | "default" | "lg";
   disabled?: boolean;
@@ -21,20 +24,43 @@ export interface ButtonProps extends BaseProps {
   glass?: GlassProp;
 }
 
-function textOnlyContent(child: Child): boolean {
+function textOnlyContent(child: BindableChild): boolean {
   if (Array.isArray(child)) return child.every(textOnlyContent);
-  return child == null || typeof child === "boolean" || typeof child === "string" || typeof child === "number";
+  return child == null || typeof child === "boolean" || typeof child === "string" || typeof child === "number" || isSignal(child);
 }
 
-function accessibleText(child: Child, parts: string[] = []): string {
-  if (Array.isArray(child)) {
-    for (const item of child) accessibleText(item, parts);
-  } else if (typeof child === "string" || typeof child === "number") {
-    parts.push(String(child));
-  } else if (child && typeof child === "object") {
-    accessibleText(child.props.children, parts);
+/** Collects the label's strings, numbers and signals into `parts`, in order. */
+function accessibleText(child: BindableChild, parts: unknown[]): void {
+  if (Array.isArray(child)) for (const item of child) accessibleText(item, parts);
+  else if (typeof child === "string" || typeof child === "number" || isSignal(child)) parts.push(child);
+  else if (child && typeof child === "object") accessibleText(child.props.children, parts);
+}
+
+/**
+ * The label of `parts`, spaced and trimmed: a string, or with signals among them the pieces the
+ * reconciler keeps bound (`control.label`), so the label follows them without a render.
+ */
+function accessibleLabel(parts: unknown[]): string | unknown[] {
+  // Strings at even indices, the signals between them at odd ones.
+  const label: unknown[] = [];
+  let text = "";
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (index > 0) text += " ";
+    if (isSignal(part)) {
+      label.push(text, part);
+      text = "";
+    } else text += String(part);
   }
-  return parts.join(" ").replace(/\s+/g, " ").trim();
+  label.push(text);
+  const last = label.length - 1;
+  for (let index = 0; index <= last; index += 2) {
+    let piece = (label[index] as string).replace(/\s+/g, " ");
+    if (index === 0) piece = piece.trimStart();
+    if (index === last) piece = piece.trimEnd();
+    label[index] = piece;
+  }
+  return last === 0 ? label[0] as string : label;
 }
 
 function firstStopColor(gradient: Gradient): string {
@@ -47,10 +73,10 @@ function firstStopColor(gradient: Gradient): string {
  * sets its own colour keeps it for everything inside (the nearest ancestor wins, as CSS inherits),
  * and one that sets its own font keeps that font for the strings inside.
  */
-function composedContent(child: Child, foreground: string, fonts = true, font: { size: number; weight: number } = { size: 14, weight: 500 }): Child {
+function composedContent(child: BindableChild, foreground: string, fonts = true, font: { size: number; weight: number } = { size: 14, weight: 500 }): BindableChild {
   if (Array.isArray(child)) return child.map(item => composedContent(item, foreground, fonts, font));
   if (child == null || typeof child === "boolean") return child;
-  if (typeof child === "string" || typeof child === "number") {
+  if (typeof child === "string" || typeof child === "number" || isSignal(child)) {
     return jsx(Text, fonts ? { size: font.size, weight: font.weight, color: foreground, children: child } : { color: foreground, children: child });
   }
 
@@ -168,7 +194,10 @@ export function Button({ variant = "default", size = "default", style, disabled,
     });
   }
 
-  const label = accessibleText(children);
+  const parts: unknown[] = [];
+  accessibleText(children, parts);
+  // Pieces holding signals pass as the label: the reconciler binds them.
+  const label = accessibleLabel(parts) as string;
   const semanticControl: Control = control
     ? { ...control, ...(control.label || !label ? {} : { label }) }
     : { role: "button", ...(label ? { label } : {}) };

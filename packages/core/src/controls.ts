@@ -75,7 +75,7 @@ export function Switch({ checked, label, disabled, onCheckedChange, glass, style
   });
 }
 
-export interface RadioOption { value: string; label: string; disabled?: boolean }
+export interface RadioOption { value: string; label: string; disabled?: boolean; /** The radio's node id. */ id?: string }
 export interface RadioGroupProps extends BaseProps {
   value: string;
   options: RadioOption[];
@@ -90,6 +90,7 @@ export function RadioGroup({ value, options, orientation = "vertical", disabled,
       const selected = option.value === value;
       const inactive = disabled || option.disabled;
       return jsx(Pressable, {
+        id: option.id,
         disabled: inactive,
         control: { role: "radio", label: option.label, checked: selected },
         onClick: () => onValueChange?.(option.value),

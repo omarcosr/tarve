@@ -34,8 +34,9 @@ const REQUIRED: Record<string, Record<string, unknown>> = {
   TreeView: { nodes: [{ id: "a", label: "A", children: [{ id: "b", label: "B" }] }], expandedIds: ["a"], selectedId: "b" },
   VirtualList: { id: "virtual", items: [1, 2, 3], itemHeight: 20, height: 100, offset: 0, renderItem: (item: number) => <core.Text>{String(item)}</core.Text> },
 };
-/** SVG shapes only render inside <Svg>; classes and test helpers are not components. */
-const NOT_RENDERABLE = new Set(["BunFfiBridge", "PluginFfiUnsupportedError", "MessageWindowUnsupportedError", "WindowDwmUnsupportedError", "Signal", "CanvasGradient", "CanvasRenderingContext2D", "Locator", "TestRenderer", "Circle", "Ellipse", "Line", "Path", "Polygon", "Polyline", "SvgRect"]);
+/** SVG shapes only render inside <Svg> and 3D entities inside <Scene>; classes and test helpers are not components. */
+const NOT_RENDERABLE = new Set(["BunFfiBridge", "PluginFfiUnsupportedError", "MessageWindowUnsupportedError", "WindowDwmUnsupportedError", "Signal", "CanvasGradient", "CanvasPattern", "CanvasRenderingContext2D", "ImageData", "Path2D", "OffscreenCanvas", "ImageBitmap", "Locator", "TestRenderer", "Circle", "Ellipse", "Line", "Path", "Polygon", "Polyline", "SvgRect",
+  "Group", "Camera", "Light", "Mesh", "Model", "Instances"]);
 
 function propsFor(variant: number, calls: string[], name = ""): object {
   const values: Record<string, unknown> = {

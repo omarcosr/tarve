@@ -16,7 +16,7 @@ export interface AppPerformance {
   /** JS update phases of this window, ms percentiles over the last 600 updates. */
   js: AppJsStats;
   /**
-   * Native frame phases of this window (apply, layout, paint, present, frame, gpu, eventWait), ms
+   * Native frame phases of this window (apply, layout, scene, paint, present, frame, gpu, eventWait), ms
    * percentiles over the last 600 samples; null in the browser build.
    */
   native: NativeStats["phases"];

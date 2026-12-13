@@ -1,9 +1,10 @@
 import type { Style } from "./protocol";
-import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type BindableChild, type Child, type VNode } from "./jsx-runtime";
 import { Column, Pressable, Row, Text, TextArea, Input, View, type ButtonProps } from "./components";
 import { Checkbox, RadioGroup, Slider, Switch } from "./controls";
 import { Select, type SelectOption } from "./select";
 import { scopedState } from "./render-scope";
+import { labelText, textOf } from "./html-elements";
 import { glassControl, glassInk, glassLens, hoverLens, over, resolveGlass, type GlassProp, type ResolvedGlass } from "./components/glass";
 import { theme } from "./theme";
 
@@ -90,15 +91,21 @@ export function Empty({ title, description, icon, action, children, style, ...pr
   });
 }
 
-export interface LabelProps extends BaseProps {
+export interface LabelProps extends Omit<BaseProps, "children"> {
   required?: boolean;
   disabled?: boolean;
   onClick?: () => void;
+  /** The label's text; a signal in it (`Name {n}`) is text bound to it, and so is the label's accessible name. */
+  children?: BindableChild;
 }
 export function Label({ required, disabled, onClick, children, style, ...props }: LabelProps): VNode {
-  const label = jsx(Text, { size: 13, weight: 500, color: disabled ? c.disabledForeground : c.foreground,
-    children: [children, required ? " *" : null] });
-  const control = { role: "label" as const, label: typeof children === "string" ? children : undefined };
+  // One list of pieces, the marker beside them: strings and signals stay a text bound to the signals.
+  const content = required ? [...(Array.isArray(children) ? children : [children]), " *"] : children;
+  const color = disabled ? c.disabledForeground : c.foreground;
+  // A control inside the label (`<label><input type="checkbox" /> Agree</label>`) lies in its text's line.
+  const label = jsx(Text, { size: 13, weight: 500, color, children: content });
+  // Pieces holding signals pass as the label: the reconciler binds them. A control's own text is not the label's.
+  const control = { role: "label" as const, label: (textOf(labelText(children)) || undefined) as string | undefined };
   if (!onClick) return jsx(View, { ...props, control, style, children: label });
   return jsx(Pressable, { ...props, disabled, onClick, control,
     style: { background: transparent, ...style }, children: label });

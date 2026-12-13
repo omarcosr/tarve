@@ -162,8 +162,8 @@ mod android_input;
 #[cfg(any(target_os = "android", target_os = "windows"))]
 mod touch_input;
 pub(crate) use graphics_startup::{
-    graphics_fault_action, graphics_recoveries_after_stability, graphics_recovery_circuit_action,
-    graphics_recovery_delay, graphics_recovery_failure_action,
+    CaptureOutcome, capture_recovering, graphics_fault_action, graphics_recoveries_after_stability,
+    graphics_recovery_circuit_action, graphics_recovery_delay, graphics_recovery_failure_action,
 };
 
 pub(crate) fn background_windows() -> bool {
@@ -1199,6 +1199,8 @@ impl ApplicationHandler<Command> for Host {
         profile_phase("event", true);
         match command {
             Command::OpenWindow { window, document } => self.open(event_loop, window, *document),
+            // Every window's `about_to_wait`, which follows, takes the device.
+            Command::GpuReady => {}
             Command::ToWindow { window, command } => match *command {
                 // The tray, notifications and the media session are the app's, not a window's.
                 command @ (Command::Tray { .. }
@@ -1337,6 +1339,8 @@ impl App {
             videos,
             surfaces,
             surfaces_waiting: false,
+            scenes: crate::scene3d::Scenes::new(),
+            scene_frame_at: None,
             remote_images,
             present_times: Default::default(),
             backdrop_dark: None,
@@ -1563,6 +1567,10 @@ struct App {
     surfaces: crate::surface::Surfaces,
     /// Surfaces wait for the GPU renderer: sync them on the next frame even without changes.
     surfaces_waiting: bool,
+    /// `<scene>` elements: their 3D worlds and the pictures they render.
+    scenes: crate::scene3d::Scenes,
+    /// While a scene moves by itself: when its next frame is due if nothing draws first.
+    scene_frame_at: Option<Instant>,
     remote_images: crate::remote_image::RemoteImages,
     /// When each of the last second's frames was presented, for `inspect().fps`.
     present_times: std::collections::VecDeque<Instant>,
@@ -1677,6 +1685,18 @@ fn wall_clock_ms(at: Instant) -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     (now.saturating_sub(at.elapsed())).as_secs_f64() * 1000.0
+}
+
+/// When a `<scene>` that moves by itself draws next: the motion clock's (`epoch`) next animation
+/// frame after `frame_started`, on its grid, as motion's frames are; one frame interval after
+/// each start ran late by the wake-up's delay every frame (~52 fps for 60 Hz).
+pub(crate) fn scene_frame_deadline(
+    epoch: Instant,
+    frame_started: Instant,
+    frame_ms: f64,
+) -> Instant {
+    let started_ms = frame_started.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
+    epoch + Duration::from_secs_f64(crate::tree::next_frame_after(started_ms, frame_ms) / 1000.0)
 }
 
 /// Whether a frame is asked for now: not while a hold waits for JS, and then for a change or for
@@ -2086,7 +2106,7 @@ impl App {
         match self.tree.finish_deferred_subtrees(DEFERRED_LAYOUT_SLICE) {
             Ok(_) => {
                 if self.tree.deferred_subtrees.is_empty() {
-                    self.accessibility_pending = true;
+                    self.defer_accessibility();
                 }
             }
             Err(message) => self.events.push(error(message)),
@@ -2132,7 +2152,7 @@ impl App {
         // `accessibility_interval`, with the state the drag left.
         let accessibility_changed =
             if dragged && self.last_accessibility_sync.elapsed() < self.accessibility_interval {
-                self.accessibility_pending = true;
+                self.defer_accessibility();
                 self.tree.accessibility_selection_dragging()
             } else {
                 dragged || self.tree.accessibility_selection_dragging()
@@ -2159,6 +2179,11 @@ impl App {
     }
     fn tree_dirty(&self) -> bool {
         self.tree.dirty.paint || self.tree.dirty.layout || self.tree.dirty.text
+    }
+    /// Input moved a `<scene>`'s camera (an orbit's drag, fling or wheel): it draws in the next
+    /// frame though nothing in the tree changed, which `redraw` alone does not ask for.
+    fn scene_input_frame(&mut self) {
+        self.scene_frame_at = Some(Instant::now());
     }
     /// Frames keep coming while `requestAnimationFrame` callbacks wait, though nothing changed:
     /// on Android at the next vsync, elsewhere one animation frame after this one started (an
@@ -2274,6 +2299,9 @@ impl App {
         // (and its driver allocations) outlives the renderer.
         #[cfg(target_os = "windows")]
         self.videos.attach_renderer(None);
+        // `<scene>`s render on the renderer's device (or one of their own): theirs go too.
+        self.scenes.release(&mut self.tree);
+        self.scene_frame_at = None;
         self.scene = vello::Scene::new();
         self.tree.scene_cache = Default::default();
         self.glass = None;
@@ -2410,16 +2438,22 @@ impl App {
         }
     }
     /// Videos decode onto the D3D11 renderer's device when there is one (drawn with
-    /// no copy), else onto their own and read the pictures back.
+    /// no copy), else onto their own and read the pictures back. The CPU renderer of
+    /// the first frames is not theirs: a video loaded on it would stay on the Media
+    /// Engine, whose pictures no composition layer takes, after the GPU took over.
     fn attach_video_renderer(&mut self) {
         #[cfg(target_os = "windows")]
-        if let GraphicsState::Ready(graphics) = &self.graphics {
+        if let GraphicsState::Ready(graphics) = &self.graphics
+            && !self.gpu_upgrade
+        {
             self.videos.attach_renderer(graphics.d3d11_device());
         }
     }
 
     /// Video engine news: media events out, new pictures into the tree.
-    fn tick_videos(&mut self) {
+    fn tick_videos(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(not(target_os = "windows"))]
+        let _ = event_loop;
         self.attach_video_renderer();
         let sizes = self.tree.video_display_sizes();
         self.videos.set_display_sizes(|id| sizes.get(id).copied());
@@ -2434,6 +2468,10 @@ impl App {
             .set_visible(|id| !minimized && (!painted || tree.video_painted(id)));
         let events = self.videos.tick(Instant::now());
         self.emit(events);
+        #[cfg(target_os = "windows")]
+        if let Some(cause) = self.videos.take_device_loss() {
+            self.handle_render_error(event_loop, RenderError::RecoverDevice(cause));
+        }
         let frames = self.videos.take_frames();
         if frames.is_empty() {
             return;
@@ -2457,7 +2495,14 @@ impl App {
                 match graphics.present_video(&id, &view, next.height >= 720) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(failure) => self.events.push(error(format!("video layer: {failure:?}"))),
+                    Err(RenderError::Fatal(message)) => {
+                        self.events.push(error(format!("video layer: {message}")))
+                    }
+                    // The picture went with the device: the video loads again on the next one.
+                    Err(lost) => {
+                        self.handle_render_error(event_loop, lost);
+                        continue;
+                    }
                 }
             }
             // Off screen: no paint for a picture nobody sees.
@@ -2510,6 +2555,9 @@ impl App {
         let frame_callbacks_at = self
             .frame_callbacks_at
             .filter(|_| self.frame_callbacks && !self.parked && !self.minimized());
+        let scene_at = self
+            .scene_frame_at
+            .filter(|_| !self.parked && !self.occluded && !self.minimized());
         let media_at = self.media.deadline();
         #[cfg(target_os = "android")]
         let media_at = media_at
@@ -2520,10 +2568,12 @@ impl App {
             .min();
         let video_at = self.videos.deadline();
         let file_drag_at = self.file_drag.active().then(|| now + FILE_DRAG_POLL);
-        let upgrade_at = self.gpu_upgrade.then(|| now + Duration::from_millis(2));
-        let accessibility_at = self
-            .accessibility_pending
-            .then(|| self.last_accessibility_sync + self.accessibility_interval);
+        let accessibility_at = accessibility_sync::accessibility_due(
+            self.accessibility_pending,
+            self.accessibility_client(),
+            self.last_accessibility_sync,
+            self.accessibility_interval,
+        );
         let gpu_check_at = self.gpu_check_pending.then(|| now + GPU_CHECK_POLL);
         let deferred_layout_at = self
             .deferred_layout_at()
@@ -2531,7 +2581,6 @@ impl App {
         let deadline = [
             deferred_layout_at,
             accessibility_at,
-            upgrade_at,
             gpu_check_at,
             file_drag_at,
             recovery_at,
@@ -2539,6 +2588,7 @@ impl App {
             hold_at,
             motion_at,
             frame_callbacks_at,
+            scene_at,
             media_at,
             video_at,
             startup_trim_at,
@@ -2632,6 +2682,13 @@ impl App {
             cause,
             last_error: None,
         });
+        // A lost GPU (a driver reset) takes the device `<scene>`s render on with it, their own
+        // one too: they are made again on the next frame, including the ones its loss failed.
+        self.scenes.release(&mut self.tree);
+        // Videos decoding on it load again where they were on the new one.
+        #[cfg(target_os = "windows")]
+        self.videos.lose_renderer();
+        self.scene_frame_at = None;
         self.presentation_retry_at = None;
         true
     }
@@ -2745,10 +2802,11 @@ impl App {
             let size = layout_viewport(&window, &mut app.tree);
             let _ = app.tree.compute(size.width, size.height);
             crate::stats::trace("layout");
-            let graphics = Graphics::new(
+            let graphics = Graphics::new_for(
                 window.clone(),
                 app.document.renderer,
                 app.document.window.backdrop.transparent(),
+                app.tree.scene_ids().next().is_some(),
             )?;
             Ok((window, graphics))
         };
@@ -3043,6 +3101,25 @@ impl App {
         computed.map_err(RenderError::Fatal)?;
         let layout_events = self.tree.take_layout_events();
         self.emit(layout_events);
+        // Scenes render before the paint that draws their pictures (the same frame on Vello).
+        let scene_started = Instant::now();
+        let has_scenes = self.tree.scene_ids().next().is_some();
+        profile_phase("scene", true);
+        let scene_events = self.scenes.sync(
+            &mut self.tree,
+            match &mut self.graphics {
+                GraphicsState::Ready(graphics) => Some(&mut **graphics),
+                _ => None,
+            },
+            scale * crate::renderer::render_scale(scale),
+        );
+        profile_phase("scene", false);
+        if has_scenes {
+            self.frame_stats
+                .scene
+                .push(scene_started.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.emit(scene_events);
         let content_changed = self.tree.dirty.paint;
         let paint_started = Instant::now();
         profile_phase("paint", true);
@@ -3090,11 +3167,12 @@ impl App {
             if !retained_prepared && !self.parked {
                 let device_scale = scale * crate::renderer::render_scale(scale);
                 let size = crate::renderer::scaled_size(physical.width, physical.height, scale);
-                (self.scene, self.glass) = crate::glass::paint_scene(
+                self.glass = crate::glass::paint_scene(
                     &mut self.tree,
                     device_scale,
                     size,
                     &mut self.glass_seen,
+                    &mut self.scene,
                 );
             }
             self.frame_stats
@@ -3212,6 +3290,14 @@ impl App {
                 return;
             }
         };
+        // A scene that moves by itself draws again at the next animation frame.
+        self.scene_frame_at = self.scenes.animating().then(|| {
+            scene_frame_deadline(
+                self.motion_epoch,
+                frame_started,
+                self.tree.motion_frame_ms(),
+            )
+        });
         // CPU cost only (motion, layout, paint); present can block on vsync.
         let frame_cpu_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
         self.frame_stats.frame.push(frame_cpu_ms);
@@ -3287,14 +3373,15 @@ impl App {
                 // pointer) still reaches through it.
                 let mut hidden = false;
                 let explicit = {
-                    let mut current = self.tree.hovered.clone();
+                    let mut current = self
+                        .tree
+                        .hovered
+                        .as_deref()
+                        .and_then(|id| self.tree.entries.get(id));
                     let mut found = None;
                     let mut intrinsic = None;
                     let mut set = false;
-                    while let Some(id) = current {
-                        let Some(entry) = self.tree.entries.get(&id) else {
-                            break;
-                        };
+                    while let Some(entry) = current {
                         if let Some(name) = entry.node.style["cursor"].as_str() {
                             hidden = name == "none";
                             found = if hidden {
@@ -3315,7 +3402,9 @@ impl App {
                         {
                             intrinsic = Some(cursor_for_node(Some(&entry.node)));
                         }
-                        current = self.tree.entries.parent_id(entry);
+                        current = entry
+                            .parent
+                            .and_then(|parent| self.tree.entries.get(parent));
                     }
                     if set { found } else { intrinsic }
                 };
@@ -3385,17 +3474,17 @@ impl App {
         if x < 0.0 || y < 0.0 || x > size.width || y > size.height {
             return None;
         }
-        // A scroll container flush with the window edge puts its scrollbar under the resize
-        // border: the scrollbar wins (or a press would start the OS resize loop and swallow
-        // the thumb drag). The corners past the track's ends still resize.
-        if self.tree.pointer_on_scrollbar() {
-            return None;
-        }
         let edge = 6.0;
         let left = x <= edge;
         let right = x >= size.width - edge;
         let top = y <= edge;
         let bottom = y >= size.height - edge;
+        // A scroll container flush with the window edge puts its scrollbar under the resize
+        // border: the scrollbar wins (or a press would start the OS resize loop and swallow
+        // the thumb drag). The corners past the track's ends still resize.
+        if !(left || right || top || bottom) || self.tree.pointer_on_scrollbar() {
+            return None;
+        }
         match (left, right, top, bottom) {
             (true, _, true, _) => Some(ResizeDirection::NorthWest),
             (_, true, true, _) => Some(ResizeDirection::NorthEast),
@@ -3752,7 +3841,7 @@ impl ApplicationHandler<Command> for App {
                 let chrome_changed = nodes.iter().any(|node| {
                     node.id == self.tree.root && node.style.get("borderColor").is_some()
                 });
-                if let Err(error) = self.tree.patch(nodes) {
+                if let Err(error) = self.tree.patch_prevalidated(nodes) {
                     self.events.push(crate::protocol::error(error));
                 } else {
                     accessibility_changed = true;
@@ -3792,7 +3881,7 @@ impl ApplicationHandler<Command> for App {
                     }
                     _ => false,
                 });
-                if let Err(error) = self.tree.mutate(mutations) {
+                if let Err(error) = self.tree.mutate_prevalidated(mutations) {
                     self.events.push(crate::protocol::error(error));
                 } else {
                     accessibility_changed = true;
@@ -4089,11 +4178,11 @@ impl ApplicationHandler<Command> for App {
                         .command(&id, &action, src.as_deref(), time, volume, muted, looped)
                 };
                 self.emit(events);
-                self.tick_videos();
+                self.tick_videos(event_loop);
                 self.sync_control_flow(event_loop);
             }
             Command::VideoWake => {
-                self.tick_videos();
+                self.tick_videos(event_loop);
                 self.sync_control_flow(event_loop);
             }
             Command::Surface {
@@ -4133,6 +4222,28 @@ impl ApplicationHandler<Command> for App {
                 self.tree.dirty.paint = true;
                 self.tree.dirty.full_paint = true;
                 self.redraw();
+            }
+            Command::Canvas { id, canvas } => match self.tree.set_canvas(&id, &canvas) {
+                Ok(()) => self.redraw(),
+                Err(message) => self.events.push(error(message)),
+            },
+            Command::CanvasRead {
+                request_id,
+                id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let event = match self.tree.read_canvas(&id, x, y, width, height) {
+                    Ok(rgba) => {
+                        json!({"type":"canvasPixels", "requestId":request_id, "rgba":self.events.bytes_value(&rgba)})
+                    }
+                    Err(message) => {
+                        json!({"type":"canvasPixels", "requestId":request_id, "error":message})
+                    }
+                };
+                self.events.push(event);
             }
             Command::SystemMedia { session } => {
                 #[cfg(target_os = "windows")]
@@ -4368,31 +4479,33 @@ impl ApplicationHandler<Command> for App {
                     self.parked = false;
                     self.restore_graphics();
                 }
-                let background = self.root_color("background", &self.document.window.background);
-                let result = match self.prepare() {
-                    Err(RenderError::RecoverDevice(message)) => {
-                        Err(CaptureError::RecoverDevice(message))
-                    }
-                    Err(RenderError::Fatal(message)) => Err(CaptureError::FatalGpu(message)),
-                    Ok(_) => match &mut self.graphics {
-                        GraphicsState::Ready(graphics) => graphics.capture(
-                            &self.scene,
-                            self.glass.as_ref(),
-                            color(&background),
-                            &path,
-                        ),
-                        _ => Err(CaptureError::Request("Window renderer is not ready".into())),
+                let background =
+                    color(&self.root_color("background", &self.document.window.background));
+                let outcome = capture_recovering(
+                    self,
+                    |app, new_device| app.capture_frame(background, &path, new_device),
+                    |app, cause| {
+                        app.start_graphics_recovery(event_loop, cause.to_string()) && {
+                            app.try_graphics_recovery(event_loop);
+                            matches!(app.graphics, GraphicsState::Ready(_))
+                        }
                     },
-                };
+                    // As the next `about_to_wait` would before a redraw.
+                    |app| app.tick_videos(event_loop),
+                );
                 if parked {
                     self.release_graphics();
                     self.parked = true;
                 }
-                match result {
-                    Ok(()) => self
+                match outcome {
+                    CaptureOutcome::Captured => self
                         .events
                         .push(json!({"type":"captured", "requestId":request_id, "path":path})),
-                    Err(error) => {
+                    CaptureOutcome::Unrecovered(message) => {
+                        self.events.push(json!({"type":"captured", "requestId":request_id, "path":path, "error":message}));
+                        return;
+                    }
+                    CaptureOutcome::Failed(error) => {
                         let message = error.message().to_string();
                         self.events.push(json!({"type":"captured", "requestId":request_id, "path":path, "error":message}));
                         match error {
@@ -4524,7 +4637,7 @@ impl ApplicationHandler<Command> for App {
             if update_command
                 && self.last_accessibility_sync.elapsed() < self.accessibility_interval
             {
-                self.accessibility_pending = true;
+                self.defer_accessibility();
             } else {
                 self.sync_accessibility();
             }
@@ -4592,6 +4705,15 @@ impl ApplicationHandler<Command> for App {
         if frame_callbacks_due {
             self.frame_callbacks_at = None;
         }
+        // Hidden, minimized or occluded: no scene frames (as no animation frames); the scene
+        // moves on from where it was once shown.
+        let scene_due = !self.parked
+            && !self.occluded
+            && !self.minimized()
+            && self.scene_frame_at.is_some_and(|at| at <= now);
+        if scene_due {
+            self.scene_frame_at = None;
+        }
         self.tick_input_deadlines(now);
         if self.end_press_if_capture_lost() {
             self.redraw();
@@ -4601,7 +4723,7 @@ impl ApplicationHandler<Command> for App {
         self.sync_file_drag();
         self.sync_menu_selections();
         self.sync_transparency_effects();
-        self.tick_videos();
+        self.tick_videos(event_loop);
         if motion_due {
             self.advance_live_motion();
         }
@@ -4610,14 +4732,19 @@ impl ApplicationHandler<Command> for App {
         // Rich content landed (in a frame or from the worker): like an app update, at most every
         // accessibility interval.
         if self.tree.take_rich_landed() {
-            self.accessibility_pending = true;
+            self.defer_accessibility();
         }
         if self.accessibility_pending
             && self.last_accessibility_sync.elapsed() >= self.accessibility_interval
         {
             self.sync_accessibility();
         }
-        if (present_due || recovery_due || motion_due || gpu_redraw || frame_callbacks_due)
+        if (present_due
+            || recovery_due
+            || motion_due
+            || gpu_redraw
+            || frame_callbacks_due
+            || scene_due)
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -4855,6 +4982,7 @@ impl ApplicationHandler<Command> for App {
                     });
                 if !still_over {
                     events = self.tree.pointer_leave();
+                    events.extend(self.scenes.pointer_left().into_iter().map(Event::from));
                 }
             }
             WindowEvent::PinchGesture { delta, phase, .. } => events = self.pinch(phase, delta),
@@ -4890,7 +5018,23 @@ impl ApplicationHandler<Command> for App {
                 button: MouseButton::Right,
                 ..
             } => {
+                // Over an orbiting `<scene>` a right-button drag pans its camera.
+                self.scenes
+                    .pressed(&self.tree, crate::scene3d::Button::Right);
                 events = self.tree.pointer_context();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let (scene_events, moved) = self
+                    .scenes
+                    .released(&self.tree, crate::scene3d::Button::Right);
+                events = scene_events.into_iter().map(Event::from).collect();
+                if moved {
+                    self.scene_input_frame();
+                }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 // A notch: the system's lines per notch of ~33 px (100 px as browsers), eased.
@@ -4917,6 +5061,12 @@ impl ApplicationHandler<Command> for App {
                             delta_y: dy,
                         },
                     ));
+                }
+                // Over an orbiting `<scene>` the wheel moves its camera and scrolls nothing.
+                if self.scenes.wheel(&self.tree, dy) {
+                    self.scene_input_frame();
+                    self.emit(dom_events);
+                    return;
                 }
                 events = if notch {
                     // Applied once before the next frame or other input (`flush_wheel`).

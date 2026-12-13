@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import type { NativeBridge, RgbaImage } from "@tarve/core";
 import { encodePng } from "./png";
-import { headlessRuntime, type WebTreeHandle } from "./runtime";
+import { canvasEngineSlot, headlessRuntime, type WebTreeHandle } from "./runtime";
 import { SceneTreeMirror, type SceneNode } from "./tree";
 
 type SceneDocument = Parameters<NativeBridge["start"]>[0];
@@ -53,6 +53,8 @@ export class HeadlessBridge implements NativeBridge {
   private activity = 0;
   /** Remote images being fetched; `settle` waits for them. */
   private fetching = 0;
+  /** Events the tree emitted while answering a `requestSync`, delivered with the next flush. */
+  private backlog: NativeEvent[] = [];
 
   /** The scene tree the app sent, kept in step with every command (see `scene`). */
   private readonly mirror = new SceneTreeMirror();
@@ -133,11 +135,27 @@ export class HeadlessBridge implements NativeBridge {
     }
     this.mirror.apply(command);
     try {
+      this.tree.advanceClock(this.now());
       this.tree.command(this.json(command));
     } catch (error) {
       this.emitSoon({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }
     this.queueFlush();
+  }
+
+  /**
+   * A command the tree answers as it applies it (`canvasRead` for `getImageData`): the answer,
+   * or undefined when the tree has none. Its other events go out with the next flush.
+   */
+  requestSync(command: NativeCommand & { requestId: string }, _timeoutMs: number): NativeEvent | undefined {
+    if (this.closed || !this.tree) return undefined;
+    this.send(command);
+    let answer: NativeEvent | undefined;
+    for (const event of JSON.parse(this.tree.takeEvents()) as NativeEvent[]) {
+      if ("requestId" in event && event.requestId === command.requestId) answer = event;
+      else this.backlog.push(event);
+    }
+    return answer;
   }
 
   join(): void {}
@@ -201,7 +219,7 @@ export class HeadlessBridge implements NativeBridge {
       this.onEvent?.({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }
     for (const url of JSON.parse(tree.takeRemoteImageRequests()) as string[]) this.fetchImage(url);
-    const events = JSON.parse(tree.takeEvents()) as NativeEvent[];
+    const events = [...this.backlog.splice(0), ...JSON.parse(tree.takeEvents()) as NativeEvent[]];
     if (events.length > 0) this.activity++;
     for (const event of events) {
       if (this.closed) break;
@@ -269,7 +287,14 @@ export class HeadlessBridge implements NativeBridge {
    * here and inlined. The commands' nodes are the app's compiled nodes, so they are left as they are.
    */
   private json(value: unknown): string {
-    return JSON.stringify(value, (key, item) => key === "style" ? item : this.inlineImage(item));
+    // The tree reads the images OffscreenCanvases on this runtime hold by handle.
+    const slot = canvasEngineSlot(), previous = slot.encoding;
+    slot.encoding = headlessRuntime().canvasEngine;
+    try {
+      return JSON.stringify(value, (key, item) => key === "style" ? item : this.inlineImage(item));
+    } finally {
+      slot.encoding = previous;
+    }
   }
 
   private inlineImage(value: unknown): unknown {

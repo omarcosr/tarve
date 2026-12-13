@@ -1,6 +1,6 @@
 use crate::accessibility_adapter::Adapter;
 use crate::{
-    protocol::{Command, Control, Node as TarveNode},
+    protocol::{Command, Control, Node as TarveNode, NodeKey},
     tree::Tree,
 };
 use accesskit::{
@@ -8,6 +8,10 @@ use accesskit::{
     SortDirection, TextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo,
     TreeUpdate,
 };
+use node_hash::node_hash;
+#[cfg(feature = "fxhash")]
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+#[cfg(not(feature = "fxhash"))]
 use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 use winit::{
@@ -16,10 +20,15 @@ use winit::{
     window::Window,
 };
 
+mod node_hash;
+#[cfg(test)]
+mod reference;
+
 #[derive(Default)]
 struct AccessibilityTree {
     ids: HashMap<String, NodeId>,
     text_ids: HashMap<String, Vec<NodeId>>,
+    /// The id of each node the last update built (a text run's: its field's).
     reverse: HashMap<NodeId, String>,
     text_run_starts: HashMap<NodeId, usize>,
     next_id: u64,
@@ -27,23 +36,33 @@ struct AccessibilityTree {
     /// (an animation of colours changes none). Empty: the next update is the whole tree.
     /// Kept as a hash of each node, not a copy (a copy doubled the tree's memory).
     sent: HashMap<NodeId, u64>,
+    /// An assistive technology client reads the tree.
+    active: bool,
 }
 
-/// A hash of everything an accessibility node holds (its `Debug` form, fed straight into
-/// the hasher): equal nodes hash equal, so an unchanged node is not sent again.
-fn node_hash(node: &AccessNode) -> u64 {
-    use std::fmt::Write;
-    use std::hash::Hasher;
-    struct Feed(std::collections::hash_map::DefaultHasher);
-    impl Write for Feed {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.0.write(text.as_bytes());
-            Ok(())
-        }
-    }
-    let mut feed = Feed(Default::default());
-    let _ = write!(feed, "{node:?}");
-    feed.0.finish()
+/// What a node of the document takes from its ancestors, found in one pass down its order.
+#[derive(Clone, Copy)]
+struct Inherited {
+    id: NodeId,
+    parent: Option<NodeKey>,
+    /// A plain layout box left out of the tree, its children standing in its place.
+    ignored: bool,
+    /// It or an ancestor is disabled.
+    disabled: bool,
+    /// It or an ancestor has `display: none`.
+    display_none: bool,
+    /// It or an ancestor is the row a virtual list keeps parked.
+    parked: bool,
+    /// A virtual list that keeps a row parked.
+    parks: bool,
+    /// It or an ancestor is the active modal.
+    in_modal: bool,
+    /// Parked, under `display: none`, or beside the active modal.
+    hidden: bool,
+    /// A scroll view or text area with a scroll range.
+    scrolls: bool,
+    /// An ancestor scrolls.
+    scroll_ancestor: bool,
 }
 
 #[derive(Clone)]
@@ -65,6 +84,19 @@ struct BuiltTextRun {
 }
 
 impl AccessibilityTree {
+    fn set_active(&mut self, active: bool) {
+        // A client that comes (back) asks for the whole tree.
+        if active != self.active {
+            self.sent.clear();
+        }
+        self.active = active;
+    }
+
+    /// The platform asked for the initial tree: the next update sends every node.
+    fn request_full_update(&mut self) {
+        self.sent.clear();
+    }
+
     fn next_id(&mut self) -> NodeId {
         let id = NodeId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
@@ -72,13 +104,15 @@ impl AccessibilityTree {
     }
 
     fn native_id_for(&mut self, key: &str) -> NodeId {
-        if let Some(id) = self.ids.get(key).copied() {
-            self.reverse.insert(id, key.to_string());
-            return id;
-        }
-        let id = self.next_id();
-        self.ids.insert(key.to_string(), id);
-        self.reverse.insert(id, key.to_string());
+        let id = match self.ids.get(key) {
+            Some(&id) => id,
+            None => {
+                let id = self.next_id();
+                self.ids.insert(key.to_string(), id);
+                id
+            }
+        };
+        self.reverse.entry(id).or_insert_with(|| key.to_string());
         id
     }
 
@@ -89,7 +123,9 @@ impl AccessibilityTree {
             .and_then(|ids| ids.get(line_index))
             .copied()
         {
-            self.reverse.insert(id, native_id.to_string());
+            self.reverse
+                .entry(id)
+                .or_insert_with(|| native_id.to_string());
             return id;
         }
         let id = self.next_id();
@@ -102,7 +138,9 @@ impl AccessibilityTree {
         } else {
             ids[line_index] = id;
         }
-        self.reverse.insert(id, native_id.to_string());
+        self.reverse
+            .entry(id)
+            .or_insert_with(|| native_id.to_string());
         id
     }
 
@@ -175,12 +213,22 @@ impl AccessibilityTree {
         }
     }
 
+    /// The id of each node of `order` (a new one numbered in document order) and what it
+    /// takes from its ancestors, in one pass down the order; and each radio group's buttons,
+    /// in document order.
+    ///
     /// Plain layout boxes (a view, row or column with no role, label, text, focus or
-    /// relation) left out of the tree, their children standing in their place, as browsers
-    /// leave generic `div`s out: assistive technology reads the content, not the nesting,
-    /// and a grid of thousands of boxes is half the nodes.
-    fn ignored_boxes<'a>(tree: &Tree, order: &'a [String]) -> HashSet<&'a str> {
-        let mut referenced: HashSet<&str> = HashSet::new();
+    /// relation) are left out of the tree, their children standing in their place, as
+    /// browsers leave generic `div`s out: assistive technology reads the content, not the
+    /// nesting, and a grid of thousands of boxes is half the nodes.
+    fn inherit(
+        &mut self,
+        tree: &Tree,
+        order: &[NodeKey],
+        modal: Option<NodeKey>,
+    ) -> (HashMap<NodeKey, Inherited>, HashMap<String, Vec<NodeId>>) {
+        let root = tree.entries.key(&tree.root);
+        let mut referenced: HashSet<&str> = HashSet::default();
         for entry in tree.entries.values() {
             referenced.extend(entry.node.extra().labelled_by.iter().map(String::as_str));
             if let Some(control) = &entry.node.extra().control {
@@ -193,87 +241,105 @@ impl AccessibilityTree {
         if let Some(modal) = tree.active_modal() {
             referenced.insert(modal);
         }
-        order
-            .iter()
-            .map(String::as_str)
-            .filter(|id| {
-                let node = &tree.entries[*id].node;
-                *id != tree.root
-                    && matches!(node.kind.as_str(), "view" | "row" | "column")
-                    && node.extra().control.is_none()
-                    && !node.modal
-                    && node.extra().labelled_by.is_empty()
-                    && node.text.is_empty()
-                    && !node.takes_focus()
-                    && !referenced.contains(id)
-            })
-            .collect()
+        // The modal and its ancestors stay shown beside the modal's subtree.
+        let mut modal_path: HashSet<NodeKey> = HashSet::default();
+        let mut current = modal;
+        while let Some(key) = current {
+            modal_path.insert(key);
+            current = tree.entries.get(key).and_then(|entry| entry.parent);
+        }
+        let mut inherited: HashMap<NodeKey, Inherited> =
+            HashMap::with_capacity_and_hasher(order.len(), Default::default());
+        let mut radio_groups: HashMap<String, Vec<NodeId>> = HashMap::default();
+        for &key in order {
+            let entry = &tree.entries[key];
+            let node = &entry.node;
+            let id = self.native_id_for(&node.id);
+            let parent = entry
+                .parent
+                .and_then(|parent| inherited.get(&parent).copied());
+            let disabled = node.disabled || parent.is_some_and(|parent| parent.disabled);
+            // A `<scene>`'s entities are 3D content, not boxes assistive technology can visit.
+            let display_none = node.string("display", "flex") == "none"
+                || node.kind.is_scene_entity()
+                || parent.is_some_and(|parent| parent.display_none);
+            // Outside a parked row, only a row of a list that parks one can be it.
+            let parked = parent.is_some_and(|parent| parent.parked)
+                || (parent
+                    .and_then(|parent| parent.parent)
+                    .and_then(|grandparent| inherited.get(&grandparent))
+                    .is_some_and(|list| list.parks)
+                    && tree.is_virtual_parked(&node.id));
+            let in_modal = Some(key) == modal || parent.is_some_and(|parent| parent.in_modal);
+            let control = node.extra().control.as_deref();
+            if let Some(control) = control
+                && control.role == "radio"
+                && !control.group.is_empty()
+            {
+                match radio_groups.get_mut(control.group.as_str()) {
+                    Some(group) => group.push(id),
+                    None => {
+                        radio_groups.insert(control.group.clone(), vec![id]);
+                    }
+                }
+            }
+            inherited.insert(
+                key,
+                Inherited {
+                    id,
+                    parent: entry.parent,
+                    ignored: Some(key) != root
+                        && matches!(node.kind.as_str(), "view" | "row" | "column")
+                        && control.is_none()
+                        && !node.modal
+                        && node.extra().labelled_by.is_empty()
+                        && node.text.is_empty()
+                        && !node.takes_focus()
+                        && !referenced.contains(node.id.as_str()),
+                    disabled,
+                    display_none,
+                    parked,
+                    parks: node
+                        .extra()
+                        .virtual_list
+                        .as_ref()
+                        .is_some_and(|list| list.retained_key.is_some()),
+                    in_modal,
+                    hidden: parked
+                        || display_none
+                        || (modal.is_some()
+                            && Some(key) != root
+                            && !in_modal
+                            && !modal_path.contains(&key)),
+                    scrolls: matches!(node.kind.as_str(), "scroll" | "textarea")
+                        && (entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0),
+                    scroll_ancestor: parent
+                        .is_some_and(|parent| parent.scrolls || parent.scroll_ancestor),
+                },
+            );
+        }
+        (inherited, radio_groups)
     }
 
     /// `children`'s ids, an ignored box's own children in its place.
     fn push_children(
-        &self,
         tree: &Tree,
-        ignored: &HashSet<&str>,
-        children: &[String],
+        inherited: &HashMap<NodeKey, Inherited>,
+        children: &[NodeKey],
         out: &mut Vec<NodeId>,
     ) {
         for child in children {
-            if ignored.contains(child.as_str()) {
+            let Some(child_inherited) = inherited.get(child) else {
+                continue;
+            };
+            if child_inherited.ignored {
                 if let Some(entry) = tree.entries.get(child) {
-                    let inside: Vec<String> =
-                        tree.entries.child_ids(entry).map(str::to_string).collect();
-                    self.push_children(tree, ignored, &inside, out);
+                    Self::push_children(tree, inherited, &entry.children, out);
                 }
-            } else if let Some(id) = self.ids.get(child) {
-                out.push(*id);
+            } else {
+                out.push(child_inherited.id);
             }
         }
-    }
-
-    fn effectively_disabled(tree: &Tree, id: &str) -> bool {
-        let mut current = Some(id);
-        while let Some(current_id) = current {
-            let entry = &tree.entries[current_id];
-            if entry.node.disabled {
-                return true;
-            }
-            current = tree.entries.parent_of(entry);
-        }
-        false
-    }
-
-    fn hidden(tree: &Tree, id: &str, modal: Option<&str>) -> bool {
-        if tree.is_virtual_parked(id) {
-            return true;
-        }
-        let mut current = Some(id);
-        while let Some(current_id) = current {
-            let entry = &tree.entries[current_id];
-            if entry.node.string("display", "flex") == "none" {
-                return true;
-            }
-            current = tree.entries.parent_of(entry);
-        }
-        modal.is_some_and(|modal_id| {
-            id != tree.root
-                && !tree.is_descendant_of(id, modal_id)
-                && !tree.is_descendant_of(modal_id, id)
-        })
-    }
-
-    fn has_scroll_ancestor(tree: &Tree, id: &str) -> bool {
-        let mut parent = tree.entries.parent_of(&tree.entries[id]);
-        while let Some(parent_id) = parent {
-            let entry = &tree.entries[parent_id];
-            if matches!(entry.node.kind.as_str(), "scroll" | "textarea")
-                && (entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0)
-            {
-                return true;
-            }
-            parent = tree.entries.parent_of(entry);
-        }
-        false
     }
 
     fn field_context(&self, tree: &Tree, id: &str) -> Option<FieldContext> {
@@ -539,52 +605,48 @@ impl AccessibilityTree {
         if let Err(message) = tree.finish_deferred_subtrees(std::time::Duration::MAX) {
             tree.warnings.push(message);
         }
-        self.reverse.clear();
         self.text_run_starts.clear();
-        let order: Vec<String> = tree
-            .order()
-            .iter()
-            .map(|&key| tree.entries.id(key).to_string())
-            .collect();
-        for native_id in &order {
-            self.native_id_for(native_id);
-        }
-
-        let modal = tree.active_modal().map(str::to_string);
+        let order = tree.order().to_vec();
+        let root = tree.entries.key(&tree.root);
+        let modal = tree
+            .active_modal()
+            .and_then(|modal| tree.entries.key(modal));
+        let (inherited, radio_groups) = self.inherit(tree, &order, modal);
         let root_id = self.ids[&tree.root];
-        let ignored = Self::ignored_boxes(tree, &order);
         let mut nodes = Vec::with_capacity(tree.entries.len() * 2);
+        let mut runs_built = 0;
 
-        for native_id in &order {
-            if ignored.contains(native_id.as_str()) {
+        for &key in &order {
+            let inherited_here = inherited[&key];
+            if inherited_here.ignored {
                 continue;
             }
             let (
                 tarve_node,
-                entry_children,
+                mut children,
                 entry_scroll_x,
                 entry_scroll,
                 entry_scroll_max_x,
                 entry_scroll_max,
             ) = {
-                let entry = &tree.entries[native_id];
+                let entry = &tree.entries[key];
+                let mut children = Vec::with_capacity(entry.children.len());
+                Self::push_children(tree, &inherited, &entry.children, &mut children);
                 (
                     entry.node.clone(),
-                    tree.entries
-                        .child_ids(entry)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>(),
+                    children,
                     entry.scroll_x,
                     entry.scroll,
                     entry.scroll_max_x,
                     entry.scroll_max,
                 )
             };
+            let native_id = tarve_node.id.as_str();
             let role = Self::role(&tarve_node);
-            let id = self.ids[native_id];
+            let id = inherited_here.id;
             let mut node = AccessNode::new(role);
 
-            if native_id == &tree.root {
+            if Some(key) == root {
                 node.set_label(title);
                 node.set_transform(Affine::scale(scale_factor));
             }
@@ -600,9 +662,6 @@ impl AccessibilityTree {
                     y1: rect.y1,
                 });
             }
-
-            let mut children: Vec<NodeId> = Vec::with_capacity(entry_children.len());
-            self.push_children(tree, &ignored, &entry_children, &mut children);
 
             if let Some(control) = &tarve_node.extra().control {
                 if !control.label.is_empty() {
@@ -621,22 +680,7 @@ impl AccessibilityTree {
                 {
                     node.set_member_of(group);
                     if control.role == "radio" {
-                        let radio_group: Vec<NodeId> = order
-                            .iter()
-                            .filter(|candidate| {
-                                tree.entries[*candidate]
-                                    .node
-                                    .extra()
-                                    .control
-                                    .as_ref()
-                                    .is_some_and(|candidate_control| {
-                                        candidate_control.role == "radio"
-                                            && candidate_control.group == control.group
-                                    })
-                            })
-                            .filter_map(|candidate| self.ids.get(candidate).copied())
-                            .collect();
-                        node.set_radio_group(radio_group);
+                        node.set_radio_group(radio_groups[control.group.as_str()].clone());
                     }
                 }
             }
@@ -664,9 +708,11 @@ impl AccessibilityTree {
                         .unwrap_or_else(|| tarve_node.text.clone());
                     node.set_value(value);
                 }
-                "text" | "code" | "diff" if !tarve_node.text.is_empty() => {
-                    node.set_value(&tarve_node.text)
+                // A text's U+FFFC is where a control in its lines lies (its child), not text.
+                "text" if !tarve_node.text.is_empty() => {
+                    node.set_value(tarve_node.text.replace(crate::text::INLINE_OBJECT, ""))
                 }
+                "code" | "diff" if !tarve_node.text.is_empty() => node.set_value(&tarve_node.text),
                 "button"
                     if tarve_node
                         .extra()
@@ -687,6 +733,7 @@ impl AccessibilityTree {
                     if let Some(value) = Self::text_value(&tarve_node) {
                         node.set_value(&value);
                         let runs = self.build_text_runs(tree, native_id, &value);
+                        runs_built += runs.len();
                         children.extend(runs.iter().map(|run| run.id));
                         if !runs.is_empty() {
                             if let Some((anchor, focus)) =
@@ -713,10 +760,10 @@ impl AccessibilityTree {
                 node.set_children(children);
             }
 
-            if Self::effectively_disabled(tree, native_id) {
+            if inherited_here.disabled {
                 node.set_disabled();
             }
-            if Self::hidden(tree, native_id, modal.as_deref())
+            if inherited_here.hidden
                 || tarve_node
                     .extra()
                     .control
@@ -785,7 +832,7 @@ impl AccessibilityTree {
                 }
             }
 
-            if !Self::effectively_disabled(tree, native_id) {
+            if !inherited_here.disabled {
                 if tarve_node.takes_focus() {
                     node.add_action(Action::Focus);
                 }
@@ -832,7 +879,7 @@ impl AccessibilityTree {
                     }
                     node.add_action(Action::SetScrollOffset);
                 }
-                if Self::has_scroll_ancestor(tree, native_id) {
+                if inherited_here.scroll_ancestor {
                     node.add_action(Action::ScrollIntoView);
                 }
             }
@@ -840,10 +887,25 @@ impl AccessibilityTree {
             nodes.push((id, node));
         }
 
+        // Every node of the order and every text run is listed: any other went.
+        if self.reverse.len() != order.len() + runs_built {
+            let built: HashSet<NodeId> = inherited
+                .values()
+                .map(|inherited| inherited.id)
+                .chain(nodes.iter().map(|(id, _)| *id))
+                .collect();
+            self.reverse.retain(|id, _| built.contains(id));
+        }
         let focus = tree
             .focused
             .as_ref()
-            .filter(|focused| !ignored.contains(focused.as_str()))
+            .filter(|focused| {
+                !tree
+                    .entries
+                    .key(focused)
+                    .and_then(|key| inherited.get(&key))
+                    .is_some_and(|inherited| inherited.ignored)
+            })
             .and_then(|focused| self.ids.get(focused).copied())
             .or_else(|| {
                 tree.active_modal()
@@ -858,10 +920,8 @@ impl AccessibilityTree {
                 .collect();
             nodes
         } else {
-            let current: std::collections::HashSet<NodeId> =
-                nodes.iter().map(|(id, _)| *id).collect();
-            self.sent.retain(|id, _| current.contains(id));
-            nodes
+            let built: Vec<NodeId> = nodes.iter().map(|(id, _)| *id).collect();
+            let changed = nodes
                 .into_iter()
                 .filter(|(id, node)| {
                     let hash = node_hash(node);
@@ -871,7 +931,13 @@ impl AccessibilityTree {
                     self.sent.insert(*id, hash);
                     true
                 })
-                .collect()
+                .collect();
+            // Every built node is listed now: any other went.
+            if self.sent.len() != built.len() {
+                let built: HashSet<NodeId> = built.into_iter().collect();
+                self.sent.retain(|id, _| built.contains(id));
+            }
+            changed
         };
         let tree = full.then(|| {
             let mut info = TreeInfo::new(root_id);
@@ -891,7 +957,6 @@ impl AccessibilityTree {
 pub(crate) struct AccessibilityBridge {
     adapter: Adapter,
     tree: AccessibilityTree,
-    active: bool,
 }
 
 impl AccessibilityBridge {
@@ -904,7 +969,6 @@ impl AccessibilityBridge {
         Self {
             adapter,
             tree: AccessibilityTree::default(),
-            active: false,
         }
     }
 
@@ -913,20 +977,15 @@ impl AccessibilityBridge {
     }
 
     pub(crate) fn set_active(&mut self, active: bool) {
-        // A client that comes (back) asks for the whole tree.
-        if active != self.active {
-            self.tree.sent.clear();
-        }
-        self.active = active;
+        self.tree.set_active(active);
     }
 
-    /// The platform asked for the initial tree: the next update sends every node.
     pub(crate) fn request_full_update(&mut self) {
-        self.tree.sent.clear();
+        self.tree.request_full_update();
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.active
+        self.tree.active
     }
 
     pub(crate) fn sync(&mut self, tree: &mut Tree, title: &str, scale_factor: f64) {
@@ -1038,6 +1097,41 @@ mod tests {
         // A client asking again gets the whole tree.
         accessibility.sent.clear();
         assert_eq!(accessibility.build(&mut tree, "Window", 1.0).nodes.len(), 3);
+    }
+
+    #[test]
+    fn a_client_that_connects_gets_the_whole_tree_as_it_is_then() {
+        let document = |label: &str| {
+            node(json!({"id":"root","kind":"window","children":[
+                {"id":"label","kind":"text","text":label,"children":[]},
+                {"id":"other","kind":"text","text":"same","children":[]}
+            ]}))
+        };
+        let mut tree = Tree::new(document("a"));
+        tree.compute(400.0, 300.0).unwrap();
+        let mut accessibility = AccessibilityTree::default();
+        accessibility.set_active(true);
+        accessibility.request_full_update();
+        accessibility.build(&mut tree, "Window", 1.0);
+        // The client leaves: the app's updates after it are built for no one.
+        accessibility.set_active(false);
+        for label in ["b", "c"] {
+            tree.update(document(label));
+            tree.compute(400.0, 300.0).unwrap();
+        }
+        let whole = |tree: &mut Tree| AccessibilityTree::default().build(tree, "Window", 1.0);
+        // One asking for the initial tree gets what a first client would.
+        accessibility.set_active(true);
+        accessibility.request_full_update();
+        let update = accessibility.build(&mut tree, "Window", 1.0);
+        assert_eq!(update.nodes, whole(&mut tree).nodes);
+        // So does one that comes back with an action.
+        accessibility.set_active(false);
+        tree.update(document("d"));
+        tree.compute(400.0, 300.0).unwrap();
+        accessibility.set_active(true);
+        let update = accessibility.build(&mut tree, "Window", 1.0);
+        assert_eq!(update.nodes, whole(&mut tree).nodes);
     }
 
     #[test]
@@ -1219,6 +1313,24 @@ mod tests {
         assert!(!format!("{secret:?}").contains("sëcret"));
         assert!(tree.accessibility_click("background").is_empty());
         assert_eq!(update.focus, builder.ids["secret"]);
+    }
+
+    #[test]
+    fn a_text_holding_a_control_reads_as_its_text_alone() {
+        let root = node(json!({
+            "id":"root","kind":"window","children":[
+                {"id":"p","kind":"text","text":"Name \u{FFFC} end","children":[
+                    {"id":"go","kind":"button","text":"Go","children":[]}
+                ]}
+            ]
+        }));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        assert_eq!(by_id[&builder.ids["p"]].value(), Some("Name  end"));
+        assert_eq!(by_id[&builder.ids["go"]].label(), Some("Go"));
     }
 
     #[test]

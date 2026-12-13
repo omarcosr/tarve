@@ -75,9 +75,15 @@ export type { StateStyle, OutlineStyle, BorderStyle, TextShadow, BoxShadow, Tran
 export type { VNode, Child, PastePayload, DragPosition, DragMoveEvent, DragEndEvent, DropEvent, SizeEvent, DraggableProps, DropTargetProps, FileDropEvent, FileDropTargetProps } from "./jsx-runtime";
 export { BunFfiBridge, openExternal } from "./bridge";
 export type { NativeBridge, BunFfiBridgeOptions } from "./bridge";
-export { CanvasRenderingContext2D, CanvasGradient, parseCanvasFont } from "./canvas";
+export { CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, OffscreenCanvas, ImageBitmap, createImageBitmap, parseCanvasFont } from "./canvas";
+export type { CanvasController, CanvasImageSource, ImageBitmapOptions, ImageBitmapSource, Matrix2DInit, TextMetrics } from "./canvas";
+export type { CanvasEngine } from "./canvas-engine";
+export { Path2D } from "./canvas-path";
+export type { CanvasFillRule, MatrixInit, RoundRectRadius } from "./canvas-path";
 export type { MediaAudioTrack, MediaTextTrack, MediaController, MediaElementProps, MediaErrorInfo, MediaEventInfo, SubtitleTrack } from "./media-element";
 export { Surface, type SurfaceController, type SurfaceEvent, type SurfaceGl, type SurfacePixelFormat, type SurfaceProps } from "./surface";
+export { Scene, Group, Camera, Light, Mesh, Model, Instances, type SceneProps, type GroupProps, type CameraProps, type LightProps, type MeshProps, type ModelProps, type InstancesProps, type EntityProps, type PickableProps, type ScenePointerEvent, type ModelLoadEvent, type ModelErrorEvent } from "./scene";
+export type { Vec3, Scene3dEasing, Scene3dTransition, Scene3dMaterial, Scene3dGeometry, Scene3dSettings, Scene3dTransform, Scene3dOrbit, Scene3dCamera, Scene3dLight, Scene3dAnimation } from "./protocol";
 export { parseSubtitles } from "./subtitles";
 export { systemMediaSessions, controlSystemMediaSession, onSystemMediaSessionsChange, type ExternalMediaSession, type SystemMediaSessionAction } from "./media-sessions";
 export { threadsafeCallback, threadsafeComObject, releaseCom, guidBytes, THREADSAFE_MAX_ARGS, THREADSAFE_MAX_CALLBACKS, type ThreadsafeArgType, type ThreadsafeArg, type ThreadsafeArgSpec, type ThreadsafeVariant, type ThreadsafeCallback, type ThreadsafeCallbackOptions, type ThreadsafeComObject, type ThreadsafeComObjectOptions } from "./threadsafe";

@@ -8,6 +8,10 @@ const MAX_DEFERRAL: std::time::Duration = std::time::Duration::from_millis(500);
 /// The most nodes a subtree left out may hold: finishing one is a step of the idle work.
 const MAX_DEFERRED_NODES: usize = 256;
 
+/// Subtrees placed together (`place_in`) by parent: its window origin and the bounds the
+/// subtrees under it add.
+type Placements = HashMap<Option<NodeKey>, ((f64, f64), BoxRect)>;
+
 /// Whether any of a box's own lengths is a share of its parent's (a percentage or `calc`).
 fn uses_percentages(style: &taffy::Style) -> bool {
     use taffy::MaybeResolve;
@@ -46,10 +50,7 @@ impl Tree {
     /// that width at the height it was laid out at. Its handle, layout node, width and height:
     /// a new text within that width at that height keeps the box (`compute_layout`).
     pub(super) fn stretched_text_line(&self) -> Option<(NodeKey, NodeId, f32, f32)> {
-        if self.dirty_entries.len() != 1
-            || !self.index.virtual_lists.is_empty()
-            || !self.index.report_sizes.is_empty()
-        {
+        if self.dirty_entries.len() != 1 {
             return None;
         }
         let id = *self.dirty_entries.iter().next()?;
@@ -63,7 +64,7 @@ impl Tree {
             || entry.node.extra().highlight.is_some()
             || entry.node.portal
             || !entry.children.is_empty()
-            || !entry.motions.is_empty()
+            || entry.animates()
             || self.deferred_texts.contains(&id)
             || self.left_out(id).is_some()
             || self.baseline_above(id)
@@ -103,21 +104,16 @@ impl Tree {
     /// Texts whose new content measures exactly as the box they have (a counter going from
     /// "12" to "13" in tabular digits) need no layout: they keep their box. Only single words
     /// laid out at their natural size qualify, whose min- and max-content are that size, so
-    /// no line of the flex algorithm can come out differently.
-    pub(super) fn settle_same_size_texts(&mut self) {
-        let (entries, text, layout, deferred) = (
-            &mut self.entries,
-            &mut self.text,
-            &self.layout,
-            &self.deferred_texts,
-        );
-        for &id in &self.dirty_entries {
+    /// no line of the flex algorithm can come out differently. `pending`: the changes this
+    /// layout takes (`mark_dirty_paths_pending`).
+    pub(super) fn settle_same_size_texts(&mut self, pending: &[NodeKey]) {
+        let (entries, text, layout) = (&mut self.entries, &mut self.text, &self.layout);
+        for &id in pending {
             let Some(entry) = entries.get_mut(id) else {
                 continue;
             };
             let candidate =
-                !deferred.contains(&id)
-                    && entry.measure_dirty
+                entry.measure_dirty
                     && !entry.layout_dirty
                     && !entry.structure_dirty
                     && entry.node.kind == NodeKind::Text
@@ -259,6 +255,30 @@ impl Tree {
             && overflow.top >= 0.0
             && overflow.right <= layout.size.width
             && overflow.bottom <= layout.size.height
+    }
+
+    /// What `id` adds to its parent's scrollable overflow (as last laid out) is its own box
+    /// alone: it is a scroll container or clips, or what it holds stays inside it on the axes
+    /// it lets overflow (`compute_scrollable_overflow_contribution`).
+    fn overflow_kept(&self, id: NodeKey) -> bool {
+        use taffy::style::Overflow;
+        let Some(layout_id) = self.entries[id].layout_id else {
+            return false;
+        };
+        let Ok(style) = self.layout.style(layout_id) else {
+            return false;
+        };
+        let layout = self.layout.unrounded_layout(layout_id);
+        let overflow = layout.scrollable_overflow_rect;
+        let spills = !(style.overflow.x.is_scroll_container()
+            || style.overflow.y.is_scroll_container()
+            || style.contain.contains_scrollable_overflow());
+        (!spills
+            || style.overflow.x != Overflow::Visible
+            || (overflow.left >= 0.0 && overflow.right <= layout.size.width))
+            && (!spills
+                || style.overflow.y != Overflow::Visible
+                || (overflow.top >= 0.0 && overflow.bottom <= layout.size.height))
     }
 
     /// The boxes of `id` and everything it holds, as last laid out.
@@ -455,7 +475,7 @@ impl Tree {
                 return Ok(false);
             };
             if !entry.inset_only
-                || !entry.motions.is_empty()
+                || entry.animates()
                 || entry.node.kind == NodeKind::Titlebar
                 || entry.node.portal
             {
@@ -474,16 +494,22 @@ impl Tree {
                 return Ok(false);
             }
             // A portal inside paints at the top level, out of the moved box's paint.
-            let mut stack: Vec<NodeKey> = entry.children.clone();
-            while let Some(current) = stack.pop() {
-                let inside = &self.entries[current];
-                if inside.node.report_size
-                    || inside.node.extra().virtual_list.is_some()
-                    || inside.node.portal
-                {
-                    return Ok(false);
+            let index = &self.index;
+            if !(index.report_sizes.is_empty()
+                && index.virtual_lists.is_empty()
+                && index.portals.is_empty())
+            {
+                let mut stack: Vec<NodeKey> = entry.children.clone();
+                while let Some(current) = stack.pop() {
+                    let inside = &self.entries[current];
+                    if inside.node.report_size
+                        || inside.node.extra().virtual_list.is_some()
+                        || inside.node.portal
+                    {
+                        return Ok(false);
+                    }
+                    stack.extend(&inside.children);
                 }
-                stack.extend(&inside.children);
             }
             // One walk over the style for the four (a search each costs more).
             let mut sides = [&Value::Null; 4];
@@ -514,6 +540,8 @@ impl Tree {
                 return Ok(false);
             }
         }
+        // Placed without their ancestors' bounds.
+        self.positions_stale = true;
         let mut origins: Vec<Option<(f64, f64)>> = vec![None; parents.len()];
         let mut parent_moved = vec![false; parents.len()];
         let mut before: Vec<(NodeKey, BoxRect)> = Vec::new();
@@ -578,32 +606,52 @@ impl Tree {
 
     /// Lays out again only inside the layout boundaries that hold every change (see
     /// `layout_boundary`), when there are such. False when the tree needs a full layout.
-    pub(super) fn compute_within_boundaries(&mut self) -> Result<bool, String> {
+    /// `pending`: the changes this layout takes (`mark_dirty_paths_pending`), marked.
+    pub(super) fn compute_within_boundaries(
+        &mut self,
+        pending: &[NodeKey],
+    ) -> Result<bool, String> {
         // Rows of one list ask `width_independent` about the same column: once per pass.
         *self.width_independent_memo.borrow_mut() = Some(HashMap::default());
-        let result = self.compute_within_boundaries_memoized();
+        let result = self.compute_within_boundaries_memoized(pending);
         *self.width_independent_memo.borrow_mut() = None;
         result
     }
 
-    pub(super) fn compute_within_boundaries_memoized(&mut self) -> Result<bool, String> {
+    pub(super) fn compute_within_boundaries_memoized(
+        &mut self,
+        pending: &[NodeKey],
+    ) -> Result<bool, String> {
         let mut boundaries: Vec<NodeKey> = Vec::new();
         let mut seen: HashSet<NodeKey> = HashSet::default();
         // Absolutely placed boxes whose parent lays out as a boundary, with that parent.
         let mut placed: Vec<(NodeKey, NodeKey)> = Vec::new();
-        if !self.index.virtual_lists.is_empty() || !self.index.report_sizes.is_empty() {
+        // Size reports and virtual lists read every box after a layout (`settle_within`): such a
+        // tree lays out within boundaries only where a whole layout would change nothing outside
+        // them, and nothing is placed by its insets. Every box outside them must stay what the
+        // whole layout's `positions` would make of it: not when one may not be that already
+        // (`positions_stale`), a portal is placed against what lies outside it
+        // (`layout_origin`), a scroll area would snap to its end (`follow_tail_snaps`), or the
+        // focused textarea's scroll would be clamped (`focused_textarea_scroll_moves`).
+        let reads_boxes =
+            !self.index.virtual_lists.is_empty() || !self.index.report_sizes.is_empty();
+        if reads_boxes
+            && (self.positions_stale
+                || !self.index.portals.is_empty()
+                || self.follow_tail_snaps()
+                || self.focused_textarea_scroll_moves())
+        {
             return Ok(false);
         }
-        for &id in &self.dirty_entries {
+        for &id in pending {
             let Some(entry) = self.entries.get(id) else {
                 continue;
             };
+            // Texts left for after the frame (`defer_offscreen_texts`) are not pending.
             if !(entry.layout_dirty
                 || entry.structure_dirty
                 || entry.measure_dirty
                 || entry.layout_id.is_none())
-                // Left for after the frame (`defer_offscreen_texts`).
-                || self.deferred_texts.contains(&id)
             {
                 continue;
             }
@@ -648,15 +696,27 @@ impl Tree {
             }
         }
         // A deferred boundary inside one that lays out now would lay out with stale texts:
-        // nothing is deferred then.
+        // nothing is deferred then. A list's deferred rows share their ancestors: each is
+        // walked once.
+        let memo = self.deferred_boundaries.len() > 1;
+        let mut outside: HashSet<NodeKey> = HashSet::default();
+        let mut walked: Vec<NodeKey> = Vec::new();
         let deferred_inside = self.deferred_boundaries.iter().any(|&id| {
+            walked.clear();
             let mut ancestor = Some(id);
             while let Some(candidate) = ancestor {
                 if seen.contains(&candidate) {
                     return true;
                 }
+                if memo {
+                    if outside.contains(&candidate) {
+                        break;
+                    }
+                    walked.push(candidate);
+                }
                 ancestor = self.entries[candidate].parent;
             }
+            outside.extend(walked.iter().copied());
             false
         });
         if deferred_inside {
@@ -668,9 +728,7 @@ impl Tree {
         }
         // Nothing an entry records needs layout (texts that kept their size, say): done.
         if boundaries.is_empty() {
-            self.ensure_focused_textarea_caret_visible();
-            self.resolve_highlights();
-            self.highlight_dirty = false;
+            self.settle_within(reads_boxes);
             return Ok(true);
         }
         // A boundary inside another one is laid out with it.
@@ -687,7 +745,23 @@ impl Tree {
                 true
             })
             .collect();
-        if !self.lay_out_boundaries(&boundaries)? {
+        // What a boundary's insides overflow reaches what its ancestors scroll, and its first
+        // baseline the boxes aligned by it, only in a whole layout: before this layout and
+        // after it (`lay_out_boundaries`), neither may. A subtree left out above one keeps
+        // its bounds as it was (`positions`).
+        let any_left_out = !self.deferred_subtrees.is_empty();
+        if reads_boxes
+            && (!placed.is_empty()
+                || boundaries.iter().any(|&id| {
+                    !self.overflow_kept(id)
+                        || self.baseline_above(id)
+                        || (any_left_out && self.left_out(id).is_some())
+                }))
+        {
+            return Ok(false);
+        }
+        // Marked by the layout calling this (`compute_layout`); none holds another.
+        if !self.lay_out_boundaries(&boundaries, true, reads_boxes)? {
             return Ok(false);
         }
         // Out of flow, such a box moves nothing in its parent, but one now reaching past the
@@ -700,19 +774,77 @@ impl Tree {
             self.dirty.full = true;
             return Ok(false);
         }
+        self.settle_within(reads_boxes);
+        Ok(true)
+    }
+
+    /// After a layout within boundaries, what a whole layout does once every box is placed
+    /// (`compute_layout`), with the boxes it would have placed: virtual lists keep their
+    /// anchors and measure their rows, and size reports go out (`reads_boxes`, a tree with
+    /// either).
+    fn settle_within(&mut self, reads_boxes: bool) {
+        if reads_boxes {
+            self.restore_virtual_anchors();
+            self.measure_virtual_rows();
+            self.refresh_virtual_anchors();
+        }
         self.ensure_focused_textarea_caret_visible();
+        if reads_boxes {
+            self.report_sizes();
+        }
         self.resolve_highlights();
         self.highlight_dirty = false;
-        Ok(true)
+    }
+
+    /// Whether a whole layout would move a scroll area that follows its end (`followTail`) to
+    /// that end, left within half a pixel of it (`positions`).
+    fn follow_tail_snaps(&self) -> bool {
+        self.index.pins.iter().any(|id| {
+            self.entries.get(id).is_some_and(|entry| {
+                let node = &entry.node;
+                let follows = node.follow_tail
+                    && ((node.kind == NodeKind::Scroll && node.extra().virtual_list.is_none())
+                        || node.kind == NodeKind::Textarea);
+                follows
+                    && if node.scroll_orientation == ScrollOrientation::Horizontal {
+                        entry.scroll_x >= entry.scroll_max_x - 0.5
+                            && entry.scroll_x != entry.scroll_max_x
+                    } else {
+                        entry.scroll >= entry.scroll_max - 0.5 && entry.scroll != entry.scroll_max
+                    }
+            })
+        })
+    }
+
+    /// Whether a whole layout's `positions` would move the focused textarea's scroll. Its edit
+    /// layout (`ensure_focused_textarea_caret_visible`, with an IME preedit) can leave the scroll
+    /// past the end `positions` measures, which a whole layout clamps, and reports when the
+    /// textarea follows its end.
+    fn focused_textarea_scroll_moves(&mut self) -> bool {
+        let Some(key) = self.focused.as_deref().and_then(|id| self.entries.key(id)) else {
+            return false;
+        };
+        let entry = &self.entries[key];
+        if entry.node.kind != NodeKind::Textarea || entry.layout_id.is_none() {
+            return false;
+        }
+        let (width, height) = textarea_viewport(&entry.node, entry.rect);
+        let (scroll, max) = (entry.scroll, entry.scroll_max);
+        let at_end = entry.node.follow_tail
+            && entry.node.scroll_orientation != ScrollOrientation::Horizontal
+            && scroll >= max - 0.5;
+        let next_max = (self.text.measure(key, Some(width)).1 as f64 - height).max(0.0);
+        let next = if at_end { next_max } else { scroll }.clamp(0.0, next_max);
+        (next - scroll).abs() > 1e-6
     }
 
     /// Shapes the texts that changed for the layout to come, many at once on the shaping workers
     /// (`TextEngine::prepare_dirty`). New plain texts of a window's frame wait unshaped until its
     /// layout shows whether they lie in a subtree it leaves out (`shape_unshaped`).
-    pub(super) fn prepare_dirty_texts(&mut self) {
+    /// `pending`: the changes this layout takes (`mark_dirty_paths_pending`).
+    pub(super) fn prepare_dirty_texts(&mut self, pending: &[NodeKey]) {
         let later = self.defer_offscreen && self.static_selection.is_none();
         let focused = self.focused.as_deref().and_then(|id| self.entries.key(id));
-        let deferred = &self.deferred_texts;
         let shape_later = |entry: &Entry| {
             later
                 && entry.layout_id.is_none()
@@ -722,11 +854,10 @@ impl Tree {
                 && entry.node.extra().runs.is_null()
                 && entry.node.extra().highlight.is_none()
         };
-        let dirty = self
-            .dirty_entries
+        let dirty = pending
             .iter()
-            .filter_map(|key| self.entries.get(key))
-            .filter(|entry| entry.measure_dirty && !deferred.contains(&entry.node.key));
+            .filter_map(|&key| self.entries.get(key))
+            .filter(|entry| entry.measure_dirty);
         if later {
             self.text.unshaped.extend(
                 dirty
@@ -854,11 +985,18 @@ impl Tree {
 
     /// Lays out each boundary's subtree at the size it has and places it; false (nothing
     /// placed) when one came out at another size, and the whole tree has to lay out.
-    pub(super) fn lay_out_boundaries(&mut self, boundaries: &[NodeKey]) -> Result<bool, String> {
+    /// A build goes only into marked subtrees: what changed since the last layout (a node
+    /// created inside a boundary) is marked before it (`mark_dirty_paths`). `disjoint`: no
+    /// boundary holds another. `contained`: as a whole layout, what each one adds to what its
+    /// ancestors scroll stays its own box (`overflow_kept`, false otherwise), and the scrolls
+    /// placing them reports come in document order.
+    pub(super) fn lay_out_boundaries(
+        &mut self,
+        boundaries: &[NodeKey],
+        disjoint: bool,
+        contained: bool,
+    ) -> Result<bool, String> {
         self.shape_unshaped(false);
-        // A build goes only into marked subtrees: what changed since the last layout (a node
-        // created inside a boundary) must be marked before it.
-        self.mark_dirty_paths();
         for &id in boundaries {
             // A field's text reaching past its box reaches what its ancestors scroll, which only
             // a whole layout updates: before this layout and after it, it stays inside.
@@ -874,22 +1012,121 @@ impl Tree {
             let measure_calls = &mut self.measure_calls;
             let same_size = self
                 .layout
-                .compute_subtree_layout_with_measure(layout_id, |inputs, _, context, style| {
-                    *measure_calls += 1;
-                    measure_leaf(text, nodes, images, videos, inputs, context, style)
-                })
+                .compute_subtree_layout_with_measure(
+                    layout_id,
+                    |inputs, _, context, style, inline| {
+                        *measure_calls += 1;
+                        measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
+                    },
+                )
                 .map_err(|e| e.to_string())?;
-            if !same_size || (field && !self.overflow_inside(id)) {
+            if !same_size
+                || (field && !self.overflow_inside(id))
+                || (contained && !self.overflow_kept(id))
+            {
                 return Ok(false);
             }
         }
+        let together = disjoint && boundaries.len() > 1 && self.places_together();
+        let was: Vec<BoxRect> = if contained {
+            boundaries
+                .iter()
+                .map(|&id| self.entries[id].bounds)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut placements = Placements::default();
+        // Each boundary whose placing reported scrolls (`positions`), where its reports start.
+        let mut reports: Vec<(NodeKey, usize)> = Vec::new();
         for &id in boundaries {
             self.mark_paint_changed(id);
-            let bounds = self.place_subtree(id)?;
-            // Ancestors paint (and are culled) within their descendants' bounds.
-            self.grow_ancestor_bounds(id, bounds);
+            let start = self.pending_layout_events.len();
+            if together {
+                self.place_in(id, &mut placements)?;
+            } else {
+                let bounds = self.place_subtree(id)?;
+                if !contained {
+                    // Ancestors paint (and are culled) within their descendants' bounds.
+                    self.grow_ancestor_bounds(id, bounds);
+                }
+            }
+            if contained && self.pending_layout_events.len() > start {
+                reports.push((id, start));
+            }
+        }
+        if contained {
+            self.settle_bounds_above(boundaries, &was);
+        } else {
+            self.grow_placed(placements);
+        }
+        if reports.len() > 1 {
+            self.order_reports(&reports);
         }
         Ok(true)
+    }
+
+    /// After `boundaries` were placed (their bounds before: `was`), their ancestors' bounds as
+    /// the whole layout's `positions` makes them: from what each one holds, up to one that
+    /// clips (its own box bounds it). An ancestor of boundaries that only grew grows by them;
+    /// one above a boundary that shrank takes its children's bounds again, the deepest first.
+    fn settle_bounds_above(&mut self, boundaries: &[NodeKey], was: &[BoxRect]) {
+        let mut shrunk: Vec<NodeKey> = Vec::new();
+        for (&id, &before) in boundaries.iter().zip(was) {
+            let bounds = self.entries[id].bounds;
+            if bounds.union(before) != bounds {
+                shrunk.push(id);
+                continue;
+            }
+            let mut ancestor = self.entries[id].parent;
+            while let Some(current) = ancestor {
+                let entry = &mut self.entries[current];
+                if clips_overflow(&entry.node) {
+                    break;
+                }
+                entry.bounds = entry.bounds.union(bounds);
+                ancestor = entry.parent;
+            }
+        }
+        if shrunk.is_empty() {
+            return;
+        }
+        let mut depths: HashMap<NodeKey, usize> = HashMap::default();
+        for id in shrunk {
+            let mut chain: Vec<NodeKey> = Vec::new();
+            let mut ancestor = self.entries[id].parent;
+            while let Some(current) = ancestor {
+                let entry = &self.entries[current];
+                if depths.contains_key(&current) || clips_overflow(&entry.node) {
+                    break;
+                }
+                chain.push(current);
+                ancestor = entry.parent;
+            }
+            let mut depth = 0;
+            while let Some(current) = ancestor {
+                depth += 1;
+                ancestor = self.entries[current].parent;
+            }
+            for current in chain.into_iter().rev() {
+                depths.insert(current, depth);
+                depth += 1;
+            }
+        }
+        let mut settling: Vec<(usize, NodeKey)> =
+            depths.into_iter().map(|(id, depth)| (depth, id)).collect();
+        settling.sort_unstable_by_key(|&(depth, _)| std::cmp::Reverse(depth));
+        for (_, id) in settling {
+            let entry = &self.entries[id];
+            let (reach, _) = paint_reach(&entry.node, entry.rect);
+            let bounds = entry
+                .children
+                .iter()
+                .fold(entry.rect.inset(reach), |bounds, &child| {
+                    bounds.union(self.entries[child].bounds)
+                });
+            self.entries[id].bounds = bounds;
+        }
     }
 
     /// Places a subtree laid out on its own (`positions`) where its parent is.
@@ -898,9 +1135,92 @@ impl Tree {
         self.positions(id, parent_origin)
     }
 
+    /// `place_subtree` for one of `placements`, subtrees placed together that hold none of
+    /// each other: placing one moves nothing above another, so each parent's origin is found
+    /// once, and the bounds they add grow its ancestors once (`grow_placed`).
+    fn place_in(&mut self, id: NodeKey, placements: &mut Placements) -> Result<(), String> {
+        let parent = self.entries[id].parent;
+        let origin = match placements.get(&parent) {
+            Some(&(origin, _)) => origin,
+            None => self.absolute_origin(parent)?,
+        };
+        let bounds = self.positions(id, origin)?;
+        placements
+            .entry(parent)
+            .and_modify(|(_, grown)| *grown = grown.union(bounds))
+            .or_insert((origin, bounds));
+        Ok(())
+    }
+
+    /// Puts what placing boundaries reported (`reports`: each boundary and where its events
+    /// start, in the order placed) in the document order of the boundaries, the order a whole
+    /// layout placing every box reports it in.
+    fn order_reports(&mut self, reports: &[(NodeKey, usize)]) {
+        let from = reports[0].1;
+        let end = self.pending_layout_events.len();
+        let mut chunks: Vec<(NodeKey, Range<usize>)> = reports
+            .iter()
+            .enumerate()
+            .map(|(at, &(id, start))| {
+                let stop = reports.get(at + 1).map_or(end, |&(_, next)| next);
+                (id, start - from..stop - from)
+            })
+            .collect();
+        chunks.sort_by(|a, b| self.document_order(self.entries.id(a.0), self.entries.id(b.0)));
+        let mut events: Vec<Option<Event>> =
+            self.pending_layout_events.drain(from..).map(Some).collect();
+        for (_, range) in chunks {
+            self.pending_layout_events
+                .extend(events[range].iter_mut().filter_map(Option::take));
+        }
+    }
+
+    /// Widens the ancestors' bounds by what `placements` placed under them.
+    fn grow_placed(&mut self, placements: Placements) {
+        for (parent, (_, bounds)) in placements {
+            self.grow_bounds_from(parent, bounds);
+        }
+    }
+
+    /// Whether subtrees side by side are placed together (`place_in`): tests compare it with
+    /// placing each alone.
+    fn places_together(&self) -> bool {
+        #[cfg(test)]
+        if self.placement_batches_off {
+            return false;
+        }
+        true
+    }
+
+    /// Whether none of `ids` lies inside another of them.
+    fn disjoint(&self, ids: &[NodeKey]) -> bool {
+        let given: HashSet<NodeKey> = ids.iter().copied().collect();
+        // Ancestors walked already: none of them, nor any above them, is one of `ids`.
+        let mut outside: HashSet<NodeKey> = HashSet::default();
+        for &id in ids {
+            let mut ancestor = self.entries.get(id).and_then(|entry| entry.parent);
+            while let Some(current) = ancestor {
+                if given.contains(&current) {
+                    return false;
+                }
+                if !outside.insert(current) {
+                    break;
+                }
+                ancestor = self.entries.get(current).and_then(|entry| entry.parent);
+            }
+        }
+        true
+    }
+
     /// Widens the bounds of `id`'s ancestors that do not clip by `bounds`.
     fn grow_ancestor_bounds(&mut self, id: NodeKey, bounds: BoxRect) {
-        let mut ancestor = self.entries[id].parent;
+        self.grow_bounds_from(self.entries[id].parent, bounds);
+    }
+
+    /// Widens the bounds of `ancestor` and those above it that do not clip by `bounds`.
+    fn grow_bounds_from(&mut self, mut ancestor: Option<NodeKey>, bounds: BoxRect) {
+        // Wider than `positions` makes them where a subtree shrank or lies in one that clips.
+        self.positions_stale = true;
         while let Some(current) = ancestor {
             let entry = &mut self.entries[current];
             if !clips_overflow(&entry.node) {
@@ -972,9 +1292,12 @@ impl Tree {
         }
         // A list's rows share their parent's scroll offset: found once.
         let mut offsets: HashMap<NodeKey, Vec2> = HashMap::default();
+        let focused = self.focused.as_deref().and_then(|id| self.entries.key(id));
+        let mut stack = Vec::new();
         for (&boundary, verdict) in verdicts.iter_mut() {
             if *verdict {
-                *verdict = self.offscreen_and_plain(boundary, window, &mut offsets);
+                *verdict =
+                    self.offscreen_and_plain(boundary, window, &mut offsets, focused, &mut stack);
             }
         }
         for (text, boundary) in texts {
@@ -990,11 +1313,14 @@ impl Tree {
 
     /// Nothing of the boundary shows in the window, and it holds nothing placed outside the
     /// tree's own painting (a video, a native surface, a text field's caret and IME box).
+    /// `focused`: the focused node's handle; `stack`: room for the walk, kept between calls.
     pub(super) fn offscreen_and_plain(
         &self,
         boundary: NodeKey,
         window: BoxRect,
         offsets: &mut HashMap<NodeKey, Vec2>,
+        focused: Option<NodeKey>,
+        stack: &mut Vec<NodeKey>,
     ) -> bool {
         let Some(entry) = self.entries.get(boundary) else {
             return false;
@@ -1020,9 +1346,9 @@ impl Tree {
         {
             return false;
         }
-        let focused = self.focused.as_deref().and_then(|id| self.entries.key(id));
         // A list row is a handful of nodes; a large subtree is not worth walking.
-        let mut stack = vec![boundary];
+        stack.clear();
+        stack.push(boundary);
         let mut walked = 0;
         while let Some(id) = stack.pop() {
             walked += 1;
@@ -1032,7 +1358,11 @@ impl Tree {
             if walked > 64
                 || matches!(
                     entry.node.kind,
-                    NodeKind::Video | NodeKind::Surface | NodeKind::Input | NodeKind::Textarea
+                    NodeKind::Video
+                        | NodeKind::Surface
+                        | NodeKind::Scene
+                        | NodeKind::Input
+                        | NodeKind::Textarea
                 )
                 || focused == Some(id)
             {
@@ -1096,7 +1426,10 @@ impl Tree {
                 continue;
             };
             let node = &entry.node;
+            // A text holding controls (`TextEngine::measure_inline`) is not: shaped again, its
+            // boxes would have no size until the next layout.
             if !matches!(node.kind, NodeKind::Text | NodeKind::Button)
+                || !entry.children.is_empty()
                 || node.rich.is_some()
                 || !node.extra().runs.is_null()
                 || node.extra().highlight.is_some()
@@ -1155,11 +1488,14 @@ impl Tree {
             return Ok(false);
         }
         let boundaries = self.prepare_deferred_texts();
-        if !self.lay_out_boundaries(&boundaries)? {
+        self.mark_dirty_paths();
+        let disjoint = boundaries.len() > 1 && self.disjoint(&boundaries);
+        if !self.lay_out_boundaries(&boundaries, disjoint, false)? {
             // A text that measured unlike its box after all: the next layout is a whole one.
             self.dirty.full = true;
             self.dirty.layout = true;
         }
+        self.prune_dirty_entries();
         self.dirty.paint = true;
         Ok(true)
     }
@@ -1197,7 +1533,7 @@ impl Tree {
             || entry.layout_dirty
             || parent_entry.layout_dirty
             || parent_entry.structure_dirty
-            || !entry.motions.is_empty()
+            || entry.animates()
             || self.layout_pinned.contains(&entry.node.id)
             || parent_style.display != Display::Flex
             || baseline(parent_style.align_items)
@@ -1563,12 +1899,49 @@ impl Tree {
             }
         }
         self.shape_unshaped_in(&due);
-        for id in due {
-            if !self.finish_deferred_subtree(id)? {
-                return Ok(false);
+        if due.len() < 2 || !self.places_together() || !self.disjoint(&due) {
+            for id in due {
+                if !self.finish_deferred_subtree(id)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        // Side by side (a list's rows): the changes are marked once, and they are placed
+        // together (`place_in`).
+        let mut placements = Placements::default();
+        let mut marked = false;
+        let mut taken = 0;
+        let mut outcome = Ok(true);
+        for &id in &due {
+            taken += 1;
+            let Some(layout_id) = self.undefer_one(id) else {
+                continue;
+            };
+            if !std::mem::replace(&mut marked, true) {
+                self.mark_dirty_paths();
+            }
+            match self.lay_out_undeferred(id, layout_id, Some(&mut placements)) {
+                Ok(true) => {}
+                other => {
+                    outcome = other;
+                    break;
+                }
             }
         }
-        Ok(true)
+        self.grow_placed(placements);
+        // Each one taken goes from the list as `finish_deferred_subtree` takes it, the last
+        // moved into its place: the idle work goes on from the end in the same order.
+        for &id in &due[..taken] {
+            if let Some(at) = self
+                .deferred_subtrees
+                .iter()
+                .rposition(|&deferred| deferred == id)
+            {
+                self.deferred_subtrees.swap_remove(at);
+            }
+        }
+        outcome
     }
 
     /// Lays out deferred subtrees for up to `budget`, the window's idle work after a resize.
@@ -1613,16 +1986,31 @@ impl Tree {
         {
             self.deferred_subtrees.swap_remove(at);
         }
-        let Some(entry) = self.entries.get_mut(id) else {
+        let Some(layout_id) = self.undefer_one(id) else {
             return Ok(true);
         };
-        let Some(layout_id) = entry.layout_id.filter(|_| entry.layout_deferred) else {
-            return Ok(true);
-        };
-        entry.layout_deferred = false;
-        self.layout.set_deferred(layout_id, false);
         // What changed inside it while it waited reaches the layout tree first.
         self.mark_dirty_paths();
+        self.lay_out_undeferred(id, layout_id, None)
+    }
+
+    /// Lets `id` be laid out inside again, if it was left out: its layout node then.
+    fn undefer_one(&mut self, id: NodeKey) -> Option<NodeId> {
+        let entry = self.entries.get_mut(id)?;
+        let layout_id = entry.layout_id.filter(|_| entry.layout_deferred)?;
+        entry.layout_deferred = false;
+        self.layout.set_deferred(layout_id, false);
+        Some(layout_id)
+    }
+
+    /// Lays out the subtree `undefer_one` let go of, its changes marked, inside its box, and
+    /// places it (with `placements`, see `place_in`). False when it came out at another size.
+    fn lay_out_undeferred(
+        &mut self,
+        id: NodeKey,
+        layout_id: NodeId,
+        placements: Option<&mut Placements>,
+    ) -> Result<bool, String> {
         self.build_layout(id, None)?;
         let text = &mut self.text;
         let nodes = &self.entries;
@@ -1631,9 +2019,9 @@ impl Tree {
         let measure_calls = &mut self.measure_calls;
         let same_size = self
             .layout
-            .compute_subtree_layout_with_measure(layout_id, |inputs, _, context, style| {
+            .compute_subtree_layout_with_measure(layout_id, |inputs, _, context, style, inline| {
                 *measure_calls += 1;
-                measure_leaf(text, nodes, images, videos, inputs, context, style)
+                measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
             })
             .map_err(|e| e.to_string())?;
         if !same_size {
@@ -1644,8 +2032,13 @@ impl Tree {
         self.mark_paint_changed(id);
         // Search highlights read the texts' boxes.
         self.highlight_dirty = true;
-        let bounds = self.place_subtree(id)?;
-        self.grow_ancestor_bounds(id, bounds);
+        match placements {
+            Some(placements) => self.place_in(id, placements)?,
+            None => {
+                let bounds = self.place_subtree(id)?;
+                self.grow_ancestor_bounds(id, bounds);
+            }
+        }
         Ok(true)
     }
 }

@@ -3,7 +3,7 @@
 //! ([`damage`]), and [`DisplayList::replay`] rasterizes any region of a frame. The
 //! CPU renderer redraws only that region of its retained frame.
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
@@ -27,7 +27,8 @@ pub(crate) use glyph_blit::{GlyphBlits, GlyphMasks};
 pub(crate) use scroll::{ScrollBlit, merge_regions, scroll_damage};
 
 use crate::paint::{
-    CpuCachedImage, GlassParams, PaintGlyph, PaintGradient, PaintTarget, cached_cpu_pixmap,
+    CpuCachedImage, GlassParams, GradientGeometry, PaintGlyph, PaintGradient, PaintTarget,
+    cached_cpu_pixmap,
 };
 
 /// Hashing for damage and span reuse (the shape itself lives in `paint::display_list`).
@@ -280,6 +281,99 @@ fn hash_rect(hasher: &mut DefaultHasher, rect: Rect) {
     }
 }
 
+fn hash_stroke(hasher: &mut DefaultHasher, stroke: &Stroke) {
+    let Stroke {
+        width,
+        join,
+        miter_limit,
+        start_cap,
+        end_cap,
+        dash_pattern,
+        dash_offset,
+    } = stroke;
+    (
+        width.to_bits(),
+        miter_limit.to_bits(),
+        dash_offset.to_bits(),
+    )
+        .hash(hasher);
+    (*join as u8, *start_cap as u8, *end_cap as u8).hash(hasher);
+    dash_pattern.len().hash(hasher);
+    for dash in dash_pattern {
+        dash.to_bits().hash(hasher);
+    }
+}
+
+fn hash_gradient(hasher: &mut DefaultHasher, gradient: &PaintGradient) {
+    let PaintGradient {
+        geometry,
+        stops,
+        repeat,
+    } = gradient;
+    match *geometry {
+        GradientGeometry::Linear { start, end } => {
+            0u8.hash(hasher);
+            for value in [start.x, start.y, end.x, end.y] {
+                value.to_bits().hash(hasher);
+            }
+        }
+        GradientGeometry::Radial {
+            center,
+            radius_x,
+            radius_y,
+            start,
+            end,
+        } => {
+            1u8.hash(hasher);
+            for value in [center.x, center.y, radius_x, radius_y, start, end] {
+                value.to_bits().hash(hasher);
+            }
+        }
+        GradientGeometry::Conic {
+            center,
+            from,
+            start,
+            end,
+        } => {
+            2u8.hash(hasher);
+            for value in [center.x, center.y, from, start, end] {
+                value.to_bits().hash(hasher);
+            }
+        }
+    }
+    stops.len().hash(hasher);
+    for (offset, color) in stops {
+        offset.to_bits().hash(hasher);
+        hash_color(hasher, *color);
+    }
+    repeat.hash(hasher);
+}
+
+fn hash_glass(hasher: &mut DefaultHasher, call: &GlassCall) {
+    let GlassCall {
+        center,
+        half,
+        radius,
+        tint,
+        opacity,
+        params,
+        merge,
+        blend,
+    } = call;
+    for value in center
+        .iter()
+        .chain(half)
+        .chain([radius])
+        .chain(tint)
+        .chain([opacity])
+        .chain(params)
+        .chain([blend])
+    {
+        value.to_bits().hash(hasher);
+    }
+    merge.hash(hasher);
+}
+
 fn hash_path(hasher: &mut DefaultHasher, path: &BezPath) {
     for element in path.elements() {
         let points: &[vello::kurbo::Point] = match element {
@@ -355,7 +449,10 @@ impl<'a> CpuRecorder<'a> {
             ops: Vec::with_capacity(previous.map_or(0, DisplayList::len)),
             open: Vec::new(),
             previous,
-            spans: SpanMap::default(),
+            spans: SpanMap::with_capacity_and_hasher(
+                previous.map_or(0, |previous| previous.spans.len()),
+                Default::default(),
+            ),
             recording: Vec::new(),
             tainted: 0,
             images,
@@ -438,6 +535,32 @@ impl<'a> CpuRecorder<'a> {
         self.open.push(self.ops.len());
         self.push(op, hasher, bounds);
     }
+
+    /// `image` drawn from `pixmap`, which holds its pixels.
+    fn image(&mut self, key: &str, image: &ImageData, pixmap: Arc<Pixmap>, transform: Affine) {
+        let (transform, hashed) = self.mapped(transform);
+        let transform = crate::paint::snap_unit_image(transform);
+        self.cache_taint();
+        let mut hasher = DefaultHasher::new();
+        7u8.hash(&mut hasher);
+        key.hash(&mut hasher);
+        (image.data.id(), image.width, image.height).hash(&mut hasher);
+        hash_affine(&mut hasher, hashed);
+        let bounds = device(
+            transform,
+            Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)),
+        );
+        self.push(
+            DisplayItem::Image {
+                transform,
+                pixmap,
+                width: image.width,
+                height: image.height,
+            },
+            hasher,
+            bounds,
+        );
+    }
 }
 
 impl PaintTarget for CpuRecorder<'_> {
@@ -469,7 +592,7 @@ impl PaintTarget for CpuRecorder<'_> {
         let mut hasher = DefaultHasher::new();
         1u8.hash(&mut hasher);
         hash_affine(&mut hasher, hashed);
-        format!("{gradient:?}").hash(&mut hasher);
+        hash_gradient(&mut hasher, gradient);
         path.hash(&mut hasher);
         let bounds = device(transform, shape.bounding_box());
         self.push(
@@ -491,7 +614,7 @@ impl PaintTarget for CpuRecorder<'_> {
         2u8.hash(&mut hasher);
         hash_affine(&mut hasher, hashed);
         hash_color(&mut hasher, color);
-        format!("{stroke:?}").hash(&mut hasher);
+        hash_stroke(&mut hasher, stroke);
         hash_path(&mut hasher, &path);
         // Miter joins reach up to miter_limit × half the width past the path.
         let reach = stroke.width * stroke.miter_limit.max(1.0) / 2.0 + 1.0;
@@ -706,31 +829,24 @@ impl PaintTarget for CpuRecorder<'_> {
     }
 
     fn draw_image(&mut self, key: &str, image: &ImageData, transform: Affine) {
-        let (transform, hashed) = self.mapped(transform);
-        let transform = crate::paint::snap_unit_image(transform);
-        self.cache_taint();
         let Some(pixmap) = cached_cpu_pixmap(self.images, &mut self.used_images, key, image) else {
+            self.cache_taint();
             return;
         };
-        let mut hasher = DefaultHasher::new();
-        7u8.hash(&mut hasher);
-        key.hash(&mut hasher);
-        (image.data.id(), image.width, image.height).hash(&mut hasher);
-        hash_affine(&mut hasher, hashed);
-        let bounds = device(
-            transform,
-            Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)),
-        );
-        self.push(
-            DisplayItem::Image {
-                transform,
-                pixmap,
-                width: image.width,
-                height: image.height,
-            },
-            hasher,
-            bounds,
-        );
+        self.image(key, image, pixmap, transform);
+    }
+
+    fn draw_bitmap(
+        &mut self,
+        id: &str,
+        frame: &crate::video::VideoFrame,
+        pixmap: &Arc<Pixmap>,
+        transform: Affine,
+    ) {
+        if let Some(pixels) = &frame.pixels {
+            let transform = frame.pixel_transform(transform);
+            self.image(&format!("video:{id}"), pixels, pixmap.clone(), transform);
+        }
     }
 
     fn glass(
@@ -749,7 +865,7 @@ impl PaintTarget for CpuRecorder<'_> {
         };
         let mut hasher = DefaultHasher::new();
         11u8.hash(&mut hasher);
-        format!("{call:?}").hash(&mut hasher);
+        hash_glass(&mut hasher, &call);
         self.glass.push(call);
         // A glass box shows what lies around it: it changes wherever its backdrop can.
         self.push(DisplayItem::Glass { call }, hasher, call.reach());
@@ -979,7 +1095,7 @@ pub(crate) fn damage(previous: &DisplayList, next: &DisplayList) -> Vec<Rect> {
     damage_into(previous, next, |_| true, |_| true, &mut rects);
     glyph_blit::grow_to_glyph_runs(next, &mut rects);
     rects.retain(|r| r.area() > 0.0);
-    if rects.is_empty() {
+    if rects.is_empty() || next.first_glass == next.ops.len() {
         return rects;
     }
     // A glass box shows what changed under or around it. With the same glass boxes, only a
@@ -1014,6 +1130,48 @@ pub(crate) fn damage(previous: &DisplayList, next: &DisplayList) -> Vec<Rect> {
     rects
 }
 
+/// Op indices by hash, each hash's handed out in ascending order (a queue per hash).
+struct HashQueues {
+    heads: crate::paint::KeyMap<usize>,
+    /// Per index from `base`: the next one under the same hash (`usize::MAX`: none).
+    next: Vec<usize>,
+    base: usize,
+}
+
+impl HashQueues {
+    /// The indices of `range` that `keep` keeps, under their `hash`.
+    fn new(
+        range: std::ops::Range<usize>,
+        keep: impl Fn(usize) -> bool,
+        hash: impl Fn(usize) -> u64,
+    ) -> Self {
+        let mut heads =
+            crate::paint::KeyMap::with_capacity_and_hasher(range.len(), Default::default());
+        let mut next = vec![usize::MAX; range.len()];
+        for index in range.clone().rev() {
+            if keep(index) {
+                next[index - range.start] = heads.insert(hash(index), index).unwrap_or(usize::MAX);
+            }
+        }
+        Self {
+            heads,
+            next,
+            base: range.start,
+        }
+    }
+
+    /// The lowest index under `hash` not taken yet.
+    fn take(&mut self, hash: u64) -> Option<usize> {
+        let head = self.heads.get_mut(&hash)?;
+        let index = *head;
+        if index == usize::MAX {
+            return None;
+        }
+        *head = self.next[index - self.base];
+        Some(index)
+    }
+}
+
 /// `damage` over the ops each frame keeps, as a list of the rects that differ.
 fn damage_into(
     previous: &DisplayList,
@@ -1022,12 +1180,9 @@ fn damage_into(
     keep_next: impl Fn(usize) -> bool,
     out: &mut Vec<Rect>,
 ) {
-    let mut available: HashMap<u64, VecDeque<usize>> = HashMap::new();
-    for (index, op) in previous.ops.iter().enumerate() {
-        if keep_previous(index) {
-            available.entry(op.hash).or_default().push_back(index);
-        }
-    }
+    let mut available = HashQueues::new(0..previous.ops.len(), &keep_previous, |index| {
+        previous.ops[index].hash
+    });
     let mut matched = vec![false; previous.ops.len()];
     let mut found_at = vec![None; next.ops.len()];
     let mut last = None;
@@ -1035,7 +1190,7 @@ fn damage_into(
         if !keep_next(index) {
             continue;
         }
-        if let Some(found) = available.get_mut(&op.hash).and_then(VecDeque::pop_front) {
+        if let Some(found) = available.take(op.hash) {
             matched[found] = true;
             found_at[index] = Some(found);
             if last.is_some_and(|last| found < last) {

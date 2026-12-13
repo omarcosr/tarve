@@ -12,8 +12,9 @@ import { Progress, Separator } from "../controls";
 import { Label } from "../form-controls";
 import { INLINE_TAG_NAMES } from "../inline-text";
 import { expandCanvas } from "../canvas";
+import { expandScene, SCENE_KINDS } from "../scene";
 import { expandAudio, expandVideo, mediaRequest, type MediaElementProps, type MediaRequest, type VideoElementProps } from "../media-element";
-import { expandHtml, expandInput, formValues, HTML_ELEMENTS, HTML_INPUT_TYPES, storedValue, storeValue, type FormContext } from "../html-elements";
+import { expandHtml, expandInput, formValues, HTML_ELEMENTS, HTML_INPUT_TYPES, labelControl, storedValue, storeValue, type FormContext, type Labelable } from "../html-elements";
 import { currentRenderEpoch, currentRenderScope, onRenderScopeEnd, scopedState } from "../render-scope";
 import type { NativeNode } from "../protocol";
 
@@ -48,10 +49,17 @@ export function textContent(value: Child): string {
 export interface IntrinsicContext {
   /** The enclosing `<form>`, if any. */
   form: FormContext | undefined;
-  /** Names the native node a `<label htmlFor>` targets for `id`. */
-  labelable(id: string, nativeId: string): void;
+  /** Names the native node a `<label htmlFor>` targets for `id`, and what activating the label does to it. */
+  labelable: Labelable;
+  /**
+   * `labelable` for an `<input>` other than a text field (`expandInput`): kept with a reused memo,
+   * so one no label names leaves its memo reusable.
+   */
+  control: Labelable;
   /** Ties a `<label>` to its `htmlFor` target. */
   label(targetId: string, labelId: string): void;
+  /** A click of a `<label>` labelling `targetId`: its control's activation, none while that is disabled. */
+  activateLabel(targetId: string): () => void;
   /** Declares an `<audio>` element's native media. */
   media(id: string, request: MediaRequest): void;
 }
@@ -121,12 +129,23 @@ function fieldText(kind: FieldKind, id: string, defaultValue: string): { value: 
   return { value: kept?.kind === kind ? kept.value : defaultValue, set: value => { texts.set(id, { kind, value }); } };
 }
 
+/** The types a branch of expandIntrinsic tests, but for the headings, tested with `in` as their preset is. Made at first use. */
+let expandedTypes: ReadonlySet<string> | undefined;
+const scrolls = (value: unknown) => value === "auto" || value === "scroll";
+
 /** The component element an intrinsic `child` compiles as; undefined when `child` is a native kind. */
 export function expandIntrinsic(child: VNode, path: string, context: IntrinsicContext): IntrinsicExpansion | undefined {
   if (typeof child.type !== "string") return undefined;
   // `userAgentStyles: false`: no browser defaults (a page with a CSS reset, such as Tailwind's
-  // preflight): headings and paragraphs inherit their font and have no margins.
+  // preflight): headings and paragraphs inherit their font and have no margins. Read for every
+  // type, before the types no branch tests return: a getter runs as often as it always did.
   const ua = (child.props as { userAgentStyles?: boolean }).userAgentStyles !== false;
+  if (SCENE_KINDS.has(child.type)) return expand(expandScene(child.type, child.props as Record<string, any>, path));
+  expandedTypes ??= new Set([
+    ...INLINE_TAG_NAMES, ...HTML_ELEMENTS, ...svgIntrinsicElements, "span", "p", "img", "form", "audio", "video", "canvas", "input", "textarea",
+    "button", "a", "svg", "label", "select", "option", "progress", "hr", "div",
+  ]);
+  if (!expandedTypes.has(child.type) && !(child.type in headingPreset)) return undefined;
   if (child.type in headingPreset) {
     const { userAgentStyles: _ua, ...props } = child.props as Parameters<typeof Text>[0] & { userAgentStyles?: boolean };
     const preset = headingPreset[child.type as keyof typeof headingPreset];
@@ -138,7 +157,7 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
       style: canonicalizeIntrinsicStyle(props.style as IntrinsicStyle | undefined),
     }));
   }
-  if (typeof child.type === "string" && child.type !== "span" && child.type !== "a"
+  if (typeof child.type === "string" && child.type !== "span" && child.type !== "a" && child.type !== "label"
     && INLINE_TAG_NAMES.has(child.type) && !(child.type === "code" && child.props.code !== undefined)) {
     // A phrasing element outside a paragraph is an anonymous inline box.
     return expand(Text({ id: child.props.id, children: child }));
@@ -193,7 +212,7 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
     return expand(expandHtml(child.type, child.props as Record<string, any>, path));
   }
   if (child.type === "input" && HTML_INPUT_TYPES.has(String(child.props.type))) {
-    return expand(expandInput(child.props as Record<string, any>, path, context.form));
+    return expand(expandInput(child.props as Record<string, any>, path, context.form, context.control));
   }
   if (child.type === "input") {
     const props = child.props as Parameters<typeof Input>[0] & { name?: string; required?: boolean; defaultValue?: string };
@@ -256,10 +275,17 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
   }
   if (child.type === "label") {
     const { htmlFor, ...rawProps } = child.props;
-    const id = rawProps.id ?? path;
-    if (htmlFor) context.label(String(htmlFor), String(id));
+    const id = String(rawProps.id ?? path);
     const props = rawProps as Parameters<typeof Label>[0];
-    return expand(Label({ ...props, id: String(id), style: canonicalizeIntrinsicStyle(props.style) }));
+    // Without `htmlFor` a label labels the first control inside it (HTML).
+    const nested = htmlFor ? undefined : labelControl(props.children, `${id}/control`);
+    const target = htmlFor ? String(htmlFor) : nested?.id;
+    if (target === undefined) return expand(Label({ ...props, id, style: canonicalizeIntrinsicStyle(props.style) }));
+    context.label(target, id);
+    // Activating the label activates its control; a click on the control itself is the control's alone.
+    const activate = context.activateLabel(target);
+    return expand(Label({ ...props, id, ...(nested ? { children: nested.children } : {}), style: canonicalizeIntrinsicStyle(props.style),
+      onClick: () => { props.onClick?.(); activate(); }, ...({ focusable: false } as object) }));
   }
   if (child.type === "select") {
     const { children, onChange, onValueChange, name, required, defaultValue, ...rawProps } = child.props;
@@ -278,7 +304,7 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
           disabled: option.props.disabled === true,
         };
       });
-    context.labelable(id, `${id}-trigger`);
+    context.labelable(id, `${id}-trigger`, "focus");
     const props = rawProps as Omit<Parameters<typeof Select>[0], "options" | "id" | "onValueChange">;
     // As in HTML, an uncontrolled select shows defaultValue or its first enabled
     // option, keeps the user's choice, and submits it with its form under `name`.
@@ -325,7 +351,6 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
   if (child.type === "div") {
     const { style: divStyle, ...divProps } = child.props as Record<string, any>;
     const { overflow, overflowX: explicitX, overflowY = overflow, ...rest } = (divStyle ?? {}) as Record<string, any>;
-    const scrolls = (value: unknown) => value === "auto" || value === "scroll";
     const overflowX = explicitX ?? (scrolls(overflow) ? "visible" : overflow);
     if (scrolls(overflowX) || scrolls(overflowY)) {
       const shorthands: Record<string, unknown> = {};

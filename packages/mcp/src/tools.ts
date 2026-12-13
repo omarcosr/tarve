@@ -372,7 +372,7 @@ export function createTools(session: AppSession): Tool[] {
     },
     {
       name: "get_metrics",
-      description: "Performance: percentiles (ms) of the JS update phases (render, diff, shadow, send, update) and native frame phases (apply, layout, paint, present, frame, gpu), memory, fps and frame/layout/paint counters.",
+      description: "Performance: percentiles (ms) of the JS update phases (render, diff, shadow, send, update) and native frame phases (apply, layout, scene, paint, present, frame, gpu), memory, fps and frame/layout/paint counters.",
       inputSchema: { type: "object", properties: { reset: { type: "boolean", description: "Clear the samples after reading them" } }, additionalProperties: false },
       annotations: { title: "Metrics", ...readOnly },
       async run(args) {

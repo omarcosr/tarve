@@ -15,25 +15,161 @@ impl Player {
         unsafe { self.engine.GetCurrentTime() }
     }
 
+    /// Goes on where another player left the video (see `Resume`): what the app heard from
+    /// that one is not reported again.
+    pub(super) fn go_on(&mut self, resume: &Resume) -> windows::core::Result<()> {
+        self.loaded = resume.metadata;
+        self.can_play = resume.can_play;
+        self.quiet.can_play = resume.can_play;
+        self.ended = resume.ended;
+        self.waiting = resume.waiting;
+        self.playing = resume.playing;
+        if resume.metadata {
+            self.ids = resume.ids;
+        }
+        match self.ids {
+            TrackIds::Engine => self.pending_track = resume.track,
+            TrackIds::Reader => self.reader_track = resume.track,
+        }
+        self.announce_tracks = resume.announce;
+        self.resumed_picture = resume.picture;
+        // The engine shows no picture at its end: an ended video stands at its last one.
+        let target = match (resume.ended, resume.picture) {
+            (true, Some(picture)) => picture,
+            _ => resume.time,
+        };
+        let seek = target > 0.05 || resume.seeking;
+        if seek {
+            self.first_picture.sought(target);
+            if resume.seeking {
+                self.seek_started = Some((Instant::now(), target));
+            } else {
+                self.quiet.seeked = true;
+            }
+        }
+        if let Some(opening) = self.opening.as_mut() {
+            opening.seek = seek.then_some(target);
+            opening.play = resume.playing;
+            return Ok(());
+        }
+        unsafe {
+            if seek {
+                self.engine.SetCurrentTime(target)?;
+            }
+            if resume.playing {
+                self.engine.Play()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the app saw this video, for the player that goes on with it (see `Resume`).
+    pub(super) fn resume(&self) -> Resume {
+        let time = self.reported_time();
+        let (paused, end) = unsafe {
+            (
+                self.engine.IsPaused().as_bool(),
+                finite(self.engine.GetDuration()),
+            )
+        };
+        Resume {
+            time: end.map_or(time, |end| time.min(end)),
+            playing: !paused,
+            ended: self.ended,
+            seeking: self.seek_started.is_some(),
+            waiting: self.waiting,
+            track: match self.ids {
+                TrackIds::Reader => self.reader_track,
+                TrackIds::Engine => self.pending_track.or_else(|| {
+                    self.tracks
+                        .iter()
+                        .find(|track| track.enabled)
+                        .map(|track| track.index)
+                }),
+            },
+            ids: self.ids,
+            announce: self.announce_tracks,
+            picture: self.shown.or(self.resumed_picture),
+            metadata: self.loaded,
+            can_play: self.can_play,
+        }
+    }
+
     /// A seek. One still under way is dropped for this one (the engine seeks to the
     /// newest target, one `seeked` follows), and the download stops fetching for it.
     pub(super) fn seek(&mut self, time: f64) -> windows::core::Result<()> {
         let time = time.max(0.0);
         self.settle_until = Some(Instant::now() + SETTLE_FOR);
         self.seek_started = Some((Instant::now(), time));
+        self.first_picture.sought(time);
         if let Some(stream) = &self.stream {
             stream.seeking();
+        }
+        let (paused, end) = unsafe {
+            (
+                self.engine.IsPaused().as_bool(),
+                finite(self.engine.GetDuration()),
+            )
+        };
+        if !self.paused_seeks.ask(
+            time,
+            paused,
+            end,
+            self.shown,
+            self.first_picture.time(),
+            self.frame_rate,
+        ) {
+            return Ok(());
         }
         unsafe { self.engine.SetCurrentTime(time) }
     }
 
+    /// The engine finished seeking: whether the app hears `seeked` now (see `PausedSeeks`).
+    pub(super) fn seeked(&mut self, now: Instant) -> windows::core::Result<bool> {
+        let then = self.paused_seeks.seeked(now, self.engine_playing());
+        self.follow(then, now)
+    }
+
+    /// A paused seek's picture came, or it is asked for again: whether the app
+    /// hears `seeked` now.
+    pub(super) fn tick_paused_seek(&mut self, now: Instant) -> windows::core::Result<bool> {
+        if !self.paused_seeks.pending() {
+            return Ok(false);
+        }
+        let then = self.paused_seeks.tick(now, self.engine_playing());
+        self.follow(then, now)
+    }
+
+    /// Playing since `play()` was called: its `play` event can come half a second later,
+    /// once the audio device has started, and a redo's seek meanwhile would restart it.
+    fn engine_playing(&self) -> bool {
+        !unsafe { self.engine.IsPaused() }.as_bool()
+    }
+
+    fn follow(&mut self, then: Then, now: Instant) -> windows::core::Result<bool> {
+        if then.seeked {
+            self.seek_started = None;
+        }
+        self.redraw |= then.redraw;
+        if let Some(time) = then.seek {
+            // `currentTime` stays the target meanwhile.
+            self.settle_until = Some(now + SETTLE_FOR);
+            unsafe { self.engine.SetCurrentTime(time) }?;
+        }
+        Ok(then.seeked)
+    }
+
     /// `currentTime`: while seeking, the newest target (the engine tells the one it
-    /// is still finishing).
+    /// is still finishing); ended, the end (it may stand at its last picture, see `go_on`).
     fn reported_time(&self) -> f64 {
-        self.seek_started.map_or_else(
-            || unsafe { self.engine.GetCurrentTime() },
-            |(_, target)| target,
-        )
+        if let Some((_, target)) = self.seek_started {
+            return target;
+        }
+        let end = self
+            .ended
+            .then(|| finite(unsafe { self.engine.GetDuration() }))
+            .flatten();
+        end.unwrap_or_else(|| unsafe { self.engine.GetCurrentTime() })
     }
 
     pub(super) fn event(&self, id: &str, name: &str) -> Value {
@@ -144,6 +280,7 @@ impl Player {
                 .map_err(win)?;
             if let Some(time) = opening.seek {
                 self.settle_until = Some(Instant::now() + SETTLE_FOR);
+                self.first_picture.sought(time.max(0.0));
                 self.engine.SetCurrentTime(time.max(0.0)).map_err(win)?;
             }
             if opening.play {
@@ -196,6 +333,19 @@ impl Player {
                 &mut pts,
             )
         };
+        if hr == S_OK {
+            let time = pts as f64 / 1e7;
+            if self.first_picture.time().is_none() && self.shown != Some(time) {
+                self.first_picture.picture(time, self.engine_playing());
+            }
+            let taken = self.paused_seeks.picture(time);
+            // The engine's newest picture: on screen now, or once copied when back on
+            // screen; a refused one never is.
+            self.shown = taken.then_some(time);
+            if !taken {
+                return Ok(None);
+            }
+        }
         if (hr != S_OK && !again) || !copy {
             return Ok(None);
         }
@@ -331,12 +481,20 @@ pub(super) fn create_surface(
         (false, _) => None,
         // One texture, two views: luma (R8) and the half-size chroma plane (R8G8).
         (true, true) => Some(VideoView::Nv12 {
-            luma: plane_view(&gpu.device, &texture, DXGI_FORMAT_R8_UNORM)?,
+            luma: crate::d3d11::TextureView::new(plane_view(
+                &gpu.device,
+                &texture,
+                DXGI_FORMAT_R8_UNORM,
+            )?),
             chroma: plane_view(&gpu.device, &texture, DXGI_FORMAT_R8G8_UNORM)?,
             uv: [1.0, 1.0],
             source: None,
         }),
-        (true, false) => Some(VideoView::Rgba(plane_view(&gpu.device, &texture, format)?)),
+        (true, false) => Some(VideoView::Rgba(crate::d3d11::TextureView::new(plane_view(
+            &gpu.device,
+            &texture,
+            format,
+        )?))),
     };
     Ok(Surface {
         texture,

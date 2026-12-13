@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import { environmentKey, initialViewport, setEnvironment, trackViewport } from "./viewport";
 import { applyMediaEvent, quietMediaEvent, type MediaController } from "./media-element";
 import { BunFfiBridge, type NativeBridge } from "./bridge";
-import { NativeBytes } from "./bridge/bytes";
-import { boundControlValue, boundText, compileTree, resolveBoundStyle, type CompiledTree, type NodeBinding, invalidateMemos } from "./reconciler";
+import { NativeBytes, eventBytes } from "./bridge/bytes";
+import { boundControlValue, boundLabel, boundText, compileTree, resolveBoundStyle, type CompiledTree, type NodeBinding, invalidateMemos } from "./reconciler";
+import { layoutInline, layoutPlain, type BoundInline } from "./inline-text";
 import type { Signal } from "./signal";
 import { NodeSetsCommand } from "./app/node-sets";
 import { collectInBackground, noteFlushedValues, noteUpdate } from "./app/gc-pacer";
@@ -15,6 +16,8 @@ import { createElementDispatcher } from "./app/element-events";
 import { textBindingBatch } from "./reconciler/bindings";
 import { createMediaSync, mediaController } from "./app/media";
 import { surfaceController, trackSurfaceHandles, type SurfaceController } from "./surface";
+import { CanvasRenderingContext2D, canvasFiles, canvasListSize, type CanvasController } from "./canvas";
+import { flatNode, sameCanvas } from "./reconciler/diff";
 import { createNativeRequests } from "./app/requests";
 import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, shadowNode, windowOptionCommands, type ShadowTree } from "./app/shadow";
 import { createTrayController, type TrayHandle, type TrayOptions } from "./app/tray";
@@ -211,8 +214,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let backOrder = 0;
   /** The topmost open overlay's close (Modal, Sheet, Popover, CommandPalette set onEscape). */
   function topEscape(tree: CompiledTree): [string, () => void] | undefined {
-    const item = [...tree.handlers.entries()].reverse().find(([id, handlers]) => handlers.onEscape && !focusEscape(tree, id));
-    return item ? [item[0], item[1].onEscape!] : undefined;
+    let item: [string, () => void] | undefined;
+    tree.handlers.forEach((handlers, id) => {
+      if (handlers.onEscape && !focusEscape(tree, id)) item = [id, handlers.onEscape];
+    });
+    return item;
   }
   /** Runs onBack listeners until one returns true. */
   function runBackHandlers(fromEscape = false): boolean {
@@ -448,55 +454,86 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   };
   /** Signals the committed tree binds, with the node (or nodes) each one sets. `queued`: the
    * signal changed since the last flush (in `changedSignals` once). `listener`: what the signal
-   * calls, bound to this entry. */
-  type BoundEntry = { targets: BoundTarget[]; queued: boolean; listener: () => void };
+   * calls, bound to this entry. `synced`: the last `syncBindings` that found the signal bound;
+   * `matched`: how many of `targets` its bindings repeated so far, or -1 once `targets` is
+   * the new list it builds. */
+  type BoundEntry = { targets: BoundTarget[]; queued: boolean; listener: () => void; synced: number; matched: number };
   const boundSignals = new Map<Signal<unknown>, BoundEntry>();
   let changedSignals: BoundEntry[] = [];
   const noTargets: BoundTarget[] = [];
   const scratchStyle = new Map<string, unknown>();
   let signalFlushQueued = false;
   let signalFlushEpoch = 0;
+  let bindingSyncs = 0;
+  /**
+   * Points each signal at the nodes the tree binds it to, in the tree's order. A signal whose
+   * bindings are the ones it had (a reused subtree's) keeps its targets.
+   */
   function syncBindings(tree: CompiledTree): void {
-    const next = new Map<Signal<unknown>, BoundTarget[]>();
+    const sync = ++bindingSyncs;
+    let added: [Signal<unknown>, BoundEntry][] | undefined;
     if (tree.bindings) {
       for (const [id, list] of tree.bindings) {
         for (const binding of list) {
-          const target = { id, binding };
-          const existing = next.get(binding.signal);
-          if (existing) existing.push(target);
-          else next.set(binding.signal, [target]);
+          const signal = binding.signal;
+          let entry = boundSignals.get(signal);
+          if (!entry) {
+            const created: BoundEntry = {
+              targets: noTargets,
+              queued: false,
+              listener: () => {
+                if (created.queued) return;
+                created.queued = true;
+                changedSignals[changedSignals.length] = created;
+                if (signalFlushQueued) return;
+                signalFlushQueued = true;
+                queueMicrotask(flushSignals);
+              },
+              synced: 0,
+              matched: 0,
+            };
+            entry = created;
+            boundSignals.set(signal, entry);
+            (added ??= []).push([signal, entry]);
+          }
+          if (entry.synced !== sync) {
+            entry.synced = sync;
+            entry.matched = 0;
+          }
+          const matched = entry.matched;
+          if (matched < 0) {
+            entry.targets.push({ id, binding });
+            continue;
+          }
+          const kept = entry.targets[matched];
+          if (kept !== undefined && kept.id === id && kept.binding === binding) {
+            // A lookup an earlier flush cached holds that tree's node map: it must not outlive it.
+            if (kept.nodes !== undefined) {
+              kept.nodes = undefined;
+              kept.node = undefined;
+            }
+            entry.matched = matched + 1;
+            continue;
+          }
+          const targets = entry.targets.slice(0, matched);
+          targets.push({ id, binding });
+          entry.targets = targets;
+          entry.matched = -1;
         }
       }
     }
     for (const [signal, entry] of boundSignals) {
-      if (!next.has(signal)) {
+      if (entry.synced !== sync) {
         signal.unsubscribe(entry.listener);
         boundSignals.delete(signal);
         // A change queued before this render may still be in `changedSignals`: it must not set
         // the nodes the signal no longer binds.
         entry.targets = noTargets;
+      } else if (entry.matched >= 0 && entry.matched !== entry.targets.length) {
+        entry.targets = entry.targets.slice(0, entry.matched);
       }
     }
-    for (const [signal, targets] of next) {
-      const entry = boundSignals.get(signal);
-      if (entry) entry.targets = targets;
-      else {
-        const created: BoundEntry = {
-          targets,
-          queued: false,
-          listener: () => {
-            if (created.queued) return;
-            created.queued = true;
-            changedSignals[changedSignals.length] = created;
-            if (signalFlushQueued) return;
-            signalFlushQueued = true;
-            queueMicrotask(flushSignals);
-          },
-        };
-        signal.subscribe(created.listener);
-        boundSignals.set(signal, created);
-      }
-    }
+    if (added) for (const [signal, entry] of added) signal.subscribe(entry.listener);
   }
   /**
    * Sends what changed signals show: only the bound fields of their nodes (`setNodes`), with
@@ -523,7 +560,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     const command = new NodeSetsCommand();
     const setIds = command.ids, setKeys = command.keys, setValues = command.values;
     /** Nodes whose control a signal set: sent as a patch (`setNodes` carries style and text). */
-    let patched: NativeNode[] | undefined;
+    let patched: Set<NativeNode> | undefined;
+    /** Inline texts laid out this flush: once each, however many of their signals changed. */
+    let laidOut: Set<BoundInline> | undefined;
     const nodes = committed.nodes, edits = observed?.edits, bindings = committed.bindings;
     for (const entry of changed) {
       const targets = entry.targets;
@@ -537,13 +576,35 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         const node = target.node;
         if (!node) continue;
         const ownShadow = edits?.get(id);
+        if (binding.control === "label") {
+          if (!node.control) continue;
+          const label = boundLabel(binding.label!);
+          if (node.control.label === label && (!ownShadow?.control || ownShadow.control.label === label)) continue;
+          node.control = { ...node.control, label };
+          if (ownShadow?.control) ownShadow.control = { ...ownShadow.control, label };
+          (patched ??= new Set()).add(node);
+          continue;
+        }
         if (binding.control) {
           if (!node.control) continue;
           const value = boundControlValue(binding.signal.value, node.control);
           if (node.control.value === value && (!ownShadow?.control || ownShadow.control.value === value)) continue;
           node.control = { ...node.control, value };
           if (ownShadow?.control) ownShadow.control = { ...ownShadow.control, value };
-          (patched ??= []).push(node);
+          (patched ??= new Set()).add(node);
+          continue;
+        }
+        if (binding.inline) {
+          // Its runs move with the signal's text, and `setNodes` carries no runs: a patch.
+          if ((laidOut ??= new Set()).has(binding.inline)) continue;
+          laidOut.add(binding.inline);
+          const { text, runs } = layoutInline(binding.inline);
+          for (const target of ownShadow ? [node, ownShadow] : [node]) {
+            target.text = text;
+            if (runs.length) target.runs = runs;
+            else delete target.runs;
+          }
+          (patched ??= new Set()).add(node);
           continue;
         }
         let text: string | undefined;
@@ -551,12 +612,21 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
           const textBatch = binding.textBatch ?? textBindingBatch(binding, bindings?.get(id));
           if (textBatch && textBatch.lastFlush === epoch) continue;
           text = boundText(binding.text);
+          if (binding.layout) text = layoutPlain(text, binding.layout.whiteSpace, binding.layout.transform);
           if (textBatch) textBatch.lastFlush = epoch;
           node.text = text;
           if (ownShadow) ownShadow.text = text;
         }
         if (!binding.style) {
-          if (text !== undefined) command.add(id, undefined, text);
+          if (text === undefined) continue;
+          let collapsed: Record<string, unknown> | undefined;
+          const display = binding.layout?.collapse ? (text === "" ? "none" : "flex") : undefined;
+          if (display !== undefined && node.style.display !== display) {
+            collapsed = { display };
+            (node.style as Record<string, unknown>).display = display;
+            if (ownShadow) (ownShadow.style as Record<string, unknown>).display = display;
+          }
+          command.add(id, collapsed, text);
           continue;
         }
         const value = binding.signal.value;
@@ -586,7 +656,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       }
     }
     if (patched) {
-      sendInternal({ type: "patch", nodes: patched }, { source: "bridge", event: "setNodes" });
+      // A property patch carries each node once and without its children (a labelled pressable has some).
+      sendInternal({ type: "patch", nodes: Array.from(patched, flatNode) }, { source: "bridge", event: "setNodes" });
       updatesSent++;
     }
     if (!command.length) return;
@@ -661,8 +732,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     for (const command of windowOptionCommands(committed.document.window, next.document.window)) {
       sendInternal(command, { source: "bridge", event: command.type });
     }
+    const rendered = observed;
     committed = next;
     observed = nextObserved;
+    if (canvasContexts.size) canvasesRendered(rendered, nextObserved, commands);
     syncBindings(next);
     syncMedia(requestedFocus);
     jsStats.update.push(performance.now() - updateStarted);
@@ -765,7 +838,71 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       try { callback(time); } catch (error) { reportError(error, { source: "listener", event: "frame" }); }
     }
     runningFrameCallbacks = undefined;
+    if (changedCanvases.size) commitCanvases();
     syncFrameCallbacks();
+  }
+
+  /** `app.canvas(id)` contexts by canvas id, and those that drew since they were last sent. */
+  const canvasContexts = new Map<string, CanvasRenderingContext2D>();
+  const changedCanvases = new Set<string>();
+  /** The frame asked for by drawing outside a frame: what was drawn goes after its callbacks. */
+  let canvasFrame = 0;
+  const canvasFrameDue = (): void => { canvasFrame = 0; };
+
+  /** Sends each changed canvas's calls once the frame's callbacks ran: one command per canvas per frame. */
+  function commitCanvases(): void {
+    for (const id of changedCanvases) commitCanvas(id);
+    changedCanvases.clear();
+  }
+
+  /** Sends the canvas `id`'s calls so far, if any. */
+  function commitCanvas(id: string): void {
+    changedCanvases.delete(id);
+    const context = canvasContexts.get(id);
+    if (observed?.nodes.get(id)?.kind !== "canvas") {
+      canvasContexts.delete(id);
+      return;
+    }
+    const canvas = context?.takeChange();
+    if (canvas && !ended) sendPublic({ type: "canvas", id, canvas });
+  }
+
+  /** `getImageData`: the canvas's calls so far go first, then native answers with its pixels. */
+  function readCanvas(id: string, x: number, y: number, width: number, height: number): Uint8Array {
+    if (ended || closing || !bridge.requestSync) throw new Error("getImageData needs a running app whose bridge answers synchronously");
+    if (queued) renderQueued();
+    commitCanvas(id);
+    const event = perf.sync(() => bridge.requestSync!({ type: "canvasRead", requestId: crypto.randomUUID(), id, x, y, width, height }, started ? 1000 : 5000));
+    if (event?.type !== "canvasPixels") throw new Error(`getImageData: canvas "${id}" did not answer`);
+    if (event.error !== undefined || event.rgba === undefined) throw new Error(`getImageData: ${event.error ?? "no pixels"}`);
+    return eventBytes(event.rgba);
+  }
+  const canvasHost = { commit: commitCanvas, read: readCanvas };
+
+  function canvasChanged(id: string): void {
+    changedCanvases.add(id);
+    // Drawn in a frame callback: sent once the frame's callbacks ran; else after the next frame's.
+    if (!runningFrameCallbacks && !canvasFrame && !ended) canvasFrame = app.requestAnimationFrame(canvasFrameDue);
+  }
+
+  /**
+   * A render sent native a `<canvas>`'s own list (an `onDraw` drawing, or the whole tree): its
+   * context's next drawing goes even if it is the one sent last. An unmounted canvas's context is
+   * dropped: mounted again, the canvas gets a new one.
+   */
+  function canvasesRendered(previous: ShadowTree, next: ShadowTree, commands: readonly NativeCommand[]): void {
+    const whole = commands.some(command => command.type === "update");
+    for (const [id, context] of canvasContexts) {
+      const old = previous.nodes.get(id), node = next.nodes.get(id);
+      if (node?.kind !== "canvas") {
+        canvasContexts.delete(id);
+        continue;
+      }
+      if (whole || (old?.canvas !== node.canvas && !sameCanvas(old?.canvas, node.canvas))) context.forgetTaken();
+      // A new width or height: the context the app holds draws at the new size, from empty.
+      const size = canvasListSize(node.canvas);
+      if (size && (size.width !== context.width || size.height !== context.height)) context.resize(size.width, size.height);
+    }
   }
 
   function dispatchNativeEvent(event: NativeEvent): void {
@@ -1004,7 +1141,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       reportError(error, { source: "native", event: `dispatch:${event.type}` });
       restoreCommitted();
     }
-    for (const listener of [...listeners]) {
+    if (listeners.size) for (const listener of [...listeners]) {
       try {
         listener(event);
       } catch (error) {
@@ -1259,6 +1396,30 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     surface(id: string): SurfaceController {
       return surfaceController(id, command => { if (!ended) sendPublic(command); }, surfaceId => surfaceHandles.get(surfaceId));
+    },
+    canvas(id: string): CanvasController {
+      const controller: CanvasController = {
+        id,
+        getContext(type, settings) {
+          if (type !== "2d") throw new TypeError(`canvas getContext: only "2d" is supported, not ${JSON.stringify(type)}`);
+          const node = observed?.nodes.get(id);
+          const size = node?.kind === "canvas" ? canvasListSize(node.canvas) : undefined;
+          if (!size) throw new Error(`app.canvas: no <canvas> with id "${id}" is mounted`);
+          let context = canvasContexts.get(id);
+          if (!context) {
+            const created = new CanvasRenderingContext2D(size.width, size.height, settings);
+            created.onChange = () => canvasChanged(id);
+            created.attach(id, canvasHost);
+            canvasContexts.set(id, created);
+            context = created;
+          } else if (context.width !== size.width || context.height !== size.height) {
+            context.resize(size.width, size.height);
+          }
+          return context;
+        },
+        ...canvasFiles(() => controller.getContext("2d")),
+      };
+      return controller;
     },
     registerHotkey(shortcut: string, handler: HotkeyHandler): () => void {
       const canonical = normalizeHotkey(shortcut);

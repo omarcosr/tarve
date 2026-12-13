@@ -545,6 +545,7 @@ impl Tree {
                 self.remote_images
                     .insert(url.clone(), RemoteImageState::Failed);
                 self.image_failed(&url, &message);
+                self.draw_waiting_canvases();
                 return;
             }
         };
@@ -574,6 +575,7 @@ impl Tree {
             self.remote_images
                 .insert(url.clone(), RemoteImageState::Failed);
             self.image_failed(&url, &message);
+            self.draw_waiting_canvases();
             return;
         }
         match encoded {

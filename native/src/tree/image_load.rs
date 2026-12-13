@@ -1,6 +1,8 @@
 //! Images loaded whole while the update is applied (raw pixels, SVGs, shell icons), and the
 //! renderer of SVG sources.
-use super::image_decode::{decode_raster_image, encoded_bytes, looks_like_svg, rgba_image_data};
+use super::image_decode::{
+    decode_raster_oriented, encoded_bytes, looks_like_svg, rgba_image_data,
+};
 use super::*;
 
 pub(super) fn load_image_data(node: &Node) -> Result<ImageData, String> {
@@ -13,7 +15,7 @@ pub(super) fn load_image_data(node: &Node) -> Result<ImageData, String> {
                 if media_type.eq_ignore_ascii_case("image/svg+xml") || looks_like_svg(&bytes) {
                     load_svg_data(&bytes, None)
                 } else {
-                    decode_raster_image(&bytes)
+                    decode_raster_oriented(&bytes)
                 }
             }
             ImageSource::Rgba {
@@ -55,7 +57,7 @@ pub(super) fn load_image_path(path: &str) -> Result<ImageData, String> {
         return rgba_image_data(width, height, rgba, true);
     }
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    decode_raster_image(&bytes)
+    decode_raster_oriented(&bytes)
 }
 
 fn load_svg_image(path: &str) -> Result<ImageData, String> {

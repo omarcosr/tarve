@@ -46,6 +46,8 @@ export function roleOf(node: SceneNode): Role | undefined {
 
 /** The text a node shows itself (not its children's). */
 export function ownText(node: SceneNode): string {
+  // A U+FFFC of a text is where a child (a control in its lines) lies: no text of its own.
+  if (node.kind === "text") return (node.text ?? node.source ?? "").replaceAll("\uFFFC", "");
   if (TEXT_KINDS.has(node.kind)) return node.text ?? node.source ?? "";
   return "";
 }
@@ -87,7 +89,8 @@ export class TestElement {
     const node = this.node;
     if (node.control?.label) return normalize(node.control.label);
     if (node.labelledBy?.length) {
-      return normalize(node.labelledBy.map((id) => (this.host.node(id) ? this.host.element(id).textContent : "")).join(" "));
+      // A label's own name if it has one (a `<label>` inside a paragraph holds no text of its own), else its text.
+      return normalize(node.labelledBy.map((id) => (this.host.node(id) ? this.host.node(id)!.control?.label || this.host.element(id).textContent : "")).join(" "));
     }
     const role = this.role;
     if (role && FORM_ROLES.has(role)) {

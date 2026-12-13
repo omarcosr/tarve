@@ -133,8 +133,9 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   disabled?: IntrinsicStateStyle;
 };
 export type DivStyle = IntrinsicStyle;
-export interface DivProps extends Omit<BaseProps, "style">, DropTargetProps, FileDropTargetProps {
+export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps {
   style?: IntrinsicStyle;
+  children?: BindableChild;
   gap?: number;
   padding?: Style["padding"];
   flex?: number | string;
@@ -167,10 +168,14 @@ export interface SpanProps extends Omit<BaseProps, "style"> {
   /** Inside a paragraph the span becomes a click target. */
   onClick?: () => void;
 }
-export type ParagraphProps = SpanProps;
-export type HeadingProps = SpanProps;
-export interface IntrinsicLabelProps extends Omit<BaseProps, "style"> {
+/** `<span>`, `<p>`, `<pre>`, headings and phrasing elements (`<strong>`, `<code>`…): text whose pieces may be signals, as a `<Text>`'s may. */
+export interface TextElementProps extends Omit<SpanProps, "children"> { children?: BindableChild }
+export type ParagraphProps = TextElementProps;
+export type HeadingProps = TextElementProps;
+export interface IntrinsicLabelProps extends Omit<BaseProps, "style" | "children"> {
   style?: IntrinsicStyle;
+  /** The label's text; a signal in it is text bound to it, and so is the label's accessible name. */
+  children?: BindableChild;
   htmlFor?: string;
   required?: boolean;
   disabled?: boolean;
@@ -242,8 +247,9 @@ export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "child
   /** Keeps the end in view as the value grows while scrolled to the end. */
   followTail?: boolean;
 }
-export interface IntrinsicButtonProps extends Omit<BaseProps, "style"> {
+export interface IntrinsicButtonProps extends Omit<BaseProps, "style" | "children"> {
   style?: IntrinsicStyle;
+  children?: BindableChild;
   variant?: "default" | "secondary" | "outline" | "ghost" | "destructive";
   size?: "sm" | "default" | "lg";
   disabled?: boolean;
@@ -253,8 +259,9 @@ export interface IntrinsicButtonProps extends Omit<BaseProps, "style"> {
   onClick?: () => void;
   onHover?: (hovered: boolean) => void;
 }
-export interface IntrinsicAnchorProps extends Omit<BaseProps, "style"> {
+export interface IntrinsicAnchorProps extends Omit<BaseProps, "style" | "children"> {
   style?: IntrinsicStyle;
+  children?: BindableChild;
   href: string;
   ariaLabel?: string;
   disabled?: boolean;
@@ -361,16 +368,18 @@ export const jsxs = jsx;
 export const jsxDEV = jsx;
 export function Fragment(props: { children?: Child }): VNode { return jsx("fragment", props); }
 export interface IntrinsicBlockProps extends Omit<BaseProps, "style"> { style?: IntrinsicStyle }
-export interface IntrinsicFormProps extends IntrinsicBlockProps {
+/** A block whose content may hold signals: text bound to them, updated without a render. */
+export interface IntrinsicFlowProps extends Omit<IntrinsicBlockProps, "children"> { children?: BindableChild }
+export interface IntrinsicFormProps extends IntrinsicFlowProps {
   /** Enter in a field or a submit button: named values, after `required` fields are filled. */
   onSubmit?: (values: Record<string, string | boolean | string[]>) => void;
   /** A required field was empty; receives its name. */
   onInvalid?: (name: string) => void;
   ariaLabel?: string;
 }
-export interface IntrinsicListProps extends IntrinsicBlockProps { start?: number }
-export interface IntrinsicDetailsProps extends IntrinsicBlockProps { open?: boolean; onToggle?: (open: boolean) => void }
-export interface IntrinsicCellProps extends IntrinsicBlockProps { colSpan?: number; rowSpan?: number }
+export interface IntrinsicListProps extends IntrinsicFlowProps { start?: number }
+export interface IntrinsicDetailsProps extends IntrinsicFlowProps { open?: boolean; onToggle?: (open: boolean) => void }
+export interface IntrinsicCellProps extends IntrinsicFlowProps { colSpan?: number; rowSpan?: number }
 export interface IntrinsicCanvasProps extends IntrinsicBlockProps {
   /** CSS pixels; HTML's default canvas is 300×150. */
   width?: number;
@@ -387,51 +396,59 @@ export namespace JSX {
   export interface IntrinsicElements {
     div: DivProps;
     form: IntrinsicFormProps;
-    pre: SpanProps;
-    blockquote: IntrinsicBlockProps;
+    pre: TextElementProps;
+    blockquote: IntrinsicFlowProps;
     meter: IntrinsicMeterProps;
     canvas: IntrinsicCanvasProps;
     audio: import("./media-element").MediaElementProps;
     video: import("./media-element").VideoElementProps;
     surface: import("./surface").SurfaceProps;
-    abbr: SpanProps & { title?: string };
-    fieldset: IntrinsicBlockProps;
-    legend: IntrinsicBlockProps;
+    scene: import("./scene").SceneProps;
+    group: import("./scene").GroupProps;
+    camera: import("./scene").CameraProps;
+    light: import("./scene").LightProps;
+    mesh: import("./scene").MeshProps;
+    model: import("./scene").ModelProps;
+    instances: import("./scene").InstancesProps;
+    abbr: TextElementProps & { title?: string };
+    fieldset: IntrinsicFlowProps;
+    legend: IntrinsicFlowProps;
     ul: IntrinsicListProps;
     ol: IntrinsicListProps;
-    li: IntrinsicBlockProps;
-    dl: IntrinsicBlockProps;
-    dt: IntrinsicBlockProps;
-    dd: IntrinsicBlockProps;
-    table: IntrinsicBlockProps;
-    caption: IntrinsicBlockProps;
-    thead: IntrinsicBlockProps;
-    tbody: IntrinsicBlockProps;
-    tfoot: IntrinsicBlockProps;
-    tr: IntrinsicBlockProps;
+    li: IntrinsicFlowProps;
+    dl: IntrinsicFlowProps;
+    dt: IntrinsicFlowProps;
+    dd: IntrinsicFlowProps;
+    /** Text directly in a table, row group or row renders before the table, as the HTML parser moves it there. */
+    table: IntrinsicFlowProps;
+    caption: IntrinsicFlowProps;
+    thead: IntrinsicFlowProps;
+    tbody: IntrinsicFlowProps;
+    tfoot: IntrinsicFlowProps;
+    tr: IntrinsicFlowProps;
     th: IntrinsicCellProps;
     td: IntrinsicCellProps;
     details: IntrinsicDetailsProps;
-    summary: IntrinsicBlockProps;
-    span: SpanProps;
-    strong: SpanProps;
-    b: SpanProps;
-    em: SpanProps;
-    i: SpanProps;
-    u: SpanProps;
-    s: SpanProps;
-    del: SpanProps;
-    ins: SpanProps;
-    code: SpanProps;
-    kbd: SpanProps;
-    samp: SpanProps;
-    var: SpanProps;
-    cite: SpanProps;
-    dfn: SpanProps;
-    mark: SpanProps;
-    small: SpanProps;
-    sub: SpanProps;
-    sup: SpanProps;
+    summary: IntrinsicFlowProps;
+    span: TextElementProps;
+    strong: TextElementProps;
+    b: TextElementProps;
+    em: TextElementProps;
+    i: TextElementProps;
+    u: TextElementProps;
+    s: TextElementProps;
+    del: TextElementProps;
+    ins: TextElementProps;
+    code: TextElementProps;
+    kbd: TextElementProps;
+    samp: TextElementProps;
+    var: TextElementProps;
+    cite: TextElementProps;
+    dfn: TextElementProps;
+    mark: TextElementProps;
+    small: TextElementProps;
+    sub: TextElementProps;
+    sup: TextElementProps;
     br: Omit<SpanProps, "children">;
     p: ParagraphProps;
     h1: HeadingProps;

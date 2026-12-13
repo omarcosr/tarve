@@ -1,7 +1,22 @@
 import { beforeEach, expect, test } from "bun:test";
+import { createApp } from "./app";
+import type { NativeBridge } from "./bridge";
 import { compileTree } from "./reconciler";
 import { Window } from "./components";
 import { resetHtmlState } from "./html-elements";
+import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
+import { signal } from "./signal";
+
+class FakeBridge implements NativeBridge {
+  commands: NativeCommand[] = [];
+  document?: SceneDocument;
+  start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
+    this.document = document;
+    onEvent({ type: "ready" });
+  }
+  send(command: NativeCommand): void { this.commands.push(command); }
+  join(): void {}
+}
 
 beforeEach(resetHtmlState);
 const kinds = (tree: ReturnType<typeof compileTree>, id: string) => tree.nodes.get(id)!;
@@ -151,6 +166,33 @@ test("tables lay out as a grid of auto columns with bold headers", () => {
   expect(() => compileTree(<Window><tr /></Window>)).toThrow("must be inside a <table>");
 });
 
+test("a header cell holding a signal is bold and centred like one holding text", () => {
+  const tree = compileTree(<Window><table id="t"><tr><th>{signal("Name")}</th><td>{signal("Ana")}</td></tr></table></Window>);
+  const cells = [...tree.nodes.values()].filter(node => node.kind === "text");
+  expect(cells.map(node => [node.text, node.style.fontWeight, node.style.textAlign])).toEqual([["Name", 700, "center"], ["Ana", 400, "start"]]);
+});
+
+test("a table without an id compiles in any position, keeping its node ids across renders", () => {
+  const table = (text: string) => <table><caption>c</caption><tr><td>{text}</td></tr></table>;
+  const views = [
+    (text: string) => <Window>{table(text)}</Window>,
+    (text: string) => <Window>{table(text)}{table(text)}<p>after</p></Window>,
+    (text: string) => <Window><div><div>{table(text)}</div>{table(text)}<table id="t"><tr><td>{text}</td></tr></table></div></Window>,
+    (text: string) => <Window>{["a", "b"].map(key => <div key={key}>{table(text)}</div>)}</Window>,
+  ];
+  for (const view of views) {
+    const ids = (tree: ReturnType<typeof compileTree>) => [...tree.nodes.keys()];
+    const before = compileTree(view("x"));
+    const grids = [...before.nodes.values()].filter(node => node.control?.role === "grid");
+    expect(grids.length).toBeGreaterThan(0);
+    const scope = {};
+    compileTree(view("x"), false, "auto", [], scope);
+    const after = compileTree(view("y"), false, "auto", [], scope);
+    expect(ids(after)).toEqual(ids(before));
+    expect([...after.nodes.values()].filter(node => node.kind === "text" && node.text === "y").length).toBe(grids.length);
+  }
+});
+
 test("colSpan and rowSpan place cells; pre, blockquote, meter and abbr follow user-agent styles", () => {
   const tree = compileTree(<Window>
     <table id="t"><tr><td id="wide" colSpan={2}>a</td></tr><tr><td id="tall" rowSpan={2}>b</td><td>c</td></tr><tr><td>d</td></tr></table>
@@ -202,4 +244,40 @@ test("details toggles its content and fieldset groups with a legend label", () =
   tree = compileTree(view());
   expect(tree.nodes.has("hidden")).toBe(true);
   expect([...tree.nodes.values()].some(node => node.control?.role === "group" && node.control.label === "Account")).toBe(true);
+});
+
+test("a legend, caption or summary holding a signal names its control and renames it without a render", async () => {
+  const bridge = new FakeBridge();
+  const step = signal(1);
+  let renders = 0;
+  const app = createApp(() => {
+    renders++;
+    return <Window>
+      <fieldset><legend>Step {step}</legend><p>x</p></fieldset>
+      <table id="t"><caption>{step}</caption><tr><td>x</td></tr></table>
+      <details id="d"><summary>Step {step}</summary></details>
+    </Window>;
+  }, { bridge });
+  try {
+    await app.ready;
+    const named = (root: NativeNode): [string, string | undefined][] => {
+      const out: [string, string | undefined][] = [];
+      const visit = (node: NativeNode): void => {
+        if (node.control?.role === "group" || node.control?.role === "grid" || node.control?.role === "button") out.push([node.control.role, node.control.label]);
+        node.children.forEach(visit);
+      };
+      visit(root);
+      return out;
+    };
+    // Neither the "Table"/"Details" fallbacks nor the text before the signal: the whole text, now.
+    expect(named(bridge.document!.root)).toEqual([["group", "Step 1"], ["grid", "1"], ["button", "Step 1"]]);
+    bridge.commands.length = 0;
+    step.value = 2;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(renders).toBe(1);
+    const patches = bridge.commands.filter(command => command.type === "patch");
+    expect(patches.flatMap(command => command.nodes.map(node => [node.control?.role, node.control?.label]))).toEqual([["group", "Step 2"], ["grid", "2"], ["button", "Step 2"]]);
+  } finally {
+    app.close();
+  }
 });

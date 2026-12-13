@@ -50,11 +50,14 @@ pub(crate) struct FrameStats {
     pub apply: Samples,
     /// Layout and text measurement (`Tree::compute`).
     pub layout: Samples,
+    /// Bringing `<scene>`s up to date and rendering them (`Scenes::sync`); frames without one
+    /// have no sample.
+    pub scene: Samples,
     /// Recording the frame for the renderer (`Tree::paint`).
     pub paint: Samples,
     /// Rasterizing and presenting (GPU submit or CPU blit, including vsync waits).
     pub present: Samples,
-    /// Motion, layout and paint: the CPU cost of a frame before present.
+    /// Motion, layout, scenes and paint: the CPU cost of a frame before present.
     pub frame: Samples,
     /// GPU execution of a presented frame (D3D11 timestamp queries; empty elsewhere).
     pub gpu: Samples,
@@ -65,6 +68,7 @@ impl FrameStats {
         json!({
             "apply": self.apply.summary(),
             "layout": self.layout.summary(),
+            "scene": self.scene.summary(),
             "paint": self.paint.summary(),
             "present": self.present.summary(),
             "frame": self.frame.summary(),
@@ -155,6 +159,7 @@ impl MemoryStages {
         self.0.push((label, process_memory(), ms));
     }
 
+    /// The stages and a current reading without the video memory (`with_video_memory` adds it).
     pub(crate) fn summary(&self) -> Value {
         json!({
             "stages": self.0.iter().filter_map(|(label, memory, ms)| {
@@ -170,12 +175,42 @@ impl MemoryStages {
                 if let Some(live) = crate::alloc_trace::live() {
                     current["nativeLiveMb"] = json!((live as f64 / 1048576.0 * 10.0).round() / 10.0);
                 }
-                if let Some(gpu) = process_video_memory() {
-                    current["gpuMb"] = json!((gpu / 1048576.0 * 10.0).round() / 10.0);
-                }
                 current
             }),
         })
+    }
+}
+
+/// Hands `answer` a `MemoryStages::summary` with the video memory (`gpuMb`) in its current
+/// reading. The query (`process_video_memory`) blocks its caller for tens of milliseconds
+/// while the GPU is busy, so it runs on a thread of its own and the window's frames go on.
+pub(crate) fn with_video_memory<Q, A>(memory: Value, video_memory: Q, answer: A)
+where
+    Q: FnOnce() -> Option<f64> + Send + 'static,
+    A: FnOnce(Value) + Send + 'static,
+{
+    let (start, started) = std::sync::mpsc::channel::<(Value, Q, A)>();
+    let spawned = std::thread::Builder::new()
+        .name("tarve-stats".into())
+        .spawn(move || {
+            let Ok((mut memory, video_memory, answer)) = started.recv() else {
+                return;
+            };
+            if let Some(current) = memory
+                .get_mut("current")
+                .filter(|current| current.is_object())
+                && let Some(gpu) = video_memory()
+            {
+                current["gpuMb"] = json!((gpu / 1048576.0 * 10.0).round() / 10.0);
+            }
+            answer(memory);
+        });
+    match spawned {
+        Ok(_) => {
+            let _ = start.send((memory, video_memory, answer));
+        }
+        // No thread for the query: the answer goes now, without the reading.
+        Err(_) => answer(memory),
     }
 }
 
@@ -317,6 +352,43 @@ mod tests {
         }
         assert_eq!(samples.summary()["max"].as_f64(), Some(1.0));
         assert_eq!(samples.summary()["count"], CAPACITY);
+    }
+
+    #[test]
+    fn a_held_video_memory_query_does_not_hold_up_the_stats_request() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (release, held) = channel::<()>();
+        let (answered, answers) = channel();
+        let (returned, request_returned) = channel();
+        // The window's thread: its request must return while the query still waits.
+        std::thread::spawn(move || {
+            with_video_memory(
+                json!({"stages": [], "current": {"workingSetMb": 12.5}}),
+                move || {
+                    held.recv().ok()?;
+                    Some(64.0 * 1048576.0)
+                },
+                move |memory| {
+                    let _ = answered.send(memory);
+                },
+            );
+            let _ = returned.send(());
+        });
+        // Generous: only a request blocked by the held query runs into it.
+        let request_returned = request_returned.recv_timeout(Duration::from_secs(10));
+        let _ = release.send(());
+        assert!(
+            request_returned.is_ok(),
+            "the stats request waited for the video memory query"
+        );
+        let memory = answers
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the answer once the query returns");
+        assert_eq!(
+            memory["current"],
+            json!({"workingSetMb": 12.5, "gpuMb": 64.0})
+        );
     }
 
     #[test]

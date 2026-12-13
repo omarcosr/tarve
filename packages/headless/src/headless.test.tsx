@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, Row, Spinner, Text, View, Window, darkTheme, readPngRgba, type RgbaImage } from "@tarve/core";
+import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, type RgbaImage } from "@tarve/core";
 import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
@@ -155,6 +155,93 @@ describe("@tarve/headless", () => {
     }
   });
 
+  test("a canvas keeps what each frame drew on its bitmap, and getImageData reads it back", async () => {
+    const app = await createHeadlessApp(() => (
+      <Window width={40} height={20} style={{ background: "#ffffff" }}>
+        <canvas id="c" width={20} height={10} style={{ width: 40, height: 20 }} />
+      </Window>
+    ));
+    try {
+      const ctx = app.canvas("c").getContext("2d");
+      ctx.fillStyle = "#ff0000";
+      ctx.fillRect(0, 0, 10, 10);
+      // A later list adds to the bitmap: the red stays.
+      expect([...ctx.getImageData(5, 5, 1, 1).data]).toEqual([255, 0, 0, 255]);
+      ctx.fillStyle = "rgba(0, 0, 255, 0.5)";
+      ctx.fillRect(10, 0, 10, 10);
+      ctx.clearRect(0, 0, 2, 2);
+      const read = ctx.getImageData(0, 0, 20, 10).data;
+      const at = (x: number, y: number) => [...read.subarray((y * 20 + x) * 4, (y * 20 + x) * 4 + 4)];
+      expect(at(5, 5)).toEqual([255, 0, 0, 255]);
+      expect(at(1, 1)).toEqual([0, 0, 0, 0]);
+      expect(at(15, 5)[2]).toBeGreaterThanOrEqual(253);
+      expect(Math.abs(at(15, 5)[3]! - 128)).toBeLessThanOrEqual(1);
+      // The window shows the 20×10 bitmap over the 40×20 box.
+      await app.settle();
+      const image = app.pixels();
+      const shown = (x: number, y: number) => [...image.rgba.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)];
+      expect(shown(10, 10)).toEqual([255, 0, 0]);
+      expect(shown(30, 10)[0]).toBeLessThan(140);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("an OffscreenCanvas draws on this runtime, and a canvas draws its pixels as they were when drawImage took them", async () => {
+    const app = await createHeadlessApp(() => (
+      <Window width={20} height={10} style={{ background: "#ffffff" }}>
+        <canvas id="c" width={20} height={10} />
+      </Window>
+    ));
+    try {
+      const sprite = new OffscreenCanvas(10, 10);
+      const s = sprite.getContext("2d");
+      s.fillStyle = "#00ff00";
+      s.fillRect(0, 0, 10, 10);
+      const ctx = app.canvas("c").getContext("2d");
+      ctx.drawImage(sprite, 10, 0);
+      s.fillStyle = "#ff0000";
+      s.fillRect(0, 0, 10, 10);
+      expect([...s.getImageData(5, 5, 1, 1).data]).toEqual([255, 0, 0, 255]);
+      expect([...ctx.getImageData(15, 5, 1, 1).data]).toEqual([0, 255, 0, 255]);
+      expect([...ctx.getImageData(5, 5, 1, 1).data]).toEqual([0, 0, 0, 0]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("toDataURL, convertToBlob and createImageBitmap encode, decode and scale pixels on this runtime", async () => {
+    const app = await createHeadlessApp(() => (
+      <Window width={20} height={10} style={{ background: "#ffffff" }}>
+        <canvas id="c" width={4} height={2} />
+      </Window>
+    ));
+    const directory = mkdtempSync(join(tmpdir(), "tarve-headless-files-"));
+    try {
+      const canvas = app.canvas("c"), ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ff0000";
+      ctx.fillRect(0, 0, 2, 2);
+      ctx.fillStyle = "rgba(0, 0, 255, 0.5)";
+      ctx.fillRect(2, 0, 1, 2);
+      const url = canvas.toDataURL();
+      expect(url.slice(0, 22)).toBe("data:image/png;base64,");
+      writeFileSync(join(directory, "c.png"), Buffer.from(url.slice(22), "base64"));
+      const png = await readPngRgba(join(directory, "c.png"));
+      expect([png.width, png.height, [...png.rgba]]).toEqual([4, 2, [...ctx.getImageData(0, 0, 4, 2).data]]);
+      const sprite = new OffscreenCanvas(2, 1);
+      sprite.getContext("2d").fillRect(0, 0, 1, 1);
+      const webp = await sprite.convertToBlob({ type: "image/webp" });
+      expect(webp.type).toBe("image/webp");
+      const bitmap = await createImageBitmap(webp, { resizeWidth: 4, resizeHeight: 1, resizeQuality: "pixelated" });
+      const check = new OffscreenCanvas(4, 1), c = check.getContext("2d");
+      c.drawImage(bitmap, 0, 0);
+      expect([...c.getImageData(0, 0, 4, 1).data]).toEqual([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+    } finally {
+      app.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("spin rotates on the motion clock", async () => {
     const app = await createHeadlessApp(() => (
       <Window width={80} height={80}>
@@ -168,6 +255,548 @@ describe("@tarve/headless", () => {
       expect(Buffer.from(app.png()).equals(Buffer.from(before))).toBe(true);
       await app.advanceMotion(200);
       expect(Buffer.from(app.png()).equals(Buffer.from(before))).toBe(false);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a realtime app's fps falls to zero once it has been idle for a second", async () => {
+    const app = await createHeadlessApp(
+      () => (
+        <Window width={80} height={40}>
+          <Text>idle</Text>
+        </Window>
+      ),
+      { clock: "realtime" },
+    );
+    try {
+      await app.settle();
+      await Bun.sleep(1100);
+      expect((await app.inspect()).fps).toBe(0);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a signal in a composed button's or a legend's label renames it in the native tree", async () => {
+    const errors: string[] = [];
+    const count = signal(1);
+    const app = await createHeadlessApp(
+      () => (
+        <Window width={200} height={160}>
+          <Button id="clicks"><Text>Clicks</Text>{count}</Button>
+          <fieldset><legend>Step {count}</legend><p>x</p></fieldset>
+        </Window>
+      ),
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    try {
+      await app.settle();
+      count.value = 2;
+      await app.settle();
+      const labels = (await app.inspect()).nodes.flatMap((node) => (node.control?.label ? [node.control.label] : []));
+      expect(labels).toEqual(["Clicks 2", "Step 2"]);
+      expect(errors).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a signal inside phrasing elements renders and updates its text in the native tree", async () => {
+    const errors: string[] = [];
+    const count = signal(1);
+    let renders = 0;
+    const app = await createHeadlessApp(
+      () => {
+        renders++;
+        return (
+          <Window width={240} height={160}>
+            <p id="span">Total <span>{count}</span></p>
+            <p id="link"><a href="https://example.com">{count}</a> items</p>
+            <Text id="text">Total {count} <strong>now</strong></Text>
+          </Window>
+        );
+      },
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    const texts = async () => {
+      const nodes = (await app.inspect()).nodes;
+      return ["span", "link", "text"].map((id) => nodes.find((node) => node.id === id)?.text);
+    };
+    try {
+      await app.settle();
+      expect(await texts()).toEqual(["Total 1", "1 items", "Total 1 now"]);
+      // Longer, then shorter: the runs after the signal move with its text.
+      for (const [value, expected] of [[12345, ["Total 12345", "12345 items", "Total 12345 now"]], [7, ["Total 7", "7 items", "Total 7 now"]]] as const) {
+        count.value = value;
+        await app.settle();
+        expect(await texts()).toEqual([...expected]);
+      }
+      expect(renders).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a text of strings and signals collapses white space and transforms case on every update", async () => {
+    const name = signal("ada  lovelace");
+    const app = await createHeadlessApp(() => (
+      <Window width={240} height={120}>
+        <p id="upper" style={{ textTransform: "uppercase" }}>Hi {name}</p>
+        <p id="plain">Hi {name}</p>
+      </Window>
+    ));
+    const texts = async () => {
+      const nodes = (await app.inspect()).nodes;
+      return ["upper", "plain"].map((id) => nodes.find((node) => node.id === id)?.text);
+    };
+    try {
+      await app.settle();
+      expect(await texts()).toEqual(["HI ADA LOVELACE", "Hi ada lovelace"]);
+      name.value = "bob \n smith ";
+      await app.settle();
+      expect(await texts()).toEqual(["HI BOB SMITH", "Hi bob smith"]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a signal in bold text keeps following its paragraph's colour signal", async () => {
+    const tone = signal("#ff0000");
+    const count = signal("WWW");
+    const app = await createHeadlessApp(() => (
+      <Window width={240} height={80}>
+        <Text style={{ color: tone, fontSize: 32 }}>T <strong>{count}</strong></Text>
+      </Window>
+    ));
+    const shades = () => {
+      const { rgba: data } = app.pixels();
+      let red = 0, green = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i]! > 160 && data[i + 1]! < 90) red++;
+        else if (data[i + 1]! > 160 && data[i]! < 90) green++;
+      }
+      return { red, green };
+    };
+    try {
+      await app.settle();
+      expect(shades().red).toBeGreaterThan(0);
+      tone.value = "#00ff00";
+      await app.settle();
+      count.value = "MMM";
+      await app.settle();
+      const after = shades();
+      expect(after.green).toBeGreaterThan(0);
+      expect(after.red).toBe(0);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a signal beside phrasing elements in li, dt and dd shares their line", async () => {
+    const errors: string[] = [];
+    const count = signal(1);
+    const app = await createHeadlessApp(
+      () => (
+        <Window width={240} height={200}>
+          <ul><li>Count <strong>x</strong> {count}</li></ul>
+          <dl><dt>Term <em>e</em> {count}</dt><dd>Def <code>c</code> {count}</dd></dl>
+        </Window>
+      ),
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    const texts = async () => (await app.inspect()).nodes.filter((node) => node.kind === "text").map((node) => node.text);
+    try {
+      await app.settle();
+      expect(await texts()).toEqual(["•", "Count x 1", "Term e 1", "Def c 1"]);
+      count.value = 2;
+      await app.settle();
+      expect(await texts()).toEqual(["•", "Count x 2", "Term e 2", "Def c 2"]);
+      expect(errors).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("an empty signal caption or summary names its control Table or Details", async () => {
+    const errors: string[] = [];
+    const title = signal("");
+    const app = await createHeadlessApp(
+      () => (
+        <Window width={240} height={200}>
+          <table id="grid"><caption>{title}</caption><tbody><tr><td>a</td></tr></tbody></table>
+          <details id="more"><summary>{title}</summary><p>x</p></details>
+        </Window>
+      ),
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    const labels = async () => {
+      const nodes = (await app.inspect()).nodes;
+      return ["grid", "more-summary"].map((id) => nodes.find((node) => node.id === id)?.control?.label);
+    };
+    try {
+      await app.settle();
+      expect(await labels()).toEqual(["Table", "Details"]);
+      title.value = "Intro";
+      await app.settle();
+      expect(await labels()).toEqual(["Intro", "Intro"]);
+      title.value = "";
+      await app.settle();
+      expect(await labels()).toEqual(["Table", "Details"]);
+      expect(errors).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a label of text and a signal shows and is named by the signal's value in the native tree", async () => {
+    const errors: string[] = [];
+    const count = signal(1);
+    let renders = 0;
+    const app = await createHeadlessApp(
+      () => {
+        renders++;
+        return (
+          <Window width={240} height={120}>
+            <label id="name-label" htmlFor="name">Name {count}</label>
+            <input id="name" />
+          </Window>
+        );
+      },
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    const read = async () => {
+      const nodes = (await app.inspect()).nodes;
+      return [nodes.find((node) => node.id === "name-label")?.control?.label, nodes.filter((node) => node.kind === "text").map((node) => node.text)];
+    };
+    try {
+      await app.settle();
+      expect(await read()).toEqual(["Name 1", ["Name 1"]]);
+      count.value = 22;
+      await app.settle();
+      expect(await read()).toEqual(["Name 22", ["Name 22"]]);
+      expect(renders).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("text and a signal directly in a table, row group or row render as one text before the table", async () => {
+    const errors: string[] = [];
+    const count = signal(1);
+    const app = await createHeadlessApp(
+      () => (
+        <Window width={240} height={160}>
+          <table id="grid">Total: <tbody>{count}<tr> rows<td>a</td>{" "}<td>b</td></tr></tbody></table>
+        </Window>
+      ),
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    const read = async () => {
+      const nodes = (await app.inspect()).nodes;
+      const texts = nodes.filter((node) => node.kind === "text");
+      const grid = nodes.find((node) => node.id === "grid")!;
+      return { texts: texts.map((node) => node.text), above: texts[0]!.y + texts[0]!.height <= grid.y };
+    };
+    try {
+      await app.settle();
+      // The HTML parser moves each run holding more than white space before the table, into one text node.
+      expect(await read()).toEqual({ texts: ["Total: 1 rows", "a", "b"], above: true });
+      count.value = 22;
+      await app.settle();
+      expect(await read()).toEqual({ texts: ["Total: 22 rows", "a", "b"], above: true });
+      expect(errors).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  describe("activating a label activates its control", () => {
+    type App = Awaited<ReturnType<typeof createHeadlessApp>>;
+    const clickAt = async (app: App, x: number, y: number) => {
+      app.debug({ type: "input", action: "move", x, y });
+      app.debug({ type: "input", action: "down" });
+      app.debug({ type: "input", action: "up" });
+      await app.settle();
+    };
+    const box = async (app: App, id: string) => (await app.inspect()).nodes.find((node) => node.id === id)!;
+    const clickCentre = async (app: App, id: string) => {
+      const node = await box(app, id);
+      await clickAt(app, node.x + node.width / 2, node.y + node.height / 2);
+    };
+
+    test("a block label with htmlFor focuses its input; one for a disabled input does nothing", async () => {
+      const errors: string[] = [];
+      const app = await createHeadlessApp(
+        () => (
+          <Window width={240} height={200}>
+            <label id="name-label" htmlFor="name">Name</label>
+            <input id="name" />
+            <label id="locked-label" htmlFor="locked">Locked</label>
+            <input id="locked" disabled />
+          </Window>
+        ),
+        { onError: (event) => errors.push(event.error.message) },
+      );
+      try {
+        await app.settle();
+        await clickCentre(app, "locked-label");
+        expect((await app.inspect()).focused).toBeNull();
+        await clickCentre(app, "name-label");
+        expect((await app.inspect()).focused).toBe("name");
+        expect(errors).toEqual([]);
+      } finally {
+        app.close();
+      }
+    });
+
+    test("a label run inside a paragraph toggles its checkbox", async () => {
+      const errors: string[] = [];
+      const changes: boolean[] = [];
+      const app = await createHeadlessApp(
+        () => (
+          <Window width={320} height={160}>
+            <p id="terms"><label htmlFor="agree">I agree</label> to the terms and conditions</p>
+            <input id="agree" type="checkbox" onCheckedChange={(next) => changes.push(next)} />
+          </Window>
+        ),
+        { onError: (event) => errors.push(event.error.message) },
+      );
+      try {
+        await app.settle();
+        const terms = await box(app, "terms");
+        // The paragraph starts with the label's text.
+        await clickAt(app, terms.x + 4, terms.y + terms.height / 2);
+        expect(changes).toEqual([true]);
+        expect((await box(app, "agree")).control?.checked).toBe(true);
+        expect(errors).toEqual([]);
+      } finally {
+        app.close();
+      }
+    });
+
+    test("a click on a control inside its label toggles it once; a click on the label's text toggles it", async () => {
+      const errors: string[] = [];
+      const changes: boolean[] = [];
+      const app = await createHeadlessApp(
+        () => (
+          <Window width={320} height={160}>
+            <label id="news"><input id="news-box" type="checkbox" onCheckedChange={(next) => changes.push(next)} /> Subscribe</label>
+          </Window>
+        ),
+        { onError: (event) => errors.push(event.error.message) },
+      );
+      try {
+        await app.settle();
+        const control = await box(app, "news-box");
+        await clickAt(app, control.x + 9, control.y + control.height / 2);
+        expect(changes).toEqual([true]);
+        // The checkbox lies in the label's line, before its text.
+        const text = (await app.inspect()).nodes.find((node) => node.kind === "text" && node.text?.endsWith(" Subscribe"))!;
+        expect(control.x).toBeGreaterThanOrEqual(text.x);
+        expect(control.y).toBeGreaterThanOrEqual(text.y);
+        expect(control.y + control.height).toBeLessThanOrEqual(text.y + text.height);
+        await clickAt(app, text.x + text.width - 8, text.y + text.height / 2);
+        expect(changes).toEqual([true, false]);
+        expect((await box(app, "news-box")).control?.checked).toBe(false);
+        expect(errors).toEqual([]);
+      } finally {
+        app.close();
+      }
+    });
+
+    test("a label holding a checkbox inside a paragraph lies in its line and toggles it once", async () => {
+      const errors: string[] = [];
+      const changes: boolean[] = [];
+      const app = await createHeadlessApp(
+        () => (
+          <Window width={400} height={160}>
+            <p id="terms">Please <label>accept <input id="ok" type="checkbox" onCheckedChange={(next) => changes.push(next)} /></label> the terms</p>
+          </Window>
+        ),
+        { onError: (event) => errors.push(event.error.message) },
+      );
+      try {
+        await app.settle();
+        const terms = await box(app, "terms");
+        const control = await box(app, "ok");
+        // After "Please accept", inside the paragraph's one line.
+        expect(control.x).toBeGreaterThan(terms.x + 60);
+        expect(control.y).toBeGreaterThanOrEqual(terms.y);
+        expect(control.y + control.height).toBeLessThanOrEqual(terms.y + terms.height);
+        await clickCentre(app, "ok");
+        expect(changes).toEqual([true]);
+        // "accept", just before the checkbox: the label's text.
+        await clickAt(app, control.x - 12, control.y + control.height / 2);
+        expect(changes).toEqual([true, false]);
+        expect(errors).toEqual([]);
+      } finally {
+        app.close();
+      }
+    });
+
+    test("labels of range, date, color and file inputs activate them as their own click does", async () => {
+      const errors: string[] = [];
+      const files: string[][] = [];
+      const dialogs: string[] = [];
+      const app = await createHeadlessApp(
+        () => (
+          <Window width={400} height={420}>
+            <label id="vol-label" htmlFor="vol">Volume</label>
+            <input id="vol" type="range" />
+            <label id="day-label" htmlFor="day">Day</label>
+            <input id="day" type="date" />
+            <label id="tint-label" htmlFor="tint">Tint</label>
+            <input id="tint" type="color" />
+            <label id="doc-label" htmlFor="doc">Document</label>
+            <input id="doc" type="file" onFiles={(paths) => files.push(paths)} />
+          </Window>
+        ),
+        { onError: (event) => errors.push(event.error.message) },
+      );
+      // The user picks a file in the dialog the app asks for.
+      const send = app.bridge.send.bind(app.bridge);
+      app.bridge.send = (command) => {
+        if (command.type !== "fileDialog") return send(command);
+        dialogs.push(command.mode);
+        queueMicrotask(() => app.bridge.emit({ type: "fileDialog", requestId: command.requestId, paths: ["C:/docs/a.txt"] }));
+      };
+      try {
+        await app.settle();
+        await clickCentre(app, "vol-label");
+        expect((await app.inspect()).focused).toBe("vol");
+        await clickCentre(app, "day-label");
+        expect((await app.inspect()).focused).toBe("day-trigger");
+        await clickCentre(app, "tint-label");
+        expect((await box(app, "tint-swatch")).control?.expanded).toBe(true);
+        await clickCentre(app, "doc-label");
+        await app.settle();
+        expect(dialogs).toEqual(["openFile"]);
+        expect(files).toEqual([["C:/docs/a.txt"]]);
+        expect((await box(app, "doc-name")).text).toBe("a.txt");
+        expect(errors).toEqual([]);
+      } finally {
+        app.close();
+      }
+    });
+
+    test("a label clicks any button it names, and memo rows of buttons with ids are reused", async () => {
+      const errors: string[] = [];
+      const clicked: number[] = [];
+      const renders = [0, 0, 0, 0];
+      const Item = memo((props: { index: number }) => {
+        renders[props.index]!++;
+        return <div><button id={`b${props.index}`} onClick={() => clicked.push(props.index)}>Item {props.index}</button></div>;
+      });
+      let tick = 0;
+      const app = await createHeadlessApp(
+        () => (
+          <Window width={320} height={240}>
+            <p>Tick {tick}</p>
+            <label id="press" htmlFor="b1">Press</label>
+            {[0, 1, 2, 3].map((index) => <Item key={index} index={index} />)}
+          </Window>
+        ),
+        { onError: (event) => errors.push(event.error.message) },
+      );
+      try {
+        await app.settle();
+        await clickCentre(app, "press");
+        expect(clicked).toEqual([1]);
+        const before = renders.slice();
+        tick++;
+        app.update();
+        await app.settle();
+        // Only the labelled button's row compiles again; the others keep their memo.
+        expect([renders[0], renders[2], renders[3]]).toEqual([before[0], before[2], before[3]]);
+        await clickCentre(app, "press");
+        expect(clicked).toEqual([1, 1]);
+        expect(errors).toEqual([]);
+      } finally {
+        app.close();
+      }
+    });
+  });
+
+  test("form controls inside a paragraph lie in its lines, wrap with them and take focus and clicks", async () => {
+    const errors: string[] = [];
+    let clicks = 0;
+    const app = await createHeadlessApp(
+      () => (
+        <Window width={420} height={360}>
+          <p id="wide" style={{ width: 400 }}>Name <input id="name" style={{ width: 100 }} /> then <button id="go" onClick={() => clicks++}>Go</button> end</p>
+          <p id="narrow" style={{ width: 120 }}>Name <input id="name2" style={{ width: 100 }} /> then <button id="go2">Go</button> end</p>
+          <p id="more" style={{ width: 400 }}>Pick <select id="pick"><option value="a">A</option></select> or <textarea id="note" style={{ width: 80, height: 40 }} /></p>
+        </Window>
+      ),
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    try {
+      await app.settle();
+      const nodes = (await app.inspect()).nodes;
+      const at = (id: string) => nodes.find((node) => node.id === id)!;
+      const inside = (id: string, text: string) => {
+        const [node, line] = [at(id), at(text)];
+        return node.x >= line.x && node.y >= line.y && node.x + node.width <= line.x + line.width && node.y + node.height <= line.y + line.height;
+      };
+      const [wide, name, go] = [at("wide"), at("name"), at("go")];
+      // One line: "Name", the field, "then", the button, "end".
+      expect(inside("name", "wide") && inside("go", "wide")).toBe(true);
+      expect(name.x).toBeGreaterThan(wide.x + 20);
+      expect(go.x).toBeGreaterThan(name.x + name.width + 20);
+      expect(go.y < name.y + name.height && name.y < go.y + go.height).toBe(true);
+      // Too narrow for "Name" and the field: the field starts the next line, the button one after it.
+      const [narrow, name2, go2] = [at("narrow"), at("name2"), at("go2")];
+      expect(inside("name2", "narrow") && inside("go2", "narrow")).toBe(true);
+      expect(Math.abs(name2.x - narrow.x)).toBeLessThan(1);
+      expect(name2.y).toBeGreaterThan(narrow.y);
+      expect(go2.y).toBeGreaterThanOrEqual(name2.y + name2.height);
+      expect(inside("pick-trigger", "more") && inside("note", "more")).toBe(true);
+      const click = async (id: string) => {
+        const node = at(id);
+        app.debug({ type: "input", action: "move", x: node.x + node.width / 2, y: node.y + node.height / 2 });
+        app.debug({ type: "input", action: "down" });
+        app.debug({ type: "input", action: "up" });
+        await app.settle();
+      };
+      await click("name");
+      expect((await app.inspect()).focused).toBe("name");
+      await click("go");
+      expect(clicks).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a table's text run whose signal is empty takes no space before the table", async () => {
+    const errors: string[] = [];
+    const count = signal("");
+    const app = await createHeadlessApp(
+      () => (
+        <Window width={240} height={160}>
+          <div id="box"><table id="grid">{count}<tr><td>a</td></tr></table></div>
+        </Window>
+      ),
+      { onError: (event) => errors.push(event.error.message) },
+    );
+    const offset = async () => {
+      const nodes = (await app.inspect()).nodes;
+      const top = (id: string) => nodes.find((node) => node.id === id)!.y;
+      return top("grid") - top("box");
+    };
+    try {
+      await app.settle();
+      expect(await offset()).toBe(0);
+      count.value = "x";
+      await app.settle();
+      expect(await offset()).toBeGreaterThan(0);
+      count.value = "";
+      await app.settle();
+      expect(await offset()).toBe(0);
+      expect(errors).toEqual([]);
     } finally {
       app.close();
     }

@@ -1,6 +1,7 @@
 import type { AppBarEdge, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, Snapshot, TextRendering } from "../protocol";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
+import { type CanvasController } from "../canvas";
 import { type NativeBridge } from "../bridge";
 import { type HotkeyHandler } from "../hotkeys";
 import { type VNode } from "../jsx-runtime";
@@ -349,6 +350,11 @@ export interface AppHandle {
   media(id: string): MediaController;
   /** Hands a producer's swap chain to a `<surface>` element by id. */
   surface(id: string): SurfaceController;
+  /**
+   * A mounted `<canvas>` by id, drawn imperatively: `app.canvas(id).getContext("2d")` keeps one
+   * context per canvas, and what it draws reaches the canvas once per frame without a render.
+   */
+  canvas(id: string): CanvasController;
   openFileDialog(options?: FileDialogOptions): Promise<string | undefined>;
   openFilesDialog(options?: FileDialogOptions): Promise<string[]>;
   openFolderDialog(options?: FileDialogOptions): Promise<string | undefined>;

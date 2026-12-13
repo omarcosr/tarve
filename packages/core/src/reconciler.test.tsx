@@ -3,10 +3,11 @@ import { Window, View, Column, Row, Text, Button, Link, Icon, Svg, Path, Circle,
 import { compileTree, diffTreeMutations, diffTrees } from "./reconciler";
 import { createTheme, darkTheme, lightTheme, Theme, theme } from "./theme";
 import type { ComponentAdapter } from "./component-adapter";
-import type { VNode } from "./jsx-runtime";
+import { jsx, type VNode } from "./jsx-runtime";
 import { PROTOCOL_VERSION } from "./protocol";
 import { AnimatePresence } from "./motion";
 import { editShadowNode, nativeShadow, reconciliationCommand } from "./app/shadow";
+import { isSignal, signal } from "./signal";
 
 describe("native TSX protocol", () => {
   test("custom-chrome window border follows a background darker or lighter than the theme", () => {
@@ -623,6 +624,81 @@ describe("native TSX protocol", () => {
     const tree = compileTree(<Window><Column id="list">{rows.map(key => <Row key={key}><Text>{key}</Text></Row>)}</Column></Window>);
     const texts = [...tree.nodes.values()].filter(node => node.kind === "text").map(node => node.text);
     expect(texts).toEqual(rows);
+  });
+  test("anonymous text on an id another node holds fails as a duplicate, with or without adapters", () => {
+    const count = signal(1);
+    for (const adapters of [[], [() => undefined]] as ComponentAdapter[][]) {
+      const compile = (view: VNode) => () => compileTree(view, false, "auto", adapters);
+      expect(compile(<Window><Text id="x/c">y</Text><Column id="x">t</Column></Window>)).toThrow("Duplicate node id: x/c");
+      expect(compile(<Window><View id="y/0" /><Column id="y">{["a", count]}</Column></Window>)).toThrow("Duplicate node id: y/0");
+      expect(compile(<Window><View id="z/c" /><Column id="z">{count}</Column></Window>)).toThrow("Duplicate node id: z/c");
+    }
+  });
+  test("props that are not enumerable still set what the reconciler reads by name", () => {
+    const props = { id: "t", children: "x" };
+    Object.defineProperty(props, "maxLines", { value: 2 });
+    Object.defineProperty(props, "onDrop", { value: () => {} });
+    const node = compileTree(<Window>{jsx("text", props)}</Window>).nodes.get("t")!;
+    expect(node.maxLines).toBe(2);
+    expect(node.dropTarget).toBe(true);
+  });
+  test("an app's style objects are read, never written, on the paths that add to a node's style", () => {
+    const color = signal("#ff0000");
+    const deepFreeze = (value: unknown): unknown => {
+      if (value && typeof value === "object" && !isSignal(value)) {
+        for (const key in value) deepFreeze((value as Record<string, unknown>)[key]);
+        Object.freeze(value);
+      }
+      return value;
+    };
+    const styles = (): object[] => [
+      { padding: { top: 2, left: 3 }, background: "#336699" },
+      { radius: 4, focus: { outlineColor: "#00ff00" }, focusVisible: { outlineWidth: 3 } },
+      { margin: { top: 1 }, focus: { outlineWidth: 1 } },
+      { background: color, padding: { top: 1 } },
+      { padding: 4, md: { padding: 8 }, width: "50vw" },
+      { opacity: NaN, hover: { background: "red" }, margin: { left: 2 } },
+    ];
+    const view = (style: object[]) => <Window title="s">
+      {jsx("pressable", { id: "press", style: style[0] })}
+      {jsx("pressable", { id: "ring", style: style[1] })}
+      {jsx("view", { id: "otp", control: { role: "otpSlot", group: "g", value: 0, max: 1 }, style: style[2] })}
+      {jsx("view", { id: "bound", style: style[3] })}
+      {jsx("view", { id: "folds", style: style[4] })}
+      {jsx("view", { id: "uncached", style: style[5] })}
+    </Window>;
+    const compile = (style: object[]) => compileTree(view(style), false, "auto", [], undefined, true, { width: 900, height: 600 });
+    const plain = compile(styles());
+    const frozen = compile(styles().map(deepFreeze) as object[]);
+    expect(frozen.document).toEqual(plain.document);
+    expect(frozen.nodes.get("otp")!.style.focus).toBeDefined();
+  });
+  test("style keys that are not enumerable are not read, as in a copy of the style", () => {
+    const hidden = { padding: 4, sm: { padding: 6 }, background: "#ff0000" };
+    Object.defineProperty(hidden, "md", { value: { padding: 8 } });
+    Object.defineProperty(hidden, "toJSON", { value: () => ({ background: "#0000ff" }) });
+    const compile = (style: object) => compileTree(<Window>{jsx("view", { id: "v", style })}</Window>, false, "auto", [], undefined, true, { width: 900, height: 600 });
+    expect(compile(hidden).document).toEqual(compile({ padding: 4, sm: { padding: 6 }, background: "#ff0000" }).document);
+  });
+  test("a getter in a style or in the props runs as often as before, and its last value is the one compiled", () => {
+    let reads = 0;
+    const counted = <T,>(target: Record<string, unknown>, key: string, value: (read: number) => T) => {
+      Object.defineProperty(target, key, { get: () => value(++reads), enumerable: true });
+      return target;
+    };
+    const compile = (child: VNode) => compileTree(<Window>{child}</Window>, false, "auto", [], undefined, true, { width: 900, height: 600 });
+    const run = (child: () => VNode, id: string) => {
+      reads = 0;
+      const style = compile(child()).nodes.get(id)!.style;
+      return { reads, width: style.width };
+    };
+    // A div reads its style once to look for overflow and once to canonicalize it.
+    expect(run(() => jsx("div", { id: "d", style: counted({}, "width", read => read * 10) }), "d")).toEqual({ reads: 2, width: 20 });
+    expect(run(() => jsx("view", { id: "v", style: counted({}, "width", read => read * 10) }), "v")).toEqual({ reads: 1, width: 10 });
+    // `userAgentStyles` is read for every type, expanded or not.
+    reads = 0;
+    compile(jsx("view", counted({ id: "p" }, "userAgentStyles", () => true)));
+    expect(reads).toBe(1);
   });
   test("a single child and the first item of a list that replaces it are different nodes", () => {
     const view = (items: string[]) => compileTree(<Window><Column id="results">

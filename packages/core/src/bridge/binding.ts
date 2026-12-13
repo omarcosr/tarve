@@ -1,7 +1,14 @@
 import { nativePath } from "#tarve/runtime";
 import { repairAsset } from "#tarve/assets";
 import { runtimeHost } from "../host";
+import { NATIVE_ABI_VERSION } from "../protocol";
 import { remoteLibrary } from "./remote";
+
+export function assertNativeAbiVersion(actual: number): void {
+  if (actual !== NATIVE_ABI_VERSION) {
+    throw new Error("Native ABI mismatch; expected " + NATIVE_ABI_VERSION + ", got " + actual + ". Rebuild the library.");
+  }
+}
 
 /**
  * Library handles opened for one entry point, held for the life of the process: txiki.js closes a
@@ -80,6 +87,84 @@ export function pluginEmitAddress(): bigint {
   const address = (opened.symbols as { tarve_plugin_emit_address(): bigint | number }).tarve_plugin_emit_address();
   emitAddress = BigInt(address);
   return emitAddress;
+}
+
+type MeasureText = (input: Uint8Array, length: number, out: Uint8Array) => number;
+let measureText: MeasureText | undefined;
+
+/**
+ * `tarve_canvas_measure_text` (native/src/canvas.rs): a canvas's `measureText`, shaped on this
+ * thread with the fonts the window has. Bun, Node.js 26.10+ and txiki.js; not Bun on Android.
+ */
+export function canvasMeasureSymbol(): MeasureText {
+  if (measureText) return measureText;
+  const opened = runtimeHost().ffi.open(ownLibraryPath("canvas measureText"), { tarve_canvas_measure_text: { args: ["buffer", "u32", "buffer"], returns: "i32" } });
+  keepOpen.push(opened);
+  measureText = (opened.symbols as { tarve_canvas_measure_text: MeasureText }).tarve_canvas_measure_text;
+  return measureText;
+}
+
+/** The `tarve_canvas_*` entry points of native/src/tree/offscreen.rs (canvas-engine.ts binds them). */
+export interface CanvasBitmapSymbols {
+  tarve_canvas_bitmap_new(width: number, height: number): number;
+  tarve_canvas_bitmap_draw(bitmap: number, list: Uint8Array, listLength: number, images: Uint8Array, imagesLength: number, warnings: Uint8Array, capacity: number): number;
+  tarve_canvas_bitmap_read(bitmap: number, x: number, y: number, width: number, height: number, out: Uint8Array, capacity: number): number;
+  tarve_canvas_bitmap_snapshot(bitmap: number): number;
+  tarve_canvas_bitmap_transfer(bitmap: number): number;
+  tarve_canvas_image_pixels(image: number, out: Uint8Array, capacity: number): number;
+  tarve_canvas_release(handle: number): number;
+  tarve_canvas_stats(out: Uint8Array): number;
+  /** native/src/tree/image_bitmaps.rs: `toDataURL`/`toBlob` encode RGBA rows (taken by `tarve_canvas_encoded`); createImageBitmap. */
+  tarve_canvas_encode(rgba: Uint8Array, length: number, width: number, height: number, type: Uint8Array, typeLength: number, quality: number): number;
+  tarve_canvas_encoded(out: Uint8Array, capacity: number): number;
+  tarve_canvas_image_bitmap(request: Uint8Array, requestLength: number, bytes: Uint8Array, bytesLength: number, size: Uint32Array): number;
+  tarve_last_error(out: Uint8Array, capacity: number): number;
+}
+
+/**
+ * The library OffscreenCanvases draw with: the one the app started from, else the one it will
+ * start from (with Bun on Android, the one the activity's process holds, `canvasBitmapSymbols`).
+ */
+export function canvasLibraryPath(): string {
+  return startedPath ?? nativePath();
+}
+
+/**
+ * The OffscreenCanvas entry points of the library at `path`: in this process, bound by FFI; with
+ * Bun on Android, over the bridge socket to the activity's process, which holds the library.
+ * A library of another native ABI is refused as the app refuses it, before its entry points bind
+ * (an older one lacks some).
+ */
+export function canvasBitmapSymbols(path: string): CanvasBitmapSymbols {
+  if (libraryInAnotherProcess()) {
+    const remote = remoteLibrary(Number(process.env.TARVE_ANDROID_BRIDGE_FD)).symbols;
+    assertNativeAbiVersion(remote.tarve_abi_version());
+    return remote;
+  }
+  const version = runtimeHost().ffi.open(path, { tarve_abi_version: { args: [], returns: "u32" } });
+  try {
+    assertNativeAbiVersion((version.symbols as { tarve_abi_version(): number }).tarve_abi_version());
+  } catch (error) {
+    version.close();
+    throw error;
+  }
+  keepOpen.push(version);
+  const opened = runtimeHost().ffi.open(path, {
+    tarve_canvas_bitmap_new: { args: ["u32", "u32"], returns: "i32" },
+    tarve_canvas_bitmap_draw: { args: ["u32", "buffer", "u32", "buffer", "u32", "buffer", "u32"], returns: "i32" },
+    tarve_canvas_bitmap_read: { args: ["u32", "i32", "i32", "u32", "u32", "buffer", "u32"], returns: "i32" },
+    tarve_canvas_bitmap_snapshot: { args: ["u32"], returns: "i32" },
+    tarve_canvas_bitmap_transfer: { args: ["u32"], returns: "i32" },
+    tarve_canvas_image_pixels: { args: ["u32", "buffer", "u32"], returns: "i32" },
+    tarve_canvas_release: { args: ["u32"], returns: "i32" },
+    tarve_canvas_stats: { args: ["buffer"], returns: "i32" },
+    tarve_canvas_encode: { args: ["buffer", "u32", "u32", "u32", "buffer", "u32", "f64"], returns: "i32" },
+    tarve_canvas_encoded: { args: ["buffer", "u32"], returns: "i32" },
+    tarve_canvas_image_bitmap: { args: ["buffer", "u32", "buffer", "u32", "buffer"], returns: "i32" },
+    tarve_last_error: { args: ["buffer", "u32"], returns: "i32" },
+  });
+  keepOpen.push(opened);
+  return opened.symbols as unknown as CanvasBitmapSymbols;
 }
 
 export interface SurfaceGlSymbols {

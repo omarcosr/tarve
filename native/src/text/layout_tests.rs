@@ -11,7 +11,7 @@ const COLOR_FACE: &str = "Tarve Colorful";
 /// Inter (shipped for the headless build) cut down to one static upright regular face named
 /// `family`: without its variation tables bold and italic have to be synthesized. `extra`
 /// adds tables.
-fn single_face_font(family: &str, extra: &[([u8; 4], &[u8])]) -> Vec<u8> {
+pub(crate) fn single_face_font(family: &str, extra: &[([u8; 4], &[u8])]) -> Vec<u8> {
     const SOURCE: &[u8] = include_bytes!("../../../packages/headless/fonts/InterVariable.ttf");
     let read16 = |at: usize| usize::from(u16::from_be_bytes([SOURCE[at], SOURCE[at + 1]]));
     let read32 = |at: usize| u32::from_be_bytes(SOURCE[at..at + 4].try_into().unwrap()) as usize;

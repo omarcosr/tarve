@@ -4,7 +4,7 @@ import type { NativeNode } from "../protocol";
 import type { ThemeDefinition } from "../theme";
 import type { MemoInfo } from "../memo";
 import type { MediaRequest } from "../media-element";
-import type { FormContext } from "../html-elements";
+import type { FormContext, LabelActivation } from "../html-elements";
 import type { Handlers } from "./handlers";
 import type { NodeBinding } from "./bindings";
 
@@ -30,6 +30,8 @@ export interface MemoEntry {
   handlers: [string, Handlers][];
   media: [string, MediaRequest][];
   bindings: [string, NodeBinding[]][];
+  /** Its labelable controls (`IntrinsicContext.control`): their native nodes and activations. */
+  controls: [string, [string, LabelActivation]][];
   /** Memo entries inside this one, kept alive when it is reused. */
   nested: MemoEntry[];
   /** The compile that last kept it (`nextMemoEpoch`); entries not kept are retired (`retireMemos`). */
@@ -127,11 +129,11 @@ export function retireMemos(scope: object, store: Map<string, MemoEntry>, epoch:
   const peak = Math.max(memoPeaks.get(scope) ?? 0, kept);
   memoPeaks.set(scope, peak);
   let retired = 0;
-  for (const [path, entry] of store) {
-    if (entry.seen === epoch) continue;
+  store.forEach((entry, path) => {
+    if (entry.seen === epoch) return;
     if (entry.bindings.length > 0 || entry.media.length > 0) store.delete(path);
     else retired++;
-  }
+  });
   if (retired <= peak) return;
   const idle: [string, MemoEntry][] = [];
   for (const item of store) if (item[1].seen !== epoch) idle.push(item);
@@ -200,10 +202,10 @@ export function setComponentTrace(trace: ComponentTrace | undefined): ComponentT
 export function invalidateMemos(renderScope: object, id: string): void {
   const store = memoStores.get(renderScope);
   if (!store) return;
-  for (const [path, entry] of store) {
+  store.forEach((entry, path) => {
     const handlers = entry.handlers;
     for (let index = 0; index < handlers.length; index++) {
       if (handlers[index]![0] === id) { store.delete(path); break; }
     }
-  }
+  });
 }

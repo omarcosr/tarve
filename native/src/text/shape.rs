@@ -6,24 +6,57 @@ pub(super) type ShapeKey = (u64, u64, bool);
 /// A layout shaped ahead, broken into unwrapped lines, with its min-content size.
 pub(super) type Preshaped = (Layout<TextBrush>, Option<(f32, f32)>);
 
+/// Fewer texts to shape than this are shaped one by one by `prepare`.
+const PRESHAPE_MIN: usize = 256;
+
+/// A text `preshape` may shape ahead.
+fn preshapeable(node: &Node) -> bool {
+    matches!(node.kind.as_str(), "text" | "button") && node.rich.is_none()
+}
+
+/// Shapes `part` of `preshape`'s texts with one thread's contexts.
+fn preshape_part(
+    fonts: &mut FontContext,
+    context: &mut LayoutContext<TextBrush>,
+    part: &[(ShapeKey, &Node, std::borrow::Cow<'_, str>)],
+) -> Vec<(ShapeKey, Preshaped)> {
+    part.iter()
+        .map(|(key, node, content)| {
+            let mut layout = shape_text(fonts, context, node, content, content.len(), None, None);
+            // Layout asks a text for its min-content size (wrapped at 0) first.
+            let min_content =
+                (node.kind == "text" && !text_nowrap(node) && text_line_clamp(node).is_none())
+                    .then(|| {
+                        layout.break_all_lines(Some(0.0));
+                        let mut height = layout.height();
+                        if let Some(extents) = shifted_line_extents(&layout) {
+                            height += shifted_line_offsets(&extents).1;
+                        }
+                        (layout.width().ceil(), height.ceil())
+                    });
+            layout.break_all_lines(None);
+            (*key, (layout, min_content))
+        })
+        .collect()
+}
+
 impl TextEngine {
     /// Shapes the plain texts among `nodes` that `prepare` would shape, on several threads:
     /// a first frame with thousands of texts spends most of its layout here.
     pub fn preshape<'a>(&mut self, nodes: impl Iterator<Item = &'a Node>) {
-        const MIN: usize = 256;
-        let mut pending: Vec<(ShapeKey, &Node, String)> = Vec::new();
+        let mut pending: Vec<(ShapeKey, &Node, std::borrow::Cow<'_, str>)> = Vec::new();
         let mut seen: HashSet<ShapeKey> = HashSet::default();
         for node in nodes {
-            if !matches!(node.kind.as_str(), "text" | "button") || node.rich.is_some() {
+            if !preshapeable(node) {
                 continue;
             }
-            let content = node.display_text();
-            if content.contains('\t') || self.chunkable(node, &content) {
+            let content = display_text(node);
+            if content.contains(['\t', INLINE_OBJECT]) || self.chunkable(node, &content) {
                 continue;
             }
             let signature = (hash_text(&content), self.style_hash(node));
             if self.layouts.contains_key(&node.key)
-                && self.signatures.get(&node.key) == Some(&signature)
+                && self.prepared_with(node.key, &content, signature.0, signature.1)
             {
                 continue;
             }
@@ -33,65 +66,46 @@ impl TextEngine {
             });
             if shared
                 || self.preshaped.contains_key(&key)
-                || self.recent.contains(&key)
+                || (content.len() <= RECENT_SHAPE_BYTES && self.recent.contains(&key))
                 || !seen.insert(key)
             {
                 continue;
             }
             pending.push((key, node, content));
         }
+        if pending.len() < PRESHAPE_MIN {
+            return;
+        }
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(8);
-        if pending.len() < MIN || threads < 2 {
+        if threads < 2 {
             return;
         }
         let threads = threads.min(pending.len() / 64).max(2);
-        while self.workers.len() < threads {
+        // This thread shapes one share itself rather than wait for the others.
+        while self.workers.len() < threads - 1 {
             self.workers
                 .push((self.fonts.clone(), LayoutContext::new()));
         }
         let chunk = pending.len().div_ceil(threads);
+        let mut parts = pending.chunks(chunk);
+        let own = parts.next().unwrap_or_default();
+        let (fonts, context) = (&mut self.fonts, &mut self.context);
         let results: Vec<Vec<(ShapeKey, Preshaped)>> = std::thread::scope(|scope| {
             let handles: Vec<_> = self
                 .workers
                 .iter_mut()
-                .zip(pending.chunks(chunk))
+                .zip(parts)
                 .map(|((fonts, context), part)| {
-                    scope.spawn(move || {
-                        part.iter()
-                            .map(|(key, node, content)| {
-                                let mut layout = shape_text(
-                                    fonts,
-                                    context,
-                                    node,
-                                    content,
-                                    content.len(),
-                                    None,
-                                    None,
-                                );
-                                // Layout asks a text for its min-content size (wrapped at 0) first.
-                                let min_content = (node.kind == "text"
-                                    && !text_nowrap(node)
-                                    && text_line_clamp(node).is_none())
-                                .then(|| {
-                                    layout.break_all_lines(Some(0.0));
-                                    let mut height = layout.height();
-                                    if let Some(extents) = shifted_line_extents(&layout) {
-                                        height += shifted_line_offsets(&extents).1;
-                                    }
-                                    (layout.width().ceil(), height.ceil())
-                                });
-                                layout.break_all_lines(None);
-                                (*key, (layout, min_content))
-                            })
-                            .collect()
-                    })
+                    scope.spawn(move || preshape_part(fonts, context, part))
                 })
                 .collect();
+            let own = preshape_part(fonts, context, own);
             handles
                 .into_iter()
                 .map(|handle| handle.join().unwrap_or_default())
+                .chain(std::iter::once(own))
                 .collect()
         });
         for (key, layout) in results.into_iter().flatten() {
@@ -119,7 +133,15 @@ impl TextEngine {
         {
             return *hash;
         }
-        let hash = text_style_hash(node);
+        let hash = match self.batch_style_hashes.as_mut() {
+            Some(batch) => *batch
+                .entry((
+                    std::ptr::from_ref::<serde_json::Value>(&*node.style) as usize,
+                    crate::environment::text_scale().to_bits(),
+                ))
+                .or_insert_with(|| text_style_hash(node)),
+            None => text_style_hash(node),
+        };
         self.style_hashes
             .insert(node.key, (node.style.clone(), hash));
         hash
@@ -164,11 +186,30 @@ impl TextEngine {
     }
     /// Prepares the texts that need it, shaping long lists of them in parallel first.
     pub fn prepare_dirty<'a>(&mut self, nodes: impl Iterator<Item = &'a Node> + Clone) {
-        self.preshape(nodes.clone());
-        for node in nodes {
-            self.prepare(node);
+        /// Ends the batch's style hashes however `prepare_dirty` ends, a caught panic included:
+        /// after it, a new style may take the address of one hashed.
+        struct Batch<'e>(&'e mut TextEngine);
+        impl Drop for Batch<'_> {
+            fn drop(&mut self) {
+                self.0.batch_style_hashes = None;
+            }
         }
-        self.clear_preshaped();
+        // Every node here outlives the batch: no other style takes the address of one hashed.
+        self.batch_style_hashes = Some(HashMap::default());
+        let batch = Batch(self);
+        let engine = &mut *batch.0;
+        if nodes
+            .clone()
+            .filter(|node| preshapeable(node))
+            .nth(PRESHAPE_MIN - 1)
+            .is_some()
+        {
+            engine.preshape(nodes.clone());
+        }
+        for node in nodes {
+            engine.prepare(node);
+        }
+        engine.clear_preshaped();
     }
     /// Shapes `content` with the node's text style, its rich spans and the runs
     /// that start before `run_limit` (a truncated copy keeps its prefix runs).
@@ -223,6 +264,18 @@ impl TextEngine {
     /// The advance of a space in the node's font, for tab widths.
     pub(super) fn space_advance(&mut self, node: &Node) -> f32 {
         let size = node.font_size(14.0);
+        let family = node.optional_string("fontFamily");
+        if let Some((bits, last_family, advance)) = &self.space_advance
+            && *bits == size.to_bits()
+            && last_family.as_deref() == family
+        {
+            return *advance;
+        }
+        let advance = self.shape_space_advance(node, size);
+        self.space_advance = Some((size.to_bits(), family.map(str::to_owned), advance));
+        advance
+    }
+    fn shape_space_advance(&mut self, node: &Node, size: f32) -> f32 {
         let mut builder = self.context.ranged_builder(&mut self.fonts, " ", 1.0, true);
         builder.push_default(StyleProperty::FontSize(size));
         builder.push_default(StyleProperty::FontFamily(node_font_family(
@@ -318,8 +371,26 @@ pub(super) fn shape_text(
             );
         }
     }
+    // A text's U+FFFC holds one of its children (a control in its lines), sized as the layout
+    // places it (`TextEngine::measure_inline`); none is shaped as a glyph.
+    if node.kind == "text" && offset.is_none() {
+        for (id, (index, _)) in content.match_indices(INLINE_OBJECT).enumerate() {
+            builder.push_inline_box(parley::InlineBox {
+                id: id as u64,
+                kind: parley::InlineBoxKind::InFlow,
+                index,
+                width: 0.0,
+                height: 0.0,
+                baseline: None,
+                vertical_align: parley::VerticalAlign::BASELINE,
+            });
+        }
+    }
     compact(builder.build(content))
 }
+
+/// U+FFFC OBJECT REPLACEMENT CHARACTER: where a text's child lies in its lines.
+pub(crate) const INLINE_OBJECT: char = '\u{FFFC}';
 
 /// Whether spans are sorted by start and end: code highlights are.
 pub(super) fn spans_sorted(spans: &[Span]) -> bool {

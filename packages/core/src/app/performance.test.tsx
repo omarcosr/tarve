@@ -6,7 +6,7 @@ import { Text, Window } from "../components";
 
 const phase = { count: 3, p50: 1, p95: 2, p99: 3, max: 4 };
 const native: NativeStats = {
-  phases: { apply: phase, layout: phase, paint: phase, present: phase, frame: phase, gpu: phase, eventWait: phase },
+  phases: { apply: phase, layout: phase, scene: phase, paint: phase, present: phase, frame: phase, gpu: phase, eventWait: phase },
   memory: null,
 };
 

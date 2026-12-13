@@ -8,7 +8,7 @@ import { frameworkPlugins } from "./framework-plugins";
 import { hostBuildTarget, targetConfig, type BuildTarget } from "./targets";
 
 /** Optional subsystems of the native library (native/Cargo.toml `[features]`). */
-export const NATIVE_FEATURES = ["vello-gpu", "syntax", "markdown", "net", "media"] as const;
+export const NATIVE_FEATURES = ["vello-gpu", "syntax", "markdown", "net", "media", "scene3d"] as const;
 export type NativeFeature = typeof NATIVE_FEATURES[number];
 
 export interface NativeFeatureReport {
@@ -77,6 +77,8 @@ export function nativeFeaturesFor(source: string, platform: string): NativeFeatu
   if (syntax) reasons.syntax = syntax;
   const media = ["Audio", "Video"].find(name => imports.has(name)) ?? ["audio", "video"].find(element);
   if (media) reasons.media = `<${media.toLowerCase()}>`;
+  // Every 3D entity sits inside a <scene>, so the scene alone tells.
+  if (imports.has("Scene") || element("scene")) reasons.scene3d = "<scene>";
   // The native side loads URLs only as an image or media `src`: a URL string matters when
   // something here can take one (a URL the app fetches itself goes through the runtime's fetch).
   const loader = ["Image", "Avatar", "Markdown", "Audio", "Video"].find(name => imports.has(name))

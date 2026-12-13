@@ -1,6 +1,7 @@
 /** Node values bound to signals: style keys, text pieces and control values, resolved as the node's own. */
 import { resolveStyleString, resolveThemeStyle, type ThemeDefinition } from "../theme";
 import { isSignal, type Signal } from "../signal";
+import type { BoundInline } from "../inline-text";
 import { foldVariants, type VariantContext } from "./variants";
 
 /**
@@ -12,10 +13,19 @@ export interface NodeBinding {
   /** The style key, and the theme and viewport the node compiled with (`resolveBoundStyle`). */
   style?: { key: string; theme: ThemeDefinition; viewport: [number, number] };
   text?: unknown[];
+  /**
+   * A text node's white space and `textTransform`, which its pieces lay out with as they compiled
+   * (`layoutPlain`); `collapse`: the node is `display: none` while that text is empty.
+   */
+  layout?: { whiteSpace: string; transform: unknown; collapse?: true };
   /** Computed the first time this text is sent. False for a text with one binding. */
   textBatch?: TextBindingBatch | false;
-  /** A control field (a slider's `value`), set by a patch of the node. */
-  control?: "value";
+  /** A control field (a slider's `value`, an accessible `label`), set by a patch of the node. */
+  control?: "value" | "label";
+  /** A bound label's pieces (`control: "label"`), as `text` holds a text's. */
+  label?: unknown[];
+  /** A text whose signal sits among phrasing elements (`Total <strong>{n}</strong>`): its text and runs, set by a patch. */
+  inline?: BoundInline;
 }
 interface TextBindingBatch {
   lastFlush: number;
@@ -67,6 +77,17 @@ export function boundText(parts: readonly unknown[]): string {
     text += isSignal(part) ? String(part.value ?? "") : String(part);
   }
   return text;
+}
+const LABEL_FALLBACK = Symbol("tarve.labelFallback");
+type LabelPieces = unknown[] & { [LABEL_FALLBACK]?: string };
+/** Label pieces holding signals that read as `fallback` while their text is empty (`<caption>{title}</caption>` names a table "Table"). */
+export function labelOr(parts: unknown[], fallback: string): unknown[] {
+  (parts as LabelPieces)[LABEL_FALLBACK] = fallback;
+  return parts;
+}
+/** A bound label's text now: its pieces' (`boundText`), or their `labelOr` fallback while that is empty. */
+export function boundLabel(parts: readonly unknown[]): string {
+  return boundText(parts) || ((parts as LabelPieces)[LABEL_FALLBACK] ?? "");
 }
 /** Text pieces when they hold a signal: a signal, or a list of strings, numbers and signals. */
 export function signalParts(children: unknown): unknown[] | undefined {

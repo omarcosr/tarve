@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Button, Checkbox, Column, Field, Input, Scroll, Slider, Switch, Text, View, Window, darkTheme } from "@tarve/core";
+import { Button, Checkbox, Column, Field, Input, Scroll, Slider, Switch, Text, View, Window, darkTheme, signal } from "@tarve/core";
 import { Counter } from "../smoke/scenarios";
 import { cleanup, fireEvent, render, tarveMatchers, toMatchImageSnapshot, waitFor, waitForElementToBeRemoved, within } from "./index";
 
@@ -61,6 +61,37 @@ describe("@tarve/test", () => {
     await fireEvent.clear(field);
     expect(name).toBe("");
     await view.findByText("Hello stranger");
+  });
+
+  test("a label inside a paragraph is a run of its text and names its control by its live text", async () => {
+    const count = signal(1);
+    const view = await render(() => (
+      <Column>
+        <p id="intro">Your <label id="name-label" htmlFor="name">name {count}</label>:</p>
+        <input id="name" />
+      </Column>
+    ));
+    const read = async () => {
+      const label = (await view.app.inspect()).nodes.find((node) => node.id === "name-label");
+      return { text: view.getByTestId("intro").text, field: view.getByRole("textbox", { name: `name ${count.value}` }).id, label: label?.control?.label, height: label?.height };
+    };
+    expect(await read()).toEqual({ text: "Your name 1:", field: "name", label: "name 1", height: 0 });
+    count.value = 22;
+    await view.settle();
+    expect(await read()).toEqual({ text: "Your name 22:", field: "name", label: "name 22", height: 0 });
+  });
+
+  test("a label for a radio input names the radio and its click checks it", async () => {
+    const view = await render(() => (
+      <Column>
+        <input id="red" type="radio" name="colour" value="red" />
+        <label id="red-label" htmlFor="red">Red</label>
+      </Column>
+    ));
+    const radio = view.getByRole("radio", { name: "Red" });
+    expect(radio.checked).toBe(false);
+    await fireEvent.click(view.getByTestId("red-label"));
+    expect(view.getByRole("radio", { name: "Red" }).checked).toBe(true);
   });
 
   test("role queries: implicit and declared roles, names and states", async () => {

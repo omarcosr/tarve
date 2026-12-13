@@ -37,7 +37,8 @@ use windows::{
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
                 D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-                D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_STENCIL_OP_DECR_SAT,
+                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+                D3D11_STENCIL_OP_DECR_SAT,
                 D3D11_STENCIL_OP_INCR_SAT, D3D11_STENCIL_OP_KEEP, D3D11_SUBRESOURCE_DATA,
                 D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
                 D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, D3D11CreateDevice,
@@ -80,6 +81,10 @@ const GLYPH_ATLAS_SIZE: u32 = 1024;
 const MAX_GLYPH_ATLASES: usize = 4;
 const COLOR_GLYPH_ATLAS_SIZE: u32 = 512;
 const MAX_COLOR_GLYPH_ATLASES: usize = 16;
+/// Path fills' edge coverage (`D3d11Graphics::path_mask`) has pages of its own, as many of
+/// `GLYPH_ATLAS_SIZE` (4 MiB), emptied the same way. With two, one held by static icons and
+/// the other by this frame's paths, paths drawn anew every frame found no page to empty.
+const MAX_PATH_ATLASES: usize = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum D3d11Error {
@@ -88,9 +93,7 @@ pub(crate) enum D3d11Error {
     Request(String),
 }
 
-/// What a painter hands `push_vertex`: the vertex and the shape fields of its draw. The clip
-/// and mask come from the target's state; `push_vertex` keeps them, with `shape` and
-/// `inner`, once per distinct state (`VertexState`) instead of in every vertex.
+/// What a painter hands `push_vertex`, with the index of its draw's state (`vertex_state`).
 #[derive(Clone, Copy, Default)]
 struct VertexIn {
     pos: [f32; 2],
@@ -100,12 +103,6 @@ struct VertexIn {
     /// Blurred rounded-rect shadow: half width, half height, corner radius,
     /// gaussian sigma, all in device pixels. Zero for every other mode.
     params: [f32; 4],
-    /// Rounded-rect modes (5, 9): corner radii top-left, top-right, bottom-right,
-    /// bottom-left in device pixels.
-    shape: [f32; 4],
-    /// Ring mode (9): border widths top, right, bottom, left in device pixels;
-    /// the ring is the box minus the box inset by them.
-    inner: [f32; 4],
 }
 
 /// A vertex as the GPU reads it (64 bytes): the per-vertex fields and the index of its
@@ -321,13 +318,31 @@ const NO_CLIP: ShaderClip = ShaderClip {
 unsafe impl bytemuck::Zeroable for Vertex {}
 unsafe impl bytemuck::Pod for Vertex {}
 
+/// A texture's view and a number no other texture gets: tile hashes and popups know textures
+/// by it, as a freed texture's address may go to a new one.
+#[derive(Clone)]
+pub(crate) struct TextureView {
+    view: ID3D11ShaderResourceView,
+    id: u64,
+}
+
+impl TextureView {
+    pub(crate) fn new(view: ID3D11ShaderResourceView) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            view,
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum TextureRef {
     Solid,
-    Glyph(ID3D11ShaderResourceView),
+    Glyph(TextureView),
     /// An RGBA ClearType atlas page, drawn with `ps_cleartype` (see `cleartype`).
-    ClearType(ID3D11ShaderResourceView),
-    Image(ID3D11ShaderResourceView),
+    ClearType(TextureView),
+    Image(TextureView),
     /// A `<video>` picture: the same texture shows a new picture each generation.
     /// Its node id: a video in its own composition layer is drawn as a hole.
     Video(VideoView, u64, Arc<str>),
@@ -371,9 +386,10 @@ struct SurfaceRequest {
 /// What a `<video>` texture holds: RGBA, or the decoder's NV12 planes converted while drawn.
 #[derive(Clone)]
 pub(crate) enum VideoView {
-    Rgba(ID3D11ShaderResourceView),
+    Rgba(TextureView),
     Nv12 {
-        luma: ID3D11ShaderResourceView,
+        /// Its id stands for the texture both planes are of.
+        luma: TextureView,
         chroma: ID3D11ShaderResourceView,
         /// The picture's share of the texture (a decoder pads 1080 to 1088).
         uv: [f32; 2],
@@ -384,7 +400,7 @@ pub(crate) enum VideoView {
 }
 
 impl VideoView {
-    fn first(&self) -> &ID3D11ShaderResourceView {
+    fn first(&self) -> &TextureView {
         match self {
             Self::Rgba(view) | Self::Nv12 { luma: view, .. } => view,
         }
@@ -538,8 +554,16 @@ struct Backdrop {
 
 struct CachedImage {
     _texture: ID3D11Texture2D,
-    view: ID3D11ShaderResourceView,
+    view: TextureView,
     signature: (u64, u32, u32, ImageFormat, ImageAlphaType),
+}
+
+/// A texture written again with each new picture of its key, kept while its size is.
+struct Picture {
+    texture: ID3D11Texture2D,
+    view: TextureView,
+    size: (u32, u32),
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -651,7 +675,7 @@ fn union_masks(
 
 #[derive(Clone)]
 struct GlyphEntry {
-    view: Option<ID3D11ShaderResourceView>,
+    view: Option<TextureView>,
     /// The atlas page holding it; None for a blank glyph or a texture of its own.
     page: Option<usize>,
     /// RGBA (a colour emoji) instead of coverage.
@@ -663,9 +687,205 @@ struct GlyphEntry {
     height: u32,
 }
 
+/// A path fill's coverage as `D3d11PaintTarget::fill_coverage` draws it, relative to the
+/// pixel its box starts on: the rects it covers whole, and its edge pixels with where they
+/// sit in `view`: on `page` of `D3d11Graphics::path_atlases`, or in a texture of their own
+/// (larger than a page, or no page had room) (None: it has no edge pixels).
+struct PathMask {
+    page: Option<usize>,
+    view: Option<TextureView>,
+    solid: Vec<[u16; 4]>,
+    edges: Vec<([u16; 4], [f32; 4])>,
+}
+
+/// A mask whose edges are larger than a path page, with the bytes it holds (texels, key and
+/// runs) and the last frame it was drawn (`D3d11Graphics::glyph_frame`).
+struct OwnMask {
+    mask: Arc<PathMask>,
+    bytes: usize,
+    drawn: u64,
+}
+
+/// Path fills' coverage by `path_mask_key`: on a path page while the page keeps it, in a
+/// texture of its own while `OWN_BYTES` holds it with the ones drawn since.
+#[derive(Default)]
+struct PathMasks {
+    masks: HashMap<Box<[u64]>, Arc<PathMask>>,
+    /// Per path page, the bytes of the keys of the masks on it.
+    key_bytes: [usize; MAX_PATH_ATLASES],
+    own: HashMap<Box<[u64]>, OwnMask>,
+    own_bytes: usize,
+}
+
+impl PathMasks {
+    /// The bytes of keys a page's masks may hold. Texels alone bound how many masks a page
+    /// keeps, not how long their outlines are: a 10 000-point chart line stroked anew each
+    /// frame keys ~1 MB for a few thousand texels.
+    const PAGE_KEY_BYTES: usize = 4 << 20;
+    /// The bytes masks in textures of their own may hold: a hairline crosshatch over a
+    /// 1280×1000 window holds ~4 MB.
+    const OWN_BYTES: usize = 16 << 20;
+
+    /// The mask kept under `key`, drawn in `frame`.
+    fn get(&mut self, key: &[u64], frame: u64) -> Option<Arc<PathMask>> {
+        if let Some(mask) = self.masks.get(key) {
+            return Some(mask.clone());
+        }
+        let own = self.own.get_mut(key)?;
+        own.drawn = frame;
+        Some(own.mask.clone())
+    }
+
+    /// Keeps `mask`, in a texture of its own and holding `bytes` besides its key, under `key`,
+    /// drawn in `frame`: the masks drawn longest ago go to make room. One larger than all of
+    /// them together is not kept.
+    fn insert_own(&mut self, key: Box<[u64]>, mask: Arc<PathMask>, bytes: usize, frame: u64) {
+        let bytes = bytes + size_of_val(&*key);
+        if bytes > Self::OWN_BYTES {
+            return;
+        }
+        if self.own_bytes + bytes > Self::OWN_BYTES {
+            let mut drawn: Vec<(u64, usize)> = self
+                .own
+                .values()
+                .map(|own| (own.drawn, own.bytes))
+                .collect();
+            drawn.sort_unstable();
+            let (mut freed, mut last) = (0, 0);
+            for (frame, held) in drawn {
+                if self.own_bytes - freed + bytes <= Self::OWN_BYTES {
+                    break;
+                }
+                (freed, last) = (freed + held, frame);
+            }
+            self.own.retain(|_, own| own.drawn > last);
+            self.own_bytes = self.own.values().map(|own| own.bytes).sum();
+        }
+        self.own_bytes += bytes;
+        self.own.insert(
+            key,
+            OwnMask {
+                mask,
+                bytes,
+                drawn: frame,
+            },
+        );
+    }
+
+    /// Whether masks may still go on `page`.
+    fn page_open(&self, page: usize) -> bool {
+        self.key_bytes[page] < Self::PAGE_KEY_BYTES
+    }
+
+    /// Keeps `mask`, on `page`, under `key`, unless that key alone is more than a page holds.
+    fn insert(&mut self, page: usize, key: Box<[u64]>, mask: Arc<PathMask>) {
+        let bytes = size_of_val(&*key);
+        if bytes <= Self::PAGE_KEY_BYTES {
+            self.key_bytes[page] += bytes;
+            self.masks.insert(key, mask);
+        }
+    }
+
+    /// Forgets the masks on `page`, emptied for others.
+    fn evict(&mut self, page: usize) {
+        self.masks.retain(|_, mask| mask.page != Some(page));
+        self.key_bytes[page] = 0;
+    }
+}
+
+/// The widest run of edge pixels a path mask packs, and the width of the rows it packs them
+/// in on a path page.
+const PATH_ROW: u16 = 256;
+
+/// Where the runs of a path mask's edge pixels (`columns` wide, four rows tall, in order) go:
+/// in rows `PATH_ROW` wide on a path page when they fit one (true), else in rows as wide as
+/// a texture of their own can be. Each run's top-left, and the width and height they take.
+fn pack_edge_runs(columns: &[u16]) -> (bool, Vec<(u32, u32)>, u32, u32) {
+    let pack = |row: u32| {
+        let (mut x, mut y, mut width) = (0, 0, 0);
+        let places: Vec<(u32, u32)> = columns
+            .iter()
+            .map(|&columns| {
+                let columns = u32::from(columns);
+                if x + columns > row {
+                    (x, y) = (0, y + 4);
+                }
+                let place = (x, y);
+                x += columns;
+                width = width.max(x);
+                place
+            })
+            .collect();
+        (places, width, y + 4)
+    };
+    // A page leaves a texel of gap after each allocation.
+    let (places, width, height) = pack(u32::from(PATH_ROW));
+    if width < GLYPH_ATLAS_SIZE && height < GLYPH_ATLAS_SIZE {
+        return (true, places, width, height);
+    }
+    let (places, width, height) = pack(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+    (false, places, width, height)
+}
+
+/// What tells path fills' coverage apart, exactly: the fill rule, the size of the box it is
+/// cut to, and each element of the outline with its points from `origin`, bit for bit.
+fn path_mask_key(fill: Fill, path: &BezPath, origin: Point, size: (u16, u16)) -> Box<[u64]> {
+    use vello::kurbo::PathEl;
+    let mut key = vec![
+        u64::from(fill == Fill::EvenOdd),
+        u64::from(size.0) << 16 | u64::from(size.1),
+    ];
+    for element in path.elements() {
+        let (tag, points): (u64, &[Point]) = match element {
+            PathEl::MoveTo(a) => (0, std::slice::from_ref(a)),
+            PathEl::LineTo(a) => (1, std::slice::from_ref(a)),
+            PathEl::QuadTo(a, b) => (2, &[*a, *b]),
+            PathEl::CurveTo(a, b, c) => (3, &[*a, *b, *c]),
+            PathEl::ClosePath => (4, &[]),
+        };
+        key.push(tag);
+        for point in points {
+            key.push((point.x - origin.x).to_bits());
+            key.push((point.y - origin.y).to_bits());
+        }
+    }
+    key.into_boxed_slice()
+}
+
+/// The strips of `path` (device pixels) cut to the `size` box from `origin`, from the CPU
+/// renderer's rasterizer: each pixel's coverage by area.
+fn path_strips(
+    fill: Fill,
+    path: &BezPath,
+    origin: Point,
+    size: (u16, u16),
+) -> vello_common::strip_generator::StripStorage {
+    use vello_common::fearless_simd::Level;
+    use vello_common::strip_generator::{StripGenerator, StripStorage};
+    let level = Level::try_detect().unwrap_or(Level::baseline());
+    let mut strips = StripStorage::default();
+    StripGenerator::new(size.0, size.1, level).generate_filled_path(
+        path.iter(),
+        fill,
+        Affine::translate(-origin.to_vec2()),
+        None,
+        &mut strips,
+        None,
+    );
+    strips
+}
+
+/// The pages an allocation goes on: glyphs' coverage, colour glyphs, paths' coverage.
+#[derive(Clone, Copy, PartialEq)]
+enum Pages {
+    Coverage,
+    Color,
+    Paths,
+}
+
 struct GlyphAtlas {
     _texture: ID3D11Texture2D,
-    view: ID3D11ShaderResourceView,
+    view: TextureView,
     /// Edge in texels, and bytes per texel (1: coverage, 4: RGBA).
     size: u32,
     texel_bytes: u32,
@@ -747,10 +967,7 @@ fn sampled_pages(atlases: &[GlyphAtlas], commands: &[DrawCommand]) -> Vec<bool> 
             texture: TextureRef::Glyph(view) | TextureRef::ClearType(view),
             ..
         } = command
-            && let Some(page) = atlases.iter().position(|atlas| {
-                windows::core::Interface::as_raw(&atlas.view)
-                    == windows::core::Interface::as_raw(view)
-            })
+            && let Some(page) = atlases.iter().position(|atlas| atlas.view.id == view.id)
         {
             sampled[page] = true;
         }
@@ -919,6 +1136,8 @@ pub(crate) struct D3d11Graphics {
     frame_hashes: Vec<u64>,
     frame_raw_bounds: Vec<[f32; 4]>,
     images: HashMap<String, CachedImage>,
+    /// Pictures the CPU replaces as a whole (a canvas's bitmap, a video frame read back).
+    pictures: HashMap<String, Picture>,
     /// Current `<video>` pictures by node id: textures the video decoder writes.
     video_views: HashMap<String, VideoView>,
     hwnd: HWND,
@@ -976,8 +1195,8 @@ pub(crate) struct D3d11Graphics {
     popup_error: Option<String>,
     /// A frame was prepared since the popups were last drawn.
     popups_fresh: bool,
-    /// Bumped as a texture's content or address may now stand for something else (the same
-    /// moments the tile hashes are forgotten for it): popups drawn before draw again.
+    /// Bumped as a texture's content may now stand for something else (the same moments the
+    /// tile hashes are forgotten for it): popups drawn before draw again.
     texture_epoch: u64,
     /// Videos whose layer could not be made (no YUV swap chains): drawn in the frame.
     overlay_blocked: HashSet<String>,
@@ -998,6 +1217,12 @@ pub(crate) struct D3d11Graphics {
     uploaded_images: Vec<String>,
     missing_images: Vec<String>,
     glyphs: HashMap<GlyphKey, GlyphEntry>,
+    path_masks: PathMasks,
+    /// Pages of path fills' edge coverage, apart from the glyphs' so that paths drawn anew
+    /// every frame cannot push text out.
+    path_atlases: Vec<GlyphAtlas>,
+    /// This frame draws from every full path page, so no page can be emptied.
+    path_pages_full: bool,
     glyph_outlines: HashMap<GlyphKey, vello::kurbo::BezPath>,
     /// Variable-font instances by their normalized coordinates, numbered from 1 for glyph
     /// keys (an instance is looked up once per run, not copied into every glyph's key).
@@ -1021,6 +1246,10 @@ pub(crate) struct D3d11Graphics {
     /// `textRendering: "cleartype"`: DirectWrite glyphs and their own atlas pages.
     cleartype: cleartype::ClearType,
     prepared: bool,
+    /// The background `render` drew and presented the prepared frame over; `None` until then.
+    drawn: Option<[f32; 4]>,
+    /// The prepared frame's vertices, indices and states are in their GPU buffers.
+    uploaded: std::cell::Cell<bool>,
 }
 
 /// What the painter paints a D3D11 frame into: display items, each encoded by the batcher.
@@ -1209,6 +1438,7 @@ impl D3d11Graphics {
             frame_hashes: Vec::new(),
             frame_raw_bounds: Vec::new(),
             images: HashMap::default(),
+            pictures: HashMap::default(),
             video_views: HashMap::default(),
             hwnd,
             factory,
@@ -1250,6 +1480,9 @@ impl D3d11Graphics {
             uploaded_images: Vec::new(),
             missing_images: Vec::new(),
             glyphs: HashMap::default(),
+            path_masks: PathMasks::default(),
+            path_atlases: Vec::new(),
+            path_pages_full: false,
             glyph_outlines: HashMap::default(),
             glyph_coords: HashMap::default(),
             glyph_atlases: vec![first_atlas],
@@ -1262,6 +1495,8 @@ impl D3d11Graphics {
             scale_context: ScaleContext::new(),
             cleartype: cleartype::ClearType::default(),
             prepared: false,
+            drawn: None,
+            uploaded: std::cell::Cell::new(false),
         };
         // A window swap chain has no alpha: a transparent window starts in composition.
         if transparent && graphics.enter_composition().is_err() {
@@ -1293,12 +1528,15 @@ impl D3d11Graphics {
         // Positions are in this size's device coordinates, and glyph quads point into
         // the atlas pages: a new size or atlas makes the old spans unusable.
         let reusable = same_size && !self.glyph_atlas_exhausted && !span_reuse_disabled();
+        self.drawn = None;
+        self.uploaded.set(false);
         std::mem::swap(&mut self.vertices, &mut self.previous.vertices);
         std::mem::swap(&mut self.states, &mut self.previous.states);
         self.reset_states();
         std::mem::swap(&mut self.indices, &mut self.previous.indices);
         std::mem::swap(&mut self.commands, &mut self.previous.commands);
-        self.previous.spans = std::mem::take(&mut self.spans);
+        std::mem::swap(&mut self.spans, &mut self.previous.spans);
+        self.spans.clear();
         std::mem::swap(&mut self.frame_hashes, &mut self.previous.hashes);
         std::mem::swap(&mut self.frame_raw_bounds, &mut self.previous.raw_bounds);
         self.frame_hashes.clear();
@@ -1324,6 +1562,7 @@ impl D3d11Graphics {
         self.beyond_open = None;
         self.glyph_frame += 1;
         self.glyph_pages_full = [false; 2];
+        self.path_pages_full = false;
         self.unpaged_glyphs.prune(self.glyph_frame);
         // Last frame drew more glyphs than the pages hold (or one larger than a page), in
         // textures of their own: start the cache over.
@@ -1364,13 +1603,10 @@ impl D3d11Graphics {
         self.sync_overlays();
         self.sync_spin_layers();
         self.sync_window_backdrops();
-        let images = self.images.len();
         self.images
             .retain(|key, _| self.used_images.contains(key) || self.pinned_images.contains(key));
-        if self.images.len() != images {
-            self.tile_hashes.clear();
-            self.texture_epoch += 1;
-        }
+        self.pictures
+            .retain(|key, _| self.used_images.contains(key));
         self.prepared = true;
         self.popups_fresh = true;
         Ok(())
@@ -1786,7 +2022,7 @@ impl D3d11Graphics {
         }
         self.fill_layer(id, view, bt709)
             .map(|()| true)
-            .map_err(|error| D3d11Error::RecoverDevice(format!("video layer present: {error}")))
+            .map_err(|error| self.classify_gpu_error("video layer present", error))
     }
 
     /// Puts a picture into video `id`'s layer: copied as is (NV12), or drawn as one
@@ -1889,7 +2125,7 @@ impl D3d11Graphics {
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.image_sampler.clone())]));
             self.context
-                .PSSetShaderResources(0, Some(&[Some(luma.clone()), Some(chroma.clone())]));
+                .PSSetShaderResources(0, Some(&[Some(luma.view.clone()), Some(chroma.clone())]));
             self.context.OMSetBlendState(None, None, u32::MAX);
             self.context.OMSetDepthStencilState(None, 0);
             self.context.Draw(4, 0);
@@ -1917,8 +2153,21 @@ impl D3d11Graphics {
         )
     }
 
-    pub(crate) fn pin_images<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>) {
-        self.pinned_images = keys.into_iter().cloned().collect();
+    pub(crate) fn pin_images<S: std::hash::BuildHasher>(
+        &mut self,
+        keys: &std::collections::HashSet<String, S>,
+    ) {
+        Self::repin(&mut self.pinned_images, keys);
+    }
+
+    /// `pinned` made the same set as `keys`, rebuilt only when it is not.
+    fn repin<S: std::hash::BuildHasher>(
+        pinned: &mut HashSet<String>,
+        keys: &std::collections::HashSet<String, S>,
+    ) {
+        if keys.len() != pinned.len() || !keys.iter().all(|key| pinned.contains(key)) {
+            *pinned = keys.iter().cloned().collect();
+        }
     }
 
     /// GPU milliseconds of the frames whose timings arrived since the last call.
@@ -1981,6 +2230,18 @@ impl D3d11Graphics {
             return Err(D3d11Error::FatalGpu(
                 "D3D11 frame was not prepared before presentation".into(),
             ));
+        }
+        // Nothing prepared since this frame was presented over this background: the window
+        // and its popups show it already, and drawing it again would find no damage and so
+        // not present (a composition chain, or a frame without tile hashes, presents every
+        // time, which also paces frames on vsync). Drawing it is what finds a removed device.
+        if self.drawn == Some(background.components)
+            && self.composition.is_none()
+            && !self.tile_hashes.is_empty()
+            && !partial_redraw_disabled()
+            && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+        {
+            return Ok(());
         }
         // Popups show with the frame that prepared them: placed (and their commands left out
         // of the window's passes) before it draws, drawn after it presents.
@@ -2060,6 +2321,7 @@ impl D3d11Graphics {
             self.retired_composition = None;
             self.retired_chain = None;
         }
+        self.drawn = Some(background.components);
         Ok(())
     }
 
@@ -2079,6 +2341,18 @@ impl D3d11Graphics {
 
     pub(crate) fn has_beyond_area(&self) -> bool {
         self.beyond_area.is_some()
+    }
+
+    /// Where path fills are rasterized (device pixels): the window, or, while an overlay is
+    /// painted past it into a popup, where the tree places overlays.
+    fn coverage_area(&self) -> [f32; 4] {
+        let client = [0.0, 0.0, self.width as f32, self.height as f32];
+        match self.beyond_area {
+            Some(work) if self.beyond_open.is_some() && self.draws_beyond_root() => {
+                placement_area(client, work)
+            }
+            _ => client,
+        }
     }
 
     /// Why popup windows stopped, once.
@@ -2173,14 +2447,7 @@ impl D3d11Graphics {
         let area = self
             .beyond_area
             .filter(|_| self.draws_beyond_root())
-            .map(|area| {
-                [
-                    area[0].min(client[0]),
-                    area[1].min(client[1]),
-                    area[2].max(client[2]),
-                    area[3].max(client[3]),
-                ]
-            });
+            .map(|work| placement_area(client, work));
         let requests = std::mem::take(&mut self.beyond_requests);
         if let Some(popups) = &mut self.popups {
             popups
@@ -2305,7 +2572,20 @@ impl D3d11Graphics {
     fn draw_frame(&mut self, background: Color) -> Result<(), String> {
         self.present_rects = None;
         self.ensure_gpu_buffers()?;
-        self.upload_frame_buffers()?;
+        // The buffers go up before the first draw that reads them, but first thing when a
+        // removed device must fail the upload (even with them up since a capture), or when
+        // popups, drawn after the present, may read them.
+        let popups_shown = self.popups_fresh
+            && self
+                .popups
+                .as_ref()
+                .is_some_and(|popups| !popups.shown.is_empty());
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            self.uploaded.set(false);
+            self.upload_frame_buffers()?;
+        } else if popups_shown {
+            self.upload_frame_buffers()?;
+        }
         let mut bg = rgba(background);
         if self.transparent {
             // Premultiplied, as the composition swap chain is.
@@ -2314,39 +2594,7 @@ impl D3d11Graphics {
             // The UI swap chain has alpha now; the window itself stays opaque.
             bg[3] = 1.0;
         }
-        unsafe {
-            self.context.RSSetState(&self.rasterizer);
-            self.context.IASetInputLayout(&self.input_layout);
-            self.context
-                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            let stride = size_of::<Vertex>() as u32;
-            let offset = 0_u32;
-            let buffers = [Some(self.vertex_buffer.clone())];
-            let strides = [stride];
-            let offsets = [offset];
-            self.context.IASetVertexBuffers(
-                0,
-                1,
-                Some(buffers.as_ptr()),
-                Some(strides.as_ptr()),
-                Some(offsets.as_ptr()),
-            );
-            self.context
-                .IASetIndexBuffer(&self.index_buffer, DXGI_FORMAT_R32_UINT, 0);
-            self.context.VSSetShader(&self.vertex_shader, None);
-            self.context
-                .VSSetConstantBuffers(0, Some(&[Some(self.target_transform.clone())]));
-            self.context
-                .VSSetShaderResources(2, Some(&[Some(self.state_view.clone())]));
-            self.context.PSSetShader(&self.pixel_shader, None);
-            self.context.PSSetConstantBuffers(
-                1,
-                Some(&[
-                    Some(self.glass_params.clone()),
-                    Some(self.glass_shapes.clone()),
-                ]),
-            );
-        }
+        self.bind_pipeline();
         let has_glass = self
             .commands
             .iter()
@@ -2365,7 +2613,11 @@ impl D3d11Graphics {
         // Each tile replays the commands that touch it. The vertex shader maps window
         // NDC onto the tile (scale W/T, H/T plus an offset) so the viewport stays the
         // tile itself; a negative viewport origin hung Intel's driver on some scenes.
-        let bounds = self.command_bounds();
+        let mut bounds = self.command_bounds();
+        // What is painted apart is no part of the window's frame, nor of its damage.
+        for range in &self.detached {
+            bounds[range.clone()].fill([0.0; 4]);
+        }
         let command_hashes = self.command_hashes();
         let backbuffer: ID3D11Texture2D =
             unsafe { self.swap_chain.GetBuffer(0) }.map_err(win_error)?;
@@ -2388,6 +2640,14 @@ impl D3d11Graphics {
         }
         let size = MSAA_TILE as f32;
         let mut hashes = std::mem::take(&mut self.tile_hashes);
+        let tile_hashes = Self::tile_hashes_of(
+            &self.commands,
+            (self.width, self.height),
+            &bounds,
+            &command_hashes,
+            bg,
+            MSAA_TILE,
+        );
         let mut changed = Vec::new();
         let (Some(tile), Some(cache)) = (&self.tile, &self.frame_cache) else {
             return Err("D3D11 MSAA tile is unavailable".into());
@@ -2396,9 +2656,8 @@ impl D3d11Graphics {
         for y in (0..self.height).step_by(MSAA_TILE as usize) {
             for x in (0..self.width).step_by(MSAA_TILE as usize) {
                 let (left, top) = (x as f32, y as f32);
-                let area = [left, top, left + size, top + size];
                 let slot = (y / MSAA_TILE) as usize * columns + (x / MSAA_TILE) as usize;
-                let hash = self.tile_hash(area, &bounds, &command_hashes, bg);
+                let hash = tile_hashes[slot];
                 if hashes[slot] == hash {
                     continue;
                 }
@@ -2409,51 +2668,11 @@ impl D3d11Graphics {
                     (left + size).min(self.width as f32),
                     (top + size).min(self.height as f32),
                 ]);
-                let transform = tile_transform(self.width, self.height, x, y);
-                upload_dynamic(
-                    &self.context,
-                    &self.target_transform,
-                    bytemuck::cast_slice(&transform),
-                )?;
-                unsafe {
-                    self.context.OMSetRenderTargets(
-                        Some(&[Some(tile.color_view.clone())]),
-                        Some(&tile.depth_view),
-                    );
-                    self.context.ClearRenderTargetView(&tile.color_view, &bg);
-                    self.context
-                        .ClearDepthStencilView(&tile.depth_view, clear_stencil, 1.0, 0);
-                }
-                self.replay(Some(area), &bounds);
-                let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: MSAA_TILE.min(self.width - x),
-                    bottom: MSAA_TILE.min(self.height - y),
-                    back: 1,
-                };
-                unsafe {
-                    self.context.OMSetRenderTargets(None, None);
-                    self.context.ResolveSubresource(
-                        &tile.resolved,
-                        0,
-                        &tile.color,
-                        0,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                    );
-                    self.context.CopySubresourceRegion(
-                        cache,
-                        0,
-                        x,
-                        y,
-                        0,
-                        &tile.resolved,
-                        0,
-                        Some(&region),
-                    );
-                }
+                self.draw_msaa_tile(tile, cache, (x, y), bg, clear_stencil, &bounds)?;
             }
+        }
+        if !hashes_fresh && gpu_damage_check() {
+            self.check_msaa_tiles(tile, cache, bg, clear_stencil, &bounds)?;
         }
         unsafe {
             self.context.PSSetShaderResources(0, Some(&[None]));
@@ -2466,6 +2685,97 @@ impl D3d11Graphics {
             self.present_rects = Some(merge_rects(changed).into_iter().map(to_rect).collect());
         }
         Ok(())
+    }
+
+    /// Draws the MSAA tile whose corner is `at` (window pixels) and copies it, resolved, to the
+    /// same place in `target`.
+    fn draw_msaa_tile(
+        &self,
+        tile: &MsaaTile,
+        target: &ID3D11Texture2D,
+        at: (u32, u32),
+        bg: [f32; 4],
+        clear_stencil: u32,
+        bounds: &[[f32; 4]],
+    ) -> Result<(), String> {
+        let (x, y) = at;
+        let (left, top, size) = (x as f32, y as f32, MSAA_TILE as f32);
+        self.upload_frame_buffers()?;
+        let transform = tile_transform(self.width, self.height, x, y);
+        upload_dynamic(
+            &self.context,
+            &self.target_transform,
+            bytemuck::cast_slice(&transform),
+        )?;
+        unsafe {
+            self.context.OMSetRenderTargets(
+                Some(&[Some(tile.color_view.clone())]),
+                Some(&tile.depth_view),
+            );
+            self.context.ClearRenderTargetView(&tile.color_view, &bg);
+            self.context
+                .ClearDepthStencilView(&tile.depth_view, clear_stencil, 1.0, 0);
+        }
+        self.replay(Some([left, top, left + size, top + size]), bounds);
+        let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: MSAA_TILE.min(self.width - x),
+            bottom: MSAA_TILE.min(self.height - y),
+            back: 1,
+        };
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+            self.context.ResolveSubresource(
+                &tile.resolved,
+                0,
+                &tile.color,
+                0,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            );
+            self.context.CopySubresourceRegion(
+                target,
+                0,
+                x,
+                y,
+                0,
+                &tile.resolved,
+                0,
+                Some(&region),
+            );
+        }
+        Ok(())
+    }
+
+    /// TARVE_GPU_DAMAGE_CHECK=1: after an MSAA frame kept tiles from earlier frames, draws every
+    /// tile afresh into another texture and fails if it differs from the frame. For tests.
+    fn check_msaa_tiles(
+        &self,
+        tile: &MsaaTile,
+        frame: &ID3D11Texture2D,
+        bg: [f32; 4],
+        clear_stencil: u32,
+        bounds: &[[f32; 4]],
+    ) -> Result<(), String> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { frame.GetDesc(&mut desc) };
+        let mut fresh = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut fresh)) }.map_err(win_error)?;
+        let fresh = fresh.ok_or("D3D11 MSAA check texture was not created")?;
+        for y in (0..self.height).step_by(MSAA_TILE as usize) {
+            for x in (0..self.width).step_by(MSAA_TILE as usize) {
+                self.draw_msaa_tile(tile, &fresh, (x, y), bg, clear_stencil, bounds)?;
+            }
+        }
+        let expected = self.read_pixels(&fresh)?;
+        let actual = self.read_pixels(frame)?;
+        match frame_mismatch(&expected, &actual, self.width as usize) {
+            Some(mismatch) => Err(format!(
+                "D3D11 MSAA tiles kept from earlier frames differ from a full redraw in {mismatch}"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Single-sample frame: redraws the changed tiles of the retained canvas (all of
@@ -2505,6 +2815,9 @@ impl D3d11Graphics {
         // Nothing changed and nothing to present: the back buffer is not touched either.
         if damage.as_ref().is_some_and(Vec::is_empty) && self.composition.is_none() {
             return Ok(());
+        }
+        if damage.as_ref().is_none_or(|rects| !rects.is_empty()) {
+            self.upload_frame_buffers()?;
         }
         self.current_target = Some((canvas.view.clone(), canvas.texture.clone()));
         unsafe {
@@ -2645,7 +2958,14 @@ impl D3d11Graphics {
         }
         let command_hashes = self.command_hashes();
         let mut hashes = std::mem::take(&mut self.tile_hashes);
-        let tile_hashes = self.tile_hashes_of(bounds, &command_hashes, bg, columns);
+        let tile_hashes = Self::tile_hashes_of(
+            &self.commands,
+            (width, height),
+            bounds,
+            &command_hashes,
+            bg,
+            edge,
+        );
         // TARVE_GPU_DAMAGE_CHECK=1 also checks the one-pass tile hashes against a pass per tile.
         if gpu_damage_check() {
             for y in (0..height).step_by(edge as usize) {
@@ -2659,7 +2979,7 @@ impl D3d11Graphics {
                     let slot = (y / edge) as usize * columns + (x / edge) as usize;
                     assert_eq!(
                         tile_hashes[slot],
-                        self.tile_hash(area, bounds, &command_hashes, bg),
+                        Self::tile_hash(&self.commands, area, bounds, &command_hashes, bg),
                         "tile hash at {x},{y}"
                     );
                 }
@@ -2716,6 +3036,7 @@ impl D3d11Graphics {
             .render_target
             .clone()
             .ok_or("D3D11 render target is unavailable")?;
+        self.upload_frame_buffers()?;
         self.current_target = Some((render_target.clone(), backbuffer.clone()));
         unsafe {
             self.context.ClearRenderTargetView(&render_target, &bg);
@@ -2732,34 +3053,11 @@ impl D3d11Graphics {
         }
         let expected = self.read_pixels(backbuffer)?;
         let actual = self.read_pixels(&canvas.texture)?;
-        let width = self.width as usize;
-        let (mut wrong, mut worst) = (0_usize, 0_i32);
-        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-        for (index, (a, b)) in expected
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(actual.as_chunks::<4>().0)
-            .enumerate()
-        {
-            let delta = a
-                .iter()
-                .zip(b)
-                .map(|(a, b)| (*a as i32 - *b as i32).abs())
-                .max()
-                .unwrap_or(0);
-            if delta > 2 {
-                wrong += 1;
-                worst = worst.max(delta);
-                let (x, y) = (index % width, index / width);
-                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-            }
-        }
         // Present what the full redraw produced either way.
         unsafe { self.context.CopyResource(backbuffer, &canvas.texture) };
-        if wrong > 0 {
+        if let Some(mismatch) = frame_mismatch(&expected, &actual, self.width as usize) {
             return Err(format!(
-                "D3D11 partial redraw differs from a full redraw in {wrong} pixels within {x0},{y0}..{x1},{y1} (by up to {worst})"
+                "D3D11 partial redraw differs from a full redraw in {mismatch}"
             ));
         }
         Ok(())
@@ -2848,7 +3146,7 @@ impl D3d11Graphics {
                     TextureRef::Solid => 0,
                     TextureRef::Glyph(view)
                     | TextureRef::ClearType(view)
-                    | TextureRef::Image(view) => windows::core::Interface::as_raw(view) as u64,
+                    | TextureRef::Image(view) => view.id,
                     // A new picture in the same texture must repaint its tiles.
                     // A hole for a composition layer stays the same as pictures change.
                     TextureRef::Video(_, _, id) if self.punched.contains(&**id) => {
@@ -2858,10 +3156,9 @@ impl D3d11Graphics {
                         mix_hash(PUNCH_HASH, hash_str(id))
                     }
                     TextureRef::Hole(_) => 0,
-                    TextureRef::Video(view, generation, _) => mix_hash(
-                        windows::core::Interface::as_raw(view.first()) as u64,
-                        *generation,
-                    ),
+                    TextureRef::Video(view, generation, _) => {
+                        mix_hash(view.first().id, *generation)
+                    }
                 },
             ),
             DrawCommand::PushClip { first, count } => (1, *first, *count, 0),
@@ -2880,31 +3177,55 @@ impl D3d11Graphics {
                 (3, quad.0, quad.1, seed)
             }
         };
-        let mut hash = mix_hash(mix_hash(mix_hash(0, tag), texture), u64::from(count));
-        for &vertex in &self.indices[first as usize..(first + count) as usize] {
-            let vertex = &self.vertices[vertex as usize];
+        Self::hash_triangles(
+            mix_hash(mix_hash(mix_hash(0, tag), texture), u64::from(count)),
+            &self.indices[first as usize..(first + count) as usize],
+            &self.vertices,
+            &self.state_hashes,
+        )
+    }
+
+    /// `hash` folded with the triangles `indices` make of `vertices`: each vertex of the range
+    /// the indices span once (a quad's shared corners are not hashed again), then the indices
+    /// into it.
+    fn hash_triangles(
+        mut hash: u64,
+        indices: &[u32],
+        vertices: &[Vertex],
+        state_hashes: &[u64],
+    ) -> u64 {
+        let (low, high) = indices.iter().fold((u32::MAX, 0), |(low, high), &index| {
+            (low.min(index), high.max(index))
+        });
+        if low > high {
+            return hash;
+        }
+        for vertex in &vertices[low as usize..=high as usize] {
             let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(vertex));
             // The state by what it holds: its index differs from frame to frame.
             for word in &words[..words.len() - 1] {
                 hash = mix_hash(hash, u64::from(*word));
             }
-            hash = mix_hash(hash, self.state_hashes[vertex.state as usize]);
+            hash = mix_hash(hash, state_hashes[vertex.state as usize]);
+        }
+        for &index in indices {
+            hash = mix_hash(hash, u64::from(index - low));
         }
         hash
     }
 
-    /// `tile_hash` of every tile, in one pass over the commands: each command folds into
-    /// the tiles its bounds touch only (a pass per tile over every command cost ~5 ms
-    /// for a frame of 3,000 boxes).
+    /// `tile_hash` of every `edge`-sided tile inside the `width` × `height` window, in one pass
+    /// over the commands: each command folds into the tiles its bounds touch only (a pass per
+    /// tile over every command cost ~5 ms for a frame of 3,000 boxes).
     fn tile_hashes_of(
-        &self,
+        commands: &[DrawCommand],
+        (width, height): (u32, u32),
         bounds: &[[f32; 4]],
         command_hashes: &[u64],
         background: [f32; 4],
-        columns: usize,
+        edge: u32,
     ) -> Vec<u64> {
-        let (width, height) = (self.width, self.height);
-        let edge = damage_tile();
+        let columns = width.div_ceil(edge) as usize;
         let rows = height.div_ceil(edge) as usize;
         let mut start = 0_u64;
         for channel in background {
@@ -2913,7 +3234,7 @@ impl D3d11Graphics {
         let mut hashes = vec![start; columns * rows];
         let tile = edge as f32;
         let mut clip_depth = 0_u64;
-        for (index, command) in self.commands.iter().enumerate() {
+        for (index, command) in commands.iter().enumerate() {
             let b = bounds[index];
             if b[0] < width as f32
                 && b[2] > 0.0
@@ -2963,7 +3284,7 @@ impl D3d11Graphics {
     /// stencil depth, plus the clear colour. Equal hashes mean equal pixels, so
     /// the cached tile is reused. Never zero, so a fresh cache entry misses.
     fn tile_hash(
-        &self,
+        commands: &[DrawCommand],
         area: [f32; 4],
         bounds: &[[f32; 4]],
         command_hashes: &[u64],
@@ -2974,7 +3295,7 @@ impl D3d11Graphics {
             hash = mix_hash(hash, u64::from(channel.to_bits()));
         }
         let mut clip_depth = 0_u64;
-        for (index, command) in self.commands.iter().enumerate() {
+        for (index, command) in commands.iter().enumerate() {
             let b = bounds[index];
             // An empty box draws nothing (`tile_hashes_of` skips it too).
             let drawn = b[0] < b[2] && b[1] < b[3];
@@ -3000,6 +3321,43 @@ impl D3d11Graphics {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
+        }
+    }
+
+    /// The rasterizer, shaders, buffers and layout the frame's commands draw with.
+    fn bind_pipeline(&self) {
+        unsafe {
+            self.context.RSSetState(&self.rasterizer);
+            self.context.IASetInputLayout(&self.input_layout);
+            self.context
+                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            let stride = size_of::<Vertex>() as u32;
+            let offset = 0_u32;
+            let buffers = [Some(self.vertex_buffer.clone())];
+            let strides = [stride];
+            let offsets = [offset];
+            self.context.IASetVertexBuffers(
+                0,
+                1,
+                Some(buffers.as_ptr()),
+                Some(strides.as_ptr()),
+                Some(offsets.as_ptr()),
+            );
+            self.context
+                .IASetIndexBuffer(&self.index_buffer, DXGI_FORMAT_R32_UINT, 0);
+            self.context.VSSetShader(&self.vertex_shader, None);
+            self.context
+                .VSSetConstantBuffers(0, Some(&[Some(self.target_transform.clone())]));
+            self.context
+                .VSSetShaderResources(2, Some(&[Some(self.state_view.clone())]));
+            self.context.PSSetShader(&self.pixel_shader, None);
+            self.context.PSSetConstantBuffers(
+                1,
+                Some(&[
+                    Some(self.glass_params.clone()),
+                    Some(self.glass_shapes.clone()),
+                ]),
+            );
         }
     }
 
@@ -3089,6 +3447,7 @@ impl D3d11Graphics {
         skip: &[std::ops::Range<usize>],
         backdrop: bool,
     ) {
+        debug_assert!(self.uploaded.get(), "D3D11 commands replayed before upload");
         let mut skips = skip.iter();
         let mut next_skip = skips.next();
         let visible = |index: usize| {
@@ -3131,7 +3490,7 @@ impl D3d11Graphics {
                         self.context
                             .PSSetSamplers(0, Some(&[Some(self.glyph_sampler.clone())]));
                         self.context
-                            .PSSetShaderResources(0, Some(&[Some(view.clone())]));
+                            .PSSetShaderResources(0, Some(&[Some(view.view.clone())]));
                     }
                     TextureRef::Video(view, _, _) => {
                         self.context
@@ -3139,11 +3498,11 @@ impl D3d11Graphics {
                         match view {
                             VideoView::Rgba(rgba) => self
                                 .context
-                                .PSSetShaderResources(0, Some(&[Some(rgba.clone())])),
+                                .PSSetShaderResources(0, Some(&[Some(rgba.view.clone())])),
                             VideoView::Nv12 { luma, chroma, .. } => {
                                 self.context.PSSetShaderResources(
                                     0,
-                                    Some(&[Some(luma.clone()), Some(chroma.clone())]),
+                                    Some(&[Some(luma.view.clone()), Some(chroma.clone())]),
                                 )
                             }
                         }
@@ -3152,7 +3511,7 @@ impl D3d11Graphics {
                         self.context
                             .PSSetSamplers(0, Some(&[Some(self.image_sampler.clone())]));
                         self.context
-                            .PSSetShaderResources(0, Some(&[Some(view.clone())]));
+                            .PSSetShaderResources(0, Some(&[Some(view.view.clone())]));
                     }
                 }
             }
@@ -3215,7 +3574,7 @@ impl D3d11Graphics {
                         TextureRef::Glyph(view)
                         | TextureRef::ClearType(view)
                         | TextureRef::Image(view) => {
-                            windows::core::Interface::as_raw(view) as usize
+                            windows::core::Interface::as_raw(&view.view) as usize
                         }
                         TextureRef::Hole(id) => {
                             // The surface's layer shows through (none yet: nothing to draw).
@@ -3238,7 +3597,7 @@ impl D3d11Graphics {
                             continue;
                         }
                         TextureRef::Video(view, _, _) => {
-                            windows::core::Interface::as_raw(view.first()) as usize
+                            windows::core::Interface::as_raw(&view.first().view) as usize
                         }
                     };
                     let cleartype = matches!(texture, TextureRef::ClearType(_));
@@ -3481,9 +3840,9 @@ impl D3d11Graphics {
         )
     }
 
-    /// Fuses the glass commands that share a `merge` key into the first of them: its
-    /// shape list grows, its quad and blur passes widen to the union, the others are
-    /// dropped. Later members therefore paint where the first one does, under what
+    /// Fuses the glass commands that share a `merge` key and a surface into the first of
+    /// them: its shape list grows, its quad and blur passes widen to the union, the others
+    /// are dropped. Later members therefore paint where the first one does, under what
     /// was painted between them. Runs once per prepared frame, before the vertex
     /// upload (every draw of the frame, presented or captured, replays the result).
     fn merge_glass(&mut self) {
@@ -3496,20 +3855,8 @@ impl D3d11Graphics {
                     continue;
                 }
             };
-            let mut absorbed = Vec::new();
-            for (later, command) in self.commands.iter().enumerate().skip(index + 1) {
-                if let DrawCommand::Glass {
-                    merge,
-                    shapes,
-                    region,
-                    ..
-                } = command
-                    && *merge == key
-                    && absorbed.len() + 1 < MAX_GLASS_SHAPES
-                {
-                    absorbed.push((later, shapes[0], *region));
-                }
-            }
+            let absorbed =
+                Self::glass_to_merge(&self.commands, &self.beyond_requests, index, key);
             if absorbed.is_empty() {
                 index += 1;
                 continue;
@@ -3568,9 +3915,77 @@ impl D3d11Graphics {
                 }
             }
             for (later, _, _) in absorbed.iter().rev() {
-                self.commands.remove(*later);
+                Self::remove_command(
+                    &mut self.commands,
+                    &mut self.known,
+                    &mut self.beyond_requests,
+                    &mut self.spans,
+                    *later,
+                );
             }
             index += 1;
+        }
+    }
+
+    /// The later glass commands `merge_glass` fuses into glass command `first`, with their
+    /// first shape and blur region: those with its `merge` key drawn to its surface (the
+    /// window or one popup), as many as one surface holds shapes.
+    fn glass_to_merge(
+        commands: &[DrawCommand],
+        beyond: &[BeyondRequest],
+        first: usize,
+        key: u64,
+    ) -> Vec<(usize, [f32; 6], [u32; 4])> {
+        let surface = |at: usize| {
+            beyond
+                .iter()
+                .position(|request| request.commands.contains(&at))
+        };
+        let own = surface(first);
+        let mut absorbed = Vec::new();
+        for (later, command) in commands.iter().enumerate().skip(first + 1) {
+            if let DrawCommand::Glass {
+                merge,
+                shapes,
+                region,
+                ..
+            } = command
+                && *merge == key
+                && surface(later) == own
+                && absorbed.len() + 1 < MAX_GLASS_SHAPES
+            {
+                absorbed.push((later, shapes[0], *region));
+            }
+        }
+        absorbed
+    }
+
+    /// Removes the frame's command `at` (`merge_glass` fuses glass): what the frame recorded of
+    /// its commands by index (reused spans' hashes and bounds, overlays past the window and
+    /// spans) keeps naming the same ones.
+    fn remove_command(
+        commands: &mut Vec<DrawCommand>,
+        known: &mut Vec<Option<(u64, [f32; 4])>>,
+        beyond: &mut [BeyondRequest],
+        spans: &mut HashMap<u64, RecordedSpan>,
+        at: usize,
+    ) {
+        commands.remove(at);
+        if at < known.len() {
+            known.remove(at);
+        }
+        let shift = |index: &mut usize| {
+            if *index > at {
+                *index -= 1;
+            }
+        };
+        for range in beyond.iter_mut().map(|request| &mut request.commands) {
+            shift(&mut range.start);
+            shift(&mut range.end);
+        }
+        for span in spans.values_mut() {
+            shift(&mut span.commands.0);
+            shift(&mut span.commands.1);
         }
     }
 
@@ -3585,6 +4000,7 @@ impl D3d11Graphics {
         // shown past the window as far as the window reaches.
         // An unchanged frame skips the back buffer: forget the tiles so all of it is drawn.
         self.tile_hashes.clear();
+        self.drawn = None;
         let punched = std::mem::take(&mut self.punched);
         let detached = std::mem::take(&mut self.detached);
         let drawn = self.draw_frame(background);
@@ -3675,6 +4091,7 @@ impl D3d11Graphics {
 
     fn ensure_gpu_buffers(&mut self) -> Result<(), String> {
         if self.vertices.len() > self.vertex_capacity {
+            self.uploaded.set(false);
             self.vertex_capacity = self.vertices.len().next_power_of_two().max(4096);
             self.vertex_buffer = create_dynamic_buffer(
                 &self.device,
@@ -3683,11 +4100,13 @@ impl D3d11Graphics {
             )?;
         }
         if self.states.len() > self.state_capacity {
+            self.uploaded.set(false);
             self.state_capacity = self.states.len().next_power_of_two().max(256);
             (self.state_buffer, self.state_view) =
                 create_state_buffer(&self.device, self.state_capacity)?;
         }
         if self.indices.len() > self.index_capacity {
+            self.uploaded.set(false);
             self.index_capacity = self.indices.len().next_power_of_two().max(8192);
             self.index_buffer = create_dynamic_buffer(
                 &self.device,
@@ -3698,7 +4117,11 @@ impl D3d11Graphics {
         Ok(())
     }
 
+    /// Puts the prepared frame's states, vertices and indices in their GPU buffers, once.
     fn upload_frame_buffers(&self) -> Result<(), String> {
+        if self.uploaded.get() {
+            return Ok(());
+        }
         upload_dynamic(
             &self.context,
             &self.state_buffer,
@@ -3713,7 +4136,9 @@ impl D3d11Graphics {
             &self.context,
             &self.index_buffer,
             bytemuck::cast_slice(&self.indices),
-        )
+        )?;
+        self.uploaded.set(true);
+        Ok(())
     }
 
     fn append_geometry(
@@ -3728,17 +4153,24 @@ impl D3d11Graphics {
         let vertex_base = self.vertices.len() as u32;
         let first = self.indices.len() as u32;
         let rgba = rgba(color);
+        let state = if points.is_empty() {
+            0
+        } else {
+            self.vertex_state([0.0; 4], [0.0; 4])
+        };
         for source in points {
             let texcoord = uv(*source);
             let p = transform * Point::new(f64::from(source.x), f64::from(source.y));
-            self.push_vertex(VertexIn {
-                pos: self.ndc(p.x as f32, p.y as f32),
-                uv: texcoord,
-                color: rgba,
-                mode,
-                params: [0.0; 4],
-                ..Default::default()
-            });
+            self.push_vertex(
+                VertexIn {
+                    pos: self.ndc(p.x as f32, p.y as f32),
+                    uv: texcoord,
+                    color: rgba,
+                    mode,
+                    params: [0.0; 4],
+                },
+                state,
+            );
         }
         self.indices
             .extend(indices.iter().map(|index| vertex_base + *index));
@@ -3765,16 +4197,18 @@ impl D3d11Graphics {
         let [[x0, y0], [x1, y1]] = area;
         // x0 > x1: nothing cut out.
         let (inner, shape) = exclude.unwrap_or(([1.0, 1.0, -1.0, -1.0], [0.0; 4]));
+        let state = self.vertex_state(shape, inner);
         for [x, y] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
-            self.push_vertex(VertexIn {
-                pos: self.ndc(x, y),
-                uv: [x - center[0], y - center[1]],
-                color: rgba,
-                mode: if invert { 4.0 } else { 3.0 },
-                params,
-                shape,
-                inner,
-            });
+            self.push_vertex(
+                VertexIn {
+                    pos: self.ndc(x, y),
+                    uv: [x - center[0], y - center[1]],
+                    color: rgba,
+                    mode: if invert { 4.0 } else { 3.0 },
+                    params,
+                },
+                state,
+            );
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -3785,10 +4219,10 @@ impl D3d11Graphics {
         });
     }
 
-    /// One quad whose pixels evaluate a solid rounded rectangle (mode 5) from its
-    /// distance field, antialiased like `fill_feathered`: full inside, fading
-    /// over the pixel that straddles the edge. Circles and pills this way cost
-    /// four vertices instead of a flattened, tessellated, feathered outline.
+    /// One quad whose pixels evaluate a solid rounded rectangle (mode 5): with
+    /// square corners each pixel's share of its area, otherwise from its distance
+    /// field, full inside, fading over the pixel that straddles the edge. Circles
+    /// and pills this way cost four vertices instead of a rasterized outline.
     fn append_round_rect_quad(
         &mut self,
         center: [f32; 2],
@@ -3831,16 +4265,18 @@ impl D3d11Graphics {
             center[0] + half[0] + 1.0,
             center[1] + half[1] + 1.0,
         );
+        let state = self.vertex_state(radii, widths);
         for [x, y] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
-            self.push_vertex(VertexIn {
-                pos: self.ndc(x, y),
-                uv: [x - center[0], y - center[1]],
-                color: rgba,
-                mode,
-                params: [half[0], half[1], radii[0], 0.0],
-                shape: radii,
-                inner: widths,
-            });
+            self.push_vertex(
+                VertexIn {
+                    pos: self.ndc(x, y),
+                    uv: [x - center[0], y - center[1]],
+                    color: rgba,
+                    mode,
+                    params: [half[0], half[1], radii[0], 0.0],
+                },
+                state,
+            );
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -3877,15 +4313,18 @@ impl D3d11Graphics {
         let mut pass = |mode: f32| {
             let first = self.indices.len() as u32;
             let base = self.vertices.len() as u32;
+            let state = self.vertex_state([0.0; 4], [0.0; 4]);
             for [x, y] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
-                self.push_vertex(VertexIn {
-                    pos: self.ndc(x, y),
-                    uv: [0.0, 0.0],
-                    color: [1.0; 4],
-                    mode,
-                    params: [0.0; 4],
-                    ..Default::default()
-                });
+                self.push_vertex(
+                    VertexIn {
+                        pos: self.ndc(x, y),
+                        uv: [0.0, 0.0],
+                        color: [1.0; 4],
+                        mode,
+                        params: [0.0; 4],
+                    },
+                    state,
+                );
             }
             self.indices
                 .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -3904,16 +4343,18 @@ impl D3d11Graphics {
             center[0] + half[0] + 1.0,
             center[1] + half[1] + 1.0,
         );
+        let state = self.vertex_state([radius; 4], [0.0; 4]);
         for [x, y] in [[qx0, qy0], [qx1, qy0], [qx1, qy1], [qx0, qy1]] {
-            self.push_vertex(VertexIn {
-                pos: self.ndc(x, y),
-                uv: [x - center[0], y - center[1]],
-                color: rgba,
-                mode: 8.0,
-                params: [half[0], half[1], radius, opacity],
-                shape: [radius; 4],
-                ..Default::default()
-            });
+            self.push_vertex(
+                VertexIn {
+                    pos: self.ndc(x, y),
+                    uv: [x - center[0], y - center[1]],
+                    color: rgba,
+                    mode: 8.0,
+                    params: [half[0], half[1], radius, opacity],
+                },
+                state,
+            );
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -3941,16 +4382,19 @@ impl D3d11Graphics {
         }
         let first = self.indices.len() as u32;
         let base = self.vertices.len() as u32;
+        let state = self.vertex_state([0.0; 4], [0.0; 4]);
         for (index, (point, color)) in points.iter().enumerate() {
             let p = transform * *point;
-            self.push_vertex(VertexIn {
-                pos: self.ndc(p.x as f32, p.y as f32),
-                uv: [0.0, 0.0],
-                color: rgba(color.multiply_alpha(opacity)),
-                mode: 0.0,
-                params: [0.0; 4],
-                ..Default::default()
-            });
+            self.push_vertex(
+                VertexIn {
+                    pos: self.ndc(p.x as f32, p.y as f32),
+                    uv: [0.0, 0.0],
+                    color: rgba(color.multiply_alpha(opacity)),
+                    mode: 0.0,
+                    params: [0.0; 4],
+                },
+                state,
+            );
             self.indices.push(base + index as u32);
         }
         self.commands.push(DrawCommand::Draw {
@@ -3960,18 +4404,25 @@ impl D3d11Graphics {
         });
     }
 
-    fn push_vertex(&mut self, vertex: VertexIn) {
-        let state = self.intern_state(VertexState {
+    /// The index of the state of a draw under the current clip and mask: `shape` the corner
+    /// radii of the rounded-rect modes (5, 9, glass) in device pixels, top-left first; `inner`
+    /// the ring's (9) border widths, top, right, bottom, left (the ring is the box minus the
+    /// box inset by them).
+    fn vertex_state(&mut self, shape: [f32; 4], inner: [f32; 4]) -> u32 {
+        self.intern_state(VertexState {
             clip: self.clip.rect,
             clip_radii: self.clip.radii,
             clip_m0: self.clip.m0,
             clip_m1: self.clip.m1,
-            shape: vertex.shape,
-            inner: vertex.inner,
+            shape,
+            inner,
             mask: self.mask.axis,
             mask_stops: self.mask.stops,
             mask_mode: [self.mask.mode, 0.0, 0.0, 0.0],
-        });
+        })
+    }
+
+    fn push_vertex(&mut self, vertex: VertexIn, state: u32) {
         self.vertices.push(Vertex {
             pos: vertex.pos,
             uv: vertex.uv,
@@ -4057,20 +4508,23 @@ impl D3d11Graphics {
                 (self.commands.last(), &texture),
                 (Some(DrawCommand::Draw { first: last_first, count, texture: TextureRef::Glyph(last) }), TextureRef::Glyph(view))
                     | (Some(DrawCommand::Draw { first: last_first, count, texture: TextureRef::ClearType(last) }), TextureRef::ClearType(view))
-                    if last_first + count == first && windows::core::Interface::as_raw(last) == windows::core::Interface::as_raw(view)
+                    if last_first + count == first && last.id == view.id
             );
+        let state = self.vertex_state([0.0; 4], [0.0; 4]);
         for ([x, y], [u, v]) in points
             .into_iter()
             .zip([[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
         {
-            self.push_vertex(VertexIn {
-                pos: self.ndc(x, y),
-                uv: [u, v],
-                color: rgba,
-                mode,
-                params: [0.0; 4],
-                ..Default::default()
-            });
+            self.push_vertex(
+                VertexIn {
+                    pos: self.ndc(x, y),
+                    uv: [u, v],
+                    color: rgba,
+                    mode,
+                    params: [0.0; 4],
+                },
+                state,
+            );
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -4085,8 +4539,10 @@ impl D3d11Graphics {
         });
     }
 
-    fn image_view(&mut self, key: &str, image: &ImageData) -> Option<ID3D11ShaderResourceView> {
-        self.used_images.insert(key.to_string());
+    fn image_view(&mut self, key: &str, image: &ImageData) -> Option<TextureView> {
+        if !self.used_images.contains(key) {
+            self.used_images.insert(key.to_string());
+        }
         let signature = (
             image.data.id(),
             image.width,
@@ -4117,10 +4573,68 @@ impl D3d11Graphics {
         let view = cached.view.clone();
         self.images.insert(key.to_string(), cached);
         self.uploaded_images.push(key.to_string());
-        // Tile hashes identify textures by pointer; a new texture may reuse a
-        // freed one's address, so cached tiles cannot be trusted any more.
-        self.tile_hashes.clear();
-        self.texture_epoch += 1;
+        Some(view)
+    }
+
+    /// The texture showing `image`, picture `generation` of `key`: one per key and size, written
+    /// again when a new picture comes (a canvas's bitmap after each change, a video read back).
+    fn picture_view(
+        &mut self,
+        key: &str,
+        generation: u64,
+        image: &ImageData,
+    ) -> Option<TextureView> {
+        if !self.used_images.contains(key) {
+            self.used_images.insert(key.to_string());
+        }
+        let size = (image.width, image.height);
+        if let Some(picture) = self.pictures.get(key)
+            && picture.size == size
+            && picture.generation == generation
+        {
+            return Some(picture.view.clone());
+        }
+        let pixels = premultiplied_rgba(image)?;
+        if let Some(picture) = self.pictures.get_mut(key)
+            && picture.size == size
+        {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context.Map(
+                    &picture.texture,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
+            }
+            .ok()?;
+            let row = image.width as usize * 4;
+            for (index, from) in pixels.chunks_exact(row).enumerate() {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        from.as_ptr(),
+                        (mapped.pData as *mut u8).add(index * mapped.RowPitch as usize),
+                        row,
+                    )
+                };
+            }
+            unsafe { self.context.Unmap(&picture.texture, 0) };
+            picture.generation = generation;
+            return Some(picture.view.clone());
+        }
+        let (texture, view) =
+            create_picture_texture(&self.device, image.width, image.height, &pixels).ok()?;
+        let view = TextureView::new(view);
+        self.pictures.insert(
+            key.to_string(),
+            Picture {
+                texture,
+                view: view.clone(),
+                size,
+                generation,
+            },
+        );
         Some(view)
     }
 
@@ -4252,7 +4766,11 @@ impl D3d11Graphics {
             }
         }
         let (width, height) = (image.placement.width, image.placement.height);
-        let entry = if let Some((page, ax, ay)) = self.allocate_glyph(width, height, color) {
+        let entry = if let Some((page, ax, ay)) = self.allocate_atlas(
+            width,
+            height,
+            if color { Pages::Color } else { Pages::Coverage },
+        ) {
             let atlas = &mut self.glyph_atlases[page];
             atlas.upload(&self.context, ax, ay, width, height, &image.data);
             atlas.last_used = self.glyph_frame;
@@ -4287,13 +4805,10 @@ impl D3d11Graphics {
             };
             // Colour glyphs no page takes keep their own textures while drawn: emptying the
             // cache would drop the coverage glyphs and retained spans with them. Coverage
-            // overflow starts the cache over next frame. Tile hashes know textures by address,
-            // which a freed one may hand on.
+            // overflow starts the cache over next frame.
             if !color {
                 self.glyph_atlas_exhausted = true;
             }
-            self.tile_hashes.clear();
-            self.texture_epoch += 1;
             self.unpaged_glyphs
                 .insert(key, entry.clone(), self.glyph_frame);
             return Some(entry);
@@ -4350,60 +4865,188 @@ impl D3d11Graphics {
         Some(path)
     }
 
-    /// Room for a glyph (and a texel of gap) on a page of its kind: a new page while the
+    /// Room for a glyph or a path's edges (and a texel of gap) on one of `pages` (a path page
+    /// whose masks' keys fill it, `PathMasks::page_open`, has none): a new page while the
     /// budget allows, then the page `evict_glyph_page` empties. None: it is larger than a
     /// page, or this frame draws from every page.
-    fn allocate_glyph(
+    fn allocate_atlas(
         &mut self,
         width: u32,
         height: u32,
-        color: bool,
+        pages: Pages,
     ) -> Option<(usize, u32, u32)> {
         let (width, height) = (width + 1, height + 1);
-        let (size, max) = if color {
-            (COLOR_GLYPH_ATLAS_SIZE, MAX_COLOR_GLYPH_ATLASES)
-        } else {
-            (GLYPH_ATLAS_SIZE, MAX_GLYPH_ATLASES)
+        let color = pages == Pages::Color;
+        let (size, max) = match pages {
+            Pages::Coverage => (GLYPH_ATLAS_SIZE, MAX_GLYPH_ATLASES),
+            Pages::Color => (COLOR_GLYPH_ATLAS_SIZE, MAX_COLOR_GLYPH_ATLASES),
+            Pages::Paths => (GLYPH_ATLAS_SIZE, MAX_PATH_ATLASES),
         };
         if width > size || height > size {
             return None;
         }
+        let (atlases, full) = if pages == Pages::Paths {
+            (&mut self.path_atlases, &mut self.path_pages_full)
+        } else {
+            (
+                &mut self.glyph_atlases,
+                &mut self.glyph_pages_full[usize::from(color)],
+            )
+        };
         let kind = |atlas: &GlyphAtlas| (atlas.texel_bytes == 4) == color;
-        let mut pages = 0;
-        for (page, atlas) in self.glyph_atlases.iter_mut().enumerate() {
+        let mut count = 0;
+        for (page, atlas) in atlases.iter_mut().enumerate() {
             if !kind(atlas) {
                 continue;
             }
-            pages += 1;
+            count += 1;
+            if pages == Pages::Paths && !self.path_masks.page_open(page) {
+                continue;
+            }
             if let Some((x, y)) = atlas.allocate(width, height) {
                 return Some((page, x, y));
             }
         }
-        if pages < max {
+        if count < max {
             let mut atlas = create_glyph_atlas(&self.device, size, color).ok()?;
             let (x, y) = atlas.allocate(width, height)?;
-            self.glyph_atlases.push(atlas);
-            return Some((self.glyph_atlases.len() - 1, x, y));
+            atlases.push(atlas);
+            return Some((atlases.len() - 1, x, y));
         }
-        if self.glyph_pages_full[usize::from(color)] {
+        if *full {
             return None;
         }
         let Some(page) = evict_glyph_page(
             &self.context,
-            &mut self.glyph_atlases,
+            atlases,
             kind,
             &self.commands,
             &mut self.previous,
         ) else {
-            self.glyph_pages_full[usize::from(color)] = true;
+            *full = true;
             return None;
         };
-        self.glyphs.retain(|_, entry| entry.page != Some(page));
+        if pages == Pages::Paths {
+            self.path_masks.evict(page);
+        } else {
+            self.glyphs.retain(|_, entry| entry.page != Some(page));
+        }
         // Tile hashes and popups know glyphs by page and place: those now hold others.
         self.tile_hashes.clear();
         self.texture_epoch += 1;
-        let (x, y) = self.glyph_atlases[page].allocate(width, height)?;
+        let (x, y) = atlases[page].allocate(width, height)?;
         Some((page, x, y))
+    }
+
+    /// The coverage of `path` (device pixels) cut to the `size` box from `origin`: kept from
+    /// an earlier fill of the same outline, or rasterized as the CPU renderer rasterizes it,
+    /// with its edge pixels packed in the rows of four the rasterizer makes
+    /// (`pack_edge_runs`) onto a path page, or a texture of their own when larger than one
+    /// or no page has room this frame. None: that texture could not be made.
+    fn path_mask(
+        &mut self,
+        fill: Fill,
+        path: &BezPath,
+        origin: Point,
+        size: (u16, u16),
+    ) -> Option<Arc<PathMask>> {
+        use vello_common::{geometry::RectU16, strip::visit_strip_fill_segments};
+        let key = path_mask_key(fill, path, origin, size);
+        if let Some(mask) = self.path_masks.get(&key, self.glyph_frame) {
+            if let Some(page) = mask.page {
+                self.path_atlases[page].last_used = self.glyph_frame;
+            }
+            return Some(mask);
+        }
+        let strips = path_strips(fill, path, origin, size);
+        let mut solid = vec![];
+        // Runs of edge pixels: x, y, columns, and their first alpha (four per column).
+        let mut runs: Vec<(u16, u16, u16, usize)> = vec![];
+        visit_strip_fill_segments(
+            &strips.strips,
+            RectU16::new(0, 0, size.0.div_ceil(4), size.1.div_ceil(4)),
+            &mut (&mut solid, &mut runs),
+            |(_, runs), segment| {
+                let (mut x, mut alpha) = (segment.x0(), segment.alpha_idx as usize);
+                while x < segment.x1() {
+                    let columns = (segment.x1() - x).min(PATH_ROW);
+                    runs.push((x, segment.y(), columns, alpha));
+                    x += columns;
+                    alpha += usize::from(columns) * 4;
+                }
+            },
+            |(solid, _), segment| {
+                solid.push([segment.x0(), segment.y(), segment.x1(), segment.y() + 4]);
+            },
+        );
+        if runs.is_empty() {
+            return Some(Arc::new(PathMask {
+                page: None,
+                view: None,
+                solid,
+                edges: vec![],
+            }));
+        }
+        let columns: Vec<u16> = runs.iter().map(|&(_, _, columns, _)| columns).collect();
+        let (paged, places, width, height) = pack_edge_runs(&columns);
+        let place = if paged {
+            self.allocate_atlas(width, height, Pages::Paths)
+        } else {
+            None
+        };
+        let mut texels = vec![0_u8; (width * height) as usize];
+        for (&(_, _, columns, alpha), &(px, py)) in runs.iter().zip(&places) {
+            for column in 0..usize::from(columns) {
+                for row in 0..4 {
+                    let texel = (py as usize + row) * width as usize + px as usize + column;
+                    texels[texel] = strips.alphas[alpha + column * 4 + row];
+                }
+            }
+        }
+        let (page, view, at, texture) = if let Some((page, ax, ay)) = place {
+            let atlas = &mut self.path_atlases[page];
+            atlas.upload(&self.context, ax, ay, width, height, &texels);
+            atlas.last_used = self.glyph_frame;
+            let size = atlas.size as f32;
+            (Some(page), atlas.view.clone(), (ax, ay), (size, size))
+        } else {
+            // A texture of its own, as a glyph no page takes gets: a quad per run of equally
+            // covered pixels instead took ~600 000 vertices for a frame of 40 moving waves, and
+            // the vertex buffers keep the size of the largest frame.
+            let view = create_glyph_texture(&self.device, width, height, false, &texels).ok()?;
+            (None, view, (0, 0), (width as f32, height as f32))
+        };
+        let edges = runs
+            .iter()
+            .zip(&places)
+            .map(|(&(x, y, columns, _), &(px, py))| {
+                let (u, v) = (at.0 + px, at.1 + py);
+                (
+                    [x, y, x + columns, y + 4],
+                    [
+                        u as f32 / texture.0,
+                        v as f32 / texture.1,
+                        (u + u32::from(columns)) as f32 / texture.0,
+                        (v + 4) as f32 / texture.1,
+                    ],
+                )
+            })
+            .collect();
+        let mask = Arc::new(PathMask {
+            page,
+            view: Some(view),
+            solid,
+            edges,
+        });
+        if let Some(page) = page {
+            self.path_masks.insert(page, key, mask.clone());
+        } else if !paged {
+            // One that fits a page is not kept here: a page takes it when it is drawn again.
+            let bytes = texels.len() + size_of_val(&*mask.solid) + size_of_val(&*mask.edges);
+            self.path_masks
+                .insert_own(key, mask.clone(), bytes, self.glyph_frame);
+        }
+        Some(mask)
     }
 }
 
@@ -4457,194 +5100,46 @@ impl D3d11PaintTarget<'_> {
         Some((first, count))
     }
 
-    /// Fills `path` without MSAA: the interior as tessellated triangles, then a
-    /// one-device-pixel strip outside every contour fading from `color` to
-    /// transparent, which stands in for the coverage of the edge pixels.
-    /// `inset`: `path` already sits half a pixel inside the true edge (a
-    /// stroke drawn one pixel thinner), so the strip starts on it and spans the
-    /// whole pixel outward instead of straddling it.
-    fn fill_feathered(
-        &mut self,
-        fill: Fill,
-        transform: Affine,
-        color: Color,
-        mut path: BezPath,
-        inset: bool,
-    ) {
-        path.apply_affine(transform);
-        let mut contours: Vec<Vec<Point>> = vec![];
-        vello::kurbo::flatten(path.iter(), 0.2, |element| match element {
-            vello::kurbo::PathEl::MoveTo(point) => contours.push(vec![point]),
-            vello::kurbo::PathEl::LineTo(point) => {
-                if let Some(contour) = contours.last_mut()
-                    && contour
-                        .last()
-                        .is_none_or(|last| last.distance(point) > 1e-3)
-                {
-                    contour.push(point);
-                }
-            }
-            _ => {}
-        });
-        // Winding from the flattened contours, skipping those whose box does not
-        // hold the point: a path of hundreds of dots (an SVG dot matrix) asked the
-        // whole path once per contour, quadratic in the dot count.
-        let boxes: Vec<vello::kurbo::Rect> = contours
+    /// Fills `path`, in device pixels, with the coverage the CPU renderer's rasterizer gives
+    /// each pixel (`D3d11Graphics::path_mask`): a quad per run of whole tiles, and one per run
+    /// of edge pixels sampling their coverage from a path page (or the mask's own texture).
+    fn fill_coverage(&mut self, fill: Fill, path: &BezPath, color: Color) {
+        let Some((origin, size)) = path_box(path.bounding_box(), self.graphics.coverage_area())
+        else {
+            return;
+        };
+        let Some(mask) = self.graphics.path_mask(fill, path, origin, size) else {
+            return;
+        };
+        let solid: Vec<(Point, Color)> = mask
+            .solid
             .iter()
-            .map(|contour| {
-                contour.iter().fold(
-                    vello::kurbo::Rect::from_points(contour[0], contour[0]),
-                    |r, p| r.union_pt(*p),
-                )
+            .flat_map(|&[x0, y0, x1, y1]| {
+                let [a, b, c, d] = [
+                    Point::new(f64::from(x0), f64::from(y0)),
+                    Point::new(f64::from(x1), f64::from(y0)),
+                    Point::new(f64::from(x1), f64::from(y1)),
+                    Point::new(f64::from(x0), f64::from(y1)),
+                ];
+                [a, b, c, a, c, d].map(|point| (point, color))
             })
             .collect();
-        let inside = |point: Point| {
-            let mut winding = 0i32;
-            for (contour, bounds) in contours.iter().zip(&boxes) {
-                if point.y < bounds.y0 || point.y > bounds.y1 || point.x > bounds.x1 {
-                    continue;
-                }
-                let n = contour.len();
-                for i in 0..n {
-                    let (a, b) = (contour[i], contour[(i + 1) % n]);
-                    if (a.y <= point.y) != (b.y <= point.y) {
-                        let x = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x);
-                        if x > point.x {
-                            winding += if b.y > a.y { 1 } else { -1 };
-                        }
-                    }
-                }
-            }
-            match fill {
-                Fill::NonZero => winding != 0,
-                Fill::EvenOdd => winding % 2 != 0,
-            }
-        };
-        // Each contour with its per-vertex outward miter offsets (one pixel).
-        let mut edged: Vec<(Vec<Point>, Vec<vello::kurbo::Vec2>)> = vec![];
-        for mut contour in contours.clone() {
-            if contour.len() > 1 && contour[0].distance(*contour.last().unwrap()) <= 1e-3 {
-                contour.pop();
-            }
-            let n = contour.len();
-            if n < 3 {
-                continue;
-            }
-            let left = |a: Point, b: Point| {
-                let d = b - a;
-                let len = d.hypot().max(1e-9);
-                vello::kurbo::Vec2::new(d.y / len, -d.x / len)
-            };
-            // Which side of this contour is filled: test beside its longest edge.
-            let longest = (0..n)
-                .max_by(|&i, &j| {
-                    let a = contour[i].distance(contour[(i + 1) % n]);
-                    let b = contour[j].distance(contour[(j + 1) % n]);
-                    a.total_cmp(&b)
-                })
-                .unwrap_or(0);
-            let (a, b) = (contour[longest], contour[(longest + 1) % n]);
-            let probe = a.midpoint(b) + left(a, b) * 0.3;
-            let outward = if inside(probe) { -1.0 } else { 1.0 };
-            let offsets: Vec<vello::kurbo::Vec2> = (0..n)
-                .map(|i| {
-                    let prev = contour[(i + n - 1) % n];
-                    let here = contour[i];
-                    let next = contour[(i + 1) % n];
-                    let a = left(prev, here) * outward;
-                    let b = left(here, next) * outward;
-                    let sum = a + b;
-                    let length = sum.hypot();
-                    if length < 1e-6 {
-                        return b;
-                    }
-                    let miter = sum / length;
-                    miter / miter.dot(b).max(0.5)
-                })
-                .collect();
-            edged.push((contour, offsets));
-        }
-        // The solid interior stops half a pixel inside the edge, where the
-        // fringe reaches full colour: edge pixels then get their coverage, not
-        // a full pixel of colour plus a fringe beside it. Contours too small to
-        // shrink (under ~2px across) keep their edge.
-        let back = if inset { 0.0 } else { 0.5 };
-        let mut solid = BezPath::new();
-        for (contour, offsets) in &edged {
-            let bounds = contour.iter().fold(
-                vello::kurbo::Rect::from_points(contour[0], contour[0]),
-                |r, p| r.union_pt(*p),
-            );
-            let shrink = if bounds.width().min(bounds.height()) > 2.0 {
-                back
-            } else {
-                0.0
-            };
-            for (i, (point, offset)) in contour.iter().zip(offsets).enumerate() {
-                let p = *point - *offset * shrink;
-                if i == 0 {
-                    solid.move_to(p);
-                } else {
-                    solid.line_to(p);
-                }
-            }
-            solid.close_path();
-        }
-        let lyon = lyon_path(solid.elements().iter().copied());
-        let mut tess = FillTessellator::new();
-        let mut geometry: VertexBuffers<LyonPoint, u32> = VertexBuffers::new();
-        let options = FillOptions::default().with_fill_rule(match fill {
-            Fill::EvenOdd => FillRule::EvenOdd,
-            Fill::NonZero => FillRule::NonZero,
-        });
-        if tess
-            .tessellate_path(
-                &lyon,
-                &options,
-                &mut BuffersBuilder::new(&mut geometry, |vertex: FillVertex| vertex.position()),
-            )
-            .is_err()
-        {
-            return;
-        }
-        let (first, count) = self.graphics.append_geometry(
-            &geometry.vertices,
-            &geometry.indices,
-            Affine::IDENTITY,
-            color,
-            0.0,
-            |_| [0.0, 0.0],
-        );
-        if count > 0 {
-            self.graphics.commands.push(DrawCommand::Draw {
-                first,
-                count,
-                texture: TextureRef::Solid,
-            });
-        }
-        let transparent = color.with_alpha(0.0);
-        let out = if inset { 1.0 } else { 0.5 };
-        let mut fringe: Vec<(Point, Color)> = vec![];
-        for (contour, offsets) in &edged {
-            let n = contour.len();
-            for i in 0..n {
-                let j = (i + 1) % n;
-                let (p, q) = (contour[i], contour[j]);
-                // A pixel wide, from full colour to none, centred on the edge.
-                let (pi, qi) = (p - offsets[i] * back, q - offsets[j] * back);
-                let (po, qo) = (p + offsets[i] * out, q + offsets[j] * out);
-                fringe.extend_from_slice(&[
-                    (pi, color),
-                    (qi, color),
-                    (qo, transparent),
-                    (pi, color),
-                    (qo, transparent),
-                    (po, transparent),
-                ]);
-            }
-        }
         self.graphics
-            .append_colored_triangles(&fringe, Affine::IDENTITY, 1.0);
+            .append_colored_triangles(&solid, Affine::translate(origin.to_vec2()), 1.0);
+        if let Some(view) = &mask.view {
+            let (left, top) = (origin.x as f32, origin.y as f32);
+            for &([x0, y0, x1, y1], uv) in &mask.edges {
+                let (x0, x1) = (left + f32::from(x0), left + f32::from(x1));
+                let (y0, y1) = (top + f32::from(y0), top + f32::from(y1));
+                self.graphics.append_quad_points(
+                    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                    uv,
+                    color,
+                    2.0,
+                    TextureRef::Glyph(view.clone()),
+                );
+            }
+        }
     }
 }
 
@@ -5041,13 +5536,31 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                 );
                 return;
             }
-            self.fill_feathered(
-                fill,
-                transform,
-                color.multiply_alpha(self.opacity),
-                shape.to_path(0.1),
-                false,
-            );
+            if let Some(pieces) = shape
+                .as_rect()
+                .and_then(|rect| rect_pixel_coverage(rect, transform))
+            {
+                let color = color.multiply_alpha(self.opacity);
+                let triangles: Vec<(Point, Color)> = pieces
+                    .into_iter()
+                    .flat_map(|(piece, coverage)| {
+                        let color = color.multiply_alpha(coverage as f32);
+                        let [a, b, c, d] = [
+                            Point::new(piece.x0, piece.y0),
+                            Point::new(piece.x1, piece.y0),
+                            Point::new(piece.x1, piece.y1),
+                            Point::new(piece.x0, piece.y1),
+                        ];
+                        [a, b, c, a, c, d].map(|point| (point, color))
+                    })
+                    .collect();
+                self.graphics
+                    .append_colored_triangles(&triangles, Affine::IDENTITY, 1.0);
+                return;
+            }
+            let mut path = shape.to_path(0.1);
+            path.apply_affine(transform);
+            self.fill_coverage(fill, &path, color.multiply_alpha(self.opacity));
             return;
         }
         let path = lyon_path(shape.to_path(0.1).elements().iter().copied());
@@ -5091,7 +5604,10 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         if self.suppressed_clips > 0 || gradient.stops.is_empty() {
             return;
         }
-        let bounds = shape.bounding_box();
+        // The colour reaches a device pixel past the shape, which the clip cuts with coverage:
+        // cut at a fractional edge, the half-covered pixel (centre outside) would get none.
+        let pad = 1.0 / transform.determinant().abs().sqrt().max(1e-6);
+        let bounds = shape.bounding_box().inflate(pad, pad);
         let corners = [
             Point::new(bounds.x0, bounds.y0),
             Point::new(bounds.x1, bounds.y0),
@@ -5291,9 +5807,12 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         triangles.append(&mut wedges);
         triangles.append(&mut linear);
         self.push_clip(Fill::NonZero, transform, shape);
-        let opacity = self.opacity;
-        self.graphics
-            .append_colored_triangles(&triangles, transform, opacity);
+        // A shape the clip could not take (one with no area) shows none of the bands.
+        if self.suppressed_clips == 0 {
+            let opacity = self.opacity;
+            self.graphics
+                .append_colored_triangles(&triangles, transform, opacity);
+        }
         self.pop_layer();
     }
 
@@ -5380,49 +5899,18 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                 }
                 return;
             }
-            // The outline of the stroke one device pixel thinner, filled solid,
-            // then a one-pixel fringe outward: each side's ramp is centred on the
-            // true edge, as coverage is. Filling the full-width outline and
-            // straddling its edge left a 1.5px icon line solid, i.e. aliased.
-            let [a, b, c, d, ..] = transform.as_coeffs();
-            let scale = (a * d - b * c).abs().sqrt().max(1e-6);
-            let device = stroke.width * scale;
-            let mut inner = stroke.clone();
-            inner.width = ((device - 1.0).max(0.02)) / scale;
-            // A butt-capped dash ends where its fringe starts, so the ramp would
-            // centre half a pixel past the dash's true end: shorten each dash by a
-            // pixel (half at each end) and widen each gap to match.
-            if !inner.dash_pattern.is_empty() && inner.start_cap == vello::kurbo::Cap::Butt {
-                let px = 1.0 / scale;
-                let mut pattern = inner.dash_pattern.to_vec();
-                if pattern.len() % 2 == 1 {
-                    pattern.extend_from_within(..);
-                }
-                for (i, length) in pattern.iter_mut().enumerate() {
-                    if i % 2 == 0 {
-                        *length = (*length - px).max(0.01);
-                    } else {
-                        *length += px;
-                    }
-                }
-                inner.dash_pattern = pattern.into_iter().collect();
-                inner.dash_offset -= px / 2.0;
-            }
-            let outline = vello::kurbo::stroke(
+            // The outline the CPU renderer fills for the stroke, expanded as vello_common
+            // expands it (its tolerance, `flatten::TOL`, over the transform's scale), by area.
+            let [a, _, _, d, ..] = transform.as_coeffs();
+            let tolerance = 0.25 / a.abs().max(d.abs()).max(1.0);
+            let mut outline = vello::kurbo::stroke(
                 shape.path_elements(0.1),
-                &inner,
+                stroke,
                 &vello::kurbo::StrokeOpts::default(),
-                0.1,
+                tolerance,
             );
-            // Hairlines thinner than a pixel cover only part of it.
-            let alpha = self.opacity * (device.min(1.0) as f32);
-            self.fill_feathered(
-                Fill::NonZero,
-                transform,
-                color.multiply_alpha(alpha),
-                outline,
-                true,
-            );
+            outline.apply_affine(transform);
+            self.fill_coverage(Fill::NonZero, &outline, color.multiply_alpha(self.opacity));
             return;
         }
         let source: BezPath = if stroke.dash_pattern.is_empty() {
@@ -5606,7 +6094,7 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         // A glass command holds only its quads and parameters (the GPU blurs what lies
         // under it when the frame draws), so a span holding one can be copied like any
         // other. Merged glass cannot: `merge_glass` folds later commands into the first
-        // and removes them once the frame is recorded, which moves the spans after them.
+        // once the frame is recorded, and a copy would bring back the fused result.
         if glass.merge != 0 {
             self.cache_taint();
         }
@@ -5846,14 +6334,30 @@ impl PaintTarget for D3d11PaintTarget<'_> {
             return;
         }
         let Some(view) = self.graphics.video_views.get(id).cloned() else {
-            // No texture on this device (the decoder is reading back): the copy in memory.
-            if let Some(pixels) = &frame.pixels {
-                self.draw_image(
-                    &format!("video:{id}"),
-                    pixels,
-                    frame.pixel_transform(transform),
-                );
-            }
+            // No texture on this device (a canvas's bitmap, a decoder reading back): the picture
+            // in memory, through a texture it writes again.
+            let Some(pixels) = &frame.pixels else { return };
+            let Some(view) =
+                self.graphics
+                    .picture_view(&format!("video:{id}"), frame.generation, pixels)
+            else {
+                return;
+            };
+            let transform = crate::paint::snap_unit_image(frame.pixel_transform(transform));
+            let (width, height) = (f64::from(pixels.width), f64::from(pixels.height));
+            let corners = [
+                transform * Point::new(0.0, 0.0),
+                transform * Point::new(width, 0.0),
+                transform * Point::new(width, height),
+                transform * Point::new(0.0, height),
+            ];
+            self.graphics.append_quad_points(
+                corners.map(|point| [point.x as f32, point.y as f32]),
+                [0.0, 0.0, 1.0, 1.0],
+                Color::WHITE.multiply_alpha(self.opacity),
+                12.0,
+                TextureRef::Video(VideoView::Rgba(view), frame.generation, Arc::from(id)),
+            );
             return;
         };
         let (width, height) = (f64::from(frame.width), f64::from(frame.height));
@@ -6116,7 +6620,7 @@ impl D3d11PaintTarget<'_> {
             if entry.width == 0 || entry.height == 0 {
                 continue;
             }
-            let Some(view) = entry.view.clone() else {
+            let Some(view) = entry.view else {
                 continue;
             };
             // Swash already rasterized the requested quarter-pixel offset into the
@@ -6162,7 +6666,7 @@ mod prewarm;
 mod resources;
 mod text_rendering;
 use prewarm::{create_device, driver_type};
-pub(crate) use prewarm::{prewarm_device, prewarm_pending};
+pub(crate) use prewarm::{prewarm_device, prewarm_pending, when_prewarmed};
 #[allow(unused_imports)]
 pub(crate) use resources::*;
 pub(crate) use text_rendering::set_text_rendering;
@@ -6573,6 +7077,20 @@ fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
     }
 }
 
+/// `image` as premultiplied RGBA rows, as the picture shader mode samples them.
+fn premultiplied_rgba(image: &ImageData) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let source = image.data.data();
+    if image.format == ImageFormat::Rgba8
+        && image.alpha_type == ImageAlphaType::AlphaPremultiplied
+        && source.len() == image.width as usize * image.height as usize * 4
+    {
+        return Some(std::borrow::Cow::Borrowed(source));
+    }
+    let mut pixels = image_rgba(image)?;
+    vello_common::pixmap::premultiply_rgba8(&mut pixels);
+    Some(std::borrow::Cow::Owned(pixels))
+}
+
 fn image_rgba(image: &ImageData) -> Option<Vec<u8>> {
     let source = image.data.data();
     if source.len() != image.width as usize * image.height as usize * 4 {
@@ -6646,6 +7164,84 @@ fn sdf_round_rect<S: Shape>(
         half,
         radii.map(|radius| ((radius * scale) as f32).clamp(0.0, half[0].min(half[1]))),
     ))
+}
+
+/// Where the tree places overlays past the window (`Tree::placement_area`): the monitor's
+/// work area joined with the window's client area, in its device pixels.
+fn placement_area(client: [f32; 4], work: [f32; 4]) -> [f32; 4] {
+    [
+        work[0].min(client[0]),
+        work[1].min(client[1]),
+        work[2].max(client[2]),
+        work[3].max(client[3]),
+    ]
+}
+
+/// The pixel box `D3d11PaintTarget::fill_coverage` rasterizes a path in: its device `bounds`
+/// cut to `area` and rounded out to whole pixels, as its first pixel and its size. None:
+/// nothing of it is in `area`.
+fn path_box(bounds: vello::kurbo::Rect, area: [f32; 4]) -> Option<(Point, (u16, u16))> {
+    let [x0, y0, x1, y1] = area.map(f64::from);
+    let bounds = bounds.intersect(vello::kurbo::Rect::new(x0, y0, x1, y1));
+    if !(bounds.width() > 0.0 && bounds.height() > 0.0) {
+        return None;
+    }
+    let origin = Point::new(bounds.x0.floor(), bounds.y0.floor());
+    Some((
+        origin,
+        (
+            (bounds.x1 - origin.x).ceil() as u16,
+            (bounds.y1 - origin.y).ceil() as u16,
+        ),
+    ))
+}
+
+/// A rect under a transform that keeps it axis-aligned, as the whole device pixels it touches in
+/// at most nine pieces (partial first and last rows and columns, the full ones between), each
+/// with the share of its pixels' area the rect covers, as the CPU renderer covers them: what
+/// `fill_coverage` gives any other path, in fewer quads.
+fn rect_pixel_coverage(
+    rect: vello::kurbo::Rect,
+    transform: Affine,
+) -> Option<Vec<(vello::kurbo::Rect, f64)>> {
+    let [_, b, c, ..] = transform.as_coeffs();
+    if b != 0.0 || c != 0.0 {
+        return None;
+    }
+    let device = transform.transform_rect_bbox(rect);
+    let columns = pixel_spans(device.x0, device.x1);
+    let rows = pixel_spans(device.y0, device.y1);
+    Some(
+        rows.iter()
+            .flat_map(|&(y0, y1, down)| {
+                columns.iter().map(move |&(x0, x1, across)| {
+                    (vello::kurbo::Rect::new(x0, y0, x1, y1), across * down)
+                })
+            })
+            .filter(|&(_, coverage)| coverage > 0.0)
+            .collect(),
+    )
+}
+
+/// `from..to` along one axis as whole-pixel spans and the share of each of their pixels it
+/// covers.
+fn pixel_spans(from: f64, to: f64) -> Vec<(f64, f64, f64)> {
+    let (first, last) = (from.floor(), to.ceil());
+    if last - first <= 1.0 {
+        return vec![(first, last, to - from)];
+    }
+    let (inner_from, inner_to) = (from.ceil(), to.floor());
+    let mut spans = Vec::with_capacity(3);
+    if inner_from > from {
+        spans.push((first, inner_from, inner_from - from));
+    }
+    if inner_to > inner_from {
+        spans.push((inner_from, inner_to, 1.0));
+    }
+    if to > inner_to {
+        spans.push((inner_to, last, to - inner_to));
+    }
+    spans
 }
 
 type RingQuad = ([f32; 2], [f32; 2], [f32; 4], f32);
@@ -6890,6 +7486,162 @@ fn win_error(error: windows::core::Error) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn path_masks_are_known_again_by_their_exact_outline_only() {
+        use super::{Fill, Point, path_mask_key};
+        let outline = |x: f64, y: f64| {
+            let mut path = vello::kurbo::BezPath::new();
+            path.move_to((x, y));
+            path.line_to((x + 3.75, y + 1.5));
+            path.quad_to((x + 2.0, y + 4.0), (x, y + 3.0));
+            path.close_path();
+            path
+        };
+        let key = |path: &vello::kurbo::BezPath, origin: (f64, f64), fill: Fill| {
+            path_mask_key(fill, path, Point::new(origin.0, origin.1), (8, 8))
+        };
+        let shape = outline(10.25, 4.5);
+        // A whole pixel further from a pixel further: the same coverage, found again.
+        assert_eq!(
+            key(&shape, (10.0, 4.0), Fill::NonZero),
+            key(&outline(11.25, 4.5), (11.0, 4.0), Fill::NonZero)
+        );
+        // A bit off in one coordinate, another element at the same points, the other fill rule:
+        // other coverage.
+        let nudged = outline(f64::from_bits(10.25_f64.to_bits() + 1), 4.5);
+        assert_ne!(
+            key(&shape, (10.0, 4.0), Fill::NonZero),
+            key(&nudged, (10.0, 4.0), Fill::NonZero)
+        );
+        let mut lines = vello::kurbo::BezPath::new();
+        lines.move_to((10.25, 4.5));
+        lines.line_to((14.0, 6.0));
+        lines.line_to((12.25, 8.5));
+        lines.line_to((10.25, 7.5));
+        lines.close_path();
+        assert_ne!(
+            key(&shape, (10.0, 4.0), Fill::NonZero),
+            key(&lines, (10.0, 4.0), Fill::NonZero)
+        );
+        assert_ne!(
+            key(&shape, (10.0, 4.0), Fill::NonZero),
+            key(&shape, (10.0, 4.0), Fill::EvenOdd)
+        );
+    }
+
+    #[test]
+    fn a_path_page_takes_masks_only_while_their_keys_fit_its_share() {
+        use super::{PathMask, PathMasks};
+        use std::sync::Arc;
+        let mask = |page| {
+            Arc::new(PathMask {
+                page: Some(page),
+                view: None,
+                solid: vec![],
+                edges: vec![],
+            })
+        };
+        // 1 MiB keys: a long chart line stroked anew each frame.
+        let key = |n: u64| vec![n; 1 << 17].into_boxed_slice();
+        let mut masks = PathMasks::default();
+        let mut kept = 0;
+        while masks.page_open(0) {
+            masks.insert(0, key(kept), mask(0));
+            kept += 1;
+        }
+        assert_eq!(kept as usize, PathMasks::PAGE_KEY_BYTES >> 20);
+        masks.insert(1, key(100), mask(1));
+        // A key longer than a page's share alone is not kept.
+        let long = vec![7_u64; PathMasks::PAGE_KEY_BYTES / 8 + 1].into_boxed_slice();
+        masks.insert(1, long.clone(), mask(1));
+        assert!(masks.get(&long, 0).is_none() && masks.page_open(1));
+        // Emptying the page forgets its masks and opens it again; the other page's stay.
+        masks.evict(0);
+        assert!(masks.page_open(0) && masks.get(&key(0), 0).is_none());
+        assert!(masks.get(&key(100), 0).is_some());
+    }
+
+    #[test]
+    fn masks_too_large_for_a_page_are_kept_by_outline_while_their_budget_holds_them() {
+        use super::{PathMask, PathMasks};
+        use std::sync::Arc;
+        let mask = || {
+            Arc::new(PathMask {
+                page: None,
+                view: None,
+                solid: vec![],
+                edges: vec![],
+            })
+        };
+        let key = |n: u64| vec![n; 4].into_boxed_slice();
+        // Each holds a quarter of the budget with its 32-byte key.
+        let quarter = PathMasks::OWN_BYTES / 4 - 32;
+        let mut masks = PathMasks::default();
+        for (n, frame) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
+            masks.insert_own(key(n), mask(), quarter, frame);
+        }
+        // Drawn again: the same outline finds its mask, and that counts as drawn now.
+        assert!(masks.get(&key(1), 5).is_some());
+        assert!(masks.get(&[1, 1, 1, 2], 5).is_none());
+        // A fifth makes room by dropping the one drawn longest ago, outline 2.
+        masks.insert_own(key(5), mask(), quarter, 6);
+        assert!(masks.get(&key(2), 6).is_none());
+        for n in [1, 3, 4, 5] {
+            assert!(masks.get(&key(n), 6).is_some(), "outline {n}");
+        }
+        // One larger than the whole budget is not kept, and drops none.
+        masks.insert_own(key(6), mask(), PathMasks::OWN_BYTES, 7);
+        assert!(masks.get(&key(6), 7).is_none());
+        assert!(masks.get(&key(5), 7).is_some());
+    }
+
+    #[test]
+    fn edges_larger_than_a_path_page_fit_a_texture_of_their_own() {
+        use super::{GLYPH_ATLAS_SIZE, PATH_ROW, pack_edge_runs};
+        // An icon's edges: a path page.
+        let (paged, _, width, height) = pack_edge_runs(&[4_u16; 24]);
+        assert!(paged && width < GLYPH_ATLAS_SIZE && height < GLYPH_ATLAS_SIZE);
+        // One stroked path with edges in every tile of a 4K window (a full-window hatch).
+        let columns: Vec<u16> = (0..2160 / 4)
+            .flat_map(|_| std::iter::repeat_n(PATH_ROW, 3840 / usize::from(PATH_ROW)))
+            .collect();
+        let (paged, places, width, height) = pack_edge_runs(&columns);
+        // D3D11's largest texture edge at feature level 11_0.
+        assert!(!paged && width <= 16384 && height <= 16384);
+        for (index, (&(x, y), &run)) in places.iter().zip(&columns).enumerate() {
+            let right = x + u32::from(run);
+            assert!(right <= width && y + 4 <= height);
+            if let Some(&(next_x, next_y)) = places.get(index + 1) {
+                assert!(next_y >= y + 4 || (next_y == y && next_x >= right));
+            }
+        }
+    }
+
+    #[test]
+    fn paths_in_an_overlay_past_the_window_keep_what_lies_past_it() {
+        use super::{path_box, placement_area};
+        use vello::kurbo::{Point, Rect};
+        // A 100x100 window on a work area reaching 300 px past it on every side.
+        let client = [0.0, 0.0, 100.0, 100.0];
+        let area = placement_area(client, [-300.0, -300.0, 400.0, 400.0]);
+        // A menu's icon hanging past the window's bottom, one above and left of it.
+        let icon = Rect::new(40.0, 90.5, 60.0, 130.25);
+        assert_eq!(
+            path_box(icon, area),
+            Some((Point::new(40.0, 90.0), (20, 41)))
+        );
+        assert_eq!(
+            path_box(Rect::new(-20.5, -10.0, -5.0, 2.0), area),
+            Some((Point::new(-21.0, -10.0), (16, 12)))
+        );
+        // In the window, its part inside; outside both, nothing.
+        assert_eq!(
+            path_box(icon, client),
+            Some((Point::new(40.0, 90.0), (20, 10)))
+        );
+        assert_eq!(path_box(Rect::new(500.0, 0.0, 510.0, 5.0), area), None);
+    }
+
+    #[test]
     fn blank_glyphs_outlive_frames_that_reuse_their_spans() {
         use super::{GlyphKey, UnpagedGlyphs};
         let key = |glyph_id| GlyphKey {
@@ -6962,6 +7714,37 @@ mod tests {
             sdf_round_rect(&Rect::new(0.0, 0.0, 4.0, 4.0), Affine::IDENTITY),
             None
         );
+    }
+
+    #[test]
+    fn rect_edges_inside_a_device_pixel_cover_it_by_area() {
+        use super::rect_pixel_coverage;
+        use vello::kurbo::{Affine, Point, Rect};
+        // The share of device pixel (x, y) a rect drawn at 1.25 covers, over all its pieces.
+        let coverage = |rect: Rect, x: f64, y: f64| {
+            rect_pixel_coverage(rect, Affine::scale(1.25))
+                .unwrap()
+                .iter()
+                .filter(|(piece, _)| piece.contains(Point::new(x + 0.5, y + 0.5)))
+                .map(|&(_, share)| share)
+                .sum::<f64>()
+        };
+        // Canvas y 38..39 is device 47.5..48.75; x 0..60 is 0..75.
+        let row = Rect::new(0.0, 38.0, 60.0, 39.0);
+        assert_eq!(coverage(row, 30.0, 47.0), 0.5);
+        assert_eq!(coverage(row, 30.0, 48.0), 0.75);
+        assert_eq!(coverage(row, 30.0, 49.0), 0.0);
+        assert_eq!(coverage(row, 74.0, 48.0), 0.75);
+        assert_eq!(coverage(row, 75.0, 48.0), 0.0);
+        // Half-canvas-pixel rows, 0.625 device px each: neither swallows the other's share.
+        let red = Rect::new(0.0, 0.0, 60.0, 0.5);
+        let blue = Rect::new(0.0, 0.5, 60.0, 1.0);
+        assert_eq!(coverage(red, 30.0, 0.0), 0.625);
+        assert_eq!(coverage(blue, 30.0, 0.0), 0.375);
+        assert_eq!(coverage(blue, 30.0, 1.0), 0.25);
+        // Inside one pixel on both axes (device 0.25..0.75): a quarter of it.
+        assert_eq!(coverage(Rect::new(0.2, 0.2, 0.6, 0.6), 0.0, 0.0), 0.25);
+        assert_eq!(rect_pixel_coverage(row, Affine::rotate(0.3)), None);
     }
 
     #[test]
@@ -7193,6 +7976,276 @@ mod tests {
         assert_eq!(quantize_glyph_position(-0.24), (-1.0, 3));
         assert_eq!(quantize_glyph_position(-0.51), (-1.0, 2));
         assert_eq!(quantize_glyph_position(-0.90), (-1.0, 0));
+    }
+
+    /// The MSAA tiles' hashes come from the one pass over the commands: for what lies in the
+    /// window, each is what a pass over every command for that tile alone finds.
+    #[test]
+    fn msaa_tile_hashes_in_one_pass_match_a_pass_per_tile() {
+        use super::{D3d11Graphics, DrawCommand, MSAA_TILE, TextureRef};
+        let (width, height) = (2 * MSAA_TILE + 40, MSAA_TILE + 90);
+        let (edge, w, h) = (MSAA_TILE as f32, width as f32, height as f32);
+        let draw = |first| DrawCommand::Draw {
+            first,
+            count: 6,
+            texture: TextureRef::Solid,
+        };
+        let commands = [
+            draw(0),
+            DrawCommand::PushClip { first: 6, count: 6 },
+            draw(12),
+            draw(18),
+            DrawCommand::PopClip {
+                first: 24,
+                count: 6,
+            },
+            draw(30),
+            draw(36),
+            draw(42),
+        ];
+        let bounds = [
+            [0.0, 0.0, w, h],
+            [10.0, 10.0, edge + 30.0, edge + 20.0],
+            [20.0, 20.0, 60.0, 60.0],
+            // Ends on a tile's edge, then starts on one.
+            [edge - 5.0, 100.0, edge, 140.0],
+            [10.0, 10.0, edge + 30.0, edge + 20.0],
+            // In the last, partial column and row.
+            [2.0 * edge + 5.0, edge + 10.0, w, h],
+            // Empty: draws nothing.
+            [50.0, 50.0, 50.0, 90.0],
+            [edge, edge, edge + 1.0, edge + 1.0],
+        ];
+        let command_hashes: Vec<u64> = (1..=commands.len() as u64)
+            .map(|n| n.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let background = [0.1, 0.2, 0.3, 1.0];
+        let hashes = D3d11Graphics::tile_hashes_of(
+            &commands,
+            (width, height),
+            &bounds,
+            &command_hashes,
+            background,
+            MSAA_TILE,
+        );
+        let columns = width.div_ceil(MSAA_TILE) as usize;
+        for y in (0..height).step_by(MSAA_TILE as usize) {
+            for x in (0..width).step_by(MSAA_TILE as usize) {
+                let (left, top) = (x as f32, y as f32);
+                let slot = (y / MSAA_TILE) as usize * columns + (x / MSAA_TILE) as usize;
+                assert_eq!(
+                    hashes[slot],
+                    D3d11Graphics::tile_hash(
+                        &commands,
+                        [left, top, left + edge, top + edge],
+                        &bounds,
+                        &command_hashes,
+                        background,
+                    ),
+                    "tile at {x},{y}"
+                );
+            }
+        }
+    }
+
+    /// A draw hashes by the triangles it makes: alike wherever it sits in the buffers, apart
+    /// when its corners make other triangles or a corner or its state differs.
+    #[test]
+    fn draws_hash_by_the_triangles_they_make() {
+        use super::{D3d11Graphics, Vertex};
+        let quad = |state| {
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|pos| Vertex {
+                pos,
+                state,
+                ..Vertex::default()
+            })
+        };
+        // States 1 and 2 hold the same.
+        let state_hashes = [11, 22, 22, 33];
+        let hash = |indices: &[u32], vertices: &[Vertex]| {
+            D3d11Graphics::hash_triangles(7, indices, vertices, &state_hashes)
+        };
+        let buffer = [quad(1), quad(2)].concat();
+        let drawn = hash(&[0, 1, 2, 0, 2, 3], &buffer);
+        assert_eq!(
+            drawn,
+            hash(&[4, 5, 6, 4, 6, 7], &buffer),
+            "the same draw later on"
+        );
+        assert_ne!(
+            drawn,
+            hash(&[0, 1, 3, 1, 2, 3], &buffer),
+            "other triangles over the same corners"
+        );
+        let mut moved = buffer;
+        moved[2].pos = [1.0, 2.0];
+        assert_ne!(drawn, hash(&[0, 1, 2, 0, 2, 3], &moved), "a corner moved");
+        assert_ne!(
+            drawn,
+            hash(&[0, 1, 2, 0, 2, 3], &quad(3)),
+            "another clip, shape or mask"
+        );
+    }
+
+    #[test]
+    fn pinned_images_are_the_released_set() {
+        use super::{D3d11Graphics, HashSet};
+        let set =
+            |keys: &[&str]| -> HashSet<String> { keys.iter().map(|key| key.to_string()).collect() };
+        let mut pinned = set(&["a", "b"]);
+        for keys in [
+            set(&["a", "c"]),
+            set(&["a"]),
+            set(&["a", "b", "c"]),
+            set(&[]),
+        ] {
+            D3d11Graphics::repin(&mut pinned, &keys);
+            assert_eq!(pinned, keys);
+        }
+    }
+
+    /// `count` draws, each told apart by its first index (three per draw).
+    fn numbered_draws(count: u32) -> Vec<super::DrawCommand> {
+        (0..count)
+            .map(|index| super::DrawCommand::Draw {
+                first: index * 3,
+                count: 3,
+                texture: super::TextureRef::Solid,
+            })
+            .collect()
+    }
+
+    fn firsts(commands: &[super::DrawCommand]) -> Vec<u32> {
+        commands
+            .iter()
+            .map(|command| match command {
+                super::DrawCommand::Draw { first, .. } => *first,
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    /// Merged glass drops the window's later glass commands after the frame painted an overlay
+    /// past the window: its popup must still draw its own commands, not later ones or past the
+    /// frame's.
+    #[test]
+    fn a_popup_keeps_its_commands_when_merged_glass_before_it_drops_some() {
+        use super::{BeyondRequest, D3d11Graphics, HashMap};
+        let mut commands = numbered_draws(6);
+        let mut beyond = [BeyondRequest {
+            id: "menu".into(),
+            region: Vec::new(),
+            commands: 4..6,
+        }];
+        for at in [2, 1] {
+            D3d11Graphics::remove_command(
+                &mut commands,
+                &mut Vec::new(),
+                &mut beyond,
+                &mut HashMap::default(),
+                at,
+            );
+        }
+        assert_eq!(firsts(&commands[beyond[0].commands.clone()]), [12, 15]);
+    }
+
+    /// A span recorded after merged glass that drops some commands before it must still name
+    /// the commands it painted: the next frame copies them by that range.
+    #[test]
+    fn a_span_keeps_its_commands_when_merged_glass_before_it_drops_some() {
+        use super::{D3d11Graphics, HashMap, NO_CLIP, RecordedSpan};
+        let mut commands = numbered_draws(6);
+        let mut spans = HashMap::default();
+        spans.insert(
+            7,
+            RecordedSpan {
+                commands: (4, 6),
+                indices: (12, 18),
+                vertices: (0, 0),
+                clip: NO_CLIP,
+                stencil: 0,
+                beyond: false,
+            },
+        );
+        for at in [2, 1] {
+            D3d11Graphics::remove_command(
+                &mut commands,
+                &mut Vec::new(),
+                &mut [],
+                &mut spans,
+                at,
+            );
+        }
+        let (start, end) = spans[&7].commands;
+        assert_eq!(firsts(&commands[start..end]), [12, 15]);
+    }
+
+    /// Commands copied from a reused span bring their hashes and bounds along by index: merged
+    /// glass before them that drops some must leave each its own, or the damage of the frame
+    /// misses what they draw.
+    #[test]
+    fn reused_commands_keep_their_hashes_when_merged_glass_before_them_drops_some() {
+        use super::{D3d11Graphics, HashMap};
+        let mut commands = numbered_draws(6);
+        // Commands 4 and 5 came from a reused span, hashed by their first index.
+        let mut known: Vec<_> = (0..6u32)
+            .map(|index| (index >= 4).then(|| (u64::from(index * 3), [0.0; 4])))
+            .collect();
+        for at in [2, 1] {
+            D3d11Graphics::remove_command(
+                &mut commands,
+                &mut known,
+                &mut [],
+                &mut HashMap::default(),
+                at,
+            );
+        }
+        let hashes: Vec<_> = known
+            .iter()
+            .map(|known| known.map(|(hash, _)| hash))
+            .collect();
+        assert_eq!(
+            firsts(&commands)
+                .into_iter()
+                .zip(hashes)
+                .collect::<Vec<_>>(),
+            [(0, None), (9, None), (12, Some(12)), (15, Some(15))]
+        );
+    }
+
+    /// Glass with one `merge` key in the window and in a popup past it are drawn to different
+    /// surfaces: fused, the popup's glass would be drawn in the window. Each merges only with
+    /// glass on its own surface.
+    #[test]
+    fn glass_in_a_popup_merges_only_with_glass_in_that_popup() {
+        use super::{BeyondRequest, D3d11Graphics, DrawCommand};
+        let glass = || DrawCommand::Glass {
+            blur_h: (0, 6),
+            blur_v: (6, 6),
+            quad: (12, 6),
+            region: [0; 4],
+            params: [0.0; 5],
+            merge: 5,
+            blend: 0.0,
+            shapes: vec![[0.0; 6]],
+        };
+        // Window glass, the popup's two glass around a draw, window glass again.
+        let mut commands = vec![glass(), glass()];
+        commands.extend(numbered_draws(1));
+        commands.extend([glass(), glass()]);
+        let beyond = [BeyondRequest {
+            id: "menu".into(),
+            region: Vec::new(),
+            commands: 1..4,
+        }];
+        let merged = |first| -> Vec<usize> {
+            D3d11Graphics::glass_to_merge(&commands, &beyond, first, 5)
+                .into_iter()
+                .map(|(later, _, _)| later)
+                .collect()
+        };
+        assert_eq!(merged(0), [4]);
+        assert_eq!(merged(1), [3]);
     }
 }
 
@@ -7605,6 +8658,34 @@ fn gpu_damage_check() -> bool {
     *CHECK.get_or_init(|| {
         std::env::var_os("TARVE_GPU_DAMAGE_CHECK").is_some_and(|value| value == "1")
     })
+}
+
+/// Where two window-sized BGRA frames differ by more than rounding (a channel off by over 2):
+/// how many pixels, their bounding box and the largest difference. None when they match.
+fn frame_mismatch(expected: &[u8], actual: &[u8], width: usize) -> Option<String> {
+    let (mut wrong, mut worst) = (0_usize, 0_i32);
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for (index, (a, b)) in expected
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(actual.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let delta = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        if delta > 2 {
+            wrong += 1;
+            worst = worst.max(delta);
+            let (x, y) = (index % width, index / width);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    (wrong > 0).then(|| format!("{wrong} pixels within {x0},{y0}..{x1},{y1} (by up to {worst})"))
 }
 
 /// TARVE_GPU_FULL_REDRAW=1: redraw every frame whole (for A/B measurements).

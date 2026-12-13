@@ -7,13 +7,14 @@ use slotmap::{DefaultKey, SlotMap};
 
 #[cfg(feature = "block_layout")]
 use crate::block::BlockContext;
-use crate::geometry::Size;
+use crate::geometry::{Line, Point, Size};
 use crate::style::{AvailableSpace, Display, Style};
 use crate::sys::DefaultCheapStr;
 use crate::tree::{
-    Cache, ClearState, Layout, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, PrintTree, RoundTree, RunMode,
-    TraversePartialTree, TraverseTree,
+    Cache, ClearState, Layout, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, PrintTree, RequestedAxis,
+    RoundTree, RunMode, SizingMode, TraversePartialTree, TraverseTree,
 };
+use crate::util::{MaybeMath, ResolveOrZero};
 use crate::util::debug::{debug_log, debug_log_node};
 use crate::util::sys::{new_vec_with_capacity, ChildrenVec, Vec};
 
@@ -117,6 +118,10 @@ struct NodeData {
     /// (`TaffyTree::set_deferred`).
     pub(crate) deferred: bool,
 
+    /// Tarve patch: the node's measure function lays out its children as atomic inlines in its
+    /// content (`TaffyTree::set_inline_content`).
+    pub(crate) inline_content: bool,
+
     /// Tarve patch: what changed at or below this node since the last rounding
     /// (`RoundTree::round_change`), listed in `TaffyTree::round_changed`.
     pub(crate) round_change: Option<bool>,
@@ -143,6 +148,7 @@ impl NodeData {
             final_layout: Layout::new(),
             has_context: false,
             deferred: false,
+            inline_content: false,
             round_change: None,
             #[cfg(feature = "detailed_layout_info")]
             detailed_layout_info: DetailedLayoutInfo::None,
@@ -297,7 +303,7 @@ impl<NodeContext> PrintTree for TaffyTree<NodeContext> {
 /// which makes the lifetimes of the context much more flexible.
 pub(crate) struct TaffyView<'t, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     /// A reference to the TaffyTree
     pub(crate) taffy: &'t mut TaffyTree<NodeContext>,
@@ -307,7 +313,7 @@ where
 
 impl<NodeContext, MeasureFunction> TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     #[inline(always)]
     /// Unified implementation that both `LayoutPartialTree::compute_child_layout`
@@ -353,6 +359,9 @@ where
             // Dispatch to a layout algorithm based on the node's display style and whether the node has children or not.
             match (display_mode, has_children) {
                 (Display::None, _) => compute_hidden_layout(tree, node_id),
+                (_, true) if tree.taffy.nodes[node_id.into()].inline_content => {
+                    tree.compute_inline_layout(node_id, inputs)
+                }
                 #[cfg(feature = "block_layout")]
                 (Display::Block, true) => compute_block_layout(tree, node_id, inputs, block_ctx),
                 #[cfg(feature = "block_layout")]
@@ -366,17 +375,118 @@ where
                     let style = &tree.taffy.nodes[node_key].style;
                     let has_context = tree.taffy.nodes[node_key].has_context;
                     let node_context = has_context.then(|| tree.taffy.node_context_data.get_mut(node_key)).flatten();
-                    (tree.measure_function)(inputs, node_id, node_context, style)
+                    (tree.measure_function)(inputs, node_id, node_context, style, &mut InlineLayout::default())
                 }
             }
         })
     }
+
+    /// Tarve patch: a node holding inline content (`TaffyTree::set_inline_content`). Each child is
+    /// laid out on its own at the size it takes within the content width (CSS `inline-block`);
+    /// the measure function lays the content out around them (`InlineLayout`) and says where
+    /// each goes. One it gives no place keeps the start of the content box.
+    fn compute_inline_layout(&mut self, node_id: NodeId, inputs: LayoutInput) -> LayoutOutput {
+        let node_key = node_id.into();
+        let parent_width = inputs.parent_size.width;
+        let inset = {
+            let style = &self.taffy.nodes[node_key].style;
+            style.padding.resolve_or_zero(parent_width, |_, _| 0.0) + style.border.resolve_or_zero(parent_width, |_, _| 0.0)
+        };
+        let content_width = match inputs.known_dimensions.width {
+            Some(width) => AvailableSpace::Definite((width - inset.horizontal_axis_sum()).max(0.0)),
+            None => inputs.available_space.width.maybe_sub(inset.horizontal_axis_sum()),
+        };
+        // Laid out (not only sized) whatever the parent asks: a size alone has no baseline, and the
+        // content would line its boxes up by their bottoms when measured and by their baselines when placed.
+        let child_inputs = LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: Size::NONE,
+            known_dimensions_are_definite: Size { width: true, height: true },
+            parent_size: Size { width: content_width.into_option(), height: None },
+            available_space: Size { width: content_width, height: AvailableSpace::MaxContent },
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        let count = self.child_count(node_id);
+        let mut inline = InlineLayout { items: Vec::with_capacity(count), positions: Vec::new() };
+        let mut outputs = Vec::with_capacity(count);
+        for index in 0..count {
+            let child = self.get_child_id(node_id, index);
+            let output = self.compute_child_layout(
+                child,
+                child_inputs,
+                #[cfg(feature = "block_layout")]
+                None,
+            );
+            let style = &self.taffy.nodes[child.into()].style;
+            let margin = style.margin.resolve_or_zero(child_inputs.parent_size.width, |_, _| 0.0);
+            let padding = style.padding.resolve_or_zero(child_inputs.parent_size.width, |_, _| 0.0);
+            let border = style.border.resolve_or_zero(child_inputs.parent_size.width, |_, _| 0.0);
+            inline.items.push(InlineItem {
+                size: Size {
+                    width: output.size.width + margin.horizontal_axis_sum(),
+                    height: output.size.height + margin.vertical_axis_sum(),
+                },
+                baseline: output.baselines.first.map(|baseline| baseline + margin.top),
+            });
+            outputs.push((output, margin, padding, border));
+        }
+        let output = {
+            let style = &self.taffy.nodes[node_key].style;
+            let has_context = self.taffy.nodes[node_key].has_context;
+            let node_context = has_context.then(|| self.taffy.node_context_data.get_mut(node_key)).flatten();
+            (self.measure_function)(inputs, node_id, node_context, style, &mut inline)
+        };
+        if inputs.run_mode == RunMode::PerformLayout {
+            for (index, (child_output, margin, padding, border)) in outputs.into_iter().enumerate() {
+                let child = self.get_child_id(node_id, index);
+                let at = inline.positions.get(index).copied().unwrap_or(Point::ZERO);
+                self.set_unrounded_layout(
+                    child,
+                    &Layout {
+                        order: index as u32,
+                        location: Point { x: inset.left + at.x + margin.left, y: inset.top + at.y + margin.top },
+                        size: child_output.size,
+                        #[cfg(feature = "content_size")]
+                        scrollable_overflow_rect: child_output.scrollable_overflow_rect,
+                        scrollbar_size: Size::ZERO,
+                        border,
+                        padding,
+                        margin,
+                    },
+                );
+            }
+        }
+        output
+    }
+}
+
+/// Tarve patch: an atomic inline child of a node holding inline content, as the measure function
+/// lays the content out around it (`TaffyTree::set_inline_content`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InlineItem {
+    /// Its margin box.
+    pub size: Size<f32>,
+    /// Its first baseline below the top of its margin box, if it has one.
+    pub baseline: Option<f32>,
+}
+
+/// Tarve patch: what a measure function receives of a node's atomic inline children (`items`, in
+/// order; none for a node without inline content) and gives back once it lays them out with its
+/// content: the top-left of each item's margin box in the content box (`positions`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InlineLayout {
+    /// The children, in order.
+    pub items: Vec<InlineItem>,
+    /// Where each child's margin box goes, set by the measure function.
+    pub positions: Vec<crate::geometry::Point<f32>>,
 }
 
 // TraversePartialTree impl for TaffyView
 impl<NodeContext, MeasureFunction> TraversePartialTree for TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     type ChildIter<'a>
         = TaffyTreeChildIter<'a>
@@ -401,14 +511,14 @@ where
 
 // TraverseTree impl for TaffyView
 impl<NodeContext, MeasureFunction> TraverseTree for TaffyView<'_, NodeContext, MeasureFunction> where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput
 {
 }
 
 // LayoutPartialTree impl for TaffyView
 impl<NodeContext, MeasureFunction> LayoutPartialTree for TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     type CoreContainerStyle<'a>
         = &'a Style
@@ -453,7 +563,7 @@ where
 
 impl<NodeContext, MeasureFunction> CacheTree for TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     fn cache_get(&mut self, node_id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         self.taffy.nodes[node_id.into()].cache.get(input)
@@ -471,7 +581,7 @@ where
 #[cfg(feature = "block_layout")]
 impl<NodeContext, MeasureFunction> LayoutBlockContainer for TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     type BlockContainerStyle<'a>
         = &'a Style
@@ -506,7 +616,7 @@ where
 #[cfg(feature = "flexbox")]
 impl<NodeContext, MeasureFunction> LayoutFlexboxContainer for TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     type FlexboxContainerStyle<'a>
         = &'a Style
@@ -531,7 +641,7 @@ where
 #[cfg(feature = "grid")]
 impl<NodeContext, MeasureFunction> LayoutGridContainer for TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     type GridContainerStyle<'a>
         = &'a Style
@@ -562,7 +672,7 @@ where
 // RoundTree impl for TaffyView
 impl<NodeContext, MeasureFunction> RoundTree for TaffyView<'_, NodeContext, MeasureFunction>
 where
-    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
 {
     #[inline(always)]
     fn get_unrounded_layout(&self, node: NodeId) -> Layout {
@@ -971,6 +1081,17 @@ impl<NodeContext> TaffyTree<NodeContext> {
         self.nodes[key].deferred = deferred;
     }
 
+    /// Tarve patch: whether the children of `node` are atomic inlines of its content (text holding
+    /// controls): each is laid out at the size it takes, and the measure function places them
+    /// (see `InlineLayout`).
+    pub fn set_inline_content(&mut self, node: NodeId, inline: bool) {
+        let key = node.into();
+        if self.nodes[key].inline_content != inline {
+            self.nodes[key].inline_content = inline;
+            let _ = self.mark_dirty(node);
+        }
+    }
+
     /// Tarve patch: the shared style of a node.
     pub fn style_shared(&self, node: NodeId) -> TaffyResult<&std::rc::Rc<Style>> {
         Ok(&self.nodes[node.into()].style)
@@ -1051,7 +1172,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         measure_function: MeasureFunction,
     ) -> Result<bool, TaffyError>
     where
-        MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+        MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
     {
         self.invalidate_rounded_root();
         use crate::geometry::Line;
@@ -1179,7 +1300,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
             }
             let mut taffy_view = TaffyView {
                 taffy: self,
-                measure_function: |inputs, _, _, style: &Style| {
+                measure_function: |inputs, _, _, style: &Style, _: &mut InlineLayout| {
                     compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
                 },
             };
@@ -1196,7 +1317,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         measure_function: MeasureFunction,
     ) -> Result<(), TaffyError>
     where
-        MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+        MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &mut InlineLayout) -> LayoutOutput,
     {
         let use_rounding = self.config.use_rounding;
         let reuse = self.rounded_root == Some(node_id);
@@ -1221,7 +1342,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Updates the stored layout of the provided `node` and its children
     pub fn compute_layout(&mut self, node: NodeId, available_space: Size<AvailableSpace>) -> Result<(), TaffyError> {
-        self.compute_layout_with_measure(node, available_space, |inputs, _, _, style| {
+        self.compute_layout_with_measure(node, available_space, |inputs, _, _, style, _| {
             compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
         })
     }
@@ -1237,7 +1358,9 @@ impl<NodeContext> TaffyTree<NodeContext> {
     pub(crate) fn as_layout_tree(&mut self) -> impl LayoutPartialTree + CacheTree + '_ {
         TaffyView {
             taffy: self,
-            measure_function: |inputs, _, _, style| compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
+            measure_function: |inputs, _, _, style, _: &mut InlineLayout| {
+                compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
+            },
         }
     }
 }

@@ -16,20 +16,32 @@ struct Mask {
     coverage: Vec<u8>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct MaskKey {
     font: u64,
     index: u32,
     size: u32,
     scale: u64,
-    coords: Vec<i16>,
+    /// The variable-font instance (`GlyphMasks::coords_id`).
+    coords: u32,
     glyph: u32,
     quarter: u8,
 }
 
+// Looked up per glyph of every run blended in.
+#[cfg(feature = "fxhash")]
+type FastMap<K, V> = rustc_hash::FxHashMap<K, V>;
+#[cfg(not(feature = "fxhash"))]
+type FastMap<K, V> = HashMap<K, V>;
+
+/// Variable-font instances kept numbered (an animated axis makes a new one each frame).
+const MAX_INSTANCES: usize = 16_384;
+
 /// The masks, kept across frames (`None`: a colour glyph, which vello_cpu draws).
 pub(crate) struct GlyphMasks {
-    masks: HashMap<MaskKey, Option<Arc<Mask>>>,
+    masks: FastMap<MaskKey, Option<Arc<Mask>>>,
+    /// Variable-font instances by their normalized coordinates, numbered from 1.
+    coords: FastMap<Vec<i16>, u32>,
     resources: Resources,
     pixels: Vec<u8>,
 }
@@ -43,18 +55,40 @@ impl Default for GlyphMasks {
 impl GlyphMasks {
     pub(crate) fn new() -> Self {
         Self {
-            masks: HashMap::new(),
+            masks: FastMap::default(),
+            coords: FastMap::default(),
             resources: Resources::new(),
             pixels: Vec::new(),
         }
     }
 
+    /// The number mask keys give the variable-font instance at `coords` (0: none).
+    fn coords_id(&mut self, coords: &[i16]) -> u32 {
+        if coords.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.coords.get(coords) {
+            return id;
+        }
+        // Called once per run, so no run is left holding a number given out again; the masks
+        // go too, as they are keyed by the old numbers.
+        if self.coords.len() >= MAX_INSTANCES {
+            self.coords.clear();
+            self.masks.clear();
+        }
+        let id = self.coords.len() as u32 + 1;
+        self.coords.insert(coords.to_vec(), id);
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn mask(
         &mut self,
         font: &FontData,
         size: f32,
         scale: f64,
         coords: &[i16],
+        coords_id: u32,
         glyph: u32,
         quarter: u8,
     ) -> Option<Arc<Mask>> {
@@ -63,7 +97,7 @@ impl GlyphMasks {
             index: font.index,
             size: size.to_bits(),
             scale: scale.to_bits(),
-            coords: coords.to_vec(),
+            coords: coords_id,
             glyph,
             quarter,
         };
@@ -404,6 +438,7 @@ impl DisplayList {
         }
         let mut run = Vec::with_capacity(glyphs.len());
         let mut ink = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        let coords_id = masks.coords_id(coords);
         for glyph in glyphs.iter() {
             let x = e + a * f64::from(glyph.x);
             let y = (d * f64::from(glyph.y) + f).round();
@@ -413,7 +448,7 @@ impl DisplayList {
                 whole += 1.0;
                 quarter = 0;
             }
-            let mask = masks.mask(font, *size, a, coords, glyph.id, quarter)?;
+            let mask = masks.mask(font, *size, a, coords, coords_id, glyph.id, quarter)?;
             let (x, y) = (whole as i32, y as i32);
             if mask.width > 0 {
                 ink = ink.union(Rect::new(
@@ -447,6 +482,104 @@ pub(super) fn grow_to_glyph_runs(list: &DisplayList, rects: &mut Vec<Rect>) {
                 .any(|rect| rect.intersect(op.bounds).area() > 0.0)
         {
             rects.push(op.bounds);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paint::PaintGlyph;
+
+    const LIGHT: [i16; 2] = [-16384; 2];
+    const BOLD: [i16; 2] = [16384; 2];
+
+    fn inter() -> (FontData, Vec<PaintGlyph>) {
+        let bytes = include_bytes!("../../../packages/headless/fonts/InterVariable.ttf").to_vec();
+        let charmap = swash::FontRef::from_index(&bytes, 0)
+            .expect("font")
+            .charmap();
+        let glyphs = "Wave"
+            .chars()
+            .enumerate()
+            .map(|(index, c)| PaintGlyph {
+                id: u32::from(charmap.map(c)),
+                x: 4.0 + 16.0 * index as f32,
+                y: 30.0,
+            })
+            .collect();
+        let font = FontData::new(vello::peniko::Blob::new(Arc::new(bytes)), 0);
+        (font, glyphs)
+    }
+
+    /// The pixels blended in for the run at the variable-font instance `coords`.
+    fn blended(
+        masks: &mut GlyphMasks,
+        font: &FontData,
+        glyphs: &[PaintGlyph],
+        coords: &[i16],
+    ) -> Vec<u8> {
+        let list = DisplayList {
+            ops: vec![Arc::new(Recorded {
+                op: DisplayItem::Glyphs {
+                    font: std::borrow::Cow::Owned(font.clone()),
+                    size: 20.0,
+                    coords: std::borrow::Cow::Owned(coords.to_vec()),
+                    transform: Affine::IDENTITY,
+                    color: Color::BLACK,
+                    glyphs: std::borrow::Cow::Owned(glyphs.to_vec()),
+                },
+                hash: 0,
+                content: 0,
+                bounds: EVERYWHERE,
+            })],
+            ..Default::default()
+        };
+        let region = Rect::new(0.0, 0.0, 80.0, 48.0);
+        let blits = list.plan_glyph_blits(region, region, masks);
+        assert!(blits.skip()[0], "the run is blended from masks");
+        let mut pixels = vec![0_u8; 80 * 48 * 4];
+        blits.blend(&mut pixels, region);
+        pixels
+    }
+
+    #[test]
+    fn two_variable_font_instances_blend_their_own_masks() {
+        let (font, glyphs) = inter();
+        let mut shared = GlyphMasks::new();
+        let light = blended(&mut shared, &font, &glyphs, &LIGHT);
+        let bold = blended(&mut shared, &font, &glyphs, &BOLD);
+        assert!(light != bold, "the instances differ");
+        assert!(
+            bold == blended(&mut GlyphMasks::new(), &font, &glyphs, &BOLD),
+            "the second instance draws as it does alone"
+        );
+        assert!(
+            light == blended(&mut shared, &font, &glyphs, &LIGHT),
+            "the first instance still draws as it did"
+        );
+    }
+
+    #[test]
+    fn instances_numbered_again_past_the_limit_draw_their_own_masks() {
+        let (font, glyphs) = inter();
+        let mut shared = GlyphMasks::new();
+        blended(&mut shared, &font, &glyphs, &LIGHT);
+        let other = |index: usize| [index as u16 as i16, 1];
+        for index in 1..MAX_INSTANCES {
+            shared.coords_id(&other(index));
+        }
+        assert!(
+            blended(&mut shared, &font, &glyphs, &BOLD)
+                == blended(&mut GlyphMasks::new(), &font, &glyphs, &BOLD),
+            "an instance numbered after the others are let go draws as it does alone"
+        );
+        for index in 0..3 * MAX_INSTANCES {
+            shared.coords_id(&other(index));
+            assert!(
+                shared.coords.len() <= MAX_INSTANCES,
+                "the instances are bounded"
+            );
         }
     }
 }

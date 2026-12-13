@@ -14,6 +14,9 @@ export interface DispatchResult {
   succeeded: boolean;
 }
 
+/** No handler ran: shared, as most events (sizes, scrolls, pointer moves) reach nodes without handlers. */
+const NOT_HANDLED: DispatchResult = { handled: false, succeeded: true };
+
 function pastePayload(event: Extract<NativeEvent, { type: "paste" }>): PastePayload | undefined {
   if (event.files?.length) return { kind: "files", files: [...event.files] };
   if (event.image) return { kind: "image", width: event.image.width, height: event.image.height, rgba: eventBytes(event.image.rgba) };
@@ -48,13 +51,18 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       call("dragStart", source, handlers?.onDragStart as never, { x: event.x, y: event.y });
       return { handled, succeeded };
     }
-    const state = drags.get(source) ?? { x: 0, y: 0, over: null, handlers: undefined };
+    const known = drags.get(source);
+    const state = known ?? { x: 0, y: 0, over: null, handlers: undefined };
     if (handlers) state.handlers = handlers;
     else handlers = state.handlers;
     if (event.type === "dragMove") {
-      drags.set(source, { x: event.x, y: event.y, over: event.over, handlers });
-      if (state.over !== event.over) {
-        if (state.over) call("dragLeave", state.over, handlersOf(state.over)?.onDragLeave as never, source);
+      const over = state.over;
+      state.x = event.x;
+      state.y = event.y;
+      state.over = event.over;
+      if (!known) drags.set(source, state);
+      if (over !== event.over) {
+        if (over) call("dragLeave", over, handlersOf(over)?.onDragLeave as never, source);
         if (event.over) call("dragEnter", event.over, handlersOf(event.over)?.onDragEnter as never, source);
       }
       call("dragMove", source, handlers?.onDragMove as never, { x: event.x, y: event.y, over: event.over });
@@ -71,6 +79,7 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
   }
 
   return (event, handlers) => {
+    if (!handlers && event.type !== "dragStart" && event.type !== "dragMove" && event.type !== "drop" && event.type !== "dragCancel") return NOT_HANDLED;
     let handled = false;
     let succeeded = true;
     const run = (name: string, handler: ((...args: never[]) => void) | undefined, ...args: unknown[]): void => {
@@ -79,7 +88,11 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       succeeded = invoke(name, event.id, handler, ...(args as never[])) && succeeded;
     };
     switch (event.type) {
-      case "click": run("click", handlers?.onClick); break;
+      case "click":
+        // A hit `<instances>` names its copy; other clicks keep their argument-free call.
+        if (event.index === undefined) run("click", handlers?.onClick);
+        else run("click", handlers?.onClick as never, event.index);
+        break;
       case "markdownLink": run("markdownLink", handlers?.onMarkdownLink as never, event.href); break;
       case "diffToggleFile": run("diffToggleFile", handlers?.onDiffToggleFile as never, event.path); break;
       case "diffShowMore": run("diffShowMore", handlers?.onDiffShowMore as never, event.hidden, event.path ?? undefined); break;
@@ -98,8 +111,8 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "change": run("change", handlers?.onChange as never, event.value); break;
       case "valueChange": run("valueChange", handlers?.onValueChange as never, event.value); break;
       case "scroll":
-        run("scroll", handlers?.onScroll as never, event.offset, event.max, { source: event.source ?? "user" });
-        run("scrollPosition", handlers?.onScrollPosition as never, {
+        if (handlers?.onScroll) run("scroll", handlers.onScroll as never, event.offset, event.max, { source: event.source ?? "user" });
+        if (handlers?.onScrollPosition) run("scrollPosition", handlers.onScrollPosition as never, {
           x: event.offsetX ?? 0,
           y: event.offsetY ?? event.offset,
           maxX: event.maxX ?? 0,
@@ -108,11 +121,15 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
         });
         break;
       case "virtualListLayout": run("virtualListLayout", handlers?.onVirtualListLayout as never, event.items); break;
-      case "size": run("size", handlers?.onSize as never, {
+      case "size": if (handlers?.onSize) run("size", handlers.onSize as never, {
         width: event.width, height: event.height,
         borderBox: { width: event.borderWidth ?? event.width, height: event.borderHeight ?? event.height },
       }); break;
       case "surface": run("surface", handlers?.onSurface as never, surfaceEvent(event)); break;
+      case "scene":
+        if (event.event === "loaded") run("sceneLoad", handlers?.onSceneLoad as never, { clips: event.clips ?? [] });
+        else run("sceneError", handlers?.onSceneError as never, { message: event.message ?? "" });
+        break;
       case "pointerMove": run("pointerMove", handlers?.onPointerMove as never, { x: event.x, y: event.y }); break;
       case "pointerLeave": run("pointerLeave", handlers?.onPointerLeave as never); break;
       case "virtualListScrollToItem": run("virtualListScrollToItem", handlers?.onVirtualListScrollToItem as never, event.index, event.offset, event.smooth === true); break;
@@ -126,13 +143,16 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "fileDragEnter": run("fileDragEnter", handlers?.onFileDragEnter as never, [...event.paths]); break;
       case "fileDragLeave": run("fileDragLeave", handlers?.onFileDragLeave); break;
       case "fileDrop": run("fileDrop", handlers?.onFileDrop as never, { paths: [...event.paths], x: event.x, y: event.y }); break;
-      case "hover": run("hover", handlers?.onHover as never, event.entered); break;
+      case "hover":
+        if (event.index === undefined) run("hover", handlers?.onHover as never, event.entered);
+        else run("hover", handlers?.onHover as never, event.entered, event.index);
+        break;
       case "key": run("key", handlers?.onKeyDown as never, event.key); break;
       case "blur": run("blur", handlers?.onBlur); break;
       case "focus": run("focus", handlers?.onFocus); break;
       case "imageError": run("imageError", handlers?.onError as never, { src: event.src, message: event.message }); break;
       case "motionComplete": run("motionComplete", handlers?.onTransitionEnd as never, { property: event.property }); break;
     }
-    return { handled, succeeded };
+    return handled ? { handled, succeeded } : NOT_HANDLED;
   };
 }

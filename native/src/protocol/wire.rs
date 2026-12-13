@@ -192,6 +192,8 @@ node_props! {
     "keepFocus" => node keep_focus,
     "focusTarget" => node focus_target,
     "reportKeys" => node report_keys,
+    "scene3d" => extra scene3d,
+    "canvas" => extra canvas,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).
@@ -601,8 +603,13 @@ impl<'a> Reader<'a> {
         for _ in 0..self.u8()? {
             let prop = self.u8()?;
             if prop == UNKNOWN_PROP {
-                self.str()?;
-                self.value(None, depth)?;
+                // A field this reader knows, from an encoder whose key table predates it.
+                let name = self.str()?;
+                let known = NODE_PROPS.iter().position(|known| *known == name);
+                let value = self.value(None, depth)?;
+                if let Some(prop) = known {
+                    set_prop(&mut node, prop as u8, value)?;
+                }
                 continue;
             }
             let value = self.value(None, depth)?;

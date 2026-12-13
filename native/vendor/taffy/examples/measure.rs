@@ -59,7 +59,7 @@ fn main() -> Result<(), taffy::TaffyError> {
         Size::MAX_CONTENT,
         // Note: this closure is a FnMut closure and can be used to borrow external context for the duration of layout
         // For example, you may wish to borrow a global font registry and pass it into your text measuring function
-        |inputs, _node_id, node_context, style| {
+        |inputs, _node_id, node_context, style, _inline| {
             taffy::compute_leaf_layout(
                 inputs,
                 style,

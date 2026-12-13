@@ -1,8 +1,49 @@
 import { expect, test } from "bun:test";
+import { createApp } from "./app";
+import type { NativeBridge } from "./bridge";
 import { compileTree } from "./reconciler";
 import { Text, Window } from "./components";
+import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
+import { signal } from "./signal";
 
 const textOf = (element: Parameters<typeof compileTree>[0], id: string) => compileTree(element).nodes.get(id)!;
+
+class FakeBridge implements NativeBridge {
+  commands: NativeCommand[] = [];
+  document?: SceneDocument;
+  start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
+    this.document = document;
+    onEvent({ type: "ready" });
+  }
+  send(command: NativeCommand): void { this.commands.push(command); }
+  join(): void {}
+}
+
+test("a signal inside a phrasing element moves the runs after it when its text changes", async () => {
+  const bridge = new FakeBridge();
+  const count = signal(1);
+  let renders = 0;
+  const app = createApp(() => {
+    renders++;
+    return <Window><Text id="t">Total <strong>{count}</strong> <em>now</em></Text></Window>;
+  }, { bridge });
+  const spans = (node: { runs?: { start: number; end: number }[] }) => node.runs?.map(run => [run.start, run.end]);
+  try {
+    await app.ready;
+    const byId = (node: NativeNode): NativeNode | undefined => node.id === "t" ? node : node.children.map(byId).find(Boolean);
+    const first = byId(bridge.document!.root)!;
+    // UTF-8 byte offsets: "Total " is 6 bytes, then the signal's text, a space and "now".
+    expect([first.text, spans(first)]).toEqual(["Total 1 now", [[6, 7], [8, 11]]]);
+    bridge.commands.length = 0;
+    count.value = 12345;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(renders).toBe(1);
+    const patched = bridge.commands.flatMap(command => command.type === "patch" ? command.nodes : []);
+    expect(patched.map(node => [node.id, node.text, spans(node)])).toEqual([["t", "Total 12345 now", [[6, 11], [12, 15]]]]);
+  } finally {
+    app.close();
+  }
+});
 
 test("white-space follows CSS: normal collapses, pre keeps, pre-line keeps newlines", () => {
   expect(textOf(<Window><p id="t">{"  a   b \n  c  "}</p></Window>, "t").text).toBe("a b c");
@@ -34,6 +75,15 @@ test("phrasing elements become runs with user-agent styles and byte offsets", ()
     { start: 11, end: 19, style: { fontStyle: "italic" } },
     { start: 24, end: 25, style: { background: "#ffff00", foreground: "#000000" } },
   ]);
+});
+
+test("run byte offsets count a lone surrogate as the replacement character UTF-8 encodes it as", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text).length;
+  // A string cut mid-emoji (a typewriter effect) ends in a lone high surrogate; one may also sit before other text.
+  for (const typed of ["a😀".slice(0, 2), "\ud83dé"]) {
+    const node = textOf(<Window><p id="t">{typed}<strong>b</strong></p></Window>, "t");
+    expect(node.runs).toEqual([{ start: bytes(typed), end: bytes(`${typed}b`), style: { fontWeight: 700 } }]);
+  }
 });
 
 test("relative font keywords and decorations combine like CSS", () => {

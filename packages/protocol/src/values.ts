@@ -4,7 +4,7 @@ export type Length = number | `${number}%` | "auto" | ViewportLength;
 /** A CSS viewport unit: resolved to px for the window when the tree compiles, again on resize. */
 export type ViewportLength = `${number}${"vh" | "vw" | "vmin" | "vmax" | "dvh" | "svh" | "lvh" | "dvw" | "svw" | "lvw"}`;
 
-export type NodeKind = "window" | "titlebar" | "view" | "row" | "column" | "text" | "markdown" | "code" | "diff" | "button" | "image" | "svg" | "scroll" | "input" | "textarea" | "pressable" | "slider" | "splitter" | "video" | "surface";
+export type NodeKind = "window" | "titlebar" | "view" | "row" | "column" | "text" | "markdown" | "code" | "diff" | "button" | "image" | "svg" | "scroll" | "input" | "textarea" | "pressable" | "slider" | "splitter" | "video" | "surface" | "canvas" | SceneNodeKind;
 export type SvgElementName = "path" | "circle" | "ellipse" | "g" | "line" | "polygon" | "polyline" | "rect";
 export type SvgAttributeValue = string | number;
 export type SvgAttributes = Record<string, SvgAttributeValue>;
@@ -93,3 +93,76 @@ export interface TextHighlight {
   color?: string;
   activeColor?: string;
 }
+
+/**
+ * Native 3D (`scene3d` node field). `scene` is a laid-out box; the entities inside it are not laid
+ * out: each composes its transform with its parent's. Bevy conventions: right-handed, Y up, metres;
+ * colours are CSS colours.
+ */
+export type SceneNodeKind = "scene" | SceneEntityKind;
+/** Valid only inside a `scene`, at any depth. */
+export type SceneEntityKind = "group" | "camera" | "light" | "mesh" | "model" | "instances";
+export type Vec3 = readonly [number, number, number];
+export type Scene3dEasing = "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out";
+/** Native interpolation when `position`, `rotation` or `scale` change; `duration` in milliseconds. */
+export interface Scene3dTransition { duration: number; easing?: Scene3dEasing }
+export interface Scene3dMaterial {
+  color?: string; metallic?: number; roughness?: number;
+  emissive?: string; emissiveIntensity?: number;
+  opacity?: number; unlit?: boolean;
+  /** An image file path. */
+  texture?: string;
+}
+export type Scene3dGeometry =
+  | { type: "box"; size?: Vec3 }
+  | { type: "sphere"; radius?: number; segments?: number }
+  | { type: "plane"; size?: readonly [number, number] }
+  | { type: "cylinder"; radius?: number; height?: number }
+  | { type: "torus"; radius?: number; tube?: number }
+  | { type: "capsule"; radius?: number; length?: number };
+/** The `scene` node's own settings. */
+export interface Scene3dSettings {
+  /** Clear colour; transparent by default. */
+  background?: string;
+  ambient?: { color?: string; intensity?: number };
+  /** Default 4. */
+  msaa?: 1 | 4;
+  /** Default true. */
+  tonemapping?: boolean;
+  bloom?: boolean;
+}
+/** Every entity's transform. `rotation` is Euler radians (XYZ order); `spin` radians per second, turned natively. */
+export interface Scene3dTransform {
+  position?: Vec3; rotation?: Vec3; scale?: number | Vec3; visible?: boolean;
+  spin?: Vec3; transition?: Scene3dTransition;
+}
+/** Native mouse orbit: drag rotates, wheel zooms, right-drag pans inside the scene box. `autoRotate` in radians per second. */
+export interface Scene3dOrbit { target?: Vec3; minDistance?: number; maxDistance?: number; autoRotate?: number }
+/** The first camera in document order is the active one. `fov` in degrees (default 50). */
+export interface Scene3dCamera extends Scene3dTransform {
+  projection?: "perspective" | "orthographic";
+  fov?: number; near?: number; far?: number;
+  lookAt?: Vec3;
+  orbit?: boolean | Scene3dOrbit;
+}
+/** `intensity` in Bevy units: lux for directional lights, lumens for point and spot. `angle` in radians (spot). */
+export interface Scene3dLight extends Scene3dTransform {
+  type: "directional" | "point" | "spot";
+  color?: string; intensity?: number; range?: number; angle?: number; shadows?: boolean;
+}
+export interface Scene3dMesh extends Scene3dTransform { geometry: Scene3dGeometry; material?: Scene3dMaterial }
+export interface Scene3dAnimation {
+  /** A clip name or index. */
+  clip?: string | number;
+  /** Default true. */
+  loop?: boolean;
+  /** Default 1. */
+  speed?: number;
+  /** Default true. */
+  playing?: boolean;
+}
+/** A `model` node's glTF file is its `src`. */
+export interface Scene3dModel extends Scene3dTransform { animation?: Scene3dAnimation }
+/** GPU-instanced copies: `instances` holds 7 numbers per copy, `x, y, z, rx, ry, rz, uniformScale`. */
+export interface Scene3dInstances extends Scene3dTransform { geometry: Scene3dGeometry; material?: Scene3dMaterial; instances: number[] }
+export type NativeScene3d = Scene3dSettings | Scene3dTransform | Scene3dCamera | Scene3dLight | Scene3dMesh | Scene3dModel | Scene3dInstances;

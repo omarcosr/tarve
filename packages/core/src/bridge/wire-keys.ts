@@ -219,4 +219,6 @@ export const NODE_PROPS: readonly string[] = [
   "keepFocus",
   "focusTarget",
   "reportKeys",
+  "scene3d",
+  "canvas",
 ];

@@ -2,13 +2,17 @@ use crate::{
     bridge,
     event::{Event, json_event},
     protocol::{self, Node, TreeMutation},
-    renderer::{GraphicsFaultKind, SurfaceIssue, SurfaceRecoveryAction, surface_recovery_action},
+    renderer::{
+        CaptureError, GraphicsFaultKind, SurfaceIssue, SurfaceRecoveryAction,
+        surface_recovery_action,
+    },
     runtime::{
-        CloseRequestAction, GraphicsFaultAction, GraphicsRecoveryCircuitAction,
-        GraphicsRecoveryFailureAction, anchored_window_position, close_request_action,
-        cursor_for_node, graphics_fault_action, graphics_recoveries_after_stability,
-        graphics_recovery_circuit_action, graphics_recovery_delay,
-        graphics_recovery_failure_action, ime_allowed_for_node, shortcut_name, text_field_consumes,
+        CaptureOutcome, CloseRequestAction, GraphicsFaultAction, GraphicsRecoveryCircuitAction,
+        GraphicsRecoveryFailureAction, anchored_window_position, capture_recovering,
+        close_request_action, cursor_for_node, graphics_fault_action,
+        graphics_recoveries_after_stability, graphics_recovery_circuit_action,
+        graphics_recovery_delay, graphics_recovery_failure_action, ime_allowed_for_node,
+        shortcut_name, text_field_consumes,
     },
     tree::Tree,
 };
@@ -20,6 +24,7 @@ mod deferred_layout;
 mod focus;
 mod gestures;
 mod images;
+mod inline_boxes;
 mod input_and_scroll;
 mod layout_bench;
 mod long_press;
@@ -31,6 +36,7 @@ mod rich_async;
 mod seam_bench;
 mod slider;
 mod style_inheritance;
+mod surface_boxes;
 mod text_align;
 mod text_geometry;
 mod titlebar_index;
@@ -167,6 +173,111 @@ fn graphics_recovery_circuit_breaker_spans_generations_and_decays_after_stabilit
         GraphicsRecoveryCircuitAction::Allow,
         "a sustained healthy period restores the recovery budget"
     );
+}
+
+#[test]
+fn a_capture_after_device_loss_is_taken_on_the_recovered_device() {
+    #[derive(Default)]
+    struct Window {
+        /// Errors the next captures give; a capture past them succeeds.
+        failures: Vec<CaptureError>,
+        recovery_works: bool,
+        /// What ran, in order.
+        steps: Vec<String>,
+    }
+    fn capture(window: &mut Window) -> CaptureOutcome {
+        capture_recovering(
+            window,
+            |window, new_device| {
+                window.steps.push(
+                    if new_device {
+                        "capture on new device"
+                    } else {
+                        "capture"
+                    }
+                    .into(),
+                );
+                if window.failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(window.failures.remove(0))
+                }
+            },
+            |window, cause| {
+                window.steps.push(format!("recover: {cause}"));
+                window.recovery_works
+            },
+            |window| window.steps.push("reattach".into()),
+        )
+    }
+    let lost = || CaptureError::RecoverDevice("DXGI_ERROR_DEVICE_REMOVED".into());
+
+    let mut recovered = Window {
+        failures: vec![lost()],
+        recovery_works: true,
+        ..Default::default()
+    };
+    assert_eq!(capture(&mut recovered), CaptureOutcome::Captured);
+    assert_eq!(
+        recovered.steps,
+        [
+            "capture",
+            "recover: DXGI_ERROR_DEVICE_REMOVED",
+            "reattach",
+            "capture on new device"
+        ],
+        "videos move to the new device before it captures"
+    );
+
+    let mut unrecovered = Window {
+        failures: vec![lost()],
+        ..Default::default()
+    };
+    assert_eq!(
+        capture(&mut unrecovered),
+        CaptureOutcome::Unrecovered("DXGI_ERROR_DEVICE_REMOVED".into()),
+        "a failed recovery answers with the device loss"
+    );
+    assert_eq!(
+        unrecovered.steps,
+        ["capture", "recover: DXGI_ERROR_DEVICE_REMOVED"]
+    );
+
+    let mut lost_again = Window {
+        failures: vec![lost(), CaptureError::RecoverDevice("removed again".into())],
+        recovery_works: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        capture(&mut lost_again),
+        CaptureOutcome::Failed(CaptureError::RecoverDevice("removed again".into())),
+        "a new device lost as well is answered with its loss, recovered once per capture"
+    );
+    assert_eq!(
+        lost_again.steps,
+        [
+            "capture",
+            "recover: DXGI_ERROR_DEVICE_REMOVED",
+            "reattach",
+            "capture on new device"
+        ]
+    );
+
+    for error in [
+        CaptureError::FatalGpu as fn(String) -> CaptureError,
+        CaptureError::Request,
+    ] {
+        let mut failed = Window {
+            failures: vec![error("failed".into())],
+            recovery_works: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            capture(&mut failed),
+            CaptureOutcome::Failed(error("failed".into()))
+        );
+        assert_eq!(failed.steps, ["capture"]);
+    }
 }
 
 #[test]
@@ -7062,6 +7173,8 @@ struct PaintRecorder {
     glyphs: Vec<(vello::peniko::Color, vello::kurbo::Affine)>,
     /// Per glyph run, the window x of its leftmost glyph origin.
     glyph_left: Vec<f64>,
+    /// Per glyph run, the window y of its first glyph origin: the baseline it sits on.
+    glyph_baseline: Vec<f64>,
     clips: Vec<Option<vello::kurbo::Rect>>,
     glyph_clips: Vec<Option<vello::kurbo::Rect>>,
     fills: Vec<(vello::peniko::Color, vello::kurbo::Rect)>,
@@ -7184,6 +7297,9 @@ impl crate::paint::PaintTarget for PaintRecorder {
                 })
                 .fold(f64::INFINITY, f64::min),
         );
+        self.glyph_baseline.push(glyphs.first().map_or(f64::NAN, |glyph| {
+            (transform * vello::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y))).y
+        }));
         self.glyphs.push((color, transform));
         self.glyph_clips
             .push(self.clips.iter().rev().find_map(|clip| *clip));
@@ -9575,14 +9691,15 @@ fn a_spinner_keeps_turning_when_only_something_else_repaints() {
     tree.compute(100.0, 100.0).unwrap();
     // A renderer keeping what it painted (Vello): the frame paints the spinner turned.
     let mut seen = false;
-    crate::glass::paint_scene(&mut tree, 1.0, (100, 100), &mut seen);
+    let mut scene = vello::Scene::new();
+    crate::glass::paint_scene(&mut tree, 1.0, (100, 100), &mut seen, &mut scene);
     assert!(tree.next_clock_tick_ms().is_some());
     // Only `other` changes (a hover, a caret): what holds the spinner could be added as it was.
     let set: crate::protocol::NodeSet =
         serde_json::from_value(json!({"id":"other","style":{"background":"#00ff00"}})).unwrap();
     tree.set_nodes(vec![set]).unwrap();
     tree.compute(100.0, 100.0).unwrap();
-    crate::glass::paint_scene(&mut tree, 1.0, (100, 100), &mut seen);
+    crate::glass::paint_scene(&mut tree, 1.0, (100, 100), &mut seen, &mut scene);
     assert!(
         tree.next_clock_tick_ms().is_some(),
         "the spinner still turns after a frame that repainted something else"

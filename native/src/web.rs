@@ -7,7 +7,7 @@ use crate::{
     paint::{CpuCachedImage, CpuPaintTarget},
     protocol::{Command, Document},
     text::web_fonts,
-    tree::{Tree, color},
+    tree::{Tree, color, image_bitmaps, offscreen},
 };
 use parley::fontique::GenericFamily;
 use std::collections::HashMap;
@@ -37,6 +37,82 @@ pub fn deflate(data: &[u8], level: u8) -> Vec<u8> {
 #[wasm_bindgen]
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, JsError> {
     crate::zlib::inflate(data).map_err(|message| JsError::new(&message))
+}
+
+// `OffscreenCanvas` and `ImageBitmap` bitmaps (`crate::tree::offscreen`), which @tarve/headless
+// binds as @tarve/core's canvas engine: the trees here read the images they hold by handle.
+fn js_error(message: String) -> JsError {
+    JsError::new(&message)
+}
+
+#[wasm_bindgen(js_name = canvasBitmapNew)]
+pub fn canvas_bitmap_new(width: u32, height: u32) -> Result<u32, JsError> {
+    offscreen::create(width, height).map_err(js_error)
+}
+
+/// Why images the list names drew nothing, "" when all drew.
+#[wasm_bindgen(js_name = canvasBitmapDraw)]
+pub fn canvas_bitmap_draw(bitmap: u32, list: &[u8], images: &str) -> Result<String, JsError> {
+    offscreen::draw(bitmap, list, images.as_bytes()).map_err(js_error)
+}
+
+#[wasm_bindgen(js_name = canvasBitmapRead)]
+pub fn canvas_bitmap_read(
+    bitmap: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, JsError> {
+    offscreen::read(bitmap, i64::from(x), i64::from(y), width, height).map_err(js_error)
+}
+
+#[wasm_bindgen(js_name = canvasBitmapSnapshot)]
+pub fn canvas_bitmap_snapshot(bitmap: u32) -> Result<u32, JsError> {
+    offscreen::snapshot(bitmap).map_err(js_error)
+}
+
+#[wasm_bindgen(js_name = canvasBitmapTransfer)]
+pub fn canvas_bitmap_transfer(bitmap: u32) -> Result<u32, JsError> {
+    offscreen::transfer(bitmap).map_err(js_error)
+}
+
+#[wasm_bindgen(js_name = canvasImagePixels)]
+pub fn canvas_image_pixels(image: u32) -> Result<Vec<u8>, JsError> {
+    offscreen::pixels(image).map_err(js_error)
+}
+
+#[wasm_bindgen(js_name = canvasRelease)]
+pub fn canvas_release(handle: u32) -> bool {
+    offscreen::release(handle)
+}
+
+/// The bitmaps and images held, and the bytes of their pixels.
+#[wasm_bindgen(js_name = canvasStats)]
+pub fn canvas_stats() -> Vec<f64> {
+    offscreen::stats().to_vec()
+}
+
+/// `toDataURL`, `toBlob` and `convertToBlob`: straight RGBA rows as an image file of `mime`
+/// (`image_bitmaps::encode`; `quality` NaN asks for none).
+#[wasm_bindgen(js_name = canvasEncode)]
+pub fn canvas_encode(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    mime: &str,
+    quality: f64,
+) -> Result<Vec<u8>, JsError> {
+    image_bitmaps::encode(rgba, width, height, mime, quality).map_err(js_error)
+}
+
+/// createImageBitmap (`image_bitmaps::image_bitmap`): the handle of the image it holds, its
+/// width and height.
+#[wasm_bindgen(js_name = canvasImageBitmap)]
+pub fn canvas_image_bitmap(request: &[u8], bytes: &[u8]) -> Result<Vec<u32>, JsError> {
+    image_bitmaps::image_bitmap(request, bytes)
+        .map(|image| image.to_vec())
+        .map_err(js_error)
 }
 
 #[wasm_bindgen]
@@ -115,6 +191,29 @@ impl WebTree {
                 }
             }
             Command::Update { root } => self.tree.update(*root),
+            Command::Canvas { id, canvas } => {
+                if let Err(error) = self.tree.set_canvas(&id, &canvas) {
+                    self.events.push(crate::protocol::error(error).into());
+                }
+            }
+            Command::CanvasRead {
+                request_id,
+                id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                self.events
+                    .push(match self.tree.read_canvas(&id, x, y, width, height) {
+                        Ok(rgba) => {
+                            json_event!({"type":"canvasPixels", "requestId":request_id, "rgba":crate::byte_handles::event_value(&rgba, false)})
+                        }
+                        Err(message) => {
+                            json_event!({"type":"canvasPixels", "requestId":request_id, "error":message})
+                        }
+                    });
+            }
             Command::Focus { id } => {
                 if let Some(blurred) = self.tree.focus(&id) {
                     self.events.push(json_event!({"type":"blur", "id":blurred}));
@@ -168,6 +267,7 @@ impl WebTree {
                     .map_err(|error| JsError::new(&error))?;
                 let layout_events = self.tree.take_layout_events();
                 self.events.extend(layout_events);
+                self.trim_frame_times();
                 self.events.push(json_event!({"type":"inspect", "requestId":request_id, "snapshot": {
                     "frames":self.frames, "fps":self.frame_times.len(), "layouts":self.tree.layouts, "shapes":self.tree.text.shapes,
                     "paints":self.tree.paints, "hovered":self.tree.hovered, "focused":self.tree.focused,
@@ -311,7 +411,15 @@ impl WebTree {
         }
         self.painted = true;
         self.frames += 1;
-        self.frame_times.push_back(now_ms);
+        self.frame_times.push_back(self.tree.motion_time_ms());
+        self.trim_frame_times();
+        Ok(true)
+    }
+
+    /// Drops the frames painted more than a second before the tree's clock, which moves
+    /// without painting while the app is idle.
+    fn trim_frame_times(&mut self) {
+        let now_ms = self.tree.motion_time_ms();
         while self
             .frame_times
             .front()
@@ -319,7 +427,6 @@ impl WebTree {
         {
             self.frame_times.pop_front();
         }
-        Ok(true)
     }
 
     /// Address of the last frame's opaque RGBA8 pixels in wasm memory, so the page can

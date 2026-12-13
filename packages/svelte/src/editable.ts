@@ -264,7 +264,8 @@ export function utf16Offset(text: string, bytes: number): number {
     const code = text.charCodeAt(index);
     if (code < 0x80) count += 1;
     else if (code < 0x800) count += 2;
-    else if (code >= 0xd800 && code <= 0xdbff) { count += 4; index++; }
+    else if (code >= 0xd800 && code <= 0xdbff && (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00) { count += 4; index++; }
+    // A lone surrogate is encoded as U+FFFD, 3 bytes.
     else count += 3;
   }
   return text.length;

@@ -208,6 +208,11 @@ function cachedHttpSource(url: string): ImageBytesSource | undefined {
   return { ...entry.source, bytes: entry.source.bytes.slice() };
 }
 
+/** The bytes `loadImageSource` holds for `url` in its cache, if it does: the cache's own, to read and not change. */
+export function heldImageSource(url: string): ImageBytesSource | undefined {
+  return httpImageCache.get(url)?.source;
+}
+
 function rememberHttpSource(url: string, source: ImageBytesSource): void {
   const old = httpImageCache.get(url);
   if (old) httpImageCacheBytes -= old.size;

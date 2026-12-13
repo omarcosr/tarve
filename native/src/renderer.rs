@@ -34,6 +34,8 @@ pub(crate) mod occlusion_tests;
 #[cfg(feature = "vello-gpu")]
 mod pipeline_cache;
 mod pixels;
+#[cfg(feature = "vello-gpu")]
+mod readback;
 mod resolution;
 #[cfg(test)]
 mod scroll_tests;
@@ -208,7 +210,11 @@ struct GpuGraphics {
     device: wgpu::Device,
     queue: wgpu::Queue,
     _instance: wgpu::Instance,
+    /// `<scene>`s render on this adapter's device too (src/scene3d.rs).
+    #[cfg_attr(not(feature = "scene3d"), allow(dead_code))]
+    adapter: wgpu::Adapter,
     window: Arc<Window>,
+    /// Owned only here: the device's fault callbacks hold them weakly (`watch_faults`).
     signals: Arc<GraphicsSignals>,
     backend: wgpu::Backend,
     surface_failure_streak: u16,
@@ -271,36 +277,7 @@ impl GpuGraphics {
         }))
         .map_err(|e| e.to_string())?;
         let signals = Arc::new(GraphicsSignals::default());
-        let lost_signals = signals.clone();
-        let lost_window = window.clone();
-        device.set_device_lost_callback(move |reason, message| {
-            if reason == wgpu::DeviceLostReason::Destroyed {
-                return;
-            }
-            lost_signals.record(GraphicsFault {
-                kind: GraphicsFaultKind::DeviceLost,
-                message: if message.is_empty() {
-                    format!("GPU device lost: {reason:?}")
-                } else {
-                    format!("GPU device lost ({reason:?}): {message}")
-                },
-            });
-            lost_window.request_redraw();
-        });
-        let error_signals = signals.clone();
-        let error_window = window.clone();
-        device.on_uncaptured_error(Arc::new(move |error| {
-            let kind = match &error {
-                wgpu::Error::OutOfMemory { .. } => GraphicsFaultKind::OutOfMemory,
-                wgpu::Error::Internal { .. } => GraphicsFaultKind::Internal,
-                wgpu::Error::Validation { .. } => GraphicsFaultKind::Validation,
-            };
-            error_signals.record(GraphicsFault {
-                kind,
-                message: format!("Uncaptured GPU error: {error}"),
-            });
-            error_window.request_redraw();
-        }));
+        watch_faults(&device, &signals, &window);
         let capabilities = surface.get_capabilities(&adapter);
         let (alpha_mode, premultiply) = surface_alpha(&capabilities.alpha_modes, transparent);
         let backend = adapter.get_info().backend;
@@ -357,6 +334,7 @@ impl GpuGraphics {
             device,
             queue,
             _instance: instance,
+            adapter,
             window,
             signals,
             backend,
@@ -365,6 +343,66 @@ impl GpuGraphics {
             glass: Default::default(),
         })
     }
+}
+
+/// What a graphics fault wakes to be handled.
+#[cfg(feature = "vello-gpu")]
+trait Wake: Send + Sync + 'static {
+    fn wake(&self);
+}
+
+#[cfg(feature = "vello-gpu")]
+impl Wake for Window {
+    fn wake(&self) {
+        self.request_redraw();
+    }
+}
+
+/// Device losses and uncaptured errors become the window's graphics faults (`take_fault`).
+/// Installed again after another user of the device (a `<scene>`'s Bevy) put in its own.
+/// They hold `signals` weakly: once the renderer lets go of them (it is dropped), the device's
+/// end is tarve's own teardown, not a fault.
+#[cfg(feature = "vello-gpu")]
+fn watch_faults(device: &wgpu::Device, signals: &Arc<GraphicsSignals>, window: &Arc<impl Wake>) {
+    let lost_signals = Arc::downgrade(signals);
+    let lost_window = window.clone();
+    // Whatever the reason: a loss the callback in before this one heard is told again here
+    // as `Destroyed`.
+    device.set_device_lost_callback(move |reason, message| {
+        let Some(signals) = lost_signals.upgrade() else {
+            return;
+        };
+        signals.record(GraphicsFault {
+            kind: GraphicsFaultKind::DeviceLost,
+            message: if message.is_empty() {
+                format!("GPU device lost: {reason:?}")
+            } else {
+                format!("GPU device lost ({reason:?}): {message}")
+            },
+        });
+        lost_window.wake();
+    });
+    let error_signals = Arc::downgrade(signals);
+    let error_window = window.clone();
+    device.on_uncaptured_error(Arc::new(move |error| {
+        let Some(signals) = error_signals.upgrade() else {
+            return;
+        };
+        let kind = match &error {
+            wgpu::Error::OutOfMemory { .. } => GraphicsFaultKind::OutOfMemory,
+            wgpu::Error::Internal { .. } => GraphicsFaultKind::Internal,
+            wgpu::Error::Validation { .. } => GraphicsFaultKind::Validation,
+        };
+        signals.record(GraphicsFault {
+            kind,
+            message: format!("Uncaptured GPU error: {error}"),
+        });
+        error_window.wake();
+    }));
+}
+
+#[cfg(feature = "vello-gpu")]
+impl GpuGraphics {
     pub(crate) fn take_fault(&self) -> Option<GraphicsFault> {
         self.signals.take()
     }
@@ -508,87 +546,20 @@ impl GpuGraphics {
             )
             .map_err(|error| CaptureError::Request(error.to_string()))?;
         let (width, height) = (self.config.width, self.config.height);
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("tarve-capture"),
-            size: wgpu::Extent3d {
+        let pixels = readback::render(
+            &self.device,
+            &self.queue,
+            &mut self.renderer,
+            scene,
+            &RenderParams {
+                base_color: background,
                 width,
                 height,
-                depth_or_array_layers: 1,
+                antialiasing_method: AaConfig::Area,
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        self.renderer
-            .render_to_texture(
-                &self.device,
-                &self.queue,
-                scene,
-                &texture.create_view(&Default::default()),
-                &RenderParams {
-                    base_color: background,
-                    width,
-                    height,
-                    antialiasing_method: AaConfig::Area,
-                },
-            )
-            .map_err(|error| match classify_vello_error(error) {
-                RenderError::RecoverDevice(message) => CaptureError::RecoverDevice(message),
-                RenderError::Fatal(message) => CaptureError::FatalGpu(message),
-            })?;
-        let pitch = (width * 4).div_ceil(256) * 256;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tarve-readback"),
-            size: (pitch * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(pitch),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = tx.send(result);
-            });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| CaptureError::Request(error.to_string()))?;
-        rx.recv()
-            .map_err(|error| CaptureError::Request(error.to_string()))?
-            .map_err(|error| CaptureError::RecoverDevice(error.to_string()))?;
-        let mapped = buffer
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|error| CaptureError::Request(error.to_string()))?;
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for row in mapped.chunks(pitch as usize) {
-            pixels.extend_from_slice(&row[..width as usize * 4]);
-        }
+        )?;
         image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
-            .map_err(|error| CaptureError::Request(error.to_string()))?;
-        drop(mapped);
-        buffer.unmap();
-        Ok(())
+            .map_err(|error| CaptureError::Request(error.to_string()))
     }
 }
 
@@ -918,17 +889,18 @@ impl CpuGraphics {
         let (frame_width, frame_height) = (usize::from(width), usize::from(height));
         let full = vello::kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
         // At age 1 the back buffer holds the last presented frame: only what changed is copied.
-        let region = if all || buffer.age() != 1 || buffer.len() != raster.pixels.len() {
+        let copied = if buffer.age() != 1 || buffer.len() != raster.pixels.len() {
             full
         } else {
             unshown.intersect(full)
         };
-        let (x0, x1) = (region.x0 as usize, (region.x1 as usize).min(frame_width));
-        for row in region.y0 as usize..(region.y1 as usize).min(frame_height) {
+        let (x0, x1) = (copied.x0 as usize, (copied.x1 as usize).min(frame_width));
+        for row in copied.y0 as usize..(copied.y1 as usize).min(frame_height) {
             let range = row * frame_width + x0..row * frame_width + x1;
             buffer[range.clone()].copy_from_slice(&raster.pixels[range]);
         }
         drop(raster);
+        let region = if all { full } else { copied };
         let presented = if region == full {
             buffer.present()
         } else {
@@ -1101,12 +1073,22 @@ impl Graphics {
         preference: RendererPreference,
         transparent: bool,
     ) -> Result<Self, String> {
+        Self::new_for(window, preference, transparent, false)
+    }
+
+    /// `scene`: the window shows a `<scene>`, which renders in the same frame on Vello's GPU.
+    pub fn new_for(
+        window: Arc<Window>,
+        preference: RendererPreference,
+        transparent: bool,
+        scene: bool,
+    ) -> Result<Self, String> {
         let renderer_env = std::env::var_os("TARVE_RENDERER");
         let wgpu_backend_explicit = std::env::var_os("WGPU_BACKEND").is_some();
         let resolved = resolve_renderer(preference, renderer_env.as_deref())?;
         let backend = open_first(
             &window,
-            &startup_attempts(resolved, wgpu_backend_explicit),
+            &scene_attempts(startup_attempts(resolved, wgpu_backend_explicit), scene),
             transparent,
         )
         .or_else(|error| {
@@ -1260,6 +1242,62 @@ impl Graphics {
                     aspect: wgpu::TextureAspect::All,
                 }),
             );
+        }
+    }
+
+    /// Vello's GPU, for `<scene>`s to render on and Vello to draw in the same frame
+    /// (src/scene3d.rs): on Vulkan, DX12 and Metal, the backends Bevy runs on.
+    #[cfg(feature = "scene3d")]
+    pub(crate) fn scene_gpu(&self) -> Option<crate::scene3d::Gpu> {
+        let GraphicsImpl::Gpu(graphics) = &self.backend else {
+            return None;
+        };
+        matches!(
+            graphics.backend,
+            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal
+        )
+        .then(|| crate::scene3d::Gpu {
+            instance: graphics._instance.clone(),
+            adapter: graphics.adapter.clone(),
+            device: graphics.device.clone(),
+            queue: graphics.queue.clone(),
+        })
+    }
+
+    /// Draws a scene's `texture` wherever `image` is drawn (`None`: no longer).
+    #[cfg(feature = "scene3d")]
+    pub(crate) fn set_scene_texture(
+        &mut self,
+        image: &vello::peniko::ImageData,
+        texture: Option<wgpu::Texture>,
+    ) {
+        if let GraphicsImpl::Gpu(graphics) = &mut self.backend {
+            graphics.renderer.override_image(
+                image,
+                texture.map(|texture| wgpu::TexelCopyTextureInfoBase {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                }),
+            );
+        }
+    }
+
+    /// A scene rendered into its texture again: the next frame copies it anew.
+    #[cfg(feature = "scene3d")]
+    pub(crate) fn scene_texture_drawn(&mut self, image: &vello::peniko::ImageData) {
+        if let GraphicsImpl::Gpu(graphics) = &mut self.backend {
+            graphics.renderer.mark_override_image_dirty(image);
+        }
+    }
+
+    /// Puts the renderer's device-lost and error callbacks back on its device after a scene's
+    /// Bevy, which shares it, set its own: faults keep reaching `take_fault`.
+    #[cfg(feature = "scene3d")]
+    pub(crate) fn restore_fault_handlers(&self) {
+        if let GraphicsImpl::Gpu(graphics) = &self.backend {
+            watch_faults(&graphics.device, &graphics.signals, &graphics.window);
         }
     }
 
@@ -1629,6 +1667,20 @@ fn startup_attempts(
     }
 }
 
+/// A window showing a `<scene>` tries Vello before D3D11 (Windows): the scene then renders on
+/// Vello's GPU and is drawn in the same frame, where on D3D11 it renders on a device of its own
+/// and is read back. An explicit renderer (`cpu`, `WGPU_BACKEND`) has no D3D11 to move.
+fn scene_attempts(attempts: Vec<BackendAttempt>, scene: bool) -> Vec<BackendAttempt> {
+    #[cfg(all(target_os = "windows", feature = "vello-gpu"))]
+    if scene {
+        let mut attempts = attempts;
+        attempts.sort_by_key(|attempt| *attempt == BackendAttempt::D3d11);
+        return attempts;
+    }
+    let _ = scene;
+    attempts
+}
+
 /// Recovery retries the backend that was lost first, then its alternatives.
 fn recovery_attempts(
     previous: RendererBackend,
@@ -1812,6 +1864,36 @@ mod tests {
                 [Vello(None)]
             );
         }
+    }
+
+    #[test]
+    fn a_window_with_a_scene_starts_on_vello_before_d3d11() {
+        use super::{BackendAttempt::*, ResolvedRenderer, scene_attempts, startup_attempts};
+        let gpu = startup_attempts(ResolvedRenderer::Gpu, false);
+        assert_eq!(
+            scene_attempts(gpu.clone(), false),
+            gpu,
+            "no scene: as before"
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            scene_attempts(gpu, true),
+            [
+                Vello(Some(wgpu::Backends::VULKAN)),
+                Vello(Some(wgpu::Backends::DX12)),
+                D3d11,
+            ],
+            "D3D11 stays the fallback"
+        );
+        // A renderer the app or the environment chose explicitly stays the one tried.
+        assert_eq!(
+            scene_attempts(startup_attempts(ResolvedRenderer::Cpu, false), true),
+            [Cpu]
+        );
+        assert_eq!(
+            scene_attempts(startup_attempts(ResolvedRenderer::Gpu, true), true),
+            [Vello(None)]
+        );
     }
 
     #[test]
@@ -2081,6 +2163,286 @@ mod tests {
             ),
             Vec::new()
         );
+    }
+
+    /// Ops that paint alike are matched first to first: of two equal boxes around another, the
+    /// box between them is what changed its place in the stacking order.
+    #[test]
+    fn cpu_alike_ops_match_in_paint_order() {
+        let alike = Rect::new(10.0, 10.0, 40.0, 40.0);
+        let other = Rect::new(100.0, 10.0, 140.0, 40.0);
+        let frame = |order: [Rect; 3]| {
+            record(|target| {
+                for rect in order {
+                    target.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgb8(200, 30, 30),
+                        &rect,
+                    );
+                }
+            })
+        };
+        let restacked = other.inflate(1.0, 1.0);
+        assert_eq!(
+            damage(&frame([alike, other, alike]), &frame([alike, alike, other])),
+            vec![restacked, restacked]
+        );
+    }
+
+    /// Ops are matched across frames by their hashes alone: a stroke, gradient or glass box that
+    /// differs from the last frame's in any one field it is drawn by must damage. (The glass
+    /// opacity comes from an opacity layer, whose own change damages.)
+    #[test]
+    fn cpu_ops_differing_in_any_one_field_damage() {
+        use crate::paint::GlassParams;
+        use vello::kurbo::{Cap, Join, Point};
+        let differ = |before: DisplayList, after: DisplayList| !damage(&before, &after).is_empty();
+        let shape = Rect::new(40.0, 40.0, 120.0, 100.0);
+
+        let dashed = Stroke::new(3.0).with_dashes(0.0, [6.0, 2.0]);
+        let stroked = |stroke: &Stroke| {
+            record(|target| target.stroke(stroke, Affine::IDENTITY, Color::BLACK, &shape))
+        };
+        for stroke in [
+            Stroke {
+                width: 4.0,
+                ..dashed.clone()
+            },
+            dashed.clone().with_join(Join::Bevel),
+            Stroke {
+                miter_limit: 2.0,
+                ..dashed.clone()
+            },
+            dashed.clone().with_start_cap(Cap::Square),
+            dashed.clone().with_end_cap(Cap::Square),
+            dashed.clone().with_dashes(0.0, [6.0, 3.0]),
+            dashed.clone().with_dashes(0.0, [6.0, 2.0, 1.0, 2.0]),
+            dashed.clone().with_dashes(1.0, [6.0, 2.0]),
+        ] {
+            assert!(differ(stroked(&dashed), stroked(&stroke)), "{stroke:?}");
+        }
+
+        let (red, blue) = (Color::from_rgb8(200, 30, 30), Color::from_rgb8(30, 30, 200));
+        let gradient = |geometry| PaintGradient {
+            geometry,
+            stops: vec![(0.0, red), (1.0, blue)],
+            repeat: false,
+        };
+        let filled = |gradient: &PaintGradient| {
+            record(|target| target.fill_gradient(Affine::IDENTITY, gradient, &shape))
+        };
+        let linear = |v: &[f64]| {
+            gradient(GradientGeometry::Linear {
+                start: Point::new(v[0], v[1]),
+                end: Point::new(v[2], v[3]),
+            })
+        };
+        let radial = |v: &[f64]| {
+            gradient(GradientGeometry::Radial {
+                center: Point::new(v[0], v[1]),
+                radius_x: v[2],
+                radius_y: v[3],
+                start: v[4],
+                end: v[5],
+            })
+        };
+        let conic = |v: &[f64]| {
+            gradient(GradientGeometry::Conic {
+                center: Point::new(v[0], v[1]),
+                from: v[2],
+                start: v[3],
+                end: v[4],
+            })
+        };
+        let each_field_moved = |make: &dyn Fn(&[f64]) -> PaintGradient, values: &[f64]| {
+            for field in 0..values.len() {
+                let mut moved = values.to_vec();
+                moved[field] += 0.25;
+                assert!(
+                    differ(filled(&make(values)), filled(&make(&moved))),
+                    "{:?}",
+                    make(&moved).geometry
+                );
+            }
+        };
+        each_field_moved(&linear, &[40.0, 40.0, 120.0, 100.0]);
+        each_field_moved(&radial, &[80.0, 70.0, 40.0, 30.0, 0.0, 1.0]);
+        each_field_moved(&conic, &[80.0, 70.0, 0.0, 0.0, 1.0]);
+        let base = linear(&[40.0, 40.0, 120.0, 100.0]);
+        for other in [
+            PaintGradient {
+                stops: vec![(0.25, red), (1.0, blue)],
+                ..base.clone()
+            },
+            PaintGradient {
+                stops: vec![(0.0, red), (1.0, red)],
+                ..base.clone()
+            },
+            PaintGradient {
+                stops: vec![(0.0, red), (0.5, red), (1.0, blue)],
+                ..base.clone()
+            },
+            PaintGradient {
+                repeat: true,
+                ..base.clone()
+            },
+        ] {
+            assert!(differ(filled(&base), filled(&other)), "{other:?}");
+        }
+
+        let tint = Color::from_rgba8(255, 255, 255, 40);
+        let params = GlassParams {
+            blur: 8.0,
+            saturate: 1.2,
+            refraction: 4.0,
+            highlight: 0.5,
+            magnify: 0.1,
+            merge: 1,
+            blend: 6.0,
+        };
+        let glassed = |rect: Rect, radius: f64, tint: Color, glass: GlassParams| {
+            record(|target| target.glass(Affine::IDENTITY, rect, radius, tint, &glass))
+        };
+        let rect = Rect::new(60.0, 50.0, 140.0, 110.0);
+        for (field, other) in [
+            (
+                "center x",
+                glassed(Rect::new(62.0, 50.0, 142.0, 110.0), 12.0, tint, params),
+            ),
+            (
+                "center y",
+                glassed(Rect::new(60.0, 52.0, 140.0, 112.0), 12.0, tint, params),
+            ),
+            (
+                "half width",
+                glassed(Rect::new(58.0, 50.0, 142.0, 110.0), 12.0, tint, params),
+            ),
+            (
+                "half height",
+                glassed(Rect::new(60.0, 48.0, 140.0, 112.0), 12.0, tint, params),
+            ),
+            ("radius", glassed(rect, 14.0, tint, params)),
+            (
+                "tint",
+                glassed(rect, 12.0, Color::from_rgba8(255, 200, 255, 40), params),
+            ),
+            (
+                "blur",
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        blur: 10.0,
+                        ..params
+                    },
+                ),
+            ),
+            (
+                "saturate",
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        saturate: 1.5,
+                        ..params
+                    },
+                ),
+            ),
+            (
+                "refraction",
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        refraction: 6.0,
+                        ..params
+                    },
+                ),
+            ),
+            (
+                "highlight",
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        highlight: 0.7,
+                        ..params
+                    },
+                ),
+            ),
+            (
+                "magnify",
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        magnify: 0.2,
+                        ..params
+                    },
+                ),
+            ),
+            (
+                "merge",
+                glassed(rect, 12.0, tint, GlassParams { merge: 2, ..params }),
+            ),
+            (
+                "blend",
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        blend: 8.0,
+                        ..params
+                    },
+                ),
+            ),
+        ] {
+            assert!(differ(glassed(rect, 12.0, tint, params), other), "{field}");
+        }
+    }
+
+    /// A region redrawn through a scratch buffer left from a bigger one (the raster thread keeps
+    /// one) paints what a fresh buffer paints: no stale byte shows.
+    #[test]
+    fn cpu_regions_drawn_through_a_reused_scratch_match_a_fresh_one() {
+        let list = scene((60.0, 150.0), true, 0.8, false);
+        let region = cpu_redraw_region(Rect::new(40.0, 40.0, 150.0, 120.0), W as u32, H as u32);
+        assert!(
+            region.width() < W as f64,
+            "a region, not the frame: {region:?}"
+        );
+        let draw = |scratch: &mut Vec<u8>| {
+            let mut frame = vec![0_u32; W * H];
+            let mut context = CpuRenderContext::new(W as u16, H as u16);
+            let mut resources = CpuResources::new();
+            rasterize_cpu_region(
+                &mut context,
+                &mut resources,
+                &list,
+                CpuFrame {
+                    pixels: &mut frame,
+                    width: W,
+                    height: H,
+                    alpha: true,
+                },
+                scratch,
+                None,
+                region,
+                Color::from_rgba8(250, 250, 250, 0),
+                None,
+                Some(&mut crate::cpu_display::GlyphMasks::new()),
+            );
+            frame
+        };
+        let mut stale = vec![0xa5_u8; W * H * 4 + 64];
+        assert!(draw(&mut stale) == draw(&mut Vec::new()));
     }
 
     #[test]
@@ -2448,6 +2810,72 @@ mod tests {
         assert_eq!(fault.kind, GraphicsFaultKind::OutOfMemory);
         assert_eq!(fault.message, "oom");
         assert!(signals.take().is_none());
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    #[test]
+    fn a_loss_told_again_to_the_windows_restored_callback_is_recovered_unless_the_renderer_let_go()
+    {
+        use super::{Wake, watch_faults};
+        use crate::runtime::{GraphicsFaultAction, graphics_fault_action};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        /// The window: how many times a fault woke it.
+        #[derive(Default)]
+        struct Woken(AtomicUsize);
+        impl Wake for Woken {
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let device = || {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+                .expect("a GPU adapter");
+            // The queue too: a device whose queue is gone tells no end.
+            pollster::block_on(adapter.request_device(&Default::default())).expect("a GPU device")
+        };
+        // A destroyed device's end is told at its next maintenance, to the callback it has then.
+        let maintain = |device: &wgpu::Device| {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        };
+
+        let (gpu, _queue) = device();
+        let signals = Arc::new(GraphicsSignals::default());
+        let window = Arc::new(Woken::default());
+        watch_faults(&gpu, &signals, &window);
+        // A scene's Bevy has the callback while its world starts: it hears of the loss first.
+        gpu.set_device_lost_callback(|_, _| {});
+        gpu.destroy();
+        maintain(&gpu);
+        // The window's callback put back hears of it next, as `Destroyed`.
+        watch_faults(&gpu, &signals, &window);
+        maintain(&gpu);
+        let fault = signals.take().expect("the loss is the window's fault");
+        assert_eq!(
+            graphics_fault_action(fault.kind),
+            GraphicsFaultAction::RecoverDevice
+        );
+        assert_eq!(window.0.load(Ordering::SeqCst), 1, "woken to recover");
+
+        // The renderer dropped (released, switched or recovered) while a scene still holds its
+        // device, which then ends.
+        let (gpu, _queue) = device();
+        let signals = Arc::new(GraphicsSignals::default());
+        let window = Arc::new(Woken::default());
+        watch_faults(&gpu, &signals, &window);
+        drop(signals);
+        gpu.destroy();
+        maintain(&gpu);
+        assert_eq!(
+            window.0.load(Ordering::SeqCst),
+            0,
+            "the teardown wakes nothing"
+        );
     }
 
     #[test]

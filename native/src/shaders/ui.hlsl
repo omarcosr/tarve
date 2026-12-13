@@ -32,10 +32,21 @@ float sdRoundRect(float2 p, float4 rect, float4 radii) {
     r=min(r,min(h.x,h.y)); float2 d=abs(q)-h+r;
     return min(max(d.x,d.y),0.0)+length(max(d,0.0))-r;
 }
+// How much of the device pixel centred on p a rounded rectangle covers: with square corners the
+// share of its area, as the CPU renderer covers it (the distance field gives a corner pixel or
+// one thinner than the box too much); with round ones from the distance field.
+float boxCoverage(float2 p, float4 rect, float4 radii) {
+    if (all(radii <= 0.0)) {
+        float2 c = saturate(min(p + 0.5, rect.zw) - max(p - 0.5, rect.xy));
+        return c.x * c.y;
+    }
+    return saturate(0.5 - sdRoundRect(p, rect, radii));
+}
 // How much of the pixel the antialiased clip keeps; 1 without one.
 float clipCoverage(PSIn i) {
     if (i.clip.x > i.clip.z) return 1.0;
-    // Into the clip's own space (identity unless it is rotated); distances back in pixels.
+    if (all(i.clipM0 == float4(1, 0, 0, 1))) return boxCoverage(i.dev, i.clip, i.clipRadii);
+    // Into the clip's own space when it is rotated; distances back in pixels.
     float2 p = float2(i.clipM0.x*i.dev.x + i.clipM0.z*i.dev.y + i.clipM1.x, i.clipM0.y*i.dev.x + i.clipM0.w*i.dev.y + i.clipM1.y);
     return saturate(0.5 - sdRoundRect(p, i.clip, i.clipRadii) * i.clipM1.z);
 }
@@ -188,14 +199,20 @@ float ringCoverage(PSIn i) {
 }
 float4 shade(PSIn i) {
     if (i.mode < 0.5) return i.color;
+    // A premultiplied picture (a canvas's bitmap): filtered premultiplied, as browsers scale
+    // one, so a transparent neighbour darkens no edge; straight alpha for the blend.
+    if (i.mode > 11.5) {
+        float4 picture = tex0.Sample(samp0, i.uv);
+        return float4(picture.rgb / max(picture.a, 1e-6), picture.a) * i.color;
+    }
     if (i.mode > 9.5) return nv12(i);
     if (i.mode > 8.5) return float4(i.color.rgb, i.color.a*ringCoverage(i));
     if (i.mode > 7.5) return glassShade(i);
     if (i.mode > 6.5) return blurPass(i.pos.xy, float2(0,1), glassA.x);
     if (i.mode > 5.5) return blurPass(i.pos.xy, float2(1,0), glassA.x);
-    // A solid rounded rectangle (circle, pill) from its distance field: uv is the
-    // offset from its centre in pixels; params = half size, shape = corner radii.
-    if (i.mode > 4.5) return float4(i.color.rgb, i.color.a*saturate(0.5-sdRoundRect(i.uv, float4(-i.params.xy, i.params.xy), i.shape)));
+    // A solid rounded rectangle (circle, pill): uv is the offset from its centre in pixels;
+    // params = half size, shape = corner radii.
+    if (i.mode > 4.5) return float4(i.color.rgb, i.color.a*boxCoverage(i.uv, float4(-i.params.xy, i.params.xy), i.shape));
     if (i.mode > 2.5) {
         float coverage=saturate(rounded_box_shadow(i.uv,i.params));
         if (i.mode > 3.5) coverage=1.0-coverage;

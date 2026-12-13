@@ -20,6 +20,8 @@ Tarve turns a TSX tree into a retained native interface. It does not use a brows
 - Native Windows D3D11/DXGI renderer with Vello/WGPU fallback; Linux uses Vello/WGPU. Both platforms provide a `vello_cpu + softbuffer` CPU renderer.
 - shadcn-inspired components and semantic light/dark theme tokens.
 - Native Markdown, syntax-highlighted Code, and Diff leaves designed for large documents.
+- 3D scenes in the layout: `<scene>` with meshes, glTF/GLB models with animations, GPU instancing, orbit cameras and picking, rendered by an embedded Bevy and composited into the frame.
+- The standard Canvas 2D API on a bitmap, the same pixels on every renderer, with `OffscreenCanvas`, `ImageBitmap` and `createImageBitmap`, checked against Chromium's canvas.
 - Fixed-height, measured variable-height, and externally windowed `VirtualList` modes.
 - Accessibility through AccessKit: UI Automation on Windows, AT-SPI on Linux and TalkBack on Android; the system text size and reduced-motion setting apply natively.
 - Global hotkeys, native file dialogs, custom title bars, window positioning, and standalone Windows/Linux builds.
@@ -216,7 +218,7 @@ The npm package ships the Android runtimes (`native/android/<abi>/libtarve_nativ
 tarve dev app.tsx --target android --device emulator-5554
 ```
 
-**Bun on the device.** `--runtime bun` compiles the app with `bun build --compile --target=bun-linux-<arch>-android` (run the build with Bun: `bunx tarve build …`) and packs the executable as `lib/<abi>/libtarvebun.so`, which the package manager extracts (`extractNativeLibs="true"`). The activity starts it as a child process and keeps the window, GPU surface and system services; the app calls the native runtime over a socket pair (`native/src/android/bun_host.rs`, `packages/core/src/bridge/remote.ts`) and wakes on the same event socket as on Linux. The app gets Bun's own APIs (`Bun.file`, `bun:sqlite`, `fetch`, `Worker`, `Bun.spawn` of system binaries such as `/system/bin/toybox`) and `process.platform === "android"`; `Bun.$` fails inside the app sandbox. The cost is size: about 45 MB more per ABI in the download (~100 MB installed) against a few MB for QuickJS-ng. `scripts/android-bun-smoke.tsx` checks it on a device.
+**Bun on the device.** `--runtime bun` compiles the app with `bun build --compile --target=bun-linux-<arch>-android` (run the build with Bun: `bunx tarve build …`) and packs the executable as `lib/<abi>/libtarvebun.so`, which the package manager extracts (`extractNativeLibs="true"`). The activity starts it as a child process and keeps the window, GPU surface and system services; the app calls the native runtime over a socket pair (`native/src/android/bun_host.rs`, `packages/core/src/bridge/remote.ts`) and wakes on the same event socket as on Linux. The app gets Bun's own APIs (`Bun.file`, `bun:sqlite`, `fetch`, `Worker`, `Bun.spawn` of system binaries such as `/system/bin/toybox`, `Bun.$`) and `process.platform === "android"`; it starts in the app's files directory, its `HOME`. The cost is size: about 45 MB more per ABI in the download (~100 MB installed) against a few MB for QuickJS-ng. `scripts/android-bun-smoke.tsx` checks it on a device.
 
 ```powershell
 bunx tarve build app.tsx --target android --runtime bun           # dist/App.apk with Bun inside
@@ -418,6 +420,38 @@ Base numeric style targets participate in native motion. Interactive `hover`, `f
 
 Video uses the platform decoder: Media Foundation on Windows (GPU textures sampled directly by the D3D11 renderer, on their own composition layer), GStreamer on Linux, MediaPlayer on Android; macOS is not supported yet. Audio is decoded by Symphonia and follows output-device changes. Remote files stream with HTTP range requests and retries. `app.systemMedia({ title, artist, artwork, playing, duration, position, onAction })` connects the system media controls and media keys; on Android playback continues in the background with a media notification.
 
+## 3D scenes
+
+`<scene>` is a laid-out box (style sizes, rounds, clips, fades and transforms it) whose children are native 3D entities: `<group>`, `<camera>`, `<light>`, `<mesh>`, `<model>` and `<instances>`, also exported as `Scene`, `Group`, `Camera`, `Light`, `Mesh`, `Model` and `Instances`. Entities are valid only inside a scene, at any depth, and are not laid out: each composes its transform with its parent's. Coordinates follow Bevy (right-handed, Y up, metres); colours are CSS colours.
+
+- `<scene>`: `background` (clear colour, transparent by default), `ambient={{ color, intensity }}`, `msaa` (`1` or `4`, default 4), `tonemapping` (default true), `bloom`. The box itself takes ordinary pointer props (`onClick`, `onPointerMove`, `onSize`) when no orbit drag takes the press, and `onError({ message })` when the scene cannot render (a library built without `scene3d`, no GPU, a failure inside the 3D renderer).
+- Every entity: `position`, `rotation` (Euler radians, XYZ), `scale` (number or `[x, y, z]`), `visible`, `spin` (radians per second, turned natively with no JS per frame) and `transition={{ duration, easing }}` (ms; `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`), which animates `position`, `rotation` and `scale` changes natively.
+- `<camera>`: `projection` (`perspective` or `orthographic`), `fov` (degrees, default 50), `near`, `far`, `lookAt`, `orbit` (`true` or `{ target, minDistance, maxDistance, autoRotate }`: drag rotates, wheel zooms, right-drag pans). The first camera in document order is the active one.
+- `<light>`: `type` (`directional`, `point` or `spot`), `color`, `intensity` (lux for directional lights, lumens for point and spot), `range`, `angle` (spot, radians), `shadows`.
+- `<mesh>`: `geometry` (`{ type: "box", size }`, `sphere` `{ radius, segments }`, `plane` `{ size: [w, d] }`, `cylinder` `{ radius, height }`, `torus` `{ radius, tube }`, `capsule` `{ radius, length }`) and `material` (`color`, `metallic`, `roughness`, `emissive`, `emissiveIntensity`, `opacity`, `unlit`, `texture`: an image path), and `onError({ message })` when the texture cannot load (no such file, not an image): the mesh then draws without it.
+- `<model>`: `src`, a `.glb`/`.gltf` file (a relative path, and a material `texture`, resolve against the app as an image `src` does), `animation={{ clip, loop, speed, playing }}` (`clip`: a name or an index), `onLoad({ clips })` with the file's clip names and `onError({ message })`.
+- `<instances>`: `geometry`, `material` and `onError` as a mesh, and `instances`, a `number[]` or `Float32Array` of 7 numbers per copy (`x, y, z, rx, ry, rz, scale`), drawn GPU-instanced.
+
+Meshes, models and instances are picked natively: `onClick`, `onPointerEnter` and `onPointerLeave` receive `{ id }`, plus the copy's `index` on `<instances>`. Changing a prop patches only that entity's node.
+
+```tsx
+<scene style={{ width: 640, height: 400, radius: 12 }} background="#0f1117" ambient={{ intensity: 300 }}>
+  <camera position={[0, 2, 6]} lookAt={[0, 0.5, 0]} orbit={{ autoRotate: 0.2 }} />
+  <light type="directional" rotation={[-0.8, 0.4, 0]} intensity={8000} shadows />
+  <mesh geometry={{ type: "plane", size: [10, 10] }} material={{ color: "#2a2f3a" }} />
+  <group position={[0, 0.5, 0]} spin={[0, 0.6, 0]}>
+    <mesh geometry={{ type: "box" }} material={{ color: selected ? "tomato" : "#8ab4ff", roughness: 0.4 }}
+      position={[selected ? 1 : 0, 0, 0]} transition={{ duration: 300, easing: "ease-out" }} onClick={() => setSelected(!selected)} />
+  </group>
+  <model src="./robot.glb" position={[-2, 0, 0]} animation={{ clip: "Walk" }} onLoad={({ clips }) => console.log(clips)} />
+  <instances geometry={{ type: "sphere", radius: 0.05 }} material={{ color: "#ffd166" }} instances={stars} onClick={({ index }) => pick(index)} />
+</scene>
+```
+
+Bevy 0.20.1 renders scenes inside the native library (cargo feature `scene3d`, on by default). On a Vello window a scene shares Vello's wgpu device and is composited into the frame without a copy; on D3D11 and CPU windows it renders on a Bevy device of its own and is read back into the frame. A scene that failed tries again when its settings or entities change, as an image does when its `src` changes, and a lost GPU device is made again. `app.stats()` times scene work in its `scene` phase.
+
+`scene3d` adds about 42.7 MB to the native library (the release DLL is about 74 MB). `tarve build` leaves it out of apps that use no `<Scene>`; in such a library a scene fires `onError`. Examples: `fox` (an animated glTF model), `instancing` and `scene-ui`.
+
 ## Rich content
 
 `Markdown`, `Code`, and `Diff` are native leaf nodes, so large documents do not expand into thousands of TSX children.
@@ -479,6 +513,13 @@ A monorepo of apps sets per-entry values under `"tarve": { "apps": { "pulse/puls
 
 `Image` accepts local paths, `http(s)://` URLs, data URLs, encoded PNG/JPEG/WebP/SVG bytes, and raw RGBA8 pixels. Raw RGBA is sent directly to the native image cache, so live pixel updates do not require a PNG encode/decode round trip.
 
+A photo shows turned and mirrored as its EXIF orientation says, and lays out at that size, as browsers show images by default (CSS `image-orientation: from-image`, the initial value): in `Image` and `<img>` and in what a canvas draws (`drawImage`, `createPattern`, `createImageBitmap`). Tarve has no `image-orientation` style, so `image-orientation: none` (the stored pixels as they are) is not available.
+
+`createImageBitmap` follows the HTML Standard ([crop bitmap data to the source rectangle with formatting](https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#cropped-to-the-source-rectangle-with-formatting)): an image's bitmap data is its media data as it shows, turned (its `naturalWidth` and `naturalHeight` are the turned size, and `"from-image"` needs "no extra step"), the crop rect is placed on that, and `"flipY"` flips the result. So `createImageBitmap(image, sx, sy, sw, sh)` holds what `drawImage(image, 0, 0)` shows in that rect, for every EXIF orientation, and a crop of an ImageBitmap made from it is the same. Two places where Chromium differs (checked with Chrome 158):
+
+- Chromium crops a JPEG whose EXIF turns it a quarter turn with no mirror (orientations 6 and 8) from the opposite corner of the turned image: it gives the rect at (width − sx − sw, height − sy − sh). It does the same when cropping an ImageBitmap made from such a JPEG. Tarve crops at (sx, sy), as the spec says and as Chromium does for the other orientations.
+- The spec's `ImageOrientation` enum is `"from-image"` and `"flipY"`. `"none"` was renamed `"from-image"` and will come back with another meaning, so Tarve rejects it with a `TypeError`, as WebIDL does for a value outside an enum. Chromium still accepts it as `"from-image"`.
+
 ```tsx
 <Image
   src={{
@@ -511,6 +552,42 @@ render(() => <Image src={avatar} width={96} height={96} fit="cover" />);
 ```
 
 The native decoded-image cache is bounded and renderer-side image caches retain only images used by the current scene/frame.
+
+## Canvas
+
+`<canvas width height onDraw={ctx => …}>` takes the Canvas 2D API: paths and `Path2D` (also from SVG path data), `fill`/`stroke`, `clip`, `isPointInPath`/`isPointInStroke`, linear and radial gradients, caps, joins and dashes, transforms, `save`/`restore`, `globalAlpha`, `clearRect`, `fillText`/`strokeText` with the CSS `font` shorthand and the text state (`direction`, `letterSpacing`, `wordSpacing`, `fontKerning`, `fontStretch`, `fontVariantCaps`, `textRendering`), `measureText`, `reset`, `getContextAttributes` (`getContext("2d", { alpha: false })` makes an opaque canvas), `isContextLost`, `drawFocusIfNeeded` (a Tarve canvas has no fallback content, so it draws nothing), `scrollPathIntoView`, `drawImage` (with a source rect, of an image or of another mounted canvas), `createImageData`/`putImageData` and `getImageData`; `app.canvas(id)` also gives `toDataURL` and `toBlob`. As in HTML, a canvas is a bitmap of `width`×`height` pixels: the context records its calls as a compact binary list, and native draws each list on the bitmap once, with the same CPU rasterizer (vello_cpu, shaping text with Parley) whatever renderer shows the window (D3D11, Vello, CPU, the browser build), so a canvas holds the same pixels on each. The window shows the bitmap scaled to the canvas's CSS box (`style` width and height, the bitmap's size by default), filtered bilinearly as browsers do; a canvas that does not change costs nothing per frame. The element's `onDraw` drawing is its whole bitmap; a re-render that draws the same sends nothing.
+
+For animation, draw into the canvas's persistent context instead of re-rendering. What it draws between frames reaches the canvas once per frame, at `requestAnimationFrame` timing, as one list; a canvas that draws nothing asks for no frames, and a frame that clears the canvas and draws what the last one did sends nothing:
+
+```tsx
+const app = createApp(() => <Window><canvas id="chart" width={600} height={300} /></Window>);
+const ctx = app.canvas("chart").getContext("2d");
+app.requestAnimationFrame(function frame(time) {
+  ctx.clearRect(0, 0, 600, 300);
+  ctx.fillRect(300 + Math.sin(time / 300) * 200, 140, 20, 20);
+  app.requestAnimationFrame(frame);
+});
+```
+
+The bitmap keeps what was drawn until `clearRect`, `putImageData` or an opaque fill replace it. `getImageData(x, y, width, height)` returns its pixels (straight-alpha RGBA, transparent black outside it) synchronously, after the calls made so far; it reads a canvas drawn through `app.canvas(id)`. A new `width` or `height` resizes the context the app holds and, as in HTML, empties the bitmap and resets the context's state.
+
+A canvas is as sharp as its bitmap. As on the web, size the bitmap by the device pixel ratio, which is the window's `scale` (`(await app.inspect()).scale`), keep the CSS size, and draw under that scale (examples/canvas-live does, and follows the window to a screen of another scale):
+
+```tsx
+const dpr = (await app.inspect()).scale;
+<canvas id="chart" width={600 * dpr} height={300 * dpr} style={{ width: 600, height: 300 }} />
+ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // then draw in CSS px
+```
+
+Gradients (`createLinearGradient`, `createRadialGradient`, `createConicGradient`) paint fills and strokes, and patterns (`createPattern`, all four repetitions, `setTransform`) fills, strokes and text; `imageSmoothingEnabled` and `imageSmoothingQuality` say how images and patterns sample, as on Chromium's CPU canvas: an image file drawn at half its size or less samples a smaller copy of itself whatever the quality, a canvas or `ImageBitmap` drawn smaller samples its mipmaps at `medium` and `high`, and `high` draws it larger by a cubic. Shadows (`shadowColor`, `shadowBlur`, `shadowOffsetX`/`Y`) and `filter` (`blur`, `brightness`, `contrast`, `drop-shadow`, `grayscale`, `hue-rotate`, `invert`, `opacity`, `saturate`, `sepia`) apply to fills, strokes, text and images, each drawn on its own first as HTML says. A `filter` length takes absolute units only (not `em` or viewport units), and `url()` filters nothing.
+
+`globalCompositeOperation` takes all 26 modes, Porter-Duff and blend, for fills, strokes, text and images (not `putImageData` or `clearRect`); as in HTML, `copy`, `source-in`, `source-out`, `destination-in` and `destination-atop` also clear the bitmap outside what they draw.
+
+`OffscreenCanvas` is a bitmap no element shows, drawn by the same rasterizer, with or without a running app: Tarve's native library draws it (with Bun on Android, in the activity's process, over the app's bridge), or @tarve/headless's runtime once loaded. `drawImage`, `createPattern` and `getImageData` take its pixels as they are when called, so drawing it onto itself every frame (a feedback trail) costs the same each frame; `putImageData` and a new `width` or `height` work as on a `<canvas>`. `transferToImageBitmap` hands its pixels to an `ImageBitmap` and leaves the canvas transparent, and `convertToBlob` encodes them; `close()` frees an `ImageBitmap` at once, and an unreachable `OffscreenCanvas` or `ImageBitmap` is freed by the garbage collector. An http(s) image URL drawn on an `OffscreenCanvas` loads through `loadImageSource` and its cache, as on a `<canvas>`: the calls from the one naming it wait until it is in, then draw in order (reads meanwhile see the bitmap without them), and once cached it draws at once. Where the runtime has no `fetch`, or once the load failed, it is an image not decoded and, as in HTML, draws nothing, with a warning; to draw image bytes you hold, draw `await createImageBitmap(blob)`.
+
+Not supported: text takes a gradient's first stop, `colorSpace: "display-p3"` draws in sRGB, and `image-rendering` is not read (the bitmap is always filtered).
+
+`bun run test:canvas` compares 91 drawings pixel by pixel with ones recorded from Chromium's canvas; where Chromium departs from the spec, Tarve follows the spec (see [Images](#images) for `createImageBitmap`). Example: `canvas-live`, a dashboard drawn every frame through `app.canvas(id)`.
 
 ## Lists and virtualization
 
@@ -569,6 +646,17 @@ Native text search and copy operate on the mounted logical window. A retained ed
 `onLongPress` on a `Pressable` (or a `<div>`) fires when a press is held still for 500 ms, by touch or mouse; a press that travels more than 8 px is a drag or a scroll instead, and the release that ends a long press sends no `onClick`.
 
 Editors keep a native per-field undo/redo history (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`) that coalesces continuous typing or deletion into word-sized steps and resets when a controlled value changes externally. `onSubmit(value)` fires on Enter for `Input`; `TextArea` submits on `Ctrl/Cmd+Enter`, or on Enter with `submitOnEnter` (Shift+Enter then inserts a newline). The caret blinks after activity and settles solid after 10 s idle, so a focused editor schedules no idle frames. When the clipboard holds no text, `Ctrl+V` delivers files or a bitmap to the focused element's `onPaste` as `{ kind: "files", files }` or `{ kind: "image", width, height, rgba }`.
+
+### Forms and labels
+
+Form controls are phrasing content, as in HTML: an `<input>`, `<textarea>`, `<select>`, `<button>`, `<meter>` or `<progress>` inside a `<p>`, a `<label>` or other text is laid out inline in the text's lines and wraps with it, and a `<label>` can sit in a paragraph. Clicking a `<label>` activates its control: it focuses a text field, toggles a checkbox or radio, clicks a button or opens a select's picker. The control is the one `htmlFor` names, else the first control inside the label; a disabled control does nothing, and a click on the control itself is the control's alone. Text written directly inside `<table>`, `<thead>`, `<tbody>`, `<tfoot>` or `<tr>` is moved before the table, as the HTML parser does. Signals work inside all of these: `Button`, `Link`, inline elements, labels, `<legend>`, `<caption>`, `<summary>` and table text update in place and keep their `whiteSpace` and `textTransform`.
+
+```tsx
+<p>
+  Ship <input type="number" defaultValue={1} style={{ width: 48 }} /> copies by{" "}
+  <label>express <input type="checkbox" /></label> to <select><option>Lisbon</option><option>Porto</option></select>.
+</p>
+```
 
 ### Keyboard focus
 
@@ -881,6 +969,10 @@ bun run motion
 bun run studio
 bun run performance
 bun run tailwind
+bun run fox          # glTF model viewer: animation clips, orbit camera
+bun run instancing   # thousands of GPU-instanced cubes with native frame phases
+bun run scene-ui     # a 3D product configurator inside ordinary UI
+bun run canvas-live  # a live Canvas 2D dashboard drawn every frame
 ```
 
 From the repository root, `bun run dev --entry examples/<name>/<name>.tsx` runs an example with hot reload and the development tools enabled.

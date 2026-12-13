@@ -12,6 +12,7 @@ const NOT_FINITE = 128;
 
 type Phase = "down" | "up" | "wheel";
 
+/** An event polled into a buffer, and that buffer (scripts/bench-seam-entry.ts' per-event path). */
 export interface PolledNativeEvent {
   buffer: Uint8Array<ArrayBufferLike>;
   event?: NativeEvent;
@@ -46,9 +47,15 @@ export class NativeEventReader {
    */
   drained = false;
 
+  /** The batches `poll` took from native: whether `drained` speaks of one taken since a count. */
+  batches = 0;
+
+  /** The buffer the last `poll` was given, or the larger one it made: the one to poll into next. */
+  buffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+
   /**
    * The next event: the rest of the batch this holds, else a batch `poll` (tarve_poll_events)
-   * copies into `initialBuffer`, or into a larger one when its first event does not fit.
+   * copies into `initialBuffer`, or into a larger one (`buffer`) when its first event does not fit.
    * `handles`: where the bytes a JSON event carries by handle are taken from (`takeEventBytes`).
    */
   poll(
@@ -56,18 +63,21 @@ export class NativeEventReader {
     poll: (buffer: Uint8Array<ArrayBufferLike>, capacity: number) => number,
     error: () => Error,
     handles?: ByteHandles,
-  ): PolledNativeEvent {
+  ): NativeEvent | undefined {
     let buffer = initialBuffer;
+    this.buffer = buffer;
     let at = this.cursor;
     if (at >= this.end) {
       for (;;) {
         const length = poll(buffer, buffer.length);
         if (length < -1) {
           buffer = new Uint8Array(-length);
+          this.buffer = buffer;
           continue;
         }
-        if (length === 0) return { buffer };
+        if (length === 0) return undefined;
         if (length < 0) throw error();
+        this.batches++;
         this.batch = buffer;
         this.end = length;
         at = 0;
@@ -79,9 +89,9 @@ export class NativeEventReader {
     this.drained = bytes[at + 4] === 1;
     this.cursor = at + 8 + ((length + 7) & ~7);
     const event = this.read(bytes, at + 8, length);
-    // Only JSON events (a paste, secureStore data) carry bytes.
+    // Only JSON events (a paste, secureStore data, canvas pixels) carry bytes.
     if (handles && bytes[at + 8] === JSON_START) takeEventBytes(event, handles);
-    return { buffer, event };
+    return event;
   }
 
   /** The event in `length` bytes of `bytes` from `at`. */

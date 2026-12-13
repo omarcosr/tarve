@@ -43,9 +43,11 @@ pub(super) fn jpeg_scaled(bytes: &[u8], (width, height): (u32, u32)) -> Option<I
     shrink(image, (width, height)).ok()
 }
 
-/// A JPEG's size from its frame header, read without its scans (`None`: not a JPEG, or one this
-/// does not follow; the image decoder answers then).
-pub(super) fn jpeg_dimensions(reader: &mut impl Read) -> Option<(u32, u32)> {
+/// A JPEG's size from its frame header and its EXIF orientation from its first `Exif` APP1
+/// segment, read up to its first scan as the image decoder reads them; a file that ends or
+/// breaks past its frame header keeps that size (`None`: not a JPEG, or one this does not
+/// follow; the image decoder answers then).
+pub(super) fn jpeg_header(reader: &mut impl Read) -> Option<((u32, u32), Orientation)> {
     let mut byte = || {
         let mut one = [0u8; 1];
         reader.read_exact(&mut one).ok().map(|()| one[0])
@@ -53,29 +55,55 @@ pub(super) fn jpeg_dimensions(reader: &mut impl Read) -> Option<(u32, u32)> {
     if (byte()?, byte()?) != (0xFF, 0xD8) {
         return None;
     }
-    loop {
-        if byte()? != 0xFF {
-            return None;
+    let (mut size, mut orientation) = (None, None);
+    let mut segments = || -> Option<()> {
+        loop {
+            if byte()? != 0xFF {
+                return None;
+            }
+            let mut marker = byte()?;
+            while marker == 0xFF {
+                marker = byte()?;
+            }
+            if matches!(marker, 0x01 | 0xD0..=0xD8) {
+                continue;
+            }
+            if matches!(marker, 0xD9 | 0xDA) {
+                return Some(());
+            }
+            let length = u16::from_be_bytes([byte()?, byte()?]);
+            if length < 2 {
+                return None;
+            }
+            let mut segment = Vec::with_capacity(usize::from(length - 2));
+            for _ in 2..length {
+                segment.push(byte()?);
+            }
+            if size.is_none()
+                && matches!(marker, 0xC0..=0xCF)
+                && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
+            {
+                let [_precision, h0, h1, w0, w1, ..] = segment[..] else {
+                    return None;
+                };
+                let (width, height) =
+                    (u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1]));
+                if width == 0 || height == 0 {
+                    return None;
+                }
+                size = Some((u32::from(width), u32::from(height)));
+            } else if marker == 0xE1
+                && orientation.is_none()
+                && let Some(exif) = segment.strip_prefix(b"Exif\0\0")
+            {
+                orientation =
+                    Some(Orientation::from_exif_chunk(exif).unwrap_or(Orientation::NoTransforms));
+            }
+            if size.is_some() && orientation.is_some() {
+                return Some(());
+            }
         }
-        let mut marker = byte()?;
-        while marker == 0xFF {
-            marker = byte()?;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD9) {
-            continue;
-        }
-        let length = u16::from_be_bytes([byte()?, byte()?]);
-        if length < 2 {
-            return None;
-        }
-        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            let _precision = byte()?;
-            let height = u16::from_be_bytes([byte()?, byte()?]);
-            let width = u16::from_be_bytes([byte()?, byte()?]);
-            return (width > 0 && height > 0).then(|| (u32::from(width), u32::from(height)));
-        }
-        for _ in 2..length {
-            byte()?;
-        }
-    }
+    };
+    segments();
+    size.map(|size| (size, orientation.unwrap_or(Orientation::NoTransforms)))
 }

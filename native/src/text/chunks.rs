@@ -38,7 +38,9 @@ pub(super) struct ChunkedText {
     code: bool,
     /// The content and spans the chunks were shaped from: the next content compares its
     /// leading part with them directly, without hashing it again.
-    content: String,
+    pub(super) content: String,
+    /// The content's number in `signatures`.
+    pub(super) id: u64,
     rich: Option<Arc<RichContent>>,
     pub(super) chunks: Vec<TextChunk>,
     /// The width the chunks' `y` were placed at.
@@ -124,6 +126,8 @@ impl TextEngine {
         };
         kind_fits
             && content.len() >= self.chunked_text_area_bytes
+            // A text's controls lie in its lines, placed by one layout of it all.
+            && (node.kind != "text" || !content.contains(super::shape::INLINE_OBJECT))
             && node.extra().runs.as_array().is_none_or(Vec::is_empty)
             && node.style["textShadow"].is_null()
             && (node.kind == "code" || !text_nowrap(node))
@@ -158,7 +162,7 @@ impl TextEngine {
     /// Chunks of `content`, keeping the old chunks whose text is still at the start or at
     /// the end: an append shapes the last (short) chunk and the new lines, an edit the
     /// chunks it touched.
-    pub(super) fn prepare_chunks(&mut self, node: &Node, content: &str, style: u64) {
+    pub(super) fn prepare_chunks(&mut self, node: &Node, content: &str, (id, style): (u64, u64)) {
         let align = alignment_for_node(node);
         let code = node.kind == "code";
         let sorted = match node.rich.as_deref() {
@@ -291,6 +295,7 @@ impl TextEngine {
                 align,
                 code,
                 content: content.to_string(),
+                id,
                 rich: node.rich.clone(),
                 chunks,
                 placed: None,

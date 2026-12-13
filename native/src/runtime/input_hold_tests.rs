@@ -1,5 +1,18 @@
-use super::{frame_wanted, input_hold_after};
+use super::{frame_wanted, input_hold_after, scene_frame_deadline};
 use std::time::{Duration, Instant};
+
+#[test]
+fn scene_frames_that_wake_late_keep_the_display_rate() {
+    let epoch = Instant::now();
+    let frame_ms = 1000.0 / 60.0;
+    // Each frame starts 3 ms after the deadline the last one set: 60 frames still take a second.
+    let mut started = epoch + Duration::from_millis(3);
+    for _ in 0..60 {
+        started = scene_frame_deadline(epoch, started, frame_ms) + Duration::from_millis(3);
+    }
+    let elapsed = started.duration_since(epoch).as_secs_f64();
+    assert!((elapsed - 1.003).abs() < 0.001, "60 frames in {elapsed} s");
+}
 
 #[test]
 fn a_held_input_during_a_running_hold_keeps_its_deadline() {

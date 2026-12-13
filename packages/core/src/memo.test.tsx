@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Window, Column, Text, Pressable, Input } from "./components";
+import { Window, Column, Text, Pressable, Input, View } from "./components";
 import { compileTree, diffTreeMutations, invalidateMemos } from "./reconciler";
 import { memo } from "./memo";
 
@@ -82,11 +82,48 @@ describe("memo", () => {
     expect(second.nodes.get("field")!.labelledBy).toEqual(first.nodes.get("field")!.labelledBy);
   });
 
+  test("a subtree holding an unlabelled checkbox is reused; once a label names it, the label toggles it and it compiles again", () => {
+    let renders = 0;
+    const changes: boolean[] = [];
+    const Agree = memo(() => { renders++; return <div><input id="agree" type="checkbox" onCheckedChange={next => changes.push(next)} /></div>; });
+    const scope = {};
+    const view = (labelled: boolean, tick: number) => compileTree(<Window title="labels">
+      {labelled ? <label id="agree-label" htmlFor="agree">Agree</label> : null}
+      <Agree />
+      <Text id="tick">{String(tick)}</Text>
+    </Window>, false, "auto", [], scope);
+    view(false, 0);
+    view(false, 1);
+    expect(renders).toBe(1);
+    // The label appears while the subtree is reused: its click toggles the checkbox all the same.
+    let tree = view(true, 2);
+    expect(renders).toBe(1);
+    tree.handlers.get("agree-label")!.onClick!();
+    expect(changes).toEqual([true]);
+    tree = view(true, 3);
+    expect(renders).toBe(2);
+    expect(tree.nodes.get("agree")!.labelledBy).toEqual(["agree-label"]);
+  });
+
   test("duplicate ids are still reported for a reused subtree", () => {
     const Same = memo(() => <Text id="dup">x</Text>);
     const scope = {};
     compileTree(<Window title="d"><Same /></Window>, false, "auto", [], scope);
     expect(() => compileTree(<Window title="d"><Same /><Text id="dup">y</Text></Window>, false, "auto", [], scope)).toThrow("Duplicate node id: dup");
+  });
+
+  test("a subtree whose inline run repeats a reused memo's node id is reused as it compiled", () => {
+    const Inner = memo(() => <View id="s" />);
+    const Outer = memo(({ link }: { link: boolean }) => <Column id="o"><Inner /><Text id="t">a{link ? <span id="s" onClick={() => {}}>b</span> : null}</Text></Column>);
+    const scope = {};
+    const view = (link: boolean) => compileTree(<Window title="d"><Outer link={link} /></Window>, false, "auto", [], scope);
+    view(false);
+    const compiled = view(true);
+    for (let render = 0; render < 2; render++) {
+      const reused = view(true);
+      expect(reused.document).toEqual(compiled.document);
+      expect([...reused.handlers.keys()]).toEqual([...compiled.handlers.keys()]);
+    }
   });
 
   test("a handler inside a memoized subtree recompiles it on the next render", () => {

@@ -27,20 +27,35 @@ impl App {
     }
     /// `Tree::pointer_move`; a press that travels stops waiting for a long press.
     pub(super) fn tree_pointer_move(&mut self, x: f64, y: f64) -> Vec<Event> {
-        let events = self.tree.pointer_move(x, y);
+        let mut events = self.tree.pointer_move(x, y);
         self.sync_long_press(false);
+        // Over a `<scene>`: its entities' hover, or the orbit drag's turn.
+        let (scene_events, moved) = self.scenes.pointer_moved(&self.tree);
+        events.extend(scene_events.into_iter().map(Event::from));
+        if moved {
+            self.scene_input_frame();
+        }
         events
     }
     /// `Tree::pointer_down`, starting the long-press clock when the press can become one.
     pub(super) fn tree_pointer_down(&mut self) -> Vec<Event> {
         let events = self.tree.pointer_down();
         self.sync_long_press(true);
+        self.scenes
+            .pressed(&self.tree, crate::scene3d::Button::Left);
         events
     }
     /// `Tree::pointer_up`; the release stops the long-press clock.
     pub(super) fn tree_pointer_up(&mut self) -> Vec<Event> {
-        let events = self.tree.pointer_up();
+        let mut events = self.tree.pointer_up();
         self.sync_long_press(false);
+        let (scene_events, moved) = self
+            .scenes
+            .released(&self.tree, crate::scene3d::Button::Left);
+        events.extend(scene_events.into_iter().map(Event::from));
+        if moved {
+            self.scene_input_frame();
+        }
         events
     }
     /// A left-button press from the OS: held until its release reaches the window or it is lost

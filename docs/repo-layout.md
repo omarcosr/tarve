@@ -13,6 +13,29 @@ O repositório `omarcosr/tarve` guarda o pacote principal (`@tarve/core`). Proje
 | `tests/` | Testes do repositório |
 | `.github/workflows/ci.yml`, `macos.yml`, `android.yml`, `release.yml` | CI e release do core |
 
+### Cenas 3D e canvas
+
+| Arquivo | Conteúdo |
+| --- | --- |
+| `native/src/scene3d.rs` | `<scene>`: cenas renderizadas pelo Bevy (feature `scene3d`), no device wgpu do Vello e compostas no frame sem cópia; em D3D11/CPU, num device próprio com readback; recuperação de device perdido |
+| `native/src/scene3d/world.rs` | O app Bevy de uma cena: entidades espelhando os nós, renderizadas numa textura do tamanho da caixa |
+| `native/src/scene3d/props.rs` | Leitura do campo `scene3d` de um nó (câmera, luz, geometria, material, animação) |
+| `native/src/scene3d/orbit.rs` | Câmera `orbit`: arrastar gira, roda aproxima, botão direito desloca |
+| `native/src/scene3d/input.rs` | O que o mundo 3D lê de uma cena: uma cena que falhou tenta de novo só quando isso muda |
+| `native/src/scene3d_off.rs` | `<scene>` numa biblioteca sem `scene3d`: cada cena reporta o erro |
+| `native/src/canvas.rs` | `<canvas>`: bitmap `width`×`height`, lista binária de chamadas rasterizada uma vez por vello_cpu em qualquer renderer |
+| `native/src/canvas/effects.rs` | Sombras e `filter` |
+| `native/src/canvas/pattern.rs` | `createPattern` |
+| `native/src/canvas/sampling.rs` | `imageSmoothingEnabled`/`imageSmoothingQuality` |
+| `native/src/canvas/dashes.rs` | Tracejado como o canvas do Chromium (Skia) |
+| `native/src/tree/canvas_nodes.rs` | Nós `<canvas>` e o bitmap de cada um |
+| `native/src/tree/offscreen.rs` | `OffscreenCanvas` e `ImageBitmap` (exports `tarve_canvas_*`) |
+| `native/src/tree/image_bitmaps.rs` | `toDataURL`, `toBlob`, `convertToBlob` e `createImageBitmap` |
+| `packages/core/src/scene.ts` | `Scene`, `Group`, `Camera`, `Light`, `Mesh`, `Model`, `Instances` e a compilação para o campo `scene3d` |
+| `packages/core/src/canvas.ts` | `CanvasRenderingContext2D`, `OffscreenCanvas`, `ImageBitmap`, `createImageBitmap` |
+| `packages/core/src/canvas-path.ts` | `Path2D`, `isPointInPath`/`isPointInStroke` |
+| `packages/core/src/canvas-engine.ts` | O que desenha bitmaps de `OffscreenCanvas`: a biblioteca nativa ou o runtime WebAssembly do `@tarve/headless` |
+
 ## Repositórios separados
 
 | Repositório | Era | Como depende do core |

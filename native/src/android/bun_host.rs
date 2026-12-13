@@ -38,6 +38,7 @@ const OP_BYTES_PUT: u8 = 8;
 const OP_BYTES_TAKE: u8 = 9;
 /// The payload is the handle (u32 LE), then four ignored bytes.
 const OP_BYTES_RELEASE: u8 = 10;
+// Ops 11 to 20 are OffscreenCanvas calls (`crate::tree::offscreen::remote`).
 
 unsafe extern "C" {
     fn dup2(old: i32, new: i32) -> i32;
@@ -65,8 +66,9 @@ pub(crate) fn executable() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Starts the Bun app and answers its bridge calls until it exits.
-pub(crate) fn run(executable: PathBuf) -> Result<(), String> {
+/// Starts the Bun app in `files` (the app's files directory, its HOME) and answers its bridge
+/// calls until it exits.
+pub(crate) fn run(executable: PathBuf, files: Option<PathBuf>) -> Result<(), String> {
     let (mut host, child_end) = UnixStream::pair().map_err(|error| error.to_string())?;
     let child_fd = child_end.as_raw_fd();
     let mut command = Command::new(&executable);
@@ -75,6 +77,11 @@ pub(crate) fn run(executable: PathBuf) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    // The activity's working directory is `/`, which the app sandbox does not let it open,
+    // and `Bun.$` opens its working directory.
+    if let Some(files) = files {
+        command.current_dir(files);
+    }
     // SAFETY: only async-signal-safe calls between fork and exec. dup2 clears close-on-exec on
     // fd 3; PR_SET_PDEATHSIG (1) ends the app with the activity's process.
     unsafe {
@@ -150,6 +157,9 @@ fn call(op: u8, payload: &[u8], out: &mut Vec<u8>) -> i32 {
         out.truncate(result.max(0) as usize);
         result
     };
+    if let Some(result) = crate::tree::offscreen::remote::call(op, payload, out) {
+        return result;
+    }
     // SAFETY: each entry point reads `payload.len()` bytes from `payload`.
     match op {
         OP_ABI => bridge::tarve_abi_version() as i32,

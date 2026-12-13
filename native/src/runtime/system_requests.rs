@@ -110,20 +110,27 @@ impl App {
         crate::device::authenticate(self.window.as_deref(), request, self.events.clone());
     }
 
-    /// Frame phase percentiles and memory by startup stage; `reset` clears the samples.
+    /// Frame phase percentiles and memory by startup stage; `reset` clears the samples. The
+    /// answer goes once the video memory is read, off this thread (`with_video_memory`).
     pub(super) fn stats(&mut self, request_id: String, reset: bool) {
         let (decoded, encoded) = self.tree.image_memory();
         let mb = |bytes: usize| (bytes as f64 / 1048576.0 * 10.0).round() / 10.0;
-        self.events
-            .push(json!({"type":"stats", "requestId":request_id, "stats": {
-                "phases": self.frame_stats.summary(),
-                "memory": self.memory_stages.summary(),
-                "images": {"decodedMb": mb(decoded), "encodedMb": mb(encoded)},
-                "input": self.input_latency.summary(),
-            }}));
+        let phases = self.frame_stats.summary();
+        let images = json!({"decodedMb": mb(decoded), "encodedMb": mb(encoded)});
+        let input = self.input_latency.summary();
         if reset {
             self.frame_stats.reset();
             self.input_latency.reset();
         }
+        let events = self.events.clone();
+        crate::stats::with_video_memory(
+            self.memory_stages.summary(),
+            crate::stats::process_video_memory,
+            move |memory| {
+                events.push(json!({"type":"stats", "requestId":request_id, "stats": {
+                    "phases": phases, "memory": memory, "images": images, "input": input,
+                }}));
+            },
+        );
     }
 }

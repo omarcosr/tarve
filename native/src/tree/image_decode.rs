@@ -1,11 +1,13 @@
 //! Decoding images: at the size they are drawn (never above their own), off the UI thread.
 use super::image_load::*;
 use super::*;
+use image::ImageDecoder;
+use image::metadata::Orientation;
 use std::io::{Read, Seek};
 
 mod jpeg;
 mod png_rows;
-use jpeg::{jpeg_dimensions, jpeg_scaled};
+use jpeg::{jpeg_header, jpeg_scaled};
 
 /// Decoded sizes step through these longest sides (×1.5, ×1.33, …): a picture drawn a little
 /// larger, or on another display, reuses its decode, and a step is never below what is drawn.
@@ -216,12 +218,44 @@ fn raster_reader(bytes: &[u8]) -> Result<image::ImageReader<Cursor<&[u8]>>, Stri
     Ok(reader)
 }
 
-pub(super) fn decode_raster_image(bytes: &[u8]) -> Result<ImageData, String> {
-    let image = raster_reader(bytes)?
-        .decode()
+/// Decodes PNG, JPEG, WebP or ICO bytes at their own size, turned as their EXIF orientation says:
+/// as browsers show an image (CSS `image-orientation: from-image`, its initial value). Metadata
+/// it cannot read leaves the image as stored.
+pub(super) fn decode_raster_oriented(bytes: &[u8]) -> Result<ImageData, String> {
+    let mut decoder = raster_reader(bytes)?
+        .into_decoder()
         .map_err(|error| error.to_string())?;
-    let rgba = image.to_rgba8();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    image.apply_orientation(orientation);
+    let rgba = image.into_rgba8();
     rgba_image_data(rgba.width(), rgba.height(), rgba.into_raw(), false)
+}
+
+/// The size an image of `stored` size shows at once turned as `orientation` says.
+fn turned_size(stored: (u32, u32), orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (stored.1, stored.0),
+        _ => stored,
+    }
+}
+
+/// Decoded pixels turned as `orientation` says (an image file's EXIF orientation).
+fn turned(image: ImageData, orientation: Orientation) -> Result<ImageData, String> {
+    if orientation == Orientation::NoTransforms {
+        return Ok(image);
+    }
+    let premultiplied = image.alpha_type == ImageAlphaType::AlphaPremultiplied;
+    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.data.data().to_vec())
+        .ok_or("the decoded pixels are not RGBA rows of their size")?;
+    let mut image = image::DynamicImage::ImageRgba8(rgba);
+    image.apply_orientation(orientation);
+    let rgba = image.into_rgba8();
+    rgba_image_data(rgba.width(), rgba.height(), rgba.into_raw(), premultiplied)
 }
 
 /// A decode whose pixels take more than this at once waits for any other such decode, so
@@ -271,29 +305,29 @@ pub(crate) fn decode_raster_sized(
     bytes: &[u8],
     target: DecodeTarget,
 ) -> Result<DecodedImage, String> {
-    let natural = encoded_dimensions(bytes)?;
+    let (stored, orientation) = encoded_header(bytes)?;
+    let natural = turned_size(stored, orientation);
     let side = target.side(natural);
     let full_bytes = natural.0 as usize * natural.1 as usize * 4;
     if side >= natural.0.max(natural.1) {
         let _turn = big_turn(full_bytes);
-        return decode_raster_image(bytes).map(DecodedImage::full);
+        return decode_raster_oriented(bytes).map(DecodedImage::full);
     }
-    let size = scaled_size(natural, side);
-    if let Some(image) =
-        jpeg_scaled(bytes, size).or_else(|| png_rows::thumbnail(bytes, natural, size))
+    // Decoded as stored, at the size that shows at `side` once turned.
+    let size = turned_size(scaled_size(natural, side), orientation);
+    let image = match jpeg_scaled(bytes, size).or_else(|| png_rows::thumbnail(bytes, stored, size))
     {
-        return Ok(DecodedImage {
-            image,
-            natural,
-            encoded: None,
-        });
-    }
-    let _turn = big_turn(full_bytes);
-    let image = raster_reader(bytes)?
-        .decode()
-        .map_err(|error| error.to_string())?;
+        Some(image) => image,
+        None => {
+            let _turn = big_turn(full_bytes);
+            let image = raster_reader(bytes)?
+                .decode()
+                .map_err(|error| error.to_string())?;
+            shrink(image, size)?
+        }
+    };
     Ok(DecodedImage {
-        image: shrink(image, size)?,
+        image: turned(image, orientation)?,
         natural,
         encoded: None,
     })
@@ -318,18 +352,33 @@ fn shrink(image: image::DynamicImage, (width, height): (u32, u32)) -> Result<Ima
     rgba_image_data(width, height, rgba.into_raw(), false)
 }
 
-fn encoded_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
-    let size = match jpeg_dimensions(&mut Cursor::new(bytes)) {
-        Some(size) => size,
-        None => raster_reader(bytes)?
-            .into_dimensions()
-            .map_err(|error| error.to_string())?,
+/// An image file's stored size and EXIF orientation, from its header.
+fn encoded_header(bytes: &[u8]) -> Result<((u32, u32), Orientation), String> {
+    let header = match jpeg_header(&mut Cursor::new(bytes)) {
+        Some(header) => header,
+        None => decoder_header(raster_reader(bytes)?)?,
     };
-    validate_dimensions(size)?;
-    Ok(size)
+    validate_dimensions(header.0)?;
+    Ok(header)
 }
 
-/// The size of the image file at `path`, from its header.
+/// What the image decoder reads of a file's header: its stored size and EXIF orientation.
+fn decoder_header<R: std::io::BufRead + Seek>(
+    reader: image::ImageReader<R>,
+) -> Result<((u32, u32), Orientation), String> {
+    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((decoder.dimensions(), orientation))
+}
+
+/// The size an image file's bytes show at, turned as its EXIF orientation says.
+fn encoded_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let (stored, orientation) = encoded_header(bytes)?;
+    Ok(turned_size(stored, orientation))
+}
+
+/// The size the image file at `path` shows at, from its header: turned as its EXIF orientation
+/// says.
 fn file_dimensions(path: &str) -> Result<(u32, u32), String> {
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let length = file.metadata().map_err(|error| error.to_string())?.len();
@@ -339,19 +388,19 @@ fn file_dimensions(path: &str) -> Result<(u32, u32), String> {
         ));
     }
     let mut reader = std::io::BufReader::new(file);
-    let size = match jpeg_dimensions(&mut reader) {
-        Some(size) => size,
+    let (stored, orientation) = match jpeg_header(&mut reader) {
+        Some(header) => header,
         None => {
             reader.rewind().map_err(|error| error.to_string())?;
-            image::ImageReader::new(reader)
-                .with_guessed_format()
-                .map_err(|error| error.to_string())?
-                .into_dimensions()
-                .map_err(|error| error.to_string())?
+            decoder_header(
+                image::ImageReader::new(reader)
+                    .with_guessed_format()
+                    .map_err(|error| error.to_string())?,
+            )?
         }
     };
-    validate_dimensions(size)?;
-    Ok(size)
+    validate_dimensions(stored)?;
+    Ok(turned_size(stored, orientation))
 }
 
 pub(super) fn looks_like_svg(bytes: &[u8]) -> bool {

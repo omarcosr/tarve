@@ -1,6 +1,7 @@
 import type { TextRun } from "./protocol";
 import { Fragment, type Child, type VNode } from "./jsx-runtime";
 import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
+import { isSignal, type Signal } from "./signal";
 
 /**
  * Inline content of a text node, flattened the way a browser lays out a
@@ -21,12 +22,26 @@ const INLINE_TAGS: Record<string, Record<string, unknown>> = {
   sup: { verticalAlign: "super", fontSize: "smaller" },
   a: { textDecoration: "underline" },
   abbr: {},
+  label: {},
 };
 export const INLINE_TAG_NAMES = new Set([...Object.keys(INLINE_TAGS), "br"]);
+/** Form controls are phrasing content too: each is a child of the text, an inline-block in its lines. */
+const INLINE_CONTROLS = new Set(["input", "button", "select", "textarea", "meter", "progress"]);
+/** Where a child of the text lies in its lines (native text layout puts an inline box there). */
+const INLINE_OBJECT = "\uFFFC";
 
 const RUN_KEYS = ["fontWeight", "fontStyle", "fontSize", "fontFamily", "foreground", "background", "textDecoration", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "textTransform", "baselineShift", "textDecorationStyle"] as const;
 type RunStyle = Record<string, unknown>;
-type Piece = { text: string; style: RunStyle; id?: string; transform?: string } | { br: true };
+/** A run of text; `signal`'s value in place of `text` when it is bound to one; `object` when it holds children's places. */
+type Piece = { text: string; style: RunStyle; id?: string; transform?: string; signal?: Signal<unknown>; object?: true } | { br: true };
+
+/** Inline content holding signals: its pieces, laid out again with their values when one changes (`layoutInline`). */
+export interface BoundInline {
+  readonly pieces: readonly Piece[];
+  readonly whiteSpace: string;
+  readonly base: RunStyle;
+  readonly signals: readonly Signal<unknown>[];
+}
 
 export interface InlineContext {
   /** Computed style of the text node itself: inheritance starts here. */
@@ -37,6 +52,20 @@ export interface InlineContext {
   /** Registers a click target for a run and returns its id. */
   register(id: string | undefined, onClick: () => void): string;
   openExternal(href: string): void;
+  /**
+   * A `<label>` among the runs, in a text node that labels its control (`InlineLabel`): the
+   * control `htmlFor` names or else the first one inside it. Its activation and its children (the
+   * control given an id); undefined when it labels nothing.
+   */
+  label?(htmlFor: string | undefined, id: string | undefined, children: Child): { activate: () => void; children: Child } | undefined;
+  /** Compiles a form control among the runs as children of the text; returns how many nodes it made. */
+  object(node: VNode): number;
+}
+/** A `<label htmlFor>` laid out as a run of a text node: what labels its control. */
+export interface InlineLabel {
+  htmlFor: string;
+  id: string;
+  children: Child;
 }
 
 function pick(style: Record<string, unknown> | undefined): RunStyle {
@@ -94,7 +123,8 @@ function utf8Length(text: string): number {
     const code = text.charCodeAt(index);
     if (code < 0x80) length += 1;
     else if (code < 0x800) length += 2;
-    else if (code >= 0xd800 && code <= 0xdbff) { length += 4; index++; }
+    else if (code >= 0xd800 && code <= 0xdbff && (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00) { length += 4; index++; }
+    // A lone surrogate is encoded as U+FFFD, 3 bytes.
     else length += 3;
   }
   return length;
@@ -108,6 +138,10 @@ function collect(child: Child, style: RunStyle, id: string | undefined, ctx: Inl
   }
   if (typeof child === "string" || typeof child === "number") {
     out.push({ text: String(child), style, id });
+    return;
+  }
+  if (isSignal(child)) {
+    out.push({ text: "", style, id, signal: child });
     return;
   }
   const node = child as VNode;
@@ -129,8 +163,13 @@ function collect(child: Child, style: RunStyle, id: string | undefined, ctx: Inl
     collect(props.children, computeStyle(style, pick(ctx.resolve(props.style ?? {}))), id, ctx, out);
     return;
   }
+  if (typeof node.type === "string" && INLINE_CONTROLS.has(node.type)) {
+    const count = ctx.object(node);
+    if (count) out.push({ text: INLINE_OBJECT.repeat(count), style, id, object: true });
+    return;
+  }
   if (typeof node.type !== "string" || !(node.type in INLINE_TAGS) || (node.type === "code" && props.code !== undefined)) {
-    throw new Error(`<${String(node.type)}> cannot be inside text; only phrasing elements (span, strong, em, a, code, br…) can.`);
+    throw new Error(`<${String(node.type)}> cannot be inside text; only phrasing elements (span, strong, em, a, code, br, input, button…) can.`);
   }
   const own: RunStyle = { ...INLINE_TAGS[node.type] };
   // Chromium: abbr[title] { text-decoration: underline dotted }.
@@ -143,15 +182,19 @@ function collect(child: Child, style: RunStyle, id: string | undefined, ctx: Inl
   if (props.color !== undefined) own.foreground = props.color;
   let runId = id;
   const href = node.type === "a" && typeof props.href === "string" ? props.href : undefined;
-  if (props.onClick || href) {
+  // A label's run activates its control; its id names the node the control is labelled by, not the run.
+  const labelled = node.type === "label" ? ctx.label?.(props.htmlFor ? String(props.htmlFor) : undefined, props.id, props.children) : undefined;
+  const activate = labelled?.activate;
+  if (props.onClick || href || activate) {
     const onClick = props.onClick as (() => void) | undefined;
-    runId = ctx.register(props.id, () => {
+    runId = ctx.register(activate ? undefined : props.id, () => {
       if (props.disabled) return;
       onClick?.();
       if (href) ctx.openExternal(href);
+      activate?.();
     });
   }
-  collect(props.children, computeStyle(style, ctx.resolve(own)), runId, ctx, out);
+  collect(labelled ? labelled.children : props.children, computeStyle(style, ctx.resolve(own)), runId, ctx, out);
 }
 
 const WHITE_SPACE_RUN = /[\t\n\f]| {2}/;
@@ -172,32 +215,68 @@ function plainText(children: Child): string | undefined {
   return text;
 }
 
+/** Inline content compiled: text and runs; `objects` when controls among it lie in the text. */
+export interface CompiledInline {
+  text: string;
+  runs: TextRun[];
+  bound?: BoundInline;
+  objects?: true;
+}
+
 /**
  * Flattens inline children into text plus runs, applying CSS white-space.
  * `base` is the text node's computed style; `context` is built only when the
- * children hold phrasing elements.
+ * children hold phrasing elements. With signals among them, `bound` lays the
+ * text out again once their values change.
  */
-export function compileInline(children: Child, whiteSpace: string, base: RunStyle, context: () => InlineContext): { text: string; runs: TextRun[] } {
-  // Plain text (`Record {index}: …`) has one style, so no runs: white space is the
-  // only work, done with two regexes instead of the per-character walk below.
-  const transform = base.textTransform;
-  if (transform !== "uppercase" && transform !== "lowercase" && transform !== "capitalize") {
-    const plain = plainText(children);
-    if (plain !== undefined) {
-      if (whiteSpace === "normal" || whiteSpace === "nowrap") {
-        // Most labels have no runs of white space: skip the replace (and its new string).
-        const text = WHITE_SPACE_RUN.test(plain) ? plain.replace(/[ \t\n\f]+/g, " ") : plain;
-        return { text: text.slice(text.startsWith(" ") ? 1 : 0, text.endsWith(" ") && text.length > 1 ? -1 : text.length), runs: [] };
-      }
-      if (whiteSpace !== "pre-line") return { text: plain, runs: [] };
-    }
-  }
+export function compileInline(children: Child, whiteSpace: string, base: RunStyle, context: () => InlineContext): CompiledInline {
+  const plain = plainText(children);
+  if (plain !== undefined) return { text: layoutPlain(plain, whiteSpace, base.textTransform), runs: [] };
   return compileInlineRuns(children, whiteSpace, context());
 }
 
-function compileInlineRuns(children: Child, whiteSpace: string, ctx: InlineContext): { text: string; runs: TextRun[] } {
+/**
+ * Text without phrasing elements (`Record {index}: …`, a bound text's pieces now) as
+ * `compileInline` lays it out: CSS white space and `textTransform`. It has one style, so no runs.
+ */
+export function layoutPlain(text: string, whiteSpace: string, transform: unknown): string {
+  const plain = text.indexOf("\r") === -1 ? text : text.replace(/\r\n?/g, "\n");
+  if (transform !== "uppercase" && transform !== "lowercase" && transform !== "capitalize") {
+    // White space is the only work: two regexes instead of the per-character walk.
+    if (whiteSpace === "normal" || whiteSpace === "nowrap") {
+      // Most labels have no runs of white space: skip the replace (and its new string).
+      const collapsed = WHITE_SPACE_RUN.test(plain) ? plain.replace(/[ \t\n\f]+/g, " ") : plain;
+      return collapsed.slice(collapsed.startsWith(" ") ? 1 : 0, collapsed.endsWith(" ") && collapsed.length > 1 ? -1 : collapsed.length);
+    }
+    if (whiteSpace !== "pre-line") return plain;
+  }
+  const style: RunStyle = { textTransform: transform };
+  return layoutPieces([{ text: plain, style }], whiteSpace, style).text;
+}
+
+function compileInlineRuns(children: Child, whiteSpace: string, ctx: InlineContext): CompiledInline {
+  // The node's run keys as compiled: a style signal later writes the node's style, and a run laid
+  // out again must still inherit that value, not hold the old one as its own.
+  const base = pick(ctx.base);
   const pieces: Piece[] = [];
-  collect(children, ctx.base, undefined, ctx, pieces);
+  collect(children, base, undefined, ctx, pieces);
+  const inline: CompiledInline = layoutPieces(pieces, whiteSpace, base);
+  const signals: Signal<unknown>[] = [];
+  for (const piece of pieces) {
+    if (!("text" in piece)) continue;
+    if (piece.signal) signals.push(piece.signal);
+    if (piece.object) inline.objects = true;
+  }
+  if (signals.length) inline.bound = { pieces, whiteSpace, base, signals };
+  return inline;
+}
+
+/** The text and runs of bound inline content with its signals' values now. */
+export function layoutInline(bound: BoundInline): { text: string; runs: TextRun[] } {
+  return layoutPieces(bound.pieces, bound.whiteSpace, bound.base);
+}
+
+function layoutPieces(pieces: readonly Piece[], whiteSpace: string, base: RunStyle): { text: string; runs: TextRun[] } {
   const collapseSpaces = whiteSpace === "normal" || whiteSpace === "nowrap" || whiteSpace === "pre-line";
   const keepNewlines = whiteSpace !== "normal" && whiteSpace !== "nowrap";
   let text = "";
@@ -229,7 +308,7 @@ function compileInlineRuns(children: Child, whiteSpace: string, ctx: InlineConte
       continue;
     }
     const start = bytes;
-    const source = piece.text.replace(/\r\n?/g, "\n");
+    const source = (piece.signal ? String(piece.signal.value ?? "") : piece.text).replace(/\r\n?/g, "\n");
     if (!collapseSpaces) {
       append(transformText(source, piece.style.textTransform, wordStart));
       if (source) wordStart = /\s$/.test(source);
@@ -258,7 +337,7 @@ function compileInlineRuns(children: Child, whiteSpace: string, ctx: InlineConte
     const style: RunStyle = {};
     for (const key of RUN_KEYS) {
       if (key === "textTransform") continue;
-      if (piece.style[key] !== undefined && piece.style[key] !== ctx.base[key]) style[key] = piece.style[key];
+      if (piece.style[key] !== undefined && piece.style[key] !== base[key]) style[key] = piece.style[key];
     }
     if (bytes > start && (Object.keys(style).length > 0 || piece.id)) {
       const last = runs.at(-1);

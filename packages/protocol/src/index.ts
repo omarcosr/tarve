@@ -1,10 +1,11 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
-export const NATIVE_ABI_VERSION = 13;
-export const PROTOCOL_VERSION = 66;
+export const NATIVE_ABI_VERSION = 14;
+export const PROTOCOL_VERSION = 67;
 export * from "./values";
 import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
 export type { StyleKey, StateStyleKey, RunStyleKey } from "./generated/style-keys";
 import type { Length, NodeKind, Insets, Margins, CornerRadius, OutlineStyle, BorderStyle, TextShadow, Transform, BoxShadow, Gradient, UserSelect, TextDecoration, SyntaxTheme, TextHighlight } from "./values";
+import type { NativeScene3d } from "./values";
 export type Renderer = "auto" | "gpu" | "cpu";
 /** Numeric properties: usable in `motionFrom` and AnimatePresence enter/exit values. */
 export type NumericMotionProperty = "width" | "height" | "top" | "right" | "bottom" | "left" | "opacity" | "radius";
@@ -332,6 +333,21 @@ export interface TextRun {
     baselineShift?: number;
   };
 }
+/**
+ * What a canvas draws on its bitmap: `list`, the binary list of 2D calls, and the image sources
+ * its image ops name by index (`{ path }` or `{ image }` as an image node carries them,
+ * `{ canvas }`, a `<canvas>` id drawn from its bitmap, or `NativeCanvasBitmap`).
+ */
+export interface NativeCanvasList {
+  list: NativeByteData;
+  images?: ({ path: string } | { image: NativeImageSource } | { canvas: string } | NativeCanvasBitmap)[];
+}
+/**
+ * Pixels native holds by handle: an `OffscreenCanvas` as it was when drawn, or an `ImageBitmap`
+ * (native/src/tree/offscreen.rs). A JS object writes `{ bitmap }` for a tree that reads the store
+ * holding them, else the pixels as an RGBA `{ image }` (packages/core/src/canvas-engine.ts).
+ */
+export type NativeCanvasBitmap = { bitmap: number } | { readonly handle: number; toJSON(): unknown };
 export interface NativeNode {
   id: string; kind: NodeKind; style: Style; children: NativeNode[];
   text?: string; runs?: TextRun[]; source?: string; language?: string; path?: string; oldText?: string; newText?: string;
@@ -341,6 +357,10 @@ export interface NativeNode {
   src?: string; image?: NativeImageSource; fit?: "cover" | "contain"; disabled?: boolean;
   /** `<surface>`: a native view the producer draws into (an X11 child window) instead of frames the UI composes. */
   native?: boolean;
+  /** `scene` and its entities (`SceneNodeKind`): the scene's settings or the entity's transform and content. */
+  scene3d?: NativeScene3d;
+  /** `<canvas>`: what it draws on its bitmap (packages/core/src/canvas.ts writes it, native/src/canvas.rs draws it). */
+  canvas?: NativeCanvasList;
   svg?: string;
   value?: string; placeholder?: string;
   inputType?: "text" | "password" | "email" | "number" | "search" | "tel" | "url";
@@ -569,6 +589,10 @@ export type NativeCommand =
   /** `<surface>`: show (`attach`) a composition `IDXGISwapChain*` of this process (decimal or 0x hex) in it, or stop (`detach`). */
   | { type: "surface"; id: string; action: "attach"; swapChain: string }
   | { type: "surface"; id: string; action: "detach" }
+  /** `app.canvas(id)`: calls the `<canvas>` `id` draws on its bitmap, without a render. */
+  | { type: "canvas"; id: string; canvas: NativeCanvasList }
+  /** `getImageData`: the `<canvas>` `id`'s pixels in a rect (answered synchronously, `canvasPixels`). */
+  | { type: "canvasRead"; requestId: string; id: string; x: number; y: number; width: number; height: number }
   | { type: "frameOverlay"; enabled: boolean }
   | { type: "frameRate"; maxFps: number | null }
   /** `requestAnimationFrame` callbacks wait (`enabled`): every frame emits `frame`, and frames keep coming at the display's rate. */
@@ -647,12 +671,13 @@ export interface MemoryReading { workingSetMb: number; privateMb: number }
 export interface NativeStats {
   /**
    * apply: a JS update applied to the retained tree; layout: layout and text measurement;
+   * scene: bringing `<scene>`s up to date and rendering them (count 0 without one);
    * paint: recording the frame; present: rasterize and present (includes vsync waits);
-   * frame: motion, layout and paint together; gpu: GPU execution of a frame (D3D11 only,
+   * frame: motion, layout, scenes and paint together; gpu: GPU execution of a frame (D3D11 only,
    * count 0 elsewhere); eventWait: how long native events (input, IME text) waited in the
    * queue before JS took them, which grows while the JS thread is busy. Null in the browser build.
    */
-  phases: Record<"apply" | "layout" | "paint" | "present" | "frame" | "gpu" | "eventWait", PhaseSummary> | null;
+  phases: Record<"apply" | "layout" | "scene" | "paint" | "present" | "frame" | "gpu" | "eventWait", PhaseSummary> | null;
   /** Memory after each startup stage (start, tree, window, graphics, firstFrame) and now. */
   memory: { stages: (MemoryReading & { label: string })[]; current: MemoryReading | null } | null;
   /** Image pixels held decoded (not those only a GPU texture holds) and encoded image bytes kept for a sharper decode; absent in the browser build. */
@@ -673,6 +698,8 @@ export interface NativeInputStats {
   toVblank: PhaseSummary; total: PhaseSummary; updates: PhaseSummary;
   earlyFrames: number; unframed: number;
 }
+/** A `model` node's glTF loaded (`clips`: its animation names) or failed (`message`), a `mesh`'s or `instances`' material texture failed, or the `scene` cannot render. */
+export interface NativeSceneEvent { type: "scene"; id: string; event: "loaded" | "error"; clips?: string[]; message?: string }
 export interface NativeSurfaceEvent { type: "surface"; id: string; event: "ready" | "resize" | "destroyed" | "unsupported"; width: number; height: number; scale: number; handle?: string; handleType?: "ISwapChainPanelNative" | "TarveGL" | "TarveFrames" | "X11Window"; /** Why an `unsupported` surface could not be made. */ message?: string }
 /**
  * `held`: on the last event of a click's release or a key: native holds its next frame until the
@@ -713,7 +740,8 @@ type NativeEventBody =
   | { type: "media"; id: string; event: "loadedmetadata" | "canplay" | "waiting" | "progress" | "audiotracks" | "texttracks" | "cuechange" | "play" | "pause" | "timeupdate" | "seeking" | "seeked" | "ended" | "error"; time?: number; duration?: number | null; paused?: boolean; message?: string; code?: MediaErrorCode; /** End (s) of the buffered range holding the current time. */ buffered?: number; /** `loadedmetadata`: the served file's name (after redirects). */ filename?: string; /** `audiotracks`: the media's audio streams; `playable: false` has no decoder here. */ audioTracks?: { id: number; label: string; language: string; enabled: boolean; codec?: string; playable?: boolean }[]; /** `texttracks`: subtitle streams in the file. */ textTracks?: { id: number; label: string; language: string; enabled: boolean }[]; /** `cuechange`: the subtitle text shown now. */ cueText?: string; videoWidth?: number; videoHeight?: number }
   /** Escape Tarve did not use; `target` is the focused node. */
   | { type: "escape"; target?: string | null }
-  | { type: "click"; id: string }
+  /** `index`: the copy of an `instances` node that was hit. */
+  | { type: "click"; id: string; index?: number }
   | { type: "context"; id: string; x: number; y: number }
   | { type: "longPress"; id: string }
   /** A two-finger pinch: `scale` is cumulative (1 at "start"); `x`, `y` the fingers' midpoint. */
@@ -732,6 +760,7 @@ type NativeEventBody =
    * handle, or a native child's XID on X11), `resize`, `destroyed`. `width`/`height` in device pixels.
    */
   | NativeSurfaceEvent
+  | NativeSceneEvent
   /** The system text size, motion preference and pointer: when the window opens and when they change. */
   | { type: "environment"; fontScale: number; reducedMotion: boolean; pointer: "coarse" | "fine" }
   | { type: "pointerMove"; id: string; x: number; y: number }
@@ -743,7 +772,8 @@ type NativeEventBody =
   | { type: "diffShowMore"; id: string; hidden: number; path?: string | null }
   | { type: "diffLineClick"; id: string; text: string; path?: string | null; oldLine?: number | null; newLine?: number | null }
   | { type: "highlight"; id: string; matchCount: number; query?: string; caseSensitive?: boolean; wholeWord?: boolean }
-  | { type: "hover"; id: string; entered: boolean }
+  /** `index`: the copy of an `instances` node the pointer entered or left. */
+  | { type: "hover"; id: string; entered: boolean; index?: number }
   | { type: "dragStart"; id: string; x: number; y: number }
   | { type: "dragMove"; id: string; x: number; y: number; over: string | null }
   | { type: "drop"; id: string; target: string | null; x: number; y: number }
@@ -774,6 +804,8 @@ type NativeEventBody =
   | { type: "inspect"; requestId: string; snapshot: Snapshot }
   | { type: "layout"; requestId: string; boxes: Record<string, LayoutBox> }
   | { type: "selection"; requestId: string; target: string | null; anchor: number; focus: number }
+  /** A `canvasRead`'s pixels: straight-alpha RGBA rows (base64 where the host takes no byte handles), or why there are none. */
+  | { type: "canvasPixels"; requestId: string; rgba?: Uint8Array | string; error?: string }
   | { type: "stats"; requestId: string; stats: NativeStats }
   | { type: "captured"; requestId: string; path: string; error?: string }
   | { type: "motionComplete"; id: string; property: MotionProperty }

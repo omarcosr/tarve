@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { documentInstance as document, parseHtml, TEvent, type TElement, type TText } from "./dom";
+import { utf16Offset } from "./editable";
+
+test("utf16Offset maps a UTF-8 offset past a lone surrogate to the character after it", () => {
+  const text = "a\ud83de\u0301x";
+  const bytes = (prefix: string) => new TextEncoder().encode(prefix).length;
+  expect(utf16Offset(text, bytes("a\ud83d"))).toBe(2);
+  expect(utf16Offset(text, bytes("a\ud83de"))).toBe(3);
+  expect(utf16Offset("😀x", bytes("😀"))).toBe(2);
+});
 
 describe("Svelte DOM shim", () => {
   test("insertBefore moves nodes and fragments, and keeps sibling links", () => {

@@ -11,6 +11,8 @@ mod errors;
 pub(crate) mod schema;
 mod style_table;
 mod style_validation;
+#[cfg(test)]
+mod validate_tests;
 pub mod wire;
 pub use errors::{error, fatal_error, nonfatal_error};
 pub(crate) use schema::StyleKey;
@@ -21,7 +23,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 #[allow(unused_imports)]
 pub(crate) use style_validation::*;
 
-pub const VERSION: u32 = 66;
+pub const VERSION: u32 = 67;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -149,6 +151,27 @@ impl ImageSource {
             Self::Encoded { key, .. } | Self::Rgba { key, .. } => key,
         }
     }
+}
+
+/// What a `<canvas>` draws on its bitmap: a list (`crate::canvas` reads it) and the image
+/// sources its image ops name by index.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct CanvasPayload {
+    pub list: Payload,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<CanvasImageSource>,
+}
+
+/// An image a canvas draws, as an image node carries it (a path, or bytes), a `<canvas>` by
+/// id, drawn from its bitmap, or pixels held by handle: an `OffscreenCanvas` as it was when drawn,
+/// an `ImageBitmap` (`crate::tree::offscreen`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum CanvasImageSource {
+    Path { path: String },
+    Image { image: Box<ImageSource> },
+    Canvas { canvas: String },
+    Bitmap { bitmap: crate::tree::offscreen::BitmapImage },
 }
 
 /// A node's style object, shared between nodes with equal styles.
@@ -425,7 +448,25 @@ name_enum! {
         Splitter = "splitter",
         Video = "video",
         Surface = "surface",
+        Canvas = "canvas",
+        Scene = "scene",
+        Group = "group",
+        Camera = "camera",
+        Light = "light",
+        Mesh = "mesh",
+        Model = "model",
+        Instances = "instances",
     } default View = "view"
+}
+
+impl NodeKind {
+    /// What a `<scene>` holds (any depth) instead of laid-out boxes: placed in 3D, not by layout.
+    pub const fn is_scene_entity(self) -> bool {
+        matches!(
+            self,
+            Self::Group | Self::Camera | Self::Light | Self::Mesh | Self::Model | Self::Instances
+        )
+    }
 }
 
 name_enum! {
@@ -470,6 +511,7 @@ pub struct NodeExtra {
     pub image: Option<Box<ImageSource>>,
     pub fit: String,
     pub svg: String,
+    pub canvas: Option<Box<CanvasPayload>>,
     pub value: Option<String>,
     pub placeholder: String,
     /// The most characters (Unicode scalar values) the user can bring an `input`/`textarea`
@@ -483,6 +525,8 @@ pub struct NodeExtra {
     pub roving_group: String,
     pub window_action: String,
     pub motion_from: Value,
+    /// A `<scene>`'s settings and its entities' (camera, light, mesh, …) properties.
+    pub scene3d: Value,
     /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
     pub unknown: [Option<Box<str>>; 3],
 }
@@ -504,6 +548,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     image: None,
     fit: String::new(),
     svg: String::new(),
+    canvas: None,
     value: None,
     placeholder: String::new(),
     max_length: None,
@@ -514,6 +559,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     roving_group: String::new(),
     window_action: String::new(),
     motion_from: Value::Null,
+    scene3d: Value::Null,
     unknown: [None, None, None],
 };
 
@@ -879,6 +925,8 @@ struct NodeJson {
     #[serde(default)]
     pub svg: String,
     #[serde(default)]
+    pub canvas: Option<Box<CanvasPayload>>,
+    #[serde(default)]
     pub disabled: bool,
     pub value: Option<String>,
     #[serde(default)]
@@ -934,6 +982,8 @@ struct NodeJson {
     #[serde(default)]
     pub motion_from: Value,
     #[serde(default)]
+    pub scene3d: Value,
+    #[serde(default)]
     pub keep_focus: bool,
     #[serde(default)]
     pub focus_target: bool,
@@ -977,6 +1027,7 @@ impl From<NodeJson> for Node {
             image: json.image,
             fit: json.fit,
             svg: json.svg,
+            canvas: json.canvas,
             value: json.value,
             placeholder: json.placeholder,
             max_length: json.max_length,
@@ -987,6 +1038,7 @@ impl From<NodeJson> for Node {
             roving_group: json.roving_group,
             window_action: json.window_action,
             motion_from: json.motion_from,
+            scene3d: json.scene3d,
             unknown: [
                 unknown(kind != NodeKind::Unknown, json.kind),
                 unknown(input_type != InputType::Unknown, json.input_type),
@@ -1058,6 +1110,7 @@ struct NodeJsonRef<'a> {
     fit: &'a str,
     native: bool,
     svg: &'a str,
+    canvas: &'a Option<Box<CanvasPayload>>,
     disabled: bool,
     value: &'a Option<String>,
     placeholder: &'a str,
@@ -1087,6 +1140,8 @@ struct NodeJsonRef<'a> {
     report_pointer: bool,
     window_action: &'a str,
     motion_from: &'a Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    scene3d: &'a Value,
     keep_focus: bool,
     focus_target: bool,
     report_keys: bool,
@@ -1118,6 +1173,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             fit: &extra.fit,
             native: node.native,
             svg: &extra.svg,
+            canvas: &extra.canvas,
             disabled: node.disabled,
             value: &extra.value,
             placeholder: &extra.placeholder,
@@ -1147,6 +1203,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             report_pointer: node.report_pointer,
             window_action: &extra.window_action,
             motion_from: &extra.motion_from,
+            scene3d: &extra.scene3d,
             keep_focus: node.keep_focus,
             focus_target: node.focus_target,
             report_keys: node.report_keys,
@@ -1790,12 +1847,31 @@ pub enum Command {
     /// A producer handed a `<surface>` a new swap chain: show it.
     #[serde(skip)]
     SurfaceWake,
+    /// `app.canvas(id)`: a list the `<canvas>` `id` draws on its bitmap (`Tree::set_canvas`).
+    Canvas {
+        id: String,
+        canvas: Box<CanvasPayload>,
+    },
+    /// `getImageData`: the `<canvas>` `id`'s pixels in a rect, answered synchronously
+    /// (`canvasPixels`).
+    CanvasRead {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        id: String,
+        x: i64,
+        y: i64,
+        width: u32,
+        height: u32,
+    },
     /// Image workers finished decodes waiting to be taken.
     #[serde(skip)]
     ImagesReady,
     /// The Markdown and code worker finished parses waiting to be taken.
     #[serde(skip)]
     RichReady,
+    /// The GPU device the first frames were drawn without exists: windows switch to it.
+    #[serde(skip)]
+    GpuReady,
     #[serde(skip)]
     TrayEvent {
         event: serde_json::Value,
@@ -1932,11 +2008,18 @@ pub fn validate(root: &Node) -> Result<(), String> {
         validate_position_try(n)?;
         Ok(())
     }
-    fn walk(n: &Node, ids: &mut HashSet<String>, depth: usize) -> Result<(), String> {
+    /// `styles`: the shared styles (by address, alive while `root` is) whose style checks
+    /// passed on an earlier node.
+    fn walk<'a>(
+        n: &'a Node,
+        ids: &mut HashSet<&'a str>,
+        styles: &mut HashSet<usize>,
+        depth: usize,
+    ) -> Result<(), String> {
         if depth > 128 {
             return Err("UI tree exceeds depth limit".into());
         }
-        if n.id.is_empty() || !ids.insert(n.id.clone()) {
+        if n.id.is_empty() || !ids.insert(&n.id) {
             return Err(format!("Invalid or duplicate id: {}", n.id));
         }
         if ![
@@ -1960,6 +2043,14 @@ pub fn validate(root: &Node) -> Result<(), String> {
             "splitter",
             "video",
             "surface",
+            "canvas",
+            "scene",
+            "group",
+            "camera",
+            "light",
+            "mesh",
+            "model",
+            "instances",
         ]
         .contains(&n.kind.as_str())
         {
@@ -1968,17 +2059,28 @@ pub fn validate(root: &Node) -> Result<(), String> {
         if depth > 0 && n.kind == "window" {
             return Err("Only the root can be a Window".into());
         }
-        validate_control(n, false)?;
-        validate_style(n)?;
+        let style = n.style.shared();
+        let address = Arc::as_ptr(style) as usize;
+        if styles.contains(&address) {
+            validate_control(n, true)?;
+            validate_motion(n, true)?;
+        } else {
+            validate_control(n, false)?;
+            validate_style(n)?;
+            // An empty style is each node's own: nothing to remember.
+            if style.as_object().is_some_and(|map| !map.is_empty()) {
+                styles.insert(address);
+            }
+        }
         for child in &n.children {
-            walk(child, ids, depth + 1)?;
+            walk(child, ids, styles, depth + 1)?;
         }
         Ok(())
     }
     if root.kind != "window" {
         return Err("Root must be Window".into());
     }
-    walk(root, &mut HashSet::new(), 0)
+    walk(root, &mut HashSet::new(), &mut HashSet::new(), 0)
 }
 
 pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
@@ -2015,6 +2117,14 @@ pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
             "splitter",
             "video",
             "surface",
+            "canvas",
+            "scene",
+            "group",
+            "camera",
+            "light",
+            "mesh",
+            "model",
+            "instances",
         ]
         .contains(&node.kind.as_str())
         {

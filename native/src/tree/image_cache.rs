@@ -170,6 +170,7 @@ impl Tree {
             .filter_map(|id| self.entries.get(id))
             .filter(|entry| entry.node.kind == "image")
             .filter_map(|entry| image_cache_key(&entry.node).map(str::to_string))
+            .chain(self.canvases.image_keys().map(str::to_string))
             .collect();
         self.image_generation += 1;
         for key in &used {
@@ -228,10 +229,15 @@ impl Tree {
     }
 
     /// Drops the decoded pixels of images a GPU renderer now holds as textures,
-    /// keeping their size and format: the texture becomes the one copy.
+    /// keeping their size and format: the texture becomes the one copy. Those a canvas draws
+    /// stay: a flattened past the renderer could not make is painted from them on the CPU.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn release_image_pixels(&mut self, keys: &[String]) {
+        let canvas: HashSet<&str> = self.canvases.image_keys().collect();
         for key in keys {
+            if canvas.contains(key.as_str()) {
+                continue;
+            }
             let Some(image) = self
                 .images
                 .entries

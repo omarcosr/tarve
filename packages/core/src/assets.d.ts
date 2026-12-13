@@ -17,3 +17,5 @@ declare module "*.ogg" { const path: string; export default path; }
 declare module "*.flac" { const path: string; export default path; }
 declare module "*.m4a" { const path: string; export default path; }
 declare module "*.aac" { const path: string; export default path; }
+declare module "*.glb" { const path: string; export default path; }
+declare module "*.gltf" { const path: string; export default path; }

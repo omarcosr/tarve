@@ -18,6 +18,14 @@ test("components, intrinsics and URLs pull their features", () => {
   expect(nativeFeaturesFor(`import { Image } from "@tarve/core";\nconst cover = "https://example.com/c.jpg";`, "win32").features).toEqual(["net"]);
 });
 
+test("a 3D scene pulls scene3d, which only the full library carries", () => {
+  expect(nativeFeaturesFor(`import { Scene, Mesh } from "@tarve/core";`, "win32").features).toEqual(["scene3d"]);
+  expect(nativeFeaturesFor(`jsx("scene", { children: jsx("mesh", { geometry: { type: "box" } }) })`, "win32").features).toEqual(["scene3d"]);
+  // "light" and "group" are also a theme and a control role: they alone are no scene.
+  expect(nativeFeaturesFor(`jsx(View, { appearance: "light", control: { role: "group" } })`, "win32").features).toEqual([]);
+  expect(pickNativeVariant(["scene3d"], "win32")).toBeUndefined();
+});
+
 test("URLs the app only fetches or lists need no native net (#19)", () => {
   const source = `import { Button, Text } from "@tarve/core";\nconst mirrors = ["https://example.com/redis.zip"];\nawait fetch(mirrors[0]);`;
   expect(nativeFeaturesFor(source, "win32").features).toEqual([]);

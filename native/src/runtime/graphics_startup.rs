@@ -23,6 +23,8 @@ impl App {
             && std::env::var_os("TARVE_RENDERER").is_none()
             && std::env::var_os("WGPU_BACKEND").is_none()
             && std::env::var_os("TARVE_CPU_FIRST").is_none_or(|value| value != "0")
+            // A `<scene>` starts on Vello (`Graphics::new_for`), not on the CPU then D3D11.
+            && self.tree.scene_ids().next().is_none()
             && crate::d3d11::prewarm_pending();
         #[cfg(not(target_os = "windows"))]
         let cpu_first = {
@@ -40,8 +42,42 @@ impl App {
         if cpu_first {
             self.document.renderer = preference;
             self.gpu_upgrade = created.is_ok();
+            // The loop sleeps until then: `upgrade_graphics` runs as it wakes.
+            #[cfg(target_os = "windows")]
+            if self.gpu_upgrade {
+                let proxy = self.event_proxy.clone();
+                crate::d3d11::when_prewarmed(move || {
+                    let _ = proxy.send_event(Command::GpuReady);
+                });
+            }
         }
         created
+    }
+    /// Paints the frame and saves its picture. A device just made again paints once more when its
+    /// first frame brought back images only the lost device held (`sync_d3d11_images`).
+    pub(super) fn capture_frame(
+        &mut self,
+        background: vello::peniko::Color,
+        path: &str,
+        new_device: bool,
+    ) -> Result<(), CaptureError> {
+        let prepared = self.prepare().and_then(|prepared| {
+            if new_device && self.tree.dirty.paint {
+                self.prepare()
+            } else {
+                Ok(prepared)
+            }
+        });
+        match prepared {
+            Err(RenderError::RecoverDevice(message)) => Err(CaptureError::RecoverDevice(message)),
+            Err(RenderError::Fatal(message)) => Err(CaptureError::FatalGpu(message)),
+            Ok(_) => match &mut self.graphics {
+                GraphicsState::Ready(graphics) => {
+                    graphics.capture(&self.scene, self.glass.as_ref(), background, path)
+                }
+                _ => Err(CaptureError::Request("Window renderer is not ready".into())),
+            },
+        }
     }
     /// GPU frames are checked against Vello's buffer sizes a frame late (renderer.rs): true when
     /// the last one overflowed and must be drawn again. Polls again shortly while one is pending.
@@ -131,5 +167,40 @@ pub(crate) fn graphics_recoveries_after_stability(
         0
     } else {
         recovery_episodes
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CaptureOutcome {
+    Captured,
+    /// Answered with this error, handled as any capture error.
+    Failed(CaptureError),
+    /// The device was lost and could not be made again: answered with the loss, while the
+    /// recovery it started goes on by its own schedule.
+    Unrecovered(String),
+}
+
+/// A capture that finds its device lost has it made again (`recover`: true when a renderer is
+/// ready), moves what decodes onto the device to the new one (`reattach`: textures of the lost
+/// device must not be bound on the new one) and is taken once more on it (`capture`'s flag).
+pub(crate) fn capture_recovering<S>(
+    state: &mut S,
+    mut capture: impl FnMut(&mut S, bool) -> Result<(), CaptureError>,
+    recover: impl FnOnce(&mut S, &str) -> bool,
+    reattach: impl FnOnce(&mut S),
+) -> CaptureOutcome {
+    match capture(state, false) {
+        Ok(()) => CaptureOutcome::Captured,
+        Err(CaptureError::RecoverDevice(cause)) => {
+            if !recover(state, &cause) {
+                return CaptureOutcome::Unrecovered(cause);
+            }
+            reattach(state);
+            match capture(state, true) {
+                Ok(()) => CaptureOutcome::Captured,
+                Err(error) => CaptureOutcome::Failed(error),
+            }
+        }
+        Err(error) => CaptureOutcome::Failed(error),
     }
 }

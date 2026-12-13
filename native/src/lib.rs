@@ -29,6 +29,7 @@ mod touch;
 #[cfg(not(target_arch = "wasm32"))]
 mod bridge;
 mod byte_handles;
+mod canvas;
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod cpu_display;
@@ -87,6 +88,11 @@ mod renderer;
 mod rich;
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime;
+#[cfg(all(not(target_arch = "wasm32"), feature = "scene3d"))]
+mod scene3d;
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "scene3d")))]
+#[path = "scene3d_off.rs"]
+mod scene3d;
 mod shadow;
 #[cfg(target_os = "windows")]
 mod smtc;

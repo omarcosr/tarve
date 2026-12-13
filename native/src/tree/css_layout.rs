@@ -212,21 +212,32 @@ pub(super) fn shared_layout_style(styles: &mut LayoutStyles, entry: &Entry) -> s
     use std::hash::{Hash, Hasher};
     let node = &entry.node;
     let value = node.style.shared();
+    #[cfg(feature = "fxhash")]
     let mut hasher = rustc_hash::FxHasher::default();
+    #[cfg(not(feature = "fxhash"))]
+    let mut hasher = std::hash::DefaultHasher::new();
     node.kind.hash(&mut hasher);
     node.scroll_orientation.hash(&mut hasher);
     let key = (Arc::as_ptr(value) as usize, hasher.finish());
     if styles.len() > 4096 {
         styles.clear();
     }
-    let bucket = styles.entry(key).or_default();
-    if let Some((_, _, _, style)) = bucket.iter().find(|(held, kind, orientation, _)| {
-        Arc::ptr_eq(held, value) && *kind == node.kind && *orientation == node.scroll_orientation
+    if let Some((_, _, _, style)) = styles.get(&key).and_then(|bucket| {
+        bucket.iter().find(|(held, kind, orientation, _)| {
+            Arc::ptr_eq(held, value)
+                && *kind == node.kind
+                && *orientation == node.scroll_orientation
+        })
     }) {
         return style.clone();
     }
     let style = std::rc::Rc::new(layout_style(entry, false));
-    bucket.push((
+    // A style no other node holds is not held here either: holding it would make the next
+    // write to it (`NodeStyle::set_keys`, a size set every frame) copy it.
+    if Arc::strong_count(value) == 1 {
+        return style;
+    }
+    styles.entry(key).or_default().push((
         value.clone(),
         node.kind,
         node.scroll_orientation,
@@ -245,11 +256,16 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
         node.insets("borderWidth").map(|value| value.max(0.0))
     };
     let mut style = Style {
-        display: match node.string("display", "flex") {
-            "grid" => Display::Grid,
-            "block" => Display::Block,
-            "none" => Display::None,
-            _ => Display::Flex,
+        // A `<scene>`'s entities are placed by their 3D transforms, not by layout.
+        display: if node.kind.is_scene_entity() {
+            Display::None
+        } else {
+            match node.string("display", "flex") {
+                "grid" => Display::Grid,
+                "block" => Display::Block,
+                "none" => Display::None,
+                _ => Display::Flex,
+            }
         },
         flex_direction: match node.string(
             "direction",

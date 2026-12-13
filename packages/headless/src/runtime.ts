@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import type { CanvasEngine } from "@tarve/core";
 // `with { type: "file" }` is how Tarve apps reach files on every runtime: Bun resolves it to the
 // path, the Node.js bundle (`tarve run --runtime node`) copies the file next to itself and the
 // txiki.js build embeds it (packages/core/esbuild-file-imports.ts, txiki-build.ts).
@@ -8,6 +9,7 @@ import monoFont from "../fonts/JetBrainsMono.ttf" with { type: "file" };
 /** The part of the wasm-bindgen output this package uses (see native/src/web.rs). */
 export interface WebTreeHandle {
   command(command: string): void;
+  advanceClock(nowMs: number): void;
   resize(width: number, height: number, scale: number): void;
   frame(nowMs: number): boolean;
   pixelsPtr(): number;
@@ -33,6 +35,50 @@ interface WasmModule extends HeadlessZlib {
   initSync(options: { module: BufferSource }): { memory: WebAssembly.Memory };
   registerFont(bytes: Uint8Array, generics: string): void;
   WebTree: new (document: string) => WebTreeHandle;
+  canvasBitmapNew(width: number, height: number): number;
+  canvasBitmapDraw(bitmap: number, list: Uint8Array, images: string): string;
+  canvasBitmapRead(bitmap: number, x: number, y: number, width: number, height: number): Uint8Array;
+  canvasBitmapSnapshot(bitmap: number): number;
+  canvasBitmapTransfer(bitmap: number): number;
+  canvasImagePixels(image: number): Uint8Array;
+  canvasRelease(handle: number): boolean;
+  canvasStats(): Float64Array;
+  canvasEncode(rgba: Uint8Array, width: number, height: number, type: string, quality: number): Uint8Array<ArrayBuffer>;
+  canvasImageBitmap(request: Uint8Array, bytes: Uint8Array): Uint32Array;
+}
+
+/** Where @tarve/core looks for the engine OffscreenCanvases draw on (packages/core/src/canvas-engine.ts). */
+const CANVAS_ENGINE = Symbol.for("tarve.canvasEngine");
+type CanvasEngineSlot = { engine?: CanvasEngine; encoding?: CanvasEngine };
+
+/** @tarve/core's slot for this runtime's OffscreenCanvas engine (`engine`), and the one a command being written is for (`encoding`). */
+export function canvasEngineSlot(): CanvasEngineSlot {
+  return (globalThis as Record<symbol, CanvasEngineSlot | undefined>)[CANVAS_ENGINE] ??= {};
+}
+
+/** The C ABI's i32 range, which reads far outside any bitmap the same as the number asked for. */
+const i32 = (value: number) => Math.max(-0x80000000, Math.min(0x7fffffff, value));
+
+/** OffscreenCanvas bitmaps drawn by this runtime (native/src/tree/offscreen.rs): its trees read their images by handle. */
+function wasmCanvasEngine(module: WasmModule): CanvasEngine {
+  return {
+    create: (width, height) => module.canvasBitmapNew(width, height),
+    draw: (bitmap, list, images) => module.canvasBitmapDraw(bitmap, list, images),
+    read: (bitmap, x, y, width, height) => module.canvasBitmapRead(bitmap, i32(x), i32(y), width, height),
+    snapshot: (bitmap) => module.canvasBitmapSnapshot(bitmap),
+    transfer: (bitmap) => module.canvasBitmapTransfer(bitmap),
+    pixels: (image) => module.canvasImagePixels(image),
+    release: (handle) => { module.canvasRelease(handle); },
+    stats: () => {
+      const [bitmaps = 0, images = 0, bytes = 0] = module.canvasStats();
+      return { bitmaps, images, bytes };
+    },
+    encode: (rgba, width, height, type, quality) => module.canvasEncode(rgba, width, height, type, quality),
+    imageBitmap: (request, bytes) => {
+      const [handle = 0, width = 0, height = 0] = module.canvasImageBitmap(new TextEncoder().encode(request), bytes);
+      return { handle, width, height };
+    },
+  };
 }
 
 /** A font to register before rendering, e.g. a CJK or emoji font. */
@@ -56,6 +102,8 @@ export interface HeadlessRuntime {
    * WebAssembly SIMD, else `baseline`. Both render the same pixels.
    */
   build: "simd" | "baseline";
+  /** What OffscreenCanvases made once it loaded draw on: the same pixels as a headless `<canvas>`, by handle. */
+  canvasEngine: CanvasEngine;
 }
 
 const SANS = ["system-ui", "ui-sans-serif", "sans-serif", "serif", "ui-serif", "cursive", "fantasy", "emoji"];
@@ -96,7 +144,9 @@ export function loadHeadlessRuntime(options: HeadlessRuntimeOptions = {}): Promi
     module.registerFont(readFileSync(interFont), SANS.join(","));
     module.registerFont(readFileSync(monoFont), MONO.join(","));
     wasmModule = module;
-    loaded = { memory, WebTree: module.WebTree, zlib: { deflate: module.deflate, inflate: module.inflate }, build };
+    const canvasEngine = wasmCanvasEngine(module);
+    canvasEngineSlot().engine = canvasEngine;
+    loaded = { memory, WebTree: module.WebTree, zlib: { deflate: module.deflate, inflate: module.inflate }, build, canvasEngine };
     return loaded;
   })();
   return runtime.then((ready) => {
