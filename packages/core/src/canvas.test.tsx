@@ -16,6 +16,9 @@ import { tmpdir } from "node:os";
 import { libraryCanvasEngine, type BitmapPixels } from "./canvas-engine";
 import { canvasLibraryPath } from "./bridge/binding";
 
+// Unit-test jobs run before `build:native`; the bitmap, text measuring and renderer tests need the built library.
+const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+
 /** One op of a list as native/src/canvas.rs reads it. */
 type Op = Record<string, unknown> & { op: string };
 
@@ -422,7 +425,7 @@ const rgbaPixels = (data: ArrayLike<number>) => Array.from({ length: data.length
 /** The engine OffscreenCanvases draw on here: the native library, as no @tarve/headless runtime loaded. */
 const engine = () => libraryCanvasEngine(canvasLibraryPath());
 
-test("drawImage of an OffscreenCanvas takes its pixels as they are then: one image while it draws nothing more", () => {
+test.skipIf(!hasNative)("drawImage of an OffscreenCanvas takes its pixels as they are then: one image while it draws nothing more", () => {
   const sprite = new OffscreenCanvas(20, 10);
   const s = sprite.getContext("2d");
   expect(s.canvas).toBe(sprite);
@@ -449,7 +452,7 @@ test("drawImage of an OffscreenCanvas takes its pixels as they are then: one ima
   expect(rgbaPixels(s.getImageData(0, 0, 20, 12).data).every(pixel => pixel.every(channel => channel === 0))).toBe(true);
 });
 
-test("transferToImageBitmap hands an OffscreenCanvas's pixels to an ImageBitmap and empties the canvas; close lets them go", () => {
+test.skipIf(!hasNative)("transferToImageBitmap hands an OffscreenCanvas's pixels to an ImageBitmap and empties the canvas; close lets them go", () => {
   const sprite = new OffscreenCanvas(20, 10);
   const s = sprite.getContext("2d");
   s.fillStyle = "#00ff00";
@@ -484,7 +487,7 @@ test("transferToImageBitmap hands an OffscreenCanvas's pixels to an ImageBitmap 
   expect(diffTrees(compileTree(view()), compileTree(view()))).toEqual([]);
 });
 
-test("an OffscreenCanvas drawn on itself 10,000 times draws what it held before each call, holding one image at a time", () => {
+test.skipIf(!hasNative)("an OffscreenCanvas drawn on itself 10,000 times draws what it held before each call, holding one image at a time", () => {
   const colours = [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]];
   const feedback = new OffscreenCanvas(24, 1);
   const f = feedback.getContext("2d");
@@ -509,7 +512,7 @@ test("an OffscreenCanvas drawn on itself 10,000 times draws what it held before 
   expect(second).toBeLessThan(half * 3 + 50);
 });
 
-test("1,000 frames drawn onto a trail through transferToImageBitmap: each ImageBitmap holds its frame alone, and goes once closed", () => {
+test.skipIf(!hasNative)("1,000 frames drawn onto a trail through transferToImageBitmap: each ImageBitmap holds its frame alone, and goes once closed", () => {
   const colour = (frame: number) => [frame & 255, (frame * 7) & 255, 255 - (frame & 255), 255];
   const frames = new OffscreenCanvas(64, 1), trail = new OffscreenCanvas(64, 1), check = new OffscreenCanvas(64, 1);
   const f = frames.getContext("2d"), t = trail.getContext("2d"), c = check.getContext("2d");
@@ -539,7 +542,7 @@ test("1,000 frames drawn onto a trail through transferToImageBitmap: each ImageB
   expect(second).toBeLessThan(half * 3 + 50);
 });
 
-test("convertToBlob writes an OffscreenCanvas's pixels as they are when called: as PNG, exactly as getImageData reads them", async () => {
+test.skipIf(!hasNative)("convertToBlob writes an OffscreenCanvas's pixels as they are when called: as PNG, exactly as getImageData reads them", async () => {
   const canvas = new OffscreenCanvas(4, 3);
   const c = canvas.getContext("2d");
   c.fillStyle = "rgba(0, 128, 255, 0.5)"; c.fillRect(1, 1, 2, 1);
@@ -559,7 +562,7 @@ test("convertToBlob writes an OffscreenCanvas's pixels as they are when called: 
   await expect(canvas.convertToBlob()).rejects.toMatchObject({ name: "IndexSizeError" });
 });
 
-test("createImageBitmap takes an ImageData, an OffscreenCanvas, an ImageBitmap, a Blob and an image file, cropped, scaled and flipped as asked", async () => {
+test.skipIf(!hasNative)("createImageBitmap takes an ImageData, an OffscreenCanvas, an ImageBitmap, a Blob and an image file, cropped, scaled and flipped as asked", async () => {
   /** An ImageBitmap's pixels, drawn on a canvas of its size. */
   const pixelsOf = (bitmap: ImageBitmap) => {
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height), c = canvas.getContext("2d");
@@ -611,7 +614,7 @@ test("createImageBitmap takes an ImageData, an OffscreenCanvas, an ImageBitmap, 
   await expect(createImageBitmap(data, { imageOrientation: "none" as never })).rejects.toBeInstanceOf(TypeError);
 });
 
-test("createImageBitmap's rect of an image its EXIF turns is the rect drawImage shows of the turned image, and of an ImageBitmap of it", async () => {
+test.skipIf(!hasNative)("createImageBitmap's rect of an image its EXIF turns is the rect drawImage shows of the turned image, and of an ImageBitmap of it", async () => {
   /** RGBA rows of `width`×`height` an ImageBitmap shows, drawn at its own size. */
   const pixelsOf = (bitmap: ImageBitmap) => {
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height), c = canvas.getContext("2d");
@@ -647,7 +650,7 @@ async function pngOf(colour: string): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer());
 }
 
-test("a remote image an OffscreenCanvas draws loads as on a <canvas>: the calls from the one naming it wait for it, then draw in order", async () => {
+test.skipIf(!hasNative)("a remote image an OffscreenCanvas draws loads as on a <canvas>: the calls from the one naming it wait for it, then draw in order", async () => {
   const [R, G, B, _] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]];
   const url = "https://tarve.test/offscreen-blue.png", png = await pngOf("#0000ff");
   const fetched: string[] = [];
@@ -688,7 +691,7 @@ test("a remote image an OffscreenCanvas draws loads as on a <canvas>: the calls 
   }
 });
 
-test("a remote image that fails to load, or with no fetch to load it, is one not decoded: it draws nothing and says to draw createImageBitmap(blob)", async () => {
+test.skipIf(!hasNative)("a remote image that fails to load, or with no fetch to load it, is one not decoded: it draws nothing and says to draw createImageBitmap(blob)", async () => {
   const R = [255, 0, 0, 255], _ = [0, 0, 0, 0];
   const missing = "https://tarve.test/offscreen-missing.png", unfetched = "https://tarve.test/offscreen-unfetched.png";
   let fetches = 0;
@@ -756,7 +759,7 @@ test("text with an infinite or NaN maxWidth draws nothing, as in HTML", () => {
   expect(ops(ctx)).toEqual([]);
 });
 
-test("measureText reports native advance and ink, from the alignment point and baseline", () => {
+test.skipIf(!hasNative)("measureText reports native advance and ink, from the alignment point and baseline", () => {
   const ctx = new CanvasRenderingContext2D(100, 100);
   ctx.font = "10px sans-serif";
   const small = ctx.measureText("Hello");
@@ -816,7 +819,7 @@ test("texts carry the text state they shape with, spacing in the font as it draw
   expect(ops(ctx).map(op => op.op)).toEqual(["text", "textStyle", "text", "textStyle", "text", "text"]);
 });
 
-test("measureText measures with the text state, start and end following the direction", () => {
+test.skipIf(!hasNative)("measureText measures with the text state, start and end following the direction", () => {
   const ctx = new CanvasRenderingContext2D(100, 100);
   ctx.font = "20px sans-serif";
   const plain = ctx.measureText("Hi there");
@@ -830,7 +833,7 @@ test("measureText measures with the text state, start and end following the dire
   expect(ctx.measureText("Hi there").actualBoundingBoxLeft).toBeCloseTo(plain.actualBoundingBoxLeft, 3);
 });
 
-test("getContext settings make the context: an opaque one's lists say so and start opaque", () => {
+test.skipIf(!hasNative)("getContext settings make the context: an opaque one's lists say so and start opaque", () => {
   const ctx = new CanvasRenderingContext2D(10, 10);
   expect(ctx.getContextAttributes()).toEqual({ alpha: true, colorSpace: "srgb", colorType: "unorm8", desynchronized: false, willReadFrequently: false });
   expect(ctx.isContextLost()).toBe(false);
@@ -866,7 +869,7 @@ test("drawFocusIfNeeded draws nothing, a Tarve canvas having no fallback content
   }
 });
 
-test("scrollPathIntoView asks native to show the path's box in bitmap pixels, curves at their extremes", () => {
+test.skipIf(!hasNative)("scrollPathIntoView asks native to show the path's box in bitmap pixels, curves at their extremes", () => {
   const ctx = new CanvasRenderingContext2D(100, 100);
   ctx.scale(2, 2);
   ctx.moveTo(10, 10); ctx.quadraticCurveTo(20, 30, 30, 10);
@@ -1094,7 +1097,7 @@ describe("app.canvas(id)", () => {
     app.close();
   });
 
-  test("toDataURL and toBlob write the pixels getImageData reads, its calls drawn first; createImageBitmap takes them too", async () => {
+  test.skipIf(!hasNative)("toDataURL and toBlob write the pixels getImageData reads, its calls drawn first; createImageBitmap takes them too", async () => {
     const bridge = new FakeBridge();
     const app = createApp(() => <Window><canvas id="c" width={3} height={2} /><canvas id="z" width={0} height={2} /></Window>, { bridge });
     await app.ready;
@@ -1252,8 +1255,6 @@ test("createConicGradient sweeps its stops from a start angle around its centre,
 
 describe("a canvas shows its bitmap pixel for pixel on each renderer, as getImageData reads it", () => {
   const root = resolve(import.meta.dirname, "../../..");
-  // Unit-test jobs run before `build:native`; these need the built library.
-  const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
   // One native app per process: each renderer draws in a child of its own (hidden window).
   const entry = (core: string, renderer: string) => `import { join } from "node:path";
 import { createTestRenderer, readPngRgba, Window } from "${core}/index.ts";
@@ -1353,7 +1354,6 @@ process.exit(0);
 });
 describe("a fillRect edge inside a device pixel covers the pixel by its area, on each renderer", () => {
   const root = resolve(import.meta.dirname, "../../..");
-  const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
   const entry = (core: string, renderer: string) => `import { join } from "node:path";
 import { createTestRenderer, readPngRgba, Window } from "${core}/index.ts";
 import { jsx } from "${core}/jsx-runtime.ts";

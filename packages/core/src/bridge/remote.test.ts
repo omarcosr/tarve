@@ -1,5 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { canvasLibraryPath } from "./binding";
+import { nativePath } from "./runtime";
 import { remoteLibrary, type RemoteIo } from "./remote";
 import { libraryCanvasEngine, type CanvasEngine } from "../canvas-engine";
 import { OffscreenCanvas, createImageBitmap } from "../canvas";
@@ -179,7 +181,10 @@ function canvasHost(engine: CanvasEngine): { io: RemoteIo; served: number[] } {
   return { io, served };
 }
 
-test("with Bun on Android an OffscreenCanvas draws over the bridge, its handles the activity's", async () => {
+// Unit-test jobs run before `build:native`; the in-process side draws with the built library.
+const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+
+test.skipIf(!hasNative)("with Bun on Android an OffscreenCanvas draws over the bridge, its handles the activity's", async () => {
   const inProcess = libraryCanvasEngine(canvasLibraryPath());
   // Bound here, before the child's side plays Android.
   inProcess.stats();

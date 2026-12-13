@@ -261,7 +261,7 @@ jobs:
       # a panel host drives it, with a fake notification server that clicks.
       # Tests that need the native library the smokes above built (they skip without it).
       - name: Node runtime, hot-reload and pointerFunction tests
-        run: xvfb-run -a -s "-screen 0 1280x800x24" bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts
+        run: xvfb-run -a -s "-screen 0 1280x800x24" bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts
 
       - name: Tray and notification smoke
         env:
@@ -365,7 +365,7 @@ jobs:
 
       # Tests that need the native library the release gate built (they skip without it).
       - name: Node runtime, hot-reload and pointerFunction tests
-        run: bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts
+        run: bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts
 
       - name: Upload visual captures
         if: always()
