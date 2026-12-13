@@ -77,6 +77,8 @@ struct Pair {
     kept: Tree,
     fresh: Tree,
     scale: f64,
+    /// The kept tree's last frame, handed back to paint the next.
+    scene: Scene,
 }
 
 impl Pair {
@@ -85,6 +87,7 @@ impl Pair {
             kept: Tree::new(doc()),
             fresh: Tree::new(doc()),
             scale: 1.875,
+            scene: Scene::new(),
         };
         pair.frame("first frame");
         pair
@@ -105,17 +108,28 @@ impl Pair {
         let mut seen = false;
         self.kept.compute(320.0, 260.0).unwrap();
         self.fresh.compute(320.0, 260.0).unwrap();
-        let (kept, _) =
-            crate::glass::paint_scene(&mut self.kept, self.scale, (600, 488), &mut seen);
+        crate::glass::paint_scene(
+            &mut self.kept,
+            self.scale,
+            (600, 488),
+            &mut seen,
+            &mut self.scene,
+        );
         self.fresh.scene_cache = Default::default();
-        let (fresh, _) =
-            crate::glass::paint_scene(&mut self.fresh, self.scale, (600, 488), &mut seen);
-        let (kept_text, fresh_text) = (encoded(&kept), encoded(&fresh));
+        let mut fresh = Scene::new();
+        crate::glass::paint_scene(
+            &mut self.fresh,
+            self.scale,
+            (600, 488),
+            &mut seen,
+            &mut fresh,
+        );
+        let (kept_text, fresh_text) = (encoded(&self.scene), encoded(&fresh));
         for (line, (a, b)) in kept_text.lines().zip(fresh_text.lines()).enumerate() {
             assert_eq!(a, b, "{what}: line {line} of the encoding differs");
         }
         assert_eq!(kept_text, fresh_text, "{what}");
-        kept
+        self.scene.clone()
     }
 
     /// What the kept frame reused of the last one: subtrees in place and moved.
@@ -739,10 +753,11 @@ fn the_scene_cache_holds_no_image_pixels() {
     let mut tree = Tree::new(stage(vec![picture]));
     let mut seen = false;
     let mut painted = false;
+    let mut scene = Scene::new();
     // Local images decode on worker threads: a few frames until the picture is drawn.
     for _ in 0..100 {
         tree.compute(320.0, 260.0).unwrap();
-        let (scene, _) = crate::glass::paint_scene(&mut tree, 1.0, (320, 260), &mut seen);
+        crate::glass::paint_scene(&mut tree, 1.0, (320, 260), &mut seen, &mut scene);
         painted = scene
             .encoding()
             .resources
@@ -759,12 +774,43 @@ fn the_scene_cache_holds_no_image_pixels() {
     assert_eq!(tree.scene_cache.image_bytes(), 0);
 }
 
+/// A scene other than the one the last frame was painted into is not read from: the frame is
+/// painted afresh.
+#[test]
+fn a_scene_not_handed_back_is_painted_afresh() {
+    let mut pair = Pair::new(scene_doc);
+    let mut seen = false;
+    let mut other = Scene::new();
+    crate::glass::paint_scene(
+        &mut pair.kept,
+        pair.scale,
+        (600, 488),
+        &mut seen,
+        &mut other,
+    );
+    pair.fresh.scene_cache = Default::default();
+    let mut fresh = Scene::new();
+    crate::glass::paint_scene(
+        &mut pair.fresh,
+        pair.scale,
+        (600, 488),
+        &mut seen,
+        &mut fresh,
+    );
+    assert_eq!(encoded(&other), encoded(&fresh));
+    assert_eq!(pair.reused(), (0, 0));
+}
+
 /// A frame painted by another renderer (the window left Vello) lets the Vello record go.
 #[test]
 fn another_renderer_lets_the_scene_cache_go() {
     let mut tree = Tree::new(scene_doc());
     tree.compute(320.0, 260.0).unwrap();
-    crate::glass::paint_scene(&mut tree, 1.5, (480, 390), &mut false);
+    let mut scene = Scene::new();
+    // The second frame keeps the first one's scene to paint the third into.
+    for _ in 0..2 {
+        crate::glass::paint_scene(&mut tree, 1.5, (480, 390), &mut false, &mut scene);
+    }
     assert!(tree.scene_cache.encoded_bytes() > 0);
     let mut images = Default::default();
     let mut recorder = crate::cpu_display::CpuRecorder::new(&mut images);

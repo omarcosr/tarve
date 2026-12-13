@@ -79,6 +79,20 @@ struct Shared {
 pub(crate) struct Worker {
     shared: Arc<Shared>,
     started: bool,
+    /// Where the cost estimate of the last Markdown source it timed (`tree::rich_async`) stopped:
+    /// a source that grows from it goes on from there.
+    pub(crate) markdown_scan: Option<MarkdownScan>,
+}
+
+/// A node's Markdown source scanned up to the end of its last complete line (`scanned`), with
+/// the fenced bytes before it and the fence open there (its marker and length).
+pub(crate) struct MarkdownScan {
+    pub(crate) id: String,
+    /// The length of the source scanned.
+    pub(crate) len: usize,
+    pub(crate) scanned: usize,
+    pub(crate) fences: usize,
+    pub(crate) open: Option<(u8, usize)>,
 }
 
 impl Worker {

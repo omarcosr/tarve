@@ -49,7 +49,14 @@ const app = createApp(() => (
       <View id="badge" style={{ position: "absolute", left: 40, top: 40, width: 60, height: 40, background: "rgba(0, 0, 0, 0.5)" }} />
     </View>
   </Window>
-), { debug: true, onError: event => errors.push(event.error.message) });
+), { debug: true, onError: event => {
+  // This script's own failures arrive here too (uncaught): the open window would keep it running.
+  if (event.source === "process") {
+    console.error(`[tarve smoke:video-layers] ${label} FAIL:`, event.error);
+    process.exit(1);
+  }
+  errors.push(event.error.message);
+} });
 await app.ready;
 
 async function until(what: string, predicate: () => boolean | Promise<boolean>, timeout = 8000) {

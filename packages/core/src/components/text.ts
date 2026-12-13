@@ -13,16 +13,18 @@ export interface TextProps extends Omit<BaseProps, "style" | "children"> {
 export function Text({ size, weight, color, style, ...props }: TextProps): VNode {
   // Signal values pass through untouched: the reconciler binds them.
   const canonicalStyle = canonicalizeIntrinsicStyle(style as IntrinsicStyle | undefined);
-  return jsx("text", {
-    ...props,
-    // Unset font and colour inherit from the parent, like CSS; the theme gives the root values.
-    style: {
-      ...(size !== undefined ? { fontSize: size } : {}),
-      ...(weight !== undefined ? { fontWeight: weight } : {}),
-      ...(color !== undefined ? { foreground: color } : {}),
-      ...canonicalStyle,
-    },
-  });
+  // Unset font and colour inherit from the parent, like CSS; the theme gives the root values.
+  let textStyle: object = canonicalStyle;
+  if (size !== undefined || weight !== undefined || color !== undefined) {
+    const font: Record<string, unknown> = {};
+    if (size !== undefined) font.fontSize = size;
+    if (weight !== undefined) font.fontWeight = weight;
+    if (color !== undefined) font.foreground = color;
+    textStyle = { ...font, ...canonicalStyle };
+  }
+  // The rest of the props is this element's own object.
+  (props as Record<string, unknown>).style = textStyle;
+  return jsx("text", props);
 }
 // Its output is its props (see markPure).
 markPure(Text);

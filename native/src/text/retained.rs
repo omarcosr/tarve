@@ -90,6 +90,29 @@ impl TextEngine {
         }
     }
 
+    /// The content `key` was prepared with, when it is kept under `id` (its signature's).
+    pub(super) fn kept_content(&self, key: NodeKey, id: u64) -> Option<&str> {
+        if let Some(shaped) = self.markdown_shaped.get(&key)
+            && shaped.id == id
+        {
+            return Some(&shaped.content);
+        }
+        self.chunked
+            .get(&key)
+            .filter(|text| text.id == id)
+            .map(|text| text.content.as_str())
+    }
+
+    /// Whether `key` was last prepared with this content (`hash` its `hash_text`) and style.
+    pub(super) fn prepared_with(&self, key: NodeKey, content: &str, hash: u64, style: u64) -> bool {
+        self.signatures.get(&key).is_some_and(|&(id, previous)| {
+            previous == style
+                && self
+                    .kept_content(key, id)
+                    .map_or(id == hash, |kept| kept == content)
+        })
+    }
+
     /// Drops the `shaped_by` entries of `signature` that point at `key`.
     fn unshare(&mut self, key: NodeKey, (content, style): (u64, u64)) {
         for button in [false, true] {
@@ -160,7 +183,9 @@ impl TextEngine {
             return false;
         };
         // The recent-shapes cache would keep it alive: dropped there too unless shared.
-        if let Some(&(content, style)) = self.signatures.get(&id) {
+        if Arc::strong_count(&layout) == 2
+            && let Some(&(content, style)) = self.signatures.get(&id)
+        {
             for button in [false, true] {
                 let key = (content, style, button);
                 if self.recent.peek(&key).is_some_and(|recent| {

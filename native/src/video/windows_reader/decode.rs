@@ -154,11 +154,12 @@ pub(super) fn reader_thread(
                     }
                 }
                 if let Some(time) = seek {
+                    let time = seek_target(time, info.duration);
                     let mut position = PROPVARIANT::default();
                     unsafe {
                         let value = &mut *position.Anonymous.Anonymous;
                         value.vt = VT_I8;
-                        value.Anonymous.hVal = (time.max(0.0) * 10_000_000.0) as i64;
+                        value.Anonymous.hVal = (time * 10_000_000.0) as i64;
                         // With no stream selected (a silent video off screen) the reader
                         // refuses to seek (E_INVALIDARG): it seeks when the picture is back.
                         if video_off && (audio_off || info.audio.is_none()) {
@@ -327,6 +328,15 @@ pub(super) fn request_seek(shared: &Shared, time: f64) {
     state.requests.push_back(Request::Seek(time));
     drop(state);
     shared.changed.notify_all();
+}
+
+/// Where a seek lands in the file: a seek asked before the player knew the duration
+/// (a reload at an ended video's time, past the end by the sound still playing out)
+/// stops at the end, as the source refuses a position past it (MF_E_INVALID_POSITION).
+fn seek_target(time: f64, duration: Option<f64>) -> f64 {
+    duration
+        .map_or(time, |duration| time.min(duration))
+        .max(0.0)
 }
 
 /// The reader opened again on the same download (after a cut read), decoding the
@@ -524,5 +534,18 @@ pub(super) fn describe(reader: &IMFSourceReader) -> Result<Info, String> {
             duration,
             audio,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seek_target;
+
+    #[test]
+    fn a_seek_past_the_end_lands_at_the_end() {
+        assert_eq!(seek_target(3.0041, Some(3.0)), 3.0);
+        assert_eq!(seek_target(1.5, Some(3.0)), 1.5);
+        assert_eq!(seek_target(-0.2, Some(3.0)), 0.0);
+        assert_eq!(seek_target(7.0, None), 7.0);
     }
 }

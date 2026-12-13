@@ -42,7 +42,7 @@ pub(super) fn animation_tracks(
         return;
     };
     if let Some(previous) = previous.filter(|_| before == Some(animation)) {
-        for (property, track) in &previous.motions {
+        for (property, track) in previous.motions().into_iter().flatten() {
             if track.repeat.is_some() {
                 motions.insert(property.clone(), track.clone());
             }

@@ -35,17 +35,29 @@ export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTa
   onKeyDown?: (key: string) => void;
 }
 
+const NO_DEFAULTS: Style = Object.freeze({});
+const ROW_DEFAULTS: Style = Object.freeze({ direction: "row", align: "center" });
+const COLUMN_DEFAULTS: Style = Object.freeze({ direction: "column" });
+
 /** Internal helper shared by the primitive container components. */
-export function container(kind: string, props: ViewProps, defaults: Style = {}): VNode {
+export function container(kind: string, props: ViewProps, defaults: Style = NO_DEFAULTS): VNode {
   const { gap, padding, flex, align, justify, style, ...rest } = props;
-  // Assignments, not Object.entries/filter/fromEntries: this runs for every row and column.
-  const merged: Reactive<Style> = { ...defaults };
-  if (gap !== undefined) merged.gap = gap;
-  if (padding !== undefined) merged.padding = padding;
-  if (flex !== undefined) merged.flex = flex;
-  if (align !== undefined) merged.align = align;
-  if (justify !== undefined) merged.justify = justify;
-  return jsx(kind, { ...rest, style: style ? { ...merged, ...style } : merged });
+  let merged: Reactive<Style>;
+  if (gap === undefined && padding === undefined && flex === undefined && align === undefined && justify === undefined) {
+    merged = style ? { ...defaults, ...style } : { ...defaults };
+  } else {
+    // Assignments, not Object.entries/filter/fromEntries: this runs for every row and column.
+    merged = { ...defaults };
+    if (gap !== undefined) merged.gap = gap;
+    if (padding !== undefined) merged.padding = padding;
+    if (flex !== undefined) merged.flex = flex;
+    if (align !== undefined) merged.align = align;
+    if (justify !== undefined) merged.justify = justify;
+    if (style) merged = { ...merged, ...style };
+  }
+  // The rest of the props is this element's own object.
+  (rest as Record<string, unknown>).style = merged;
+  return jsx(kind, rest);
 }
 
 export function View(props: ViewProps): VNode {
@@ -53,11 +65,11 @@ export function View(props: ViewProps): VNode {
 }
 
 export function Row(props: ViewProps): VNode {
-  return container("row", props, { direction: "row", align: "center" });
+  return container("row", props, ROW_DEFAULTS);
 }
 
 export function Column(props: ViewProps): VNode {
-  return container("column", props, { direction: "column" });
+  return container("column", props, COLUMN_DEFAULTS);
 }
 
 // Their output is their props: unchanged list items made of them are reused as compiled.

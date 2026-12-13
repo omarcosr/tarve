@@ -2,6 +2,22 @@
 //! frame (deferred layout, retired and offscreen text, accessibility held for the frame).
 use super::*;
 
+/// Whether an update waits for later (at most every `accessibility_interval`): none is added
+/// without a client, which asks for the whole tree when it comes.
+pub(super) fn deferred_accessibility(pending: bool, client: bool) -> bool {
+    pending || client
+}
+
+/// When the update waiting since `last_sync` is due: never while no client reads the tree.
+pub(super) fn accessibility_due(
+    pending: bool,
+    client: bool,
+    last_sync: Instant,
+    interval: Duration,
+) -> Option<Instant> {
+    (pending && client).then(|| last_sync + interval)
+}
+
 impl App {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
     pub(super) fn initialize_accessibility(
@@ -30,13 +46,27 @@ impl App {
         self.accessibility_interval = (started.elapsed() * 50).max(ACCESSIBILITY_INTERVAL);
     }
 
+    /// An assistive technology client reads this window's tree: updates are worth building.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
-    pub(super) fn sync_accessibility_now(&mut self) {
-        if !self
-            .accessibility
+    pub(super) fn accessibility_client(&self) -> bool {
+        self.accessibility
             .as_ref()
             .is_some_and(AccessibilityBridge::is_active)
-        {
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+    pub(super) fn accessibility_client(&self) -> bool {
+        false
+    }
+
+    pub(super) fn defer_accessibility(&mut self) {
+        self.accessibility_pending =
+            deferred_accessibility(self.accessibility_pending, self.accessibility_client());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    pub(super) fn sync_accessibility_now(&mut self) {
+        if !self.accessibility_client() {
             return;
         }
         let Some(window) = self.window.as_ref() else {

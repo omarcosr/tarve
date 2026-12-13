@@ -45,18 +45,27 @@ const events: string[] = [];
 const errors: string[] = [];
 let size = [0, 0];
 let lastTime = 0;
+/** [wall clock ms, currentTime] of each timeupdate. */
+const clock: [number, number][] = [];
 const app = await createTestRenderer(() => (
   <Window width={400} height={560} style={{ background: "#ffffff" }}>
     <video id="quad" src={quad} style={{ width: 320, height: 240 }} onError={message => errors.push(message)} />
     <video id="clip" src={clip} muted style={{ width: 320, height: 240 }}
       onLoadedMetadata={info => { events.push("loadedmetadata"); size = [info.videoWidth, info.videoHeight]; }}
       onPlay={() => events.push("play")}
-      onTimeUpdate={info => { events.push("timeupdate"); lastTime = info.currentTime; }}
+      onTimeUpdate={info => { events.push("timeupdate"); lastTime = info.currentTime; clock.push([performance.now(), info.currentTime]); }}
       onSeeked={() => events.push("seeked")}
       onEnded={() => events.push("ended")}
       onError={message => errors.push(message)} />
   </Window>
-), { headless: true, renderer, onError: event => errors.push(event.error.message) });
+), { headless: true, renderer, onError: event => {
+  // This script's own failures arrive here too (uncaught): the open window would keep it running.
+  if (event.source === "process") {
+    console.error(`[tarve smoke:video] ${renderer} FAIL:`, event.error);
+    process.exit(1);
+  }
+  errors.push(event.error.message);
+} });
 
 async function until(label: string, predicate: () => boolean, timeout = 8000) {
   const end = Date.now() + timeout;
@@ -144,14 +153,19 @@ assert.ok(early.colors > 12, `the seeked picture is drawn (${early.colors} colou
 assert.ok(differ(early.pixels, atEnd.pixels) > 50, "seeking while paused replaces the last picture");
 assert.ok(differ(early.pixels, late.pixels) > 50, "different times show different pictures");
 assert.ok(differ(early.pixels, again.pixels) < early.pixels.length / 50, `the same time shows the same picture (${differ(early.pixels, again.pixels)} pixels differ)`);
-// playbackRate 2: the 2 s clip plays in about a second.
+// playbackRate 2: currentTime moves twice as fast as the wall clock. Measured between
+// timeupdates once it moves, as an audio device can take half a second to start; the
+// median interval, as one late timeupdate (or the start's ramp) skews a single span.
 const endedBefore = events.filter(e => e === "ended").length;
 app.app.media("clip").setPlaybackRate(2);
 app.app.media("clip").seek(0);
 app.app.media("clip").play();
-const fastStart = Date.now();
+const clockFrom = clock.length;
 await until("ended at rate 2", () => events.filter(e => e === "ended").length > endedBefore);
-const fast = (Date.now() - fastStart) / 1000;
-assert.ok(fast > 0.6 && fast < 1.6, `rate 2 plays the 2 s clip in about 1 s (${fast.toFixed(2)}s)`);
+const moving = clock.slice(clockFrom).filter(([, time]) => time > 0.15 && time < 1.9);
+const speeds = moving.slice(1).map(([wall, time], i) => (time - moving[i]![1]) / ((wall - moving[i]![0]) / 1000)).sort((a, b) => a - b);
+assert.ok(speeds.length >= 2, `rate 2: timeupdates while playing (${clock.slice(clockFrom).map(([, time]) => time.toFixed(2))})`);
+const speed = speeds[speeds.length >> 1]!;
+assert.ok(speed > 1.6 && speed < 2.5, `rate 2 plays at twice the speed (median ${speed.toFixed(2)}× of ${speeds.map(s => s.toFixed(2))})`);
 app.app.close();
-console.log(`[tarve smoke:video] ${renderer} PASS (${events.filter(e => e === "timeupdate").length} timeupdates, ${first.colors} colours; playing 320×240@30: ${cpuPercent.toFixed(1)}% of one core, frame p50 ${stats.native.phases?.frame.p50.toFixed(2)} ms, paint p50 ${stats.native.phases?.paint.p50.toFixed(2)} ms)`);
+console.log(`[tarve smoke:video] ${renderer} PASS (${events.filter(e => e === "timeupdate").length} timeupdates, ${first.colors} colours, rate 2 at ${speed.toFixed(2)}×; playing 320×240@30: ${cpuPercent.toFixed(1)}% of one core, frame p50 ${stats.native.phases?.frame.p50.toFixed(2)} ms, paint p50 ${stats.native.phases?.paint.p50.toFixed(2)} ms)`);

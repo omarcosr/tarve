@@ -28,31 +28,81 @@ app.menuBar([
 ], { native: true });
 await sleep(300);
 
-const ps = (body: string) => new Response(Bun.spawn(["powershell.exe", "-NoProfile", "-Command", `Add-Type @"
-using System; using System.Text; using System.Runtime.InteropServices;
-public static class M {
+// The real keyboard reaches whatever window is in front, so keys go only to the smoke's own
+// window: Front brings it forward without a keystroke and every press first checks it is
+// still the foreground window. A failed check releases the keys this run holds down, so no
+// modifier stays stuck, and fails the run.
+const KEYS = `public static class K {
+ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h); [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+ [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId(); [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string c, string t);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll")] static extern void keybd_event(byte k, byte s, int f, int e);
+ static IntPtr target; static readonly List<byte> held = new List<byte>();
+ static string Describe(IntPtr h) { var s = new StringBuilder(256); GetWindowText(h, s, 256); uint pid; GetWindowThreadProcessId(h, out pid); return "'" + s + "' of pid " + pid; }
+ public static IntPtr Find(uint pid, string title) {
+  IntPtr h = IntPtr.Zero;
+  while ((h = FindWindowEx(IntPtr.Zero, h, null, title)) != IntPtr.Zero) { uint owner; GetWindowThreadProcessId(h, out owner); if (owner == pid) return h; }
+  return IntPtr.Zero;
+ }
+ public static void Front(IntPtr h, string name) {
+  if (h == IntPtr.Zero) throw new Exception("the smoke has no '" + name + "' window to send keys to");
+  target = h;
+  for (int i = 0; i < 20 && GetForegroundWindow() != h; i++) {
+   uint pid; uint self = GetCurrentThreadId(); uint front = GetWindowThreadProcessId(GetForegroundWindow(), out pid); uint owner = GetWindowThreadProcessId(h, out pid);
+   AttachThreadInput(self, front, true); AttachThreadInput(self, owner, true);
+   BringWindowToTop(h); SetForegroundWindow(h);
+   AttachThreadInput(self, owner, false); AttachThreadInput(self, front, false);
+   Thread.Sleep(100);
+  }
+  if (GetForegroundWindow() != h) throw new Exception("'" + name + "' did not come to the foreground (" + Describe(GetForegroundWindow()) + " is there); no keys were sent");
+ }
+ public static void Down(byte k) {
+  if (GetForegroundWindow() != target) {
+   foreach (var key in held) keybd_event(key, 0, 2, 0);
+   held.Clear();
+   throw new Exception("the smoke window lost the foreground to " + Describe(GetForegroundWindow()) + "; the remaining keys were not sent");
+  }
+  keybd_event(k, 0, 0, 0); held.Add(k);
+ }
+ public static void Up(byte k) { keybd_event(k, 0, 2, 0); held.Remove(k); }
+ public static void Key(byte k) { Down(k); Thread.Sleep(40); Up(k); Thread.Sleep(150); }
+}`;
+const powershell = async (classes: string, body: string) => {
+  const child = Bun.spawn(["powershell.exe", "-NoProfile", "-Command", `$ErrorActionPreference='Stop'
+Add-Type @"
+using System; using System.Collections.Generic; using System.Text; using System.Threading; using System.Runtime.InteropServices;
+${classes}
+${KEYS}
+"@
+${body}`], { stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (code !== 0) throw new Error(`PowerShell exited with ${code}: ${err.trim() || out.trim()}`);
+  return out.trim();
+};
+
+const ps = (body: string) => powershell(`public static class M {
  [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h); [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr m);
  [DllImport("user32.dll")] public static extern IntPtr GetSubMenu(IntPtr m, int i); [DllImport("user32.dll")] public static extern uint GetMenuState(IntPtr m, uint i, uint f);
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetMenuString(IntPtr m, uint i, StringBuilder s, int n, uint f);
- [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, int f, int e);
  public static string Text(IntPtr m, uint i) { var s = new StringBuilder(256); GetMenuString(m, i, s, 256, 0x400); return s.ToString(); }
- public static void Key(byte k) { keybd_event(k, 0, 0, 0); System.Threading.Thread.Sleep(40); keybd_event(k, 0, 2, 0); System.Threading.Thread.Sleep(120); }
-}
-"@
-$h=(Get-Process -Id ${process.pid}).MainWindowHandle; $m=[M]::GetMenu($h)
-${body}`], { stdout: "pipe" }).stdout).text().then(text => text.trim());
+}`, `$h=(Get-Process -Id ${process.pid}).MainWindowHandle
+if ($h -eq [IntPtr]::Zero) { throw 'the smoke process has no main window' }
+$m=[M]::GetMenu($h)
+${body}`);
 
 const shape = await ps(`$f=[M]::GetSubMenu($m,0); $v=[M]::GetSubMenu($m,1)
 "$([M]::GetMenuItemCount($m))|$([M]::Text($m,0))|$([M]::Text($f,2))|$([M]::GetMenuState($v,0,0x400) -band 8)|$([M]::GetMenuState($v,1,0x400) -band 1)"`);
 assert.equal(shape, "2|&File|&Save\tCtrl+S|8|1", `the Win32 menu holds the items (${shape})`);
 
-const focus = `[M]::keybd_event(0x12,0,0,0); [M]::SetForegroundWindow($h) | Out-Null; [M]::keybd_event(0x12,0,2,0); Start-Sleep -Milliseconds 300; [M]::Key(0x1B); Start-Sleep -Milliseconds 200`;
-await ps(`${focus}; [M]::Key(0x12); Start-Sleep -Milliseconds 200; [M]::Key(0x46); Start-Sleep -Milliseconds 200; [M]::Key(0x4E)`);
+const focus = `[K]::Front($h, 'Menu bar smoke'); Start-Sleep -Milliseconds 300`;
+await ps(`${focus}; [K]::Key(0x12); Start-Sleep -Milliseconds 200; [K]::Key(0x46); Start-Sleep -Milliseconds 200; [K]::Key(0x4E)`);
 for (let i = 0; i < 40 && !selected.length; i++) await sleep(50);
 assert.deepEqual(selected, ["new"], "Alt, F, N picks File > New");
 assert.deepEqual(events, ["new"], "onEvent sees the menu event");
 
-await ps(`${focus}; [M]::keybd_event(0x11,0,0,0); Start-Sleep -Milliseconds 40; [M]::Key(0x53); [M]::keybd_event(0x11,0,2,0)`);
+await ps(`${focus}; [K]::Down(0x11); Start-Sleep -Milliseconds 40; [K]::Key(0x53); [K]::Up(0x11)`);
 for (let i = 0; i < 40 && selected.length < 2; i++) await sleep(50);
 assert.deepEqual(selected, ["new", "save"], "Ctrl+S runs Save through its accelerator");
 
@@ -106,33 +156,26 @@ await click("tarve-menubar-item-1-0");
 assert.deepEqual(drawnSelected, ["zoom"], "a click on an item runs it");
 assert.ok(!(await nodes()).includes("tarve-menubar-item-1-0"), "choosing closes the menu");
 
-const drawnPs = (body: string) => new Response(Bun.spawn(["powershell.exe", "-NoProfile", "-Command", `Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class K { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, int f, int e);
- public static void Key(byte k) { keybd_event(k, 0, 0, 0); System.Threading.Thread.Sleep(40); keybd_event(k, 0, 2, 0); System.Threading.Thread.Sleep(150); } }
-"@
-$h=(Get-Process -Id ${process.pid} | % { $_ }).MainWindowHandle
-$w=[IntPtr]::Zero; Add-Type '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);' -Name F -Namespace Z; $w=[Z.F]::FindWindow($null,'Drawn menu smoke')
-[K]::keybd_event(0x12,0,0,0); [K]::SetForegroundWindow($w) | Out-Null; [K]::keybd_event(0x12,0,2,0); Start-Sleep -Milliseconds 300
-${body}`], { stdout: "pipe" }).stdout).text();
-await drawnPs("[K]::keybd_event(0x12,0,0,0); Start-Sleep -Milliseconds 40; [K]::Key(0x46); [K]::keybd_event(0x12,0,2,0); Start-Sleep -Milliseconds 300");
+const drawnPs = (body: string) => powershell("", `[K]::Front([K]::Find(${process.pid}, 'Drawn menu smoke'), 'Drawn menu smoke'); Start-Sleep -Milliseconds 300
+${body}`);
+await drawnPs("[K]::Down(0x12); Start-Sleep -Milliseconds 40; [K]::Key(0x46); [K]::Up(0x12); Start-Sleep -Milliseconds 300");
 await drawnPs("[K]::Key(0x0D)");
 for (let i = 0; i < 40 && drawnSelected.length < 2; i++) await sleep(50);
 assert.deepEqual(drawnSelected, ["zoom", "open"], "Alt+F opens File with its first item focused; Enter runs it");
 await drawnPs("[K]::Key(0x79); [K]::Key(0x27); [K]::Key(0x28); Start-Sleep -Milliseconds 300; [K]::Key(0x0D)");
 for (let i = 0; i < 40 && drawnSelected.length < 3; i++) await sleep(50);
 assert.deepEqual(drawnSelected, ["zoom", "open", "zoom"], "F10, Right and Down reach View > Zoom");
-await drawnPs("[K]::keybd_event(0x12,0,0,0); Start-Sleep -Milliseconds 40; [K]::Key(0x46); [K]::keybd_event(0x12,0,2,0); Start-Sleep -Milliseconds 300; [K]::Key(0x27); Start-Sleep -Milliseconds 300");
+await drawnPs("[K]::Down(0x12); Start-Sleep -Milliseconds 40; [K]::Key(0x46); [K]::Up(0x12); Start-Sleep -Milliseconds 300; [K]::Key(0x27); Start-Sleep -Milliseconds 300");
 assert.equal((await drawn.inspect()).focused, "tarve-menubar-item-1-0", "Right in an open menu moves to the next menu");
 await drawnPs("[K]::Key(0x1B)");
 await sleep(300);
 assert.ok(!(await nodes()).includes("tarve-menubar-item-1-0"), "Escape closes the menu");
-await drawnPs("[K]::keybd_event(0x11,0,0,0); Start-Sleep -Milliseconds 40; [K]::Key(0x43); [K]::keybd_event(0x11,0,2,0)");
+await drawnPs("[K]::Down(0x11); Start-Sleep -Milliseconds 40; [K]::Key(0x43); [K]::Up(0x11)");
 await sleep(300);
 assert.equal(copied, 1, "Ctrl+C runs the Copy accelerator outside a text field");
 drawn.focus("field");
 await sleep(200);
-await drawnPs("[K]::keybd_event(0x11,0,0,0); Start-Sleep -Milliseconds 40; [K]::Key(0x43); [K]::keybd_event(0x11,0,2,0)");
+await drawnPs("[K]::Down(0x11); Start-Sleep -Milliseconds 40; [K]::Key(0x43); [K]::Up(0x11)");
 await sleep(300);
 assert.equal(copied, 1, "Ctrl+C in a text field copies instead of running the accelerator");
 drawn.close();

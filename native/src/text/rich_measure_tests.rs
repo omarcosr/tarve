@@ -873,6 +873,387 @@ fn chunked_code_paints_the_visible_glyphs_and_numbers_of_one_layout() {
     }
 }
 
+#[test]
+fn an_ellipsized_text_paints_each_width_as_a_text_first_drawn_there() {
+    let styles = [
+        serde_json::json!({"whiteSpace":"nowrap","textOverflow":"ellipsis","overflow":"hidden",
+            "textAlign":"center","fontSize":14}),
+        serde_json::json!({"lineClamp":2,"textAlign":"right","fontSize":14}),
+    ];
+    for style in styles {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id":"label", "kind":"text", "style": style,
+            "text":"An ellipsized label that is much longer than the box it sits in"
+        }))
+        .unwrap();
+        let mut engine = TextEngine::new();
+        engine.prepare(&node);
+        engine.measure(node.key, None);
+        for width in [150.0, 150.5, 151.0, 90.0, 400.0, 150.25, 151.0] {
+            let mut fresh = TextEngine::new();
+            fresh.prepare(&node);
+            fresh.measure(node.key, None);
+            assert_eq!(
+                painted_glyphs(&mut engine, &node, width),
+                painted_glyphs(&mut fresh, &node, width),
+                "{style} at {width}"
+            );
+        }
+    }
+}
+
+/// The glyphs `draw` paints for `node` at `width`.
+fn painted_glyphs(engine: &mut TextEngine, node: &Node, width: f32) -> Vec<(u32, i64, i64)> {
+    let mut target = GlyphTarget::default();
+    engine.draw(
+        &mut target,
+        node,
+        TextDrawArea {
+            origin: (3.0, 5.0),
+            width,
+            visible_y: (0.0, 200.0),
+            scroll_x: 0.0,
+        },
+        Color::from_rgb8(0, 0, 0),
+        1.0,
+    );
+    target.glyphs
+}
+
+/// An ellipsized text whose lines are still unwrapped is cut from them as it is; one broken at
+/// another width (by its accessibility lines) is broken unwrapped again first.
+#[test]
+fn an_ellipsized_text_paints_the_same_whatever_width_its_lines_were_broken_at() {
+    let styles = [
+        serde_json::json!({"whiteSpace":"nowrap","textOverflow":"ellipsis","overflow":"hidden",
+            "textAlign":"center","fontSize":14}),
+        serde_json::json!({"lineClamp":2,"fontSize":14}),
+    ];
+    for style in styles {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id":"label", "kind":"text", "style": style,
+            "text":"An ellipsized label that is much longer than the box it sits in"
+        }))
+        .unwrap();
+        let value = node.display_text();
+        for width in [150.0, 90.0, 400.0, 151.0] {
+            let mut unwrapped = TextEngine::new();
+            unwrapped.prepare(&node);
+            unwrapped.measure(node.key, None);
+            let mut broken = TextEngine::new();
+            broken.prepare(&node);
+            broken.measure(node.key, None);
+            broken.accessibility_lines(node.key, &value, Some(60.0));
+            assert_eq!(
+                painted_glyphs(&mut unwrapped, &node, width),
+                painted_glyphs(&mut broken, &node, width),
+                "{style} at {width}"
+            );
+        }
+    }
+}
+
+/// Accessibility lines of a text already broken at their width and alignment (as last drawn)
+/// are those of the text broken for them.
+#[test]
+fn accessibility_lines_of_a_text_broken_for_them_are_those_broken_again() {
+    for align in ["start", "center", "right"] {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id":"text", "kind":"text", "style":{"fontSize":14,"textAlign":align},
+            "text":"A paragraph long enough to wrap over a few lines of its box"
+        }))
+        .unwrap();
+        let value = node.display_text();
+        let lines = |engine: &mut TextEngine, width: Option<f32>| {
+            format!("{:?}", engine.accessibility_lines(node.key, &value, width))
+        };
+        let broken_again = |width: Option<f32>| {
+            let mut engine = TextEngine::new();
+            engine.prepare(&node);
+            lines(&mut engine, Some(1.0));
+            lines(&mut engine, width)
+        };
+        let mut engine = TextEngine::new();
+        engine.prepare(&node);
+        for width in [120.0, 200.0, 120.0, 77.5] {
+            painted_glyphs(&mut engine, &node, width);
+            for width in [Some(width), Some(width), None, None] {
+                assert_eq!(
+                    lines(&mut engine, width),
+                    broken_again(width),
+                    "{align} at {width:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Texts prepared in one batch (shaped ahead on several threads, this one taking a share, and
+/// each interned style hashed once) measure and paint as texts prepared one by one.
+#[test]
+fn texts_prepared_in_a_batch_measure_and_paint_as_texts_prepared_one_by_one() {
+    let styles = [
+        serde_json::json!({"fontSize":13}),
+        serde_json::json!({"fontSize":15,"fontWeight":700}),
+        serde_json::json!({"fontSize":13,"letterSpacing":1.5,"textAlign":"center"}),
+    ];
+    let nodes: Vec<Node> = (0..320_u32)
+        .map(|i| {
+            let mut node: Node = serde_json::from_value(serde_json::json!({
+                "id": format!("t{i}"), "kind": if i % 7 == 0 { "button" } else { "text" },
+                "text": format!("Item {} of the list", i % 290),
+                "style": styles[i as usize % styles.len()]
+            }))
+            .unwrap();
+            node.key = NodeKey(i + 1);
+            node
+        })
+        .collect();
+    let mut batched = TextEngine::new();
+    batched.prepare_dirty(nodes.iter());
+    let mut single = TextEngine::new();
+    for node in &nodes {
+        single.prepare(node);
+    }
+    for node in &nodes {
+        for width in [Some(0.0), None, Some(70.0)] {
+            assert_eq!(
+                batched.measure(node.key, width),
+                single.measure(node.key, width),
+                "{} at {width:?}",
+                node.id
+            );
+        }
+        assert_eq!(
+            painted_glyphs(&mut batched, node, 70.0),
+            painted_glyphs(&mut single, node, 70.0),
+            "{}",
+            node.id
+        );
+    }
+}
+
+/// A batch that fails part way (the bridge catches the panic) keeps no style hashes: a style
+/// later at the address of one it hashed is hashed for what it holds.
+#[test]
+fn a_text_prepared_after_a_failed_batch_shapes_with_its_own_style() {
+    let mut node: Node = serde_json::from_value(serde_json::json!({
+        "id":"a", "kind":"text", "text":"Restyled", "style":{}
+    }))
+    .unwrap();
+    node.key = NodeKey(1);
+    let mut other: Node = serde_json::from_value(serde_json::json!({
+        "id":"b", "kind":"text", "text":"Other", "style":{}
+    }))
+    .unwrap();
+    other.key = NodeKey(2);
+    let mut engine = TextEngine::new();
+    let reached = std::cell::Cell::new(0);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Its first pass over the nodes looks for a batch worth shaping ahead; the second
+        // prepares them, failing after the first.
+        engine.prepare_dirty([&node, &other].into_iter().inspect(|text| {
+            if text.key == other.key {
+                reached.set(reached.get() + 1);
+                assert!(reached.get() < 2, "the batch fails");
+            }
+        }));
+    }));
+    assert!(failed.is_err());
+    // The style alone holds its allocation again, so restyling it keeps its address.
+    engine.forget_style_hashes();
+    node.style.set_keys([(
+        std::borrow::Cow::Borrowed("fontSize"),
+        serde_json::json!(30),
+    )]);
+    engine.prepare(&node);
+    let mut fresh = TextEngine::new();
+    fresh.prepare(&node);
+    assert_eq!(
+        engine.measure(node.key, None),
+        fresh.measure(node.key, None)
+    );
+}
+
+/// A tab is as wide as `tabSize` spaces of its own text's font and size, whichever text's
+/// tabs were shaped before it.
+#[test]
+fn a_tab_is_as_wide_after_tabs_of_other_fonts_as_in_a_fresh_engine() {
+    let texts = [
+        (14, None),
+        (14, Some("monospace")),
+        (20, Some("monospace")),
+        (20, None),
+        (14, None),
+        (14, Some("serif")),
+    ];
+    let mut engine = TextEngine::new();
+    for (index, (size, family)) in texts.into_iter().enumerate() {
+        let mut style = serde_json::json!({ "fontSize": size });
+        if let Some(family) = family {
+            style["fontFamily"] = family.into();
+        }
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id":"tabs", "kind":"text", "text": format!("a\tb\tc {index}"), "style": style
+        }))
+        .unwrap();
+        engine.prepare(&node);
+        let mut fresh = TextEngine::new();
+        fresh.prepare(&node);
+        assert_eq!(
+            engine.measure(node.key, None),
+            fresh.measure(node.key, None),
+            "{size}px {family:?}"
+        );
+    }
+}
+
+#[test]
+fn a_long_text_shapes_again_only_when_its_content_or_style_changes() {
+    let long = |word: &str| -> String { (0..3_000).map(|i| format!("{word} {i}\n")).collect() };
+    let (first, second) = (long("alpha"), long("bravo"));
+    let markdown = |source: &str, size: u32| -> Node {
+        let (text, rich) = crate::rich::markdown(source);
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "id":"doc", "kind":"markdown", "style":{"fontSize": size}, "text": text
+        }))
+        .unwrap();
+        node.rich = Some(Arc::new(rich));
+        node
+    };
+    let code = |source: &str, size: u32| -> Node {
+        serde_json::from_value(serde_json::json!({
+            "id":"doc", "kind":"code", "style":{"fontSize": size}, "text": source
+        }))
+        .unwrap()
+    };
+    for is_markdown in [true, false] {
+        let mut engine = TextEngine::new();
+        let mut shapes = engine.shapes;
+        let mut prepare = |source: &str, size: u32, reshaped: bool| {
+            let node = if is_markdown {
+                markdown(source, size)
+            } else {
+                code(source, size)
+            };
+            engine.prepare(&node);
+            assert_eq!(
+                engine.shapes > shapes,
+                reshaped,
+                "{} of {} bytes at {size}",
+                node.kind,
+                source.len()
+            );
+            shapes = engine.shapes;
+        };
+        prepare(&first, 14, true);
+        prepare(&first, 14, false);
+        prepare(&second, 14, true);
+        prepare(&second, 14, false);
+        prepare(&first, 14, true);
+        prepare(&first, 15, true);
+        prepare(&first, 15, false);
+        prepare("short", 15, true);
+        prepare("short", 15, false);
+        prepare(&first, 15, true);
+        prepare(&first, 15, false);
+    }
+}
+
+/// The coverage of each device pixel (row, column) `draw` inks for `node`, 300 wide at
+/// (11, 17), with `visible_y` in view.
+fn inked_pixels(
+    engine: &mut TextEngine,
+    node: &Node,
+    visible_y: (f64, f64),
+) -> std::collections::BTreeMap<(i64, i64), u8> {
+    let mut recorder = crate::shadow::ShadowRecorder::default();
+    engine.draw(
+        &mut recorder,
+        node,
+        TextDrawArea {
+            origin: (11.0, 17.0),
+            width: 300.0,
+            visible_y,
+            scroll_x: 0.0,
+        },
+        Color::BLACK,
+        1.0,
+    );
+    let Some(base) = recorder.base() else {
+        return std::collections::BTreeMap::new();
+    };
+    let (image, offset) = crate::shadow::rasterize(
+        &mut swash::scale::ScaleContext::new(),
+        &recorder,
+        base,
+        0.0,
+        crate::shadow::Ink::Solid(Color::BLACK),
+    )
+    .unwrap();
+    let (left, top) = ((base.0 + offset.0) as i64, (base.1 + offset.1) as i64);
+    let width = image.width as usize;
+    image
+        .data
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, rgba)| rgba[3] > 0)
+        .map(|(index, rgba)| {
+            let (column, row) = ((index % width) as i64, (index / width) as i64);
+            ((top + row, left + column), rgba[3])
+        })
+        .collect()
+}
+
+/// Marks stacked on a line, or a negative line height, ink rows beyond the line's box: a line
+/// out of view still paints into it.
+#[test]
+fn a_text_paints_the_pixels_in_view_whatever_part_of_it_is_in_view() {
+    let accents = format!("z a{} b{}", "\u{301}".repeat(30), "\u{316}".repeat(30));
+    let text = (0..20)
+        .map(|i| {
+            if i % 4 == 3 {
+                accents.clone()
+            } else {
+                format!("line {i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for line_height in [1.4, -1.0] {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id":"text", "kind":"text", "text": text,
+            "style":{"fontSize":14,"lineHeight":line_height}
+        }))
+        .unwrap();
+        let mut engine = TextEngine::new();
+        engine.prepare(&node);
+        engine.measure(node.key, Some(300.0));
+        let whole = inked_pixels(&mut engine, &node, (f64::NEG_INFINITY, f64::INFINITY));
+        let first = whole.keys().next().unwrap().0;
+        let last = whole.keys().next_back().unwrap().0;
+        for top in (first - 17 - 12..=last - 17).step_by(4) {
+            let rows = top + 17..top + 17 + 12;
+            let in_view = |pixels: &std::collections::BTreeMap<(i64, i64), u8>| {
+                pixels
+                    .iter()
+                    .filter(|((row, _), _)| rows.contains(row))
+                    .map(|(pixel, coverage)| (*pixel, *coverage))
+                    .collect::<Vec<_>>()
+            };
+            let visible = (top as f64, top as f64 + 12.0);
+            assert_eq!(
+                in_view(&inked_pixels(&mut engine, &node, visible)),
+                in_view(&whole),
+                "lineHeight {line_height}, {visible:?} in view"
+            );
+        }
+    }
+}
+
 /// The family and glyph of each glyph of `text`, shaped with the Han fallback of `locale`
 /// (none: the system's own).
 #[cfg(windows)]

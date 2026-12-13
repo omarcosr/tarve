@@ -65,6 +65,12 @@ impl Videos {
     ) {
     }
     #[cfg(target_os = "windows")]
+    pub(crate) fn lose_renderer(&mut self) {}
+    #[cfg(target_os = "windows")]
+    pub(crate) fn take_device_loss(&mut self) -> Option<String> {
+        None
+    }
+    #[cfg(target_os = "windows")]
     pub(crate) fn view(&self, _id: &str) -> Option<crate::d3d11::VideoView> {
         None
     }

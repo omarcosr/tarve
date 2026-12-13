@@ -1,5 +1,6 @@
-import type { NativeCommand, NativeNode, TreeMutation, WindowOptions } from "../protocol";
-import { diffTreeMutations, type CompiledTree } from "../reconciler";
+import type { NativeCommand, NativeNode, WindowOptions } from "../protocol";
+import type { CompiledTree } from "../reconciler";
+import { diffTree, treeMutations, type TextSink, type TreeDiff } from "../reconciler/diff";
 import { NodeSetsCommand } from "./node-sets";
 
 /** The committed tree plus the individual node values changed by native input. */
@@ -41,8 +42,16 @@ export function nativeShadow(tree: CompiledTree, previous?: ShadowTree): ShadowT
 
 /** The smallest native command that turns `previous` into `next`; undefined when nothing changed. */
 export function reconciliationCommand(previous: ShadowTree, next: CompiledTree): NativeCommand | undefined {
-  const mutations = diffTreeMutations(previous, next, carried, undefined, previous.edits);
-  return mutations === null ? { type: "update", root: next.document.root } : commandOf(mutations);
+  const diff = diffTree(previous, next, carried, undefined, previous.edits);
+  return diff === null ? { type: "update", root: next.document.root } : commandOf(diff);
+}
+
+/** The `setNodes` of the texts a diff sets in place, made at the first one. */
+class TextSets implements TextSink {
+  command: NodeSetsCommand | undefined;
+  text(id: string, text: string): void {
+    (this.command ??= new NodeSetsCommand()).add(id, undefined, text);
+  }
 }
 
 /**
@@ -51,22 +60,19 @@ export function reconciliationCommand(previous: ShadowTree, next: CompiledTree):
  * native sets each text in place. Sent before `command`.
  */
 export function reconciliationCommands(previous: ShadowTree, next: CompiledTree): { command: NativeCommand | undefined; texts: NodeSetsCommand | undefined } {
-  const collected = { ids: [] as string[], texts: [] as string[] };
-  const mutations = diffTreeMutations(previous, next, carried, collected, previous.edits);
-  if (mutations === null) return { command: { type: "update", root: next.document.root }, texts: undefined };
-  let texts: NodeSetsCommand | undefined;
-  for (let index = 0; index < collected.ids.length; index++) (texts ??= new NodeSetsCommand()).add(collected.ids[index]!, undefined, collected.texts[index]);
-  return { command: commandOf(mutations), texts };
+  const texts = new TextSets();
+  const diff = diffTree(previous, next, carried, texts, previous.edits);
+  if (diff === null) return { command: { type: "update", root: next.document.root }, texts: undefined };
+  return { command: commandOf(diff), texts: texts.command };
 }
 
 const carried = (old: NativeNode, node: NativeNode): boolean => carriedFrom.get(old) === node;
 
-function commandOf(mutations: TreeMutation[]): NativeCommand | undefined {
-  if (mutations.length === 0) return undefined;
-  if (mutations.every(mutation => mutation.type === "patch")) {
-    return { type: "patch", nodes: mutations.map(mutation => mutation.node) };
+function commandOf(diff: TreeDiff): NativeCommand | undefined {
+  if (diff.creates.length === 0 && diff.children.length === 0 && diff.removes.length === 0) {
+    return diff.patches.length === 0 ? undefined : { type: "patch", nodes: diff.patches };
   }
-  return { type: "mutate", mutations };
+  return { type: "mutate", mutations: treeMutations(diff) };
 }
 
 /** The window options a render changed that native takes as commands (it set them at creation). */

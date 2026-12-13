@@ -99,10 +99,7 @@ export const SCENARIOS: Scenario[] = [
   bun("minimized-frameless", "scripts/smoke-minimized.tsx", ["window"], { args: ["--frameless"], script: "smoke:minimized" }),
   // Reads the real window rect after Win32 moves: a background (off-screen) window has none.
   bun("window-state", "scripts/smoke-window-state.tsx", ["window"], { platforms: WIN, env: ON_SCREEN, script: "smoke:window-state" }),
-  bun("menu-bar", "scripts/smoke-menu-bar.tsx", ["window", "os-input"], {
-    platforms: WIN, foreground: true, script: "smoke:menu-bar",
-    knownFailure: "drawn menu: Alt+F then Enter does not run File > Open (smoke-menu-bar.tsx:121); fails the same on f2ba19d",
-  }),
+  bun("menu-bar", "scripts/smoke-menu-bar.tsx", ["window", "os-input"], { platforms: WIN, foreground: true, script: "smoke:menu-bar" }),
   bun("app-icon", "scripts/smoke-app-icon.tsx", ["window"], { platforms: WIN, script: "smoke:app-icon" }),
   bun("file-drop", "scripts/smoke-file-drop.tsx", ["window", "input", "os-input"], { platforms: WIN, foreground: true, script: "smoke:file-drop" }),
   // Checks the primary window is brought to the front, which a background window never is.
@@ -127,8 +124,9 @@ export const SCENARIOS: Scenario[] = [
   bun("video-short-audio", "scripts/smoke-video-short-audio.tsx", ["video", "audio", "ffmpeg"]),
   bun("video-url", "scripts/smoke-video-url.tsx", ["video", "ffmpeg", "network"]),
   bun("media", "scripts/smoke-media.tsx", ["video", "audio"], { script: "smoke:media" }),
-  bun("surface", "scripts/smoke-surface.tsx", ["video", "surface"], { platforms: WIN, script: "smoke:surface" }),
-  bun("surface-mpv", "scripts/smoke-surface-mpv.tsx", ["video", "surface", "slow"], { platforms: ["win32", "linux"], script: "smoke:surface-mpv" }),
+  // Their screenshots (video-layers/screen.ps1) press Alt to bring the window to the front.
+  bun("surface", "scripts/smoke-surface.tsx", ["video", "surface"], { platforms: WIN, foreground: true, script: "smoke:surface" }),
+  bun("surface-mpv", "scripts/smoke-surface-mpv.tsx", ["video", "surface", "slow"], { platforms: ["win32", "linux"], foreground: true, script: "smoke:surface-mpv" }),
   // Devtools and MCP
   bun("devtools", "scripts/smoke-devtools.ts", ["devtools", "slow"], { script: "smoke:devtools" }),
   bun("inspector", "scripts/smoke-inspector.ts", ["devtools"]),

@@ -8,6 +8,52 @@ struct PrewarmedDevice(Result<(ID3D11Device, ID3D11DeviceContext), String>);
 unsafe impl Send for PrewarmedDevice {}
 static PREWARM: std::sync::Mutex<Option<std::thread::JoinHandle<PrewarmedDevice>>> =
     std::sync::Mutex::new(None);
+type Wake = Box<dyn FnOnce() + Send>;
+/// Whether the prewarm thread is done with the device, and what waits to hear it is.
+struct Readiness(std::sync::Mutex<(bool, Vec<Wake>)>);
+static READY: Readiness = Readiness::new();
+impl Readiness {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new((false, Vec::new())))
+    }
+    fn reset(&self) {
+        if let Ok(mut ready) = self.0.lock() {
+            ready.0 = false;
+        }
+    }
+    fn pending(&self) -> bool {
+        self.0.lock().is_ok_and(|ready| !ready.0)
+    }
+    fn finish(&self) {
+        let waiting = match self.0.lock() {
+            Ok(mut ready) => {
+                ready.0 = true;
+                std::mem::take(&mut ready.1)
+            }
+            Err(_) => Vec::new(),
+        };
+        for wake in waiting {
+            wake();
+        }
+    }
+    fn when_ready(&self, wake: Wake) {
+        let wake = match self.0.lock() {
+            Ok(mut ready) if !ready.0 => {
+                ready.1.push(wake);
+                return;
+            }
+            _ => wake,
+        };
+        wake();
+    }
+}
+/// Finishes its readiness when dropped: once the device is made, or when making it panicked.
+struct Done(&'static Readiness);
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
 /// Starts `D3D11CreateDevice` on a background thread. Loading the driver takes
 /// most of the GPU startup (~140 ms), and it does not need the window, so it
 /// overlaps window creation and the first layout.
@@ -16,17 +62,26 @@ pub(crate) fn prewarm_device() {
     if slot.is_some() {
         return;
     }
+    READY.reset();
     *slot = std::thread::Builder::new()
         .name("tarve-d3d11-prewarm".into())
-        .spawn(|| PrewarmedDevice(super::create_device_now()))
+        .spawn(|| {
+            let _done = Done(&READY);
+            PrewarmedDevice(super::create_device_now())
+        })
         .ok();
 }
 /// The prewarm thread is still creating the device: a window opened now would wait for it.
 pub(crate) fn prewarm_pending() -> bool {
-    PREWARM
+    let running = PREWARM
         .lock()
         .ok()
-        .is_some_and(|slot| slot.as_ref().is_some_and(|handle| !handle.is_finished()))
+        .is_some_and(|slot| slot.as_ref().is_some_and(|handle| !handle.is_finished()));
+    running && READY.pending()
+}
+/// Calls `wake` once the prewarm thread is done with the device (now, if it is already).
+pub(crate) fn when_prewarmed(wake: impl FnOnce() + Send + 'static) {
+    READY.when_ready(Box::new(wake));
 }
 pub(super) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     let prewarmed = PREWARM.lock().ok().and_then(|mut slot| slot.take());
@@ -93,5 +148,57 @@ impl Drop for super::D3d11Graphics {
                 self.context.Flush();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Done, Readiness, Wake};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn counting(woken: &Arc<AtomicUsize>) -> Wake {
+        let woken = Arc::clone(woken);
+        Box::new(move || {
+            woken.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    #[test]
+    fn a_wake_registered_before_the_device_is_ready_runs_once_when_it_is() {
+        static READY: Readiness = Readiness::new();
+        let woken = Arc::new(AtomicUsize::new(0));
+        READY.when_ready(counting(&woken));
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        READY.finish();
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        // A later prewarm finishing does not wake it again.
+        READY.reset();
+        READY.finish();
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_wake_registered_once_the_device_is_ready_runs_at_once() {
+        static READY: Readiness = Readiness::new();
+        READY.finish();
+        let woken = Arc::new(AtomicUsize::new(0));
+        READY.when_ready(counting(&woken));
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_prewarm_that_panics_still_wakes() {
+        static READY: Readiness = Readiness::new();
+        let woken = Arc::new(AtomicUsize::new(0));
+        READY.when_ready(counting(&woken));
+        let made = std::thread::spawn(|| {
+            let _done = Done(&READY);
+            panic!("device creation failed");
+        })
+        .join();
+        assert!(made.is_err());
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        assert!(!READY.pending());
     }
 }

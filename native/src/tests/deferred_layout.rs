@@ -410,6 +410,455 @@ fn rounding_only_what_a_layout_changed_ends_where_rounding_everything_does() {
     check(&trees, "after the undeferred rows");
 }
 
+/// `list` with a size report at the root, a reporting button in a row and a variable virtual
+/// list whose rows hold texts: a tree whose every layout used to be a whole one.
+fn reporting_list(label: &dyn Fn(usize) -> String, first_row: f64) -> Node {
+    let mut doc = list(label);
+    let mut status = node("status", "text", json!({"fontSize":14}), vec![]);
+    status.text = "Status".into();
+    status.report_size = true;
+    doc.children.insert(0, status);
+    let main = &mut doc.children[1];
+    main.children[0].children[0].children[3].children[1].report_size = true;
+    let keys = ["a", "b", "c", "d", "e"];
+    let rows = keys
+        .iter()
+        .map(|key| {
+            let height = if *key == "a" { first_row } else { 40.0 };
+            let mut text = node(&format!("vt-{key}"), "text", json!({"fontSize":14}), vec![]);
+            text.text = format!("Item {key}");
+            node(
+                &format!("v-{key}"),
+                "row",
+                json!({"height":height,"shrink":0}),
+                vec![text],
+            )
+        })
+        .collect();
+    let mut virtual_list = node(
+        "virtual",
+        "scroll",
+        json!({"height":100,"shrink":0}),
+        vec![node("virtual-content", "column", json!({}), rows)],
+    );
+    virtual_list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":60})).unwrap());
+    virtual_list.extra_mut().virtual_list = Some(
+        serde_json::from_value(json!({
+            "estimatedItemHeight":40,
+            "itemCount":5,
+            "windowStart":0,
+            "windowEnd":5,
+            "renderedKeys":keys.map(|key| format!("s:{key}"))
+        }))
+        .unwrap(),
+    );
+    doc.children.push(virtual_list);
+    doc
+}
+
+/// Lays out `tree` as it goes and `whole` as a whole, paints `tree` on its last frame and
+/// `whole` afresh: boxes and their bounds, scroll offsets and extents, layout events and the
+/// frames must be the same. Whether `tree` laid out as a whole too (it paints everything then).
+fn assert_as_whole(
+    tree: &mut Tree,
+    whole: &mut Tree,
+    scene: &mut vello::Scene,
+    what: &str,
+) -> bool {
+    let mut seen = false;
+    whole.dirty.full = true;
+    whole.dirty.layout = true;
+    tree.compute(400.0, 300.0).unwrap();
+    whole.compute(400.0, 300.0).unwrap();
+    let laid_out_whole = tree.dirty.full_paint;
+    assert_eq!(placed(tree), placed(whole), "{what}");
+    let scrolls = |tree: &Tree| {
+        let mut scrolls: Vec<String> = tree
+            .entries
+            .iter()
+            .map(|(id, entry)| {
+                format!(
+                    "{id} {} {} {} {}",
+                    entry.scroll, entry.scroll_max, entry.scroll_x, entry.scroll_max_x
+                )
+            })
+            .collect();
+        scrolls.sort();
+        scrolls
+    };
+    assert_eq!(scrolls(tree), scrolls(whole), "{what}");
+    assert_eq!(
+        tree.take_layout_events(),
+        whole.take_layout_events(),
+        "{what}"
+    );
+    crate::glass::paint_scene(tree, 1.0, (400, 300), &mut seen, scene);
+    whole.scene_cache = Default::default();
+    let mut fresh = vello::Scene::new();
+    crate::glass::paint_scene(whole, 1.0, (400, 300), &mut seen, &mut fresh);
+    assert_eq!(
+        super::retained_scene::encoded(scene),
+        super::retained_scene::encoded(&fresh),
+        "{what}"
+    );
+    laid_out_whole
+}
+
+fn texts_of(pairs: &[(&str, &str)]) -> Vec<Node> {
+    pairs
+        .iter()
+        .map(|(id, label)| {
+            let mut t = node(id, "text", json!({"fontSize":14}), vec![]);
+            t.text = label.to_string();
+            t
+        })
+        .collect()
+}
+
+#[test]
+fn a_tree_reporting_sizes_lays_out_changes_within_boundaries_as_a_whole_layout_would() {
+    let first = |i: usize| format!("Record {i}");
+    let mut tree = Tree::new(reporting_list(&first, 40.0));
+    let mut whole = Tree::new(reporting_list(&first, 40.0));
+    let mut scene = vello::Scene::new();
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "first layout");
+    // Row texts and a reporting button resized inside its row: each row lays out alone.
+    let changes = || {
+        let mut nodes = texts(&|i| format!("Record {i}: changed"));
+        let mut button = node("b3", "button", json!({"height":28,"shrink":0}), vec![]);
+        button.text = "Open everything".into();
+        button.report_size = true;
+        nodes.push(button);
+        nodes
+    };
+    tree.patch(changes()).unwrap();
+    whole.patch(changes()).unwrap();
+    let rows_whole = assert_as_whole(&mut tree, &mut whole, &mut scene, "rows");
+    assert!(!rows_whole, "laid out within the rows");
+    // A virtual row's text: within the row.
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(texts_of(&[("vt-c", "Item c, longer")])).unwrap();
+    }
+    let row_whole = assert_as_whole(&mut tree, &mut whole, &mut scene, "virtual row text");
+    assert!(!row_whole, "laid out within the virtual row");
+    // A row above the anchor grows: the list lays out alone, keeps its anchor and measures
+    // the row.
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(vec![node(
+            "v-a",
+            "row",
+            json!({"height":60,"shrink":0}),
+            vec![],
+        )])
+        .unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "virtual row height");
+    assert_eq!(tree.entries["virtual"].scroll, 80.0, "the anchor kept");
+    // A node starting to report its size, nothing else changed: reported at once.
+    let reporting = |report: bool, label: &str| {
+        let mut text = node("t5", "text", json!({"flex":1,"fontSize":14}), vec![]);
+        text.text = label.into();
+        text.report_size = report;
+        vec![text]
+    };
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(reporting(true, "Record 5: changed")).unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "new report");
+    // A report gone with a change: forgotten, so it is sent again when it comes back.
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(reporting(false, "Record 5: again")).unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "report gone");
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(reporting(true, "Record 5: again")).unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "report back");
+}
+
+/// Every box with its bounds, exactly.
+fn placed(tree: &Tree) -> Vec<String> {
+    let mut boxes: Vec<String> = tree
+        .entries
+        .iter()
+        .map(|(id, entry)| format!("{id} {:?} {:?}", entry.rect, entry.bounds))
+        .collect();
+    boxes.sort();
+    boxes
+}
+
+#[test]
+fn rows_laid_out_side_by_side_are_placed_together_as_each_alone_would_be() {
+    let first = |i: usize| format!("Record {i}");
+    let second = |i: usize| {
+        if i.is_multiple_of(7) {
+            "a much longer label that no longer fits on the single line of its row".repeat(2)
+        } else {
+            format!("Record {i}: changed")
+        }
+    };
+    let mut trees = [false, true].map(|alone| {
+        let mut tree = Tree::new(list(&first));
+        tree.placement_batches_off = alone;
+        tree.compute(400.0, 300.0).unwrap();
+        tree.scene(1.0);
+        tree
+    });
+    // Within the rows, every row at once.
+    for tree in &mut trees {
+        tree.patch(texts(&second)).unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    assert_eq!(placed(&trees[0]), placed(&trees[1]), "within the rows");
+    // The rows below the window after the frame, all at once.
+    for tree in &mut trees {
+        tree.patch(texts(&first)).unwrap();
+        tree.defer_offscreen = true;
+        tree.compute(400.0, 300.0).unwrap();
+        tree.defer_offscreen = false;
+        assert!(tree.deferred_boundaries.len() > 1);
+        assert!(tree.finish_deferred_layout().unwrap());
+    }
+    assert_eq!(placed(&trees[0]), placed(&trees[1]), "after the frame");
+}
+
+#[test]
+fn a_change_overflowing_its_boundary_in_a_tree_reporting_sizes_lays_out_as_a_whole() {
+    let first = |i: usize| format!("Record {i}");
+    let mut tree = Tree::new(reporting_list(&first, 40.0));
+    let mut whole = Tree::new(reporting_list(&first, 40.0));
+    let mut scene = vello::Scene::new();
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "first layout");
+    // The last row's text wraps far past its row: what the list scrolls grows.
+    let long = "a much longer label that wraps far past the bottom of its row ".repeat(8);
+    for tree in [&mut tree, &mut whole] {
+        let mut text = node("t59", "text", json!({"flex":1,"fontSize":14}), vec![]);
+        text.text = long.clone();
+        tree.patch(vec![text]).unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "overflowing row");
+}
+
+/// The text of row `i` of `list`.
+fn row_text(i: usize, label: &str) -> Node {
+    let mut text = node(
+        &format!("t{i}"),
+        "text",
+        json!({"flex":1,"fontSize":14}),
+        vec![],
+    );
+    text.text = label.into();
+    text
+}
+
+/// A box below the window, its blur (`filter.blur`) reaching into it from 100 on.
+fn blurred(blur: f64) -> Node {
+    node(
+        "x",
+        "view",
+        json!({"width":50,"height":20,"background":"#336699","filter":{"blur":blur}}),
+        vec![],
+    )
+}
+
+/// `reporting_list` with a column below the window holding `blurred`.
+fn reporting_above_blur(blur: f64) -> Node {
+    let mut doc = reporting_list(&|i| format!("Record {i}"), 40.0);
+    doc.children.push(node(
+        "below",
+        "column",
+        json!({"position":"absolute","top":458,"left":0,"width":100,"height":40}),
+        vec![blurred(blur)],
+    ));
+    doc
+}
+
+#[test]
+fn a_blur_changed_outside_the_boundaries_of_a_tree_reporting_sizes_shows_as_a_whole_layout() {
+    let mut tree = Tree::new(reporting_above_blur(0.0));
+    let mut whole = Tree::new(reporting_above_blur(0.0));
+    let mut scene = vello::Scene::new();
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "first layout");
+    // With a row's text: the blur reaches into the window, and `below` paints.
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(vec![row_text(3, "Record 3: changed"), blurred(100.0)])
+            .unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "blur with a row's text");
+    // Alone it lays nothing out; the next row's text places it as a whole layout does.
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(vec![blurred(50.0)]).unwrap();
+        tree.compute(400.0, 300.0).unwrap();
+    }
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(vec![row_text(4, "Record 4: changed")]).unwrap();
+    }
+    assert_as_whole(
+        &mut tree,
+        &mut whole,
+        &mut scene,
+        "blur before a row's text",
+    );
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(vec![row_text(5, "Record 5: changed")]).unwrap();
+    }
+    let before = tree.whole_layouts;
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "a row's text");
+    assert_eq!(tree.whole_layouts, before, "laid out within the row");
+}
+
+#[test]
+fn a_row_painting_less_in_a_tree_reporting_sizes_leaves_its_ancestors_bounds_as_a_whole_layout() {
+    // The first row's text on two lines (inside its row) paints further above the list than
+    // on one.
+    let two_lines =
+        "Record 0, a label long enough to wrap onto a second line of its row, but not a third";
+    let small = |label: &str| {
+        let mut text = node("t0", "text", json!({"flex":1,"fontSize":10}), vec![]);
+        text.text = label.into();
+        text
+    };
+    let first = |i: usize| format!("Record {i}");
+    let mut tree = Tree::new(reporting_list(&first, 40.0));
+    let mut whole = Tree::new(reporting_list(&first, 40.0));
+    let mut scene = vello::Scene::new();
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "first layout");
+    for tree in [&mut tree, &mut whole] {
+        tree.patch(vec![small(two_lines)]).unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "two lines");
+    let top = |tree: &Tree| tree.entries["c"].bounds.y0;
+    let two_lines_top = top(&tree);
+    for (label, what) in [("Record 0", "one line"), (two_lines, "two lines again")] {
+        for tree in [&mut tree, &mut whole] {
+            tree.patch(vec![small(label)]).unwrap();
+        }
+        let before = tree.whole_layouts;
+        assert_as_whole(&mut tree, &mut whole, &mut scene, what);
+        assert_eq!(
+            tree.whole_layouts, before,
+            "{what}: laid out within the row"
+        );
+        if label == "Record 0" {
+            assert!(top(&tree) > two_lines_top, "the list's bounds shrank");
+        }
+    }
+}
+
+#[test]
+fn a_scroll_area_left_short_of_its_end_in_a_tree_reporting_sizes_snaps_as_a_whole_layout() {
+    let tailing = || {
+        let mut doc = reporting_list(&|i| format!("Record {i}"), 40.0);
+        doc.children[1].children[0].follow_tail = true;
+        doc
+    };
+    let mut tree = Tree::new(tailing());
+    let mut whole = Tree::new(tailing());
+    let mut scene = vello::Scene::new();
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "first layout");
+    for tree in [&mut tree, &mut whole] {
+        let key = tree.key_of("s");
+        let entry = &mut tree.entries[key];
+        assert!(entry.scroll_max > 0.0);
+        entry.scroll = entry.scroll_max - 0.25;
+        tree.patch(vec![row_text(3, "Record 3: changed")]).unwrap();
+    }
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "short of its end");
+    assert_eq!(tree.entries["s"].scroll, tree.entries["s"].scroll_max);
+}
+
+/// Cells of fixed height under a size report, each a scroll area following its end around a
+/// text.
+fn tailing_cells(label: &dyn Fn(usize) -> String) -> Node {
+    let cells = (0..6)
+        .map(|i| {
+            let mut text = node(&format!("ct{i}"), "text", json!({"fontSize":14}), vec![]);
+            text.text = label(i);
+            let mut scroll = node(
+                &format!("cs{i}"),
+                "scroll",
+                json!({"height":40,"shrink":0}),
+                vec![text],
+            );
+            scroll.follow_tail = true;
+            node(
+                &format!("cell{i}"),
+                "column",
+                json!({"direction":"column","height":48,"shrink":0}),
+                vec![scroll],
+            )
+        })
+        .collect();
+    let mut status = node("status", "text", json!({"fontSize":14}), vec![]);
+    status.text = "Status".into();
+    status.report_size = true;
+    root(vec![
+        status,
+        node("cells", "column", json!({"direction":"column"}), cells),
+    ])
+}
+
+#[test]
+fn scroll_areas_following_their_ends_in_several_boundaries_report_in_document_order() {
+    let short = |i: usize| format!("Cell {i}");
+    let mut tree = Tree::new(tailing_cells(&short));
+    let mut whole = Tree::new(tailing_cells(&short));
+    let mut scene = vello::Scene::new();
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "first layout");
+    // Every cell's text grows past its scroll area, which follows it: each one reports.
+    let long = |i: usize| format!("Cell {i} grows past its scroll area. ").repeat(12);
+    let texts = || {
+        (0..6)
+            .rev()
+            .map(|i| {
+                let mut text = node(&format!("ct{i}"), "text", json!({"fontSize":14}), vec![]);
+                text.text = long(i);
+                text
+            })
+            .collect::<Vec<_>>()
+    };
+    tree.patch(texts()).unwrap();
+    whole.patch(texts()).unwrap();
+    let before = tree.whole_layouts;
+    tree.compute(400.0, 300.0).unwrap();
+    assert_eq!(tree.whole_layouts, before, "laid out within the cells");
+    let reported: Vec<String> = tree
+        .take_layout_events()
+        .iter()
+        .map(|event| format!("{event:?}"))
+        .collect();
+    assert_eq!(reported.len(), 6, "{reported:?}");
+    whole.dirty.full = true;
+    whole.dirty.layout = true;
+    whole.compute(400.0, 300.0).unwrap();
+    let whole_reported: Vec<String> = whole
+        .take_layout_events()
+        .iter()
+        .map(|event| format!("{event:?}"))
+        .collect();
+    assert_eq!(reported, whole_reported);
+}
+
+#[test]
+fn a_text_line_keeping_its_box_in_a_tree_reporting_sizes_comes_out_as_a_whole_layout() {
+    let first = |i: usize| format!("Record {i}");
+    let mut tree = Tree::new(reporting_list(&first, 40.0));
+    let mut whole = Tree::new(reporting_list(&first, 40.0));
+    let mut scene = vello::Scene::new();
+    assert_as_whole(&mut tree, &mut whole, &mut scene, "first layout");
+    for tree in [&mut tree, &mut whole] {
+        let mut status = node("status", "text", json!({"fontSize":14}), vec![]);
+        status.text = "Status: all done".into();
+        status.report_size = true;
+        tree.patch(vec![status]).unwrap();
+    }
+    let before = tree.whole_layouts;
+    let laid_out_whole = assert_as_whole(&mut tree, &mut whole, &mut scene, "status line");
+    assert!(!laid_out_whole);
+    assert_eq!(tree.whole_layouts, before, "kept its box");
+}
+
 /// Boxes whose rounded heights depend on where they are: a bar, two holders at different
 /// fractional offsets (`a` holds a dot) and rows a whole layout may leave out (a column that
 /// clips).
@@ -454,4 +903,64 @@ fn fractional_rows() -> Node {
             )],
         ),
     ])
+}
+
+fn reporting_list_with_textarea(follow: bool) -> Node {
+    let mut doc = reporting_list(&|i| format!("Record {i}"), 40.0);
+    let mut area = node(
+        "ta",
+        "textarea",
+        json!({"width":200,"height":60,"fontSize":14,"padding":0,"shrink":0}),
+        vec![],
+    );
+    area.extra_mut().value = Some(
+        (0..10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    area.follow_tail = follow;
+    doc.children.insert(1, area);
+    doc
+}
+
+#[test]
+fn a_textarea_composing_in_a_tree_reporting_sizes_scrolls_and_reports_as_a_whole_layout() {
+    for (follow, move_cursor) in [(true, false), (false, true)] {
+        let label = format!("followTail {follow}, cursor moved {move_cursor}");
+        let mut tree = Tree::new(reporting_list_with_textarea(follow));
+        let mut whole = Tree::new(reporting_list_with_textarea(follow));
+        let mut scene = vello::Scene::new();
+        assert_as_whole(&mut tree, &mut whole, &mut scene, &label);
+        let preedit = "x".repeat(60);
+        for t in [&mut tree, &mut whole] {
+            let _ = t.focus("ta");
+            t.compute(400.0, 300.0).unwrap();
+            t.ime_preedit("ta", &preedit, None);
+            t.compute(400.0, 300.0).unwrap();
+            if move_cursor {
+                t.ime_preedit("ta", &preedit, Some((0, 0)));
+                t.compute(400.0, 300.0).unwrap();
+            }
+            t.take_layout_events();
+        }
+        for t in [&mut tree, &mut whole] {
+            t.patch(vec![row_text(3, "Record 3: changed")]).unwrap();
+        }
+        whole.dirty.full = true;
+        whole.dirty.layout = true;
+        tree.compute(400.0, 300.0).unwrap();
+        whole.compute(400.0, 300.0).unwrap();
+        assert_eq!(
+            format!("{:?}", tree.take_layout_events()),
+            format!("{:?}", whole.take_layout_events()),
+            "{label}"
+        );
+        let (a, b) = (&tree.entries["ta"], &whole.entries["ta"]);
+        assert_eq!(
+            (a.scroll, a.scroll_max),
+            (b.scroll, b.scroll_max),
+            "{label}"
+        );
+    }
 }

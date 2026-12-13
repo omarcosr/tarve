@@ -240,7 +240,7 @@ fn an_overflowing_input_scrolls_its_line_to_keep_the_caret_visible() {
                 caret.x0
             );
         }
-        let scroll = tree.entries["field"].input_scroll_x;
+        let scroll = tree.entries["field"].input_scroll_x();
         assert!(
             if rtl { scroll < -10.0 } else { scroll > 10.0 },
             "{align}: scrolled to the end ({scroll})"
@@ -261,7 +261,8 @@ fn an_overflowing_input_scrolls_its_line_to_keep_the_caret_visible() {
         tree.key("Home");
         let _ = tree.ime_cursor_area();
         assert_eq!(
-            tree.entries["field"].input_scroll_x, 0.0,
+            tree.entries["field"].input_scroll_x(),
+            0.0,
             "{align}: Home scrolls back to the start"
         );
     }

@@ -7,12 +7,12 @@
 //! encoding: a moved subtree is its range copied with each transform made again from its local
 //! one and the new origin, the same arithmetic a fresh paint does, so the two are equal.
 use crate::paint::KeyMap;
+use vello::Scene;
 use vello::kurbo::{Affine, BezPath, Circle, Line, PathEl, Point, Rect, RoundedRect, Shape, Vec2};
 use vello::low_level::vello_encoding::{Encoding, Patch, Transform};
-use vello::peniko::Blob;
 
 /// Where each stream of an encoding stood.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Offsets {
     path_tags: usize,
     path_data: usize,
@@ -72,13 +72,17 @@ struct Span {
     pinned: bool,
 }
 
-/// What one frame recorded, kept for the next (`Tree::scene_cache`).
+/// What one frame recorded, kept for the next (`Tree::scene_cache`). The frame's scene itself
+/// stays with the caller of `paint_scene`, which hands it back for the next frame to read.
 #[derive(Default)]
 pub(crate) struct SceneCache {
     /// `Tree::paints` once the frame was painted: another paint in between (another target)
     /// leaves the tree's changes since this frame unknown.
     pub(super) painted: Option<u64>,
-    encoding: Encoding,
+    /// Where each stream of the frame's encoding ended, to know its scene again.
+    end: Offsets,
+    /// The scene of the frame before, emptied: the next frame is painted into it.
+    pub(super) spare: Scene,
     transforms: Vec<Placed>,
     runs: Vec<Placed>,
     spans: KeyMap<Span>,
@@ -88,10 +92,11 @@ pub(crate) struct SceneCache {
 }
 
 impl SceneCache {
-    /// Bytes of picture the kept encoding holds on to.
+    /// Bytes of picture the cache holds on to.
     #[cfg(test)]
     pub(crate) fn image_bytes(&self) -> usize {
-        self.encoding
+        self.spare
+            .encoding()
             .resources
             .patches
             .iter()
@@ -102,20 +107,25 @@ impl SceneCache {
             .sum()
     }
 
-    /// Size of the kept encoding's streams.
+    /// Room the cache keeps for the encoding's streams.
     #[cfg(test)]
     pub(crate) fn encoded_bytes(&self) -> usize {
-        let encoding = &self.encoding;
-        encoding.path_tags.len()
-            + 4 * (encoding.path_data.len() + encoding.draw_tags.len() + encoding.draw_data.len())
+        let encoding = self.spare.encoding();
+        encoding.path_tags.capacity()
+            + 4 * (encoding.path_data.capacity()
+                + encoding.draw_tags.capacity()
+                + encoding.draw_data.capacity())
     }
 
-    /// The cache, if it holds the frame `paints` painted last.
-    pub(super) fn valid_for(self, paints: u64) -> Self {
-        if self.painted == Some(paints) {
+    /// The cache, if it holds the frame `paints` painted last, encoded in `scene`.
+    pub(super) fn valid_for(self, paints: u64, scene: &Scene) -> Self {
+        if self.painted == Some(paints) && self.end == Offsets::of(scene.encoding()) {
             self
         } else {
-            Self::default()
+            Self {
+                spare: self.spare,
+                ..Self::default()
+            }
         }
     }
 }
@@ -139,6 +149,8 @@ struct Open {
 pub(super) struct Retained {
     scale: f64,
     previous: SceneCache,
+    /// The scene `previous` recorded.
+    source: Scene,
     transforms: Vec<Placed>,
     runs: Vec<Placed>,
     spans: KeyMap<Span>,
@@ -216,13 +228,14 @@ macro_rules! each_moved {
 pub(super) use each_moved;
 
 impl Retained {
-    pub(super) fn new(previous: SceneCache, scale: f64) -> Self {
+    pub(super) fn new(previous: SceneCache, source: Scene, scale: f64) -> Self {
         Self {
             scale,
             transforms: Vec::with_capacity(previous.transforms.len()),
             runs: Vec::with_capacity(previous.runs.len()),
             spans: KeyMap::with_capacity_and_hasher(previous.spans.len(), Default::default()),
             previous,
+            source,
             open: Vec::new(),
             frames: Vec::new(),
             #[cfg(test)]
@@ -232,7 +245,7 @@ impl Retained {
 
     /// Room in `encoding` for a frame like the last one.
     pub(super) fn reserve(&self, encoding: &mut Encoding) {
-        let last = &self.previous.encoding;
+        let last = self.source.encoding();
         encoding.path_tags.reserve(last.path_tags.len());
         encoding.path_data.reserve(last.path_data.len());
         encoding.draw_tags.reserve(last.draw_tags.len());
@@ -405,7 +418,7 @@ impl Retained {
     fn copy(&mut self, encoding: &mut Encoding, span: &Span, by: Vec2) {
         let previous = &self.previous;
         let (from, to) = (span.start, span.end);
-        let source = &previous.encoding;
+        let source = self.source.encoding();
         let base = Offsets::of(encoding);
         let shift = |value: usize, from: usize, base: usize| value - from + base;
         let resources = &mut encoding.resources;
@@ -512,19 +525,16 @@ impl Retained {
         encoding.n_clips += to.n_clips - from.n_clips;
     }
 
-    /// The frame's record, for the next frame.
+    /// The frame's record, for the next frame, with the scene it read from emptied for that
+    /// frame to paint into (its pictures go with what it held).
     pub(super) fn finish(mut self, encoding: &Encoding) -> SceneCache {
         self.sync(encoding);
-        let mut encoding = encoding.clone();
-        // A picture taints what holds it, so no kept range has one: the pixels are not kept.
-        for patch in &mut encoding.resources.patches {
-            if let Patch::Image { image, .. } = patch {
-                image.data = Blob::new(std::sync::Arc::new([0_u8; 0]));
-            }
-        }
+        let mut spare = self.source;
+        spare.reset();
         SceneCache {
             painted: None,
-            encoding,
+            end: Offsets::of(encoding),
+            spare,
             transforms: self.transforms,
             runs: self.runs,
             spans: self.spans,

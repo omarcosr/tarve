@@ -74,7 +74,7 @@ export function withWindowsEncodings(Native: DecoderClass): DecoderClass {
       }
     }
 
-    decode(input?: Input, options: { stream?: boolean } = {}): string {
+    decode(input?: Input, options?: { stream?: boolean }): string {
       if (this.native) return this.native.decode(input, options);
       const bytes = bytesOf(input);
       if (this.encoding === "windows-1252") {
@@ -96,21 +96,22 @@ export function withWindowsEncodings(Native: DecoderClass): DecoderClass {
         all.set(this.pending);
         all.set(bytes, this.pending.length);
       }
+      const stream = options !== undefined && options.stream;
       let end = all.length & ~1;
       // A high surrogate at the end of a streamed chunk waits for its low half.
-      if (options.stream && end >= 2) {
+      if (stream && end >= 2) {
         const last = all[end - 2]! | (all[end - 1]! << 8);
         if (last >= 0xd800 && last <= 0xdbff) end -= 2;
       }
-      if (!options.stream) end = all.length;
-      this.pending = options.stream ? all.slice(end) : new Uint8Array(0);
+      if (!stream) end = all.length;
+      this.pending = stream ? all.slice(end) : new Uint8Array(0);
       let text = decodeUtf16le(all.subarray(0, end));
-      if (!options.stream && end & 1) {
+      if (!stream && end & 1) {
         if (this.fatal) throw new TypeError("The encoded data was not valid utf-16le");
         text += "\ufffd";
       }
       if (!this.started && !this.ignoreBOM && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-      this.started = options.stream ? this.started || text.length > 0 : false;
+      this.started = stream ? this.started || text.length > 0 : false;
       return wellFormed(text, this.fatal);
     }
   };

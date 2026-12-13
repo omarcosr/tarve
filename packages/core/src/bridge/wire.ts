@@ -207,10 +207,13 @@ export class WireWriter {
   private text(text: string): void {
     const count = text.length;
     if (count < 43) {
-      let cached = this.recent.get(text);
-      if (cached === undefined) {
-        cached = this.older.get(text);
-        if (cached !== undefined) this.recent.set(text, cached);
+      let cached: Uint8Array | undefined;
+      if (this.caching) {
+        cached = this.recent.get(text);
+        if (cached === undefined) {
+          cached = this.older.get(text);
+          if (cached !== undefined) this.recent.set(text, cached);
+        }
       }
       if (cached !== undefined) {
         this.ensure(cached.length);

@@ -645,6 +645,42 @@ fn rows_mounted_at_once_lay_out_near_the_window_and_the_rest_comes_out_as_a_whol
     }
 }
 
+/// Every box with its bounds, exactly, and the subtrees left out in the order the idle work
+/// takes them.
+fn placed(tree: &Tree) -> (Vec<String>, Vec<String>) {
+    let mut boxes: Vec<String> = tree
+        .entries
+        .iter()
+        .map(|(id, entry)| format!("{id} {:?} {:?}", entry.rect, entry.bounds))
+        .collect();
+    boxes.sort();
+    let left_out: Vec<String> = tree
+        .deferred_subtrees
+        .iter()
+        .map(|&key| tree.entries.id(key).to_string())
+        .collect();
+    (boxes, left_out)
+}
+
+#[test]
+fn rows_brought_near_together_are_placed_as_each_alone_would_be() {
+    let mut trees = [false, true].map(|alone| {
+        let mut tree = Tree::new(mounted_rows(0, true));
+        tree.placement_batches_off = alone;
+        frame(&mut tree, 600.0);
+        tree.update(mounted_rows(200, true));
+        frame(&mut tree, 600.0);
+        tree
+    });
+    assert_eq!(placed(&trees[0]), placed(&trees[1]), "near the window");
+    for tree in &mut trees {
+        let _ = tree.scroll_to_2d("list", 0.0, 100.0 * 40.0);
+        frame(tree, 600.0);
+    }
+    assert!(!trees[0].deferred_subtrees.is_empty());
+    assert_eq!(placed(&trees[0]), placed(&trees[1]), "brought near");
+}
+
 #[test]
 fn a_scroll_to_rows_mounted_far_away_lays_them_out_before_they_show() {
     let mut tree = mounted_after_a_layout(true);
@@ -1069,4 +1105,67 @@ fn a_keystroke_in_a_field_of_fixed_size_leaves_the_rows_laid_out() {
     whole.compute(600.0, 300.0).unwrap();
     assert_eq!(boxes(&tree), boxes(&whole));
     assert!(tree.entries["strip"].scroll_max_x > 0.0);
+}
+
+/// `fields_above_rows` under a size report at the root, beside a variable virtual list.
+fn reporting_fields_above_rows(search: &str, note: &str) -> Node {
+    let mut doc = fields_above_rows(search, note);
+    let mut status = text("status", json!({"fontSize":14}), "Status");
+    status.report_size = true;
+    doc.children.insert(0, status);
+    let keys = ["a", "b", "c"];
+    let rows = keys
+        .iter()
+        .map(|key| {
+            node(
+                &format!("v-{key}"),
+                "row",
+                json!({"height":40,"shrink":0}),
+                vec![text(&format!("vt-{key}"), json!({"fontSize":14}), key)],
+            )
+        })
+        .collect();
+    let mut virtual_list = node(
+        "virtual",
+        "scroll",
+        json!({"height":60,"shrink":0}),
+        vec![node("virtual-content", "column", json!({}), rows)],
+    );
+    virtual_list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":20})).unwrap());
+    virtual_list.extra_mut().virtual_list = Some(
+        serde_json::from_value(json!({
+            "estimatedItemHeight":40,
+            "itemCount":3,
+            "windowStart":0,
+            "windowEnd":3,
+            "renderedKeys":keys.map(|key| format!("s:{key}"))
+        }))
+        .unwrap(),
+    );
+    doc.children.push(virtual_list);
+    doc
+}
+
+#[test]
+fn a_keystroke_in_a_tree_reporting_sizes_comes_out_as_a_whole_layout() {
+    let mut tree = Tree::new(reporting_fields_above_rows("", ""));
+    frame(&mut tree, 600.0);
+    let _ = tree.focus("search");
+    tree.type_text("z");
+    frame(&mut tree, 600.0);
+    tree.finish_deferred_subtrees(std::time::Duration::MAX)
+        .unwrap();
+    let mut whole = Tree::new(reporting_fields_above_rows("z", ""));
+    whole.compute(600.0, 300.0).unwrap();
+    assert_eq!(boxes(&tree), boxes(&whole));
+    let note = "w".repeat(40);
+    let _ = tree.focus("note");
+    tree.type_text(&note);
+    frame(&mut tree, 600.0);
+    tree.finish_deferred_subtrees(std::time::Duration::MAX)
+        .unwrap();
+    let mut whole = Tree::new(reporting_fields_above_rows("z", &note));
+    whole.compute(600.0, 300.0).unwrap();
+    assert_eq!(boxes(&tree), boxes(&whole));
 }

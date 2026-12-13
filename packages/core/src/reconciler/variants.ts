@@ -74,15 +74,22 @@ function resolveViewportUnits(style: Record<string, unknown>, context: VariantCo
   return out ?? style;
 }
 
-function hasViewportUnit(style: Record<string, unknown>): boolean {
-  for (const key in style) {
-    const value = style[key];
-    if (typeof value === "string" && value.includes("v") && VIEWPORT_UNIT.test(value.trim())) return true;
-    if ((key === "padding" || key === "margin" || key === "inset" || key === "borderWidth") && value && typeof value === "object") {
-      for (const side of Object.values(value)) if (typeof side === "string" && VIEWPORT_UNIT.test(side.trim())) return true;
-    }
+function viewportUnitAt(key: string, value: unknown): boolean {
+  if (typeof value === "string") return value.includes("v") && VIEWPORT_UNIT.test(value.trim());
+  if ((key === "padding" || key === "margin" || key === "inset" || key === "borderWidth") && value && typeof value === "object") {
+    for (const side of Object.values(value)) if (typeof side === "string" && VIEWPORT_UNIT.test(side.trim())) return true;
   }
   return false;
+}
+
+function hasViewportUnit(style: Record<string, unknown>): boolean {
+  for (const key in style) if (viewportUnitAt(key, style[key])) return true;
+  return false;
+}
+
+/** Whether `foldVariants` reads this entry of a style: a style with none comes back as it is. */
+export function foldsAt(key: string, value: unknown): boolean {
+  return VARIANT_KEYS.has(key) || viewportUnitAt(key, value);
 }
 
 export function foldVariants(style: Record<string, unknown>, selected: ThemeDefinition, context: VariantContext): Record<string, unknown> {

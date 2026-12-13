@@ -16,6 +16,8 @@ const edge = (value: unknown) => value === "flex-start" ? "start" : value === "f
   : value === "space-between" ? "between" : value === "space-around" ? "around" : value === "space-evenly" ? "evenly" : value;
 
 export function canonicalizeIntrinsicStyle(style: IntrinsicStyle | undefined): Style {
+  // Callers own (and may write) the result: a new object each time.
+  if (!style) return {};
   const result = { ...style } as IntrinsicStyle & Record<string, unknown>;
   if (result.direction === undefined && result.flexDirection !== undefined) result.direction = result.flexDirection;
   if (result.background === undefined && result.backgroundColor !== undefined) result.background = result.backgroundColor;

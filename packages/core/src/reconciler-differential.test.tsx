@@ -241,6 +241,11 @@ describe("update against a full re-render", () => {
         }
         const full = compileTree(app.view(), false, "auto", [], undefined);
         const where = `seed ${seed}, update ${index}`;
+        // The diff walks children lists and skips a child object both trees hold there: the node
+        // map must hold the very objects of the lists.
+        const stray = [...next.nodes.values()].flatMap(node => node.children).find(child => next.nodes.get(child.id) !== child);
+        expect(`${where} ${stray?.id}`).toBe(`${where} undefined`);
+        expect(next.nodes.get(next.document.root.id)).toBe(next.document.root);
         expect(`${where} ${canonical(next.document.root)}`).toBe(`${where} ${canonical(full.document.root)}`);
         expect(next.fields).toEqual(full.fields!);
         expect(next.autoFocus).toEqual(full.autoFocus);

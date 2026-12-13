@@ -154,6 +154,24 @@ describe("native event delivery while idle", () => {
       await stop();
     }
   });
+
+  test("an event queued after a synchronous answer emptied the queue arrives with the wake that delivers the request's backlog", async () => {
+    const { bridge, native, received, wake, stop } = await startBridge();
+    // The backlog's own timer is held, so the wake is what delivers it.
+    const saved = globalThis.setTimeout;
+    globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
+    try {
+      native.queue.push({ type: "frame" } as unknown as NativeEvent, { type: "measured", requestId: "sync" } as unknown as NativeEvent);
+      expect(bridge.requestSync({ type: "measure", requestId: "sync" } as never, 1000)).toEqual({ type: "measured", requestId: "sync" } as never);
+      native.queue.push({ type: "ready" } as NativeEvent);
+      wake();
+      await until(() => received.length >= 2);
+      expect(received.map(event => event.type)).toEqual(["frame", "ready"]);
+    } finally {
+      globalThis.setTimeout = saved;
+      await stop();
+    }
+  });
 });
 
 

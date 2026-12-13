@@ -331,19 +331,17 @@ fn content_damage(
     blit: ScrollBlit,
     out: &mut Vec<Rect>,
 ) {
-    let mut available: HashMap<u64, VecDeque<usize>> = HashMap::new();
-    for index in before.ops.clone() {
-        available
-            .entry(previous.ops[index].content)
-            .or_default()
-            .push_back(index);
-    }
+    let mut available = HashQueues::new(
+        before.ops.clone(),
+        |_| true,
+        |index| previous.ops[index].content,
+    );
     // Content shows only inside its clip: what it changes outside is never seen.
     let touched = outer_pixels(group.clip);
     let mut matched = vec![false; previous.ops.len()];
     let mut last: Option<usize> = None;
     for op in &next.ops[group.ops.clone()] {
-        match available.get_mut(&op.content).and_then(VecDeque::pop_front) {
+        match available.take(op.content) {
             Some(index) => {
                 matched[index] = true;
                 if last.is_some_and(|last| index < last) {

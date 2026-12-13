@@ -6,7 +6,7 @@
 //! than show the source unstyled or the old document. A result lands only while the node still
 //! has the source it was made for.
 use super::*;
-use crate::rich::worker::{self, Input, Job, Output};
+use crate::rich::worker::{self, Input, Job, MarkdownScan, Output};
 
 /// Markdown sources and code texts up to this many bytes parse and highlight with the update:
 /// at most about 1 ms. Highlighting is the cost (release, new text each time, median): TypeScript
@@ -60,44 +60,58 @@ pub(super) fn same_but_source(node: &mut Node, previous: &Node) -> bool {
 /// fence's lines highlighted. The fences are found as CommonMark opens and closes them at the
 /// start of a line; those inside lists and quotes count as prose, which only a document made of
 /// such fences underestimates.
-fn markdown_ms(source: &str) -> f64 {
-    let mut fences = 0;
-    let mut open: Option<(u8, usize)> = None;
-    for line in source.split_inclusive('\n') {
-        let text = line.trim_end_matches(['\n', '\r']);
-        let body = text.trim_start_matches(' ');
-        let indented = text.len() - body.len() >= 4;
-        let marker = body
-            .bytes()
-            .next()
-            .filter(|byte| matches!(byte, b'`' | b'~'));
-        let run = marker.map_or(0, |marker| {
-            body.bytes().take_while(|byte| *byte == marker).count()
-        });
-        match open {
-            Some((fence, count)) => {
-                if !indented
-                    && marker == Some(fence)
-                    && run >= count
-                    && body[run..].trim().is_empty()
-                {
-                    open = None;
-                } else {
-                    fences += line.len();
-                }
+/// `from`: the scan of a source this one starts with (`MarkdownScan`: scanned, fences, open),
+/// to go on from. With the cost, the scan of this one.
+fn markdown_ms(source: &str, from: Option<MarkdownState>) -> (f64, MarkdownState) {
+    let (scanned, mut fences, mut open) = from.unwrap_or((0, 0, None));
+    let rest = &source[scanned..];
+    let complete = rest.rfind('\n').map_or(0, |end| end + 1);
+    for line in rest[..complete].split_inclusive('\n') {
+        markdown_line(line, &mut fences, &mut open);
+    }
+    let state = (scanned + complete, fences, open);
+    if complete < rest.len() {
+        markdown_line(&rest[complete..], &mut fences, &mut open);
+    }
+    (
+        PROSE_MS_PER_BYTE * source.len() as f64 + CODE_MS_PER_BYTE * fences as f64,
+        state,
+    )
+}
+
+/// `markdown_ms`'s scan state: bytes scanned, fenced bytes among them and the fence open.
+type MarkdownState = (usize, usize, Option<(u8, usize)>);
+
+/// One line of `markdown_ms`'s scan: counted in `fences` inside a fence, or opening or closing one.
+fn markdown_line(line: &str, fences: &mut usize, open: &mut Option<(u8, usize)>) {
+    let text = line.trim_end_matches(['\n', '\r']);
+    let body = text.trim_start_matches(' ');
+    let indented = text.len() - body.len() >= 4;
+    let marker = body
+        .bytes()
+        .next()
+        .filter(|byte| matches!(byte, b'`' | b'~'));
+    let run = marker.map_or(0, |marker| {
+        body.bytes().take_while(|byte| *byte == marker).count()
+    });
+    match *open {
+        Some((fence, count)) => {
+            if !indented && marker == Some(fence) && run >= count && body[run..].trim().is_empty() {
+                *open = None;
+            } else {
+                *fences += line.len();
             }
-            None => {
-                if let Some(marker) = marker
-                    && !indented
-                    && run >= 3
-                    && !(marker == b'`' && body[run..].contains('`'))
-                {
-                    open = Some((marker, run));
-                }
+        }
+        None => {
+            if let Some(marker) = marker
+                && !indented
+                && run >= 3
+                && !(marker == b'`' && body[run..].contains('`'))
+            {
+                *open = Some((marker, run));
             }
         }
     }
-    PROSE_MS_PER_BYTE * source.len() as f64 + CODE_MS_PER_BYTE * fences as f64
 }
 
 impl Tree {
@@ -113,6 +127,11 @@ impl Tree {
             self.rich_pending.remove(&node.id)
         };
         let landed = waited.as_ref().map_or(0, |pending| pending.landed);
+        // Made from this node's previous source (each new one comes here), if any.
+        let scan = self
+            .rich_worker
+            .markdown_scan
+            .take_if(|scan| scan.id == node.id);
         let len = match node.kind.as_str() {
             "markdown" => node.extra().source.len(),
             "code" => node.text.len(),
@@ -139,8 +158,21 @@ impl Tree {
                 Some(prev) => {
                     node.text.clone_from(&prev.text);
                     node.rich.clone_from(&prev.rich);
-                    let ms = (PROSE_MS_PER_BYTE * len as f64 <= WAIT_BUDGET_MS)
-                        .then(|| markdown_ms(&node.extra().source));
+                    let ms = (PROSE_MS_PER_BYTE * len as f64 <= WAIT_BUDGET_MS).then(|| {
+                        let from = scan
+                            .as_ref()
+                            .filter(|scan| scan.len == prev.extra().source.len())
+                            .map(|scan| (scan.scanned, scan.fences, scan.open));
+                        let (ms, (scanned, fences, open)) = markdown_ms(&node.extra().source, from);
+                        self.rich_worker.markdown_scan = Some(MarkdownScan {
+                            id: scan.map_or_else(|| node.id.clone(), |scan| scan.id),
+                            len,
+                            scanned,
+                            fences,
+                            open,
+                        });
+                        ms
+                    });
                     (input, Some(ms))
                 }
                 None => {
@@ -434,5 +466,26 @@ impl Tree {
     #[cfg(test)]
     pub(crate) fn rich_results_waiting(&self) -> Vec<String> {
         self.rich_worker.done_ids()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::markdown_ms;
+
+    #[test]
+    fn a_grown_markdown_source_costs_what_it_costs_scanned_from_scratch() {
+        let source = "Intro\r\n```rust\nlet a = 1;\n```  \n    ```\n~~~~ txt\nbody ```\n~~~\n\
+                      ``` not `a fence\n````\nstill code\n  ````\nprose é\n~~~\nopen to the end";
+        for end in (0..=source.len()).filter(|end| source.is_char_boundary(*end)) {
+            let grown = &source[..end];
+            let whole = markdown_ms(grown, None);
+            for start in (0..=end).filter(|start| source.is_char_boundary(*start)) {
+                let (_, scan) = markdown_ms(&source[..start], None);
+                let resumed = markdown_ms(grown, Some(scan));
+                assert_eq!(resumed.0.to_bits(), whole.0.to_bits(), "{start}..{end}");
+                assert_eq!(resumed.1, whole.1, "{start}..{end}");
+            }
+        }
     }
 }

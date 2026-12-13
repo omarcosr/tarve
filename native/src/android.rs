@@ -155,7 +155,7 @@ fn restart_process() {
 
 fn run_app(app: &AndroidApp) -> Result<(), String> {
     if let Some(executable) = bun_host::executable() {
-        return bun_host::run(executable);
+        return bun_host::run(executable, app.internal_data_path());
     }
     if let Some(main) = go_entry() {
         // SAFETY: `TarveAndroidMain` is the cgo export `tarve build --target android` adds

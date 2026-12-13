@@ -401,7 +401,8 @@ fn bounce_frames_reuse_the_balls_that_only_moved() {
     let mut app = BounceApp::new(count);
     let mut fresh = BounceApp::new(count);
     let mut seen = false;
-    crate::glass::paint_scene(&mut app.tree, scale, size, &mut seen);
+    let mut kept = vello::Scene::new();
+    crate::glass::paint_scene(&mut app.tree, scale, size, &mut seen, &mut kept);
     let mut moved = 0;
     for frame in 0..4 {
         for app in [&mut app, &mut fresh] {
@@ -411,9 +412,10 @@ fn bounce_frames_reuse_the_balls_that_only_moved() {
                 .compute(BounceApp::WINDOW.0, BounceApp::WINDOW.1)
                 .unwrap();
         }
-        let (kept, _) = crate::glass::paint_scene(&mut app.tree, scale, size, &mut seen);
+        crate::glass::paint_scene(&mut app.tree, scale, size, &mut seen, &mut kept);
         fresh.tree.scene_cache = Default::default();
-        let (painted, _) = crate::glass::paint_scene(&mut fresh.tree, scale, size, &mut seen);
+        let mut painted = vello::Scene::new();
+        crate::glass::paint_scene(&mut fresh.tree, scale, size, &mut seen, &mut painted);
         assert!(
             encoded(&kept) == encoded(&painted),
             "frame {frame} encodes other than painted afresh"
@@ -449,7 +451,8 @@ fn bounce_bench() {
     let mut app = BounceApp::new(count);
     let mut twin = BounceApp::new(count);
     let mut glass_seen = false;
-    crate::glass::paint_scene(&mut app.tree, scale, size, &mut glass_seen);
+    let mut scene = vello::Scene::new();
+    crate::glass::paint_scene(&mut app.tree, scale, size, &mut glass_seen, &mut scene);
     crate::glass::paint_scene_unretained(&mut twin.tree, scale);
     let mut times: Vec<[f64; 4]> = vec![[0.0; 4]; 240];
     let mut reused = (0, 0);
@@ -465,7 +468,7 @@ fn bounce_bench() {
             .unwrap();
         time[1] = ms(start);
         let start = Instant::now();
-        crate::glass::paint_scene(&mut app.tree, scale, size, &mut glass_seen);
+        crate::glass::paint_scene(&mut app.tree, scale, size, &mut glass_seen, &mut scene);
         time[2] = ms(start);
         reused.0 += app.tree.scene_cache.reused.0;
         reused.1 += app.tree.scene_cache.reused.1;

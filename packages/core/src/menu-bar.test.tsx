@@ -64,4 +64,42 @@ describe("AppMenuBar", () => {
     expect(menus).toEqual(["a"]);
     app.close();
   });
+
+  test("Alt+<access key> focuses the menu's first item only after native has it; choosing the item runs onSelect and the menu event", async () => {
+    let onEvent!: (event: NativeEvent) => void;
+    const commands: NativeCommand[] = [];
+    const bridge: NativeBridge = {
+      start(_, listener) { onEvent = listener; listener({ type: "ready" }); },
+      send(command) { commands.push(command); },
+      join() {},
+    };
+    const app = createApp(() => <Window><Text>body</Text></Window>, { bridge });
+    await app.ready;
+    const ran: string[] = [];
+    const menus: string[] = [];
+    app.onEvent(event => { if (event.type === "menu") menus.push(event.id); });
+    app.menuBar([
+      { label: "&File", items: [{ id: "open", label: "&Open", onSelect: () => ran.push("open") }, { id: "copy", label: "&Copy", onSelect: () => ran.push("copy") }] },
+      { label: "&View", items: [{ id: "zoom", label: "&Zoom", onSelect: () => ran.push("zoom") }] },
+    ]);
+    await Promise.resolve();
+    const created = (id: string): number => commands.findIndex(command => {
+      const ids: string[] = [];
+      const walk = (node: { id: string; children?: unknown[] }) => { ids.push(node.id); for (const child of node.children ?? []) walk(child as never); };
+      if (command.type === "mutate") for (const mutation of command.mutations) if (mutation.type === "create") walk(mutation.node as never);
+      if (command.type === "update") walk(command.root as never);
+      return ids.includes(id);
+    });
+    onEvent({ type: "shortcut", shortcut: "Alt+F" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // The focus has to reach native after the node it names, or the Enter that follows goes nowhere.
+    const focus = commands.findIndex(command => command.type === "focus" && command.id === "tarve-menubar-item-0-0");
+    expect(created("tarve-menubar-item-0-0")).toBeGreaterThanOrEqual(0);
+    expect(focus).toBeGreaterThan(created("tarve-menubar-item-0-0"));
+    // Native reports Enter on the focused item as its click.
+    onEvent({ type: "click", id: "tarve-menubar-item-0-0" });
+    expect(ran).toEqual(["open"]);
+    expect(menus).toEqual(["open"]);
+    app.close();
+  });
 });

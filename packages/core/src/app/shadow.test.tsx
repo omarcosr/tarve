@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Column, Input, Row, Text, View, Window } from "../components";
+import { Slider } from "../controls";
 import { compileTree } from "../reconciler";
 import { memo } from "../memo";
 import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, shadowNode } from "./shadow";
@@ -72,6 +73,20 @@ describe("nativeShadow", () => {
     editShadowNode(shadow, "f1", { value: "typed" });
     const command = reconciliationCommand(shadow, compileTree(view(), false, "auto", [], scope));
     expect(command).toEqual({ type: "patch", nodes: [expect.objectContaining({ id: "f1", value: "fixed" })] });
+  });
+
+  test("a native edit on a reused control is patched in tree order, before its changed sibling", () => {
+    const scope = {};
+    const Seek = memo(() => <Slider id="seek" value={3} min={0} max={10} />);
+    const view = (color: string) => <Window><Column><Seek /><View id="marker" style={{ width: 10, background: color }} /></Column></Window>;
+    const first = compileTree(view("#ff0000"), false, "auto", [], scope);
+    const shadow = nativeShadow(first);
+    editShadowNode(shadow, "seek", { control: { ...first.nodes.get("seek")!.control!, value: 7 } });
+    const command = reconciliationCommand(shadow, compileTree(view("#00ff00"), false, "auto", [], scope));
+    expect(command).toEqual({ type: "patch", nodes: [
+      expect.objectContaining({ id: "seek", control: expect.objectContaining({ value: 3 }) }),
+      expect.objectContaining({ id: "marker", style: expect.objectContaining({ background: "#00ff00" }) }),
+    ] });
   });
 
   test("the shadow of a rolled-back render keeps native edits", () => {

@@ -240,7 +240,7 @@ fn mutate_bench() {
         let mutations: Vec<crate::protocol::TreeMutation> =
             serde_json::from_value(json!(mutations)).unwrap();
         let start = Instant::now();
-        tree.mutate(mutations).unwrap();
+        tree.mutate_prevalidated(mutations).unwrap();
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         tree.compute(1280.0, 800.0).unwrap();
         ms
@@ -446,7 +446,7 @@ fn messages_mount_bench() {
         let mutations = switch("empty", &page);
         let start = Instant::now();
         profiling(profile_apply);
-        tree.mutate(mutations).unwrap();
+        tree.mutate_prevalidated(mutations).unwrap();
         profiling(false);
         apply = apply.min(start.elapsed().as_secs_f64() * 1000.0);
         let (measured, shaped) = (tree.measure_calls, tree.text.shapes);
@@ -455,7 +455,8 @@ fn messages_mount_bench() {
         tree.finish_deferred_subtrees(std::time::Duration::MAX)
             .unwrap();
         tree.release_retired_text();
-        tree.mutate(switch("messages", &empty)).unwrap();
+        tree.mutate_prevalidated(switch("messages", &empty))
+            .unwrap();
         quiet(&mut tree);
         tree.release_retired_text();
     }
@@ -557,7 +558,7 @@ fn mount_layout_bench() {
             let removed = mutations(removals);
             let start = Instant::now();
             profiling(profile_remove);
-            tree.mutate(removed).unwrap();
+            tree.mutate_prevalidated(removed).unwrap();
             profiling(false);
             remove = remove.min(start.elapsed().as_secs_f64() * 1000.0);
             hidden = hidden.min(frame(&mut tree));
@@ -565,7 +566,7 @@ fn mount_layout_bench() {
             let added = mutations(additions);
             let start = Instant::now();
             profiling(profile_apply);
-            tree.mutate(added).unwrap();
+            tree.mutate_prevalidated(added).unwrap();
             profiling(false);
             apply = apply.min(start.elapsed().as_secs_f64() * 1000.0);
             let measured = tree.measure_calls;
@@ -586,14 +587,14 @@ fn mount_layout_bench() {
     let (mut key_left_out, mut key_laid_out, mut scroll_left_out, mut scroll_laid_out) =
         (f64::MAX, f64::MAX, f64::MAX, f64::MAX);
     for round in 0..5 {
-        tree.mutate(mutations(&removals)).unwrap();
+        tree.mutate_prevalidated(mutations(&removals)).unwrap();
         frame(&mut tree);
         tree.release_retired_text();
-        tree.mutate(mutations(&additions)).unwrap();
+        tree.mutate_prevalidated(mutations(&additions)).unwrap();
         frame(&mut tree);
         let typed = |tree: &mut Tree, label: &str| {
             let start = Instant::now();
-            tree.patch(vec![status(label)]).unwrap();
+            tree.patch_prevalidated(vec![status(label)]).unwrap();
             frame(tree);
             start.elapsed().as_secs_f64() * 1000.0
         };
@@ -621,7 +622,7 @@ fn mount_layout_bench() {
     let (mut search_apply, mut search_layout) = (f64::MAX, f64::MAX);
     let empty = node("empty", "column", json!({"flex":1}), vec![]);
     let switch = |tree: &mut Tree, from: &str, to: &Node| {
-        tree.mutate(
+        tree.mutate_prevalidated(
             serde_json::from_value(json!([
                 {"type":"remove","id":from},
                 {"type":"create","node":to},
@@ -640,11 +641,11 @@ fn mount_layout_bench() {
         tree.release_retired_text();
         tree.compute(1040.0, 736.0).unwrap();
         let start = Instant::now();
-        tree.mutate(mutations(&removals)).unwrap();
+        tree.mutate_prevalidated(mutations(&removals)).unwrap();
         search_apply = search_apply.min(start.elapsed().as_secs_f64() * 1000.0);
         search_layout = search_layout.min(frame(&mut tree));
         tree.release_retired_text();
-        tree.mutate(mutations(&additions)).unwrap();
+        tree.mutate_prevalidated(mutations(&additions)).unwrap();
         frame(&mut tree);
         tree.compute(1040.0, 736.0).unwrap();
     }
@@ -692,7 +693,7 @@ fn mount_layout_bench() {
     ));
     frame(&mut tree);
     let switch = |tree: &mut Tree, from: &str, to: &Node| {
-        tree.mutate(
+        tree.mutate_prevalidated(
             serde_json::from_value(json!([
                 {"type":"remove","id":from},
                 {"type":"create","node":to},

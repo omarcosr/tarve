@@ -4,6 +4,7 @@ import { createApp } from "./app";
 import type { NativeBridge } from "./bridge";
 import { Text, View, Window } from "./components";
 import { Slider } from "./controls";
+import { memo } from "./memo";
 import { batch, signal } from "./signal";
 
 class FakeBridge implements NativeBridge {
@@ -183,6 +184,79 @@ describe("signals", () => {
       b.value = 8;
       await flush();
       expect(sentTexts(bridge.commands, "label").at(-1)).toBe("done");
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a render that keeps some of a signal's bindings, drops one and adds one sets the bound nodes in order", async () => {
+    const bridge = new FakeBridge();
+    const value = signal("a");
+    let rows = [1, 2, 3];
+    let extra = false;
+    const Row = memo((props: { id: number }) => <Text id={`row-${props.id}`}>{value}</Text>);
+    const app = createApp(() => (
+      <Window title="s">{rows.map(id => <Row key={id} id={id} />)}{extra ? <Text id="extra">{value}</Text> : null}</Window>
+    ), { bridge });
+    try {
+      await app.ready;
+      rows = [1, 3];
+      extra = true;
+      app.update();
+      await flush();
+      bridge.commands.length = 0;
+      value.value = "b";
+      await flush();
+      expect(bridge.commands).toEqual([{ type: "setNodes", nodes: [
+        { id: "row-1", text: "b" }, { id: "row-3", text: "b" }, { id: "extra", text: "b" },
+      ] }]);
+      rows = [1, 3, 4];
+      app.update();
+      await flush();
+      bridge.commands.length = 0;
+      value.value = "c";
+      await flush();
+      expect(bridge.commands).toEqual([{ type: "setNodes", nodes: [
+        { id: "row-1", text: "c" }, { id: "row-3", text: "c" }, { id: "row-4", text: "c" }, { id: "extra", text: "c" },
+      ] }]);
+      bridge.commands.length = 0;
+      app.update();
+      await flush();
+      expect(bridge.commands.filter(command => command.type === "patch" || command.type === "mutate")).toEqual([]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a binding kept across renders keeps no earlier tree alive", async () => {
+    const value = signal("a");
+    let collected = false;
+    const registry = new FinalizationRegistry(() => { collected = true; });
+    // Holds nothing it is sent: only the registry sees the first tree.
+    const bridge: NativeBridge = {
+      start(document, onEvent) { registry.register(document.root, 0); onEvent({ type: "ready" }); },
+      send() {},
+      join() {},
+    };
+    let version = 0;
+    const Row = memo(() => <Text id="bound">{value}</Text>);
+    const app = createApp(() => (
+      <Window title="s"><Row />{Array.from({ length: 200 }, (_, i) => <Text key={`${version}-${i}`}>{i}</Text>)}</Window>
+    ), { bridge });
+    try {
+      await app.ready;
+      value.value = "b";
+      await flush();
+      while (version < 2) {
+        version++;
+        app.update();
+        await flush();
+      }
+      for (let attempt = 0; attempt < 50 && !collected; attempt++) {
+        Bun.gc(true);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      expect(collected).toBe(true);
     } finally {
       app.close();
     }

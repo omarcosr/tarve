@@ -212,7 +212,8 @@ pub(super) fn rasterize_cpu_region(
             pack(frame.pixels, color);
         }
     } else {
-        scratch.clear();
+        // Rendering into a pixmap of the context's size writes every byte of it (vello_cpu
+        // packs each strip row whole): what the scratch held before is never read.
         scratch.resize(raster_width * region_height * 4, 0);
         if let Some(pixmap) = PixmapMut::new(raster_width as u16, region_height as u16, scratch) {
             context.render(pixmap, resources);

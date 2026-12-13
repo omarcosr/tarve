@@ -29,6 +29,26 @@ fn engine_attribute(
     }
 }
 
+/// Frames per second of the engine's selected video stream, when the file tells it.
+pub(super) fn engine_frame_rate(engine: &IMFMediaEngine) -> Option<f64> {
+    use windows::Win32::System::Variant::VT_UI8;
+    let engine = engine.cast::<IMFMediaEngineEx>().ok()?;
+    let count = unsafe { engine.GetNumberOfStreams() }.unwrap_or(0);
+    let index = (0..count).find(|&index| {
+        engine_attribute(&engine, index, &MF_MT_MAJOR_TYPE).1 == Some(MFMediaType_Video)
+            && unsafe { engine.GetStreamSelection(index) }.is_ok_and(|on| on.as_bool())
+    })?;
+    let value = unsafe { engine.GetStreamAttribute(index, &MF_MT_FRAME_RATE) }.ok()?;
+    let inner = unsafe { &value.Anonymous.Anonymous };
+    if inner.vt != VT_UI8 {
+        return None;
+    }
+    // A ratio: numerator in the high 32 bits, denominator in the low.
+    let packed = unsafe { inner.Anonymous.uhVal };
+    let (numerator, denominator) = ((packed >> 32) as u32, packed as u32);
+    (numerator > 0 && denominator > 0).then(|| f64::from(numerator) / f64::from(denominator))
+}
+
 /// The engine's audio streams, numbered as it numbers them.
 pub(super) fn engine_tracks(engine: &IMFMediaEngine) -> Vec<AudioTrack> {
     let Ok(engine) = engine.cast::<IMFMediaEngineEx>() else {
