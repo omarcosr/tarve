@@ -106,3 +106,18 @@ fn a_prevalidated_command_applies_as_the_validating_one() {
     }
     assert_eq!(applied, 3);
 }
+
+/// A scene's GPU resources and compute passes are components a document and an update may hold.
+#[test]
+fn a_scene_may_hold_gpu_buffers_textures_and_compute_passes() {
+    let gpu = json!([
+        {"id":"cells","kind":"buffer","scene3d":{"name":"cells","size":16},"children":[]},
+        {"id":"volume","kind":"texture","scene3d":{"name":"volume","size":[4,4,4]},"children":[]},
+        {"id":"step","kind":"compute","scene3d":{"code":"@compute @workgroup_size(1) fn main() {}"},"children":[]}
+    ]);
+    let scene = json!({"id":"scene","kind":"scene","children":gpu});
+    assert_eq!(validate(&document(json!([scene]))), Ok(()));
+    let mutations: Vec<TreeMutation> =
+        serde_json::from_value(json!([{"type":"create","node":scene}])).unwrap();
+    assert_eq!(validate_mutations(&mutations), Ok(()));
+}

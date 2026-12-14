@@ -1,9 +1,9 @@
 import { nativeAssetPath } from "#tarve/assets";
 import { _nativeJsx, jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
-import type { NativeNode, Scene3dAnimation, Scene3dCamera, Scene3dGeometry, Scene3dLight, Scene3dMaterial, Scene3dSettings, Scene3dTransform } from "./protocol";
+import type { NativeNode, Scene3dAnimation, Scene3dBuffer, Scene3dCamera, Scene3dCompute, Scene3dGeometry, Scene3dLight, Scene3dMaterial, Scene3dSettings, Scene3dTexture, Scene3dTransform } from "./protocol";
 
 /** The kinds a `<scene>` holds, at any depth. */
-export const SCENE_ENTITY_KINDS: ReadonlySet<string> = new Set(["group", "camera", "light", "mesh", "model", "instances"]);
+export const SCENE_ENTITY_KINDS: ReadonlySet<string> = new Set(["group", "camera", "light", "mesh", "model", "instances", "buffer", "texture", "compute"]);
 /** `<scene>` and its entities. */
 export const SCENE_KINDS: ReadonlySet<string> = new Set(["scene", ...SCENE_ENTITY_KINDS]);
 
@@ -16,6 +16,10 @@ export interface ScenePointerEvent {
 export interface ModelLoadEvent {
   /** The file's animation clip names, in order (what `animation.clip` names or indexes). */
   clips: string[];
+  /** How many vertices its meshes hold: the positions `vertices` writes. */
+  vertices: number;
+  /** How many triangles `indices` writes, 3 indices each. */
+  triangles: number;
 }
 export interface ModelErrorEvent { message: string }
 
@@ -55,6 +59,12 @@ export interface ModelProps extends EntityProps, PickableProps {
   /** A `.glb`/`.gltf` file; a relative path resolves against the app, as an image's does. */
   src: string;
   animation?: Scene3dAnimation;
+  /** In place of every material in the file (a glowing or ghostly look); without it, the file's own. */
+  material?: Scene3dMaterial;
+  /** A `<buffer>`'s name: each frame the meshes' world-space vertex positions (`vec4<f32>`, w = 1, as skinned and animated) are written into it, `onLoad`'s `vertices` of them. */
+  vertices?: string;
+  /** A `<buffer>`'s name: the triangles are written into it as `u32` indices of the vertices `vertices` writes, 3 each, `onLoad`'s `triangles` of them (as three.js's `geometry.index`), when the model is spawned and whenever the buffer is made again or this name changes. A mesh without indices draws its vertices in order; a triangle strip is listed as three.js's GLTFLoader lists it (every other triangle reversed to keep its winding, degenerate ones kept); one of lines or points is left out. */
+  indices?: string;
   onLoad?: (event: ModelLoadEvent) => void;
   onError?: (event: ModelErrorEvent) => void;
 }
@@ -63,9 +73,24 @@ export interface InstancesProps extends EntityProps, PickableProps {
   material?: Scene3dMaterial;
   /** 7 numbers per copy: `x, y, z, rx, ry, rz, uniformScale`. Drawn GPU-instanced. */
   instances: readonly number[] | Float32Array | Float64Array;
+  /** Every copy faces the camera each frame, as a sprite does: a `plane` shows its face with the texture's top up, `rz` turns it in place, `rx` and `ry` are ignored. */
+  billboard?: boolean;
   /** `material.texture` cannot load (no such file, not an image): the copies draw without it. */
   onError?: (event: ModelErrorEvent) => void;
 }
+/** A scene's GPU resource or compute pass: no transform, no children. */
+interface GpuNodeProps {
+  id?: string;
+  key?: string | number;
+  /** The GPU refuses it (a size or format it cannot hold, WGSL that does not compile, a binding naming no resource). */
+  onError?: (event: ModelErrorEvent) => void;
+}
+export interface BufferProps extends GpuNodeProps, Omit<Scene3dBuffer, "data"> {
+  /** What it starts with; a `Uint32Array` or `Int32Array` sets `dataType`. */
+  data?: readonly number[] | Float32Array | Uint32Array | Int32Array;
+}
+export interface TextureProps extends GpuNodeProps, Scene3dTexture {}
+export interface ComputeProps extends GpuNodeProps, Scene3dCompute {}
 
 /** `<scene>` as a component. */
 export function Scene(props: SceneProps): VNode { return jsx("scene", props); }
@@ -81,6 +106,12 @@ export function Mesh(props: MeshProps): VNode { return jsx("mesh", props); }
 export function Model(props: ModelProps): VNode { return jsx("model", props); }
 /** `<instances>`: many copies of one shape in one draw. */
 export function Instances(props: InstancesProps): VNode { return jsx("instances", props); }
+/** `<buffer>`: a GPU storage buffer the scene's shaders bind by name. */
+export function GpuBuffer(props: BufferProps): VNode { return jsx("buffer", props); }
+/** `<texture>`: a 2D or 3D GPU texture the scene's shaders bind by name. */
+export function GpuTexture(props: TextureProps): VNode { return jsx("texture", props); }
+/** `<compute>`: a WGSL compute pass run each frame before the scene is drawn. */
+export function Compute(props: ComputeProps): VNode { return jsx("compute", props); }
 
 const TRANSFORM = ["position", "rotation", "scale", "visible", "spin", "transition"];
 /** The props each kind carries in `scene3d`. */
@@ -90,8 +121,11 @@ const FIELDS: Record<string, readonly string[]> = {
   camera: [...TRANSFORM, "projection", "fov", "near", "far", "lookAt", "orbit"],
   light: [...TRANSFORM, "type", "color", "intensity", "range", "angle", "shadows"],
   mesh: [...TRANSFORM, "geometry", "material"],
-  model: [...TRANSFORM, "animation"],
-  instances: [...TRANSFORM, "geometry", "material", "instances"],
+  model: [...TRANSFORM, "animation", "material", "vertices", "indices"],
+  instances: [...TRANSFORM, "geometry", "material", "instances", "billboard"],
+  buffer: ["name", "size", "data", "dataType"],
+  texture: ["name", "size", "dimension", "format"],
+  compute: ["code", "entry", "workgroups", "bindings", "uniforms"],
 };
 
 /**
@@ -125,6 +159,14 @@ export function expandScene(type: string, props: Record<string, any>, path: stri
   }
   if ((type === "mesh" || type === "instances") && typeof props.geometry?.type !== "string") throw new TypeError(`<${type}> needs a geometry such as { type: "box" }.`);
   if (type === "light" && props.type === undefined) throw new TypeError(`<light> needs a type: "directional", "point" or "spot".`);
+  if ((type === "buffer" || type === "texture") && (typeof props.name !== "string" || !props.name)) throw new TypeError(`<${type}> needs a name: what shaders bind it by.`);
+  if (type === "buffer" && props.dataType === undefined) {
+    if (props.data instanceof Uint32Array) scene3d.dataType = "u32";
+    else if (props.data instanceof Int32Array) scene3d.dataType = "i32";
+  }
+  if (type === "texture" && (!Array.isArray(props.size) || props.size.length < 2 || props.size.length > 3)) throw new TypeError(`<texture> needs a size: [width, height] or [width, height, depth].`);
+  if (type === "compute" && (typeof props.code !== "string" || !props.code)) throw new TypeError("<compute> needs code: WGSL with its entry point.");
+  if ((type === "mesh" || type === "instances" || type === "model") && props.material?.shader !== undefined && typeof props.material.shader.code !== "string") throw new TypeError(`<${type}> material.shader needs code: WGSL with its fragment function.`);
   if (type === "instances") {
     const count = (scene3d.instances as number[] | undefined)?.length;
     if (count === undefined || count % 7 !== 0) throw new RangeError(`<instances> takes 7 numbers per copy (x, y, z, rx, ry, rz, scale); got ${count ?? "none"}.`);
@@ -151,7 +193,7 @@ export function expandScene(type: string, props: Record<string, any>, path: stri
 export function compileSceneNode(node: NativeNode, props: Record<string, any>): void {
   for (const child of node.children) {
     if (!SCENE_ENTITY_KINDS.has(child.kind)) {
-      throw new Error(`<${child.kind}> cannot be inside a <${node.kind}>: a scene holds only <group>, <camera>, <light>, <mesh>, <model> and <instances>.`);
+      throw new Error(`<${child.kind}> cannot be inside a <${node.kind}>: a scene holds only <group>, <camera>, <light>, <mesh>, <model>, <instances>, <buffer>, <texture> and <compute>.`);
     }
   }
   node.scene3d = props.scene3d;

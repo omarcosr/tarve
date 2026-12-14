@@ -127,7 +127,7 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       }); break;
       case "surface": run("surface", handlers?.onSurface as never, surfaceEvent(event)); break;
       case "scene":
-        if (event.event === "loaded") run("sceneLoad", handlers?.onSceneLoad as never, { clips: event.clips ?? [] });
+        if (event.event === "loaded") run("sceneLoad", handlers?.onSceneLoad as never, { clips: event.clips ?? [], vertices: event.vertices ?? 0, triangles: event.triangles ?? 0 });
         else run("sceneError", handlers?.onSceneError as never, { message: event.message ?? "" });
         break;
       case "pointerMove": run("pointerMove", handlers?.onPointerMove as never, { x: event.x, y: event.y }); break;

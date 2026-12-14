@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { isAbsolute, join } from "node:path";
-import { Camera, Image, Instances, Light, Mesh, Model, Scene, View, Window } from "./index";
+import { Camera, Compute, GpuBuffer, GpuTexture, Image, Instances, Light, Mesh, Model, Scene, View, Window, type VNode } from "./index";
 import { compileTree, diffTreeMutations } from "./reconciler";
 import { createElementDispatcher, type ElementEvent } from "./app/element-events";
 
@@ -16,22 +16,25 @@ describe("<scene>", () => {
           <group id="rig" position={[1, 0, 0]} scale={2} spin={[0, 0.5, 0]} transition={{ duration: 300, easing: "ease-out" }}>
             <mesh id="cube" geometry={box} material={{ color: "tomato", roughness: 0.5 }} visible={false} />
           </group>
-          <model id="robot" src="/models/robot.glb" animation={{ clip: "Walk", speed: 2 }} />
+          <model id="robot" src="/models/robot.glb" animation={{ clip: "Walk", speed: 2 }} material={{ emissive: "orange", emissiveIntensity: 8, side: "double" }} vertices="points" indices="triangles" />
           <instances id="dots" geometry={{ type: "sphere", radius: 0.25 }} instances={new Float32Array([0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 0, 0.5, 0, 2])} />
+          <instances id="sparks" geometry={{ type: "plane", size: [0.2, 0.2] }} material={{ color: "#ffaa33", blend: "additive", opacity: 0.8 }} billboard instances={[0, 1, 0, 0, 0, 0.5, 1]} />
         </scene>
       </Window>,
     );
     const node = (id: string) => tree.nodes.get(id)!;
     expect(node("stage")).toMatchObject({ kind: "scene", style: { width: 400, height: 300, radius: 8 },
       scene3d: { background: "#101018", ambient: { color: "#ffffff", intensity: 200 }, msaa: 1, tonemapping: false, bloom: true } });
-    expect(node("stage").children.map(child => child.id)).toEqual(["cam", "sun", "rig", "robot", "dots"]);
+    expect(node("stage").children.map(child => child.id)).toEqual(["cam", "sun", "rig", "robot", "dots", "sparks"]);
     expect(node("cam")).toMatchObject({ kind: "camera", scene3d: { position: [0, 2, 6], lookAt: [0, 0, 0], fov: 45, orbit: { target: [0, 1, 0], autoRotate: 0.25 } } });
     expect(node("sun")).toMatchObject({ kind: "light", scene3d: { type: "directional", intensity: 8000, rotation: [-0.5, 0.25, 0], shadows: true } });
     expect(node("rig")).toMatchObject({ kind: "group", scene3d: { position: [1, 0, 0], scale: 2, spin: [0, 0.5, 0], transition: { duration: 300, easing: "ease-out" } } });
     expect(node("rig").children.map(child => child.id)).toEqual(["cube"]);
     expect(node("cube")).toMatchObject({ kind: "mesh", scene3d: { geometry: { type: "box", size: [1, 2, 3] }, material: { color: "tomato", roughness: 0.5 }, visible: false } });
-    expect(node("robot")).toMatchObject({ kind: "model", src: "/models/robot.glb", scene3d: { animation: { clip: "Walk", speed: 2 } } });
+    expect(node("robot")).toMatchObject({ kind: "model", src: "/models/robot.glb",
+      scene3d: { animation: { clip: "Walk", speed: 2 }, material: { emissive: "orange", emissiveIntensity: 8, side: "double" }, vertices: "points", indices: "triangles" } });
     expect(node("dots")).toMatchObject({ kind: "instances", scene3d: { geometry: { type: "sphere", radius: 0.25 } } });
+    expect(node("sparks").scene3d).toEqual({ geometry: { type: "plane", size: [0.2, 0.2] }, material: { color: "#ffaa33", blend: "additive", opacity: 0.8 }, billboard: true, instances: [0, 1, 0, 0, 0, 0.5, 1] });
     // A typed array goes over the wire as JSON numbers, not as an indexed object.
     expect(JSON.parse(JSON.stringify(node("dots").scene3d))).toEqual({ geometry: { type: "sphere", radius: 0.25 }, instances: [0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 0, 0.5, 0, 2] });
   });
@@ -107,7 +110,7 @@ describe("<scene>", () => {
     send({ type: "hover", id: "cube", entered: false });
     send({ type: "click", id: anonymous });
     send({ type: "click", id: "dots", index: 1 });
-    send({ type: "scene", id: "robot", event: "loaded", clips: ["Idle", "Walk"] });
+    send({ type: "scene", id: "robot", event: "loaded", clips: ["Idle", "Walk"], vertices: 1728, triangles: 576 });
     send({ type: "scene", id: "robot", event: "error", message: "not a glTF file" });
     expect(seen).toEqual([
       ["box"],
@@ -116,7 +119,7 @@ describe("<scene>", () => {
       ["leave", { id: "cube" }],
       ["anonymous", { id: anonymous }],
       ["click", { id: "dots", index: 1 }],
-      ["load", { clips: ["Idle", "Walk"] }],
+      ["load", { clips: ["Idle", "Walk"], vertices: 1728, triangles: 576 }],
       ["error", { message: "not a glTF file" }],
     ]);
   });
@@ -153,9 +156,69 @@ describe("<scene>", () => {
     expect(seen).toEqual([{ message: "no 3D support" }]);
   });
 
+  test("buffers, textures, compute passes and shader materials compile with their scene3d fields", () => {
+    const shader = {
+      code: "fn fragment(in: VertexOutput) -> vec4<f32> { return textureSample(density, linear_sampler, in.uv); }",
+      bindings: { density: { texture: "density" }, linear_sampler: { sampler: "linear", address: "repeat" } },
+      uniforms: { tint: [1, 0.5, 0, 1] },
+    } as const;
+    const tree = compileTree(
+      <Window title="3d">
+        <Scene id="stage">
+          <buffer id="cells" name="cells" size={64} data={new Uint32Array([1, 2, 3])} />
+          <GpuBuffer id="points" name="points" size={16} data={new Float32Array([0.5, 1.5])} />
+          <GpuTexture id="volume" name="density" size={[32, 32, 32]} format="rgba16float" />
+          <Compute id="step" code="@compute @workgroup_size(8) fn main() {}" workgroups={[4, 4, 4]}
+            bindings={{ cells: { buffer: "cells", access: "read_write", type: "array<u32>" }, volume: { texture: "density", access: "write" } }} uniforms={{ dt: 0.016 }} />
+          <mesh id="box" geometry={box} material={{ blend: "additive", side: "back", shader }} />
+          <Model id="fox" src="/models/fox.glb" vertices="points" material={{ shader: { ...shader, vertex: "displace" } }} />
+        </Scene>
+      </Window>,
+    );
+    const node = (id: string) => tree.nodes.get(id)!;
+    expect(node("stage").children.map(child => child.kind)).toEqual(["buffer", "buffer", "texture", "compute", "mesh", "model"]);
+    // Typed data goes over the wire as JSON numbers; integer arrays say so.
+    expect(JSON.parse(JSON.stringify(node("cells").scene3d))).toEqual({ name: "cells", size: 64, data: [1, 2, 3], dataType: "u32" });
+    expect(JSON.parse(JSON.stringify(node("points").scene3d))).toEqual({ name: "points", size: 16, data: [0.5, 1.5] });
+    expect(node("volume").scene3d).toEqual({ name: "density", size: [32, 32, 32], format: "rgba16float" });
+    expect(node("step").scene3d).toEqual({ code: "@compute @workgroup_size(8) fn main() {}", workgroups: [4, 4, 4],
+      bindings: { cells: { buffer: "cells", access: "read_write", type: "array<u32>" }, volume: { texture: "density", access: "write" } }, uniforms: { dt: 0.016 } });
+    expect(node("box").scene3d).toEqual({ geometry: box, material: { blend: "additive", side: "back", shader } });
+    expect(node("fox")).toMatchObject({ kind: "model", src: "/models/fox.glb", scene3d: { vertices: "points", material: { shader: { ...shader, vertex: "displace" } } } });
+  });
+
+  test("a buffer's, texture's or compute pass's failure reaches its onError", () => {
+    const seen: unknown[] = [];
+    const tree = compileTree(
+      <Window title="3d">
+        <Scene id="stage">
+          <texture id="volume" name="density" size={[8, 8]} onError={event => seen.push(["volume", event])} />
+          <compute id="step" code="fn main() {}" onError={event => seen.push(["step", event])} />
+        </Scene>
+      </Window>,
+    );
+    const dispatch = createElementDispatcher((_event, _target, handler, ...args) => { handler(...args); return true; }, id => tree.handlers.get(id), () => {});
+    const send = (event: ElementEvent) => dispatch(event, tree.handlers.get(event.id));
+    send({ type: "scene", id: "volume", event: "error", message: "texture \"density\": this GPU cannot store rgba16float texels" });
+    send({ type: "scene", id: "step", event: "error", message: "compute: no entry point main" });
+    expect(seen).toEqual([
+      ["volume", { message: "texture \"density\": this GPU cannot store rgba16float texels" }],
+      ["step", { message: "compute: no entry point main" }],
+    ]);
+  });
+
   test("entities outside a scene, other nodes inside one and partial instances are errors", () => {
     expect(() => compileTree(<Window title="3d"><mesh geometry={box} /></Window>)).toThrow("<mesh> must be inside a <scene>.");
+    expect(() => compileTree(<Window title="3d"><compute code="fn main() {}" /></Window>)).toThrow("<compute> must be inside a <scene>.");
     expect(() => compileTree(<Window title="3d"><scene><group><View /></group></scene></Window>)).toThrow("<view> cannot be inside a <group>");
     expect(() => compileTree(<Window title="3d"><scene><instances geometry={box} instances={[0, 0, 0]} /></scene></Window>)).toThrow("7 numbers per copy");
+  });
+
+  test("a buffer or texture without a name, a texture without a size and code-less WGSL are errors", () => {
+    const inScene = (child: VNode) => () => compileTree(<Window title="3d"><scene>{child}</scene></Window>);
+    expect(inScene(<buffer name="" size={4} />)).toThrow("<buffer> needs a name");
+    expect(inScene(<texture name="volume" size={[8]} />)).toThrow("<texture> needs a size");
+    expect(inScene(<compute code="" />)).toThrow("<compute> needs code");
+    expect(inScene(<mesh geometry={box} material={{ shader: {} as never }} />)).toThrow("material.shader needs code");
   });
 });

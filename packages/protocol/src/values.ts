@@ -101,17 +101,45 @@ export interface TextHighlight {
  */
 export type SceneNodeKind = "scene" | SceneEntityKind;
 /** Valid only inside a `scene`, at any depth. */
-export type SceneEntityKind = "group" | "camera" | "light" | "mesh" | "model" | "instances";
+export type SceneEntityKind = "group" | "camera" | "light" | "mesh" | "model" | "instances" | "buffer" | "texture" | "compute";
 export type Vec3 = readonly [number, number, number];
 export type Scene3dEasing = "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out";
 /** Native interpolation when `position`, `rotation` or `scale` change; `duration` in milliseconds. */
 export interface Scene3dTransition { duration: number; easing?: Scene3dEasing }
+/**
+ * One named binding of a WGSL shader, declared for it under its name:
+ * - `{ buffer }`: a scene `buffer` as `var<storage, read>` (or `read_write` for `"write"`/`"read_write"`) of `type` (default `array<f32>`);
+ * - `{ texture }`: a scene `texture`; `"sampled"` (default) as `texture_2d<f32>`/`texture_3d<f32>`, else as a storage texture `texture_storage_2d/3d<format, access>`;
+ * - `{ sampler }`: a `sampler`, `"linear"` or `"nearest"`, its `address` default `"clamp"`.
+ */
+export type Scene3dBinding =
+  | { buffer: string; access?: "read" | "write" | "read_write"; type?: string }
+  | { texture: string; access?: "sampled" | "read" | "write" | "read_write" }
+  | { sampler: "linear" | "nearest"; address?: "clamp" | "repeat" | "mirror" };
+/** The uniform block (`uniforms.<name>` in WGSL): 1–4 numbers each (`f32`, `vec2/3/4<f32>`) or 16 (`mat4x4<f32>`, column by column). Changing values only rewrites the block. */
+export type Scene3dUniforms = Record<string, number | readonly number[]>;
+/** `material.shader`: the app's WGSL drawing the surface in place of the PBR material. `code` defines `fragment` (`fn(in: VertexOutput) -> vec4<f32>`, the colour drawn) and optionally a `vertex` function (`fn(vertex: Vertex) -> VertexOutput`; Bevy's mesh vertex stage, skinning included, without one). */
+export interface Scene3dShader {
+  code: string;
+  /** The fragment function's name; default `"fragment"`. */
+  fragment?: string;
+  /** The vertex function's name, when the code has one. */
+  vertex?: string;
+  bindings?: Record<string, Scene3dBinding>;
+  uniforms?: Scene3dUniforms;
+}
 export interface Scene3dMaterial {
   color?: string; metallic?: number; roughness?: number;
   emissive?: string; emissiveIntensity?: number;
   opacity?: number; unlit?: boolean;
   /** An image file path. */
   texture?: string;
+  /** `"normal"` (default): opaque, or blended when `color`'s alpha or `opacity` is below 1. `"alpha"`: always alpha-blended. `"additive"` adds its light to what is behind it (fire, sparks, glows), weighted by its alpha. `"alpha"` and `"additive"` write no depth. */
+  blend?: "normal" | "alpha" | "additive";
+  /** The faces drawn; default `"front"`. */
+  side?: "front" | "back" | "double";
+  /** The app's WGSL in place of the PBR surface: the other fields but `blend` and `side` do not apply (`"normal"` draws it opaque). */
+  shader?: Scene3dShader;
 }
 export type Scene3dGeometry =
   | { type: "box"; size?: Vec3 }
@@ -162,7 +190,22 @@ export interface Scene3dAnimation {
   playing?: boolean;
 }
 /** A `model` node's glTF file is its `src`. */
-export interface Scene3dModel extends Scene3dTransform { animation?: Scene3dAnimation }
-/** GPU-instanced copies: `instances` holds 7 numbers per copy, `x, y, z, rx, ry, rz, uniformScale`. */
-export interface Scene3dInstances extends Scene3dTransform { geometry: Scene3dGeometry; material?: Scene3dMaterial; instances: number[] }
-export type NativeScene3d = Scene3dSettings | Scene3dTransform | Scene3dCamera | Scene3dLight | Scene3dMesh | Scene3dModel | Scene3dInstances;
+export interface Scene3dModel extends Scene3dTransform {
+  animation?: Scene3dAnimation;
+  /** In place of every material in the file; without it, the file's own. */
+  material?: Scene3dMaterial;
+  /** A scene `buffer`'s name: each frame its meshes' world-space vertex positions (`vec4<f32>`, w = 1, skinned and animated) are written into it, as many as its `loaded` event's `vertices`. */
+  vertices?: string;
+  /** A scene `buffer`'s name: its triangles are written into it as `u32` indices of the vertices `vertices` writes, 3 each (`loaded`'s `triangles` of them; a mesh without indices draws its vertices in order, a triangle strip is listed as three.js's GLTFLoader lists it with degenerate triangles kept, a mesh of lines or points is left out), when it is spawned and whenever the buffer is made again or the name changes. */
+  indices?: string;
+}
+/** GPU-instanced copies: `instances` holds 7 numbers per copy, `x, y, z, rx, ry, rz, uniformScale`. `billboard`: each copy faces the camera (a `plane` shows its face, texture top up) and `rz` turns it in place; `rx`, `ry` are ignored. */
+export interface Scene3dInstances extends Scene3dTransform { geometry: Scene3dGeometry; material?: Scene3dMaterial; instances: number[]; billboard?: boolean }
+/** A GPU storage buffer shared by `name` with the scene's shaders: `size` in bytes (at least `data`'s), zeroed or starting with `data` (`dataType` each, default `"f32"`). New `data` that keeps its size is written into it; a new size (`size`, or `data`'s length without one) makes it again. */
+export interface Scene3dBuffer { name: string; size?: number; data?: number[]; dataType?: "f32" | "u32" | "i32" }
+export type Scene3dTextureFormat = "rgba8unorm" | "rgba16float" | "rgba32float" | "r32float" | "rg32float";
+/** A GPU texture shared by `name` with the scene's shaders, sampled or used as a storage texture: `size` `[width, height]` or `[width, height, depth]` (3D). Default format `"rgba16float"`. A changed description makes it again. */
+export interface Scene3dTexture { name: string; size: readonly number[]; dimension?: "2d" | "3d"; format?: Scene3dTextureFormat }
+/** A compute pass run each frame the scene renders, before it is drawn, in tree order: the WGSL `code`'s `entry` (default `"main"`) dispatched `workgroups` (`[x, y, z]` or `x`) times. */
+export interface Scene3dCompute { code: string; entry?: string; workgroups?: number | readonly number[]; bindings?: Record<string, Scene3dBinding>; uniforms?: Scene3dUniforms }
+export type NativeScene3d = Scene3dSettings | Scene3dTransform | Scene3dCamera | Scene3dLight | Scene3dMesh | Scene3dModel | Scene3dInstances | Scene3dBuffer | Scene3dTexture | Scene3dCompute;

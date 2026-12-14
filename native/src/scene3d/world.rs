@@ -1,20 +1,28 @@
 //! One `<scene>`'s Bevy app: its entities kept equal to the scene's nodes, rendered into a
 //! texture of the scene box's size in device pixels.
+use super::gpu::{self, Stage};
 use super::orbit::Orbit;
 use super::props;
+use super::shader::{self, ShaderMaterial};
 use crate::protocol::Node;
 use crate::tree::Tree;
 use bevy::app::{PanicHandlerPlugin, PluginsState, TerminalCtrlCHandlerPlugin};
 use bevy::asset::io::{AssetSourceBuilder, file::FileAssetReader};
 use bevy::asset::{AssetMetaCheck, RecursiveDependencyLoadState, UnapprovedPathMode};
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::camera::{Hdr, ManualTextureViewHandle, RenderTarget, ScalingMode};
+use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::reflect::AppTypeRegistry;
 use bevy::ecs::system::SystemState;
 use bevy::gltf::Gltf;
+use bevy::mesh::MeshTag;
 use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings, RayCastVisibility};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
-use bevy::render::render_resource::PipelineCache;
+use bevy::render::render_resource::{
+    BindGroupLayoutDescriptor, CachedPipelineState, PipelineCache, PipelineDescriptor,
+};
 use bevy::render::renderer::{
     RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue,
 };
@@ -22,11 +30,13 @@ use bevy::render::settings::RenderCreation;
 use bevy::render::texture::{ManualTextureView, ManualTextureViews};
 use bevy::render::view::{Msaa, Tonemapping};
 use bevy::render::{RenderApp, RenderPlugin};
+use bevy::shader::{ShaderCacheError, ShaderImport};
+use bevy::transform::TransformSystems;
 use bevy::window::{ExitCondition, WindowPlugin};
-use bevy::world_serialization::WorldAssetRoot;
+use bevy::world_serialization::WorldAsset;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use vello::peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
 
@@ -63,6 +73,103 @@ impl Component for Motion {
     const STORAGE_TYPE: bevy::ecs::component::StorageType =
         bevy::ecs::component::StorageType::Table;
     type Mutability = bevy::ecs::component::Mutable;
+}
+
+/// A copy of `<instances billboard>`: `face_camera` turns it to the camera.
+#[derive(Clone, Copy)]
+struct Billboard;
+
+impl Component for Billboard {
+    const STORAGE_TYPE: bevy::ecs::component::StorageType =
+        bevy::ecs::component::StorageType::Table;
+    type Mutability = bevy::ecs::component::Mutable;
+}
+
+/// Turns billboard copies to the viewing camera after transforms propagate: each keeps its place
+/// and scale under its parent, and turns as the camera does, then by its own rotation.
+fn face_camera(
+    cameras: Query<(&GlobalTransform, &RenderTarget), Without<Billboard>>,
+    parents: Query<&GlobalTransform, Without<Billboard>>,
+    mut copies: Query<(&Transform, &ChildOf, &mut GlobalTransform), With<Billboard>>,
+) {
+    // The one rendering into the scene's texture: a glTF file's own cameras are cameras too.
+    let Some(camera) = cameras.iter().find_map(|(camera, target)| {
+        matches!(target, RenderTarget::TextureView(_)).then_some(camera)
+    }) else {
+        return;
+    };
+    let turn = camera.rotation();
+    // Copies of one node come one after another: their parent is read once.
+    let mut parent: Option<(Entity, (GlobalTransform, Vec3))> = None;
+    for (local, child_of, mut global) in &mut copies {
+        let (place, scale) = match parent {
+            Some((entity, found)) if entity == child_of.parent() => found,
+            _ => {
+                let Ok(place) = parents.get(child_of.parent()) else {
+                    continue;
+                };
+                let found = (*place, place.scale());
+                parent = Some((child_of.parent(), found));
+                found
+            }
+        };
+        global.set_if_neq(GlobalTransform::from(Transform {
+            translation: place.transform_point(local.translation),
+            rotation: turn * local.rotation,
+            scale: scale * local.scale,
+        }));
+    }
+}
+
+/// A material as Bevy holds it: a StandardMaterial, or the app's shader.
+#[derive(Clone, PartialEq)]
+enum Look {
+    Standard(Handle<StandardMaterial>),
+    Shader(Handle<ShaderMaterial>),
+}
+
+impl Look {
+    /// Puts `look` (or no material) on `entity`, in place of the one it wore. A copy of
+    /// `<instances>` (`copy`: its index) wearing a shader carries its index for `copy_index`.
+    fn put(look: Option<&Self>, entity: &mut EntityWorldMut<'_>, copy: Option<u32>) {
+        entity.remove::<(
+            MeshMaterial3d<StandardMaterial>,
+            MeshMaterial3d<ShaderMaterial>,
+            MeshTag,
+        )>();
+        match look {
+            Some(Self::Standard(handle)) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Some(Self::Shader(handle)) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+                if let Some(index) = copy {
+                    entity.insert(MeshTag::new(index));
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// What a record's shader material was made with.
+struct ShaderState {
+    /// Its uniform block, written in place when only the values change.
+    uniforms: Option<wgpu::Buffer>,
+    /// The resources' generation it bound.
+    generation: u64,
+    shader: AssetId<Shader>,
+    /// What checking its pipelines found.
+    check: Arc<shader::Check>,
+}
+
+/// The shader materials' pipelines whose compilation is still to be looked at.
+#[derive(Default)]
+struct PipelineWatch {
+    /// The pipeline cache's pipelines looked at so far.
+    seen: usize,
+    /// Those of a shader material still compiling.
+    waiting: Vec<usize>,
 }
 
 /// Gives the device's fault callbacks to the world's `Fault` once Bevy's renderer has put in its
@@ -144,7 +251,10 @@ struct Model {
     gltf: Handle<Gltf>,
     /// The child entity the file's scene is spawned under (the model's own children are nodes).
     content: Entity,
+    /// The file loaded and its scene was spawned, or either failed: `loaded` or `error` was told.
     loaded: bool,
+    /// Its scene was spawned.
+    spawned: bool,
     /// The file's clips, in order, with their names.
     clips: Vec<(String, Handle<AnimationClip>)>,
     /// The clip playing and the animation players it plays on, once the model is spawned.
@@ -154,6 +264,65 @@ struct Model {
         AnimationNodeIndex,
         Vec<Entity>,
     )>,
+    /// The file's meshes wearing the node's `material`, each with its own to restore.
+    originals: Vec<(Entity, Handle<StandardMaterial>)>,
+    /// What they wear.
+    worn: Option<Look>,
+    /// The node's `material` is still to go on meshes not yet spawned.
+    material_pending: bool,
+    /// `vertices`: the buffer its vertex positions are written to.
+    vertices: Option<String>,
+    writer: Option<gpu::Writer>,
+    /// `indices`: the buffer its triangles are written to, and the resources' generation they
+    /// were last written for.
+    indices: Option<String>,
+    indices_written: Option<u64>,
+    /// The `indices` buffer's absence was told.
+    indices_told: bool,
+}
+
+impl Model {
+    /// Puts `look` on every mesh of the spawned file; whether any wears it.
+    fn wear(&mut self, world: &mut bevy::prelude::World, look: &Look) -> bool {
+        let mut meshes = world.query::<(Entity, &MeshMaterial3d<StandardMaterial>)>();
+        let found: Vec<(Entity, Handle<StandardMaterial>)> = meshes
+            .iter(world)
+            .filter(|(entity, _)| {
+                !self.originals.iter().any(|(worn, _)| worn == entity)
+                    && descends_from(world, *entity, self.content)
+            })
+            .map(|(entity, current)| (entity, current.0.clone()))
+            .collect();
+        for (entity, original) in found {
+            Look::put(Some(look), &mut world.entity_mut(entity), None);
+            self.originals.push((entity, original));
+        }
+        self.worn = Some(look.clone());
+        !self.originals.is_empty()
+    }
+
+    /// Puts `look` on the meshes wearing another.
+    fn rewear(&mut self, world: &mut bevy::prelude::World, look: &Look) {
+        if self.worn.as_ref() == Some(look) {
+            return;
+        }
+        for (entity, _) in &self.originals {
+            if let Ok(mut entity) = world.get_entity_mut(*entity) {
+                Look::put(Some(look), &mut entity, None);
+            }
+        }
+        self.worn = Some(look.clone());
+    }
+
+    /// Gives the file's meshes their own materials back.
+    fn unwear(&mut self, world: &mut bevy::prelude::World) {
+        for (entity, original) in self.originals.drain(..) {
+            if let Ok(mut entity) = world.get_entity_mut(entity) {
+                Look::put(Some(&Look::Standard(original)), &mut entity, None);
+            }
+        }
+        self.worn = None;
+    }
 }
 
 /// What the world holds of an entity node.
@@ -162,14 +331,20 @@ struct Record {
     entity: Entity,
     parent: Option<Arc<str>>,
     props: props::Entity,
-    material: Option<Handle<StandardMaterial>>,
+    material: Option<Look>,
     /// What `material` was made from: an unchanged material is not written again.
     material_props: Option<props::Material>,
+    /// When `material` is a shader material.
+    shader: Option<ShaderState>,
+    /// The material whose shader failed and the error told: not told again for it.
+    shader_failed: Option<(props::Material, String)>,
     mesh: Option<Handle<Mesh>>,
     /// `material.texture`'s path and image; no image once it failed to load (and said so).
     texture: Option<(String, Option<Handle<Image>>)>,
     model: Option<Model>,
     copies: Vec<Entity>,
+    /// The copies are `Billboard`s.
+    billboard: bool,
 }
 
 impl Record {
@@ -187,8 +362,11 @@ impl Record {
         }
         self.material = None;
         self.material_props = None;
+        self.shader = None;
+        self.shader_failed = None;
         self.mesh = None;
         self.texture = None;
+        self.billboard = false;
         if let Ok(mut entity) = world.get_entity_mut(self.entity) {
             entity.remove::<(
                 DirectionalLight,
@@ -196,6 +374,7 @@ impl Record {
                 SpotLight,
                 Mesh3d,
                 MeshMaterial3d<StandardMaterial>,
+                MeshMaterial3d<ShaderMaterial>,
                 Pick,
             )>();
             entity.remove::<(Camera3d, Camera, RenderTarget, Bloom, Hdr, AmbientLight)>();
@@ -217,6 +396,20 @@ pub(crate) struct World {
     fallback_camera: Option<Entity>,
     orbit: Option<Orbit>,
     meshes: HashMap<(u8, [u32; 3]), Handle<Mesh>>,
+    /// `face_camera` runs: added with the first `<instances billboard>`.
+    facing: bool,
+    /// Buffers, textures, compute passes and vertex writers: made with the first of them.
+    work: Option<gpu::Work>,
+    /// A model's triangles may be due in its `indices` buffer: spawned, the prop changed or the
+    /// resources were made again.
+    indices_due: bool,
+    /// The shader materials' WESL modules, by source: equal sources share one.
+    shaders: HashMap<String, AssetId<Shader>>,
+    /// What checks their pipelines: made with the first shader material.
+    composer: Option<Arc<Mutex<shader::Composer>>>,
+    /// Shader modules made so far, which name them.
+    shaders_made: u64,
+    pipeline_watch: PipelineWatch,
     /// Something changed since the last render.
     dirty: bool,
     /// Pipelines compiled or assets loaded by the last render: one more shows them settled.
@@ -298,11 +491,18 @@ fn material_of(material: &props::Material, texture: Option<Handle<Image>>) -> St
         perceptual_roughness: material.roughness,
         emissive: LinearRgba::from(Color::srgb(er, eg, eb)) * material.emissive_intensity,
         unlit: material.unlit,
-        alpha_mode: if alpha < 1.0 {
-            AlphaMode::Blend
-        } else {
-            AlphaMode::Opaque
+        alpha_mode: match material.blend {
+            props::Blend::Additive => AlphaMode::Add,
+            props::Blend::Alpha => AlphaMode::Blend,
+            props::Blend::Normal if alpha < 1.0 => AlphaMode::Blend,
+            props::Blend::Normal => AlphaMode::Opaque,
         },
+        cull_mode: match material.side {
+            props::Side::Front => Some(bevy::render::render_resource::Face::Back),
+            props::Side::Back => Some(bevy::render::render_resource::Face::Front),
+            props::Side::Double => None,
+        },
+        double_sided: material.side == props::Side::Double,
         ..Default::default()
     }
 }
@@ -362,6 +562,8 @@ fn build_app(gpu: &Gpu, fault: &super::Fault) -> App {
             .disable::<bevy::picking::PickingPlugin>()
             .disable::<bevy::picking::InteractionPlugin>(),
     );
+    // Bevy takes no plugin once the app is finished: shader materials are ready in every scene.
+    app.add_plugins(MaterialPlugin::<ShaderMaterial>::default());
     app.add_systems(Update, animate);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
@@ -394,6 +596,13 @@ impl World {
             fallback_camera: None,
             orbit: None,
             meshes: HashMap::new(),
+            facing: false,
+            work: None,
+            indices_due: false,
+            shaders: HashMap::new(),
+            composer: None,
+            shaders_made: 0,
+            pipeline_watch: PipelineWatch::default(),
             dirty: true,
             busy: false,
             last_render: None,
@@ -489,11 +698,18 @@ impl World {
             .rev()
             .map(|key| (*key, None))
             .collect();
+        // Applied once the GPU resources their shader materials bind are.
+        let mut changed = Vec::new();
+        let mut gpu_nodes = Vec::new();
         while let Some((key, parent)) = stack.pop() {
             let Some(entry) = tree.entries.get(key) else {
                 continue;
             };
             if !entry.node.kind.is_scene_entity() {
+                continue;
+            }
+            if entry.node.kind.is_scene_gpu() {
+                gpu_nodes.push(entry.node.version());
                 continue;
             }
             let id: Arc<str> = match self.records.get_key_value(entry.node.id.as_str()) {
@@ -518,6 +734,18 @@ impl World {
             {
                 continue;
             }
+            changed.push((id, version, parent));
+        }
+        if !gpu_nodes.is_empty() || self.work.is_some() {
+            let work = self.work.get_or_insert_with(|| gpu::Work::new(&self.gpu));
+            let synced = work.sync(&gpu_nodes, &mut self.events);
+            if synced.resources {
+                self.indices_due = true;
+                self.rebind_shaders();
+            }
+            self.dirty |= synced.changed;
+        }
+        for (id, version, parent) in changed {
             if self.apply(id, version, parent) {
                 self.dirty = true;
             }
@@ -563,7 +791,7 @@ impl World {
         let world = self.app.world_mut();
         let mut record = match existing {
             Some(mut record) => {
-                let same_copies = !matches!(next.kind, props::Kind::Instances(..))
+                let same_copies = !matches!(next.kind, props::Kind::Instances { .. })
                     || record.version.extra().scene3d["instances"]
                         == version.extra().scene3d["instances"];
                 if record.props == next && record.parent == parent && same_copies {
@@ -587,10 +815,13 @@ impl World {
                     props: next.clone(),
                     material: None,
                     material_props: None,
+                    shader: None,
+                    shader_failed: None,
                     mesh: None,
                     texture: None,
                     model: None,
                     copies: Vec::new(),
+                    billboard: false,
                 }
             }
         };
@@ -677,18 +908,25 @@ impl World {
         handle
     }
 
-    /// The entity's material, its asset changed in place.
+    /// The entity's material: a StandardMaterial changed in place, or the app's shader. `None`
+    /// when its shader failed (told as the entity's error).
     fn material(
         &mut self,
+        id: &Arc<str>,
         record: &mut Record,
         material: &props::Material,
-    ) -> Handle<StandardMaterial> {
-        if let Some(handle) = &record.material
-            && record.material_props.as_ref() == Some(material)
-        {
-            return handle.clone();
+    ) -> Option<Look> {
+        if record.material_props.as_ref() == Some(material) {
+            if material.shader.is_some() && record.shader.is_none() {
+                record.material = None;
+            }
+            return record.material.clone();
         }
-        record.material_props = Some(material.clone());
+        let previous = record.material_props.replace(material.clone());
+        if let Some(shader) = &material.shader {
+            return self.shader_material(id, record, previous, material, shader);
+        }
+        record.shader = None;
         let world = self.app.world_mut();
         record.texture = match (record.texture.take(), &material.texture) {
             (Some((current, handle)), Some(path)) if current == *path => Some((current, handle)),
@@ -704,18 +942,225 @@ impl World {
             .and_then(|(_, handle)| handle.clone());
         let next = material_of(material, texture);
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
-        match &record.material {
-            Some(handle) if materials.get(handle).is_some() => {
-                if let Some(mut current) = materials.get_mut(handle) {
-                    *current = next;
-                }
-                handle.clone()
+        if let Some(Look::Standard(handle)) = &record.material
+            && let Some(mut current) = materials.get_mut(handle)
+        {
+            *current = next;
+            return record.material.clone();
+        }
+        let look = Look::Standard(materials.add(next));
+        record.material = Some(look.clone());
+        Some(look)
+    }
+
+    /// `material.shader`: a new material when its code, bindings or resources change; new
+    /// uniform values are written into the one it has.
+    fn shader_material(
+        &mut self,
+        id: &Arc<str>,
+        record: &mut Record,
+        previous: Option<props::Material>,
+        material: &props::Material,
+        shader: &props::Shader,
+    ) -> Option<Look> {
+        record.texture = None;
+        let work = self.work.get_or_insert_with(|| gpu::Work::new(&self.gpu));
+        if let (Some(Look::Shader(_)), Some(state), Some(previous)) =
+            (&record.material, &record.shader, &previous)
+            && let Some(before) = &previous.shader
+            && before.same_layout(shader)
+            && previous.blend == material.blend
+            && previous.side == material.side
+            && state.generation == work.generation()
+        {
+            if let Some(buffer) = &state.uniforms
+                && let Some((_, bytes)) = gpu::uniform_block(&shader.bindings.uniforms)
+            {
+                self.gpu.queue.write_buffer(buffer, 0, &bytes);
             }
-            _ => {
-                let handle = materials.add(next);
-                record.material = Some(handle.clone());
-                handle
-            }
+            return record.material.clone();
+        }
+        let stage = Stage::Material {
+            vertex: shader.vertex.is_some(),
+        };
+        let layout = match work.resolve(&shader.bindings, stage) {
+            Ok(layout) => layout,
+            Err(message) => return self.shader_failed(id, record, material, message),
+        };
+        if let Some(module) = self.missing_import(&shader.code) {
+            let message = format!("no module to import as `{module}`");
+            return self.shader_failed(id, record, material, message);
+        }
+        let work = self.work.as_mut().expect("made above");
+        let uniforms = layout.uniforms.as_ref().map(|bytes| {
+            work.uniforms(record.shader.take().and_then(|state| state.uniforms), bytes)
+        });
+        // The bind group as Bevy makes it, its errors (a stage's binding limits) caught here.
+        let device = &self.gpu.device;
+        let made = gpu::scoped(device, || {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &layout.entries,
+            })
+        })
+        .and_then(|group| work.bind_group("", &group, &layout.bound, uniforms.as_ref()));
+        if let Err(message) = made {
+            return self.shader_failed(id, record, material, message);
+        }
+        let generation = work.generation();
+        let names = shader
+            .bindings
+            .resources
+            .iter()
+            .map(|(name, _)| name.clone())
+            .chain(layout.uniforms.as_ref().map(|_| "uniforms".to_string()))
+            .collect();
+        let composer = self
+            .composer
+            .get_or_insert_with(|| {
+                Arc::new(Mutex::new(shader::Composer::new(
+                    self.app.world(),
+                    &self.gpu.device.limits(),
+                )))
+            })
+            .clone();
+        let check = Arc::new(shader::Check::new(composer, self.gpu.device.clone(), names));
+        let handle = self.shader(shader::source(shader, &layout.wgsl));
+        let key = shader::Key(Arc::new(shader::Spec {
+            shader: handle.clone(),
+            vertex: shader.vertex.is_some(),
+            layout: BindGroupLayoutDescriptor::new("tarve_shader_material", &layout.entries),
+            blend: material.blend,
+            side: material.side,
+            check: check.clone(),
+        }));
+        let entries = shader::entries(layout.bound, uniforms.as_ref());
+        let asset = self
+            .app
+            .world_mut()
+            .resource_mut::<Assets<ShaderMaterial>>()
+            .add(ShaderMaterial { key, entries });
+        record.shader = Some(ShaderState {
+            uniforms,
+            generation,
+            shader: handle.id(),
+            check,
+        });
+        record.shader_failed = None;
+        let look = Look::Shader(asset);
+        record.material = Some(look.clone());
+        Some(look)
+    }
+
+    /// Tells `message` as the entity's material error, unless told already for this material,
+    /// and leaves it without a shader.
+    fn shader_failed(
+        &mut self,
+        id: &str,
+        record: &mut Record,
+        material: &props::Material,
+        message: String,
+    ) -> Option<Look> {
+        let message = format!("material.shader: {message}");
+        if record
+            .shader_failed
+            .as_ref()
+            .is_none_or(|(told, said)| told != material || *said != message)
+        {
+            self.events
+                .push(scene_event(id, "error", json!({"message": message})));
+        }
+        record.shader_failed = Some((material.clone(), message));
+        record.material = None;
+        record.shader = None;
+        None
+    }
+
+    /// The first module the app's shader `code` imports that is neither in Bevy's shader
+    /// library (loaded or loading) nor among the scene's shaders: Bevy would wait for it at
+    /// every frame.
+    fn missing_import(&self, code: &str) -> Option<String> {
+        let imports =
+            Shader::from_wesl(code.to_string(), "embedded://tarve/scene3d/app.wesl").imports;
+        if imports.is_empty() {
+            return None;
+        }
+        let world = self.app.world();
+        let shaders = world.resource::<Assets<Shader>>();
+        let held: HashSet<&ShaderImport> = shaders
+            .iter()
+            .map(|(_, shader)| &shader.import_path)
+            .collect();
+        let server = world.resource::<AssetServer>();
+        let known = |import: &ShaderImport| {
+            held.contains(import)
+                || matches!(import, ShaderImport::Custom(path) if server
+                    .get_handle::<Shader>(format!("embedded://{}.wesl", path.replace("::", "/")))
+                    .is_some())
+        };
+        let parent = |import: &ShaderImport| match import {
+            ShaderImport::Custom(path) => path
+                .rsplit_once("::")
+                .map(|(parent, _)| ShaderImport::Custom(parent.to_string())),
+            ShaderImport::AssetPath(path) => path
+                .rsplit_once('/')
+                .filter(|(parent, _)| !parent.is_empty())
+                .map(|(parent, _)| ShaderImport::AssetPath(parent.to_string())),
+        };
+        // Each import is a module, or an item of its parent module (Bevy lists both).
+        imports
+            .iter()
+            .rfind(|&import| {
+                !known(import)
+                    && !parent(import).is_some_and(|parent| known(&parent))
+                    && !imports
+                        .iter()
+                        .any(|child| parent(child).as_ref() == Some(import) && known(child))
+            })
+            .map(|import| match import {
+                ShaderImport::Custom(path) | ShaderImport::AssetPath(path) => path.clone(),
+            })
+    }
+
+    /// The WESL module of `source`: the one made before for an equal source while any material
+    /// holds it.
+    fn shader(&mut self, source: String) -> Handle<Shader> {
+        let mut shaders = self.app.world_mut().resource_mut::<Assets<Shader>>();
+        if let Some(handle) = self
+            .shaders
+            .get(&source)
+            .and_then(|id| shaders.get_strong_handle(*id))
+        {
+            return handle;
+        }
+        self.shaders.retain(|_, id| shaders.contains(*id));
+        self.shaders_made += 1;
+        let path = format!("embedded://tarve/scene3d/shader{}.wesl", self.shaders_made);
+        let handle = shaders.add(Shader::from_wesl(source.clone(), path));
+        self.shaders.insert(source, handle.id());
+        handle
+    }
+
+    /// The resources changed: every shader material binds them again.
+    fn rebind_shaders(&mut self) {
+        let ids: Vec<Arc<str>> = self
+            .records
+            .iter()
+            .filter(|(_, record)| {
+                record
+                    .material_props
+                    .as_ref()
+                    .is_some_and(|material| material.shader.is_some())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let Some(mut record) = self.records.remove(&id) else {
+                continue;
+            };
+            record.material_props = None;
+            self.apply_kind(&id, &mut record);
+            self.records.insert(id, record);
         }
     }
 
@@ -767,22 +1212,58 @@ impl World {
             }
             props::Kind::Mesh(geometry, material) => {
                 let mesh = self.mesh(geometry);
-                let material = self.material(record, &material);
-                self.app.world_mut().entity_mut(entity).insert((
+                let worn = record.material.clone();
+                let look = self.material(id, record, &material);
+                let mut entity = self.app.world_mut().entity_mut(entity);
+                entity.insert((
                     Mesh3d(mesh),
-                    MeshMaterial3d(material),
                     Pick {
                         node: id.clone(),
                         index: None,
                     },
                 ));
+                // A StandardMaterial changes in place: the entity keeps wearing it.
+                if look != worn {
+                    Look::put(look.as_ref(), &mut entity, None);
+                }
             }
-            props::Kind::Instances(geometry, material) => {
+            props::Kind::Instances {
+                geometry,
+                material,
+                billboard,
+            } => {
+                if billboard && !self.facing {
+                    self.app.add_systems(
+                        PostUpdate,
+                        face_camera
+                            .after(TransformSystems::Propagate)
+                            .before(VisibilitySystems::CheckVisibility),
+                    );
+                    self.facing = true;
+                }
                 let mesh = self.mesh(geometry);
-                let material = self.material(record, &material);
-                self.sync_copies(id, record, mesh, material);
+                let worn = record.material.clone();
+                let look = self.material(id, record, &material);
+                let switched = look != worn;
+                self.sync_copies(id, record, mesh, look, switched, billboard);
             }
-            props::Kind::Model { src, animation } => {
+            props::Kind::Model {
+                src,
+                animation,
+                material,
+                vertices,
+                indices,
+            } => {
+                let worn = match &material {
+                    Some(material) => self.material(id, record, material),
+                    None => {
+                        record.material = None;
+                        record.material_props = None;
+                        record.shader = None;
+                        record.texture = None;
+                        None
+                    }
+                };
                 let world = self.app.world_mut();
                 let reload = record.model.as_ref().is_none_or(|model| model.src != src);
                 if reload {
@@ -804,30 +1285,66 @@ impl World {
                         gltf,
                         content,
                         loaded: false,
+                        spawned: false,
                         clips: Vec::new(),
                         playing: None,
+                        originals: Vec::new(),
+                        worn: None,
+                        material_pending: false,
+                        vertices: None,
+                        writer: None,
+                        indices: None,
+                        indices_written: None,
+                        indices_told: false,
                     });
                 } else if let Some(model) = &mut record.model {
                     apply_animation(world, model, &animation);
+                }
+                if let Some(model) = &mut record.model {
+                    match &worn {
+                        None => model.unwear(world),
+                        Some(look) => model.rewear(world, look),
+                    }
+                    // Worn once the file's meshes are spawned (`after_update`); meshes already
+                    // wearing a StandardMaterial see its changes in place.
+                    model.material_pending = worn.is_some() && model.originals.is_empty();
+                    if model.vertices != vertices {
+                        model.vertices = vertices;
+                        model.writer = None;
+                    }
+                    if model.indices != indices {
+                        model.indices = indices;
+                        model.indices_written = None;
+                        model.indices_told = false;
+                        self.indices_due = true;
+                    }
                 }
             }
         }
     }
 
     /// `<instances>`' copies: one child entity each, sharing the mesh and material (Bevy draws
-    /// them in one instanced batch). Kept ones move, extra ones go, missing ones come.
+    /// them in one instanced batch). Kept ones move, extra ones go, missing ones come. A
+    /// billboard's copy lies facing +Z with its texture's top at +Y, turned by its `rz`.
     fn sync_copies(
         &mut self,
         id: &Arc<str>,
         record: &mut Record,
         mesh: Handle<Mesh>,
-        material: Handle<StandardMaterial>,
+        look: Option<Look>,
+        switched: bool,
+        billboard: bool,
     ) {
         let copies = props::instances(&record.version);
         let world = self.app.world_mut();
         let place = |copy: &[f32; 7]| {
+            let rotation = if billboard {
+                Quat::from_rotation_z(copy[5]) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            } else {
+                euler([copy[3], copy[4], copy[5]])
+            };
             Transform::from_xyz(copy[0], copy[1], copy[2])
-                .with_rotation(euler([copy[3], copy[4], copy[5]]))
+                .with_rotation(rotation)
                 .with_scale(Vec3::splat(copy[6]))
         };
         for surplus in record.copies.drain(copies.len().min(record.copies.len())..) {
@@ -835,32 +1352,58 @@ impl World {
                 entity.despawn();
             }
         }
-        // The material changes in place: only a new shape goes onto the copies kept.
+        // A StandardMaterial changes in place: only a new shape goes onto the copies kept.
         let same_mesh = record.mesh.as_ref() == Some(&mesh);
-        for (copy, entity) in copies.iter().zip(&record.copies) {
+        let turned = record.billboard != billboard;
+        for (index, (copy, entity)) in copies.iter().zip(&record.copies).enumerate() {
             let mut entity = world.entity_mut(*entity);
             entity.insert(place(copy));
             if !same_mesh {
                 entity.insert(Mesh3d(mesh.clone()));
             }
+            if switched {
+                Look::put(look.as_ref(), &mut entity, Some(index as u32));
+            }
+            if turned && billboard {
+                entity.insert(Billboard);
+            } else if turned {
+                entity.remove::<Billboard>();
+            }
         }
         record.mesh = Some(mesh.clone());
+        record.billboard = billboard;
         let parent = record.entity;
         let start = record.copies.len();
-        let spawned: Vec<Entity> = world
-            .spawn_batch(copies[start..].iter().enumerate().map(|(offset, copy)| {
+        let new = copies[start..].iter().enumerate().map(|(offset, copy)| {
+            let index = (start + offset) as u32;
+            (
+                index,
                 (
                     place(copy),
                     Mesh3d(mesh.clone()),
-                    MeshMaterial3d(material.clone()),
                     Pick {
                         node: id.clone(),
-                        index: Some((start + offset) as u32),
+                        index: Some(index),
                     },
                     ChildOf(parent),
-                )
-            }))
-            .collect();
+                ),
+            )
+        });
+        let spawned = match look {
+            Some(Look::Standard(material)) => spawn_copies(
+                world,
+                new.map(|(_, copy)| (copy, MeshMaterial3d(material.clone()))),
+                billboard,
+            ),
+            Some(Look::Shader(material)) => spawn_copies(
+                world,
+                new.map(|(index, copy)| {
+                    (copy, MeshMaterial3d(material.clone()), MeshTag::new(index))
+                }),
+                billboard,
+            ),
+            None => spawn_copies(world, new.map(|(_, copy)| copy), billboard),
+        };
         record.copies.extend(spawned);
     }
 
@@ -1069,9 +1612,12 @@ impl World {
         }
     }
 
-    /// Whether it moves by itself: a spin, a transition, a playing animation or a turning orbit.
+    /// Whether it moves by itself: a spin, a transition, a playing animation, a turning orbit or
+    /// compute passes, which run each frame.
     pub(crate) fn animating(&mut self) -> bool {
-        if self.orbit.as_ref().is_some_and(Orbit::moving) {
+        if self.orbit.as_ref().is_some_and(Orbit::moving)
+            || self.work.as_ref().is_some_and(gpu::Work::animates)
+        {
             return true;
         }
         let world = self.app.world_mut();
@@ -1116,13 +1662,179 @@ impl World {
             orbit.advance(dt);
         }
         self.place_orbit();
-        self.app.update();
+        if std::mem::take(&mut self.indices_due) {
+            self.write_indices();
+        }
+        self.update();
         let was_busy = self.busy;
         self.dirty = false;
+        if self.composer.is_some() {
+            self.take_checks();
+        }
         self.after_update();
+        if !self.shaders.is_empty() {
+            self.watch_pipelines();
+        }
         self.busy = self.pipelines_pending() || self.loading();
         // The render after the last pipeline or file came in shows everything.
         self.dirty |= was_busy && !self.busy;
+    }
+
+    /// What checking the shader materials' pipelines found as Bevy specialized them: an error is
+    /// the entity's, which wears no shader until its material or the resources change; a check
+    /// that came before the modules it imports loaded is made again with a new material.
+    fn take_checks(&mut self) {
+        let found: Vec<(Arc<str>, shader::Found)> = self
+            .records
+            .iter()
+            .filter_map(|(id, record)| Some((id.clone(), record.shader.as_ref()?.check.take()?)))
+            .collect();
+        for (id, found) in found {
+            let Some(mut record) = self.records.remove(&id) else {
+                continue;
+            };
+            match (found, record.material_props.clone()) {
+                (shader::Found::Error(message), Some(material)) => {
+                    let worn = record.material.clone();
+                    self.shader_failed(&id, &mut record, &material, message);
+                    // Taken off its entities as its kind is applied again.
+                    record.material = worn;
+                }
+                _ => record.material_props = None,
+            }
+            self.apply_kind(&id, &mut record);
+            self.records.insert(id, record);
+            self.dirty = true;
+        }
+    }
+
+    /// `<model indices>`: each spawned model's triangles go into the buffer it names, unless
+    /// written there since the resources last changed; a buffer it lacks is told once.
+    fn write_indices(&mut self) {
+        for (id, record) in &mut self.records {
+            let Some(model) = &mut record.model else {
+                continue;
+            };
+            let Some(buffer) = model.indices.as_deref().filter(|_| model.spawned) else {
+                continue;
+            };
+            let work = self.work.get_or_insert_with(|| gpu::Work::new(&self.gpu));
+            if model.indices_written == Some(work.generation()) {
+                continue;
+            }
+            model.indices_written = Some(work.generation());
+            if work.write_indices(self.app.world(), model.content, buffer) {
+                model.indices_told = false;
+            } else if !model.indices_told {
+                model.indices_told = true;
+                self.events.push(scene_event(
+                    id,
+                    "error",
+                    json!({"message": format!("indices: the scene has no buffer \"{buffer}\"")}),
+                ));
+            }
+        }
+    }
+
+    /// Bevy's update: with compute passes or vertex writes, their work is submitted between the
+    /// frame's animation and transforms (the main world's update) and its render (the render
+    /// world's), as `App::update` would run them.
+    fn update(&mut self) {
+        let runs = self.work.as_ref().is_some_and(|work| {
+            work.animates()
+                || self.records.values().any(|record| {
+                    record
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| model.writer.is_some())
+                })
+        });
+        if !runs && self.composer.is_none() {
+            self.app.update();
+            return;
+        }
+        let apps = self.app.sub_apps_mut();
+        apps.main.run_default_schedule();
+        // The shaders loaded or made in this update, for the pipelines its render specializes.
+        if let Some(composer) = &self.composer {
+            composer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .update(apps.main.world());
+        }
+        if let Some(work) = &mut self.work
+            && runs
+        {
+            let writers = self.records.iter_mut().filter_map(|(id, record)| {
+                let writer = record.model.as_mut()?.writer.as_mut()?;
+                Some((&**id, writer))
+            });
+            work.run(apps.main.world(), writers, &mut self.events);
+        }
+        for (_, sub_app) in apps.sub_apps.iter_mut() {
+            sub_app.extract(apps.main.world_mut());
+            sub_app.update();
+        }
+        apps.main.world_mut().clear_trackers();
+    }
+
+    /// Tells each entity whose shader material failed to compile (once per pipeline).
+    fn watch_pipelines(&mut self) {
+        let Some(cache) = self
+            .app
+            .get_sub_app(RenderApp)
+            .and_then(|render| render.world().get_resource::<PipelineCache>())
+        else {
+            return;
+        };
+        let count = cache.pipelines().count();
+        let watch = &mut self.pipeline_watch;
+        let mut looked = std::mem::take(&mut watch.waiting);
+        looked.extend(watch.seen..count);
+        watch.seen = count;
+        let mut failed = Vec::new();
+        for index in looked {
+            let Some(pipeline) = cache.pipelines().nth(index) else {
+                continue;
+            };
+            let PipelineDescriptor::RenderPipelineDescriptor(descriptor) = &pipeline.descriptor
+            else {
+                continue;
+            };
+            let Some(shader) = descriptor
+                .fragment
+                .as_ref()
+                .map(|fragment| fragment.shader.id())
+            else {
+                continue;
+            };
+            if !self.shaders.values().any(|id| *id == shader) {
+                continue;
+            }
+            match &pipeline.state {
+                CachedPipelineState::Ok(_) => {}
+                CachedPipelineState::Err(
+                    error @ (ShaderCacheError::ProcessShaderError(_)
+                    | ShaderCacheError::CreateShaderModule(_)),
+                ) => failed.push((shader, error.to_string())),
+                _ => watch.waiting.push(index),
+            }
+        }
+        for (shader, message) in failed {
+            for (id, record) in &self.records {
+                if record
+                    .shader
+                    .as_ref()
+                    .is_some_and(|state| state.shader == shader)
+                {
+                    self.events.push(scene_event(
+                        id,
+                        "error",
+                        json!({"message": format!("material.shader: {message}")}),
+                    ));
+                }
+            }
+        }
     }
 
     fn pipelines_pending(&self) -> bool {
@@ -1130,6 +1842,7 @@ impl World {
             .get_sub_app(RenderApp)
             .and_then(|render| render.world().get_resource::<PipelineCache>())
             .is_some_and(|cache| cache.waiting_pipelines().next().is_some())
+            || self.work.as_ref().is_some_and(gpu::Work::pipelines_pending)
     }
 
     fn loading(&self) -> bool {
@@ -1154,28 +1867,29 @@ impl World {
     fn after_update(&mut self) {
         let world = self.app.world_mut();
         for (id, record) in &mut self.records {
-            let props::Kind::Model { animation, .. } = &record.props.kind else {
-                if let Some((_, texture)) = &mut record.texture
-                    && let Some(handle) = texture.as_ref()
-                    && let RecursiveDependencyLoadState::Failed(error) = world
-                        .resource::<AssetServer>()
-                        .recursive_dependency_load_state(handle)
+            if let Some((_, texture)) = &mut record.texture
+                && let Some(handle) = texture.as_ref()
+                && let RecursiveDependencyLoadState::Failed(error) = world
+                    .resource::<AssetServer>()
+                    .recursive_dependency_load_state(handle)
+            {
+                self.events.push(scene_event(
+                    id,
+                    "error",
+                    json!({"message": format!("texture: {error}")}),
+                ));
+                *texture = None;
+                // A material waiting on an image never draws: it goes on without one.
+                if let Some(Look::Standard(handle)) = &record.material
+                    && let Some(mut material) = world
+                        .resource_mut::<Assets<StandardMaterial>>()
+                        .get_mut(handle)
                 {
-                    self.events.push(scene_event(
-                        id,
-                        "error",
-                        json!({"message": format!("texture: {error}")}),
-                    ));
-                    *texture = None;
-                    // A material waiting on an image never draws: it goes on without one.
-                    let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
-                    if let Some(material) = &record.material
-                        && let Some(mut material) = materials.get_mut(material)
-                    {
-                        material.base_color_texture = None;
-                    }
-                    self.dirty = true;
+                    material.base_color_texture = None;
                 }
+                self.dirty = true;
+            }
+            let props::Kind::Model { animation, .. } = &record.props.kind else {
                 continue;
             };
             let Some(model) = &mut record.model else {
@@ -1188,7 +1902,13 @@ impl World {
                 {
                     RecursiveDependencyLoadState::Loaded => {
                         model.loaded = true;
+                        self.dirty = true;
                         let Some(gltf) = world.resource::<Assets<Gltf>>().get(&model.gltf) else {
+                            self.events.push(scene_event(
+                                id,
+                                "error",
+                                json!({"message": "the file holds no glTF"}),
+                            ));
                             continue;
                         };
                         let names: HashMap<AssetId<AnimationClip>, String> = gltf
@@ -1214,17 +1934,19 @@ impl World {
                             .default_scene
                             .clone()
                             .or_else(|| gltf.scenes.first().cloned());
-                        if let Some(scene) = scene {
-                            world
-                                .entity_mut(model.content)
-                                .insert(WorldAssetRoot(scene));
-                        }
-                        let clips: Vec<&str> =
-                            model.clips.iter().map(|(name, _)| name.as_str()).collect();
-                        self.events
-                            .push(scene_event(id, "loaded", json!({"clips": clips})));
-                        // The next render spawns it.
-                        self.dirty = true;
+                        let spawned =
+                            scene.map_or(Ok(()), |scene| spawn_scene(world, &scene, model.content));
+                        model.spawned = spawned.is_ok();
+                        self.events.push(match spawned {
+                            Ok(()) => loaded_event(
+                                id,
+                                model,
+                                gpu::vertex_count(world, model.content),
+                                gpu::triangle_count(world, model.content),
+                            ),
+                            Err(message) => scene_event(id, "error", json!({"message": message})),
+                        });
+                        self.indices_due |= model.indices.is_some();
                     }
                     RecursiveDependencyLoadState::Failed(error) => {
                         model.loaded = true;
@@ -1236,7 +1958,23 @@ impl World {
                     }
                     _ => {}
                 }
+            }
+            if !model.spawned {
                 continue;
+            }
+            if model.material_pending
+                && let Some(material) = &record.material
+                && model.wear(world, material)
+            {
+                model.material_pending = false;
+                self.dirty = true;
+            }
+            if model.writer.is_none()
+                && let Some(buffer) = &model.vertices
+            {
+                let work = self.work.get_or_insert_with(|| gpu::Work::new(&self.gpu));
+                model.writer = Some(work.writer(world, model.content, buffer.clone()));
+                self.dirty = true;
             }
             if model.playing.is_none() && !model.clips.is_empty() {
                 apply_animation(world, model, animation);
@@ -1272,6 +2010,21 @@ impl World {
 
     pub(crate) fn take_events(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.events)
+    }
+
+    /// The Bevy world (tests).
+    #[cfg(test)]
+    pub(crate) fn bevy_world(&mut self) -> &mut bevy::prelude::World {
+        self.app.world_mut()
+    }
+
+    /// The contents of the `<buffer>` named `name` (tests).
+    #[cfg(test)]
+    pub(crate) fn read_buffer(&self, name: &str) -> Vec<u8> {
+        self.work
+            .as_ref()
+            .expect("the scene holds GPU resources")
+            .read_buffer(name)
     }
 
     /// The mesh, model or instance at `x`, `y` (device pixels in the scene's box): its node and
@@ -1379,6 +2132,64 @@ pub(crate) fn texture_image(size: (u32, u32)) -> ImageData {
         alpha_type: ImageAlphaType::AlphaPremultiplied,
         width: size.0,
         height: size.1,
+    }
+}
+
+/// A model's `loaded`: its clips' names, how many vertices its meshes hold and how many
+/// triangles `indices` writes.
+fn loaded_event(id: &str, model: &Model, vertices: usize, triangles: usize) -> Value {
+    let clips: Vec<&str> = model.clips.iter().map(|(name, _)| name.as_str()).collect();
+    scene_event(
+        id,
+        "loaded",
+        json!({"clips": clips, "vertices": vertices, "triangles": triangles}),
+    )
+}
+
+/// Spawns a glTF file's `scene` under `content` as Bevy's world spawner does, telling why it
+/// cannot (a type missing from the reflection registry) where that spawner panics; a scene that
+/// fails leaves nothing spawned.
+fn spawn_scene(
+    world: &mut bevy::prelude::World,
+    scene: &Handle<WorldAsset>,
+    content: Entity,
+) -> Result<(), String> {
+    let registry = world.resource::<AppTypeRegistry>().clone();
+    let mut entities = EntityHashMap::default();
+    let spawned = world.resource_scope(|world, assets: Mut<Assets<WorldAsset>>| {
+        let asset = assets.get(scene).ok_or("the file's scene is missing")?;
+        asset
+            .write_to_world_with(world, &mut entities, &registry)
+            .map_err(|error| error.to_string())
+    });
+    if let Err(message) = spawned {
+        for entity in entities.values().copied() {
+            if let Ok(entity) = world.get_entity_mut(entity) {
+                entity.despawn();
+            }
+        }
+        return Err(message);
+    }
+    for entity in entities.values().copied() {
+        if world.get::<ChildOf>(entity).is_none() {
+            world.entity_mut(content).add_child(entity);
+        }
+    }
+    Ok(())
+}
+
+/// Spawns `<instances>`' copies in one batch, as billboards or not.
+fn spawn_copies<B: Bundle<Effect: bevy::ecs::bundle::NoBundleEffect>>(
+    world: &mut bevy::prelude::World,
+    copies: impl Iterator<Item = B>,
+    billboard: bool,
+) -> Vec<Entity> {
+    if billboard {
+        world
+            .spawn_batch(copies.map(|copy| (copy, Billboard)))
+            .collect()
+    } else {
+        world.spawn_batch(copies).collect()
     }
 }
 

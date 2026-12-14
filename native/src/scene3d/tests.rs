@@ -100,15 +100,22 @@ fn a_box_lit_and_seen_by_a_camera_renders_into_the_scene_picture() {
 /// Tarve's Vello device as `GpuGraphics` asks for it: the scene renders on it, as it does when
 /// it shares the window's GPU.
 fn vello_like_gpu() -> Gpu {
+    gpu_with(wgpu::Limits::default())
+}
+
+/// A device as `vello_like_gpu`'s, held to `limits`.
+fn gpu_with(limits: wgpu::Limits) -> Gpu {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .expect("a GPU adapter for the scene");
-    let wanted =
-        wgpu::Features::CLEAR_TEXTURE | wgpu::Features::PIPELINE_CACHE | wgpu::Features::SHADER_F16;
+    let wanted = wgpu::Features::CLEAR_TEXTURE
+        | wgpu::Features::PIPELINE_CACHE
+        | wgpu::Features::SHADER_F16
+        | SCENE_FEATURES;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
         required_features: adapter.features() & wanted,
-        required_limits: wgpu::Limits::default(),
+        required_limits: limits,
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     }))
@@ -139,6 +146,34 @@ fn a_scene_renders_on_a_device_made_as_vellos_is() {
     let image = world.read_pixels().unwrap();
     assert_eq!((image.width, image.height), (96, 64));
     assert_box_drawn(&image);
+}
+
+#[test]
+fn a_scene_with_bloom_renders_without_a_gpu_error_on_a_device_made_as_vellos_is() {
+    let _turn = gpu_turn();
+    let root: Node = serde_json::from_value(json!({
+        "id": "root", "kind": "window", "style": {"width": 200, "height": 150},
+        "children": [{
+            "id": "scene", "kind": "scene", "style": {"width": 160, "height": 120},
+            "scene3d": {"background": "#102030", "bloom": true},
+            "children": box_scene(),
+        }],
+    }))
+    .unwrap();
+    let mut tree = Tree::new(root);
+    tree.compute(200.0, 150.0).unwrap();
+    let fault = Fault::default();
+    let mut world = world::World::new(&vello_like_gpu(), &fault);
+    world.sync(&tree, "scene");
+    world.resize((96, 64));
+    for _ in 0..12 {
+        if !world.wants_render() {
+            break;
+        }
+        world.render();
+    }
+    assert_eq!(fault.cause(), None, "no GPU error");
+    assert_box_drawn(&world.read_pixels().unwrap());
 }
 
 /// Vello's frame on the same device draws the scene's texture where the tree paints the scene,
@@ -1018,6 +1053,51 @@ const FOX: &str = concat!(
     "/../examples/assets/models/Fox.glb"
 );
 
+/// What every primitive of the meshes `FOX`'s nodes place adds up to, read from the file's own
+/// JSON chunk: `count` gives a primitive's share from the file and its accessors' counts.
+fn fox_sum(count: impl Fn(&Value, &dyn Fn(&Value) -> usize) -> usize) -> usize {
+    let bytes = std::fs::read(FOX).unwrap();
+    let length = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let gltf: Value = serde_json::from_slice(&bytes[20..20 + length]).unwrap();
+    let accessor = |index: &Value| {
+        gltf["accessors"][index.as_u64().unwrap() as usize]["count"]
+            .as_u64()
+            .unwrap() as usize
+    };
+    gltf["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|node| node["mesh"].as_u64())
+        .flat_map(|mesh| {
+            gltf["meshes"][mesh as usize]["primitives"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .map(|primitive| count(&primitive, &accessor))
+        .sum()
+}
+
+/// The vertices of every mesh `FOX`'s nodes place.
+fn fox_vertex_count() -> usize {
+    fox_sum(|primitive, count| count(&primitive["attributes"]["POSITION"]))
+}
+
+/// The triangles of `FOX`'s triangle-list primitives (glTF's default mode, 4): a third of their
+/// indices, or of their vertices without.
+fn fox_triangle_count() -> usize {
+    fox_sum(|primitive, count| {
+        if primitive["mode"].as_u64().unwrap_or(4) != 4 {
+            return 0;
+        }
+        match primitive.get("indices") {
+            Some(indices) => count(indices) / 3,
+            None => count(&primitive["attributes"]["POSITION"]) / 3,
+        }
+    })
+}
+
 /// Whether a pixel is `document`'s background, #102030.
 fn is_background(pixel: &[u8]) -> bool {
     pixel
@@ -1074,9 +1154,10 @@ fn a_skinned_animated_model_spawns_draws_and_moves() {
     };
     assert_eq!(
         events,
-        [
-            json!({"type": "scene", "id": "fox", "event": "loaded", "clips": ["Survey", "Walk", "Run"]})
-        ]
+        [json!({
+            "type": "scene", "id": "fox", "event": "loaded", "clips": ["Survey", "Walk", "Run"],
+            "vertices": fox_vertex_count(), "triangles": fox_triangle_count(),
+        })]
     );
     assert!(scenes.animating(), "a playing clip keeps frames coming");
     // Frames a running fox draws over a second (Bevy's clock lags its renders by one).
@@ -1091,6 +1172,1625 @@ fn a_skinned_animated_model_spawns_draws_and_moves() {
         image.data.data() != drawn.as_slice()
     });
     assert!(moved, "the running fox moved");
+}
+
+/// The fox under `scene3d` (plus a camera and a light), once it shows: the summed red and green
+/// of its drawn pixels.
+fn fox_colour(scenes: &mut Scenes, tree: &mut Tree, fox: Value) -> (u64, u64) {
+    let node: Node = serde_json::from_value(fox).unwrap();
+    tree.patch(vec![node]).unwrap();
+    tree.compute(200.0, 150.0).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let mut events = Vec::new();
+    let mut last = None;
+    loop {
+        events.extend(scenes.sync(tree, None, 1.0));
+        assert!(
+            !events.iter().any(|event| event["event"] == "error"),
+            "{events:?}"
+        );
+        if let Some(image) = tree.scene_frame("scene")
+            && drawn_pixels(image) > 160 * 120 / 50
+        {
+            let (mut red, mut green) = (0, 0);
+            for pixel in image.data.data().as_chunks::<4>().0 {
+                if !is_background(pixel) {
+                    red += u64::from(pixel[0]);
+                    green += u64::from(pixel[1]);
+                }
+            }
+            // Settled: the same picture twice.
+            if last == Some((red, green)) && !scenes.animating() {
+                return (red, green);
+            }
+            last = Some((red, green));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fox never settled: {events:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_models_material_is_worn_by_its_meshes_and_removing_it_gives_their_own_back() {
+    let _turn = gpu_turn();
+    let fox = |material: Value| {
+        json!({"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+            "scale": 0.02, "animation": {"playing": false}, "material": material,
+        }})
+    };
+    let green = json!({"color": "#000000", "emissive": "#00ff00", "emissiveIntensity": 2});
+    let mut tree = document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+        {"id": "sun", "kind": "light", "scene3d": {"type": "directional", "position": [2, 4, 3], "intensity": 8000}},
+        fox(green.clone()),
+    ]));
+    let mut scenes = Scenes::new();
+    let (red, worn) = fox_colour(&mut scenes, &mut tree, fox(green.clone()));
+    assert!(
+        worn > red * 2,
+        "the fox wears green: red {red}, green {worn}"
+    );
+    let (red, own) = fox_colour(&mut scenes, &mut tree, fox(Value::Null));
+    assert!(red > own, "the fox is orange again: red {red}, green {own}");
+    let (red, worn) = fox_colour(&mut scenes, &mut tree, fox(green));
+    assert!(worn > red * 2, "worn again: red {red}, green {worn}");
+    let red = json!({"color": "#000000", "emissive": "#ff0000", "emissiveIntensity": 2});
+    let (worn, green) = fox_colour(&mut scenes, &mut tree, fox(red));
+    assert!(
+        worn > green * 2,
+        "a change to the worn material shows: red {worn}, green {green}"
+    );
+}
+
+#[test]
+fn a_models_material_is_worn_from_the_first_frame_its_meshes_draw() {
+    let _turn = gpu_turn();
+    let mut world = world_of(&document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+        {"id": "sun", "kind": "light", "scene3d": {"type": "directional", "position": [2, 4, 3], "intensity": 8000}},
+        {"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+            "scale": 0.02, "animation": {"playing": false},
+            "material": {"color": "#000000", "emissive": "#00ff00", "emissiveIntensity": 2},
+        }},
+    ])));
+    let events = render_until_loaded(&mut world);
+    assert_eq!(events[0]["event"], "loaded", "{events:?}");
+    let mut drawn = 0;
+    for frame in 0..3 {
+        world.render();
+        let image = world.read_pixels().unwrap();
+        let (mut red, mut green) = (0u64, 0u64);
+        drawn = 0;
+        for pixel in image.data.data().as_chunks::<4>().0 {
+            if !is_background(pixel) {
+                drawn += 1;
+                red += u64::from(pixel[0]);
+                green += u64::from(pixel[1]);
+            }
+        }
+        assert!(
+            green >= red * 2,
+            "frame {frame}: the fox shows only in green: red {red}, green {green}"
+        );
+    }
+    assert!(drawn > 160 * 120 / 50, "the fox shows: {drawn} pixels");
+}
+
+/// A pixel's red, green and blue summed.
+fn brightness(pixel: [u8; 4]) -> u32 {
+    pixel[..3].iter().map(|channel| u32::from(*channel)).sum()
+}
+
+#[test]
+fn additive_copies_add_their_light_where_they_overlap() {
+    let _turn = gpu_turn();
+    let right_angle = std::f64::consts::FRAC_PI_2;
+    // Two unlit squares facing the camera, overlapping in the middle of the picture; the right
+    // one nearer.
+    let quads = |blend: &str| {
+        document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 4], "lookAt": [0, 0, 0]}},
+            {"id": "quads", "kind": "instances", "scene3d": {
+                "geometry": {"type": "plane", "size": [1.2, 1.2]},
+                "material": {"color": "#505050", "unlit": true, "blend": blend},
+                "instances": [-0.4, 0, 0, right_angle, 0, 0, 1, 0.4, 0, 0.01, right_angle, 0, 0, 1],
+            }},
+        ]))
+    };
+    let mut scenes = Scenes::new();
+    // 32 pixels a metre at 4 m (50° vertical field of view, 120 pixels high).
+    let (left, middle, right) = ((60, 60), (80, 60), (100, 60));
+    let mut tree = quads("additive");
+    assert!(settle(&mut scenes, &mut tree).is_empty());
+    let image = tree.scene_frame("scene").unwrap();
+    let [left, middle, right] = [left, middle, right].map(|(x, y)| brightness(pixel(image, x, y)));
+    assert!(
+        middle > left + 30 && middle > right + 30,
+        "the overlap is brighter than either alone: {left} {middle} {right}"
+    );
+    let mut tree = quads("normal");
+    settle(&mut scenes, &mut tree);
+    let image = tree.scene_frame("scene").unwrap();
+    let (alone, overlap) = (
+        brightness(pixel(image, 60, 60)),
+        brightness(pixel(image, 80, 60)),
+    );
+    assert!(
+        overlap.abs_diff(alone) < 10,
+        "without blending the nearer hides the other: {alone} {overlap}"
+    );
+}
+
+/// The pixels drawn over `document`'s background, and the width and height of the box they fill.
+fn drawn_box(image: &ImageData) -> (usize, u32, u32) {
+    let (mut count, mut low, mut high) = (0, (u32::MAX, u32::MAX), (0, 0));
+    for y in 0..image.height {
+        for x in 0..image.width {
+            if !is_background(&pixel(image, x, y)) {
+                count += 1;
+                low = (low.0.min(x), low.1.min(y));
+                high = (high.0.max(x), high.1.max(y));
+            }
+        }
+    }
+    if count == 0 {
+        return (0, 0, 0);
+    }
+    (count, high.0 - low.0 + 1, high.1 - low.1 + 1)
+}
+
+#[test]
+fn billboard_copies_face_the_camera_as_it_moves_under_a_turned_parent() {
+    let _turn = gpu_turn();
+    let right_angle = std::f64::consts::FRAC_PI_2;
+    // A tall card (0.5 m by 1.6 m) standing up facing +Z, in a group turned a quarter about Y:
+    // the turn leaves it edge-on to a camera in front unless it faces the camera.
+    let scene = |billboard: bool, camera: [f64; 3], rz: f64| {
+        document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": camera, "lookAt": [0, 0, 0]}},
+            {"id": "rig", "kind": "group", "scene3d": {"rotation": [0, right_angle, 0]}, "children": [
+                {"id": "cards", "kind": "instances", "scene3d": {
+                    "geometry": {"type": "plane", "size": [0.5, 1.6]},
+                    "material": {"color": "#ffffff", "unlit": true},
+                    "billboard": billboard,
+                    "instances": [0, 0, 0, right_angle, 0, rz, 1],
+                }},
+            ]},
+        ]))
+    };
+    let mut scenes = Scenes::new();
+    let mut seen = |billboard: bool, camera: [f64; 3], rz: f64| {
+        let mut tree = scene(billboard, camera, rz);
+        assert!(settle(&mut scenes, &mut tree).is_empty());
+        drawn_box(tree.scene_frame("scene").unwrap())
+    };
+    let (count, _, _) = seen(false, [0.0, 0.0, 4.0], 0.0);
+    assert!(
+        count < 40,
+        "a card that does not turn is edge-on: {count} pixels"
+    );
+    let (count, width, height) = seen(true, [0.0, 0.0, 4.0], 0.0);
+    assert!(
+        count > 400 && height > width * 2,
+        "a billboard shows its face upright: {count} pixels, {width}x{height}"
+    );
+    let (count, width, height) = seen(true, [4.0, 0.0, 0.0], 0.0);
+    assert!(
+        count > 400 && height > width * 2,
+        "and still does from the side: {count} pixels, {width}x{height}"
+    );
+    let (count, width, height) = seen(true, [4.0, 0.0, 0.0], right_angle);
+    assert!(
+        count > 400 && width > height * 2,
+        "its rz turns it on the screen: {count} pixels, {width}x{height}"
+    );
+}
+
+#[test]
+fn billboards_face_the_viewing_camera_beside_a_model_holding_cameras() {
+    let _turn = gpu_turn();
+    // A glTF file with only a camera: Bevy spawns it as a camera of the scene's world.
+    let file =
+        std::env::temp_dir().join(format!("tarve-scene3d-camera-{}.gltf", std::process::id()));
+    let gltf = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"camera": 0, "translation": [0, 0, 10]}],
+        "cameras": [{"type": "perspective", "perspective": {"yfov": 0.8, "znear": 0.1}}],
+    });
+    std::fs::write(&file, gltf.to_string()).unwrap();
+    let right_angle = std::f64::consts::FRAC_PI_2;
+    // A card standing edge-on to a camera at +Z unless it turns to face it.
+    let scene = |camera: [f64; 3]| {
+        document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": camera, "lookAt": [0, 0, 0]}},
+            {"id": "set", "kind": "model", "src": file.to_str().unwrap()},
+            {"id": "rig", "kind": "group", "scene3d": {"rotation": [0, right_angle, 0]}, "children": [
+                {"id": "cards", "kind": "instances", "scene3d": {
+                    "geometry": {"type": "plane", "size": [0.5, 1.6]},
+                    "material": {"color": "#ffffff", "unlit": true},
+                    "billboard": true,
+                    "instances": [0, 0, 0, 0, 0, 0, 1],
+                }},
+            ]},
+        ]))
+    };
+    let mut tree = scene([4.0, 0.0, 0.0]);
+    let mut scenes = Scenes::new();
+    let mut events = Vec::new();
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while events.is_empty() {
+        events.extend(scenes.sync(&mut tree, None, 1.0));
+        assert!(Instant::now() < deadline, "the model never loaded");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    events.extend(settle(&mut scenes, &mut tree));
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(
+        events,
+        [
+            json!({"type": "scene", "id": "set", "event": "loaded", "clips": [], "vertices": 0, "triangles": 0})
+        ]
+    );
+    // The camera moves once the file's camera is in the world.
+    let mut tree = scene([0.0, 0.0, 4.0]);
+    assert!(settle(&mut scenes, &mut tree).is_empty());
+    let (count, width, height) = drawn_box(tree.scene_frame("scene").unwrap());
+    assert!(
+        count > 400 && height > width * 2,
+        "the billboard faces the scene's camera: {count} pixels, {width}x{height}"
+    );
+}
+
+/// A buffer's bytes as the `f32`s a shader wrote.
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+/// Replaces the node with `node`'s id in `tree`.
+fn patch(tree: &mut Tree, node: Value) {
+    tree.patch(vec![serde_json::from_value(node).unwrap()])
+        .unwrap();
+    tree.compute(200.0, 150.0).unwrap();
+}
+
+/// A 4×4×4 volume a compute pass fills with its `color` uniform each frame, and a box whose
+/// additive shader material ray-marches it from the camera, in the box's own space.
+fn volume_scene(color: [f64; 4]) -> Value {
+    const MARCH: &str = "
+fn fragment(in: VertexOutput) -> vec4<f32> {
+    let to_box = local_from_world(in.instance_index);
+    let eye = (to_box * vec4<f32>(camera_position(), 1.0)).xyz;
+    let entry = (to_box * in.world_position).xyz;
+    let step = normalize(entry - eye) * (uniforms.size / 16.0);
+    var light = vec3<f32>(0.0);
+    var p = entry;
+    for (var i = 0; i < 32; i++) {
+        let uvw = p / uniforms.size + vec3<f32>(0.5);
+        if any(uvw < vec3<f32>(-0.001)) || any(uvw > vec3<f32>(1.001)) {
+            break;
+        }
+        light += textureSampleLevel(density, linear_sampler, uvw, 0.0).rgb / 16.0;
+        p += step;
+    }
+    return vec4<f32>(light, 1.0);
+}";
+    json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 4], "lookAt": [0, 0, 0]}},
+        {"id": "volume", "kind": "texture", "scene3d": {
+            "name": "density", "dimension": "3d", "size": [4, 4, 4], "format": "rgba16float",
+        }},
+        fill_pass(color),
+        {"id": "box", "kind": "mesh", "scene3d": {
+            "geometry": {"type": "box", "size": [1.6, 1.6, 1.6]},
+            "material": {"blend": "additive", "shader": {
+                "code": MARCH,
+                "bindings": {
+                    "density": {"texture": "density"},
+                    "linear_sampler": {"sampler": "linear"},
+                },
+                "uniforms": {"size": 1.6},
+            }},
+        }},
+    ])
+}
+
+fn fill_pass(color: [f64; 4]) -> Value {
+    json!({"id": "fill", "kind": "compute", "scene3d": {
+        "code": "@compute @workgroup_size(4, 4, 4)\n\
+                 fn main(@builtin(global_invocation_id) id: vec3<u32>) {\n    \
+                 textureStore(volume, id, uniforms.color);\n}",
+        "workgroups": [1, 1, 1],
+        "bindings": {"volume": {"texture": "density", "access": "write"}},
+        "uniforms": {"color": color},
+    }})
+}
+
+#[test]
+fn a_compute_pass_fills_a_3d_texture_that_an_additive_shader_material_ray_marches() {
+    let _turn = gpu_turn();
+    let mut tree = document(volume_scene([0.0, 1.0, 0.0, 1.0]));
+    let mut scenes = Scenes::new();
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(scenes.sync(&mut tree, None, 1.0));
+    }
+    assert!(events.is_empty(), "{events:?}");
+    assert!(
+        scenes.animating(),
+        "a scene holding compute keeps rendering"
+    );
+    let image = tree.scene_frame("scene").unwrap();
+    let middle = pixel(image, 80, 60);
+    assert!(
+        middle[1] > middle[0] + 60 && middle[1] > middle[2] + 60,
+        "the box shows the volume's green: {middle:?}"
+    );
+    assert!(
+        is_background(&pixel(image, 2, 2)),
+        "around it, the background"
+    );
+    // The pass runs each frame with its uniforms as they are now.
+    patch(&mut tree, fill_pass([1.0, 0.0, 0.0, 1.0]));
+    for _ in 0..2 {
+        events.extend(scenes.sync(&mut tree, None, 1.0));
+    }
+    assert!(events.is_empty(), "{events:?}");
+    let middle = pixel(tree.scene_frame("scene").unwrap(), 80, 60);
+    assert!(
+        middle[0] > middle[1] + 60 && middle[0] > middle[2] + 60,
+        "the volume, filled red, shows red: {middle:?}"
+    );
+}
+
+/// A compute pass of one invocation running `body` on the buffer `cells` (`array<f32>`).
+fn cells_pass(id: &str, body: &str) -> Value {
+    json!({"id": id, "kind": "compute", "scene3d": {
+        "code": format!("@compute @workgroup_size(1)\nfn main() {{\n    {body}\n}}"),
+        "bindings": {"cells": {"buffer": "cells", "access": "read_write"}},
+    }})
+}
+
+#[test]
+fn compute_passes_run_each_frame_in_tree_order_from_a_buffers_initial_data() {
+    let _turn = gpu_turn();
+    let tree = document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 4]}},
+        {"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16, "data": [10, 0, 0, 0]}},
+        cells_pass("count", "cells[0] = cells[0] + 1.0;"),
+        {"id": "rig", "kind": "group", "children": [
+            cells_pass("double", "cells[1] = cells[0] * 2.0;"),
+        ]},
+    ]));
+    let mut world = world::World::new(&vello_like_gpu(), &Fault::default());
+    world.sync(&tree, "scene");
+    world.resize((160, 120));
+    for _ in 0..5 {
+        world.render();
+    }
+    assert!(world.take_events().is_empty());
+    assert_eq!(
+        floats(&world.read_buffer("cells")),
+        [15.0, 30.0, 0.0, 0.0],
+        "five frames counted on 10, each doubled after its count"
+    );
+}
+
+#[test]
+fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
+    let _turn = gpu_turn();
+    let gpu = vello_like_gpu();
+    // A box whose shader reads a texel of `big`, which exists with the pass.
+    let scene = |with: bool| {
+        let mut entities = vec![
+            json!({"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 4]}}),
+            json!({"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}}),
+            json!({"id": "box", "kind": "mesh", "scene3d": {
+                "geometry": {"type": "box"},
+                "material": {"shader": {
+                    "code": "fn fragment(in: VertexOutput) -> vec4<f32> {\n    \
+                             return textureLoad(big, vec3<i32>(0), 0);\n}",
+                    "bindings": {"big": {"texture": "big"}},
+                }},
+            }}),
+        ];
+        if with {
+            entities.push(cells_pass("count", "cells[0] = cells[0] + 1.0;"));
+            entities.push(json!({"id": "big", "kind": "texture", "scene3d": {
+                "name": "big", "size": [64, 64, 64], "format": "rgba32float",
+            }}));
+        }
+        document(Value::Array(entities))
+    };
+    let allocated = || {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        gpu.device
+            .generate_allocator_report()
+            .expect("the backend reports its allocations")
+            .total_allocated_bytes
+    };
+    let mut world = world::World::new(&gpu, &Fault::default());
+    world.sync(&scene(true), "scene");
+    world.resize((160, 120));
+    for _ in 0..3 {
+        world.render();
+    }
+    world.read_pixels().unwrap();
+    assert!(world.take_events().is_empty());
+    let held = allocated();
+    assert_eq!(floats(&world.read_buffer("cells"))[0], 3.0);
+
+    world.sync(&scene(false), "scene");
+    for _ in 0..12 {
+        if !world.wants_render() {
+            break;
+        }
+        world.render();
+    }
+    assert!(
+        !world.wants_render(),
+        "without compute the scene stops rendering"
+    );
+    world.read_pixels().unwrap();
+    assert_eq!(
+        floats(&world.read_buffer("cells"))[0],
+        3.0,
+        "the pass no longer runs"
+    );
+    // 64³ texels of 16 bytes.
+    let freed = held.saturating_sub(allocated());
+    assert!(
+        freed >= 64 * 64 * 64 * 16,
+        "the texture is freed: {freed} bytes of {held} let go"
+    );
+    assert_eq!(
+        world.take_events(),
+        [json!({"type": "scene", "id": "box", "event": "error",
+            "message": "material.shader: \"big\": the scene has no texture \"big\""})],
+        "its material is told the texture went"
+    );
+}
+
+#[test]
+fn a_buffer_without_a_size_takes_the_length_of_its_new_data() {
+    let _turn = gpu_turn();
+    let cells = |data: Value| json!({"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "data": data}});
+    let mut tree = document(json!([cells(json!([1, 2, 3, 4]))]));
+    let mut world = world::World::new(&vello_like_gpu(), &Fault::default());
+    world.sync(&tree, "scene");
+    assert_eq!(floats(&world.read_buffer("cells")), [1.0, 2.0, 3.0, 4.0]);
+    patch(&mut tree, cells(json!([5, 6])));
+    world.sync(&tree, "scene");
+    assert_eq!(
+        floats(&world.read_buffer("cells")),
+        [5.0, 6.0],
+        "shorter data leaves no stale tail for a shader's arrayLength to reach"
+    );
+    patch(&mut tree, cells(json!([7, 8])));
+    world.sync(&tree, "scene");
+    assert_eq!(floats(&world.read_buffer("cells")), [7.0, 8.0]);
+    assert!(world.take_events().is_empty());
+}
+
+#[test]
+fn removing_the_buffer_a_models_vertices_go_to_frees_it() {
+    let _turn = gpu_turn();
+    let gpu = vello_like_gpu();
+    // Far more than the fox's vertices fill: its going shows in the allocator's report.
+    const SIZE: u64 = 16 << 20;
+    let scene = |with: bool| {
+        let mut entities = vec![
+            json!({"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}}),
+            json!({"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+                "scale": 0.02, "vertices": "points", "animation": {"playing": false},
+            }}),
+        ];
+        if with {
+            entities.push(json!({"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": SIZE}}));
+        }
+        document(Value::Array(entities))
+    };
+    let allocated = || {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        gpu.device
+            .generate_allocator_report()
+            .expect("the backend reports its allocations")
+            .total_allocated_bytes
+    };
+    let mut world = world::World::new(&gpu, &Fault::default());
+    world.sync(&scene(true), "scene");
+    world.resize((160, 120));
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let mut events = Vec::new();
+    while !events
+        .iter()
+        .any(|event: &Value| event["event"] == "loaded")
+    {
+        world.render();
+        events.extend(world.take_events());
+        assert!(
+            Instant::now() < deadline,
+            "the fox never loaded: {events:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // `loaded` comes as the fox spawns: Bevy draws it, and makes its per-frame buffers, in the
+    // renders after.
+    world.render();
+    world.render();
+    assert!(
+        floats(&world.read_buffer("points"))
+            .iter()
+            .any(|value| *value != 0.0),
+        "the fox's vertices are written: {events:?}"
+    );
+    let held = allocated();
+
+    world.sync(&scene(false), "scene");
+    world.render();
+    let freed = held.saturating_sub(allocated());
+    assert!(
+        freed >= SIZE,
+        "the buffer is freed: {freed} bytes of {held} let go"
+    );
+    assert_eq!(
+        world.take_events(),
+        [json!({"type": "scene", "id": "fox", "event": "error",
+            "message": "vertices: the scene has no buffer \"points\""})],
+        "the model is told its buffer went"
+    );
+}
+
+/// The first and last columns `image` draws over the background.
+fn drawn_columns(image: &ImageData) -> (u32, u32) {
+    let columns: Vec<u32> = (0..image.width)
+        .filter(|x| (0..image.height).any(|y| !is_background(&pixel(image, *x, y))))
+        .collect();
+    (columns[0], columns[columns.len() - 1])
+}
+
+/// How many of `image`'s drawn pixels are magenta, of how many.
+fn magenta_share(image: &ImageData) -> (usize, usize) {
+    let drawn: Vec<&[u8; 4]> = image
+        .data
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| !is_background(pixel.as_slice()))
+        .collect();
+    let magenta = drawn
+        .iter()
+        .filter(|pixel| pixel[0] > pixel[1] + 60 && pixel[2] > pixel[1] + 60)
+        .count();
+    (magenta, drawn.len())
+}
+
+/// `scenes`' picture once it shows the fox, nine tenths of it magenta, and once it is `still`,
+/// two renders the same.
+fn magenta_fox(scenes: &mut Scenes, tree: &mut Tree, still: bool) -> ImageData {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let mut last: Option<ImageData> = None;
+    let mut share = (0, 0);
+    loop {
+        let events = scenes.sync(tree, None, 1.0);
+        assert!(
+            !events.iter().any(|event| event["event"] == "error"),
+            "{events:?}"
+        );
+        if let Some(image) = tree.scene_frame("scene") {
+            share = magenta_share(image);
+            let (magenta, drawn) = share;
+            if drawn > 160 * 120 / 50 && magenta * 10 > drawn * 9 {
+                if !still
+                    || (!scenes.animating()
+                        && last
+                            .as_ref()
+                            .is_some_and(|last| last.data.data() == image.data.data()))
+                {
+                    return image.clone();
+                }
+                last = Some(image.clone());
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fox never showed in the shader's magenta: {} of {} pixels",
+            share.0,
+            share.1
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_shader_material_draws_a_skinned_model_as_it_runs_and_its_vertex_function_moves_it() {
+    let _turn = gpu_turn();
+    let code = "fn fragment(in: VertexOutput) -> vec4<f32> {\n    \
+                return vec4<f32>(1.0, 0.0, 1.0, 1.0);\n}\n\
+                fn shift(vertex: Vertex) -> VertexOutput {\n    \
+                var out = standard_vertex(vertex);\n    \
+                out.world_position.x += 0.5;\n    \
+                out.position = world_to_clip(out.world_position.xyz);\n    \
+                return out;\n}";
+    let fox = |playing: bool, vertex: Option<&str>| {
+        let mut shader = json!({"code": code});
+        if let Some(vertex) = vertex {
+            shader["vertex"] = json!(vertex);
+        }
+        json!({"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+            "scale": 0.02, "animation": {"clip": "Run", "playing": playing},
+            "material": {"shader": shader},
+        }})
+    };
+    let mut tree = document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+        fox(true, None),
+    ]));
+    let mut scenes = Scenes::new();
+    let first = magenta_fox(&mut scenes, &mut tree, false);
+    let moved = (0..30).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        scenes.sync(&mut tree, None, 1.0);
+        tree.scene_frame("scene").unwrap().data.data() != first.data.data()
+    });
+    assert!(moved, "the running fox moved, skinned under its shader");
+
+    patch(&mut tree, fox(false, None));
+    let (left, right) = drawn_columns(&magenta_fox(&mut scenes, &mut tree, true));
+    patch(&mut tree, fox(false, Some("shift")));
+    let (shifted_left, shifted_right) = drawn_columns(&magenta_fox(&mut scenes, &mut tree, true));
+    // Half a metre at 4 m is 16 pixels here.
+    assert!(
+        shifted_left >= left + 10 && shifted_right >= right + 10,
+        "the vertex function moves it right: {left}..{right} to {shifted_left}..{shifted_right}"
+    );
+}
+
+#[test]
+fn a_models_vertices_follow_its_animation_in_world_space_and_their_count_is_told() {
+    let _turn = gpu_turn();
+    let count = fox_vertex_count();
+    let fox = |x: f64, playing: bool| {
+        json!({"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+            "position": [x, 0, 0], "scale": 0.02, "vertices": "points",
+            "animation": {"clip": "Run", "playing": playing},
+        }})
+    };
+    let mut tree = document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+        {"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": count * 16}},
+        fox(0.0, true),
+    ]));
+    let mut scenes = Scenes::new();
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let loaded = loop {
+        let events = scenes.sync(&mut tree, None, 1.0);
+        assert!(
+            !events.iter().any(|event| event["event"] == "error"),
+            "{events:?}"
+        );
+        if let Some(loaded) = events.into_iter().find(|event| event["event"] == "loaded") {
+            break loaded;
+        }
+        assert!(Instant::now() < deadline, "the fox never loaded");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(
+        loaded["vertices"], count,
+        "every vertex of the file's meshes"
+    );
+    let mut read = |tree: &mut Tree| {
+        scenes.sync(tree, None, 1.0);
+        let world = scenes.world("scene").unwrap();
+        floats(&world.read_buffer("points"))
+            .as_chunks::<4>()
+            .0
+            .to_vec()
+    };
+    let first = read(&mut tree);
+    assert_eq!(first.len(), count);
+    assert!(
+        first
+            .iter()
+            .all(|p| p[3] == 1.0 && p[..3].iter().all(|v| v.is_finite() && v.abs() < 10.0)),
+        "world-space points"
+    );
+    assert!(
+        first.iter().any(|p| p[..3] != [0.0; 3]),
+        "written, not left at zero"
+    );
+    let moved = (0..30).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        read(&mut tree) != first
+    });
+    assert!(moved, "the points follow the running animation");
+
+    patch(&mut tree, fox(0.0, false));
+    let mut still = read(&mut tree);
+    for _ in 0..12 {
+        let next = read(&mut tree);
+        if next == still {
+            break;
+        }
+        still = next;
+    }
+    patch(&mut tree, fox(5.0, false));
+    let shifted = read(&mut tree);
+    assert!(
+        still.iter().zip(&shifted).all(|(a, b)| {
+            (b[0] - a[0] - 5.0).abs() < 1e-3
+                && (b[1] - a[1]).abs() < 1e-3
+                && (b[2] - a[2]).abs() < 1e-3
+        }),
+        "the model moved 5 m along x: so did every point"
+    );
+}
+
+#[test]
+fn a_failing_shader_or_compute_pass_tells_its_node_and_the_scene_renders_on() {
+    let _turn = gpu_turn();
+    let shader =
+        |code: &str, bindings: Value| json!({"shader": {"code": code, "bindings": bindings}});
+    let mut tree = document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 6]}},
+        {"id": "broken", "kind": "mesh", "scene3d": {
+            "geometry": {"type": "box"},
+            "material": shader("fn fragment(in: VertexOutput) -> vec4<f32> { return nothing; }", json!({})),
+        }},
+        {"id": "unbound", "kind": "mesh", "scene3d": {
+            "geometry": {"type": "box"}, "position": [2, 0, 0],
+            "material": shader(
+                "fn fragment(in: VertexOutput) -> vec4<f32> { return vec4<f32>(1.0); }",
+                json!({"data": {"buffer": "missing"}}),
+            ),
+        }},
+        {"id": "pass", "kind": "compute", "scene3d": {
+            "code": "@compute @workgroup_size(1)\nfn main() { undefined(); }",
+        }},
+    ]));
+    let mut scenes = Scenes::new();
+    let mut events = Vec::new();
+    for _ in 0..4 {
+        events.extend(scenes.sync(&mut tree, None, 1.0));
+    }
+    let errors: Vec<(String, String)> = events
+        .iter()
+        .map(|event| {
+            assert_eq!(event["event"], "error", "{event}");
+            (
+                event["id"].as_str().unwrap().to_string(),
+                event["message"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let ids: Vec<&str> = errors.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        ids.len(),
+        3,
+        "each failure is told once, to its own node: {errors:?}"
+    );
+    for (id, start) in [
+        ("broken", "material.shader: "),
+        (
+            "unbound",
+            "material.shader: \"data\": the scene has no buffer \"missing\"",
+        ),
+        ("pass", "compute: "),
+    ] {
+        assert!(
+            errors
+                .iter()
+                .any(|(node, message)| node == id && message.starts_with(start)),
+            "{id}: {errors:?}"
+        );
+    }
+    assert!(
+        is_background(&pixel(tree.scene_frame("scene").unwrap(), 2, 2)),
+        "the scene renders on"
+    );
+}
+
+/// A buffer's bytes as `u32`s.
+fn u32s(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
+}
+
+/// A world of `tree` on a GPU made as Vello's, sized to it.
+fn world_of(tree: &Tree) -> world::World {
+    let mut world = world::World::new(&vello_like_gpu(), &Fault::default());
+    world.sync(tree, "scene");
+    world.resize((160, 120));
+    world
+}
+
+/// Renders `world` until a model in it loads or fails: the events so far.
+fn render_until_loaded(world: &mut world::World) -> Vec<Value> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let mut events = Vec::new();
+    while !events
+        .iter()
+        .any(|event: &Value| event["event"] == "loaded" || event["event"] == "error")
+    {
+        world.render();
+        events.extend(world.take_events());
+        assert!(
+            Instant::now() < deadline,
+            "the model never loaded: {events:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    events
+}
+
+/// Renders `world` until it wants no frame: one that keeps rendering fails here.
+fn render_still(world: &mut world::World) {
+    for _ in 0..12 {
+        if !world.wants_render() {
+            return;
+        }
+        world.render();
+    }
+    panic!("the scene kept rendering: {:?}", world.take_events());
+}
+
+#[test]
+fn a_models_triangles_are_written_as_the_indices_of_its_vertices_in_order() {
+    let _turn = gpu_turn();
+    let (vertices, triangles) = (fox_vertex_count(), fox_triangle_count());
+    assert_eq!(
+        (vertices, triangles),
+        (1728, 576),
+        "Khronos' Fox: 576 triangles without an index buffer"
+    );
+    let mut world = world_of(&document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+        {"id": "tris", "kind": "buffer", "scene3d": {"name": "tris", "size": triangles * 12}},
+        {"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+            "scale": 0.02, "indices": "tris", "animation": {"playing": false},
+        }},
+    ])));
+    assert_eq!(
+        render_until_loaded(&mut world),
+        [json!({
+            "type": "scene", "id": "fox", "event": "loaded", "clips": ["Survey", "Walk", "Run"],
+            "vertices": vertices, "triangles": triangles,
+        })]
+    );
+    world.render();
+    assert_eq!(
+        u32s(&world.read_buffer("tris")),
+        (0..vertices as u32).collect::<Vec<_>>(),
+        "a mesh without indices draws its vertices in order"
+    );
+    assert!(world.take_events().is_empty());
+}
+
+/// A glTF primitive: its positions, its indices and its mode.
+type Primitive<'a> = (&'a [[f32; 3]], Option<&'a [u16]>, u32);
+
+/// A glTF binary of one mesh of `primitives`: each vertex's normal faces +Z (Bevy computes flat
+/// normals, and drops the indices, for a mesh without).
+fn glb(primitives: &[Primitive]) -> Vec<u8> {
+    let mut bin: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut add = |bin: &mut Vec<u8>, bytes: Vec<u8>, accessor: Value| {
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+        bin.extend(bytes);
+        let mut accessor = accessor;
+        accessor["bufferView"] = json!(views.len() - 1);
+        accessors.push(accessor);
+        accessors.len() - 1
+    };
+    let mut meshes = Vec::new();
+    for (positions, indices, mode) in primitives {
+        let floats = |vectors: &[[f32; 3]]| -> Vec<u8> {
+            vectors
+                .iter()
+                .flatten()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let axis = |pick: fn(f32, f32) -> f32| {
+            (0..3)
+                .map(|i| positions.iter().map(|p| p[i]).reduce(pick).unwrap())
+                .collect::<Vec<f32>>()
+        };
+        let count = positions.len();
+        let position = add(
+            &mut bin,
+            floats(positions),
+            json!({"componentType": 5126, "count": count, "type": "VEC3",
+                "min": axis(f32::min), "max": axis(f32::max)}),
+        );
+        let normal = add(
+            &mut bin,
+            floats(&vec![[0.0, 0.0, 1.0]; count]),
+            json!({"componentType": 5126, "count": count, "type": "VEC3"}),
+        );
+        let mut primitive =
+            json!({"attributes": {"POSITION": position, "NORMAL": normal}, "mode": mode});
+        if let Some(indices) = indices {
+            primitive["indices"] = json!(add(
+                &mut bin,
+                indices
+                    .iter()
+                    .flat_map(|index| index.to_le_bytes())
+                    .collect(),
+                json!({"componentType": 5123, "count": indices.len(), "type": "SCALAR"}),
+            ));
+        }
+        meshes.push(primitive);
+    }
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let mut json = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}], "meshes": [{"primitives": meshes}],
+        "buffers": [{"byteLength": bin.len()}], "bufferViews": views, "accessors": accessors,
+    })
+    .to_string()
+    .into_bytes();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut file = Vec::new();
+    file.extend(b"glTF");
+    file.extend(2u32.to_le_bytes());
+    file.extend(((12 + 8 + json.len() + 8 + bin.len()) as u32).to_le_bytes());
+    file.extend((json.len() as u32).to_le_bytes());
+    file.extend(b"JSON");
+    file.extend(json);
+    file.extend((bin.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(bin);
+    file
+}
+
+#[test]
+fn an_indexed_models_triangles_index_its_meshes_vertices_and_are_written_again_as_needed() {
+    let _turn = gpu_turn();
+    // A quad of two indexed triangles, a line (no triangles) and a triangle indexed backwards.
+    let quad: &[[f32; 3]] = &[
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let line: &[[f32; 3]] = &[[0.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+    let triangle: &[[f32; 3]] = &[[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]];
+    let (quad_indices, triangle_indices): (&[u16], &[u16]) = (&[0, 1, 2, 0, 2, 3], &[2, 1, 0]);
+    let file =
+        std::env::temp_dir().join(format!("tarve-scene3d-indexed-{}.glb", std::process::id()));
+    std::fs::write(
+        &file,
+        glb(&[
+            (quad, Some(quad_indices), 4),
+            (line, None, 1),
+            (triangle, Some(triangle_indices), 4),
+        ]),
+    )
+    .unwrap();
+    // The line's two vertices come between: the triangle's indices start at 6.
+    let expected: Vec<u32> = vec![0, 1, 2, 0, 2, 3, 8, 7, 6];
+    let positions: Vec<[f32; 3]> = quad.iter().chain(line).chain(triangle).copied().collect();
+    let scene = |size: usize, indices: &str| {
+        document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 6]}},
+            {"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": 9 * 16}},
+            {"id": "tris", "kind": "buffer", "scene3d": {"name": "tris", "size": size}},
+            {"id": "other", "kind": "buffer", "scene3d": {"name": "other", "size": 36}},
+            {"id": "shape", "kind": "model", "src": file.to_str().unwrap(), "scene3d": {
+                "vertices": "points", "indices": indices,
+            }},
+        ]))
+    };
+    let mut world = world_of(&scene(36, "tris"));
+    let events = render_until_loaded(&mut world);
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(
+        events,
+        [
+            json!({"type": "scene", "id": "shape", "event": "loaded", "clips": [],
+            "vertices": 9, "triangles": 3})
+        ]
+    );
+    // The vertex writer starts with the next render and writes with the one after.
+    world.render();
+    world.render();
+    let indices = u32s(&world.read_buffer("tris"));
+    assert_eq!(indices, expected);
+    let points = floats(&world.read_buffer("points"));
+    for index in &indices {
+        let at = *index as usize * 4;
+        assert_eq!(
+            points[at..at + 3],
+            positions[*index as usize],
+            "index {index} addresses that vertex as written"
+        );
+    }
+    // Made again at a new size, the buffer has them written again.
+    world.sync(&scene(48, "tris"), "scene");
+    world.render();
+    assert_eq!(u32s(&world.read_buffer("tris"))[..9], expected);
+    // Named another, it has them.
+    world.sync(&scene(48, "other"), "scene");
+    world.render();
+    assert_eq!(u32s(&world.read_buffer("other")), expected);
+    assert!(world.take_events().is_empty());
+}
+
+#[test]
+fn a_models_triangle_strips_are_written_as_three_js_lists_them_degenerate_triangles_kept() {
+    let _turn = gpu_turn();
+    // Two zigzag strips: one drawing its 5 vertices in order, one indexed with a corner repeated
+    // (its second and third triangles degenerate).
+    let strip: &[[f32; 3]] = &[
+        [-1.0, 0.0, 0.0],
+        [-1.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+    ];
+    let indexed: &[[f32; 3]] = &[
+        [-1.0, -2.0, 0.0],
+        [-1.0, -1.0, 0.0],
+        [0.0, -2.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [1.0, -2.0, 0.0],
+    ];
+    let indices: &[u16] = &[0, 1, 2, 2, 3, 4];
+    let file =
+        std::env::temp_dir().join(format!("tarve-scene3d-strips-{}.glb", std::process::id()));
+    std::fs::write(&file, glb(&[(strip, None, 5), (indexed, Some(indices), 5)])).unwrap();
+    let mut world = world_of(&document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 6]}},
+        {"id": "tris", "kind": "buffer", "scene3d": {"name": "tris", "size": 7 * 12}},
+        {"id": "shape", "kind": "model", "src": file.to_str().unwrap(), "scene3d": {
+            "indices": "tris",
+        }},
+    ])));
+    let events = render_until_loaded(&mut world);
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(
+        events,
+        [
+            json!({"type": "scene", "id": "shape", "event": "loaded", "clips": [],
+            "vertices": 10, "triangles": 7})
+        ]
+    );
+    world.render();
+    // three.js's `toTrianglesDrawMode`: triangle i of a strip is its corners i, i+1, i+2, every
+    // odd one reversed; the indexed strip's vertices start at 5.
+    assert_eq!(
+        u32s(&world.read_buffer("tris")),
+        [
+            0, 1, 2, 3, 2, 1, 2, 3, 4, 5, 6, 7, 7, 7, 6, 7, 7, 8, 9, 8, 7
+        ]
+    );
+    assert_eq!(world.fault(), None);
+    assert!(world.take_events().is_empty());
+}
+
+#[test]
+fn a_vertices_buffer_too_large_to_bind_is_told_once_until_it_changes() {
+    let _turn = gpu_turn();
+    let fits = (fox_vertex_count() * 16) as u64;
+    let too_large = wgpu::Limits::default().max_storage_buffer_binding_size + 16;
+    let scene = |size: u64, other: bool| {
+        let mut entities = vec![
+            json!({"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}}),
+            json!({"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": size}}),
+            json!({"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+                "scale": 0.02, "vertices": "points", "animation": {"playing": false},
+            }}),
+        ];
+        if other {
+            entities.push(
+                json!({"id": "other", "kind": "buffer", "scene3d": {"name": "other", "size": 16}}),
+            );
+        }
+        document(Value::Array(entities))
+    };
+    let mut world = world_of(&scene(too_large, false));
+    let mut events = render_until_loaded(&mut world);
+    for _ in 0..3 {
+        world.render();
+    }
+    // Another buffer made: the cause stays, and is not told again.
+    world.sync(&scene(too_large, true), "scene");
+    world.render();
+    world.render();
+    events.extend(world.take_events());
+    let told: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "error")
+        .collect();
+    assert_eq!(told.len(), 1, "told once: {events:?}");
+    assert_eq!(told[0]["id"], "fox");
+    assert!(
+        told[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("vertices: "),
+        "{told:?}"
+    );
+    // Made at a size it binds, the vertices are written.
+    world.sync(&scene(fits, true), "scene");
+    world.render();
+    world.render();
+    assert!(
+        floats(&world.read_buffer("points"))
+            .iter()
+            .any(|value| *value != 0.0),
+        "the fox's vertices are written"
+    );
+    assert!(world.take_events().is_empty());
+}
+
+#[test]
+fn a_vertices_buffer_smaller_than_a_vertex_is_told_to_its_model_not_the_device() {
+    let _turn = gpu_turn();
+    let scene = |size: usize| {
+        document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+            {"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": size}},
+            {"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+                "scale": 0.02, "vertices": "points", "animation": {"playing": false},
+            }},
+        ]))
+    };
+    // 8 bytes: half a `vec4<f32>`.
+    let mut world = world_of(&scene(8));
+    let mut events = render_until_loaded(&mut world);
+    for _ in 0..3 {
+        world.render();
+    }
+    events.extend(world.take_events());
+    assert_eq!(world.fault(), None, "nothing reached the device's handler");
+    let told: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "error")
+        .collect();
+    assert_eq!(told.len(), 1, "told once: {events:?}");
+    assert_eq!(told[0]["id"], "fox");
+    assert!(
+        told[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("vertices: "),
+        "{told:?}"
+    );
+    world.sync(&scene(fox_vertex_count() * 16), "scene");
+    world.render();
+    world.render();
+    assert!(
+        floats(&world.read_buffer("points"))
+            .iter()
+            .any(|value| *value != 0.0),
+        "the fox's vertices are written"
+    );
+    assert_eq!(world.fault(), None);
+    assert!(world.take_events().is_empty());
+}
+
+/// A glTF binary of `count` vertices (a multiple of 3): thin triangles side by side.
+fn many_triangles(count: usize) -> Vec<u8> {
+    let positions: Vec<[f32; 3]> = (0..count)
+        .map(|i| {
+            let x = (i / 3) as f32 * 1e-4;
+            match i % 3 {
+                0 => [x, 0.0, 0.0],
+                1 => [x, 1.0, 0.0],
+                _ => [x + 1e-4, 0.0, 0.0],
+            }
+        })
+        .collect();
+    glb(&[(&positions, None, 4)])
+}
+
+#[test]
+fn a_models_vertices_are_written_when_their_workgroups_overflow_one_dimension_of_the_gpu() {
+    let _turn = gpu_turn();
+    // 257 workgroups of 64: 16 by 16 by 2 on a GPU dispatching 16 per dimension (Bevy's own
+    // passes need 16).
+    let count = 16 * 16 * 64 + 2;
+    let file =
+        std::env::temp_dir().join(format!("tarve-scene3d-spread-{}.glb", std::process::id()));
+    std::fs::write(&file, many_triangles(count)).unwrap();
+    let scene = document(json!([
+        {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 6]}},
+        {"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": count * 16}},
+        {"id": "shape", "kind": "model", "src": file.to_str().unwrap(), "scene3d": {
+            "vertices": "points",
+        }},
+    ]));
+    let points = |gpu: &Gpu| {
+        let mut world = world::World::new(gpu, &Fault::default());
+        world.sync(&scene, "scene");
+        world.resize((160, 120));
+        let mut events = render_until_loaded(&mut world);
+        for _ in 0..4 {
+            world.render();
+        }
+        events.extend(world.take_events());
+        assert_eq!(world.fault(), None, "nothing reached the device's handler");
+        assert!(
+            !events.iter().any(|event| event["event"] == "error"),
+            "{events:?}"
+        );
+        floats(&world.read_buffer("points"))
+    };
+    let spread = points(&gpu_with(wgpu::Limits {
+        max_compute_workgroups_per_dimension: 16,
+        ..Default::default()
+    }));
+    let one_dimension = points(&vello_like_gpu());
+    let _ = std::fs::remove_file(&file);
+    assert!(
+        spread.as_chunks::<4>().0.iter().all(|p| p[3] == 1.0),
+        "every vertex written"
+    );
+    assert_eq!(
+        spread, one_dimension,
+        "as on a GPU dispatching them in one dimension"
+    );
+}
+
+#[test]
+fn a_model_whose_vertices_to_skin_overflow_a_gpu_buffer_is_told_to_its_model_not_the_device() {
+    let _turn = gpu_turn();
+    // Bevy's mesh buffers take a little over 1 MiB: a GPU whose buffers hold 1.25 MiB, and a
+    // model whose 48 bytes per vertex to skin take more.
+    let most = 5 << 18;
+    let count = (most as usize / 48 / 3 + 1) * 3;
+    let file = std::env::temp_dir().join(format!("tarve-scene3d-many-{}.glb", std::process::id()));
+    std::fs::write(&file, many_triangles(count)).unwrap();
+    let gpu = gpu_with(wgpu::Limits {
+        max_buffer_size: most,
+        ..Default::default()
+    });
+    let mut world = world::World::new(&gpu, &Fault::default());
+    world.sync(
+        &document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 6]}},
+            {"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": count * 16}},
+            {"id": "shape", "kind": "model", "src": file.to_str().unwrap(), "scene3d": {
+                "vertices": "points",
+            }},
+        ])),
+        "scene",
+    );
+    world.resize((160, 120));
+    let mut events = render_until_loaded(&mut world);
+    for _ in 0..3 {
+        world.render();
+    }
+    events.extend(world.take_events());
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(world.fault(), None, "nothing reached the device's handler");
+    let told: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "error")
+        .collect();
+    assert_eq!(told.len(), 1, "told once: {events:?}");
+    assert_eq!(told[0]["id"], "shape");
+    assert!(
+        told[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("vertices: "),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_skinning_pass_the_gpu_cannot_make_is_told_to_every_model_writing_vertices() {
+    let _turn = gpu_turn();
+    // No compute workgroups: the skinning pass cannot be made (Bevy preprocesses on the CPU).
+    let gpu = gpu_with(wgpu::Limits {
+        max_compute_workgroup_size_x: 0,
+        ..Default::default()
+    });
+    let size = fox_vertex_count() * 16;
+    let fox = |id: &str, buffer: &str| {
+        json!({"id": id, "kind": "model", "src": FOX, "scene3d": {
+            "scale": 0.02, "vertices": buffer, "animation": {"playing": false},
+        }})
+    };
+    let mut world = world::World::new(&gpu, &Fault::default());
+    world.sync(
+        &document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+            {"id": "a", "kind": "buffer", "scene3d": {"name": "a", "size": size}},
+            {"id": "b", "kind": "buffer", "scene3d": {"name": "b", "size": size}},
+            fox("left", "a"),
+            fox("right", "b"),
+        ])),
+        "scene",
+    );
+    world.resize((160, 120));
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let mut events = Vec::new();
+    while events
+        .iter()
+        .filter(|event: &&Value| event["event"] == "loaded")
+        .count()
+        < 2
+    {
+        world.render();
+        events.extend(world.take_events());
+        assert!(
+            Instant::now() < deadline,
+            "the foxes never loaded: {events:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..3 {
+        world.render();
+    }
+    events.extend(world.take_events());
+    let mut told: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|event| event["event"] == "error")
+        .map(|event| {
+            (
+                event["id"].as_str().unwrap(),
+                event["message"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    told.sort();
+    assert_eq!(told.len(), 2, "each model told once: {told:?}");
+    assert_eq!(
+        (told[0].0, told[1].0),
+        ("left", "right"),
+        "each model told once: {told:?}"
+    );
+    assert!(
+        told[0].1.starts_with("vertices: ") && told[0].1 == told[1].1,
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_shader_pipeline_the_gpu_would_refuse_tells_its_node_and_the_scene_renders_on() {
+    let _turn = gpu_turn();
+    let shader = |id: &str, code: &str, vertex: Option<&str>, bindings: Value| {
+        let mut shader = json!({"code": code, "bindings": bindings});
+        if let Some(vertex) = vertex {
+            shader["vertex"] = json!(vertex);
+        }
+        json!({"id": id, "kind": "mesh", "scene3d": {
+            "geometry": {"type": "box"}, "position": [0, 0, -3], "material": {"shader": shader},
+        }})
+    };
+    // More storage buffers than a stage may bind once Bevy's view and mesh add theirs.
+    let crowded: serde_json::Map<String, Value> = (0..6)
+        .map(|i| (format!("b{i}"), json!({"buffer": "cells"})))
+        .collect();
+    let mut entities = box_scene().as_array().unwrap().clone();
+    entities.extend([
+        json!({"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}}),
+        shader(
+            "reads",
+            "fn fragment(in: VertexOutput) -> vec4<f32> {\n    cells[0] = 1.0;\n    \
+             return vec4<f32>(1.0);\n}\n\
+             fn lift(vertex: Vertex) -> VertexOutput {\n    \
+             var out = standard_vertex(vertex);\n    out.position.y += cells[1];\n    \
+             return out;\n}",
+            Some("lift"),
+            json!({"cells": {"buffer": "cells", "access": "read_write"}}),
+        ),
+        shader(
+            "large",
+            "fn fragment(in: VertexOutput) -> vec4<f32> {\n    return cells[3];\n}",
+            None,
+            json!({"cells": {"buffer": "cells", "type": "array<vec4<f32>, 4>"}}),
+        ),
+        shader(
+            "crowded",
+            "fn fragment(in: VertexOutput) -> vec4<f32> {\n    \
+             return vec4<f32>(b0[0] + b1[0] + b2[0] + b3[0] + b4[0] + b5[0]);\n}",
+            None,
+            Value::Object(crowded),
+        ),
+    ]);
+    let mut world = world_of(&document(Value::Array(entities)));
+    render_still(&mut world);
+    assert_eq!(world.fault(), None, "nothing reached the device's handler");
+    let mut events = world.take_events();
+    events.sort_by_key(|event| event["id"].as_str().unwrap().to_string());
+    let told: Vec<(&str, &str)> = events
+        .iter()
+        .map(|event| {
+            assert_eq!(event["event"], "error", "{event}");
+            (
+                event["id"].as_str().unwrap(),
+                event["message"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(told.len(), 3, "each told once: {told:?}");
+    assert_eq!(told[0].0, "crowded");
+    assert!(
+        told[0].1.starts_with("material.shader: ") && told[0].1.contains("StorageBuffers"),
+        "{told:?}"
+    );
+    assert_eq!(
+        told[1..],
+        [
+            (
+                "large",
+                "material.shader: \"cells\": its type takes 64 bytes, more than its buffer's 16"
+            ),
+            (
+                "reads",
+                "material.shader: \"cells\": the vertex function cannot use a binding the \
+                 shader writes"
+            ),
+        ]
+    );
+    assert_box_drawn(&world.read_pixels().unwrap());
+}
+
+#[test]
+fn a_resource_name_held_twice_is_told_to_the_node_not_holding_it_wherever_it_is() {
+    let _turn = gpu_turn();
+    let cells = |id: &str, data: [u32; 2]| json!({"id": id, "kind": "buffer", "scene3d": {"name": "cells", "data": data}});
+    let mut world = world_of(&document(json!([cells("first", [1, 2])])));
+    assert_eq!(floats(&world.read_buffer("cells")), [1.0, 2.0]);
+    // A second node of the name comes before the first in the tree.
+    world.sync(
+        &document(json!([cells("second", [3, 4]), cells("first", [1, 2])])),
+        "scene",
+    );
+    assert_eq!(
+        world.take_events(),
+        [json!({"type": "scene", "id": "second", "event": "error",
+            "message": "another buffer or texture of the scene is named \"cells\""})]
+    );
+    assert_eq!(
+        floats(&world.read_buffer("cells")),
+        [1.0, 2.0],
+        "the first keeps it"
+    );
+    world.sync(&document(json!([cells("second", [3, 4])])), "scene");
+    assert!(world.take_events().is_empty());
+    assert_eq!(
+        floats(&world.read_buffer("cells")),
+        [3.0, 4.0],
+        "the first gone, the second holds the name"
+    );
+}
+
+#[test]
+fn a_pass_or_shader_binding_a_missing_resource_is_told_once_as_other_resources_change() {
+    let _turn = gpu_turn();
+    let scene = |others: usize| {
+        let mut entities = vec![
+            json!({"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 4]}}),
+            json!({"id": "pass", "kind": "compute", "scene3d": {
+                "code": "@compute @workgroup_size(1)\nfn main() {\n    data[0] = 1.0;\n}",
+                "bindings": {"data": {"buffer": "missing", "access": "read_write"}},
+            }}),
+            json!({"id": "box", "kind": "mesh", "scene3d": {
+                "geometry": {"type": "box"},
+                "material": {"shader": {
+                    "code": "fn fragment(in: VertexOutput) -> vec4<f32> {\n    \
+                             return vec4<f32>(data[0]);\n}",
+                    "bindings": {"data": {"buffer": "missing"}},
+                }},
+            }}),
+        ];
+        entities.extend((0..others).map(|i| {
+            json!({"id": format!("o{i}"), "kind": "buffer", "scene3d": {"name": format!("o{i}"), "size": 16}})
+        }));
+        document(Value::Array(entities))
+    };
+    let mut world = world_of(&scene(0));
+    for _ in 0..3 {
+        world.render();
+    }
+    let told: Vec<Value> = world
+        .take_events()
+        .iter()
+        .map(|event| event["id"].clone())
+        .collect();
+    assert_eq!(told, [json!("pass"), json!("box")]);
+    for others in [1, 2, 0] {
+        world.sync(&scene(others), "scene");
+        for _ in 0..3 {
+            world.render();
+        }
+        assert_eq!(
+            world.take_events(),
+            Vec::<Value>::new(),
+            "an unrelated buffer made or gone tells nothing again"
+        );
+    }
+}
+
+#[test]
+fn a_shader_imports_from_bevys_library_and_a_missing_module_is_told_without_waiting_for_it() {
+    let _turn = gpu_turn();
+    // The shader reads the item it imports.
+    let scene = |module: &str, item: &str| {
+        document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 0, 4]}},
+            {"id": "box", "kind": "mesh", "scene3d": {
+                "geometry": {"type": "box", "size": [1.6, 1.6, 1.6]},
+                "material": {"shader": {"code": format!(
+                    "import {module}::{item};\n\
+                     fn fragment(in: VertexOutput) -> vec4<f32> {{\n    \
+                     return vec4<f32>({item} / 4.0, 0.0, 0.0, 1.0);\n}}"
+                )}},
+            }},
+        ]))
+    };
+    let mut world = world_of(&scene("bevy_render::maths", "PI"));
+    render_still(&mut world);
+    assert!(world.take_events().is_empty());
+    let middle = pixel(&world.read_pixels().unwrap(), 80, 60);
+    assert!(
+        middle[0] > middle[2] + 60,
+        "the box shows PI / 4 in red: {middle:?}"
+    );
+    world.sync(&scene("nowhere", "thing"), "scene");
+    render_still(&mut world);
+    assert_eq!(
+        world.take_events(),
+        [json!({"type": "scene", "id": "box", "event": "error",
+            "message": "material.shader: no module to import as `nowhere::thing`"})]
+    );
+}
+
+#[test]
+fn a_model_whose_scene_cannot_spawn_reports_an_error_and_the_scene_settles() {
+    let _turn = gpu_turn();
+    let camera = json!({"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4]}});
+    let mut world = world_of(&document(json!([camera])));
+    render_still(&mut world);
+    // A registry without the types the file's scene is made of, where Bevy's spawner panics.
+    world
+        .bevy_world()
+        .insert_resource(bevy::ecs::reflect::AppTypeRegistry::default());
+    world.sync(
+        &document(
+            json!([camera, {"id": "fox", "kind": "model", "src": FOX, "scene3d": {"scale": 0.02}}]),
+        ),
+        "scene",
+    );
+    let events = render_until_loaded(&mut world);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        (&events[0]["id"], &events[0]["event"]),
+        (&json!("fox"), &json!("error"))
+    );
+    assert!(
+        events[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("world contains"),
+        "{events:?}"
+    );
+    render_still(&mut world);
+    assert!(world.take_events().is_empty());
 }
 
 #[test]

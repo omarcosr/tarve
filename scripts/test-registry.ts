@@ -116,15 +116,16 @@ export const SCENARIOS: Scenario[] = [
   bun("notify", "scripts/smoke-notify.tsx", ["tray", "notify"], { script: "smoke:notify" }),
   // Video, audio and surfaces (ffmpeg on PATH makes the clips)
   bun("video", "scripts/smoke-video.tsx", ["video", "ffmpeg", "slow"], { script: "smoke:video" }),
-  bun("video-layers", "scripts/smoke-video-layers.tsx", ["video", "ffmpeg"], { platforms: WIN, script: "smoke:video-layers" }),
+  // Their screenshots (video-layers/screen.ps1) press Alt to bring the window to the front.
+  bun("video-layers", "scripts/smoke-video-layers.tsx", ["video", "ffmpeg"], { platforms: WIN, foreground: true, script: "smoke:video-layers" }),
   bun("video-formats", "scripts/smoke-video-formats.tsx", ["video", "ffmpeg"], { script: "smoke:video-formats" }),
-  bun("video-idle", "scripts/smoke-video-idle.tsx", ["video", "ffmpeg", "slow"], { platforms: WIN }),
-  bun("video-offscreen", "scripts/smoke-video-offscreen.tsx", ["video", "ffmpeg", "slow"], { platforms: WIN }),
+  bun("video-idle", "scripts/smoke-video-idle.tsx", ["video", "ffmpeg", "slow"], { platforms: WIN, foreground: true }),
+  bun("video-offscreen", "scripts/smoke-video-offscreen.tsx", ["video", "ffmpeg", "slow"], { platforms: WIN, foreground: true }),
   bun("video-remote", "scripts/smoke-video-remote.tsx", ["video", "ffmpeg", "network"]),
   bun("video-short-audio", "scripts/smoke-video-short-audio.tsx", ["video", "audio", "ffmpeg"]),
   bun("video-url", "scripts/smoke-video-url.tsx", ["video", "ffmpeg", "network"]),
   bun("media", "scripts/smoke-media.tsx", ["video", "audio"], { script: "smoke:media" }),
-  // Their screenshots (video-layers/screen.ps1) press Alt to bring the window to the front.
+  // Same Alt-pressing screenshots.
   bun("surface", "scripts/smoke-surface.tsx", ["video", "surface"], { platforms: WIN, foreground: true, script: "smoke:surface" }),
   bun("surface-mpv", "scripts/smoke-surface-mpv.tsx", ["video", "surface", "slow"], { platforms: ["win32", "linux"], foreground: true, script: "smoke:surface-mpv" }),
   // Devtools and MCP

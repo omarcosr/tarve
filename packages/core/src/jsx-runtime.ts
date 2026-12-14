@@ -410,6 +410,9 @@ export namespace JSX {
     mesh: import("./scene").MeshProps;
     model: import("./scene").ModelProps;
     instances: import("./scene").InstancesProps;
+    buffer: import("./scene").BufferProps;
+    texture: import("./scene").TextureProps;
+    compute: import("./scene").ComputeProps;
     abbr: TextElementProps & { title?: string };
     fieldset: IntrinsicFlowProps;
     legend: IntrinsicFlowProps;

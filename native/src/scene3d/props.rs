@@ -248,6 +248,320 @@ impl Geometry {
     }
 }
 
+/// `material.blend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Blend {
+    /// Opaque, or alpha-blended when the colour's alpha or `opacity` is below 1.
+    Normal,
+    /// Alpha-blended whatever the alpha, writing no depth.
+    Alpha,
+    /// Adds its light to what is behind it, writing no depth.
+    Additive,
+}
+
+/// `material.side`: the faces drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Side {
+    Front,
+    Back,
+    Double,
+}
+
+/// How a shader uses a resource it binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Access {
+    /// A texture read through a sampler or `textureLoad`.
+    Sampled,
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl Access {
+    fn read(value: Option<&Value>, default: Self) -> Self {
+        match value.and_then(Value::as_str) {
+            Some("sampled") => Self::Sampled,
+            Some("read") => Self::Read,
+            Some("write") => Self::Write,
+            Some("read_write") => Self::ReadWrite,
+            _ => default,
+        }
+    }
+
+    pub(crate) fn writes(self) -> bool {
+        matches!(self, Self::Write | Self::ReadWrite)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Address {
+    Clamp,
+    Repeat,
+    Mirror,
+}
+
+/// One named binding of a shader: a `<buffer>`, a `<texture>` or a sampler.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Binding {
+    Buffer {
+        resource: String,
+        access: Access,
+        /// The WGSL type the shader sees it as.
+        wgsl: String,
+    },
+    Texture {
+        resource: String,
+        access: Access,
+    },
+    Sampler {
+        linear: bool,
+        address: Address,
+    },
+}
+
+impl Binding {
+    fn read(value: &Value) -> Option<Self> {
+        let value = value.as_object()?;
+        if let Some(resource) = value.get("buffer").and_then(Value::as_str) {
+            return Some(Self::Buffer {
+                resource: resource.to_string(),
+                access: match Access::read(value.get("access"), Access::Read) {
+                    Access::Sampled | Access::Read => Access::Read,
+                    _ => Access::ReadWrite,
+                },
+                wgsl: value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("array<f32>")
+                    .to_string(),
+            });
+        }
+        if let Some(resource) = value.get("texture").and_then(Value::as_str) {
+            return Some(Self::Texture {
+                resource: resource.to_string(),
+                access: Access::read(value.get("access"), Access::Sampled),
+            });
+        }
+        let filter = value.get("sampler").and_then(Value::as_str)?;
+        Some(Self::Sampler {
+            linear: filter != "nearest",
+            address: match value.get("address").and_then(Value::as_str) {
+                Some("repeat") => Address::Repeat,
+                Some("mirror") => Address::Mirror,
+                _ => Address::Clamp,
+            },
+        })
+    }
+}
+
+/// A shader's bindings by WGSL name, and its uniform block: 1 to 4 numbers each (`f32`,
+/// `vec2/3/4<f32>`) or 16 (`mat4x4<f32>`, column by column).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Bindings {
+    pub resources: Vec<(String, Binding)>,
+    pub uniforms: Vec<(String, Vec<f32>)>,
+}
+
+impl Bindings {
+    fn read(value: &Value) -> Self {
+        let resources = value["bindings"]
+            .as_object()
+            .map_or_else(Vec::new, |bindings| {
+                bindings
+                    .iter()
+                    .filter_map(|(name, binding)| Some((name.clone(), Binding::read(binding)?)))
+                    .collect()
+            });
+        let uniforms = value["uniforms"]
+            .as_object()
+            .map_or_else(Vec::new, |uniforms| {
+                uniforms
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        let values: Vec<f32> = match value {
+                            Value::Array(items) => {
+                                items.iter().map(number).collect::<Option<_>>()?
+                            }
+                            other => vec![number(other)?],
+                        };
+                        matches!(values.len(), 1..=4 | 16).then(|| (name.clone(), values))
+                    })
+                    .collect()
+            });
+        Self {
+            resources,
+            uniforms,
+        }
+    }
+
+    /// Equal but for the uniforms' values: the same shader and bind group layout serve both.
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.resources == other.resources
+            && self.uniforms.len() == other.uniforms.len()
+            && self
+                .uniforms
+                .iter()
+                .zip(&other.uniforms)
+                .all(|((a, x), (b, y))| a == b && x.len() == y.len())
+    }
+}
+
+/// `material.shader`: the app's WGSL functions drawing the surface.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Shader {
+    pub code: String,
+    pub fragment: String,
+    /// The app's vertex function; Bevy's mesh vertex stage when `None`.
+    pub vertex: Option<String>,
+    pub bindings: Bindings,
+}
+
+impl Shader {
+    fn read(value: &Value) -> Option<Self> {
+        let code = value["code"].as_str()?.to_string();
+        Some(Self {
+            code,
+            fragment: value["fragment"].as_str().unwrap_or("fragment").to_string(),
+            vertex: value["vertex"].as_str().map(str::to_string),
+            bindings: Bindings::read(value),
+        })
+    }
+
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.fragment == other.fragment
+            && self.vertex == other.vertex
+            && self.bindings.same_layout(&other.bindings)
+    }
+}
+
+/// `<compute>`: the app's WGSL compute entry point, run each frame.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Compute {
+    pub code: String,
+    pub entry: String,
+    pub workgroups: [u32; 3],
+    pub bindings: Bindings,
+}
+
+pub(crate) fn compute(node: &Node) -> Compute {
+    let value = &node.extra().scene3d;
+    let count = |value: &Value| {
+        value
+            .as_u64()
+            .map_or(1, |n| n.min(u64::from(u32::MAX)) as u32)
+    };
+    let workgroups = match &value["workgroups"] {
+        Value::Array(counts) => {
+            let mut workgroups = [1; 3];
+            for (slot, value) in workgroups.iter_mut().zip(counts) {
+                *slot = count(value);
+            }
+            workgroups
+        }
+        other => [count(other), 1, 1],
+    };
+    Compute {
+        code: value["code"].as_str().unwrap_or_default().to_string(),
+        entry: value["entry"].as_str().unwrap_or("main").to_string(),
+        workgroups,
+        bindings: Bindings::read(value),
+    }
+}
+
+/// A `<texture>`'s texel format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Format {
+    Rgba8Unorm,
+    Rgba16Float,
+    Rgba32Float,
+    R32Float,
+    Rg32Float,
+}
+
+impl Format {
+    /// Its WGSL name, as a storage texture's format.
+    pub(crate) fn wgsl(self) -> &'static str {
+        match self {
+            Self::Rgba8Unorm => "rgba8unorm",
+            Self::Rgba16Float => "rgba16float",
+            Self::Rgba32Float => "rgba32float",
+            Self::R32Float => "r32float",
+            Self::Rg32Float => "rg32float",
+        }
+    }
+}
+
+/// A `<buffer>` or `<texture>`'s description: what it is made from, not its contents.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Resource {
+    Buffer {
+        size: u64,
+        /// `data`, as the bytes it starts with (`dataType`: f32, u32 or i32 each).
+        data: Option<Vec<u8>>,
+    },
+    Texture {
+        size: [u32; 3],
+        three_d: bool,
+        format: Format,
+    },
+}
+
+/// A `<buffer>` or `<texture>` node's name and description; `None` without a name.
+pub(crate) fn resource(node: &Node) -> Option<(String, Resource)> {
+    let value = &node.extra().scene3d;
+    let name = value["name"].as_str().filter(|name| !name.is_empty())?;
+    let resource = match node.kind {
+        NodeKind::Buffer => {
+            let kind = value["dataType"].as_str();
+            let data = value["data"].as_array().map(|values| {
+                let mut bytes = Vec::with_capacity(values.len() * 4);
+                for value in values {
+                    bytes.extend_from_slice(&match kind {
+                        Some("u32") => (value.as_u64().unwrap_or(0) as u32).to_le_bytes(),
+                        Some("i32") => (value.as_i64().unwrap_or(0) as i32).to_le_bytes(),
+                        _ => number(value).unwrap_or(0.0).to_le_bytes(),
+                    });
+                }
+                bytes
+            });
+            Resource::Buffer {
+                size: value["size"].as_u64().unwrap_or(0),
+                data,
+            }
+        }
+        NodeKind::Texture => {
+            let size: Vec<u32> = value["size"].as_array().map_or_else(Vec::new, |size| {
+                size.iter()
+                    .map(|n| n.as_u64().unwrap_or(1).clamp(1, u64::from(u32::MAX)) as u32)
+                    .collect()
+            });
+            let three_d = value["dimension"].as_str() == Some("3d") || size.len() == 3;
+            Resource::Texture {
+                size: [
+                    size.first().copied().unwrap_or(1),
+                    size.get(1).copied().unwrap_or(1),
+                    if three_d {
+                        size.get(2).copied().unwrap_or(1)
+                    } else {
+                        1
+                    },
+                ],
+                three_d,
+                format: match value["format"].as_str() {
+                    Some("rgba8unorm") => Format::Rgba8Unorm,
+                    Some("rgba32float") => Format::Rgba32Float,
+                    Some("r32float") => Format::R32Float,
+                    Some("rg32float") => Format::Rg32Float,
+                    _ => Format::Rgba16Float,
+                },
+            }
+        }
+        _ => return None,
+    };
+    Some((name.to_string(), resource))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Material {
     pub color: Rgba,
@@ -258,6 +572,10 @@ pub(crate) struct Material {
     pub opacity: f32,
     pub unlit: bool,
     pub texture: Option<String>,
+    pub blend: Blend,
+    pub side: Side,
+    /// In place of the PBR surface: the app's WGSL.
+    pub shader: Option<Shader>,
 }
 
 impl Material {
@@ -274,6 +592,20 @@ impl Material {
                 .as_str()
                 .filter(|path| !path.is_empty())
                 .map(str::to_string),
+            blend: match value["blend"].as_str() {
+                Some("alpha") => Blend::Alpha,
+                Some("additive") => Blend::Additive,
+                _ => Blend::Normal,
+            },
+            side: match value["side"].as_str() {
+                Some("back") => Side::Back,
+                Some("double") => Side::Double,
+                _ => Side::Front,
+            },
+            shader: value["shader"]
+                .is_object()
+                .then(|| Shader::read(&value["shader"]))
+                .flatten(),
         }
     }
 }
@@ -313,8 +645,22 @@ pub(crate) enum Kind {
     Camera(Camera),
     Light(Light),
     Mesh(Geometry, Material),
-    Model { src: String, animation: Animation },
-    Instances(Geometry, Material),
+    Model {
+        src: String,
+        animation: Animation,
+        /// In place of every material in the file.
+        material: Option<Material>,
+        /// The `<buffer>` its world-space vertex positions are written to each frame.
+        vertices: Option<String>,
+        /// The `<buffer>` its triangles' vertex indices are written to.
+        indices: Option<String>,
+    },
+    Instances {
+        geometry: Geometry,
+        material: Material,
+        /// Every copy turns to face the camera.
+        billboard: bool,
+    },
 }
 
 impl Kind {
@@ -355,11 +701,23 @@ pub(crate) fn entity(node: &Node) -> Option<Entity> {
         NodeKind::Model => Kind::Model {
             src: node.extra().src.clone(),
             animation: Animation::read(&value["animation"]),
+            material: value["material"]
+                .is_object()
+                .then(|| Material::read(&value["material"])),
+            vertices: value["vertices"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
+            indices: value["indices"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
         },
-        NodeKind::Instances => Kind::Instances(
-            Geometry::read(&value["geometry"]),
-            Material::read(&value["material"]),
-        ),
+        NodeKind::Instances => Kind::Instances {
+            geometry: Geometry::read(&value["geometry"]),
+            material: Material::read(&value["material"]),
+            billboard: value["billboard"].as_bool().unwrap_or(false),
+        },
         _ => return None,
     };
     Some(Entity {

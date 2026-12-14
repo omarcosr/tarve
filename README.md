@@ -422,15 +422,15 @@ Video uses the platform decoder: Media Foundation on Windows (GPU textures sampl
 
 ## 3D scenes
 
-`<scene>` is a laid-out box (style sizes, rounds, clips, fades and transforms it) whose children are native 3D entities: `<group>`, `<camera>`, `<light>`, `<mesh>`, `<model>` and `<instances>`, also exported as `Scene`, `Group`, `Camera`, `Light`, `Mesh`, `Model` and `Instances`. Entities are valid only inside a scene, at any depth, and are not laid out: each composes its transform with its parent's. Coordinates follow Bevy (right-handed, Y up, metres); colours are CSS colours.
+`<scene>` is a laid-out box (style sizes, rounds, clips, fades and transforms it) whose children are native 3D entities: `<group>`, `<camera>`, `<light>`, `<mesh>`, `<model>` and `<instances>`, also exported as `Scene`, `Group`, `Camera`, `Light`, `Mesh`, `Model` and `Instances`, and its GPU resources and compute passes (`<buffer>`, `<texture>`, `<compute>`, exported as `GpuBuffer`, `GpuTexture` and `Compute`; see [GPU compute and shaders](#gpu-compute-and-shaders)). Entities are valid only inside a scene, at any depth, and are not laid out: each composes its transform with its parent's. Coordinates follow Bevy (right-handed, Y up, metres); colours are CSS colours.
 
 - `<scene>`: `background` (clear colour, transparent by default), `ambient={{ color, intensity }}`, `msaa` (`1` or `4`, default 4), `tonemapping` (default true), `bloom`. The box itself takes ordinary pointer props (`onClick`, `onPointerMove`, `onSize`) when no orbit drag takes the press, and `onError({ message })` when the scene cannot render (a library built without `scene3d`, no GPU, a failure inside the 3D renderer).
 - Every entity: `position`, `rotation` (Euler radians, XYZ), `scale` (number or `[x, y, z]`), `visible`, `spin` (radians per second, turned natively with no JS per frame) and `transition={{ duration, easing }}` (ms; `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`), which animates `position`, `rotation` and `scale` changes natively.
 - `<camera>`: `projection` (`perspective` or `orthographic`), `fov` (degrees, default 50), `near`, `far`, `lookAt`, `orbit` (`true` or `{ target, minDistance, maxDistance, autoRotate }`: drag rotates, wheel zooms, right-drag pans). The first camera in document order is the active one.
 - `<light>`: `type` (`directional`, `point` or `spot`), `color`, `intensity` (lux for directional lights, lumens for point and spot), `range`, `angle` (spot, radians), `shadows`.
-- `<mesh>`: `geometry` (`{ type: "box", size }`, `sphere` `{ radius, segments }`, `plane` `{ size: [w, d] }`, `cylinder` `{ radius, height }`, `torus` `{ radius, tube }`, `capsule` `{ radius, length }`) and `material` (`color`, `metallic`, `roughness`, `emissive`, `emissiveIntensity`, `opacity`, `unlit`, `texture`: an image path), and `onError({ message })` when the texture cannot load (no such file, not an image): the mesh then draws without it.
-- `<model>`: `src`, a `.glb`/`.gltf` file (a relative path, and a material `texture`, resolve against the app as an image `src` does), `animation={{ clip, loop, speed, playing }}` (`clip`: a name or an index), `onLoad({ clips })` with the file's clip names and `onError({ message })`.
-- `<instances>`: `geometry`, `material` and `onError` as a mesh, and `instances`, a `number[]` or `Float32Array` of 7 numbers per copy (`x, y, z, rx, ry, rz, scale`), drawn GPU-instanced.
+- `<mesh>`: `geometry` (`{ type: "box", size }`, `sphere` `{ radius, segments }`, `plane` `{ size: [w, d] }`, `cylinder` `{ radius, height }`, `torus` `{ radius, tube }`, `capsule` `{ radius, length }`) and `material` (`color`, `metallic`, `roughness`, `emissive`, `emissiveIntensity`, `opacity`, `unlit`, `texture`: an image path, `blend`, `side`, `shader`), and `onError({ message })` when the texture cannot load (no such file, not an image) or the shader fails: the mesh then draws without it. `blend`: `"normal"` (default; opaque, or blended when the colour's alpha or `opacity` is below 1), `"alpha"` (always alpha-blended) or `"additive"`, which adds the material's light to what is behind it, as three.js's `AdditiveBlending` does, for fire, sparks and glows; `"alpha"` and `"additive"` write no depth, and the alpha (the texture's, `opacity`) weighs them. `side`: the faces drawn, `"front"` (default), `"back"` or `"double"`. `shader` draws the surface with the app's WGSL (below).
+- `<model>`: `src`, a `.glb`/`.gltf` file (a relative path, and a material `texture`, resolve against the app as an image `src` does), `animation={{ clip, loop, speed, playing }}` (`clip`: a name or an index), `material` (as a mesh's, `shader` included, worn by every mesh in the file in place of its own; removing it gives them back), `vertices` (a `<buffer>` name: each frame its meshes' world-space vertex positions, skinned and animated, are written into it), `indices` (a `<buffer>` name: its triangles are written into it as `u32` indices of those vertices), `onLoad({ clips, vertices, triangles })` with the file's clip names, its meshes' vertex count and their triangle count, and `onError({ message })`, also when the file's scene cannot be spawned.
+- `<instances>`: `geometry`, `material` and `onError` as a mesh, and `instances`, a `number[]` or `Float32Array` of 7 numbers per copy (`x, y, z, rx, ry, rz, scale`), drawn GPU-instanced. With `billboard`, every copy turns each frame to face the camera, as three.js's sprites do: a `plane` shows its face with the texture's top up, `rz` turns it in place and `rx`, `ry` are ignored. With `blend: "additive"` and a soft texture, billboards make fire, smoke and spark particles.
 
 Meshes, models and instances are picked natively: `onClick`, `onPointerEnter` and `onPointerLeave` receive `{ id }`, plus the copy's `index` on `<instances>`. Changing a prop patches only that entity's node.
 
@@ -451,6 +451,54 @@ Meshes, models and instances are picked natively: `onClick`, `onPointerEnter` an
 Bevy 0.20.1 renders scenes inside the native library (cargo feature `scene3d`, on by default). On a Vello window a scene shares Vello's wgpu device and is composited into the frame without a copy; on D3D11 and CPU windows it renders on a Bevy device of its own and is read back into the frame. A scene that failed tries again when its settings or entities change, as an image does when its `src` changes, and a lost GPU device is made again. `app.stats()` times scene work in its `scene` phase.
 
 `scene3d` adds about 42.7 MB to the native library (the release DLL is about 74 MB). `tarve build` leaves it out of apps that use no `<Scene>`; in such a library a scene fires `onError`. Examples: `fox` (an animated glTF model), `instancing` and `scene-ui`.
+
+### GPU compute and shaders
+
+A scene offers the GPU as WebGPU does: named resources, compute passes and material shaders in the app's own WGSL, from which an app builds simulations and effects (a fluid, a ray-marched volume, particles fed by an animated model) with no JS per frame. Nothing is allocated for them until a scene holds one.
+
+- `<buffer name size data dataType>`: a storage buffer of `size` bytes (at least `data`'s), zeroed or starting with `data` (`number[]`, `Float32Array`, `Uint32Array` or `Int32Array`; `dataType` `"f32"` (default), `"u32"` or `"i32"`, set by an integer typed array). New `data` that keeps its size is written into it; a new size (`size`, or `data`'s length without one) makes it again.
+- `<texture name size dimension format>`: a 2D (`size={[w, h]}`) or 3D (`size={[w, h, d]}` or `dimension="3d"`) texture, `format` `"rgba16float"` (default), `"rgba8unorm"`, `"rgba32float"`, `"r32float"` or `"rg32float"`; sampled, or written as a storage texture. A changed description makes it again. Linear sampling of the 32-bit float formats needs a GPU with `FLOAT32_FILTERABLE` (`textureLoad` and `"nearest"` work everywhere).
+- `<compute code entry workgroups bindings uniforms>`: `code`'s `entry` (default `"main"`) dispatched `workgroups` (`[x, y, z]` or `x`) each frame the scene renders, after its animations and transforms and before it is drawn, in tree order. A scene holding a compute pass renders every frame while it is mounted, as a `requestAnimationFrame` loop would. Ping-pong is two passes with swapped bindings; repeated steps are repeated passes.
+- `material.shader={{ code, fragment, vertex, bindings, uniforms }}` on `<mesh>`, `<instances>` and `<model>`: `code` defines `fn fragment(in: VertexOutput) -> vec4<f32>` (the colour drawn; another name with `fragment`), and optionally a vertex function named by `vertex`, `fn(vertex: Vertex) -> VertexOutput`. Without one, Bevy's mesh vertex stage runs, skinning and morph targets included, so animated models stay animated. `blend` and `side` apply (`"normal"` draws it opaque); a shader surface casts no shadow and is not in the depth prepass.
+- Removing a node frees its resource or stops its pass; what binds a resource that went reports it in its `onError`. WGSL that does not compile, an `import` of a module that does not exist, a size or format the GPU cannot hold, a binding naming no resource, a second `<buffer>` or `<texture>` of a name already held, and a pipeline the GPU would refuse (a vertex function using a binding the shader writes, a `type` larger than its buffer, more bindings than a stage may hold with Bevy's own, linear sampling of a format this GPU cannot filter) reach the node's `onError` once, not again until it or the resources change; the scene renders on.
+
+`bindings` names each WGSL variable and declares it for the code (no `@group`/`@binding` to write): `{ buffer, access, type }` is a `var<storage, read>` (`read_write` for `access: "write"` or `"read_write"`) of `type` (default `array<f32>`); `{ texture, access }` is a `texture_2d<f32>`/`texture_3d<f32>` when `"sampled"` (default) or a `texture_storage_2d/3d<format, access>` for `"read"`, `"write"` or `"read_write"` (`read_write` only for formats the GPU allows, such as `r32float`); `{ sampler, address }` is a `sampler`, `"linear"` or `"nearest"`, `address` `"clamp"` (default), `"repeat"` or `"mirror"`. `uniforms` (1–4 numbers each, or 16 for a `mat4x4<f32>`) become one `var<uniform> uniforms` read as `uniforms.<name>`; new values only rewrite it. Compute code also has `time()` and `delta_time()` (seconds). Material code has Bevy's `Vertex` and `VertexOutput` (`position`, `world_position`, `world_normal`, `uv`, `instance_index`), `camera_position()`, `time()`, `delta_time()`, `world_to_clip(p)`, `world_from_local(in.instance_index)`, `local_from_world(in.instance_index)`, `copy_index(in.instance_index)` (the `<instances>` copy) and `standard_vertex(vertex)` (Bevy's vertex stage, for a vertex function that changes its output). Material `code` may begin with WESL `import`s of Bevy's shader library (`import bevy_render::maths::PI;`).
+
+A compute pass fills a 3D texture each frame; a box ray-marches it from the camera, additively:
+
+```tsx
+const fill = `@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let p = vec3<f32>(id) / 64.0 - 0.5;
+  let d = max(0.0, 0.5 - length(p)) * (0.75 + 0.25 * sin(time() * 4.0));
+  textureStore(volume, id, vec4<f32>(uniforms.color * d, d));
+}`;
+const march = `fn fragment(in: VertexOutput) -> vec4<f32> {
+  let to_box = local_from_world(in.instance_index);
+  let eye = (to_box * vec4<f32>(camera_position(), 1.0)).xyz;
+  var p = (to_box * in.world_position).xyz;
+  let step = normalize(p - eye) / 32.0;
+  var light = vec3<f32>(0.0);
+  for (var i = 0; i < 64; i++) {
+    let uvw = p + 0.5;
+    if any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0)) { break; }
+    light += textureSampleLevel(density, bilinear, uvw, 0.0).rgb / 8.0;
+    p += step;
+  }
+  return vec4<f32>(light, 1.0);
+}`;
+
+<scene style={{ width: 640, height: 400 }} background="#000000" bloom>
+  <camera position={[0, 0, 3]} orbit />
+  <texture name="density" size={[64, 64, 64]} />
+  <compute code={fill} workgroups={[16, 16, 16]} uniforms={{ color: [1, 0.45, 0.1] }}
+    bindings={{ volume: { texture: "density", access: "write" } }} />
+  <mesh geometry={{ type: "box" }} material={{ blend: "additive", shader: { code: march,
+    bindings: { density: { texture: "density" }, bilinear: { sampler: "linear" } } } }} />
+</scene>
+```
+
+`<model vertices="points">` with `<buffer name="points" size={vertices * 16} />` (its `onLoad`'s `vertices`) gives compute passes the model's surface as it moves: binding `{ buffer: "points", type: "array<vec4<f32>>" }` reads one `vec4<f32>` (w = 1) per vertex, the file's meshes in order. Skinning is applied, morph targets are not. `<model indices="tris">` with `<buffer name="tris" size={triangles * 12} />` adds its triangles, as three.js's `geometry.index`: `{ buffer: "tris", type: "array<u32>" }` holds 3 indices into those vertices per triangle (each mesh's offset by the vertices before it; a mesh without indices draws its vertices in order; a triangle strip is listed as three.js's GLTFLoader lists it, every other triangle's corners reversed to keep its winding, degenerate triangles kept; meshes of lines or points are left out), as many whole triangles as the buffer holds. They are written when the model is spawned, and again when the buffer is made again or `indices` names another. Limits: the GPU's own (bindings per stage, buffer and texture sizes, formats it can store), a material cannot read the scene's depth or colour, buffers are not read back to JS, and a pass's compilation runs off the frame, so its first frames may run without it.
 
 ## Rich content
 

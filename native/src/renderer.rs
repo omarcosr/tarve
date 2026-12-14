@@ -268,6 +268,8 @@ impl GpuGraphics {
         let optional_features = wgpu::Features::CLEAR_TEXTURE
             | wgpu::Features::PIPELINE_CACHE
             | wgpu::Features::SHADER_F16;
+        #[cfg(feature = "scene3d")]
+        let optional_features = optional_features | crate::scene3d::SCENE_FEATURES;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: adapter_features & optional_features,

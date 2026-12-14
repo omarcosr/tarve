@@ -464,6 +464,9 @@ name_enum! {
         Mesh = "mesh",
         Model = "model",
         Instances = "instances",
+        Buffer = "buffer",
+        Texture = "texture",
+        Compute = "compute",
     } default View = "view"
 }
 
@@ -473,7 +476,12 @@ impl NodeKind {
         matches!(
             self,
             Self::Group | Self::Camera | Self::Light | Self::Mesh | Self::Model | Self::Instances
-        )
+        ) || self.is_scene_gpu()
+    }
+
+    /// A scene's GPU resources and compute passes: shared by name, nothing drawn or placed.
+    pub const fn is_scene_gpu(self) -> bool {
+        matches!(self, Self::Buffer | Self::Texture | Self::Compute)
     }
 }
 
@@ -2060,6 +2068,9 @@ pub fn validate(root: &Node) -> Result<(), String> {
             "mesh",
             "model",
             "instances",
+            "buffer",
+            "texture",
+            "compute",
         ]
         .contains(&n.kind.as_str())
         {
@@ -2134,6 +2145,9 @@ pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
             "mesh",
             "model",
             "instances",
+            "buffer",
+            "texture",
+            "compute",
         ]
         .contains(&node.kind.as_str())
         {

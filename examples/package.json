@@ -69,7 +69,18 @@
     "build:svelte": "tarve build svelte/main.ts --outfile dist/Svelte.exe",
     "build:video": "tarve build video/video.tsx --outfile dist/Video.exe",
     "build:svelte-video": "tarve build svelte/video.ts --outfile dist/SvelteVideo.exe",
-    "build:translucent": "tarve build translucent/translucent.tsx --outfile dist/Translucent.exe"
+    "build:translucent": "tarve build translucent/translucent.tsx --outfile dist/Translucent.exe",
+    "build:canvas-live": "tarve build canvas-live/canvas-live.tsx --outfile dist/CanvasLive.exe",
+    "build:windows": "tarve build windows/windows.tsx --outfile dist/Windows.exe",
+    "build:notes": "tarve build notes/notes.tsx --outfile dist/Notes.exe",
+    "build:topbar": "tarve build topbar/topbar.tsx --outfile dist/TopBar.exe",
+    "build:router": "tarve build router/router.tsx --outfile dist/Router.exe",
+    "build:overlay": "tarve build overlay/overlay.tsx --outfile dist/Overlay.exe",
+    "build:popups": "tarve build popups/popups.tsx --outfile dist/Popups.exe",
+    "build:fox": "tarve build fox/fox.tsx --outfile dist/Fox.exe",
+    "build:instancing": "tarve build instancing/instancing.tsx --outfile dist/Instancing.exe",
+    "build:scene-ui": "tarve build scene-ui/scene-ui.tsx --outfile dist/SceneUi.exe",
+    "build:deep-link": "tarve build deep-link/deep-link.tsx --outfile dist/DeepLink.exe"
   },
   "dependencies": {
     "@heroicons/react": "^2.2.0",

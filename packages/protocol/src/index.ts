@@ -698,8 +698,8 @@ export interface NativeInputStats {
   toVblank: PhaseSummary; total: PhaseSummary; updates: PhaseSummary;
   earlyFrames: number; unframed: number;
 }
-/** A `model` node's glTF loaded (`clips`: its animation names) or failed (`message`), a `mesh`'s or `instances`' material texture failed, or the `scene` cannot render. */
-export interface NativeSceneEvent { type: "scene"; id: string; event: "loaded" | "error"; clips?: string[]; message?: string }
+/** A `model` node's glTF loaded (`clips`: its animation names, `vertices`: its meshes' vertex count, `triangles`: the triangles `indices` writes) or failed (`message`), a `mesh`'s or `instances`' material (texture, shader) failed, a `buffer`, `texture` or `compute` failed, or the `scene` cannot render. */
+export interface NativeSceneEvent { type: "scene"; id: string; event: "loaded" | "error"; clips?: string[]; vertices?: number; triangles?: number; message?: string }
 export interface NativeSurfaceEvent { type: "surface"; id: string; event: "ready" | "resize" | "destroyed" | "unsupported"; width: number; height: number; scale: number; handle?: string; handleType?: "ISwapChainPanelNative" | "TarveGL" | "TarveFrames" | "X11Window"; /** Why an `unsupported` surface could not be made. */ message?: string }
 /**
  * `held`: on the last event of a click's release or a key: native holds its next frame until the

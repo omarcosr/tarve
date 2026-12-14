@@ -3,9 +3,11 @@
 //! renders into a texture Vello draws in the same frame, so the box's corners, clip, opacity and
 //! what is drawn over it apply as to any picture. Elsewhere (D3D11, the CPU renderer, Vello on
 //! GL) it renders on a GPU device of its own and the picture is read back.
+mod gpu;
 mod input;
 mod orbit;
 mod props;
+mod shader;
 #[cfg(test)]
 mod tests;
 mod world;
@@ -229,7 +231,15 @@ fn wanted_features() -> wgpu::Features {
         | wgpu::Features::TEXTURE_COMPRESSION_ETC2
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC
         | wgpu::Features::CLEAR_TEXTURE
+        | SCENE_FEATURES
 }
+
+/// What scenes use of the window's device where it has them: Bevy's bloom renders to
+/// `Rg11b10Ufloat`, a render target only with the first (or
+/// `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, which the window's device does not ask for); a
+/// `<texture>` of 32-bit floats is sampled linearly only with the second.
+pub(crate) const SCENE_FEATURES: wgpu::Features =
+    wgpu::Features::RG11B10UFLOAT_RENDERABLE.union(wgpu::Features::FLOAT32_FILTERABLE);
 
 /// A GPU device for scenes alone, without a window.
 pub(crate) fn own_gpu() -> Result<Gpu, String> {
