@@ -95,6 +95,12 @@ impl DisplayList {
         !self.glass.is_empty()
     }
 
+    /// The masks that hold glass boxes, each with the indices among the frame's glass calls of
+    /// those it holds.
+    pub(crate) fn glass_masks(&self) -> &[(std::ops::Range<usize>, GlassMask)] {
+        &self.glass_masks
+    }
+
     /// The frame's glass laid out for a frame of `size` at `k` backdrop pixels per pixel.
     pub(crate) fn glass_plan(&self, size: (u32, u32), k: f64) -> Option<GlassPlan> {
         crate::glass::plan(&self.glass, size, k)

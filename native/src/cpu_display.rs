@@ -16,6 +16,7 @@ use vello_cpu::{
     Image as CpuImage, ImageSource as CpuImageSource, Pixmap, RenderContext, Resources,
 };
 
+use crate::glass::cpu::GlassMask;
 use crate::glass::{GlassCall, GlassPlan};
 use crate::paint::display_list::{self, DisplayItem, ItemPaint, ItemShape};
 mod glyph_blit;
@@ -91,6 +92,8 @@ pub(crate) struct DisplayList {
     /// The frame's glass boxes in paint order, and the op of the first one.
     glass: Vec<GlassCall>,
     first_glass: usize,
+    /// The masks that hold glass boxes, each with the indices in `glass` of those it holds.
+    glass_masks: Vec<(std::ops::Range<usize>, GlassMask)>,
     /// The outermost scroll containers' content, in paint order.
     scroll_groups: Vec<ScrollGroup>,
 }
@@ -426,6 +429,9 @@ pub(crate) struct CpuRecorder<'a> {
     images: &'a mut HashMap<String, CpuCachedImage>,
     used_images: HashSet<String>,
     glass: Vec<GlassCall>,
+    /// The glass boxes recorded before each open mask, and the masks that hold some.
+    masks: Vec<usize>,
+    glass_masks: Vec<(std::ops::Range<usize>, GlassMask)>,
     /// Opacity of the open layers (a fading merged glass shape shrinks away).
     opacity: Vec<f32>,
     /// Scroll containers open, outermost first, and the outermost ones recorded.
@@ -458,6 +464,8 @@ impl<'a> CpuRecorder<'a> {
             images,
             used_images: HashSet::new(),
             glass: Vec::new(),
+            masks: Vec::new(),
+            glass_masks: Vec::new(),
             opacity: Vec::new(),
             scrolls: Vec::new(),
             scroll_groups: Vec::new(),
@@ -521,6 +529,7 @@ impl<'a> CpuRecorder<'a> {
             spans: self.spans,
             glass: self.glass,
             first_glass,
+            glass_masks: self.glass_masks,
             scroll_groups: self.scroll_groups,
         }
     }
@@ -674,11 +683,19 @@ impl PaintTarget for CpuRecorder<'_> {
     }
 
     fn push_mask(&mut self, transform: Affine, rect: Rect, _mask: &PaintGradient) {
+        self.masks.push(self.glass.len());
         self.push_opacity(1.0, transform, &rect);
     }
 
     fn pop_mask(&mut self, transform: Affine, rect: Rect, mask: &PaintGradient) {
         let (stored, hashed) = self.mapped(transform);
+        if let Some(start) = self.masks.pop()
+            && start < self.glass.len()
+        {
+            crate::glass::isolate_masked(&mut self.glass[start..], start);
+            self.glass_masks
+                .push((start..self.glass.len(), GlassMask::new(stored, rect, mask)));
+        }
         let path = rect.to_path(0.1);
         let mut hasher = DefaultHasher::new();
         11u8.hash(&mut hasher);

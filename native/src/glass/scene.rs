@@ -94,6 +94,8 @@ impl Opacity {
 pub(crate) struct GlassProbe {
     pub calls: Vec<GlassCall>,
     opacity: Opacity,
+    /// The calls found before each open mask.
+    masks: Vec<usize>,
 }
 
 impl PaintTarget for GlassProbe {
@@ -109,6 +111,16 @@ impl PaintTarget for GlassProbe {
     }
     fn pop_layer(&mut self) {
         self.opacity.pop();
+    }
+    fn push_mask(&mut self, _: Affine, _: Rect, _: &PaintGradient) {
+        self.opacity.push(1.0);
+        self.masks.push(self.calls.len());
+    }
+    fn pop_mask(&mut self, _: Affine, _: Rect, _: &PaintGradient) {
+        self.opacity.pop();
+        if let Some(start) = self.masks.pop() {
+            super::isolate_masked(&mut self.calls[start..], start);
+        }
     }
     fn box_shadow(&mut self, _: Affine, _: Rect, _: Rect, _: Color, _: f64, _: f64, _: bool) {}
     fn draw_image(&mut self, _: &str, _: &ImageData, _: Affine) {}

@@ -233,6 +233,116 @@ fn a_reused_glass_backdrop_paints_what_a_fresh_frame_paints() {
     }
 }
 
+/// A glass box under `mask-image` shows its blur by the mask's alpha, as on Vello and D3D11:
+/// over black and white stripes, the stripes keep `1 - alpha` of their contrast. The mask
+/// turned over (nothing else changed, so the cached backdrop would fit) turns the blur over.
+#[test]
+fn a_masked_glass_box_blurs_its_backdrop_by_the_masks_alpha() {
+    let doc = |angle: f64| -> crate::protocol::Node {
+        // Whole device pixels at 1.5×: 3 black, 3 white.
+        let mut children: Vec<serde_json::Value> = (0..75)
+            .map(|i| serde_json::json!({"id":format!("stripe{i}"),"kind":"view","style":{"position":"absolute",
+                "left":i * 4,"top":0,"width":2,"height":200,"background":"#000000"},"children":[]}))
+            .collect();
+        children.push(serde_json::json!({"id":"masked","kind":"view","style":{"position":"absolute","left":20,"top":20,
+            "width":120,"height":160,"glass":{"blur":16},
+            "maskImage":{"type":"linear","angle":angle,"stops":[{"color":"#000000","offset":0},{"color":"#00000000","offset":1}]}},
+            "children":[]}));
+        serde_json::from_value(serde_json::json!({"id":"root","kind":"window","style":{"background":"#ffffff"},"children":children}))
+            .unwrap()
+    };
+    // Mean difference between neighbouring device pixels along logical row `y`, from x 30 to 130
+    // (inside the box's edges), in a frame 450 device pixels wide.
+    let contrast = |frame: &[u32], y: f64| {
+        let row = (y * 1.5) as usize * 450;
+        let green = |x: usize| f64::from((frame[row + x] >> 8) & 255);
+        (45..195)
+            .map(|x| (green(x) - green(x + 1)).abs())
+            .sum::<f64>()
+            / 150.0
+    };
+    // Rows 8 px into the box, its middle and 8 px from its bottom: the mask's offsets there.
+    let rows = [(28.0, 0.05), (100.0, 0.5), (172.0, 0.95)];
+    let mut tree = crate::tree::Tree::new(doc(180.0));
+    for (angle, fresh) in [(180.0, true), (0.0, false)] {
+        let frame = glass_frame(&mut tree, doc(angle), fresh);
+        // Below the box: the stripes alone.
+        let stripes = contrast(&frame, 190.0);
+        assert!(stripes > 50.0, "stripes contrast {stripes}");
+        let kept: Vec<f64> = rows
+            .iter()
+            .map(|(y, _)| contrast(&frame, *y) / stripes)
+            .collect();
+        for ((y, offset), kept) in rows.iter().zip(&kept) {
+            // To bottom (180°) the mask's alpha is 1 - offset; to top (0°), offset.
+            let alpha = if angle == 180.0 {
+                1.0 - offset
+            } else {
+                *offset
+            };
+            assert!(
+                (kept - (1.0 - alpha)).abs() < 0.1,
+                "{angle}°: at y {y} the stripes keep {kept:.2} of their contrast, not {:.2} ({kept:?})",
+                1.0 - alpha
+            );
+        }
+    }
+}
+
+/// Glass boxes that merge keep their own masks: with the first one masked the second still
+/// blurs all the way down, and a mask on the second fades it and not the first.
+#[test]
+fn merged_glass_boxes_keep_their_own_masks() {
+    let doc = |masked: usize| -> crate::protocol::Node {
+        // Whole device pixels at 1.5×: 3 black, 3 white.
+        let mut children: Vec<serde_json::Value> = (0..75)
+            .map(|i| serde_json::json!({"id":format!("stripe{i}"),"kind":"view","style":{"position":"absolute",
+                "left":i * 4,"top":0,"width":2,"height":200,"background":"#000000"},"children":[]}))
+            .collect();
+        for (index, left) in [20, 160].into_iter().enumerate() {
+            let mut style = serde_json::json!({"position":"absolute","left":left,"top":20,"width":120,"height":160,
+                "glass":{"blur":16,"merge":"pair","blend":20}});
+            if index == masked {
+                style["maskImage"] = serde_json::json!({"type":"linear","angle":180.0,
+                    "stops":[{"color":"#000000","offset":0},{"color":"#00000000","offset":1}]});
+            }
+            children.push(serde_json::json!({"id":format!("glass{index}"),"kind":"view","style":style,"children":[]}));
+        }
+        serde_json::from_value(serde_json::json!({"id":"root","kind":"window","style":{"background":"#ffffff"},"children":children}))
+            .unwrap()
+    };
+    // Mean difference between neighbouring device pixels along logical row `y`, over the 100 px
+    // from `x` (inside a box's edges), in a frame 450 device pixels wide.
+    let contrast = |frame: &[u32], x: f64, y: f64| {
+        let (row, x0) = ((y * 1.5) as usize * 450, (x * 1.5) as usize);
+        let green = |x: usize| f64::from((frame[row + x] >> 8) & 255);
+        (x0..x0 + 150)
+            .map(|x| (green(x) - green(x + 1)).abs())
+            .sum::<f64>()
+            / 150.0
+    };
+    // Rows 8 px into the boxes, their middle and 8 px from their bottom: the mask's offsets there.
+    let rows = [(28.0, 0.05), (100.0, 0.5), (172.0, 0.95)];
+    for masked in [0, 1] {
+        let mut tree = crate::tree::Tree::new(doc(masked));
+        let frame = glass_frame(&mut tree, doc(masked), true);
+        for (index, x) in [30.0, 170.0].into_iter().enumerate() {
+            // Below the boxes: the stripes alone.
+            let stripes = contrast(&frame, x, 190.0);
+            assert!(stripes > 50.0, "stripes contrast {stripes}");
+            for (y, offset) in rows {
+                let kept = contrast(&frame, x, y) / stripes;
+                // Masked to the bottom, the blur's alpha is 1 - offset: the stripes keep `offset`.
+                let expected = if index == masked { offset } else { 0.0 };
+                assert!(
+                    (kept - expected).abs() < 0.1,
+                    "box {index} with box {masked} masked: at y {y} the stripes keep {kept:.2} of their contrast, not {expected:.2}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_region_over_cached_glass_paints_what_a_full_frame_paints() {
     let doc = |label: &str, fill: f64, under: &str| -> crate::protocol::Node {

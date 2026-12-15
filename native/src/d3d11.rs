@@ -1270,8 +1270,8 @@ enum D3d11PaintLayer {
     AnalyticClip(ShaderClip, Option<(u32, u32)>),
     Clip(Option<(u32, u32)>),
     Opacity(f32),
-    /// A `mask-image` ramp; holds the one it replaced.
-    Mask(ShaderMask),
+    /// A `mask-image` ramp; holds the one it replaced and the commands recorded before it.
+    Mask(ShaderMask, usize),
 }
 
 impl D3d11Graphics {
@@ -5346,7 +5346,7 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         if self
             .layers
             .iter()
-            .any(|layer| matches!(layer, D3d11PaintLayer::Mask(_)))
+            .any(|layer| matches!(layer, D3d11PaintLayer::Mask(..)))
         {
             return false;
         }
@@ -6110,6 +6110,24 @@ impl PaintTarget for D3d11PaintTarget<'_> {
         if half[0] <= 0.0 || half[1] <= 0.0 {
             return;
         }
+        // Boxes under different masks do not merge, as on Vello and the CPU
+        // (`glass::isolate_masked`): the masks open are told apart by where they began.
+        let mut merge = glass.merge;
+        if merge != 0 {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            let mut masked = false;
+            for layer in &self.layers {
+                if let D3d11PaintLayer::Mask(_, start) = layer {
+                    start.hash(&mut hasher);
+                    masked = true;
+                }
+            }
+            if masked {
+                merge.hash(&mut hasher);
+                merge = hasher.finish().max(1);
+            }
+        }
         self.graphics.append_glass(
             [center.x as f32, center.y as f32],
             half,
@@ -6123,7 +6141,7 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                 glass.highlight.clamp(0.0, 1.0),
                 glass.magnify.clamp(0.0, 0.3),
             ],
-            glass.merge,
+            merge,
             (glass.blend * scale as f32).clamp(0.0, 256.0),
         );
     }
@@ -6219,7 +6237,10 @@ impl PaintTarget for D3d11PaintTarget<'_> {
     fn push_mask(&mut self, transform: Affine, rect: vello::kurbo::Rect, mask: &PaintGradient) {
         self.push_clip(Fill::NonZero, transform, &rect);
         let previous = self.graphics.mask;
-        self.layers.push(D3d11PaintLayer::Mask(previous));
+        self.layers.push(D3d11PaintLayer::Mask(
+            previous,
+            self.graphics.commands.len(),
+        ));
         if let Some(mask) = ShaderMask::of(mask, transform) {
             self.graphics.mask = mask;
         }
@@ -6250,7 +6271,7 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                 self.suppressed_clips = self.suppressed_clips.saturating_sub(1);
             }
             D3d11PaintLayer::Opacity(previous) => self.opacity = previous,
-            D3d11PaintLayer::Mask(previous) => self.graphics.mask = previous,
+            D3d11PaintLayer::Mask(previous, _) => self.graphics.mask = previous,
             D3d11PaintLayer::AnalyticClip(previous, stencil) => {
                 if let Some((first, count)) = stencil {
                     self.graphics

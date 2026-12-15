@@ -61,7 +61,8 @@ export interface GlassMaterial {
   magnify?: number;
   /**
    * Boxes painted in one frame with the same key fuse like drops of liquid: their
-   * shapes join smoothly where they come within `blend` px of each other.
+   * shapes join smoothly where they come within `blend` px of each other. Boxes under
+   * different `maskImage`s do not fuse.
    */
   merge?: string;
   /** How far apart in px two merged boxes start bridging. Default 0 (touching). */
@@ -84,8 +85,7 @@ export interface StateStyle {
    * CSS `mask-image` with a gradient (`"linear-gradient(to bottom, black 60%, transparent)"`):
    * the box and its content keep the gradient's alpha and nothing outside the box. The D3D11
    * renderer applies a linear gradient's first-to-last stop ramp (radial masks: Vello and CPU).
-   * The box's own backdrop blur (`glass`, `backdropBlur`) is masked only by Vello; D3D11 and
-   * CPU blur it uniformly over the box.
+   * The box's own backdrop blur (`glass`, `backdropBlur`) fades with the mask on every renderer.
    */
   maskImage?: string | Gradient;
   /** CSS multiple backgrounds over `background`, the first on top. A comma list of gradients in `background` does the same. */

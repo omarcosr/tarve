@@ -25,6 +25,19 @@ pub(crate) use scene::paint_scene_unretained;
 /// Shapes one merged surface fuses (as the D3D11 renderer).
 pub(crate) const MAX_SHAPES: usize = 8;
 
+/// Keeps the glass calls painted inside a mask (`calls`, the frame's from index `start` on)
+/// from merging with calls outside it. A merged surface is drawn under its first box's
+/// layers (masked by its masks), so only boxes under the same masks share one.
+pub(crate) fn isolate_masked(calls: &mut [GlassCall], start: usize) {
+    use std::hash::{Hash, Hasher};
+    let end = start + calls.len();
+    for call in calls.iter_mut().filter(|call| call.merge != 0) {
+        let mut hasher = std::hash::DefaultHasher::new();
+        (call.merge, start, end).hash(&mut hasher);
+        call.merge = hasher.finish().max(1);
+    }
+}
+
 /// One `glass` paint call, in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GlassCall {

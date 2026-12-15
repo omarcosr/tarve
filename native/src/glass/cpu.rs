@@ -4,10 +4,71 @@
 //! comes after is rasterized on its own and laid over.
 use super::{GlassPlan, GlassSurface, rim_light, shade};
 use crate::cpu_display::{DisplayList, ShadowCache};
+use crate::paint::PaintGradient;
 use rayon::prelude::*;
-use vello::kurbo::Rect;
+use std::ops::Range;
+use vello::kurbo::{Affine, Point, Rect};
 use vello::peniko::Color;
 use vello_cpu::{PixmapMut, RenderContext, Resources};
+
+/// A CSS `mask-image` open around a glass box (`PaintTarget::push_mask`). The glass is
+/// composited outside the layers the mask is painted in, so it applies the mask itself: the
+/// gradient's alpha inside the mask's rect, as the mask keeps the box's other paint.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GlassMask {
+    /// Device pixels to the mask's coordinates.
+    to_local: Affine,
+    /// Device pixels per unit along the mask's x and y axes.
+    scale: [f64; 2],
+    rect: Rect,
+    gradient: PaintGradient,
+}
+
+impl GlassMask {
+    pub(crate) fn new(transform: Affine, rect: Rect, gradient: &PaintGradient) -> Self {
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        Self {
+            to_local: transform.inverse(),
+            scale: [a.hypot(b), c.hypot(d)],
+            rect,
+            gradient: gradient.clone(),
+        }
+    }
+
+    /// Its alpha at device point `p`, the rect's edge antialiased.
+    fn alpha(&self, p: [f32; 2]) -> f32 {
+        let local = self.to_local * Point::new(f64::from(p[0]), f64::from(p[1]));
+        let centre = self.rect.center();
+        let outside = (((local.x - centre.x).abs() - self.rect.width() / 2.0) * self.scale[0])
+            .max(((local.y - centre.y).abs() - self.rect.height() / 2.0) * self.scale[1]);
+        let coverage = (0.5 - outside).clamp(0.0, 1.0) as f32;
+        // Not a number where the transform has no inverse: nothing shows, as in a layer.
+        if coverage.is_nan() || coverage <= 0.0 {
+            return 0.0;
+        }
+        coverage * self.gradient.sample(local).components[3]
+    }
+}
+
+/// The masks around surface `surface` (`masks`: each with the glass calls it holds). Boxes
+/// under different masks do not merge (`isolate_masked`): those around its first box.
+fn surface_masks<'a>(
+    masks: &'a [(Range<usize>, GlassMask)],
+    plan: &GlassPlan,
+    surface: usize,
+) -> Vec<&'a GlassMask> {
+    if masks.is_empty() {
+        return Vec::new();
+    }
+    let Some(call) = plan.first_of.iter().position(|of| *of == Some(surface)) else {
+        return Vec::new();
+    };
+    masks
+        .iter()
+        .filter(|(calls, _)| calls.contains(&call))
+        .map(|(_, mask)| mask)
+        .collect()
+}
 
 /// The last frame's backdrop with its glass composited, and what it was drawn from. A frame
 /// whose ops before the first glass box, glass and background are those of the last one gets
@@ -16,6 +77,7 @@ use vello_cpu::{PixmapMut, RenderContext, Resources};
 struct GlassBackdrop {
     ops: Vec<(u64, Rect)>,
     plan: GlassPlan,
+    masks: Vec<(Range<usize>, GlassMask)>,
     size: (u32, u32),
     under: [u8; 4],
     opaque: bool,
@@ -72,6 +134,7 @@ pub(crate) fn rasterize(
     let under8 = [rgba.r, rgba.g, rgba.b, rgba.a];
     let mut ops = Vec::new();
     list.backdrop_ops(&mut ops);
+    let masks = list.glass_masks();
     let reused = BACKDROP.with(|cell| {
         let cached = cell.borrow();
         let Some(cached) = cached.as_ref().filter(|cached| {
@@ -81,6 +144,7 @@ pub(crate) fn rasterize(
                 && cached.pixels.len() == bytes.len()
                 && cached.ops == ops
                 && cached.plan == plan
+                && cached.masks == masks
         }) else {
             return false;
         };
@@ -102,8 +166,15 @@ pub(crate) fn rasterize(
             context.render(pixmap, resources);
         }
         let under = [rgba.r, rgba.g, rgba.b].map(|c| f32::from(c) / 255.0);
-        for surface in &plan.surfaces {
-            composite_surface(&plan, surface, bytes, size, under);
+        for (index, surface) in plan.surfaces.iter().enumerate() {
+            let around = surface_masks(masks, &plan, index);
+            if around.is_empty() {
+                composite_surface(&plan, surface, bytes, size, under, |_| 1.0);
+            } else {
+                composite_surface(&plan, surface, bytes, size, under, |p| {
+                    around.iter().map(|mask| mask.alpha(p)).product()
+                });
+            }
         }
         BACKDROP.with(|cell| {
             let mut cell = cell.borrow_mut();
@@ -113,6 +184,7 @@ pub(crate) fn rasterize(
             *cell = Some(GlassBackdrop {
                 ops,
                 plan,
+                masks: masks.to_vec(),
                 size,
                 under: under8,
                 opaque,
@@ -160,6 +232,7 @@ pub(crate) fn backdrop_reusable(
                 && cached.under == [rgba.r, rgba.g, rgba.b, rgba.a]
                 && cached.ops == ops
                 && cached.plan == plan
+                && cached.masks == list.glass_masks()
         })
     })
 }
@@ -259,13 +332,15 @@ fn par_rows<T: Send>(out: &mut [T], width: usize, row: impl Fn(usize, &mut [T]) 
         .for_each(|(y, line)| row(y, line));
 }
 
-/// Shades `surface` from the pixels already in `bytes` and blends it in.
+/// Shades `surface` from the pixels already in `bytes` and blends it in, by `mask`'s alpha at
+/// each device pixel's centre.
 fn composite_surface(
     plan: &GlassPlan,
     surface: &GlassSurface,
     bytes: &mut [u8],
     size: (u32, u32),
     under: [f32; 3],
+    mask: impl Fn([f32; 2]) -> f32 + Sync,
 ) {
     let k = plan.k as f32;
     let (fw, fh) = (size.0 as usize, size.1 as usize);
@@ -358,6 +433,10 @@ fn composite_surface(
                     .clamp(0.0, 1.0)
             };
             let a = coverage * opacity;
+            if a <= 0.0 {
+                continue;
+            }
+            let a = a * mask(p);
             if a <= 0.0 {
                 continue;
             }
