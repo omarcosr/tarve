@@ -385,8 +385,10 @@ func (a *App) Update() {
 }
 
 // Run delivers events, posted functions and renders until the window closes, then joins the native thread.
-// It returns the error that ended the app (a native failure), nil after a normal close.
+// It returns the error that ended the app (a native failure), nil after a normal close. Meanwhile
+// Ctrl+C and SIGTERM close the window as Close does, and a second one exits at once.
 func (a *App) Run() error {
+	defer a.quitOnSignal()()
 	for !a.ended {
 		select {
 		case ev, ok := <-a.events:

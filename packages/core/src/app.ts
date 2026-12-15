@@ -54,10 +54,17 @@ const childWindowBridges = new WeakSet<NativeBridge>();
 /** Windows opened with `openWindow` share the first window's plugins and their commands. */
 const childPluginHosts = new WeakMap<NativeBridge, PluginHost>();
 import { createPluginHost, type PluginHost } from "./plugins";
+import { quitOnSignal } from "./app/shutdown";
 import { createOpenRequests } from "./app/open-requests";
 import { createDeviceRequests, type DeviceRequests } from "./app/device";
 import { createNotifications } from "./app/notifications";
 export type { OpenEvent, OpenFilesListener, OpenUrlListener } from "./app/open-requests";
+
+/** Per app: settles once its window closed, native joined and its plugins' onClosed cleanup ran. */
+const finishedApps = new WeakMap<AppHandle, Promise<void>>();
+export function appFinished(app: AppHandle): Promise<void> {
+  return finishedApps.get(app)!;
+}
 
 /** The command-line automation (`--tarve-script`, `--tarve-snapshot`) drives the first app only. */
 let automationClaimed = false;
@@ -279,6 +286,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let resolveClosed!: () => void;
   const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
+  let resolveJoined!: () => void;
+  const joined = new Promise<void>((resolve) => { resolveJoined = resolve; });
   const opens = createOpenRequests({ protocols: options.protocols, fileTypes: options.fileTypes, report: error => reportError(error, { source: "listener", event: "open" }) });
   void closed.then(() => opens.dispose({ appClosed: !childWindowBridges.has(bridge) }));
   // Share, location and biometrics: created with the bridge's requests (below).
@@ -799,6 +808,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       } catch (error) {
         reportError(error, { source: "bridge", event: "join" });
       }
+      resolveJoined();
     });
   }
 
@@ -1575,6 +1585,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       report: (error, event) => { reportError(error, { source: "plugin", event }); },
     });
   }
+  // A window opened with openWindow shares its opener's plugins: they clean up when the opener closes.
+  finishedApps.set(app, Promise.all([joined, openedWindow ? undefined : pluginHost?.closed]).then(() => {}));
   // The library loads, and native warms its text engine and GPU device, while the first view compiles.
   try {
     bridge.prewarm?.(options.renderer ?? (options.headless || options.lowPower ? "cpu" : "auto"));
@@ -1590,6 +1602,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     ended = true;
     settleReadyFailure(startupError);
     settleClosed();
+    resolveJoined();
     return app;
   }
 
@@ -1614,8 +1627,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     settleReadyFailure(startupError);
     requests.rejectAll(startupError);
     settleClosed();
+    resolveJoined();
   }
 
+  if (!ended && !openedWindow) quitOnSignal(app, appFinished(app));
   if (controlAddress && !ended) attachControl(controlAddress, { app, root: () => committed?.document.root });
   if (automation && !ended) void runAutomation(app, automation);
   return app;

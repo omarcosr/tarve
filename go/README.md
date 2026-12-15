@@ -40,6 +40,11 @@ Row(Props{"gap": 10},
 Handlers, renders and `Post`ed functions run on the goroutine in `app.Run()`; network work runs in
 goroutines that `app.Post` their results back.
 
+While `app.Run()` runs, Ctrl+C and SIGTERM (on Windows Ctrl+C, Ctrl+Break and the console's close)
+close the window as `app.Close()` does: `Run` returns nil and the program ends when `main` returns.
+A second signal exits at once with 128 + its number (130 for Ctrl+C or, on Windows, Ctrl+Break);
+one within 100 ms of the first is a copy of it (npm passing Ctrl+C on), not a second.
+
 `go test ./...` renders the counter and `go/parity/fixtures.tsx` views in Go and in TypeScript
 (`go/parity/dump.tsx`, through bun) over their states and handler sequences and requires identical
 native documents.

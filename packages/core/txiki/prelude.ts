@@ -85,10 +85,10 @@ const process = {
   chdir: (directory: string) => tjs.chdir(directory),
   memoryUsage: () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }),
   nextTick: (callback: (...args: unknown[]) => void, ...args: unknown[]) => queueMicrotask(() => callback(...args)),
-  on(event: string, listener: (...args: any[]) => void) { processEvents.on(event, listener); return this; },
-  once(event: string, listener: (...args: any[]) => void) { processEvents.once(event, listener); return this; },
-  off(event: string, listener: (...args: any[]) => void) { processEvents.off(event, listener); return this; },
-  removeListener(event: string, listener: (...args: any[]) => void) { processEvents.off(event, listener); return this; },
+  on(event: string, listener: (...args: any[]) => void) { processEvents.on(event, listener); watchSignal(event); return this; },
+  once(event: string, listener: (...args: any[]) => void) { processEvents.once(event, listener); watchSignal(event); return this; },
+  off(event: string, listener: (...args: any[]) => void) { processEvents.off(event, listener); watchSignal(event); return this; },
+  removeListener(event: string, listener: (...args: any[]) => void) { processEvents.off(event, listener); watchSignal(event); return this; },
   emit: (event: string, ...args: unknown[]) => processEvents.listenerCount(event) > 0 && processEvents.emit(event, ...args),
   listenerCount: (event: string) => processEvents.listenerCount(event),
 };
@@ -96,6 +96,26 @@ globals.process = process;
 // txiki.js reports uncaught errors and unhandled rejections as window events; Node's process
 // events (createApp's onError listens to them) take them when they have a listener.
 const processEvents = new EventEmitter();
+// Node's signal events ("SIGINT", …): txiki.js watches a signal while the process event has a
+// listener, and leaves it to its default action (ending the process) otherwise.
+const signalWatchers = new Map<string, () => void>();
+function watchSignal(event: string): void {
+  if (!event.startsWith("SIG")) return;
+  const watcher = signalWatchers.get(event);
+  if (processEvents.listenerCount(event) === 0) {
+    if (watcher) tjs.removeSignalListener(event, watcher);
+    signalWatchers.delete(event);
+  } else if (!watcher) {
+    const deliver = () => { processEvents.emit(event, event); watchSignal(event); };
+    try {
+      tjs.addSignalListener(event, deliver);
+    } catch {
+      // Not a signal on this platform: a plain event, as in Node.
+      return;
+    }
+    signalWatchers.set(event, deliver);
+  }
+}
 const windowEvents = globalThis as unknown as { addEventListener?(type: string, listener: (event: Event & { reason?: unknown; promise?: unknown; error?: unknown }) => void): void };
 windowEvents.addEventListener?.("unhandledrejection", event => {
   if (processEvents.listenerCount("unhandledRejection") && processEvents.emit("unhandledRejection", event.reason, event.promise)) event.preventDefault();

@@ -198,6 +198,8 @@ export interface PluginHostOptions {
 export interface PluginHost {
   /** Settles once every plugin's setup finished (failed setups were reported). */
   readonly ready: Promise<void>;
+  /** Settles once the app closed, its onClosed listeners ran and the plugins' libraries closed. */
+  readonly closed: Promise<void>;
   invoke(command: string, args: readonly unknown[]): Promise<unknown>;
   /** Registered command ids. */
   commands(): string[];
@@ -349,7 +351,7 @@ export function createPluginHost(plugins: readonly TarvePlugin[], options: Plugi
     for (const listener of [...readyListeners]) await call(listener, "ready");
   }, () => { /* The window failed to open: app.ready reports it. */ });
 
-  void app.closed.then(async () => {
+  const closed = app.closed.then(async () => {
     closedFired = true;
     await ready;
     for (const listener of [...closedListeners]) await call(listener, "closed");
@@ -365,6 +367,7 @@ export function createPluginHost(plugins: readonly TarvePlugin[], options: Plugi
 
   return {
     ready,
+    closed,
     async invoke(command, args) {
       let entry = commands.get(command);
       if (!entry) {

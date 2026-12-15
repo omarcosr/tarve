@@ -1,4 +1,4 @@
-import { fork, type ChildProcess, spawnSync } from "node:child_process";
+import { fork, type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +8,7 @@ import type { Plugin } from "esbuild";
 import { fileImportAttributes } from "./esbuild-file-imports";
 import { frameworkPlugins } from "./framework-plugins";
 import { runtimeHost } from "./src/host";
+import { superviseStop } from "./supervise";
 
 /**
  * The app bundle lives in a temp directory, so modules that locate files next to
@@ -21,7 +22,8 @@ const installedBuildApi: Plugin = {
   },
 };
 
-export async function devNode(entrypoint: string, execArgv: string[] = []): Promise<void> {
+/** `tarve dev` on Node.js; resolves with the app's exit code once it ended by closing or a stop signal. */
+export async function devNode(entrypoint: string, execArgv: string[] = []): Promise<number> {
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-dev-"));
   const app = join(directory, "app.mjs");
   const bootstrap = join(directory, "bootstrap.mjs");
@@ -85,18 +87,16 @@ process.on("disconnect", () => process.exit(0));
     });
     const running = child;
     let stopping = false;
-    const stop = () => { stopping = true; running.kill(); };
-    process.on("SIGINT", stop);
-    process.on("SIGTERM", stop);
+    const unsupervise = superviseStop(running, () => { stopping = true; });
     try {
       const code = await new Promise<number>((resolve, reject) => {
         running.once("error", reject);
         running.once("exit", (code, signal) => resolve(code ?? (signal ? 1 : 0)));
       });
       if (code !== 0 && !stopping) throw new Error(`Node application exited with code ${code}`);
+      return code;
     } finally {
-      process.off("SIGINT", stop);
-      process.off("SIGTERM", stop);
+      unsupervise();
     }
   } finally {
     if (child && !child.killed && child.exitCode === null) child.kill();
@@ -120,12 +120,19 @@ export async function runNode(entrypoint: string, execArgv: string[] = []): Prom
       loader: { ".png": "file", ".jpg": "file", ".jpeg": "file", ".webp": "file", ".gif": "file", ".svg": "file" },
       plugins: [installedBuildApi, fileImportAttributes, ...frameworks],
     });
-    const result = spawnSync(nodeExecutable(), ["--disable-warning=ExperimentalWarning", ...execArgv, app], {
+    const child = spawn(nodeExecutable(), ["--disable-warning=ExperimentalWarning", ...execArgv, app], {
       stdio: "inherit",
       env: { ...process.env, TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) },
     });
-    if (result.error) throw result.error;
-    return result.status ?? 1;
+    const unsupervise = superviseStop(child);
+    try {
+      return await new Promise<number>((resolveCode, reject) => {
+        child.once("error", reject);
+        child.once("exit", code => resolveCode(code ?? 1));
+      });
+    } finally {
+      unsupervise();
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { resolveAppMetadata, runtimeMetadata } from "./package-metadata";
 import { build, smolExecArgv } from "./build";
 import { devNode, runNode } from "./node-dev";
+import { superviseStop } from "./supervise";
 import { selectRuntime } from "./runtime-select";
 import { frameworkPreloads } from "./framework-plugins";
 import { generateUpdateKeys, release } from "./updates-build";
@@ -91,10 +92,9 @@ function usage(target?: BuildTarget): string {
 function forward(command: string, args: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   return new Promise((resolveCode, reject) => {
     const child = spawn(command, args, { stdio: "inherit", env });
-    const stop = () => child.kill();
-    process.on("SIGINT", stop);
-    process.on("SIGTERM", stop);
+    const unsupervise = superviseStop(child);
     child.once("error", error => {
+      unsupervise();
       reject((error as NodeJS.ErrnoException).code === "ENOENT"
         ? new Error(command === "bun"
           ? "Bun was not found. Install Bun, or run with Node.js 26.10+ and --runtime node."
@@ -102,8 +102,7 @@ function forward(command: string, args: string[], env: NodeJS.ProcessEnv = proce
         : error);
     });
     child.once("exit", (code, signal) => {
-      process.off("SIGINT", stop);
-      process.off("SIGTERM", stop);
+      unsupervise();
       resolveCode(code ?? (signal ? 1 : 0));
     });
   });
@@ -245,10 +244,7 @@ async function main(): Promise<number> {
     return code;
   }
   if (runtime === "node") {
-    if (command === "dev") {
-      await devNode(entrypoint, values.smol ? smolExecArgv("node") : []);
-      return 0;
-    }
+    if (command === "dev") return devNode(entrypoint, values.smol ? smolExecArgv("node") : []);
     return runNode(entrypoint, values.smol ? smolExecArgv("node") : []);
   }
   const app = resolve(entrypoint);

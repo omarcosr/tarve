@@ -28,6 +28,9 @@ interface TjsGlobal {
   readonly pid: number;
   chdir(directory: string): void;
   exit(code?: number): never;
+  /** Throws for a name that is not a signal on this platform. */
+  addSignalListener(signal: string, listener: () => void): void;
+  removeSignalListener(signal: string, listener: () => void): void;
   open(path: string, mode: string): Promise<TjsFileHandle>;
   stat(path: string): Promise<{ size: number }>;
   /** Of a link itself, not what it points to. */

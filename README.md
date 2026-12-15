@@ -764,6 +764,8 @@ Clicking a notification brings the window forward and runs that notification's `
 
 `Window.onCloseRequest` can cancel a user-initiated close with `event.preventDefault()`. `Window.position` accepts centered/edge/corner presets or explicit logical desktop coordinates.
 
+Ctrl+C, SIGINT and SIGTERM (on Windows the console's Ctrl+C, Ctrl+Break and close) quit the app as `app.close()` does, which `onCloseRequest` cannot cancel: `app.closed` resolves and plugins' `onClosed` cleanup runs, then the process exits with 128 + the signal's number (130 for Ctrl+C), under `tarve dev` too. A second signal exits at once; one within 100 ms of the first is a copy of it (a signal sent to the whole process group that npm or `tarve run` also passes on), not a second. An app that listens to the signal itself (`process.on("SIGINT", …)`) is still closed, but its listener decides when the process exits, as in Node.js: work after `await app.closed` needs such a listener, or belongs in a plugin's `onClosed`. This works the same on Bun, Node.js and txiki.js, and in Go apps while `app.Run()` runs. `tarve run` and `tarve dev` leave Ctrl+C to the app, which gets it from the terminal too, pass SIGTERM on, and never kill the app themselves. A built Windows executable has no console, so no signal reaches it: `taskkill` without `/F` closes its window as the close button does (through `onCloseRequest`), and `taskkill /F` ends it without cleanup.
+
 ## Plugins
 
 A plugin is an npm package that adds JavaScript commands, optionally over a native library of its own (Rust, C, Zig… anything with a C ABI), like Flutter plugins or React Native Turbo Modules. The app installs it and passes it to `createApp`:
