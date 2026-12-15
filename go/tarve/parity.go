@@ -54,6 +54,11 @@ func (r *TestRenderer) Fire(id, handler string, args ...any) error {
 		case t == reflect.TypeOf(Size{}):
 			m := v.(map[string]any)
 			in[i] = reflect.ValueOf(Size{fnum(m["width"]), fnum(m["height"])})
+		case t == reflect.TypeOf(PointerEvent{}):
+			in[i] = reflect.ValueOf(pointerEvent(v.(map[string]any)))
+		case t == reflect.TypeOf(&WheelEvent{}):
+			m := v.(map[string]any)
+			in[i] = reflect.ValueOf(&WheelEvent{PointerEvent: pointerEvent(m), DeltaX: fnum(m["deltaX"]), DeltaY: fnum(m["deltaY"])})
 		case t == reflect.TypeOf(ScrollInfo{}):
 			m := v.(map[string]any)
 			s, _ := m["source"].(string)

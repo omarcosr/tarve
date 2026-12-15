@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, type RgbaImage } from "@tarve/core";
+import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, type RgbaImage } from "@tarve/core";
 import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
@@ -93,6 +93,32 @@ describe("@tarve/headless", () => {
       const snapshot = await renderer.inspect();
       expect(snapshot.focused).toBe("name");
       expect(snapshot.width).toBe(320);
+    } finally {
+      renderer.close();
+    }
+  });
+
+  test("separate Locator clicks are single clicks, on a frozen clock too", async () => {
+    const counts: number[] = [];
+    let doubles = 0;
+    let value = "hello world";
+    const renderer = await createHeadlessTestRenderer(() => (
+      <Window width={400} height={200}>
+        <Column gap={8} padding={16}>
+          <Pressable id="pad" style={{ width: 100, height: 40 }} onClick={event => counts.push(event.clickCount)} onDoubleClick={() => doubles++} />
+          <Input id="field" style={{ width: 300 }} value={value} onChange={(next) => (value = next)} />
+        </Column>
+      </Window>
+    ));
+    try {
+      await renderer.getById("pad").click();
+      await renderer.getById("pad").click();
+      await renderer.getById("field").click();
+      await renderer.getById("field").click();
+      renderer.app.debug({ type: "input", action: "text", text: "Z" });
+      await renderer.getByText("hello worldZ").waitFor();
+      expect(counts).toEqual([1, 1]);
+      expect(doubles).toBe(0);
     } finally {
       renderer.close();
     }

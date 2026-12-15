@@ -145,7 +145,7 @@ export async function runAutomation(app: AutomatedApp, automation: Automation): 
         const point = { x: node.x + node.width / 2, y: node.y + node.height / 2 };
         app.debug({ type: "input", action: "move", ...point });
         if (step.kind === "click") {
-          app.debug({ type: "input", action: "down" });
+          app.debug({ type: "input", action: "down", clickCount: 1 });
           app.debug({ type: "input", action: "up" });
         }
       } else if (step.kind === "move") {

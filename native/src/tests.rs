@@ -30,6 +30,7 @@ mod layout_bench;
 mod long_press;
 mod placement;
 mod pointer_and_icons;
+mod pointer_input;
 mod popups;
 mod retained_scene;
 mod rich_async;

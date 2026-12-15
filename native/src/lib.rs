@@ -125,6 +125,8 @@ mod window_ext;
 mod web;
 #[cfg(target_os = "linux")]
 mod x11_state;
+#[cfg(any(target_os = "linux", test))]
+mod xsettings;
 use tarve_zlib as zlib;
 
 #[cfg(all(test, not(feature = "mimalloc")))]

@@ -37,6 +37,10 @@ Row(Props{"gap": 10},
 	Button(Props{"onClick": func() { count++ }}, "Increase +"))
 ```
 
+`onClick` takes `func()` or `func(PointerEvent)`; `onPointerDown`, `onPointerUp`, `onPointerCancel` and
+`onDoubleClick` take `func(PointerEvent)` (position, button, `ClickCount`, `PointerType`, pressure, pen tilt,
+modifiers), and `onWheel` takes `func(*WheelEvent)`, whose `PreventDefault()` keeps the turn from scrolling.
+
 Handlers, renders and `Post`ed functions run on the goroutine in `app.Run()`; network work runs in
 goroutines that `app.Post` their results back.
 

@@ -58,6 +58,10 @@ impl Tree {
             self.long_press.pending = None;
         }
     }
+    /// Whether the press in progress was long-pressed: its release clicks nothing.
+    pub(super) fn long_pressed(&self) -> bool {
+        self.long_press.pressed.is_some()
+    }
     /// The release ends the press; true when it was long-pressed (so it must not click).
     pub(super) fn long_press_up(&mut self) -> bool {
         self.long_press.pending = None;
@@ -68,7 +72,8 @@ impl Tree {
     /// past its threshold is cancelled; nothing clicks, `:active` ends, and a selection dragged
     /// so far stays as a release would leave it.
     pub fn cancel_press(&mut self) -> Vec<Event> {
-        let events = self.cancel_pointer_drag();
+        let mut events = self.report_press_cancel();
+        events.extend(self.cancel_pointer_drag());
         self.long_press.pressed = None;
         self.scroll_drag = None;
         self.text_dragging = false;

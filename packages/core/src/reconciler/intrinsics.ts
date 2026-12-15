@@ -1,4 +1,4 @@
-import { jsx, type Child, type IntrinsicAnchorProps, type IntrinsicStyle, type VNode } from "../jsx-runtime";
+import { jsx, type Child, type ElementPointerEvent, type IntrinsicAnchorProps, type IntrinsicStyle, type VNode } from "../jsx-runtime";
 import { canonicalizeIntrinsicStyle } from "../intrinsic-style";
 import { Text } from "../components/text";
 import { Image } from "../components/image";
@@ -59,7 +59,7 @@ export interface IntrinsicContext {
   /** Ties a `<label>` to its `htmlFor` target. */
   label(targetId: string, labelId: string): void;
   /** A click of a `<label>` labelling `targetId`: its control's activation, none while that is disabled. */
-  activateLabel(targetId: string): () => void;
+  activateLabel(targetId: string): (event?: ElementPointerEvent) => void;
   /** Declares an `<audio>` element's native media. */
   media(id: string, request: MediaRequest): void;
 }
@@ -256,7 +256,7 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
     // Inside a form a button submits unless it is type="button", as in HTML.
     const submits = form && (type ?? "submit") === "submit";
     return expand(Button({ ...props, style: canonicalizeIntrinsicStyle(props.style),
-      onClick: () => { props.onClick?.(); if (submits) form!.submit(); } }));
+      onClick: event => { props.onClick?.(event); if (submits) form!.submit(); } }));
   }
   if (child.type === "a") {
     const { ariaLabel, style, ...props } = child.props as IntrinsicAnchorProps;
@@ -285,7 +285,7 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
     // Activating the label activates its control; a click on the control itself is the control's alone.
     const activate = context.activateLabel(target);
     return expand(Label({ ...props, id, ...(nested ? { children: nested.children } : {}), style: canonicalizeIntrinsicStyle(props.style),
-      onClick: () => { props.onClick?.(); activate(); }, ...({ focusable: false } as object) }));
+      onClick: event => { props.onClick?.(event); activate(event); }, ...({ focusable: false } as object) }));
   }
   if (child.type === "select") {
     const { children, onChange, onValueChange, name, required, defaultValue, ...rawProps } = child.props;

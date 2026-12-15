@@ -176,7 +176,8 @@ export function expandScene(type: string, props: Record<string, any>, path: stri
   const id = String(props.id ?? path);
   const native: Record<string, unknown> = { id, scene3d, children: props.children };
   const { onClick, onPointerEnter, onPointerLeave } = props as PickableProps;
-  if (onClick) native.onClick = (index?: number) => onClick(sceneEvent(id, index));
+  // A hit `<instances>` copy's click gives its index; a mesh's or a model's gives the pointer's details.
+  if (onClick) native.onClick = (hit?: number | object) => onClick(sceneEvent(id, typeof hit === "number" ? hit : undefined));
   if (onPointerEnter || onPointerLeave) {
     native.onHover = (entered: boolean, index?: number) => (entered ? onPointerEnter : onPointerLeave)?.(sceneEvent(id, index));
   }

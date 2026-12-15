@@ -77,7 +77,7 @@ function inputCommand(params: Record<string, unknown>): Extract<NativeCommand, {
   const action = params.action;
   if (typeof action !== "string" || !INPUT_ACTIONS.has(action)) throw new TypeError(`input action must be one of ${[...INPUT_ACTIONS].join(", ")}`);
   const command: Extract<NativeCommand, { type: "input" }> = { type: "input", action: action as Extract<NativeCommand, { type: "input" }>["action"] };
-  for (const key of ["x", "y", "delta", "deltaX", "deltaY"] as const) {
+  for (const key of ["x", "y", "delta", "deltaX", "deltaY", "button", "clickCount"] as const) {
     const value = finite(params[key]);
     if (value !== undefined) command[key] = value;
   }

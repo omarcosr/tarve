@@ -131,7 +131,7 @@ export class Locator {
   async click(): Promise<void> {
     const point = center(await this.node());
     this.renderer.app.debug({ type: "input", action: "move", ...point });
-    this.renderer.app.debug({ type: "input", action: "down" });
+    this.renderer.app.debug({ type: "input", action: "down", clickCount: 1 });
     this.renderer.app.debug({ type: "input", action: "up" });
   }
 

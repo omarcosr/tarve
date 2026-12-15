@@ -90,19 +90,26 @@ impl App {
         self.sync_long_press(false);
         self.emit(events);
     }
-    /// The next input deadline: the click/key hold (while ahead), the long-press clock or the
-    /// end of a tap's pressed look.
+    /// The next input deadline: the click/key hold (while ahead), the long-press clock, the
+    /// end of a tap's pressed look or a wheel turn's wait for the app.
     pub(super) fn input_deadline(&self, now: Instant) -> Option<Instant> {
         self.input_hold
             .filter(|deadline| *deadline > now)
             .into_iter()
             .chain(self.long_press_at)
             .chain(self.active_linger_at)
+            .chain(self.tree.wheel_deadline())
             .min()
     }
     /// Expired input deadlines: an elapsed hold redraws; a press held long enough long-presses;
-    /// a tapped node stops looking pressed.
+    /// a tapped node stops looking pressed; wheel turns the app did not answer in time scroll.
     pub(super) fn tick_input_deadlines(&mut self, now: Instant) {
+        let expired = self.tree.expire_wheels(now);
+        if let Some(events) = self.scroll_wheels(expired) {
+            self.emit(events);
+            self.sync_accessibility();
+            self.redraw();
+        }
         if self.input_hold.is_some_and(|until| until <= now) {
             self.input_hold = None;
             self.redraw();

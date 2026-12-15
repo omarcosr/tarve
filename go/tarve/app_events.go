@@ -11,6 +11,9 @@ import (
 
 // Element events, the incremental diff, tray, system media, notifications and startup tracing.
 
+// pointerEventProps names the handler prop of each element pointer event.
+var pointerEventProps = map[string]string{"pointerDown": "onPointerDown", "pointerUp": "onPointerUp", "pointerCancel": "onPointerCancel", "doubleClick": "onDoubleClick"}
+
 func (a *App) elementEvent(kind, id string, ev map[string]any) {
 	handlers := a.committed.Handlers[id]
 	if handlers != nil {
@@ -41,9 +44,23 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 	str := func(k string) string { s, _ := ev[k].(string); return s }
 	switch kind {
 	case "click":
-		if f, ok := h("onClick").(func()); ok {
+		switch f := h("onClick").(type) {
+		case func():
 			run(kind, f)
+		case func(PointerEvent):
+			run(kind, func() { f(pointerEvent(ev)) })
 		}
+	case "pointerDown", "pointerUp", "pointerCancel", "doubleClick":
+		if f, ok := h(pointerEventProps[kind]).(func(PointerEvent)); ok {
+			run(kind, func() { f(pointerEvent(ev)) })
+		}
+	case "wheel":
+		wheel := WheelEvent{PointerEvent: pointerEvent(ev), DeltaX: fnum(ev["deltaX"]), DeltaY: fnum(ev["deltaY"])}
+		if f, ok := h("onWheel").(func(*WheelEvent)); ok {
+			run(kind, func() { f(&wheel) })
+		}
+		// Native holds the turn until each of its wheel events is answered.
+		a.sendInternal(S{"type": "wheelResult", "seq": ev["seq"], "consumed": wheel.prevented})
 	case "context":
 		if f, ok := h("onContextMenu").(func(Point)); ok {
 			run(kind, func() { f(Point{fnum(ev["x"]), fnum(ev["y"])}) })

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Button, Checkbox, Column, Field, Input, Scroll, Slider, Switch, Text, View, Window, darkTheme, signal } from "@tarve/core";
+import { Button, Checkbox, Column, Field, Input, Pressable, Scroll, Slider, Switch, Text, View, Window, darkTheme, signal } from "@tarve/core";
 import { Counter } from "../smoke/scenarios";
 import { cleanup, fireEvent, render, tarveMatchers, toMatchImageSnapshot, waitFor, waitForElementToBeRemoved, within } from "./index";
 
@@ -188,6 +188,106 @@ describe("@tarve/test", () => {
     expect(slider.node.control?.value).toBe(51);
     await fireEvent.scroll(view.getByTestId("list"), 120);
     expect(offset).toBeGreaterThan(0);
+  });
+
+  test("pointer handlers get the press's button, place and click count, and a double click", async () => {
+    const log: unknown[] = [];
+    const view = await render(() => (
+      <Column padding={20}>
+        <Pressable
+          id="pad"
+          style={{ width: 100, height: 40 }}
+          onPointerDown={(event) => log.push(["down", event.button, event.clickCount, event.pointerType, event.pressure])}
+          onPointerUp={(event) => log.push(["up", event.button, event.clickCount])}
+          onClick={(event) => log.push(["click", event?.clickCount, event?.detail])}
+          onDoubleClick={(event) => log.push(["double", event.clickCount, event.x, event.y, event.windowX, event.windowY])}
+        />
+      </Column>
+    ));
+    const box = (await view.box("pad"))!;
+    await fireEvent.doubleClick("pad");
+    expect(log).toEqual([
+      ["down", 0, 1, "mouse", 0.5], ["up", 0, 1], ["click", 1, 1],
+      ["down", 0, 2, "mouse", 0.5], ["up", 0, 2], ["click", 2, 2],
+      ["double", 2, box.width / 2, box.height / 2, box.x + box.width / 2, box.y + box.height / 2],
+    ]);
+
+    log.length = 0;
+    await view.advance(1000);
+    await fireEvent.click("pad");
+    expect(log.at(-1)).toEqual(["click", 1, 1]);
+
+    log.length = 0;
+    view.app.debug({ type: "input", action: "down", button: 2 });
+    view.app.debug({ type: "input", action: "up", button: 2 });
+    await view.settle();
+    expect(log).toEqual([["down", 2, 1, "mouse", 0.5], ["up", 2, 1]]);
+  });
+
+  test("separate clicks are single clicks and a double click counts 1 then 2 whatever came before", async () => {
+    const log: unknown[] = [];
+    let value = "hello world";
+    const view = await render(() => (
+      <Column padding={20}>
+        <Pressable
+          id="pad"
+          style={{ width: 100, height: 40 }}
+          onClick={(event) => log.push(["click", event?.clickCount])}
+          onDoubleClick={(event) => log.push(["double", event.clickCount])}
+        />
+        <Input id="field" style={{ width: 300 }} value={value} onChange={(next) => (value = next)} />
+      </Column>
+    ));
+    for (let i = 0; i < 3; i++) await fireEvent.click("pad");
+    expect(log).toEqual([["click", 1], ["click", 1], ["click", 1]]);
+
+    log.length = 0;
+    await fireEvent.doubleClick("pad");
+    expect(log).toEqual([["click", 1], ["click", 2], ["double", 2]]);
+
+    await fireEvent.click("field");
+    await fireEvent.click("field");
+    view.app.debug({ type: "input", action: "text", text: "Z" });
+    await view.settle();
+    expect(value.replace("Z", "")).toBe("hello world");
+  });
+
+  test("onWheel sees each turn, and preventDefault keeps the scroll area under it still", async () => {
+    let offset = 0;
+    let prevent = true;
+    const wheels: unknown[] = [];
+    await render(() => (
+      <Scroll id="list" style={{ height: 100 }} onScroll={(value) => (offset = value)}>
+        <View
+          id="canvas"
+          style={{ height: 400, shrink: 0 }}
+          onWheel={(event) => {
+            wheels.push([event.deltaX, event.deltaY, event.pointerType]);
+            if (prevent) event.preventDefault();
+          }}
+        />
+      </Scroll>
+    ));
+    await fireEvent.scroll("list", 120);
+    expect(wheels).toEqual([[0, 120, "mouse"]]);
+    expect(offset).toBe(0);
+    prevent = false;
+    await fireEvent.scroll("list", 120);
+    expect(wheels).toHaveLength(2);
+    expect(offset).toBeGreaterThan(0);
+  });
+
+  test("a double click in an input selects the word under the pointer", async () => {
+    let value = `x ${"m".repeat(60)} y`;
+    const view = await render(() => (
+      <Column padding={8}>
+        <Input id="field" style={{ width: 200 }} value={value} onChange={(next) => (value = next)} />
+      </Column>
+    ));
+    await fireEvent.doubleClick("field");
+    view.app.debug({ type: "input", action: "text", text: "Z" });
+    await view.settle();
+    expect(value).toBe("x Z y");
   });
 
   test("unmount closes the app", async () => {

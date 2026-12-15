@@ -1,6 +1,6 @@
 import type { Control, Gradient, Style } from "../protocol";
 import { GRADIENT, parseGradient } from "../css-shadow";
-import { _nativeJsx, jsx, type BaseProps, type BindableChild, type VNode } from "../jsx-runtime";
+import { _nativeJsx, jsx, type BaseProps, type BindableChild, type ElementPointerEvent, type VNode } from "../jsx-runtime";
 import { buttonVariants, theme, type ButtonVariant } from "../theme";
 import { Icon } from "./icon";
 import { Text } from "./text";
@@ -15,7 +15,7 @@ export interface ButtonProps extends Omit<BaseProps, "children"> {
   size?: "sm" | "default" | "lg";
   disabled?: boolean;
   control?: Control;
-  onClick?: () => void;
+  onClick?: (event: ElementPointerEvent) => void;
   onHover?: (hovered: boolean) => void;
   /**
    * Liquid Glass capsule: `true`, a variant or options. `destructive` tints it red,

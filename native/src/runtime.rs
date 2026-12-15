@@ -7,7 +7,7 @@ use crate::{
     renderer::{
         CaptureError, Graphics, GraphicsFaultKind, PresentResult, RenderError, RendererBackend,
     },
-    tree::{Tree, color},
+    tree::{Tree, WheelKind, WheelTurn, color},
 };
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
@@ -1479,6 +1479,8 @@ impl App {
             touch_window_drag: None,
             #[cfg(any(target_os = "android", target_os = "windows"))]
             touch_pressed_at: None,
+            #[cfg(any(target_os = "android", target_os = "windows"))]
+            touch_device: Default::default(),
             active_linger_at: None,
             memory_dirty: std::cell::Cell::new(false),
             trim_at: std::cell::Cell::new(None),
@@ -1492,7 +1494,6 @@ impl App {
             ime_enabled: false,
             altgr: false,
             focus_handoff: None,
-            last_titlebar_click: None,
             close_request_pending: false,
             event_proxy,
             tray: None,
@@ -1707,6 +1708,10 @@ struct App {
     /// When the finger's current press reached the tree (`track_touch_press`).
     #[cfg(any(target_os = "android", target_os = "windows"))]
     touch_pressed_at: Option<Instant>,
+    /// The touching finger's or pen's state while it was down: a tap's press comes with its
+    /// lift, which reports no pressure.
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    touch_device: crate::tree::PointerDevice,
     /// When a tapped node stops showing pressed (`Tree::linger_active`).
     active_linger_at: Option<Instant>,
     motion_epoch: Instant,
@@ -1719,7 +1724,6 @@ struct App {
     altgr: bool,
     /// Set by the host just before `Focused(false)`: the app's window that took the focus.
     focus_handoff: Option<activation::FocusHandoff>,
-    last_titlebar_click: Option<(Instant, (f64, f64))>,
     close_request_pending: bool,
     event_proxy: EventLoopProxy<Command>,
     tray: Option<crate::tray::Tray>,
@@ -2383,10 +2387,12 @@ impl App {
         self.emit_motion_events();
     }
     fn sync_input_clock(&mut self) {
+        let now_ms = self.motion_epoch.elapsed().as_secs_f64() * 1000.0;
+        // Presses count on the wall clock even under a test clock: a person clicks in real time.
+        self.tree.set_input_time(Some(now_ms));
         if self.motion_test_clock {
             return;
         }
-        let now_ms = self.motion_epoch.elapsed().as_secs_f64() * 1000.0;
         self.tree.advance_clock(now_ms);
     }
     fn motion_deadline(&self, now: Instant) -> Option<Instant> {
@@ -3701,20 +3707,12 @@ impl App {
         if !self.tree.entries[id].node.drag_region {
             return;
         }
-        let now = Instant::now();
-        let position = self.tree.mouse;
-        let double_click = self.last_titlebar_click.is_some_and(|(at, previous)| {
-            now.duration_since(at) <= Duration::from_millis(500)
-                && (position.0 - previous.0).abs() <= 4.0
-                && (position.1 - previous.1).abs() <= 4.0
-        });
-        if double_click {
+        // Every second press in a row is a double click, as the system caption counts them.
+        if self.tree.click_count().is_multiple_of(2) {
             if self.document.window.resizable {
                 window.set_maximized(!window.is_maximized());
             }
-            self.last_titlebar_click = None;
         } else {
-            self.last_titlebar_click = Some((now, position));
             if !self.touch_dispatch {
                 let _ = window.drag_window();
             }
@@ -4517,6 +4515,13 @@ impl ApplicationHandler<Command> for App {
                     self.events.push(event);
                 }
             }
+            Command::WheelResult { seq, consumed } => {
+                let ready = self.tree.answer_wheel(seq, consumed);
+                if let Some(events) = self.scroll_wheels(ready) {
+                    self.emit(events);
+                    accessibility_changed = true;
+                }
+            }
             Command::ScrollToItem {
                 id,
                 index,
@@ -4740,26 +4745,45 @@ impl ApplicationHandler<Command> for App {
                 delta_x,
                 delta_y,
                 text,
+                button,
+                click_count,
             } if self.document.window.debug => {
                 // A scripted press is a real one: DOM pointerdown/pointerup reach the app too.
                 if self.document.pointer_events && matches!(action.as_str(), "down" | "up") {
                     let phase = if action == "down" { "down" } else { "up" };
-                    let event = self.dom_pointer_event(phase, PointerExtra::Button(0));
+                    let event = self.dom_pointer_event(phase, PointerExtra::Button(button));
                     self.events.push(event);
+                }
+                if action == "down" {
+                    // A script counts its presses on the clock it runs on: the test clock once
+                    // `motionAdvance` took over, else the wall clock.
+                    if self.motion_test_clock {
+                        self.tree.set_input_time(None);
+                    } else {
+                        self.sync_input_clock();
+                    }
+                    if let Some(count) = click_count {
+                        self.tree.script_click_count(count);
+                    }
                 }
                 let events = match action.as_str() {
                     "move" => self.tree.pointer_move(x.unwrap_or(0.0), y.unwrap_or(0.0)),
-                    "down" => self.tree.pointer_down(),
-                    "up" => self.tree.pointer_up(),
-                    "wheel" => self
-                        .tree
-                        .wheel_2d(delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0)),
+                    "down" if button == 0 => self.tree.pointer_down(),
+                    "up" if button == 0 => self.tree.pointer_up(),
+                    "down" | "up" => self.tree.pointer_button(button, action == "down"),
+                    "wheel" => {
+                        let delta = (delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0));
+                        let turn = WheelTurn::new(WheelKind::Plain, delta, Some(Instant::now()));
+                        let (mut events, ready) = self.tree.wheel_turn(turn, true);
+                        events.extend(self.scroll_wheels(ready).unwrap_or_default());
+                        events
+                    }
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
                     "key" => self.tree.key(text.as_deref().unwrap_or("")),
                     _ => vec![],
                 };
-                self.sync_long_press(action == "down");
+                self.sync_long_press(action == "down" && button == 0);
                 self.emit(events);
                 accessibility_changed = true;
             }
@@ -4944,6 +4968,20 @@ impl ApplicationHandler<Command> for App {
             self.sync_input_clock();
         }
         let pointer_button = matches!(event, WindowEvent::MouseInput { .. });
+        if matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+        ) {
+            let scale = self
+                .window
+                .as_ref()
+                .map_or(1.0, |window| window.scale_factor());
+            self.tree
+                .set_double_click(pointer::system_double_click(scale));
+        }
         // A release or key a JS handler may answer: hold its frame for that patch.
         let holds_for_js = matches!(
             event,
@@ -4977,14 +5015,7 @@ impl ApplicationHandler<Command> for App {
         if self.document.pointer_events
             && let WindowEvent::MouseInput { state, button, .. } = &event
         {
-            let button = match button {
-                MouseButton::Left => 0,
-                MouseButton::Middle => 1,
-                MouseButton::Right => 2,
-                MouseButton::Back => 3,
-                MouseButton::Forward => 4,
-                MouseButton::Other(other) => 5 + i64::from(*other),
-            };
+            let button = pointer::button_code(*button);
             let phase = if *state == ElementState::Pressed {
                 "down"
             } else {
@@ -5191,20 +5222,27 @@ impl ApplicationHandler<Command> for App {
                 // Over an orbiting `<scene>` a right-button drag pans its camera.
                 self.scenes
                     .pressed(&self.tree, crate::scene3d::Button::Right);
-                events = self.tree.pointer_context();
+                events = self.tree.pointer_button(2, true);
+                events.extend(self.tree.pointer_context());
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Right,
                 ..
             } => {
+                events = self.tree.pointer_button(2, false);
                 let (scene_events, moved) = self
                     .scenes
                     .released(&self.tree, crate::scene3d::Button::Right);
-                events = scene_events.into_iter().map(Event::from).collect();
+                events.extend(scene_events.into_iter().map(Event::from));
                 if moved {
                     self.scene_input_frame();
                 }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                events = self
+                    .tree
+                    .pointer_button(pointer::button_code(button), state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 // A notch: the system's lines per notch of ~33 px (100 px as browsers), eased.
@@ -5232,35 +5270,31 @@ impl ApplicationHandler<Command> for App {
                         },
                     ));
                 }
-                // Over an orbiting `<scene>` the wheel moves its camera and scrolls nothing.
-                if self.scenes.wheel(&self.tree, dy) {
-                    self.scene_input_frame();
+                let kind = if notch {
+                    WheelKind::Notch
+                } else {
+                    WheelKind::Pixels {
+                        ended: phase == winit::event::TouchPhase::Ended,
+                    }
+                };
+                let mut turn = WheelTurn::new(kind, (dx, dy), Some(Instant::now()));
+                turn.begins = !notch && phase == winit::event::TouchPhase::Started;
+                // Over a node with `onWheel` the turn waits for the app (`WheelResult`); a
+                // finger's scroll and its fling are no wheel, as in the DOM.
+                let (held, ready) = self.tree.wheel_turn(turn, !self.touch_dispatch);
+                let scrolled = self.scroll_wheels(ready);
+                if held.is_empty() && scrolled.is_none() {
                     self.emit(dom_events);
                     return;
                 }
-                events = if notch {
-                    // Applied once before the next frame or other input (`flush_wheel`).
-                    let (x, y) = self.pending_wheel.unwrap_or_default();
-                    self.pending_wheel = Some((x + dx, y + dy));
-                    // As `redraw`: a frame held for the app's answer waits (`about_to_wait`
-                    // applies the notches meanwhile, and the hold's end draws them).
-                    if !frame_held(self.input_hold, Instant::now())
-                        && let Some(window) = &self.window
-                    {
-                        request_frame(window);
-                    }
-                    self.emit(dom_events);
-                    return;
-                } else {
-                    if phase == winit::event::TouchPhase::Started {
-                        self.tree.begin_wheel_gesture();
-                    }
-                    let ended = phase == winit::event::TouchPhase::Ended;
-                    self.tree.wheel_pixels(dx, dy, ended)
-                };
+                events = held;
+                events.extend(scrolled.unwrap_or_default());
                 accessibility_changed = !events.is_empty();
             }
-            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                self.tree.set_modifiers(pointer::keys(self.modifiers));
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
                 let unmodified = {

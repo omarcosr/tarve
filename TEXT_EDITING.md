@@ -25,6 +25,7 @@ Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to 
 | Number validation on commit | `commit_edit` | `number_input_rejects_…`, IME variant | no |
 | IME preedit, commit, cancel, candidate area | `ime_*` (~250 lines) | 7 `ime_*` tests | yes (`set_compose`, `ime_cursor_area`) |
 | Pointer: place caret, drag select | `place_text_caret_from_pointer` | `pointer_drag_selects_partial_input_text` | yes (`move_to_point`, `extend_selection_to_point`) |
+| Pointer: double click selects a word, triple click a paragraph; dragging on extends by them | `select_field_unit`, `extend_field_unit` (`tree/multi_click.rs`) | `tests/pointer_input.rs` | partly (`select_word_at_point`, `select_hard_line_at_point`; no extension by unit) |
 | `userSelect` none/text/all | `user_select_mode` | 5 `user_select_*` tests | no — app policy |
 | Textarea scrolling to keep the caret visible | `ensure_focused_textarea_caret_visible` | textarea tests | no |
 | Caret blink that goes idle | `caret_*`, `touch_caret` | `caret_blinks_…` | no |

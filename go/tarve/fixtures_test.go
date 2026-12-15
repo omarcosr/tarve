@@ -101,6 +101,12 @@ var fixtures = map[string]func() Child{
 		}
 		return Window(Props{"title": "keys", "width": 800, "height": 600}, Column(nil, rows), Column(nil, Text(nil, "single")))
 	},
+	"pointer": func() Child {
+		return Window(Props{"title": "pointer", "width": 800, "height": 600},
+			Pressable(Props{"id": "pad", "onClick": func(PointerEvent) {}, "onPointerDown": func(PointerEvent) {}, "onDoubleClick": func(PointerEvent) {}}, Text(nil, "pad")),
+			View(Props{"id": "canvas", "onWheel": func(*WheelEvent) {}, "onPointerCancel": func(PointerEvent) {}}),
+			View(Props{"id": "up", "onPointerUp": func(PointerEvent) {}}))
+	},
 	"audio": func() Child {
 		return Window(Props{"title": "audio", "width": 800, "height": 600},
 			Audio(Props{"id": "player", "src": "https://example.com/a.mp3", "controls": true, "muted": true, "ariaLabel": "Song", "style": S{"width": 400}}),
@@ -157,7 +163,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "biglist", "controls", "keys"} {
+	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

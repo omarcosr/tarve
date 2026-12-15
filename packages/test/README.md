@@ -58,7 +58,8 @@ Every call waits until the app has handled it and re-rendered.
 
 | | |
 |---|---|
-| `fireEvent.click(el, { via? })` | Pointer move/down/up at the element's centre (a disabled or covered element gets nothing). `via: "event"` delivers a native `click` to the handler instead |
+| `fireEvent.click(el, { via? })` | Pointer move/down/up at the element's centre, a single click (`clickCount` 1) whatever came before (a disabled or covered element gets nothing). `via: "event"` delivers a native `click` to the handler instead |
+| `fireEvent.doubleClick(el)` | Two clicks at the element's centre: `onClick` with `clickCount` 1 then 2, then `onDoubleClick`; text under it selects a word |
 | `fireEvent.type(el, text, { clear? })` | Focuses and types; `{Enter}`, `{Tab}`, `{Backspace}`, `{ArrowLeft}`… press keys |
 | `fireEvent.clear(el)` | Select all, delete |
 | `fireEvent.key(key, el?)` | Presses a key, on `el` when given (it gets focus first) |

@@ -555,6 +555,30 @@ pub(crate) mod frame_rate;
 pub(crate) mod perf_hint;
 pub(crate) mod vsync;
 
+/// The device's double-tap timeout (ms) and slop (px): ViewConfiguration's, which a vendor may
+/// tune; None without a JVM.
+pub(crate) fn double_tap() -> Option<(i32, i32)> {
+    with_env(|env, activity| {
+        let class = "android/view/ViewConfiguration";
+        let timeout = env
+            .call_static_method(class, "getDoubleTapTimeout", "()I", &[])?
+            .i()?;
+        let config = env
+            .call_static_method(
+                class,
+                "get",
+                "(Landroid/content/Context;)Landroid/view/ViewConfiguration;",
+                &[JValue::Object(activity)],
+            )?
+            .l()?;
+        let slop = env
+            .call_method(&config, "getScaledDoubleTapSlop", "()I", &[])?
+            .i()?;
+        Ok((timeout, slop))
+    })
+    .ok()
+}
+
 pub(crate) fn read_asset(app: &AndroidApp, name: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     let name = CString::new(name).ok()?;

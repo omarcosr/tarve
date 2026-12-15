@@ -194,7 +194,12 @@ pub(super) fn pointer_drag_waits_for_the_threshold_and_a_short_press_still_click
     );
     assert_eq!(
         tree.pointer_up(),
-        vec![json!({"type":"click", "id":"card"})]
+        vec![json!({
+            "type":"click", "id":"card", "x":12.0, "y":11.0, "windowX":12.0, "windowY":11.0,
+            "button":0, "clickCount":1, "pointerType":"mouse", "pressure":0.0,
+            "tiltX":0.0, "tiltY":0.0, "twist":0.0,
+            "ctrlKey":false, "altKey":false, "shiftKey":false, "metaKey":false
+        })]
     );
 }
 

@@ -533,13 +533,13 @@ impl TextEngine {
         rects
     }
 
-    pub(super) fn chunk_index_at(
+    pub(super) fn chunk_hit_at(
         &mut self,
         id: NodeKey,
         x: f32,
         y: f32,
         width: Option<f32>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let text = self.chunked.get_mut(&id)?;
         let key = text.key(width);
         text.place(key);
@@ -547,8 +547,11 @@ impl TextEngine {
         let at = text.at_y(y);
         let chunk = &mut text.chunks[at];
         chunk.break_at(key, align);
-        let local = Cursor::from_point(&chunk.layout, x, (y - chunk.y).max(0.0)).index();
-        Some((chunk.range.start + local).min(chunk.content_end))
+        let cursor = Cursor::from_point(&chunk.layout, x, (y - chunk.y).max(0.0));
+        Some((
+            (chunk.range.start + cursor.index()).min(chunk.content_end),
+            cursor.affinity() == Affinity::Upstream,
+        ))
     }
 
     pub(super) fn chunk_accessibility_lines(

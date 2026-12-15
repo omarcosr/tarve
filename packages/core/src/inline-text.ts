@@ -1,5 +1,5 @@
 import type { TextRun } from "./protocol";
-import { Fragment, type Child, type VNode } from "./jsx-runtime";
+import { Fragment, type Child, type ElementPointerEvent, type VNode } from "./jsx-runtime";
 import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
 import { isSignal, type Signal } from "./signal";
 
@@ -50,14 +50,14 @@ export interface InlineContext {
   /** Resolves theme tokens in a run style. */
   resolve(style: RunStyle): RunStyle;
   /** Registers a click target for a run and returns its id. */
-  register(id: string | undefined, onClick: () => void): string;
+  register(id: string | undefined, onClick: (event?: ElementPointerEvent) => void): string;
   openExternal(href: string): void;
   /**
    * A `<label>` among the runs, in a text node that labels its control (`InlineLabel`): the
    * control `htmlFor` names or else the first one inside it. Its activation and its children (the
    * control given an id); undefined when it labels nothing.
    */
-  label?(htmlFor: string | undefined, id: string | undefined, children: Child): { activate: () => void; children: Child } | undefined;
+  label?(htmlFor: string | undefined, id: string | undefined, children: Child): { activate: (event?: ElementPointerEvent) => void; children: Child } | undefined;
   /** Compiles a form control among the runs as children of the text; returns how many nodes it made. */
   object(node: VNode): number;
 }
@@ -186,12 +186,12 @@ function collect(child: Child, style: RunStyle, id: string | undefined, ctx: Inl
   const labelled = node.type === "label" ? ctx.label?.(props.htmlFor ? String(props.htmlFor) : undefined, props.id, props.children) : undefined;
   const activate = labelled?.activate;
   if (props.onClick || href || activate) {
-    const onClick = props.onClick as (() => void) | undefined;
-    runId = ctx.register(activate ? undefined : props.id, () => {
+    const onClick = props.onClick as ((event?: ElementPointerEvent) => void) | undefined;
+    runId = ctx.register(activate ? undefined : props.id, event => {
       if (props.disabled) return;
-      onClick?.();
+      onClick?.(event);
       if (href) ctx.openExternal(href);
-      activate?.();
+      activate?.(event);
     });
   }
   collect(labelled ? labelled.children : props.children, computeStyle(style, ctx.resolve(own)), runId, ctx, out);

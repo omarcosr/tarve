@@ -73,9 +73,9 @@ export function Link({ href, label, children, style, disabled, onClick, ...props
     children: renderedChildren,
     style: linkStyle,
     control: accessibleLabel ? { role: "link", label: accessibleLabel } : { role: "link" },
-    onClick: () => {
+    onClick: event => {
       if (disabled) return;
-      onClick?.();
+      onClick?.(event);
       openExternal(href);
     },
   });

@@ -217,8 +217,8 @@ export function createTools(session: AppSession): Tool[] {
       async run(args) {
         const { point, node } = await resolvePoint(session, args);
         await input(session, { action: "move", ...point });
-        for (let count = args.double === true ? 2 : 1; count > 0; count--) {
-          await input(session, { action: "down" });
+        for (let clickCount = 1; clickCount <= (args.double === true ? 2 : 1); clickCount++) {
+          await input(session, { action: "down", clickCount });
           await input(session, { action: "up" });
         }
         return settled(session, { clicked: describe(node), at: point });

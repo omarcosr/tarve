@@ -22,7 +22,7 @@ import (
 
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
 const (
-	ProtocolVersion  = 68
+	ProtocolVersion  = 69
 	NativeABIVersion = 14
 )
 
@@ -48,6 +48,46 @@ type Size struct{ Width, Height float64 }
 
 // Point is a position inside a node (onContextMenu, onPointerMove).
 type Point struct{ X, Y float64 }
+
+// PointerEvent is where and how the pointer pressed, released or clicked on a node, as in the
+// TypeScript API (onClick, onPointerDown, onPointerUp, onPointerCancel, onDoubleClick).
+// X, Y are in the node and WindowX, WindowY in the window (logical px); Button is 0 primary,
+// 1 middle, 2 secondary, 3 back, 4 forward; ClickCount the presses in a row within the
+// system's double-click time and distance (0 for a click from the keyboard or assistive
+// technology, whose PointerType is ""); Pressure 0–1 on a press (0.5 for a mouse button), 0
+// otherwise; a pen's TiltX, TiltY and Twist in degrees where the platform reports them.
+type PointerEvent struct {
+	X, Y, WindowX, WindowY             float64
+	Button, ClickCount                 int
+	PointerType                        string
+	Pressure, TiltX, TiltY, Twist      float64
+	CtrlKey, AltKey, ShiftKey, MetaKey bool
+}
+
+// WheelEvent is a mouse wheel or touchpad turn over a node (onWheel): DeltaX, DeltaY in px,
+// positive right and down. PreventDefault keeps the scroll areas under the pointer from
+// scrolling by it.
+type WheelEvent struct {
+	PointerEvent
+	DeltaX, DeltaY float64
+	prevented      bool
+}
+
+// PreventDefault keeps the turn from scrolling anything.
+func (e *WheelEvent) PreventDefault() { e.prevented = true }
+
+// DefaultPrevented reports whether a handler called PreventDefault.
+func (e *WheelEvent) DefaultPrevented() bool { return e.prevented }
+
+func pointerEvent(ev map[string]any) PointerEvent {
+	kind, _ := ev["pointerType"].(string)
+	return PointerEvent{
+		X: fnum(ev["x"]), Y: fnum(ev["y"]), WindowX: fnum(ev["windowX"]), WindowY: fnum(ev["windowY"]),
+		Button: int(fnum(ev["button"])), ClickCount: int(fnum(ev["clickCount"])), PointerType: kind,
+		Pressure: fnum(ev["pressure"]), TiltX: fnum(ev["tiltX"]), TiltY: fnum(ev["tiltY"]), Twist: fnum(ev["twist"]),
+		CtrlKey: ev["ctrlKey"] == true, AltKey: ev["altKey"] == true, ShiftKey: ev["shiftKey"] == true, MetaKey: ev["metaKey"] == true,
+	}
+}
 
 // UpdateTiming is the Go side of one update: view build + compile, diff, encode and send.
 type UpdateTiming struct{ Render, Diff, Encode, Send time.Duration }

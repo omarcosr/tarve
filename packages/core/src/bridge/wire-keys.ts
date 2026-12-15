@@ -221,4 +221,5 @@ export const NODE_PROPS: readonly string[] = [
   "reportKeys",
   "scene3d",
   "canvas",
+  "pointerHandlers",
 ];

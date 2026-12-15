@@ -470,11 +470,9 @@ pub(crate) fn translate(
                 }
             }
         }
+        // A pressed finger's press is lost, not released: nothing clicks (`App::touch_input`
+        // cancels it).
         TouchPhase::Cancelled => match gesture.take().map(|g| g.mode) {
-            Some(Mode::Pressed) => vec![
-                button(device, ElementState::Released),
-                WindowEvent::CursorLeft { device_id: device },
-            ],
             Some(Mode::Pinching) => vec![
                 pinch(device, 0.0, TouchPhase::Cancelled),
                 WindowEvent::CursorLeft { device_id: device },
@@ -555,6 +553,12 @@ mod tests {
             )),
             "{along:?}"
         );
-        translate(&touch(TouchPhase::Cancelled, 130.0, 103.0), 1.0, horizontal);
+        let cancelled = translate(&touch(TouchPhase::Cancelled, 130.0, 103.0), 1.0, horizontal);
+        assert!(
+            !cancelled
+                .iter()
+                .any(|event| matches!(event, WindowEvent::MouseInput { .. })),
+            "a cancelled press is lost, not released: {cancelled:?}"
+        );
     }
 }

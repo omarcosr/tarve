@@ -1,5 +1,5 @@
 import type { Style } from "./protocol";
-import { jsx, type BaseProps, type BindableChild, type Child, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type BindableChild, type Child, type ElementPointerEvent, type VNode } from "./jsx-runtime";
 import { Column, Pressable, Row, Text, TextArea, Input, View, type ButtonProps } from "./components";
 import { Checkbox, RadioGroup, Slider, Switch } from "./controls";
 import { Select, type SelectOption } from "./select";
@@ -94,7 +94,7 @@ export function Empty({ title, description, icon, action, children, style, ...pr
 export interface LabelProps extends Omit<BaseProps, "children"> {
   required?: boolean;
   disabled?: boolean;
-  onClick?: () => void;
+  onClick?: (event: ElementPointerEvent) => void;
   /** The label's text; a signal in it (`Name {n}`) is text bound to it, and so is the label's accessible name. */
   children?: BindableChild;
 }

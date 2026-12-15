@@ -23,7 +23,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 #[allow(unused_imports)]
 pub(crate) use style_validation::*;
 
-pub const VERSION: u32 = 68;
+pub const VERSION: u32 = 69;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -598,6 +598,16 @@ impl PartialEq for Extra {
     }
 }
 
+/// Bits of a node's `pointerHandlers`: the element pointer events it takes.
+pub mod pointer_handlers {
+    /// `pointerDown`, `pointerUp` and `pointerCancel`.
+    pub const PRESS: u8 = 1;
+    /// `doubleClick`.
+    pub const DOUBLE_CLICK: u8 = 2;
+    /// `wheel`, which holds the turn's scroll until the app answers (`wheelResult`).
+    pub const WHEEL: u8 = 4;
+}
+
 /// A node's handle in its tree, which keys the native maps instead of its id: given when the
 /// tree takes the node, kept while it stays and never given to another node meanwhile. 0 is
 /// none (a node no tree holds); the top bit marks an input's IME composition (`ime`).
@@ -663,6 +673,9 @@ pub struct Node {
     /// Emit `pointerMove` events with the pointer's position inside this node
     /// while it is over the node or anything in it.
     pub report_pointer: bool,
+    /// The element pointer events it takes for presses, double clicks and wheel turns over
+    /// it or anything in it (`pointer_handlers` bits).
+    pub pointer_handlers: u8,
     /// A press on it, or on anything inside it that cannot take focus, leaves keyboard focus
     /// where it is (DOM `preventDefault()` on `mousedown`), as a drag region does.
     pub keep_focus: bool,
@@ -705,12 +718,14 @@ impl PartialEq for Node {
             long_press,
             pinch,
             report_pointer,
+            pointer_handlers,
             keep_focus,
             focus_target,
             report_keys,
         } = self;
         *id == other.id
             && *kind == other.kind
+            && *pointer_handlers == other.pointer_handlers
             && *input_type == other.input_type
             && *scroll_orientation == other.scroll_orientation
             && *style == other.style
@@ -810,6 +825,7 @@ impl Node {
             long_press: false,
             pinch: false,
             report_pointer: false,
+            pointer_handlers: 0,
             keep_focus: false,
             focus_target: false,
             report_keys: false,
@@ -994,6 +1010,8 @@ struct NodeJson {
     #[serde(default)]
     pub report_pointer: bool,
     #[serde(default)]
+    pub pointer_handlers: u8,
+    #[serde(default)]
     pub window_action: String,
     #[serde(default)]
     pub motion_from: Value,
@@ -1093,6 +1111,7 @@ impl From<NodeJson> for Node {
             long_press: json.long_press,
             pinch: json.pinch,
             report_pointer: json.report_pointer,
+            pointer_handlers: json.pointer_handlers,
             keep_focus: json.keep_focus,
             focus_target: json.focus_target,
             report_keys: json.report_keys,
@@ -1154,6 +1173,7 @@ struct NodeJsonRef<'a> {
     long_press: bool,
     pinch: bool,
     report_pointer: bool,
+    pointer_handlers: u8,
     window_action: &'a str,
     motion_from: &'a Value,
     #[serde(skip_serializing_if = "Value::is_null")]
@@ -1217,6 +1237,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             long_press: node.long_press,
             pinch: node.pinch,
             report_pointer: node.report_pointer,
+            pointer_handlers: node.pointer_handlers,
             window_action: &extra.window_action,
             motion_from: &extra.motion_from,
             scene3d: &extra.scene3d,
@@ -1981,6 +2002,13 @@ pub enum Command {
     KeepAlive(requests::KeepAlive),
     SecureStore(requests::SecureStore),
     Clipboard(requests::Clipboard),
+    /// The app's answer to a `wheel` event: whether its handler took the turn
+    /// (`preventDefault`); the turn scrolls once every `wheel` event of it is answered and
+    /// none took it.
+    WheelResult {
+        seq: u64,
+        consumed: bool,
+    },
     Input {
         action: String,
         x: Option<f64>,
@@ -1991,6 +2019,14 @@ pub enum Command {
         #[serde(rename = "deltaY")]
         delta_y: Option<f64>,
         text: Option<String>,
+        /// `down`/`up`: the button (DOM `button`; 0, the primary one, when absent).
+        #[serde(default)]
+        button: i64,
+        /// `down`: the press's place in its run of clicks, as the script means it (1 starts a
+        /// run, so separate scripted clicks are single ones); absent, it counts by time and
+        /// place like a real press.
+        #[serde(rename = "clickCount")]
+        click_count: Option<u32>,
     },
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
     #[serde(skip)]

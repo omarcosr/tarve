@@ -72,7 +72,7 @@ export { theme, Theme, lightTheme, darkTheme, createTheme, buttonVariants } from
 export type { ThemeColors, ThemeFocusOutline, ThemeDefinition, ThemeOverrides, ButtonVariant } from "./theme";
 export { Style } from "./style";
 export type { StateStyle, OutlineStyle, BorderStyle, TextShadow, BoxShadow, Transform, Gradient, GradientStop, GradientSide, GradientLength, GradientCentre, RadialExtent, LinearGradient, RadialGradient, ConicGradient, ConicGradientStop, UserSelect, TextDecoration, GlassMaterial, Renderer, TextRendering, WindowPosition, WindowPositionPreset, WindowLevel, WindowBackdrop, WindowBackdropOptions, WindowChrome, WindowActivation, AppBarEdge, ScreenInfo, DesktopWidget, FileDialogFilter, FileDialogOptions, ScrollOrientation, ScrollPosition, ScrollSource, ScrollInfo, MotionProperty, NumericMotionProperty, MotionEasing, MotionTransition, MotionTransitions, MotionValues, MemoryReading, NativeStats, PhaseSummary } from "./protocol";
-export type { VNode, Child, PastePayload, DragPosition, DragMoveEvent, DragEndEvent, DropEvent, SizeEvent, DraggableProps, DropTargetProps, FileDropEvent, FileDropTargetProps } from "./jsx-runtime";
+export type { VNode, Child, PastePayload, DragPosition, DragMoveEvent, DragEndEvent, DropEvent, SizeEvent, DraggableProps, DropTargetProps, FileDropEvent, FileDropTargetProps, ElementPointerEvent, ElementWheelEvent } from "./jsx-runtime";
 export { BunFfiBridge, openExternal } from "./bridge";
 export type { NativeBridge, BunFfiBridgeOptions } from "./bridge";
 export { CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, OffscreenCanvas, ImageBitmap, createImageBitmap, parseCanvasFont } from "./canvas";

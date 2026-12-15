@@ -201,7 +201,7 @@ fn remote_images_are_wanted_once_painted_never_ahead_and_dropped_once_scrolled_a
         "the one below the window is not fetched ahead"
     );
     tree.pointer_move(20.0, 20.0);
-    tree.wheel_pixels(0.0, 2000.0, true);
+    tree.wheel_pixels(0.0, 2000.0, true, None);
     assert!(tree.entries["list"].scroll > 1000.0);
     repaint(&mut tree, 1.0);
     assert_eq!(

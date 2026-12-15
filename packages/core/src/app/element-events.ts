@@ -1,5 +1,5 @@
-import type { NativeEvent } from "../protocol";
-import type { PastePayload } from "../jsx-runtime";
+import type { NativeEvent, NativePointerDetail } from "../protocol";
+import type { ElementPointerEvent, ElementWheelEvent, PastePayload } from "../jsx-runtime";
 import type { Handlers } from "../reconciler";
 import { surfaceEvent } from "../surface";
 import { eventBytes } from "../bridge/bytes";
@@ -12,10 +12,23 @@ export interface DispatchResult {
   handled: boolean;
   /** Every handler that ran returned normally. */
   succeeded: boolean;
+  /** A `wheel` handler called `preventDefault()`: the turn must not scroll. */
+  consumed?: boolean;
 }
 
 /** No handler ran: shared, as most events (sizes, scrolls, pointer moves) reach nodes without handlers. */
 const NOT_HANDLED: DispatchResult = { handled: false, succeeded: true };
+
+/** A native event's pointer details as handlers get them; a click from the keyboard or assistive technology has none (`clickCount` 0, `pointerType` ""). */
+function pointerEvent(event: Partial<NativePointerDetail>): ElementPointerEvent {
+  const clickCount = event.clickCount ?? 0;
+  return {
+    x: event.x ?? 0, y: event.y ?? 0, windowX: event.windowX ?? 0, windowY: event.windowY ?? 0,
+    button: event.button ?? 0, clickCount, detail: clickCount, pointerType: event.pointerType ?? "",
+    pressure: event.pressure ?? 0, tiltX: event.tiltX ?? 0, tiltY: event.tiltY ?? 0, twist: event.twist ?? 0,
+    ctrlKey: event.ctrlKey ?? false, altKey: event.altKey ?? false, shiftKey: event.shiftKey ?? false, metaKey: event.metaKey ?? false,
+  };
+}
 
 function pastePayload(event: Extract<NativeEvent, { type: "paste" }>): PastePayload | undefined {
   if (event.files?.length) return { kind: "files", files: [...event.files] };
@@ -89,10 +102,25 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
     };
     switch (event.type) {
       case "click":
-        // A hit `<instances>` names its copy; other clicks keep their argument-free call.
-        if (event.index === undefined) run("click", handlers?.onClick);
-        else run("click", handlers?.onClick as never, event.index);
+        // A hit `<instances>` names its copy; other clicks give where and how they came.
+        if (event.index !== undefined) run("click", handlers?.onClick as never, event.index);
+        else if (handlers?.onClick) run("click", handlers.onClick as never, pointerEvent(event));
         break;
+      case "pointerDown": if (handlers?.onPointerDown) run("pointerDown", handlers.onPointerDown as never, pointerEvent(event)); break;
+      case "pointerUp": if (handlers?.onPointerUp) run("pointerUp", handlers.onPointerUp as never, pointerEvent(event)); break;
+      case "pointerCancel": if (handlers?.onPointerCancel) run("pointerCancel", handlers.onPointerCancel as never, pointerEvent(event)); break;
+      case "doubleClick": if (handlers?.onDoubleClick) run("doubleClick", handlers.onDoubleClick as never, pointerEvent(event)); break;
+      case "wheel": {
+        if (!handlers?.onWheel) break;
+        let prevented = false;
+        const wheel: ElementWheelEvent = {
+          ...pointerEvent(event), deltaX: event.deltaX, deltaY: event.deltaY,
+          get defaultPrevented() { return prevented; },
+          preventDefault() { prevented = true; },
+        };
+        run("wheel", handlers.onWheel as never, wheel);
+        return { handled, succeeded, consumed: prevented };
+      }
       case "markdownLink": run("markdownLink", handlers?.onMarkdownLink as never, event.href); break;
       case "diffToggleFile": run("diffToggleFile", handlers?.onDiffToggleFile as never, event.path); break;
       case "diffShowMore": run("diffShowMore", handlers?.onDiffShowMore as never, event.hidden, event.path ?? undefined); break;

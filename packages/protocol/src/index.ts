@@ -1,6 +1,8 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
 export const NATIVE_ABI_VERSION = 14;
-export const PROTOCOL_VERSION = 68;
+export const PROTOCOL_VERSION = 69;
+/** Bits of `NativeNode.pointerHandlers`. */
+export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4 } as const;
 export * from "./values";
 import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
 export type { StyleKey, StateStyleKey, RunStyleKey } from "./generated/style-keys";
@@ -397,6 +399,12 @@ export interface NativeNode {
   pinch?: boolean;
   /** Native sends `pointerMove` events with the pointer's position inside the node while it is over it. */
   reportPointer?: boolean;
+  /**
+   * The element pointer events native sends for this node, while the pointer is over it or
+   * anything in it, as bits (`POINTER_HANDLERS`): `pointerDown`/`pointerUp`/`pointerCancel`,
+   * `doubleClick`, and `wheel`, whose scroll waits for the app's `wheelResult`.
+   */
+  pointerHandlers?: number;
   /** A press on it (or inside it, on what cannot take focus) leaves keyboard focus where it is. */
   keepFocus?: boolean;
   /** A non-control node (surface, view) that takes keyboard focus without click activation. */
@@ -637,7 +645,10 @@ export type NativeCommand =
   | { type: "secureStore"; requestId: string; action: "seal" | "open" | "delete"; alias: string; data?: NativeByteData }
   /** The system clipboard's text: `read` it or `write` `text`; answered by `clipboard`. */
   | { type: "clipboard"; requestId: string; action: "read" | "write"; text?: string }
-  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string };
+  /** The app's answer to each `wheel` event: `consumed` when its handler called `preventDefault()`. The turn scrolls once all its events are answered and none consumed it. */
+  | { type: "wheelResult"; seq: number; consumed: boolean }
+  /** `button`: the button `down`/`up` press (DOM `button`, 0 by default). `clickCount`: a `down`'s place in its run of clicks as the script means it (1 starts a run); without it the press counts by time and place like a real one. */
+  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number };
 /** A node's laid-out box, like its `size` event: the content size, and the border box in the window. */
 export interface LayoutBox {
   width: number; height: number; x: number; y: number; borderWidth: number; borderHeight: number;
@@ -704,6 +715,20 @@ export interface NativeInputStats {
 export interface NativeSceneEvent { type: "scene"; id: string; event: "loaded" | "error"; clips?: string[]; vertices?: number; triangles?: number; message?: string }
 export interface NativeSurfaceEvent { type: "surface"; id: string; event: "ready" | "resize" | "destroyed" | "unsupported"; width: number; height: number; scale: number; handle?: string; handleType?: "ISwapChainPanelNative" | "TarveGL" | "TarveFrames" | "X11Window"; /** Why an `unsupported` surface could not be made. */ message?: string }
 /**
+ * The pointer's details on an element event: `x`/`y` in the node (as `pointerMove`'s),
+ * `windowX`/`windowY` in the window; `button` as DOM (0 primary, 1 middle, 2 secondary, 3 back,
+ * 4 forward); `clickCount` the presses in a row within the system's double-click time and
+ * distance; `pressure` 0–1 on a press (0.5 for a mouse button), 0 otherwise; a pen's tilt and
+ * twist in degrees where the platform reports them, else 0.
+ */
+export interface NativePointerDetail {
+  x: number; y: number; windowX: number; windowY: number;
+  button: number; clickCount: number;
+  pointerType: "mouse" | "touch" | "pen";
+  pressure: number; tiltX: number; tiltY: number; twist: number;
+  ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean;
+}
+/**
  * `held`: on the last event of a click's release or a key: native holds its next frame until the
  * app answers with an update, or an empty patch when nothing changed. `heldAt`: when native took
  * that input, in milliseconds since the Unix epoch (`Date.now()`'s clock).
@@ -742,8 +767,12 @@ type NativeEventBody =
   | { type: "media"; id: string; event: "loadedmetadata" | "canplay" | "waiting" | "progress" | "audiotracks" | "texttracks" | "cuechange" | "play" | "pause" | "timeupdate" | "seeking" | "seeked" | "ended" | "error"; time?: number; duration?: number | null; paused?: boolean; message?: string; code?: MediaErrorCode; /** End (s) of the buffered range holding the current time. */ buffered?: number; /** `loadedmetadata`: the served file's name (after redirects). */ filename?: string; /** `audiotracks`: the media's audio streams; `playable: false` has no decoder here. */ audioTracks?: { id: number; label: string; language: string; enabled: boolean; codec?: string; playable?: boolean }[]; /** `texttracks`: subtitle streams in the file. */ textTracks?: { id: number; label: string; language: string; enabled: boolean }[]; /** `cuechange`: the subtitle text shown now. */ cueText?: string; videoWidth?: number; videoHeight?: number }
   /** Escape Tarve did not use; `target` is the focused node. */
   | { type: "escape"; target?: string | null }
-  /** `index`: the copy of an `instances` node that was hit. */
-  | { type: "click"; id: string; index?: number }
+  /** `index`: the copy of an `instances` node that was hit. A click of the pointer carries the press's details; one from the keyboard or assistive technology does not. */
+  | ({ type: "click"; id: string; index?: number } & Partial<NativePointerDetail>)
+  /** A press, release or lost press (another window took the pointer) over a node with `pointerHandlers` press bit, or a double click over one with the doubleClick bit. */
+  | ({ type: "pointerDown" | "pointerUp" | "pointerCancel" | "doubleClick"; id: string } & NativePointerDetail)
+  /** A wheel turn over a node with the wheel bit: answer each with `wheelResult` (`seq`); `deltaX`/`deltaY` in px, positive right and down. */
+  | ({ type: "wheel"; id: string; seq: number; deltaX: number; deltaY: number } & NativePointerDetail)
   | { type: "context"; id: string; x: number; y: number }
   | { type: "longPress"; id: string }
   /** A two-finger pinch: `scale` is cumulative (1 at "start"); `x`, `y` the fingers' midpoint. */

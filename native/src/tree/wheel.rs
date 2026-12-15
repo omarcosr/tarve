@@ -220,12 +220,18 @@ impl Tree {
         events
     }
 
-    /// A touchpad's or a finger's scroll; `ended` (the input lifted) lets overscroll spring back.
-    pub fn wheel_pixels(&mut self, delta_x: f64, delta_y: f64, ended: bool) -> Vec<Event> {
-        let events = self.wheel_pixels_by(delta_x, delta_y);
+    /// A touchpad's or a finger's scroll that arrived `at` (how long it paused after the last
+    /// one: unknown without it); `ended` (the input lifted) lets overscroll spring back.
+    pub fn wheel_pixels(
+        &mut self,
+        delta_x: f64,
+        delta_y: f64,
+        ended: bool,
+        at: Option<std::time::Instant>,
+    ) -> Vec<Event> {
+        let events = self.wheel_pixels_by(delta_x, delta_y, at);
         if ended {
-            self.wheel_latch = None;
-            self.release_overscroll();
+            self.end_wheel_gesture();
         }
         events
     }
@@ -233,6 +239,12 @@ impl Tree {
     /// A new pixel-scroll gesture begins: its first event picks the areas it scrolls.
     pub fn begin_wheel_gesture(&mut self) {
         self.wheel_latch = None;
+    }
+
+    /// The pixel-scroll gesture lifted: the next picks its areas afresh, and overscroll springs back.
+    pub fn end_wheel_gesture(&mut self) {
+        self.wheel_latch = None;
+        self.release_overscroll();
     }
 
     /// The nearest area from `id` up that can still move along an axis in the delta's
@@ -254,20 +266,26 @@ impl Tree {
         self.scroller_for(id, horizontal)
     }
 
-    fn wheel_pixels_by(&mut self, delta_x: f64, delta_y: f64) -> Vec<Event> {
+    fn wheel_pixels_by(
+        &mut self,
+        delta_x: f64,
+        delta_y: f64,
+        at: Option<std::time::Instant>,
+    ) -> Vec<Event> {
         self.scroll_animations.clear();
         if self.wheel_markdown(delta_x, delta_y) {
             return vec![];
         }
-        // Touchpads that report no gesture phases: a pause ends the gesture.
-        let now = std::time::Instant::now();
-        if self
-            .wheel_latch_at
-            .is_some_and(|at| now.duration_since(at) > std::time::Duration::from_millis(300))
+        // Touchpads that report no gesture phases: a pause between arrivals ends the gesture
+        // (a turn the app held scrolls late, but came on time).
+        if let (Some(now), Some(last)) = (at, self.wheel_latch_at)
+            && now.saturating_duration_since(last) > std::time::Duration::from_millis(300)
         {
             self.wheel_latch = None;
         }
-        self.wheel_latch_at = Some(now);
+        if at.is_some() {
+            self.wheel_latch_at = at;
+        }
         if self.wheel_latch.is_none() {
             let under = self.hit_root(true);
             self.wheel_latch = Some([
@@ -384,9 +402,9 @@ mod tests {
         let mut tree = Tree::new(node("root", "window", json!({}), vec![shelf]));
         tree.compute(240.0, 200.0).unwrap();
         tree.pointer_move(40.0, 30.0);
-        tree.wheel_pixels(30.0, 0.0, false);
+        tree.wheel_pixels(30.0, 0.0, false, None);
         tree.set_momentum(true);
-        tree.wheel_pixels(-60.0, 0.0, false);
+        tree.wheel_pixels(-60.0, 0.0, false, None);
         tree.set_momentum(false);
         assert!(tree.take_momentum_hit_end());
         assert!(tree.overscroll_of("shelf").x < 0.0);
@@ -414,15 +432,15 @@ mod tests {
         let mut tree = Tree::new(node("root", "window", json!({}), vec![shelf]));
         tree.compute(240.0, 200.0).unwrap();
         tree.pointer_move(40.0, 30.0);
-        tree.wheel_pixels(-30.0, 0.0, false);
+        tree.wheel_pixels(-30.0, 0.0, false, None);
         let pulled = tree.overscroll_of("shelf").x;
         assert!(pulled < 0.0 && pulled > -30.0, "{pulled}");
         assert_eq!(tree.entries["shelf"].scroll_x, 0.0);
         // Pulling back takes the overscroll first, then scrolls.
-        tree.wheel_pixels(-pulled + 10.0, 0.0, false);
+        tree.wheel_pixels(-pulled + 10.0, 0.0, false, None);
         assert_eq!(tree.overscroll_of("shelf").x, 0.0);
         assert!((tree.entries["shelf"].scroll_x - 10.0).abs() < 1e-6);
-        tree.wheel_pixels(-40.0, 0.0, true);
+        tree.wheel_pixels(-40.0, 0.0, true, None);
         tree.advance_motion(16.0);
         tree.advance_motion(1000.0);
         assert_eq!(tree.overscroll_of("shelf").x, 0.0);
@@ -459,7 +477,7 @@ mod tests {
         tree.compute(240.0, 200.0).unwrap();
         tree.pointer_move(40.0, 30.0);
 
-        tree.wheel_pixels(0.0, 50.0, false);
+        tree.wheel_pixels(0.0, 50.0, false, None);
         assert_eq!(
             tree.entries["page"].scroll, 50.0,
             "a vertical swipe over the shelf scrolls the page"
@@ -467,7 +485,7 @@ mod tests {
         assert_eq!(tree.entries["shelf"].scroll_x, 0.0);
 
         tree.pointer_move(40.0, 5.0);
-        tree.wheel_pixels(70.0, 0.0, false);
+        tree.wheel_pixels(70.0, 0.0, false, None);
         assert_eq!(
             tree.entries["shelf"].scroll_x, 70.0,
             "a sideways swipe scrolls the shelf"
@@ -507,10 +525,10 @@ mod tests {
         tree.place_pointer(40.0, 20.0);
         tree.begin_wheel_gesture();
         for _ in 0..10 {
-            tree.wheel_pixels(0.0, 20.0, false);
+            tree.wheel_pixels(0.0, 20.0, false, None);
             tree.compute(240.0, 200.0).unwrap();
         }
-        tree.wheel_pixels(0.0, 0.0, true);
+        tree.wheel_pixels(0.0, 0.0, true, None);
         assert_eq!(
             tree.entries["inner"].scroll, 0.0,
             "the page's swipe never scrolls the inner area"
@@ -519,7 +537,7 @@ mod tests {
         // A new swipe over the inner area scrolls it.
         tree.place_pointer(40.0, 100.0);
         tree.begin_wheel_gesture();
-        tree.wheel_pixels(0.0, 30.0, true);
+        tree.wheel_pixels(0.0, 30.0, true, None);
         assert_eq!(tree.entries["inner"].scroll, 30.0);
     }
 }

@@ -57,6 +57,60 @@ describe("createElementDispatcher", () => {
     expect(seen).toEqual([{ src: "a.png", message: "missing" }]);
   });
 
+  test("pointer events give their handlers the pointer's details, with clickCount as detail", () => {
+    const seen: unknown[] = [];
+    const detail = {
+      x: 4, y: 5, windowX: 104, windowY: 205, button: 2, clickCount: 2, pointerType: "pen" as const,
+      pressure: 0.25, tiltX: 10, tiltY: -5, twist: 90, ctrlKey: true, altKey: false, shiftKey: true, metaKey: false,
+    };
+    const { dispatch, calls } = harness({ pad: {
+      onPointerDown: event => { seen.push(["down", event]); },
+      onPointerUp: event => { seen.push(["up", event.button]); },
+      onPointerCancel: event => { seen.push(["cancel", event.pointerType]); },
+      onDoubleClick: event => { seen.push(["double", event.clickCount]); },
+      onClick: event => { seen.push(["click", event?.detail]); },
+    } });
+    expect(dispatch({ type: "pointerDown", id: "pad", ...detail })).toEqual({ handled: true, succeeded: true });
+    dispatch({ type: "pointerUp", id: "pad", ...detail });
+    dispatch({ type: "click", id: "pad", ...detail });
+    dispatch({ type: "doubleClick", id: "pad", ...detail });
+    dispatch({ type: "pointerCancel", id: "pad", ...detail });
+    expect(seen).toEqual([["down", { ...detail, detail: 2 }], ["up", 2], ["click", 2], ["double", 2], ["cancel", "pen"]]);
+    expect(calls).toEqual(["pointerDown@pad", "pointerUp@pad", "click@pad", "doubleClick@pad", "pointerCancel@pad"]);
+  });
+
+  test("a click without pointer details (keyboard, assistive technology) has clickCount 0 and no pointer type", () => {
+    const seen: unknown[] = [];
+    const { dispatch } = harness({ ok: { onClick: event => { seen.push([event?.clickCount, event?.detail, event?.pointerType, event?.button]); } } });
+    dispatch({ type: "click", id: "ok" });
+    expect(seen).toEqual([[0, 0, "", 0]]);
+  });
+
+  test("a hit instance's click still gives its index", () => {
+    const seen: unknown[] = [];
+    const { dispatch } = harness({ grid: { onClick: (index: unknown) => { seen.push(index); } } as Handlers });
+    dispatch({ type: "click", id: "grid", index: 7, clickCount: 1 });
+    expect(seen).toEqual([7]);
+  });
+
+  test("onWheel gets the deltas and consumes the turn only when it calls preventDefault", () => {
+    const seen: unknown[] = [];
+    let prevent = false;
+    const { dispatch } = harness({ canvas: { onWheel: event => {
+      seen.push([event.deltaX, event.deltaY, event.x, event.pointerType, event.defaultPrevented]);
+      if (prevent) event.preventDefault();
+      seen.push(event.defaultPrevented);
+    } } });
+    const wheel = {
+      type: "wheel" as const, id: "canvas", seq: 1, deltaX: 0, deltaY: 48, x: 3, y: 4, windowX: 3, windowY: 4, button: 0, clickCount: 0,
+      pointerType: "mouse" as const, pressure: 0, tiltX: 0, tiltY: 0, twist: 0, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
+    };
+    expect(dispatch(wheel)).toEqual({ handled: true, succeeded: true, consumed: false });
+    prevent = true;
+    expect(dispatch({ ...wheel, seq: 2, deltaX: -12 })).toEqual({ handled: true, succeeded: true, consumed: true });
+    expect(seen).toEqual([[0, 48, 3, "mouse", false], false, [-12, 48, 3, "mouse", false], true]);
+  });
+
   test("an event without a handler is not handled", () => {
     const { dispatch } = harness({ box: {} });
     expect(dispatch({ type: "click", id: "box" })).toEqual({ handled: false, succeeded: true });

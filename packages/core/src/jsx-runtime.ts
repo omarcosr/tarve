@@ -21,6 +21,48 @@ export interface PinchEvent {
   x: number;
   y: number;
 }
+/**
+ * Where and how the pointer pressed, released, clicked or turned the wheel on an element, as
+ * a DOM `PointerEvent` tells it.
+ */
+export interface ElementPointerEvent {
+  /** In the element (DOM `offsetX`/`offsetY`), logical px. */
+  x: number;
+  y: number;
+  /** In the window (DOM `clientX`/`clientY`), logical px. */
+  windowX: number;
+  windowY: number;
+  /** 0 primary (left), 1 middle, 2 secondary (right), 3 back, 4 forward. */
+  button: number;
+  /**
+   * Presses in a row within the system's double-click time and distance: 1, 2 on a double
+   * click, 3 on a triple click… 0 for a click from the keyboard or assistive technology.
+   */
+  clickCount: number;
+  /** `clickCount`, by its DOM name. */
+  detail: number;
+  /** `""` for a click from the keyboard or assistive technology. */
+  pointerType: "mouse" | "touch" | "pen" | "";
+  /** 0–1 on a press (0.5 for a mouse button, which senses none); 0 on a release, click or wheel. */
+  pressure: number;
+  /** A pen's tilt from the screen's normal and its rotation, in degrees, where the platform reports them; else 0. */
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+}
+/** A mouse wheel or touchpad turn over an element. */
+export interface ElementWheelEvent extends ElementPointerEvent {
+  /** The scroll the turn asks for, in px: positive right and down. */
+  deltaX: number;
+  deltaY: number;
+  /** Keeps every scroll area under the pointer from scrolling by this turn (DOM `preventDefault()`). */
+  preventDefault(): void;
+  readonly defaultPrevented: boolean;
+}
 export interface DragPosition { x: number; y: number }
 /** Pointer position while dragging and the drop target currently under it. */
 export interface DragMoveEvent extends DragPosition { over: string | null }
@@ -85,6 +127,27 @@ export interface BaseProps {
   /** The pointer left this node and its children (DOM `pointerleave`). */
   onPointerLeave?: () => void;
   /**
+   * A button pressed over this node or its children (DOM `pointerdown`). Every node under the
+   * pointer with the handler gets it, innermost first; only the node holding pointer capture
+   * (`app.capturePointer`) while one does.
+   */
+  onPointerDown?: (event: ElementPointerEvent) => void;
+  /** A button released over this node or its children (DOM `pointerup`), reached as `onPointerDown` is. */
+  onPointerUp?: (event: ElementPointerEvent) => void;
+  /** A press it had `onPointerDown` for ended without its release (another window took the pointer). */
+  onPointerCancel?: (event: ElementPointerEvent) => void;
+  /**
+   * The primary button pressed twice in a row within the system's double-click time and distance,
+   * both presses over this node or its children (DOM `dblclick`); comes after the second click.
+   */
+  onDoubleClick?: (event: ElementPointerEvent) => void;
+  /**
+   * A mouse wheel or touchpad turn over this node or its children (DOM `wheel`), reached as
+   * `onPointerDown` is. `event.preventDefault()` keeps the scroll areas under the pointer from
+   * scrolling by it; the turn scrolls once every handler of it has run.
+   */
+  onWheel?: (event: ElementWheelEvent) => void;
+  /**
    * A press on this node, or on anything inside it that cannot take focus, leaves keyboard focus
    * where it is (DOM `preventDefault()` on `mousedown`): an editor toolbar that must not take the
    * caret away. Without it such a press clears focus, as in the DOM; title bars keep it anyway.
@@ -147,7 +210,7 @@ export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTar
   dragRegion?: boolean;
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   focusable?: boolean;
-  onClick?: () => void;
+  onClick?: (event: ElementPointerEvent) => void;
   onContextMenu?: (position: { x: number; y: number }) => void;
   /** The press was held still for 500 ms (touch or mouse); its release sends no `onClick`. */
   onLongPress?: () => void;
@@ -166,7 +229,7 @@ export interface SpanProps extends Omit<BaseProps, "style"> {
   weight?: number;
   color?: string;
   /** Inside a paragraph the span becomes a click target. */
-  onClick?: () => void;
+  onClick?: (event: ElementPointerEvent) => void;
 }
 /** `<span>`, `<p>`, `<pre>`, headings and phrasing elements (`<strong>`, `<code>`…): text whose pieces may be signals, as a `<Text>`'s may. */
 export interface TextElementProps extends Omit<SpanProps, "children"> { children?: BindableChild }
@@ -179,7 +242,7 @@ export interface IntrinsicLabelProps extends Omit<BaseProps, "style" | "children
   htmlFor?: string;
   required?: boolean;
   disabled?: boolean;
-  onClick?: () => void;
+  onClick?: (event: ElementPointerEvent) => void;
 }
 export interface ImgProps extends Omit<BaseProps, "style" | "children"> {
   style?: IntrinsicStyle;
@@ -256,7 +319,7 @@ export interface IntrinsicButtonProps extends Omit<BaseProps, "style" | "childre
   control?: Control;
   /** Inside a `<form>` a button submits unless `type="button"`. */
   type?: "submit" | "button" | "reset";
-  onClick?: () => void;
+  onClick?: (event: ElementPointerEvent) => void;
   onHover?: (hovered: boolean) => void;
 }
 export interface IntrinsicAnchorProps extends Omit<BaseProps, "style" | "children"> {
@@ -265,7 +328,7 @@ export interface IntrinsicAnchorProps extends Omit<BaseProps, "style" | "childre
   href: string;
   ariaLabel?: string;
   disabled?: boolean;
-  onClick?: () => void;
+  onClick?: (event: ElementPointerEvent) => void;
   onHover?: (hovered: boolean) => void;
 }
 export interface IntrinsicSvgProps extends Omit<BaseProps, "style"> {

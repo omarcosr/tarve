@@ -51,6 +51,11 @@ export interface ScrollOptions {
 /** Input for one render. Every call waits until the app has re-rendered (`settle`). */
 export interface FireEvent {
   click(target: Target, options?: ClickOptions): Promise<void>;
+  /**
+   * Two clicks in a row at the element's centre, through native hit testing: `onClick` twice
+   * (`clickCount` 1, then 2), then `onDoubleClick`; text under it selects a word.
+   */
+  doubleClick(target: Target): Promise<void>;
   /** Moves the pointer over the element's centre. */
   hover(target: Target): Promise<void>;
   /** Focuses the element and types `text`. `{Enter}`, `{Tab}`, `{Backspace}`… inside it press keys. */
@@ -235,11 +240,22 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
       const point = clickOptions.via === "event" ? undefined : await centre(element);
       if (point) {
         input({ type: "input", action: "move", ...point });
-        input({ type: "input", action: "down" });
+        // A click of its own: one right after another is no double click.
+        input({ type: "input", action: "down", clickCount: 1 });
         input({ type: "input", action: "up" });
       } else {
         if (clickOptions.via !== "event" && element.disabled) throw new Error(`${element} is disabled and not laid out`);
         bridge.emit({ type: "click", id: element.id });
+      }
+      await settle();
+    },
+    async doubleClick(target) {
+      const point = await centre(target);
+      if (!point) throw new Error(`${resolve(target)} is not laid out: nothing to double-click`);
+      input({ type: "input", action: "move", ...point });
+      for (const clickCount of [1, 2]) {
+        input({ type: "input", action: "down", clickCount });
+        input({ type: "input", action: "up" });
       }
       await settle();
     },
@@ -344,6 +360,7 @@ function ownerOf(target: Target): RenderResult {
 /** Input on the render an element belongs to (a string id targets the latest render). */
 export const fireEvent: FireEvent = {
   click: (target, options) => ownerOf(target).fireEvent.click(target, options),
+  doubleClick: (target) => ownerOf(target).fireEvent.doubleClick(target),
   hover: (target) => ownerOf(target).fireEvent.hover(target),
   type: (target, text, options) => ownerOf(target).fireEvent.type(target, text, options),
   clear: (target) => ownerOf(target).fireEvent.clear(target),

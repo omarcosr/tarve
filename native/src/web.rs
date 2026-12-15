@@ -230,6 +230,12 @@ impl WebTree {
                 let events = self.tree.capture_pointer(id);
                 self.events.extend(events);
             }
+            Command::WheelResult { seq, consumed } => {
+                for turn in self.tree.answer_wheel(seq, consumed) {
+                    let events = self.tree.scroll_turn(turn);
+                    self.events.extend(events);
+                }
+            }
             Command::ScrollToItem {
                 id,
                 index,
@@ -285,14 +291,20 @@ impl WebTree {
                 delta_x,
                 delta_y,
                 text,
+                button,
+                click_count,
             } => {
+                if let Some(count) = click_count.filter(|_| action == "down") {
+                    self.tree.script_click_count(count);
+                }
                 let events = match action.as_str() {
                     "move" => self.tree.pointer_move(x.unwrap_or(0.0), y.unwrap_or(0.0)),
-                    "down" => self.tree.pointer_down(),
-                    "up" => self.tree.pointer_up(),
+                    "down" if button == 0 => self.tree.pointer_down(),
+                    "up" if button == 0 => self.tree.pointer_up(),
+                    "down" | "up" => self.tree.pointer_button(button, action == "down"),
                     "wheel" => self
                         .tree
-                        .wheel_2d(delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0)),
+                        .scripted_wheel(delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0)),
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
                     "key" => self.tree.key(text.as_deref().unwrap_or("")),
@@ -505,7 +517,7 @@ impl WebTree {
     }
 
     pub fn wheel(&mut self, delta_x: f64, delta_y: f64) {
-        let events = self.tree.wheel_2d(delta_x, delta_y);
+        let events = self.tree.scripted_wheel(delta_x, delta_y);
         self.events.extend(events);
     }
 

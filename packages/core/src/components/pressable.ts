@@ -1,12 +1,13 @@
 import type { Control } from "../protocol";
-import type { DraggableProps, VNode } from "../jsx-runtime";
+import type { DraggableProps, ElementPointerEvent, VNode } from "../jsx-runtime";
 import { theme } from "../theme";
 import { container, type ViewProps } from "./layout";
 import { markPure } from "../memo";
 
 export interface PressableProps extends ViewProps, DraggableProps {
   disabled?: boolean;
-  onClick?: () => void;
+  /** The press and release, or Enter/Space while focused; `event` says where and how (`clickCount` 0 from the keyboard). */
+  onClick?: (event: ElementPointerEvent) => void;
   onContextMenu?: (position: { x: number; y: number }) => void;
   /** The press was held still for 500 ms (touch or mouse); its release sends no `onClick`. */
   onLongPress?: () => void;

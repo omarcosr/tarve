@@ -1097,7 +1097,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         }
       }
 
-      const { handled, succeeded } = dispatchElementEvent(event, handlers);
+      const { handled, succeeded, consumed } = dispatchElementEvent(event, handlers);
+      // Native holds each wheel turn over an `onWheel` node until every one of its events is answered.
+      if (event.type === "wheel") sendInternal({ type: "wheelResult", seq: event.seq, consumed: consumed === true }, { source: "bridge", event: "wheelResult", targetId: event.id });
       // An image without `onError` fails loudly; one that handles it (a fallback) does not.
       if (event.type === "imageError" && !handled) reportError(new Error(`Image '${event.src}': ${event.message}`), { source: "native", event: "imageError", targetId: event.id });
 

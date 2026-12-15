@@ -415,6 +415,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		rovingTrue, notFocusable                   bool
 		drop, fileDrop, size, pointer, closeHandle bool
 		hasDropTarget, hasFileDropTarget           bool
+		pointerHandlers                            int
 		uaMargin                                   float64
 	)
 	setField := func(k string, v any) {
@@ -470,6 +471,12 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					size = true
 				case "onPointerMove", "onPointerLeave":
 					pointer = true
+				case "onPointerDown", "onPointerUp", "onPointerCancel":
+					pointerHandlers |= 1
+				case "onDoubleClick":
+					pointerHandlers |= 2
+				case "onWheel":
+					pointerHandlers |= 4
 				case "onCloseRequest":
 					closeHandle = true
 				}
@@ -600,6 +607,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	if pointer {
 		node.set("reportPointer", true)
+	}
+	if pointerHandlers != 0 {
+		node.set("pointerHandlers", pointerHandlers)
 	}
 	if isRichLeaf {
 		syntax := map[string]any{}

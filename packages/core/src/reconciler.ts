@@ -40,7 +40,7 @@ function keySegment(key: string | number): string {
 }
 /** Children paths whose repeated `key` was already reported (warned once, not every render). */
 const warnedDuplicateKeys = new Set<string>();
-import { handlersOf, type Handlers } from "./reconciler/handlers";
+import { handlersOf, markPointerHandlers, type Handlers } from "./reconciler/handlers";
 import { boundControlValue, boundLabel, boundText, signalParts, type NodeBinding } from "./reconciler/bindings";
 import { finishStyle, INHERITING_TEXT, TEXT_KINDS } from "./reconciler/fonts";
 import {
@@ -587,7 +587,7 @@ export function compileTree(
     activateLabel: targetId => {
       // Read at the click, once this compile has found every control: the target may come after the label.
       const scope = currentRenderScope();
-      return () => {
+      return event => {
         const control = labelControls.get(targetId);
         const nativeId = labelableTargets.get(targetId) ?? control?.[0] ?? targetId;
         const node = nodes.get(nativeId);
@@ -596,7 +596,7 @@ export function compileTree(
         if (activate === "focus") requestFocus(scope, nativeId);
         else if (activate) activate();
         // A button is found here, not registered: a label clicks it.
-        else if (isButtonNode(node)) handlers.get(nativeId)?.onClick?.();
+        else if (isButtonNode(node)) handlers.get(nativeId)?.onClick?.(event);
       };
     },
     media: (id, request) => { media.set(id, request); },
@@ -1000,6 +1000,7 @@ export function compileTree(
     if (p.onLongPress) node.longPress = true;
     if (p.onPinch) node.pinch = true;
     if (p.onPointerMove || p.onPointerLeave) node.reportPointer = true;
+    if (nodeHandlers) markPointerHandlers(node, nodeHandlers);
     // `focusable` on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
     // the app, and Enter/Space are no clicks.
     if (p.focusable === true && FOCUS_TARGET_KINDS.has(nativeType)) {

@@ -140,6 +140,49 @@ pub(crate) fn set_opacity(window: &Window, opacity: f64) -> Result<(), String> {
     cookie.check().map_err(|error| error.to_string())
 }
 
+/// The double-click time (ms) and distance (px) the desktop's XSETTINGS manager serves
+/// (`Net/DoubleClickTime`, `Net/DoubleClickDistance`); each None where it serves none, or
+/// without a manager or a display.
+pub(crate) fn double_click_settings() -> (Option<i32>, Option<i32>) {
+    let read = || -> Option<Vec<u8>> {
+        let (connection, screen) = RustConnection::connect(None).ok()?;
+        let intern = |name: &str| {
+            Some(
+                connection
+                    .intern_atom(false, name.as_bytes())
+                    .ok()?
+                    .reply()
+                    .ok()?
+                    .atom,
+            )
+        };
+        let selection = intern(&format!("_XSETTINGS_S{screen}"))?;
+        let owner = connection
+            .get_selection_owner(selection)
+            .ok()?
+            .reply()
+            .ok()?
+            .owner;
+        if owner == x11rb::NONE {
+            return None;
+        }
+        let property = intern("_XSETTINGS_SETTINGS")?;
+        let reply = connection
+            .get_property(false, owner, property, AtomEnum::ANY, 0, u32::MAX / 4)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(reply.value)
+    };
+    let Some(settings) = read() else {
+        return (None, None);
+    };
+    (
+        crate::xsettings::int_setting(&settings, "Net/DoubleClickTime"),
+        crate::xsettings::int_setting(&settings, "Net/DoubleClickDistance"),
+    )
+}
+
 /// The pointer's position on the X11 screen; `None` on Wayland or without a display.
 pub(crate) fn cursor_position() -> Option<(i32, i32)> {
     let (connection, screen) = RustConnection::connect(None).ok()?;

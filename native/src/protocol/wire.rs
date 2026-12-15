@@ -194,6 +194,7 @@ node_props! {
     "reportKeys" => node report_keys,
     "scene3d" => extra scene3d,
     "canvas" => extra canvas,
+    "pointerHandlers" => node pointer_handlers,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

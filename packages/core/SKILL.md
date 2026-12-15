@@ -175,7 +175,7 @@ update your state in the callback.
 | Component | Key props |
 | --- | --- |
 | `Button` | `variant` (`default secondary outline ghost destructive`), `size` (`sm default lg`), `disabled`, `onClick` |
-| `Pressable` | any clickable box: `onClick onContextMenu onLongPress onHover disabled focusable` |
+| `Pressable` | any clickable box: `onClick onDoubleClick onPointerDown onPointerUp onContextMenu onLongPress onHover disabled focusable` |
 | `Input` | `value onChange onSubmit placeholder type` (`text password email number search tel url`) `readOnly maxLength autoFocus` |
 | `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus` |
 | `Checkbox`, `Switch` | `checked label onCheckedChange disabled` (`label` is required) |
@@ -227,9 +227,15 @@ let tab = "general", dark = false, size = "m", open = false;
 
 ## Events
 
-- Pointer: `onClick` (Button, Pressable, intrinsics), `onHover`, `onContextMenu({ x, y })`, `onLongPress`,
+- Pointer: `onClick(event)` (Button, Pressable, intrinsics), `onHover`, `onContextMenu({ x, y })`, `onLongPress`,
   `onPointerMove({ x, y })`, `onPointerLeave`; drag and drop with `draggable onDragStart onDragMove onDragEnd`
   and `onDrop`; files from the OS with `onFileDrop({ paths })`.
+- Press details on any element: `onPointerDown`, `onPointerUp`, `onPointerCancel`, `onDoubleClick` and `onClick` get
+  `{ x, y, windowX, windowY, button, clickCount, detail, pointerType, pressure, tiltX, tiltY, twist, ctrlKey,
+  altKey, shiftKey, metaKey }` (`clickCount` counts presses within the system double-click time and distance; 0
+  from the keyboard). `onWheel({ deltaX, deltaY, …, preventDefault })`: `preventDefault()` stops the scroll areas
+  under the pointer from scrolling by that turn. Double click selects a word, triple click a paragraph, in
+  `Input`, `TextArea` and selectable text.
 - Values: `onChange`/`onSubmit` (Input, TextArea), `onCheckedChange`, `onValueChange`, `onOpenChange`.
 - Keyboard: `onKeyDown(key)` and `onEscape` on fields and on boxes with `focusable`; `onFocus`/`onBlur`;
   `app.focus(id)`, `app.blur()`; app shortcuts with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister; they fire

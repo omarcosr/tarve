@@ -1,6 +1,60 @@
 //! Touch as the pointer (an Android screen, a Windows touch screen or pen): a tap clicks, a
 //! swipe scrolls and flings, a long press presses (`crate::touch`).
 use super::*;
+use crate::tree::{PointerDevice, PointerKind};
+
+/// What a touch is (a finger, or a pen on Windows with its pressure, tilt and twist) and how
+/// hard it presses, where the platform says.
+fn touch_device(touch: &winit::event::Touch) -> PointerDevice {
+    #[cfg(windows)]
+    if let Some(pen) = pen_device(touch.id) {
+        return pen;
+    }
+    PointerDevice {
+        kind: PointerKind::Touch,
+        pressure: touch.force.map_or(0.5, |force| force.normalized()),
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+    }
+}
+
+/// A Windows pen's state while its pointer message is handled (winit's touch `id` is the
+/// pointer id); None for anything else.
+#[cfg(windows)]
+fn pen_device(id: u64) -> Option<PointerDevice> {
+    use windows_sys::Win32::UI::Input::Pointer::{
+        GetPointerPenInfo, GetPointerType, POINTER_PEN_INFO,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
+    };
+    let id = u32::try_from(id).ok()?;
+    let mut kind = 0;
+    // SAFETY: an out pointer to a live local; a stale id only fails the call.
+    if unsafe { GetPointerType(id, &mut kind) } == 0 || kind != PT_PEN {
+        return None;
+    }
+    // SAFETY: plain data the call fills.
+    let mut info: POINTER_PEN_INFO = unsafe { std::mem::zeroed() };
+    if unsafe { GetPointerPenInfo(id, &mut info) } == 0 {
+        return None;
+    }
+    let read = |mask, value: f64, absent: f64| {
+        if info.penMask & mask != 0 {
+            value
+        } else {
+            absent
+        }
+    };
+    Some(PointerDevice {
+        kind: PointerKind::Pen,
+        pressure: read(PEN_MASK_PRESSURE, f64::from(info.pressure) / 1024.0, 0.5),
+        tilt_x: read(PEN_MASK_TILT_X, f64::from(info.tiltX), 0.0),
+        tilt_y: read(PEN_MASK_TILT_Y, f64::from(info.tiltY), 0.0),
+        twist: read(PEN_MASK_ROTATION, f64::from(info.rotation), 0.0),
+    })
+}
 
 /// How far (dp) beside a control a finger still presses it: half of Material's 48 dp target
 /// around a 24 dp icon.
@@ -67,10 +121,23 @@ impl App {
             if let Some(drag) = &mut self.touch_window_drag {
                 drag.2 = false;
             }
+            if matches!(
+                touch.phase,
+                winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved
+            ) {
+                self.touch_device = touch_device(touch);
+            }
+            self.tree.set_pointer_device(self.touch_device);
             let synthesized = crate::touch::translate(touch, scale, |at| {
                 self.tree.place_pointer(at.x / scale, at.y / scale);
                 self.tree.drag_axes_at_pointer()
             });
+            // The system took the touch (a gesture of its own, the window lost it): its press
+            // is cancelled, as DOM `pointercancel`, and clicks nothing.
+            if touch.phase == winit::event::TouchPhase::Cancelled && self.pointer_held {
+                self.touch_window_drag = None;
+                self.end_lost_press();
+            }
             self.touch_dispatch = true;
             for event in synthesized {
                 self.place_scroll_pointer(&event);
@@ -81,6 +148,7 @@ impl App {
                 }
             }
             self.touch_dispatch = false;
+            self.tree.set_pointer_device(PointerDevice::MOUSE);
             return None;
         }
         Some(event)

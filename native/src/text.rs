@@ -3668,7 +3668,9 @@ impl TextEngine {
         layout
     }
 
-    pub fn diff_index_at(&mut self, node: &Node, x: f32, y: f32) -> Option<usize> {
+    /// As `hit_at`, in a diff's rows: the caret index nearest (x, y) and whether the character
+    /// under it is the one before.
+    pub fn diff_hit_at(&mut self, node: &Node, x: f32, y: f32) -> Option<(usize, bool)> {
         let RichContent::Diff { rows, .. } = node.rich.as_ref()?.as_ref() else {
             return None;
         };
@@ -3693,12 +3695,15 @@ impl TextEngine {
         // the same character the reader sees under the pointer.
         let content_inset = diff_content_inset(node, row.gutter_digits as u32) as f32;
         if x < content_inset {
-            return Some(row.range.start);
+            return Some((row.range.start, false));
         }
         let content_x = (x - content_inset).max(0.0);
         let layouts = self.diff_layouts.get(&node.key)?.get(&index)?;
-        let local = Cursor::from_point(&layouts.content, content_x, line_height * 0.5).index();
-        Some(row.range.start + row.content_offset() + local.min(row.content_text().len()))
+        let cursor = Cursor::from_point(&layouts.content, content_x, line_height * 0.5);
+        Some((
+            row.range.start + row.content_offset() + cursor.index().min(row.content_text().len()),
+            cursor.affinity() == Affinity::Upstream,
+        ))
     }
     /// Where the caret of an empty field sits in a line box `width` wide: CSS lays the empty
     /// line out in the field's (left-to-right) direction, at its `textAlign` edge or centre,
@@ -3831,8 +3836,20 @@ impl TextEngine {
             .collect()
     }
     pub fn index_at(&mut self, id: NodeKey, x: f32, y: f32, width: Option<f32>) -> Option<usize> {
+        self.hit_at(id, x, y, width).map(|(index, _)| index)
+    }
+    /// The caret index nearest (x, y), as `index_at`, and whether the character under the
+    /// point is the one before it rather than the one after (the point is over its trailing
+    /// half, or past the end of its line).
+    pub fn hit_at(
+        &mut self,
+        id: NodeKey,
+        x: f32,
+        y: f32,
+        width: Option<f32>,
+    ) -> Option<(usize, bool)> {
         if self.chunked.contains_key(&id) {
-            return self.chunk_index_at(id, x, y, width);
+            return self.chunk_hit_at(id, x, y, width);
         }
         if self.markdown_lines.contains_key(&id) {
             self.layout_markdown_lines(id, width);
@@ -3845,8 +3862,11 @@ impl TextEngine {
                 .and_then(|block| self.markdown_scroll.get(&(id, block)))
                 .copied()
                 .unwrap_or(0.0);
-            let local = Cursor::from_point(&line.layout, x + scroll, (y - line.y).max(0.0)).index();
-            return Some((line.range.start + local).min(line.content_end));
+            let cursor = Cursor::from_point(&line.layout, x + scroll, (y - line.y).max(0.0));
+            return Some((
+                (line.range.start + cursor.index()).min(line.content_end),
+                cursor.affinity() == Affinity::Upstream,
+            ));
         }
         let layout = self.broken_layout(id, width)?;
         let cursor = Cursor::from_point(layout, x, y);
@@ -3861,7 +3881,7 @@ impl TextEngine {
         } else if !self.upstream_hits.is_empty() {
             self.upstream_hits.remove(&id);
         }
-        Some(cursor.index())
+        Some((cursor.index(), cursor.affinity() == Affinity::Upstream))
     }
     /// The layout of `id` broken at `width` (unless it never wraps) with its alignment. One
     /// already broken into those lines at those positions is used as it is: breaking it again

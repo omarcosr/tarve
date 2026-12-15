@@ -59,10 +59,15 @@ use image_decode::{is_remote_image, prepare_image, rgba_image_data};
 mod inherit;
 mod keyframes;
 mod long_press;
+mod multi_click;
 mod overscroll;
 mod paint_values;
 mod pointer_target;
 mod popup;
+mod press;
+pub use press::{DOUBLE_TAP_SLOP, DoubleClick, WheelKind, WheelTurn};
+#[cfg(any(target_os = "android", target_os = "windows", test))]
+pub use press::{PointerDevice, PointerKind};
 mod rich_async;
 #[cfg(test)]
 pub(crate) use rich_async::RICH_SYNC_BYTES;
@@ -2139,6 +2144,8 @@ pub struct Tree {
     pub(crate) focus_visible: bool,
     pressed: Option<String>,
     long_press: long_press::LongPress,
+    /// Element pointer events and click counting (`press`).
+    press: press::PressState,
     pressed_link: Option<(String, String)>,
     /// The node a pinch in progress reports to, and its scale so far.
     pinch_target: Option<(String, f64)>,
@@ -2332,31 +2339,35 @@ fn is_link(node: &Node) -> bool {
 /// nodes that have them, not the whole tree.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 struct NodeFlags {
-    bits: u16,
+    bits: u32,
     /// `zIndex` (its bits), 0 for none.
     z_index: u32,
 }
 
 impl NodeFlags {
-    const SPIN: u16 = 1;
-    const TRANSFORM: u16 = 1 << 1;
-    const RUN: u16 = 1 << 2;
-    const LINK: u16 = 1 << 3;
-    const DECORATION: u16 = 1 << 4;
-    const PIN: u16 = 1 << 5;
-    const VIRTUAL_LIST: u16 = 1 << 6;
-    const REPORT_SIZE: u16 = 1 << 7;
-    const HIGHLIGHT: u16 = 1 << 8;
-    const PORTAL: u16 = 1 << 9;
-    const MODAL: u16 = 1 << 10;
-    const DISMISS: u16 = 1 << 11;
-    const SURFACE: u16 = 1 << 12;
-    const REPORT_POINTER: u16 = 1 << 13;
-    const GROUP_HOVER: u16 = 1 << 14;
-    const SCENE: u16 = 1 << 15;
+    const SPIN: u32 = 1;
+    const TRANSFORM: u32 = 1 << 1;
+    const RUN: u32 = 1 << 2;
+    const LINK: u32 = 1 << 3;
+    const DECORATION: u32 = 1 << 4;
+    const PIN: u32 = 1 << 5;
+    const VIRTUAL_LIST: u32 = 1 << 6;
+    const REPORT_SIZE: u32 = 1 << 7;
+    const HIGHLIGHT: u32 = 1 << 8;
+    const PORTAL: u32 = 1 << 9;
+    const MODAL: u32 = 1 << 10;
+    const DISMISS: u32 = 1 << 11;
+    const SURFACE: u32 = 1 << 12;
+    const REPORT_POINTER: u32 = 1 << 13;
+    const GROUP_HOVER: u32 = 1 << 14;
+    const SCENE: u32 = 1 << 15;
+    const REPORT_PRESS: u32 = 1 << 16;
+    const DOUBLE_CLICK: u32 = 1 << 17;
+    const REPORT_WHEEL: u32 = 1 << 18;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
+        use crate::protocol::pointer_handlers;
         use crate::protocol::schema::STATE_STYLE_KEYS;
         let spinning = spin_period(node).is_some();
         // By interned key (its filter bits worked out once): every created node asks.
@@ -2393,6 +2404,18 @@ impl NodeFlags {
                     .is_some_and(Value::is_object),
                 Self::GROUP_HOVER,
             ),
+            (
+                node.pointer_handlers & pointer_handlers::PRESS != 0,
+                Self::REPORT_PRESS,
+            ),
+            (
+                node.pointer_handlers & pointer_handlers::DOUBLE_CLICK != 0,
+                Self::DOUBLE_CLICK,
+            ),
+            (
+                node.pointer_handlers & pointer_handlers::WHEEL != 0,
+                Self::REPORT_WHEEL,
+            ),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2427,6 +2450,10 @@ pub(crate) struct NodeIndex {
     surfaces: HashSet<String>,
     scenes: HashSet<String>,
     pointer_reporters: HashSet<String>,
+    /// Nodes taking `pointerDown`/`pointerUp`/`pointerCancel`, `doubleClick` and `wheel`.
+    press_reporters: HashSet<String>,
+    double_clickers: HashSet<String>,
+    wheel_reporters: HashSet<String>,
     group_hover_styled: HashSet<String>,
     titlebars: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
@@ -2459,6 +2486,9 @@ impl Tree {
             (NodeFlags::SCENE, &mut index.scenes),
             (NodeFlags::REPORT_POINTER, &mut index.pointer_reporters),
             (NodeFlags::GROUP_HOVER, &mut index.group_hover_styled),
+            (NodeFlags::REPORT_PRESS, &mut index.press_reporters),
+            (NodeFlags::DOUBLE_CLICK, &mut index.double_clickers),
+            (NodeFlags::REPORT_WHEEL, &mut index.wheel_reporters),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -2485,7 +2515,10 @@ impl Tree {
         let unstacked = NodeFlags::SURFACE
             | NodeFlags::SCENE
             | NodeFlags::REPORT_POINTER
-            | NodeFlags::GROUP_HOVER;
+            | NodeFlags::GROUP_HOVER
+            | NodeFlags::REPORT_PRESS
+            | NodeFlags::DOUBLE_CLICK
+            | NodeFlags::REPORT_WHEEL;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -2681,6 +2714,9 @@ impl Tree {
                     index.pointer_reporters.clone(),
                     index.group_hover_styled.clone(),
                     index.titlebars.clone(),
+                    index.press_reporters.clone(),
+                    index.double_clickers.clone(),
+                    index.wheel_reporters.clone(),
                 ],
                 index
                     .z_index
@@ -2861,6 +2897,7 @@ impl Tree {
             focus_visible: false,
             pressed: None,
             long_press: Default::default(),
+            press: Default::default(),
             pinch_target: None,
             pressed_link: None,
             pressed_diff_row: None,
@@ -9335,7 +9372,7 @@ impl Tree {
                 self.dirty.full_paint = true;
             }
             UserSelectMode::Text => {
-                let Some(index) = self.static_text_index_from_pointer(&id) else {
+                let Some((index, under)) = self.static_text_hit_from_pointer(&id) else {
                     return;
                 };
                 if let Some(selection) = self.static_selection.as_mut() {
@@ -9344,6 +9381,7 @@ impl Tree {
                     selection.atomic_root = None;
                     self.dirty.paint = true;
                     self.dirty.full_paint = true;
+                    self.extend_static_unit(under);
                 }
             }
         }
@@ -9526,7 +9564,9 @@ impl Tree {
             && matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea")
             && self.user_select_mode(&id) == UserSelectMode::Text
         {
-            self.place_text_caret_from_pointer(&id);
+            if let Some(under) = self.place_text_caret_from_pointer(&id) {
+                self.extend_field_unit(&id, under);
+            }
             if self.entries[&id].node.kind == "textarea" {
                 self.ensure_focused_textarea_caret_visible();
             }
@@ -9599,10 +9639,7 @@ impl Tree {
             }
         }
         for id in targets {
-            let entry = &self.entries[&id];
-            let offset = self.ancestor_scroll_offset(&id);
-            let x = ((self.mouse.0 - (entry.rect.x0 - offset.x)) * 10.0).round() / 10.0;
-            let y = ((self.mouse.1 - (entry.rect.y0 - offset.y)) * 10.0).round() / 10.0;
+            let (x, y) = self.pointer_in(&id);
             let report = (id.clone(), x, y);
             if !previous.contains(&report) {
                 events.push(Frequent::PointerMove { id, x, y }.into());
@@ -9737,7 +9774,17 @@ impl Tree {
             handled
         }
     }
+    /// A primary press at the pointer: counted (`click_count`), `pointerDown` for the nodes
+    /// that take it, then what the press does.
     pub fn pointer_down(&mut self) -> Vec<Event> {
+        self.press.unit = None;
+        let target = self.hit_root(false);
+        let mut events = self.report_press_down(0, target.clone());
+        events.extend(self.press_primary(target));
+        events
+    }
+    /// The primary press on `target`, the node under the pointer (`hit_root`).
+    fn press_primary(&mut self, target: Option<String>) -> Vec<Event> {
         self.vertical_goal = None;
         self.pending_roving = None;
         self.pointer_drag = None;
@@ -9778,7 +9825,7 @@ impl Tree {
         {
             self.pressed_diff_row = Some((id.to_string(), index));
         }
-        self.hovered = self.hit_root(false);
+        self.hovered = target;
         self.refresh_hover_chain();
         self.pressed = self.hovered.clone();
         self.pointer_drag = self
@@ -9804,7 +9851,7 @@ impl Tree {
                 if self.ime_target() == Some(id.as_str()) {
                     self.ime_cancel();
                 }
-                self.place_text_caret_from_pointer(&id);
+                let under = self.place_text_caret_from_pointer(&id);
                 if self.select_otp_slot_from_pointer(&id) {
                     self.text_dragging = false;
                 } else {
@@ -9816,6 +9863,7 @@ impl Tree {
                         UserSelectMode::Text => {
                             self.selection_anchor = Some(self.caret);
                             self.text_dragging = true;
+                            self.select_field_unit(&id, under);
                         }
                         UserSelectMode::All => {
                             let value_len = self.entries[&id]
@@ -9851,6 +9899,7 @@ impl Tree {
             self.static_text_dragging = false;
         } else if let Some(id) = selectable_text.as_deref() {
             self.begin_static_text_selection(id);
+            self.select_static_unit(id);
         } else {
             self.static_selection = None;
             self.static_text_dragging = false;
@@ -9890,7 +9939,18 @@ impl Tree {
             self.dirty.full_paint = true;
         }
     }
+    /// The primary button released: `pointerUp` for the nodes that take it, what the release
+    /// does (a click, a drop), then `doubleClick` when it ended a second press in a row.
     pub fn pointer_up(&mut self) -> Vec<Event> {
+        let mut events = self.report_press_up(0);
+        let dragged = self.pointer_drag.as_ref().is_some_and(|drag| drag.active);
+        let long_pressed = self.long_pressed();
+        events.extend(self.release_primary());
+        events.extend(self.report_double_click(!dragged && !long_pressed));
+        self.press.unit = None;
+        events
+    }
+    fn release_primary(&mut self) -> Vec<Event> {
         if let Some(drag) = self.pointer_drag.take()
             && drag.active
         {
@@ -9935,7 +9995,7 @@ impl Tree {
                 && self.hovered.as_ref() == Some(&id)
                 && matches!(self.entries[&id].node.kind.as_str(), "button" | "pressable")
             {
-                out.push(json_event!({"type":"click", "id":id}));
+                out.push(self.click_event(&id, &id));
             }
             self.dirty.paint = true;
             self.dirty.full_paint = true;
@@ -9947,8 +10007,11 @@ impl Tree {
                 .is_some_and(|entry| entry.node.kind == "text")
         {
             self.pressed_link = None;
-            if !has_selection && self.text_run_at_pointer().as_ref().map(|(_, r)| r) == Some(&run) {
-                out.push(json_event!({"type":"click", "id":run}));
+            // A run clicks unless a drag selected text: a double click's word still clicks it.
+            if (!has_selection || self.selection_is_click_unit())
+                && self.text_run_at_pointer().as_ref().map(|(_, r)| r) == Some(&run)
+            {
+                out.push(self.click_event(&run, &id));
             }
         }
         if let Some((id, href)) = self.pressed_link.take()
@@ -11929,6 +11992,13 @@ impl Tree {
     }
 
     fn static_text_index_from_pointer(&mut self, id: &str) -> Option<usize> {
+        self.static_text_hit_from_pointer(id)
+            .map(|(index, _)| index)
+    }
+
+    /// Where the pointer is in selectable static text `id`: the caret index nearest it and the
+    /// index of the character under it.
+    pub(super) fn static_text_hit_from_pointer(&mut self, id: &str) -> Option<(usize, usize)> {
         let entry = self.entries.get(id)?;
         if !matches!(
             entry.node.kind.as_str(),
@@ -11944,7 +12014,8 @@ impl Tree {
         if node.kind == "diff" {
             let x = (self.mouse.0 - rect.x0 - pad[3] as f64 - border[3] as f64).max(0.0) as f32;
             let y = (self.mouse.1 - rect.y0 - pad[0] as f64 - border[0] as f64).max(0.0) as f32;
-            return self.text.diff_index_at(&node, x, y);
+            let (index, upstream) = self.text.diff_hit_at(&node, x, y)?;
+            return Some((index, character_under(&node.text, index, upstream)));
         }
         let width =
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
@@ -11961,13 +12032,14 @@ impl Tree {
         .max(0.0) as f32;
         let y = (self.mouse.1 - rect.y0 - pad[0] as f64 - border[0] as f64).max(0.0) as f32;
         self.text.prepare(&node);
-        let index = self.text.index_at(
+        let (index, upstream) = self.text.hit_at(
             self.key_of(id),
             x,
             y,
             (node.kind != "code").then_some(width),
         )?;
-        Some(floor_boundary(&node.text, index.min(node.text.len())))
+        let index = floor_boundary(&node.text, index.min(node.text.len()));
+        Some((index, character_under(&node.text, index, upstream)))
     }
 
     /// The clickable inline run (`<a>`, a `<span onClick>`) under the pointer:
@@ -12246,7 +12318,8 @@ impl Tree {
         true
     }
 
-    fn place_text_caret_from_pointer(&mut self, id: &str) {
+    /// Places the caret of field `id` at the pointer; the index of the character under it.
+    fn place_text_caret_from_pointer(&mut self, id: &str) -> Option<usize> {
         // The point is in the field's scrolled, aligned line: the same origin paint draws it at.
         let field_scroll = self.input_scroll_x(id);
         let entry = &self.entries[id];
@@ -12266,12 +12339,13 @@ impl Tree {
         };
         let value = entry.node.extra().value.as_deref().unwrap_or("");
         let wrap_width = field_wrap_width(&entry.node, width);
-        if let Some(index) = self.text.index_at(self.key_of(id), x, y, wrap_width) {
-            self.caret = input_actual_index(&entry.node, value, index);
-            self.dirty.paint = true;
-            self.dirty.full_paint = true;
-            self.touch_caret();
-        }
+        let (index, upstream) = self.text.hit_at(self.key_of(id), x, y, wrap_width)?;
+        self.caret = input_actual_index(&entry.node, value, index);
+        let under = character_under(value, self.caret, upstream);
+        self.dirty.paint = true;
+        self.dirty.full_paint = true;
+        self.touch_caret();
+        Some(under)
     }
 
     fn textarea_metrics(&self, id: &str) -> Option<(f32, f64, String)> {
@@ -12451,6 +12525,19 @@ fn floor_char_boundary(value: &str, position: usize) -> usize {
         position -= 1;
     }
     position
+}
+/// The character under a point whose nearest caret is at `index`: the one before it when the
+/// point is over that one (`upstream`, `Text::hit_at`), else the one at it.
+fn character_under(value: &str, index: usize, upstream: bool) -> usize {
+    let index = floor_char_boundary(value, index);
+    if upstream {
+        value[..index]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(at, _)| at)
+    } else {
+        index
+    }
 }
 fn previous_boundary(value: &str, position: usize) -> usize {
     value
