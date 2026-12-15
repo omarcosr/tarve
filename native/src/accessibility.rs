@@ -172,6 +172,8 @@ impl AccessibilityTree {
                 "treeitem" => Role::TreeItem,
                 "grid" => Role::Grid,
                 "row" => Role::Row,
+                "gridcell" => Role::GridCell,
+                "columnheader" => Role::ColumnHeader,
                 "toggle" => Role::Button,
                 "togglegroup" => Role::Group,
                 "slider" => Role::Slider,
@@ -1284,6 +1286,42 @@ mod tests {
         assert_eq!(checked.role(), Role::MenuItemCheckBox);
         assert_eq!(checked.toggled(), Some(Toggled::True));
         assert_eq!(by_id[&builder.ids["plain-menu"]].role(), Role::MenuItem);
+    }
+
+    #[test]
+    fn a_date_grid_projects_rows_of_gridcells_under_column_headers() {
+        let root = node(json!({
+            "id":"root","kind":"window","children":[
+                {"id":"days","kind":"column","control":{"role":"grid","label":"March 2026"},"children":[
+                    {"id":"weekdays","kind":"row","control":{"role":"row"},"children":[
+                        {"id":"monday","kind":"view","control":{"role":"columnheader","label":"Mo"},"children":[]}
+                    ]},
+                    {"id":"week","kind":"row","control":{"role":"row"},"children":[
+                        {"id":"day","kind":"pressable","control":{"role":"gridcell","label":"2026-03-02","selected":true,"group":"days"},"children":[]}
+                    ]}
+                ]}
+            ]
+        }));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        let ids = &builder.ids;
+
+        let grid = &by_id[&ids["days"]];
+        assert_eq!(grid.role(), Role::Grid);
+        assert_eq!(grid.label(), Some("March 2026"));
+        assert_eq!(grid.children(), &[ids["weekdays"], ids["week"]]);
+        assert_eq!(by_id[&ids["weekdays"]].role(), Role::Row);
+        assert_eq!(by_id[&ids["weekdays"]].children(), &[ids["monday"]]);
+        assert_eq!(by_id[&ids["monday"]].role(), Role::ColumnHeader);
+        assert_eq!(by_id[&ids["monday"]].label(), Some("Mo"));
+        assert_eq!(by_id[&ids["week"]].children(), &[ids["day"]]);
+        let day = &by_id[&ids["day"]];
+        assert_eq!(day.role(), Role::GridCell);
+        assert_eq!(day.label(), Some("2026-03-02"));
+        assert_eq!(day.is_selected(), Some(true));
     }
 
     #[test]

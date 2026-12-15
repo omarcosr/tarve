@@ -963,6 +963,27 @@ struct ScrollDrag {
     grab: f64,
 }
 
+/// The row a grid key goes to: the one nearest a place (content px of the rows' scroll area),
+/// the one beside a row, after it (`true`) or before it, or the last (`true`) or first row.
+enum RovingTarget {
+    At(f64),
+    Beside(String, bool),
+    Edge(bool),
+}
+
+/// A grid key's row a virtual list had not mounted: the list scrolled towards it, and the
+/// layout in which the list has rendered at that offset focuses it.
+struct PendingRoving {
+    group: String,
+    scroll: String,
+    target: RovingTarget,
+    /// The scroll offset asked for; the list renders it as its `virtualList` control value.
+    offset: f64,
+}
+
+/// Rows a virtual list has not mounted before (`.0`) and after (`.1`) the ones it has.
+type Unmounted = (bool, bool);
+
 #[derive(Clone)]
 struct VirtualRowAnchor {
     row_id: String,
@@ -1982,6 +2003,8 @@ pub struct Tree {
     scroll_animations: HashMap<String, ScrollAnimation>,
     /// `scrollTo` requests, applied after the next layout: (id, x, y, smooth).
     scroll_requests: Vec<(String, Option<f64>, Option<f64>, bool)>,
+    /// The grid row a key went to, until an update mounts it (`rove_grid`).
+    pending_roving: Option<PendingRoving>,
     /// The scroll areas a pixel-scroll gesture (a swipe and its fling) moves, per axis, fixed
     /// by its first event: content sliding under a still finger never takes the scroll over.
     pub(crate) wheel_latch: Option<[Option<String>; 2]>,
@@ -2767,6 +2790,7 @@ impl Tree {
             failed_images: HashSet::default(),
             scroll_animations: HashMap::default(),
             scroll_requests: Vec::new(),
+            pending_roving: None,
             wheel_latch: None,
             wheel_latch_at: None,
             overscroll: overscroll::State::default(),
@@ -5111,6 +5135,9 @@ impl Tree {
             self.dirty.full = true;
             self.dirty.layout = true;
             self.compute_layout(width, height)?;
+        }
+        if self.pending_roving.is_some() {
+            self.resolve_pending_roving();
         }
         // A `scrollTo` or a layout clamp moved content under the pointer.
         let events = self.hover_scrolled_content();
@@ -8592,6 +8619,261 @@ impl Tree {
                 .filter(|group| !group.is_empty())
         })
     }
+    /// The rows of `group` that take a key's focus, in order, with their top and bottom less
+    /// `origin`: where they are laid out, however far their scroll area is scrolled.
+    fn roving_rows(&self, group: &str, origin: f64) -> Vec<(String, f64, f64)> {
+        self.order()
+            .iter()
+            .map(|&key| self.entries.id(key))
+            .filter(|&row| {
+                self.interactive(row)
+                    && !self.is_virtual_parked(row)
+                    && self.roving_group(row) == Some(group)
+            })
+            .map(|row| {
+                let rect = self.entries[row].rect;
+                (row.to_string(), rect.y0 - origin, rect.y1 - origin)
+            })
+            .collect()
+    }
+    /// The virtual list `scroll` is, if it is one.
+    fn virtual_scroll(&self, scroll: Option<&str>) -> Option<NodeKey> {
+        scroll
+            .and_then(|scroll| self.entries.key(scroll))
+            .filter(|&scroll| {
+                let extra = self.entries[scroll].node.extra();
+                extra.virtual_list.is_some()
+                    || extra
+                        .control
+                        .as_ref()
+                        .is_some_and(|control| control.role == "virtualList")
+            })
+    }
+    /// Where a grid's `rows` span, laid out from `origin`, and whether a virtual list holds rows
+    /// it has not mounted before and after them: its spacers stand for those, and have no
+    /// height once every row on that side is mounted.
+    fn roving_extent(
+        &self,
+        scroll: Option<&str>,
+        rows: &[(String, f64, f64)],
+        origin: f64,
+    ) -> (f64, f64, Unmounted) {
+        let (first, last) = (&rows[0], &rows[rows.len() - 1]);
+        let mut extent = (first.1, last.2, (false, false));
+        let Some(scroll) = self.virtual_scroll(scroll) else {
+            return extent;
+        };
+        // The list's content and its child holding `row`: an item, between the spacers.
+        let item = |row: &str| {
+            let mut child = self.entries.key(row)?;
+            loop {
+                let parent = self.entries[child].parent?;
+                if self.entries[parent].parent == Some(scroll) {
+                    return Some((parent, child));
+                }
+                child = parent;
+            }
+        };
+        if let Some((content, item)) = item(&first.0)
+            && let Some(&spacer) = self.entries[content].children.first()
+            && spacer != item
+        {
+            let rect = self.entries[spacer].rect;
+            extent.0 = rect.y0 - origin;
+            extent.2.0 = rect.height() >= 0.5;
+        }
+        if let Some((content, item)) = item(&last.0)
+            && let Some(&spacer) = self.entries[content].children.last()
+            && spacer != item
+        {
+            let rect = self.entries[spacer].rect;
+            extent.1 = rect.y1 - origin;
+            extent.2.1 = rect.height() >= 0.5;
+        }
+        extent
+    }
+    /// The row of `rows` (in order, with their top and bottom) `target` names, if mounted;
+    /// `settled`: the list has rendered where the key scrolled it, so a place outside the rows
+    /// goes to the nearest one.
+    fn roving_target(
+        rows: &[(String, f64, f64)],
+        target: &RovingTarget,
+        settled: bool,
+    ) -> Option<String> {
+        match target {
+            &RovingTarget::Edge(last) => {
+                if last { rows.last() } else { rows.first() }.map(|row| row.0.clone())
+            }
+            RovingTarget::Beside(from, after) => {
+                let index = rows.iter().position(|row| &row.0 == from)?;
+                let index = if *after {
+                    index + 1
+                } else {
+                    index.checked_sub(1)?
+                };
+                rows.get(index).map(|row| row.0.clone())
+            }
+            &RovingTarget::At(y) => {
+                if !settled && (y < rows.first()?.1 || y > rows.last()?.2) {
+                    return None;
+                }
+                let distance = |row: &(String, f64, f64)| (row.1 - y).max(y - row.2).max(0.0);
+                rows.iter()
+                    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                    .map(|row| row.0.clone())
+            }
+        }
+    }
+    /// Up/Down/Home/End/PageUp/PageDown on a row of a vertical grid: the row beside it, the first
+    /// or last, the one a page of its scroll area on. A virtual list mounts only the rows near its
+    /// viewport: one it has not mounted is scrolled to, and takes focus when the update that
+    /// mounts it is laid out (`resolve_pending_roving`).
+    fn rove_grid(&mut self, id: &str, group: &str, key: &str) -> Vec<Event> {
+        let mut scroll = None;
+        let mut ancestor = self.entries[id].parent;
+        while let Some(parent) = ancestor {
+            let entry = &self.entries[&parent];
+            if entry.node.kind == "scroll" && entry.node.scroll_orientation != "horizontal" {
+                scroll = Some(entry.node.id.clone());
+                break;
+            }
+            ancestor = entry.parent;
+        }
+        let origin = scroll
+            .as_deref()
+            .map_or(0.0, |scroll| self.entries[scroll].rect.y0);
+        let rows = self.roving_rows(group, origin);
+        let Some(index) = rows.iter().position(|row| row.0 == id) else {
+            return vec![];
+        };
+        let (top, bottom) = (rows[index].1, rows[index].2);
+        let (start, end, (before, after)) = self.roving_extent(scroll.as_deref(), &rows, origin);
+        let height = bottom - top;
+        let page = scroll
+            .as_deref()
+            .map_or(f64::INFINITY, |scroll| self.entries[scroll].rect.height());
+        // The target, and the span it takes in the rows a virtual list has not mounted.
+        let (target, unmounted) = match key {
+            "ArrowUp" => (
+                RovingTarget::Beside(id.to_string(), false),
+                before.then(|| ((top - height).max(start), top)),
+            ),
+            "ArrowDown" => (
+                RovingTarget::Beside(id.to_string(), true),
+                after.then(|| (bottom, (bottom + height).min(end))),
+            ),
+            "Home" => (
+                RovingTarget::Edge(false),
+                before.then_some((start, start + height)),
+            ),
+            "End" => (
+                RovingTarget::Edge(true),
+                after.then_some((end - height, end)),
+            ),
+            _ => {
+                let page = if key == "PageUp" { -page } else { page };
+                let near = (top + page).min(end - height).max(start);
+                (
+                    RovingTarget::At(near + height / 2.0),
+                    Some((near, near + height)),
+                )
+            }
+        };
+        // The first or last mounted row is the grid's only when no row is unmounted past it.
+        let edge_unmounted = matches!(target, RovingTarget::Edge(_)) && unmounted.is_some();
+        if !edge_unmounted && let Some(target) = Self::roving_target(&rows, &target, false) {
+            if target == id {
+                return vec![];
+            }
+            return self.focus(&target).map_or_else(Vec::new, |blurred| {
+                vec![json_event!({"type":"blur", "id":blurred})]
+            });
+        }
+        let (Some(scroll), Some((from, to))) = (scroll, unmounted) else {
+            return vec![];
+        };
+        let events = self.scroll_rows_into_view(&scroll, from, to);
+        self.pending_roving = Some(PendingRoving {
+            group: group.to_string(),
+            offset: self.entries[&scroll].scroll,
+            scroll,
+            target,
+        });
+        events
+    }
+    /// Scrolls `scroll` the least that shows content `from`..`to`.
+    fn scroll_rows_into_view(&mut self, scroll: &str, from: f64, to: f64) -> Vec<Event> {
+        let entry = &self.entries[scroll];
+        let offset = from.min(entry.scroll).max(to - entry.rect.height());
+        self.scroll_to(scroll, offset)
+    }
+    /// Focuses the grid row a key went to once the virtual list has rendered at the offset the
+    /// key scrolled it to (its `virtualList` control value), however many unrelated updates
+    /// come first; drops it when the list went or was scrolled elsewhere. A first or last row
+    /// still past rows the list estimated scrolls on to the edge.
+    fn resolve_pending_roving(&mut self) {
+        let Some(pending) = self.pending_roving.as_ref() else {
+            return;
+        };
+        let Some(entry) = self.entries.get(&pending.scroll) else {
+            self.pending_roving = None;
+            return;
+        };
+        if (entry.scroll - pending.offset).abs() >= 0.5 {
+            self.pending_roving = None;
+            return;
+        }
+        let rendered = entry
+            .node
+            .extra()
+            .control
+            .as_ref()
+            .filter(|control| control.role == "virtualList")
+            .map(|control| control.value);
+        if rendered.is_some_and(|value| (value - pending.offset).abs() >= 0.5) {
+            return;
+        }
+        let origin = entry.rect.y0;
+        let Some(pending) = self.pending_roving.take() else {
+            return;
+        };
+        let rows = self.roving_rows(&pending.group, origin);
+        if let RovingTarget::Edge(last) = pending.target
+            && let Some(edge) = if last { rows.last() } else { rows.first() }
+        {
+            let (start, end, (before, after)) =
+                self.roving_extent(Some(&pending.scroll), &rows, origin);
+            let height = edge.2 - edge.1;
+            if if last { after } else { before } {
+                let (from, to) = if last {
+                    (end - height, end)
+                } else {
+                    (start, start + height)
+                };
+                let scrolled = self.entries[&pending.scroll].scroll;
+                let events = self.scroll_rows_into_view(&pending.scroll, from, to);
+                let offset = self.entries[&pending.scroll].scroll;
+                // An edge the list cannot scroll further towards takes the mounted row.
+                if (offset - scrolled).abs() >= 0.5 {
+                    self.pending_layout_events.extend(events);
+                    self.pending_roving = Some(PendingRoving { offset, ..pending });
+                    return;
+                }
+            }
+        }
+        let Some(target) = Self::roving_target(&rows, &pending.target, true) else {
+            return;
+        };
+        let queued = self.pending_interaction_events.len();
+        let blurred = self.focus(&target);
+        // No input follows to carry them: they go with the layout's.
+        let mut events: Vec<Event> = blurred
+            .map(|blurred| json_event!({"type":"blur", "id":blurred}))
+            .into_iter()
+            .collect();
+        events.extend(self.pending_interaction_events.split_off(queued));
+        self.pending_layout_events.extend(events);
+    }
     fn focus_order(&self) -> Vec<String> {
         let modal = self.active_modal();
         let mut group_choice = HashMap::<String, String>::default();
@@ -8649,6 +8931,7 @@ impl Tree {
 
     fn focus_with_visibility(&mut self, id: &str, visible: bool) -> Option<String> {
         self.vertical_goal = None;
+        self.pending_roving = None;
         if !self.takes_focus(id) {
             return None;
         }
@@ -9456,6 +9739,7 @@ impl Tree {
     }
     pub fn pointer_down(&mut self) -> Vec<Event> {
         self.vertical_goal = None;
+        self.pending_roving = None;
         self.pointer_drag = None;
         self.splitter_grab = None;
         self.active_linger = None;
@@ -10444,6 +10728,7 @@ impl Tree {
             self.pending_interaction_events
                 .push(json_event!({"type":"key", "id":id, "key":key}));
         }
+        self.pending_roving = None;
         if !matches!(
             key,
             "ArrowUp" | "ArrowDown" | "ShiftArrowUp" | "ShiftArrowDown"
@@ -10539,6 +10824,27 @@ impl Tree {
             .as_ref()
             .is_some_and(|control| control.role == "treeitem")
             && matches!(key, "ArrowLeft" | "ArrowRight")
+        {
+            return vec![json_event!({"type":"key", "id":id, "key":key})];
+        }
+        // A gridcell moves in two dimensions (a date grid: a day, a week, a month on): where
+        // its keys go is its widget's to work out.
+        if matches!(
+            key,
+            "ArrowLeft"
+                | "ArrowRight"
+                | "ArrowUp"
+                | "ArrowDown"
+                | "Home"
+                | "End"
+                | "PageUp"
+                | "PageDown"
+        ) && self.entries[&id]
+            .node
+            .extra()
+            .control
+            .as_ref()
+            .is_some_and(|control| control.role == "gridcell")
         {
             return vec![json_event!({"type":"key", "id":id, "key":key})];
         }
@@ -10648,6 +10954,19 @@ impl Tree {
                 events.push(json_event!({"type":"blur", "id":blurred}));
             }
             return events;
+        }
+        if let Some(group) = self.roving_group(&id).map(str::to_string)
+            && matches!(
+                key,
+                "ArrowUp" | "ArrowDown" | "Home" | "End" | "PageUp" | "PageDown"
+            )
+            && self
+                .entries
+                .get(&group)
+                .and_then(|entry| entry.node.extra().control.as_ref())
+                .is_some_and(|control| control.role == "grid" && control.orientation == "vertical")
+        {
+            return self.rove_grid(&id, &group, key);
         }
         if let Some(group) = self.roving_group(&id).map(str::to_string)
             && (self

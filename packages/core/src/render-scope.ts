@@ -66,6 +66,18 @@ export function scopedState<T>(key: symbol, create: () => T, scope: object = act
   return value;
 }
 
+/** The path of the component the reconciler is calling, set as it calls each (`componentPath`). */
+export const renderingComponent = { path: "root" };
+
+/**
+ * Read while a component renders: its place in the tree, the id its root node takes without one
+ * of its own. Unique and the same render after render (React's `useId`), so a component can name
+ * the nodes it focuses from a handler without an `id` prop.
+ */
+export function componentPath(): string {
+  return renderingComponent.path;
+}
+
 const FOCUS_REQUEST = Symbol("tarve.focusRequest");
 const focusRequest = (scope: object) => scopedState(FOCUS_REQUEST, () => ({ id: undefined as string | undefined }), scope);
 

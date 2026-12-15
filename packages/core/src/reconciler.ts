@@ -7,7 +7,7 @@ import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
 import { Text } from "./components/text";
 import { serializeImageSource } from "./components/image";
 import { parseTransform } from "./css-shadow";
-import { currentRenderScope, requestFocus, withRenderScope } from "./render-scope";
+import { currentRenderScope, renderingComponent, requestFocus, withRenderScope } from "./render-scope";
 import { comparedImpure, MEMO, noteSharedAt, noteSwapped, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type CompareContext, type MemoInfo } from "./memo";
 import { isSignal, type Signal } from "./signal";
 import { openExternal } from "./bridge";
@@ -281,6 +281,7 @@ export function compileTree(
       // item compared, so an unchanged row of a plain function component is reused, not compiled.
       // The output keeps no list position: visitComponent passes none.
       let output: Child = item;
+      renderingComponent.path = path;
       do output = ((output as VNode).type as Component)((output as VNode).props);
       while (isVNodeChild(output) && plainComponent(output) && !pureRoot(output, pureElement));
       if (!isVNodeChild(output) || !pureRoot(output, pureElement)) return visit(output, path, group, false, undefined);
@@ -432,6 +433,7 @@ export function compileTree(
       const outerPosition = positionRead;
       positionRead = false;
       try {
+        renderingComponent.path = path;
         result = visit(info.render(props), path, group, false, info.template ? position : undefined);
       } finally {
         readPosition = positionRead;
@@ -637,6 +639,7 @@ export function compileTree(
     const type = child.type as Component;
     const info = (type as unknown as Record<symbol, MemoInfo<object> | undefined>)[MEMO];
     if (info && memoStore) return visitMemo(memoStore, info, child.props as object, path, group, position);
+    renderingComponent.path = path;
     if (collecting === 0 || (type as unknown as Record<symbol, unknown>)[TEXT_SLOT] !== true) {
       return visit(type(child.props), path, group, false, info?.template ? position : undefined);
     }
@@ -842,7 +845,7 @@ export function compileTree(
     const childGroup = control?.role === "radiogroup" || control?.role === "tablist" || control?.role === "navigation" || control?.role === "togglegroup"
       || control?.role === "tree" || control?.role === "grid" ? id : group;
     const semanticRoving = control && (control.role === "radio" || control.role === "tab" || control.role === "menuitem" || control.role === "toggle"
-      || control.role === "treeitem" || control.role === "row");
+      || control.role === "treeitem" || control.role === "row" || control.role === "gridcell");
     if (control && (semanticRoving || p.rovingGroup === true)) control.group = group;
     const rovingGroup = group && (p.rovingGroup === true || semanticRoving) ? group : undefined;
     const isText = nativeType === "text" || nativeType === "button";

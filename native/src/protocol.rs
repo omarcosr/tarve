@@ -23,7 +23,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 #[allow(unused_imports)]
 pub(crate) use style_validation::*;
 
-pub const VERSION: u32 = 67;
+pub const VERSION: u32 = 68;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

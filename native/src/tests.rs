@@ -6283,6 +6283,284 @@ fn tree_and_grid_items_use_vertical_roving_focus() {
     );
 }
 
+/// Ten 20 px rows in an 80 px list, as DataGrid's VirtualList mounts them: only `window`,
+/// the rest stood in for by spacers, rendered for scroll `offset`.
+fn virtual_grid(window: std::ops::Range<usize>, offset: f64) -> Node {
+    virtual_grid_inset(window, offset, 0.0)
+}
+
+/// `virtual_grid` with each row `inset` px inside its 20 px item.
+fn virtual_grid_inset(window: std::ops::Range<usize>, offset: f64, inset: f64) -> Node {
+    let mut rows = Vec::new();
+    if window.start > 0 {
+        rows.push(node(
+            "before",
+            "row",
+            json!({"height":window.start as f64 * 20.0,"shrink":0}),
+            vec![],
+        ));
+    }
+    for index in window.clone() {
+        let mut row = node(
+            &format!("row-{index}"),
+            "pressable",
+            json!({"height":20.0 - 2.0 * inset,"shrink":0}),
+            vec![],
+        );
+        row.extra_mut().control = Some(
+            serde_json::from_value(json!({"role":"option","group":"grid","selected":false}))
+                .unwrap(),
+        );
+        rows.push(node(
+            &format!("item-{index}"),
+            "column",
+            json!({"height":20,"shrink":0,"padding":inset}),
+            vec![row],
+        ));
+    }
+    if window.end < 10 {
+        rows.push(node(
+            "after",
+            "row",
+            json!({"height":(10 - window.end) as f64 * 20.0,"shrink":0}),
+            vec![],
+        ));
+    }
+    let mut list = node(
+        "list",
+        "scroll",
+        json!({"height":80}),
+        vec![node("content", "column", json!({"shrink":0}), rows)],
+    );
+    list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":offset})).unwrap());
+    vertical_grid(vec![list])
+}
+
+fn vertical_grid(children: Vec<Node>) -> Node {
+    let mut grid = node("grid", "column", json!({"width":200}), children);
+    grid.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"grid","orientation":"vertical"})).unwrap());
+    root(vec![grid])
+}
+
+/// A DataGrid row: `height` px, roving in the grid.
+fn grid_row(id: &str, height: f64) -> Node {
+    let mut row = node(id, "pressable", json!({"height":height,"shrink":0}), vec![]);
+    row.extra_mut().control = Some(
+        serde_json::from_value(json!({"role":"option","group":"grid","selected":false})).unwrap(),
+    );
+    row
+}
+
+#[test]
+fn grid_arrows_reach_the_adjacent_row_whatever_its_height() {
+    let rows = [40.0, 10.0, 10.0, 40.0]
+        .iter()
+        .enumerate()
+        .map(|(index, &height)| grid_row(&format!("row-{index}"), height))
+        .collect();
+    let mut tree = Tree::new(vertical_grid(rows));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("row-0");
+    tree.key("ArrowDown");
+    assert_eq!(tree.focused.as_deref(), Some("row-1"));
+    let _ = tree.focus("row-3");
+    tree.key("ArrowUp");
+    assert_eq!(tree.focused.as_deref(), Some("row-2"));
+}
+
+#[test]
+fn grid_keys_span_the_rows_not_a_header_scrolled_with_them() {
+    let mut content = vec![node(
+        "header",
+        "row",
+        json!({"height":30,"shrink":0}),
+        vec![],
+    )];
+    content.extend((0..8).map(|index| grid_row(&format!("row-{index}"), 20.0)));
+    let list = node(
+        "list",
+        "scroll",
+        json!({"height":80}),
+        vec![node("content", "column", json!({"shrink":0}), content)],
+    );
+    let mut tree = Tree::new(vertical_grid(vec![list]));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("row-1");
+    tree.key("Home");
+    assert_eq!(tree.focused.as_deref(), Some("row-0"));
+    tree.key("End");
+    assert_eq!(tree.focused.as_deref(), Some("row-7"));
+    tree.key("PageUp");
+    assert_eq!(tree.focused.as_deref(), Some("row-3"));
+}
+
+#[test]
+fn a_grid_key_waits_for_the_list_to_render_where_it_scrolled() {
+    let mut tree = Tree::new(virtual_grid(0..6, 0.0));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("row-0");
+    tree.key("End");
+    // An update the app made for something else, still rendered at the old offset.
+    tree.update(virtual_grid(0..6, 0.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-0"));
+    tree.update(virtual_grid(4..10, 120.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-9"));
+}
+
+#[test]
+fn another_key_drops_a_grid_key_still_waiting_for_the_list() {
+    let mut tree = Tree::new(virtual_grid(0..6, 0.0));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("row-0");
+    tree.key("End");
+    tree.key("ArrowDown");
+    assert_eq!(tree.focused.as_deref(), Some("row-1"));
+    // The list then renders where End scrolled it, every row still mounted.
+    tree.update(virtual_grid(0..10, 120.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-1"));
+}
+
+#[test]
+fn home_and_end_reach_rows_inset_in_a_virtual_lists_items() {
+    let mut tree = Tree::new(virtual_grid_inset(0..6, 0.0, 2.0));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("row-1");
+    tree.key("Home");
+    assert_eq!(tree.focused.as_deref(), Some("row-0"));
+    tree.key("End");
+    tree.update(virtual_grid_inset(4..10, 120.0, 2.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-9"));
+    tree.key("Home");
+    tree.update(virtual_grid_inset(0..6, 0.0, 2.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-0"));
+}
+
+#[test]
+fn toggles_in_a_table_grid_keep_their_roving() {
+    // An HTML table is a grid without an orientation.
+    let toggles = (0..2)
+        .map(|index| {
+            let mut toggle = node(
+                &format!("t-{index}"),
+                "pressable",
+                json!({"width":40,"height":20}),
+                vec![],
+            );
+            toggle.extra_mut().control = Some(
+                serde_json::from_value(json!({"role":"toggle","group":"table","checked":false}))
+                    .unwrap(),
+            );
+            toggle
+        })
+        .collect();
+    let mut table = node(
+        "table",
+        "view",
+        json!({"display":"grid","columns":2}),
+        toggles,
+    );
+    table.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"grid","label":"Table"})).unwrap());
+    let mut tree = Tree::new(root(vec![table]));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("t-0");
+    let events = tree.key("ArrowDown");
+    assert_eq!(tree.focused.as_deref(), Some("t-1"));
+    assert!(!events.iter().any(|event| event["type"] == "key"));
+}
+
+#[test]
+fn grid_keys_reach_rows_a_virtual_list_has_not_mounted() {
+    let mut tree = Tree::new(virtual_grid(0..6, 0.0));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("row-0");
+
+    // End: the list scrolls to its end; the update that mounts the last row gives it focus.
+    let events = tree.key("End");
+    assert!(events.iter().any(|event| event["type"] == "scroll"
+        && event["id"] == "list"
+        && event["offset"] == 120.0));
+    assert_eq!(tree.focused.as_deref(), Some("row-0"));
+    tree.update(virtual_grid(4..10, 120.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-9"));
+    assert!(
+        tree.take_layout_events()
+            .iter()
+            .any(|event| event["type"] == "focus" && event["id"] == "row-9")
+    );
+    // The last row stays: no wrap to the first mounted one.
+    tree.key("ArrowDown");
+    assert_eq!(tree.focused.as_deref(), Some("row-9"));
+
+    // Home: back to the first row.
+    let events = tree.key("Home");
+    assert!(
+        events.iter().any(|event| event["type"] == "scroll"
+            && event["id"] == "list"
+            && event["offset"] == 0.0)
+    );
+    tree.update(virtual_grid(0..6, 0.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-0"));
+
+    // PageDown moves one viewport (four rows): a mounted row at once, then one to mount.
+    tree.key("PageDown");
+    assert_eq!(tree.focused.as_deref(), Some("row-4"));
+    let events = tree.key("PageDown");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "scroll" && event["id"] == "list")
+    );
+    assert_eq!(tree.focused.as_deref(), Some("row-4"));
+    tree.update(virtual_grid(2..10, 100.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-8"));
+    tree.key("PageUp");
+    assert_eq!(tree.focused.as_deref(), Some("row-4"));
+}
+
+#[test]
+fn a_date_grid_leaves_its_arrow_and_page_keys_to_the_widget() {
+    let days = (1..=14)
+        .map(|day| {
+            let mut cell = node(
+                &format!("day-{day}"),
+                "pressable",
+                json!({"width":20,"height":20}),
+                vec![],
+            );
+            cell.extra_mut().control = Some(
+                serde_json::from_value(json!({"role":"gridcell","group":"days","selected":false}))
+                    .unwrap(),
+            );
+            cell
+        })
+        .collect();
+    let mut grid = node("days", "view", json!({"display":"grid","columns":7}), days);
+    grid.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"grid","label":"March 2026"})).unwrap());
+    let mut tree = Tree::new(root(vec![grid]));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("day-5");
+    for key in ["ArrowDown", "ArrowRight", "Home", "PageDown"] {
+        let events = tree.key(key);
+        assert_eq!(
+            events,
+            vec![json_event!({"type":"key", "id":"day-5", "key":key})]
+        );
+        assert_eq!(tree.focused.as_deref(), Some("day-5"));
+    }
+}
+
 #[test]
 fn toggle_groups_roam_focus_without_toggling_on_arrows() {
     let mut first = node(

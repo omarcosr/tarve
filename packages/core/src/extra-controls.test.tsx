@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { NativeBridge } from "./bridge";
 import { Button, Text, Window } from "./components";
 import {
   AlertDialog,
@@ -18,7 +19,26 @@ import {
   Toaster,
   type TableColumn,
 } from "./extra-controls";
+import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
 import { compileTree } from "./reconciler";
+import { createTestRenderer } from "./test-renderer";
+
+/** Native as far as keys go: it sends a focused node's keys to its handlers and records the focus the app asks for. */
+class KeyBridge implements NativeBridge {
+  focused: string[] = [];
+  private onEvent?: (event: NativeEvent) => void;
+  start(_document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
+    this.onEvent = onEvent;
+    onEvent({ type: "ready" });
+  }
+  send(command: NativeCommand): void {
+    if (command.type === "focus") this.focused.push(command.id);
+  }
+  key(id: string, key: string): void {
+    this.onEvent?.({ type: "key", id, key });
+  }
+  join(): void {}
+}
 
 describe("extra controls", () => {
   test("renders loading, avatar, breadcrumb and pagination primitives with stable handlers", () => {
@@ -70,18 +90,18 @@ describe("extra controls", () => {
     );
 
     expect(tree.nodes.get("calendar-label")?.text).toBe("September 2026");
-    expect(tree.nodes.get("calendar-grid")?.control).toEqual({ role: "radiogroup", orientation: "horizontal" });
+    expect(tree.nodes.get("calendar-grid")?.control).toEqual({ role: "grid", label: "September 2026" });
     expect(tree.nodes.get("calendar-day-2026-09-22")?.style.background).toBe("#18181b");
     expect(tree.nodes.get("calendar-day-2026-09-22")?.control).toEqual({
-      role: "radio",
+      role: "gridcell",
       label: "2026-09-22",
-      checked: true,
+      selected: true,
       group: "calendar-grid",
     });
     expect(tree.nodes.get("calendar-day-2026-09-23")?.control).toEqual({
-      role: "radio",
+      role: "gridcell",
       label: "2026-09-23",
-      checked: false,
+      selected: false,
       group: "calendar-grid",
     });
     expect(tree.nodes.get("calendar-day-2026-09-09")?.disabled).toBe(true);
@@ -96,6 +116,80 @@ describe("extra controls", () => {
     expect(() => compileTree(<Window><Calendar month="2026-02" value="2026-02-30" /></Window>)).toThrow(RangeError);
     expect(() => compileTree(<Window><Calendar month="2026-09" min="2026-10-01" max="2026-09-01" /></Window>)).toThrow(RangeError);
     expect(() => compileTree(<Window><Calendar month="2026-09" weekStartsOn={7 as any} /></Window>)).toThrow(RangeError);
+  });
+
+  test("Calendar reads as a date grid: weekday column headers, then a row of seven gridcells per week", () => {
+    const tree = compileTree(<Window><Calendar id="cal" month="2026-03" value="2026-03-05" weekStartsOn={1} /></Window>);
+    // What assistive technology gets: the nodes with a role, layout boxes left out.
+    const semantics = (node: NativeNode): object[] => {
+      const children = node.children.flatMap(semantics);
+      if (!node.control) return children;
+      const { role, label, selected } = node.control;
+      return [{ role, ...(label ? { label } : {}), ...(selected === undefined ? {} : { selected }), ...(children.length ? { children } : {}) }];
+    };
+    // March 2026 starts on a Sunday: a Monday-first week leaves six cells before it.
+    const cells = [
+      ...Array.from({ length: 6 }, () => ({ role: "gridcell" })),
+      ...Array.from({ length: 31 }, (_, index) => {
+        const date = `2026-03-${String(index + 1).padStart(2, "0")}`;
+        return { role: "gridcell", label: date, selected: date === "2026-03-05" };
+      }),
+      ...Array.from({ length: 5 }, () => ({ role: "gridcell" })),
+    ];
+    expect(semantics(tree.nodes.get("cal-grid")!)).toEqual([{
+      role: "grid",
+      label: "March 2026",
+      children: [
+        { role: "row", children: ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(label => ({ role: "columnheader", label })) },
+        ...Array.from({ length: 6 }, (_, week) => ({ role: "row", children: cells.slice(week * 7, week * 7 + 7) })),
+      ],
+    }]);
+  });
+
+  test("Calendar keys follow the date grid: a day, a week, the week's ends, a month; across months, within bounds", async () => {
+    let month = "2026-03";
+    const events: string[] = [];
+    const bridge = new KeyBridge();
+    const renderer = await createTestRenderer(() => <Window>
+      <Calendar
+        id="cal"
+        month={month}
+        value="2026-03-05"
+        min="2026-03-03"
+        max="2026-04-30"
+        weekStartsOn={1}
+        isDateDisabled={date => date === "2026-03-13"}
+        onValueChange={date => events.push(`date:${date}`)}
+        onMonthChange={next => { events.push(`month:${next}`); month = next; }}
+      />
+    </Window>, { bridge });
+    try {
+      // The focus each key asks for, or undefined when it asks for none.
+      const press = (date: string, key: string) => {
+        const before = bridge.focused.length;
+        bridge.key(`cal-day-${date}`, key);
+        renderer.app.flush();
+        return bridge.focused.length > before ? bridge.focused.at(-1) : undefined;
+      };
+      expect(press("2026-03-05", "ArrowDown")).toBe("cal-day-2026-03-12");
+      expect(press("2026-03-12", "ArrowUp")).toBe("cal-day-2026-03-05");
+      expect(press("2026-03-12", "ArrowRight")).toBe("cal-day-2026-03-14");
+      expect(press("2026-03-06", "ArrowDown")).toBe("cal-day-2026-03-20");
+      expect(press("2026-03-12", "Home")).toBe("cal-day-2026-03-09");
+      expect(press("2026-03-12", "End")).toBe("cal-day-2026-03-15");
+      expect(press("2026-03-04", "Home")).toBe("cal-day-2026-03-03");
+      expect(press("2026-03-03", "ArrowLeft")).toBeUndefined();
+      expect(press("2026-03-31", "ArrowRight")).toBe("cal-day-2026-04-01");
+      expect(press("2026-04-01", "ArrowLeft")).toBe("cal-day-2026-03-31");
+      expect(press("2026-03-31", "PageDown")).toBe("cal-day-2026-04-30");
+      expect(press("2026-04-30", "PageUp")).toBe("cal-day-2026-03-30");
+      expect(press("2026-03-30", "PageDown")).toBe("cal-day-2026-04-30");
+      expect(press("2026-04-27", "ArrowDown")).toBe("cal-day-2026-04-30");
+      expect(press("2026-04-30", "ArrowRight")).toBeUndefined();
+      expect(events).toEqual(["month:2026-04", "month:2026-03", "month:2026-04", "month:2026-03", "month:2026-04"]);
+    } finally {
+      renderer.close();
+    }
   });
 
   test("DatePicker uses a controlled popup Calendar and closes after selection", () => {

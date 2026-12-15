@@ -1,7 +1,29 @@
 import { describe, expect, test } from "bun:test";
+import type { NativeBridge } from "./bridge";
 import { Window } from "./components";
 import { DataGrid, TreeView } from "./desktop-controls";
+import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
 import { compileTree } from "./reconciler";
+import { createTestRenderer } from "./test-renderer";
+
+/** Native as far as keys go: it sends a focused node's keys to its handlers and records the focus the app asks for. */
+class KeyBridge implements NativeBridge {
+  document?: SceneDocument;
+  focused: string[] = [];
+  private onEvent?: (event: NativeEvent) => void;
+  start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
+    this.document = document;
+    this.onEvent = onEvent;
+    onEvent({ type: "ready" });
+  }
+  send(command: NativeCommand): void {
+    if (command.type === "focus") this.focused.push(command.id);
+  }
+  key(id: string, key: string): void {
+    this.onEvent?.({ type: "key", id, key });
+  }
+  join(): void {}
+}
 
 describe("desktop controls", () => {
   test("TreeView flattens expanded nodes, validates ids and wires selection/expansion", () => {
@@ -21,6 +43,50 @@ describe("desktop controls", () => {
     tree.handlers.get("tree-node-b")?.onClick?.();
     expect(selected).toEqual(["b"]);
     expect(() => compileTree(<Window><TreeView nodes={[{ id: "x", label: "x" }, { id: "x", label: "x2" }]} /></Window>)).toThrow(TypeError);
+  });
+
+  test("TreeView Left goes from a child to its parent and Right from an open node to its first child, with or without an id", async () => {
+    let expanded = ["src", "lib"];
+    const changes: string[][] = [];
+    const bridge = new KeyBridge();
+    const renderer = await createTestRenderer(() => <Window><TreeView expandedIds={expanded} nodes={[
+      { id: "src", label: "src", children: [{ id: "lib", label: "lib", children: [{ id: "a", label: "a.ts" }] }, { id: "b", label: "b.ts" }] },
+      { id: "readme", label: "README" },
+    ]} onExpandedChange={ids => { changes.push(ids); expanded = ids; }} /></Window>, { bridge });
+    try {
+      const row = (label: string): string => {
+        const find = (node: NativeNode): string | undefined => node.control?.role === "treeitem" && node.control.label === label
+          ? node.id : node.children.map(find).find(Boolean);
+        return find(bridge.document!.root)!;
+      };
+      const press = (label: string, key: string) => {
+        bridge.key(row(label), key);
+        renderer.app.flush();
+      };
+      press("a.ts", "ArrowLeft");
+      press("b.ts", "ArrowLeft");
+      press("src", "ArrowRight");
+      expect(bridge.focused).toEqual([row("lib"), row("src"), row("lib")]);
+      // A root has no parent; an open node closes first, keeping focus.
+      press("README", "ArrowLeft");
+      press("lib", "ArrowLeft");
+      expect(bridge.focused).toHaveLength(3);
+      expect(changes).toEqual([["src"]]);
+    } finally {
+      renderer.close();
+    }
+
+    const named = new KeyBridge();
+    const withId = await createTestRenderer(() => <Window><TreeView id="tree" expandedIds={["src"]} nodes={[
+      { id: "src", label: "src", children: [{ id: "a", label: "a.ts" }] },
+    ]} /></Window>, { bridge: named });
+    try {
+      named.key("tree-node-a", "ArrowLeft");
+      withId.app.flush();
+      expect(named.focused).toEqual(["tree-node-src"]);
+    } finally {
+      withId.close();
+    }
   });
 
   test("DataGrid filters/sorts locally, virtualizes and keeps selection controlled", () => {

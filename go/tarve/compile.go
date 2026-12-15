@@ -497,7 +497,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	switch role {
 	case "radiogroup", "tablist", "navigation", "togglegroup", "tree", "grid":
 		childGroup = id
-	case "radio", "tab", "menuitem", "toggle", "treeitem", "row":
+	case "radio", "tab", "menuitem", "toggle", "treeitem", "row", "gridcell":
 		semanticRoving = true
 	}
 	if (semanticRoving || rovingTrue) && control != nil {

@@ -3,6 +3,7 @@ import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
 import { Icon, Pressable, Row, Text, View, Column, type IconName } from "./components";
 import { VirtualList } from "./virtual-list";
 import { theme } from "./theme";
+import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
 
 const c = theme.colors;
 
@@ -29,6 +30,7 @@ export interface TreeViewProps<T = unknown> extends BaseProps {
 interface FlatTreeNode<T> {
   node: TreeNode<T>;
   depth: number;
+  parent?: TreeNode<T>;
 }
 
 function validateTree<T>(nodes: readonly TreeNode<T>[]): void {
@@ -48,10 +50,10 @@ function treeHasId<T>(nodes: readonly TreeNode<T>[], id: string): boolean {
   return nodes.some(node => node.id === id || (node.children ? treeHasId(node.children, id) : false));
 }
 
-function flattenTree<T>(nodes: readonly TreeNode<T>[], expanded: ReadonlySet<string>, depth = 0, out: FlatTreeNode<T>[] = []): FlatTreeNode<T>[] {
+function flattenTree<T>(nodes: readonly TreeNode<T>[], expanded: ReadonlySet<string>, depth = 0, out: FlatTreeNode<T>[] = [], parent?: TreeNode<T>): FlatTreeNode<T>[] {
   for (const node of nodes) {
-    out.push({ node, depth });
-    if (node.children?.length && expanded.has(node.id)) flattenTree(node.children, expanded, depth + 1, out);
+    out.push({ node, depth, parent });
+    if (node.children?.length && expanded.has(node.id)) flattenTree(node.children, expanded, depth + 1, out, node);
   }
   return out;
 }
@@ -83,29 +85,37 @@ export function TreeView<T>({
     if (next) values.add(nodeId); else values.delete(nodeId);
     onExpandedChange?.([...values]);
   };
+  const scope = currentRenderScope();
+  const base = id ?? componentPath();
   return jsx(Column, {
     ...props,
     ...(id ? { id } : {}),
     control: { role: "tree", orientation: "vertical", label: "Tree" },
     gap: 1,
     style: { width: "100%", ...style },
-    children: visible.map(({ node, depth }) => {
+    children: visible.map(({ node, depth, parent }) => {
       const hasChildren = !!node.children?.length;
       const isExpanded = hasChildren && expanded.has(node.id);
       const selected = node.id === selectedId;
-      const rowId = id ? `${id}-node-${node.id}` : undefined;
+      const rowId = `${base}-node-${node.id}`;
       return jsx(Pressable, {
-        ...(rowId ? { id: rowId } : {}),
+        id: rowId,
         disabled: node.disabled,
         control: { role: "treeitem", label: node.label, selected, ...(hasChildren ? { expanded: isExpanded } : {}) },
         onClick: () => {
           onSelectedChange?.(node.id, node);
           onActivate?.(node.id, node);
         },
+        // WAI-ARIA tree: Right opens a closed node, then goes to its first child; Left closes an
+        // open node, else goes to its parent.
         onKeyDown: (key: string) => {
-          if (!hasChildren) return;
-          if (key === "ArrowRight" && !isExpanded) setExpanded(node.id, true);
-          if (key === "ArrowLeft" && isExpanded) setExpanded(node.id, false);
+          if (key === "ArrowRight" && hasChildren) {
+            if (!isExpanded) setExpanded(node.id, true);
+            else requestFocus(scope, `${base}-node-${node.children![0]!.id}`);
+          } else if (key === "ArrowLeft") {
+            if (isExpanded) setExpanded(node.id, false);
+            else if (parent) requestFocus(scope, `${base}-node-${parent.id}`);
+          }
         },
         style: {
           height: rowHeight,
@@ -123,7 +133,7 @@ export function TreeView<T>({
         children: [
           hasChildren
             ? jsx(Pressable, {
-                ...(rowId ? { id: `${rowId}-toggle` } : {}),
+                id: `${rowId}-toggle`,
                 focusable: false,
                 control: { role: "button", label: `${isExpanded ? "Collapse" : "Expand"} ${node.label}` },
                 onClick: () => setExpanded(node.id, !isExpanded),

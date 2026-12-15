@@ -16,6 +16,7 @@ import {
   type ButtonProps,
 } from "./components";
 import { buttonVariants, theme } from "./theme";
+import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
 
 const c = theme.colors;
 const transparent = "#00000000";
@@ -327,6 +328,60 @@ function validateCalendarInputs(
   return { selected, minimum, maximum };
 }
 
+const CALENDAR_DAY = 86_400_000;
+
+function calendarSerialDate(serial: number): string {
+  const date = new Date(serial);
+  return calendarDateString(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
+}
+
+/**
+ * The date a key moves a date grid's focus to (WAI-ARIA): a day or a week either way, the start or
+ * end of the week, the same day a month either way (the month's last when it is shorter). The move
+ * stays within `min`/`max` and is repeated past dates `isDateDisabled` rejects (the week's start or
+ * end steps back towards the day it left), a year of repeats at most: an endless run of them stops it.
+ */
+function calendarKeyTarget(
+  from: ParsedDate,
+  key: string,
+  weekStartsOn: CalendarWeekStartsOn,
+  minimum: ParsedDate | undefined,
+  maximum: ParsedDate | undefined,
+  isDateDisabled: ((date: string) => boolean) | undefined,
+): string | undefined {
+  const weekStart = from.serial - ((new Date(from.serial).getUTCDay() - weekStartsOn + 7) % 7) * CALENDAR_DAY;
+  let move: (attempt: number) => number;
+  switch (key) {
+    case "ArrowLeft": move = attempt => from.serial - attempt * CALENDAR_DAY; break;
+    case "ArrowRight": move = attempt => from.serial + attempt * CALENDAR_DAY; break;
+    case "ArrowUp": move = attempt => from.serial - attempt * 7 * CALENDAR_DAY; break;
+    case "ArrowDown": move = attempt => from.serial + attempt * 7 * CALENDAR_DAY; break;
+    case "Home": move = attempt => Math.min(weekStart + (attempt - 1) * CALENDAR_DAY, from.serial); break;
+    case "End": move = attempt => Math.max(weekStart + (7 - attempt) * CALENDAR_DAY, from.serial); break;
+    case "PageUp":
+    case "PageDown": {
+      const months = key === "PageUp" ? -1 : 1;
+      move = attempt => {
+        const length = new Date(Date.UTC(from.year, from.month + months * attempt, 0)).getUTCDate();
+        return Date.UTC(from.year, from.month - 1 + months * attempt, Math.min(from.day, length));
+      };
+      break;
+    }
+    default: return undefined;
+  }
+  let previous = from.serial;
+  for (let attempt = 1; attempt <= 366; attempt++) {
+    const serial = Math.max(minimum?.serial ?? -Infinity, Math.min(maximum?.serial ?? Infinity, move(attempt)));
+    if (serial === from.serial) return undefined;
+    // Held at min/max: that date was already rejected.
+    if (serial === previous) continue;
+    const date = calendarSerialDate(serial);
+    if (isDateDisabled?.(date) !== true) return date;
+    previous = serial;
+  }
+  return undefined;
+}
+
 export interface CalendarProps extends BaseProps {
   month: string;
   value?: string;
@@ -354,6 +409,8 @@ export function Calendar({
   ...props
 }: CalendarProps): VNode {
   const { selected, minimum, maximum } = validateCalendarInputs(month, value, min, max, weekStartsOn);
+  const scope = currentRenderScope();
+  const base = id ?? componentPath();
   const visible = parseCalendarMonth(month);
   const daysInMonth = new Date(Date.UTC(visible.year, visible.month, 0)).getUTCDate();
   const firstWeekday = new Date(Date.UTC(visible.year, visible.month - 1, 1)).getUTCDay();
@@ -362,7 +419,7 @@ export function Calendar({
   const weekdayLabels = Array.from({ length: 7 }, (_, index) => calendarWeekdays[(weekStartsOn + index) % 7]);
   const cells: Child[] = [];
   for (let index = 0; index < leading; index += 1) {
-    cells.push(jsx(View, { style: { width: 34, height: 34 } }, `leading-${index}`));
+    cells.push(jsx(View, { control: { role: "gridcell" }, style: { width: 34, height: 34 } }, `leading-${index}`));
   }
   for (let day = 1; day <= daysInMonth; day += 1) {
     const date = calendarDateString(visible.year, visible.month, day);
@@ -375,10 +432,17 @@ export function Calendar({
     const variant = buttonVariants[active ? "default" : "ghost"];
     cells.push(
       jsx(Pressable, {
-        ...(id ? { id: `${id}-day-${date}` } : {}),
+        id: `${base}-day-${date}`,
         disabled: blocked,
-        control: { role: "radio", label: date, checked: active },
+        control: { role: "gridcell", label: date, selected: active },
         onClick: () => onValueChange?.(date),
+        // A gridcell's arrow, Home/End and Page keys come here; they move focus only: Enter or Space picks the date.
+        onKeyDown: (key: string) => {
+          const target = calendarKeyTarget(parsed, key, weekStartsOn, minimum, maximum, isDateDisabled);
+          if (target === undefined) return;
+          if (target.slice(0, 7) !== month) onMonthChange?.(target.slice(0, 7));
+          requestFocus(scope, `${base}-day-${target}`);
+        },
         style: {
           width: 34,
           minWidth: 34,
@@ -400,7 +464,15 @@ export function Calendar({
     );
   }
   for (let index = 0; index < trailing; index += 1) {
-    cells.push(jsx(View, { style: { width: 34, height: 34 } }, `trailing-${index}`));
+    cells.push(jsx(View, { control: { role: "gridcell" }, style: { width: 34, height: 34 } }, `trailing-${index}`));
+  }
+  const weeks: VNode[] = [];
+  for (let index = 0; index < cells.length; index += 7) {
+    weeks.push(jsx(View, {
+      control: { role: "row" },
+      style: { display: "grid", columns: 7, gap: 4 },
+      children: cells.slice(index, index + 7),
+    }, `week-${index / 7}`));
   }
 
   return jsx(Column, {
@@ -447,21 +519,28 @@ export function Calendar({
           }),
         ],
       }),
-      jsx(View, {
-        style: { display: "grid", columns: 7, gap: 4 },
-        children: weekdayLabels.map((label, index) => jsx(Text, {
-          size: 11,
-          weight: 500,
-          color: c.mutedForeground,
-          style: { width: 34, textAlign: "center" },
-          children: label,
-        }, `weekday-${index}`)),
-      }),
-      jsx(View, {
+      jsx(Column, {
         ...(id ? { id: `${id}-grid` } : {}),
-        control: { role: "radiogroup", orientation: "horizontal" },
-        style: { display: "grid", columns: 7, gap: 4 },
-        children: cells,
+        control: { role: "grid", label: `${calendarMonths[visible.month - 1]} ${visible.year}` },
+        gap: 10,
+        children: [
+          jsx(View, {
+            control: { role: "row" },
+            style: { display: "grid", columns: 7, gap: 4 },
+            children: weekdayLabels.map((label, index) => jsx(View, {
+              control: { role: "columnheader", label },
+              style: { width: 34 },
+              children: jsx(Text, {
+                size: 11,
+                weight: 500,
+                color: c.mutedForeground,
+                style: { width: 34, textAlign: "center" },
+                children: label,
+              }),
+            }, `weekday-${index}`)),
+          }, "weekdays"),
+          jsx(Column, { gap: 4, children: weeks }, "weeks"),
+        ],
       }),
     ],
   });
