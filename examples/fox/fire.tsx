@@ -1,6 +1,7 @@
 // The fire fox's fire: a GPU fluid simulation (after three.js's webgpu_volume_fire) in the app's own
 // WGSL. The fox's animated vertices heat the cells they pass through; the heat rises, swirls and
 // cools in a velocity field kept divergence-free, and a box ray-marches the result additively.
+// The ice fox's frost (frost.tsx) runs the same simulation with cold that sinks.
 import { memo } from "@tarve/core";
 
 /** The volume: DIMS cells of H metres from ORIGIN, around the fox and the room its flames rise into. */
@@ -13,7 +14,7 @@ const CELLS = DIMS[0] * DIMS[1] * DIMS[2];
 const GRID = DIMS.map(cells => cells / 4) as [number, number, number];
 const JACOBI_STEPS = 6;
 
-const common = `
+export const common = `
 const DIMS = vec3<i32>(${DIMS.join(", ")});
 const H = ${H};
 const ORIGIN = vec3<f32>(${ORIGIN.map(value => value.toFixed(4)).join(", ")});
@@ -47,7 +48,7 @@ fn noise(p: vec3<f32>) -> f32 {
 const DEPOSIT = 4096;
 
 /** Smoke below this is not drawn. */
-const VISIBLE = 0.002;
+export const VISIBLE = 0.002;
 /** Heat at or below this glows not at all (where the colour ramp starts). */
 const GLOW = 0.05;
 
@@ -217,12 +218,30 @@ fn main(
   }
 }`;
 
-/** The box marches the camera's ray through the volume, adding the light of its heat. */
-const march = common + `
-fn ramp(t: f32) -> vec3<f32> {
-  var color = mix(vec3<f32>(0.0), vec3<f32>(1.0, 0.0, 0.0), smoothstep(${GLOW}, 0.35, t));
-  color = mix(color, vec3<f32>(1.0, 0.171, 0.0015), smoothstep(0.35, 0.65, t));
-  return mix(color, vec3<f32>(1.0, 0.79, 0.262), smoothstep(0.65, 1.0, t));
+/** What the boxes marching the volume share. */
+export const box = common + `
+/** Where the camera's ray through this fragment enters and leaves the volume. */
+fn ends(in: VertexOutput) -> vec2<f32> {
+  let eye = camera_position();
+  let dir = normalize(in.world_position.xyz - eye);
+  let a = (ORIGIN - eye) / dir;
+  let b = (ORIGIN + H * vec3<f32>(DIMS) - eye) / dir;
+  return vec2<f32>(max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0), min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)));
+}
+
+/** ends, for a box drawn on both sides: the ray is marched once, from the side it enters by, or
+ *  the side it leaves by when the entry is not drawn (a camera inside the volume, or nearer its
+ *  entry than the camera's near plane); the other fragment is discarded. */
+fn crossing(in: VertexOutput) -> vec2<f32> {
+  let eye = camera_position();
+  let dir = normalize(in.world_position.xyz - eye);
+  let span = ends(in);
+  let near = span.x;
+  let far = span.y;
+  let entry = world_to_clip(eye + dir * near);
+  let face = select(far, near, entry.z <= entry.w);
+  if abs(distance(in.world_position.xyz, eye) - face) > 0.001 * max(face, 1.0) + 0.002 { discard; }
+  return vec2<f32>(near, far);
 }
 
 /** Where the ray enters and leaves the box of advectGas's bounds from first on (0: smoke, 6: glow),
@@ -235,21 +254,26 @@ fn reach(first: u32, eye: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
   return vec2<f32>(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)));
 }
 
+/** Samples along a ray across the whole volume. */
+const STEPS = 72;
+`;
+
+/** The box marches the camera's ray through the volume, adding the light of its heat. */
+const march = box + `
+fn ramp(t: f32) -> vec3<f32> {
+  var color = mix(vec3<f32>(0.0), vec3<f32>(1.0, 0.0, 0.0), smoothstep(${GLOW}, 0.35, t));
+  color = mix(color, vec3<f32>(1.0, 0.171, 0.0015), smoothstep(0.35, 0.65, t));
+  return mix(color, vec3<f32>(1.0, 0.79, 0.262), smoothstep(0.65, 1.0, t));
+}
+
 fn fragment(in: VertexOutput) -> vec4<f32> {
   let size = H * vec3<f32>(DIMS);
   let eye = camera_position();
   let dir = normalize(in.world_position.xyz - eye);
-  let a = (ORIGIN - eye) / dir;
-  let b = (ORIGIN + size - eye) / dir;
-  let near = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
-  let far = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z));
-  // Both sides are drawn: the ray is marched once, from the side it enters by, or the side it
-  // leaves by when the entry is not drawn (a camera inside the volume, or nearer its entry than
-  // the camera's near plane).
-  let entry = world_to_clip(eye + dir * near);
-  let face = select(far, near, entry.z <= entry.w);
-  if abs(distance(in.world_position.xyz, eye) - face) > 0.001 * max(face, 1.0) + 0.002 { discard; }
-  let steps = 72;
+  let ends = crossing(in);
+  let near = ends.x;
+  let far = ends.y;
+  let steps = STEPS;
   let span = (far - near) / f32(steps);
   let jitter = fract(sin(dot(in.position.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
   // Only the steps that can change the light sample: from the first that can see smoke to the
@@ -295,59 +319,76 @@ fn fragment(in: VertexOutput) -> vec4<f32> {
   return vec4<f32>(light, 1.0);
 }`;
 
-const report = ({ message }: { message: string }) => console.error(`fire: ${message}`);
-const linear = { sampler: "linear" } as const;
-const read = (texture: string) => ({ texture });
+export const linear = { sampler: "linear" } as const;
+export const read = (texture: string) => ({ texture });
 const write = (texture: string) => ({ texture, access: "write" }) as const;
 
+/** The skin's triangles feeding a simulation, and the flow: `wind` its z (m/s). */
+export interface Feed { triangles: number; points: string; indices: string; emit: number; wind: number }
+
+/** How a simulation's gas moves and fades. */
+export interface Flow { buoyancy: number; turbulence: number; heat: number; cooling: number; dissipation: number }
+
 /**
- * The simulation's resources and passes (in the order each frame runs them) and the box drawing it.
- * `wind`: its z (m/s). Each frame's gas goes into gasB, which the box draws; the next frame's
- * advectVelocity copies it into gasA, which advectGas carries.
+ * A simulation's resources and passes, in the order each frame runs them, named after `name`
+ * (`${name}Gas`, `${name}Bounds`: what its box binds). Each frame's gas goes into its GasB, which
+ * the box draws; the next frame's advectVelocity copies it into GasA, which advectGas carries.
  */
-export const FireVolume = memo(function FireVolume(props: {
-  triangles: number; points: string; indices: string; emit: number; wind: number; intensity: number;
-}) {
+export function simulation(name: string, feed: Feed, flow: Flow, report: (event: { message: string }) => void) {
+  const id = (part: string) => name + part;
   const cells = [DIMS[0], DIMS[1], DIMS[2]];
-  const bounds = (type: string) => ({ buffer: "gasBounds", access: "read_write", type }) as const;
+  const bounds = (type: string) => ({ buffer: id("Bounds"), access: "read_write", type }) as const;
+  const burning = { buffer: id("Burning"), access: "read_write", type: "array<atomic<u32>>" } as const;
   const jacobiPasses = Array.from({ length: JACOBI_STEPS }, (_, step) => {
-    const [from, to] = step % 2 === 0 ? ["pressureA", "pressureB"] : ["pressureB", "pressureA"];
+    const [from, to] = step % 2 === 0 ? [id("PressureA"), id("PressureB")] : [id("PressureB"), id("PressureA")];
     return <compute onError={report} key={`jacobi${step}`} code={jacobi} workgroups={GRID}
-      bindings={{ pressure: read(from), spread: read("divergence"), next: write(to) }} />;
+      bindings={{ pressure: read(from), spread: read(id("Divergence")), next: write(to) }} />;
   });
-  return <>{[
-    <texture onError={report} key="velocityA" name="velocityA" size={cells} />,
-    <texture onError={report} key="velocityB" name="velocityB" size={cells} />,
-    <texture onError={report} key="gasA" name="gasA" size={cells} />,
-    <texture onError={report} key="gasB" name="gasB" size={cells} />,
-    <texture onError={report} key="divergence" name="divergence" size={cells} format="r32float" />,
-    <texture onError={report} key="pressureA" name="pressureA" size={cells} format="r32float" />,
-    <texture onError={report} key="pressureB" name="pressureB" size={cells} format="r32float" />,
-    <buffer onError={report} key="burning" name="burning" size={CELLS * 4} dataType="u32" />,
-    <buffer onError={report} key="gasBounds" name="gasBounds" size={12 * 4} dataType="u32" />,
-    <compute onError={report} key="splat" code={splat} workgroups={props.triangles}
+  return [
+    <texture onError={report} key="velocityA" name={id("VelocityA")} size={cells} />,
+    <texture onError={report} key="velocityB" name={id("VelocityB")} size={cells} />,
+    <texture onError={report} key="gasA" name={id("GasA")} size={cells} />,
+    <texture onError={report} key="gasB" name={id("GasB")} size={cells} />,
+    <texture onError={report} key="divergence" name={id("Divergence")} size={cells} format="r32float" />,
+    <texture onError={report} key="pressureA" name={id("PressureA")} size={cells} format="r32float" />,
+    <texture onError={report} key="pressureB" name={id("PressureB")} size={cells} format="r32float" />,
+    <buffer onError={report} key="burning" name={id("Burning")} size={CELLS * 4} dataType="u32" />,
+    <buffer onError={report} key="gasBounds" name={id("Bounds")} size={12 * 4} dataType="u32" />,
+    <compute onError={report} key="splat" code={splat} workgroups={feed.triangles}
       bindings={{
-        points: { buffer: props.points, type: "array<vec4<f32>>" },
-        triangles: { buffer: props.indices, type: "array<u32>" },
-        burning: { buffer: "burning", access: "read_write", type: "array<atomic<u32>>" },
+        points: { buffer: feed.points, type: "array<vec4<f32>>" },
+        triangles: { buffer: feed.indices, type: "array<u32>" },
+        burning,
         bounds: bounds("array<u32>"),
       }} />,
     <compute onError={report} key="advectVelocity" code={advectVelocity} workgroups={GRID}
-      uniforms={{ buoyancy: 6.5, turbulence: 26, wind: [0, 0, props.wind] }}
-      bindings={{ velocity: read("velocityA"), gas: read("gasB"), bilinear: linear, next: write("velocityB"), gasCopy: write("gasA") }} />,
+      uniforms={{ buoyancy: flow.buoyancy, turbulence: flow.turbulence, wind: [0, 0, feed.wind] }}
+      bindings={{ velocity: read(id("VelocityA")), gas: read(id("GasB")), bilinear: linear, next: write(id("VelocityB")), gasCopy: write(id("GasA")) }} />,
     <compute onError={report} key="divergencePass" code={divergence} workgroups={GRID}
-      bindings={{ velocity: read("velocityB"), next: write("divergence") }} />,
+      bindings={{ velocity: read(id("VelocityB")), next: write(id("Divergence")) }} />,
     ...jacobiPasses,
     <compute onError={report} key="project" code={project} workgroups={GRID}
-      bindings={{ velocity: read("velocityB"), pressure: read(JACOBI_STEPS % 2 === 0 ? "pressureA" : "pressureB"), next: write("velocityA") }} />,
+      bindings={{ velocity: read(id("VelocityB")), pressure: read(id(JACOBI_STEPS % 2 === 0 ? "PressureA" : "PressureB")), next: write(id("VelocityA")) }} />,
     <compute onError={report} key="advectGas" code={advectGas} workgroups={GRID}
-      uniforms={{ emit: props.emit, heat: 1.6, cooling: 2, dissipation: 1.4 }}
-      bindings={{ gas: read("gasA"), velocity: read("velocityA"), bilinear: linear,
-        burning: { buffer: "burning", access: "read_write", type: "array<atomic<u32>>" }, next: write("gasB"),
-        bounds: bounds("array<atomic<u32>>") }} />,
-    <mesh onError={report} key="volume" geometry={{ type: "box", size: SIZE }} position={CENTER}
+      uniforms={{ emit: feed.emit, heat: flow.heat, cooling: flow.cooling, dissipation: flow.dissipation }}
+      bindings={{ gas: read(id("GasA")), velocity: read(id("VelocityA")), bilinear: linear,
+        burning, next: write(id("GasB")), bounds: bounds("array<atomic<u32>>") }} />,
+  ];
+}
+
+/** Where the volume's box stands. */
+export const volumeBox = { geometry: { type: "box", size: SIZE }, position: CENTER } as const;
+
+const fireFlow: Flow = { buoyancy: 6.5, turbulence: 26, heat: 1.6, cooling: 2, dissipation: 1.4 };
+const fireReport = ({ message }: { message: string }) => console.error(`fire: ${message}`);
+
+/** The fire's simulation and the box drawing it. */
+export const FireVolume = memo(function FireVolume(props: Feed & { intensity: number }) {
+  return <>{[
+    ...simulation("fire", props, fireFlow, fireReport),
+    <mesh onError={fireReport} key="volume" {...volumeBox}
       material={{ blend: "additive", side: "double", shader: { code: march,
         uniforms: { intensity: props.intensity, spread: 2, absorb: 2.5 },
-        bindings: { gas: read("gasB"), bilinear: linear, bounds: { buffer: "gasBounds", type: "array<u32>" } } } }} />,
+        bindings: { gas: read("fireGasB"), bilinear: linear, bounds: { buffer: "fireBounds", type: "array<u32>" } } } }} />,
   ]}</>;
 });
