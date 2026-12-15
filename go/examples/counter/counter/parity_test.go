@@ -54,7 +54,7 @@ func TestParityWithTypeScript(t *testing.T) {
 	}
 	for i, sc := range scenarios {
 		t.Run(sc.Name, func(t *testing.T) {
-			State.Count, State.Status, State.ProtectClose = 0, "Ctrl+S is registered as a global app hotkey.", true
+			State.Count, State.Status, State.ProtectClose = 0, "Ctrl+S is registered as an app shortcut.", true
 			if v, ok := sc.State["count"].(int); ok {
 				State.Count = v
 			}

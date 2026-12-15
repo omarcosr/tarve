@@ -26,7 +26,7 @@ Conclusão: o caminho de renderização (winit + wgpu/Metal + Vello, `softbuffer
 | Menu bar | `native/src/menu_bar.rs:1-3,36` | Win32 | `NSMenu` (`muda` ou `objc2-app-kit`); menu de app obrigatório | M |
 | Tray | `native/src/tray.rs:1-14` | Win32 / ksni | `NSStatusItem` (`tray-icon` ou `objc2`) | M |
 | Notificações | `native/src/notification.rs:163-167` | WinRT toast / D-Bus | `UNUserNotificationCenter` (exige bundle `.app` assinado) | M |
-| Hotkeys globais | `native/src/runtime/system_requests.rs` | RegisterHotKey / X11 | `CGEventTap` ou Carbon `RegisterEventHotKey` | M |
+| Atalhos do app (`registerHotkey`) | `native/src/runtime.rs` (`shortcut_name`, evento `shortcut`) | só com uma janela do app em foco (sem registro global no sistema) | mesmo caminho via winit; atalhos com Cmd | S |
 | Mídia / vídeo | `native/src/video/mod.rs:4-17,46-59` | Media Foundation / ffmpeg-like | AVFoundation (`AVPlayer` + `CVPixelBuffer` → textura Metal) | L |
 | Now Playing | `native/src/lib.rs:60-61` (SMTC) | SMTC / MPRIS | `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` | M |
 | Instância única | runtime | mutex nomeado / socket Unix | socket Unix já existe (`native/src/bridge.rs:155-205`) | S |

@@ -1,10 +1,10 @@
 # Text editing inventory
 
-Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to Parley's `PlainEditor` (plan item 4b). Parley is pinned at `=0.11.1`.
+Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to Parley's `PlainEditor` (plan item 4b). The inventory was taken with Parley `=0.11.1`; Tarve now pins `=0.13.0` (`native/Cargo.toml`).
 
 ## Size
 
-~2,000 lines in 47 methods of `Tree` (of 7,974), plus word/grapheme helpers and the text layout in `native/src/text.rs`. The single largest piece is `Tree::key` (~390 lines), which also routes keys for buttons, sliders, splitters, radio/tab groups and roving focus — only its second half is text editing.
+~2,000 lines in 47 methods of `Tree` (at the time of the inventory), plus word/grapheme helpers and the text layout in `native/src/text.rs`. The single largest piece is `Tree::key` (~390 lines), which also routes keys for buttons, sliders, splitters, radio/tab groups and roving focus — only its second half is text editing.
 
 ## Behaviours
 
@@ -12,11 +12,11 @@ Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to 
 |---|---|---|---|
 | Caret left/right by grapheme | `key` → `previous_boundary`/`next_boundary` | `input_deletes_unicode_graphemes_…` | yes (`move_left/right`, visual) |
 | Word left/right, select by word | `key` → `*_word_boundary` | `word_boundaries_…`, `word_keys_move_select_and_delete_by_word` | yes (`move_word_*`, `select_word_*`) |
-| Home/End (input: text edges; textarea: visual line) | `key`, `textarea_visual_edge` | partial (no `ShiftHome`/`ShiftEnd`) | yes |
+| Home/End (input: text edges; textarea: visual line) | `key`, `textarea_visual_edge` | `shift_home_and_end_select_to_the_edges` | yes |
 | Up/Down in textarea (visual column) | `textarea_vertical_index` | `textarea_edits_multiple_lines_…` (1 case) | yes (`move_up/down`) |
 | Shift+movement extends selection | `key` (`selecting`) | `ShiftArrow*`, `ShiftWord*` | yes |
 | Select all | `key` | yes | yes |
-| Backspace/Delete, by grapheme and by word | `key` | Backspace, word variants; **no plain `Delete`** | yes |
+| Backspace/Delete, by grapheme and by word | `key` | Backspace, word variants, `delete_removes_the_grapheme_after_the_caret_or_the_selection` | yes |
 | Typing/paste replaces the selection | `type_text` | indirect (IME, OTP) | yes (`insert_or_replace_selection`) |
 | Enter: newline (textarea), submit (input, `submitOnEnter`, `Mod+Enter`) | `key` | `input_and_textarea_emit_explicit_submit_events` | no — app policy |
 | Undo/redo with typing coalescing, pauses, delete/paste groups | `undo_edit`, `commit_edit` | 5 `native_undo_*` tests | **no undo** |

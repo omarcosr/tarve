@@ -8,7 +8,7 @@ Objective: ship Tarve as a publishable native GUI toolkit for Bun/TypeScript wit
 - Rust lint gate: `cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings` passes.
 - Core/UI suite: **336 Bun tests** pass (`bun test packages/core`).
 - Native suite: **298 Rust `#[test]` functions** (some Windows-only), including deterministic AccessKit tree/action/TextPattern/scroll-alignment, horizontal/bidirectional scroll, bounded grid-track coverage and independent ABI/protocol mismatch handling.
-- The protocol is currently **v67** on the TypeScript, Rust and Go sides (`PROTOCOL_VERSION` in `packages/protocol/src/index.ts`, `native/src/protocol.rs` and `go/tarve/app.go`); the native C ABI is independently versioned at **v14** (`ABI_VERSION` in `native/src/bridge.rs`) and checked before startup.
+- The protocol is currently **v67** on the TypeScript, Rust and Go sides (`PROTOCOL_VERSION` in `packages/protocol/src/index.ts`, `VERSION` in `native/src/protocol.rs`, `ProtocolVersion` in `go/tarve/app.go`); the native C ABI is independently versioned at **v14** (`ABI_VERSION` in `native/src/bridge.rs`) and checked before startup.
 - The npm package `@tarve/core` includes JS, JSX runtime, declarations, the CLI and both the Windows x64 and Linux x64 native runtimes.
 - External-consumer and standalone-EXE smoke tests are part of `bun run verify`.
 - Real GPU visual regression is a mandatory release gate: `bun run verify` runs `test:visual` after package/EXE smoke validation, and `bun run release:check` is the CI/release entry point for the same gate.
@@ -27,7 +27,7 @@ Objective: ship Tarve as a publishable native GUI toolkit for Bun/TypeScript wit
 - [x] Popup triggers preserve existing interactive `Button`/`Pressable`/native controls rather than nesting a competing interactive wrapper.
 - [x] `DropdownMenu`, `ContextMenu`, `Combobox`, `Command` and `CommandPalette` use native roving keyboard focus; disabled entries are skipped and Enter/Space activates focused pressable items.
 - [x] `Window.onCloseRequest` can cancel an OS/custom-titlebar close request with `event.preventDefault()`; `app.close()` remains unconditional.
-- [x] Global app hotkeys through `app.registerHotkey("Ctrl+S", handler)` with canonical modifier/key normalization.
+- [x] App keyboard shortcuts through `app.registerHotkey("Ctrl+S", handler)` (while a Tarve window has focus) with canonical modifier/key normalization.
 - [x] Native Windows file dialogs through `openFileDialog`, `openFilesDialog`, `openFolderDialog` and `saveFileDialog`, including title/directory/file-name/filter options and cancellation results.
 - [x] `TreeView` with controlled expansion/selection, vertical roving focus and keyboard expand/collapse.
 - [x] `DataGrid` distinct from `DataTable`, with fixed-row virtualization, local/manual filtering, local/manual sorting, controlled single/multiple selection and keyboard row navigation/activation.
@@ -45,16 +45,17 @@ Objective: ship Tarve as a publishable native GUI toolkit for Bun/TypeScript wit
 - [x] `test:visual` is a mandatory release gate inside `bun run verify` / `bun run release:check`, after package and standalone-EXE smoke validation.
 - [x] Packaging removes stale `dist/npm`, `dist/types`, `native/win32-x64` and prior `dist/*.tgz` outputs before rebuilding; a focused Bun regression test verifies stale generated files cannot survive while unrelated visual artifacts are preserved.
 - [x] Product SemVer is synchronized across root/core/protocol/`bun.lock`/Cargo/Cargo.lock by `version:set`, enforced by `version:check` / `release:policy`, while protocol schema versioning remains independent.
-- [x] The native C ABI is versioned independently from the JSON protocol (ABI v1 vs protocol v29), with TS/Rust agreement checks and independent mismatch regressions.
+- [x] The native C ABI is versioned independently from the JSON protocol (current numbers in the baseline above), with TS/Rust agreement checks and independent mismatch regressions.
 - [ ] Bound/coalesce the native event `VecDeque` for high-rate events such as hover/scroll/frame notifications.
-- [ ] Add structured diagnostics: selected GPU/backend/adapter, startup failures, renderer/device failures and optional persistent crash/startup logs.
+- [x] Persistent crash logs: a `tarve build` executable writes the error that ends `render()` to `<config>/logs/crash-<time>.log` and names it in a native error dialog (`packages/core/src/fatal.ts`).
+- [ ] Add structured diagnostics: selected GPU/backend/adapter, startup failures, renderer/device failures and optional persistent startup logs.
 - [ ] Test sustained interaction and startup/presentation latency on multiple Windows releases and multiple NVIDIA/AMD/Intel GPUs.
 - [x] Tagged releases verify that the final npm tarball contains exactly the staged Windows and Linux runtimes, emit SHA-256 release metadata and publish (with npm provenance) only after the full release gate passes.
 - [x] License policy is explicit and release-gated: Tarve uses **Apache License 2.0** (`Apache-2.0`) across the root package, private workspace packages and native crate, with the canonical `LICENSE` text included in distribution artifacts; the native crate remains non-publishable independently.
 
 ## Known scope limits / important follow-up components
 
-- One native app/window lifetime per process remains the documented bootstrap model; multi-window is not implemented.
+- Multi-window is limited: `app.openWindow` opens further windows on the first window's event loop with a subset of the app options (`OpenWindowOptions`); the tray, notifications and system media controls stay with the first window, and closing it closes every other one.
 - `Calendar`/`DatePicker`, `Menubar` and `HoverCard` still need deeper desktop keyboard/focus semantics.
 - `DataTable` remains the lightweight static table API; use the new `DataGrid` when sorting/filtering/selection/virtualization are required.
 - `Toast`/`Toaster` are render-driven and do not yet provide an owned timed queue/live-region implementation.

@@ -106,7 +106,7 @@ const SHADOW_COMPOSITES: string[][] = [
 const DIVERGENCES: Record<string, string[]> = {
   "transition": ["transition-property"],        // Tailwind lists the animatable properties; Tarve transitions what it can animate (`all`).
   "transition-colors": ["transition-property"],
-  "h-screen": ["height"],                        // No viewport unit on a native window; the class is ignored.
+  "h-screen": ["height"],                        // Viewport-unit classes are not mapped (style lengths take "100vh"); the class is ignored.
   "inline-flex": ["display"],                    // No inline formatting context; an inline-flex box is a flex box.
   "static": ["position"],                        // Taffy has no static; relative without offsets is the same box.
   // `space-*` puts a margin on every child but the first; a flex gap is that spacing without touching the children.

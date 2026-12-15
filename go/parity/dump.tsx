@@ -21,7 +21,7 @@ if (which === "counter") {
   writeFileSync(join(copy, "counter.tsx"), viewOnly);
   const view = await import("./.cache/counter.tsx");
   for (const scenario of scenarios) {
-    view.setState({ count: 0, status: "Ctrl+S is registered as a global app hotkey.", protectClose: true, ...scenario.state });
+    view.setState({ count: 0, status: "Ctrl+S is registered as an app shortcut.", protectClose: true, ...scenario.state });
     const scope = {};
     const render = () => withRenderScope(scope, () => compileTree(jsx(view.Counter, {}), false, "auto", [], scope, true));
     let tree = render();

@@ -1,7 +1,7 @@
 import { Button, Column, Row, Text, TitleBar, Window, createApp } from "@tarve/core";
 
 let count = 0;
-let status = "Ctrl+S is registered as a global app hotkey.";
+let status = "Ctrl+S is registered as an app shortcut.";
 let protectClose = true;
 let app!: ReturnType<typeof createApp>;
 

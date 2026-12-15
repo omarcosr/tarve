@@ -265,6 +265,7 @@ export interface AppHandle {
    * an update sent just before. A missing axis keeps its offset.
    */
   scrollTo(id: string, position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void;
+  /** Runs `handler` on `shortcut` while a window of this app has focus (not a system-wide hotkey); returns the unregister. */
   registerHotkey(shortcut: string, handler: HotkeyHandler): () => void;
   show(): void;
   hide(): void;

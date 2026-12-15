@@ -12,7 +12,7 @@ var State = struct {
 	Count        int
 	Status       string
 	ProtectClose bool
-}{0, "Ctrl+S is registered as a global app hotkey.", true}
+}{0, "Ctrl+S is registered as an app shortcut.", true}
 
 var app *App
 

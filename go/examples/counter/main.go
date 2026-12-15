@@ -1,5 +1,5 @@
 // The counter example (examples/counter) on the Go host, node for node: a counter, the native file
-// dialogs, a close request the app can refuse, and a global Ctrl+S hotkey.
+// dialogs, a close request the app can refuse, and a Ctrl+S app shortcut.
 package main
 
 import (

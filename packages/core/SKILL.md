@@ -9,7 +9,8 @@ Tarve turns a TSX tree into a retained native UI. There is no browser, no DOM, n
 React runtime: JSX compiles through `@tarve/core`'s own JSX runtime into native nodes, Rust lays them
 out with Taffy (Flexbox/Grid), shapes and edits text with Parley, and renders with D3D11 (Windows),
 Vello/WGPU or a CPU renderer. Targets: Windows x64, Linux x64, Android. Runtimes: Bun 1.4+ or
-Node.js 26.10+ (`tarve build --runtime txiki` for small executables). macOS is not a target.
+Node.js 26.10+ (`tarve build --runtime txiki` for small executables). macOS is not a supported target (the npm package
+ships no macOS runtime; `--target darwin-*` needs one built from a source checkout on a Mac).
 
 What this means for you:
 - No `useState`, `useEffect`, `useRef`, context or hooks of any kind. Components are plain functions
@@ -150,7 +151,7 @@ are flex boxes. Shorthand props: `gap`, `padding`, `flex`, `align`, `justify`; e
 </Window>
 ```
 
-Main `style` keys (numbers are logical px; lengths also take `"50%"`):
+Main `style` keys (numbers are logical px; lengths also take `"50%"` and viewport units such as `"100vh"`):
 - Box: `width height minWidth minHeight maxWidth maxHeight flex grow shrink basis aspectRatio padding margin`
   (`padding`/`margin`/`borderWidth` take a number or `{ top, right, bottom, left }`; margin sides take `"auto"`).
 - Flex/grid: `direction wrap gap rowGap columnGap align justify alignSelf display` (`"flex" | "grid" | "block" | "none"`),
@@ -231,7 +232,8 @@ let tab = "general", dark = false, size = "m", open = false;
   and `onDrop`; files from the OS with `onFileDrop({ paths })`.
 - Values: `onChange`/`onSubmit` (Input, TextArea), `onCheckedChange`, `onValueChange`, `onOpenChange`.
 - Keyboard: `onKeyDown(key)` and `onEscape` on fields and on boxes with `focusable`; `onFocus`/`onBlur`;
-  `app.focus(id)`, `app.blur()`; global hotkeys with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister).
+  `app.focus(id)`, `app.blur()`; app shortcuts with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister; they fire
+  only while a window of the app has focus, never system-wide).
 - Layout: `onSize({ width, height })`, `Scroll` `onScroll(offset, max)`; `app.layout(ids)` reads boxes.
 - Desktop (`AppHandle`): `openFileDialog({ title, filters })`, `openFilesDialog`, `openFolderDialog`,
   `saveFileDialog({ fileName })`, `notify({ title, body, onClick })`, `clipboard`, `tray`, `close()`.
@@ -394,7 +396,7 @@ typing, logs, metrics, reload). Config: `{ "mcpServers": { "tarve": { "command":
 - One `<Window>` root per view; node `id`s must be unique (a duplicate throws). `Select`, `Tooltip`,
   `DropdownMenu`, `AnimatePresence` and variable-height `VirtualList` require an `id`.
 - Style keys are Tarve's: text colour is `foreground` (or `Text`'s `color` prop), corners are `radius`,
-  `justify: "between"` not `"space-between"`, `lineHeight` is a multiple. No `em`, `rem`, `vw`, `calc()`.
+  `justify: "between"` not `"space-between"`, `lineHeight` is a multiple. No `em`, `rem`, `calc()`.
   Intrinsic HTML elements also accept `color`, `backgroundColor`, `borderRadius`, `alignItems`.
 - Flex items do not shrink below their content unless `minWidth: 0` / `minHeight: 0`: long text in a
   `Row` overflows otherwise. Give text a width, `flex: 1` plus `minWidth: 0`, or `lineClamp`.
