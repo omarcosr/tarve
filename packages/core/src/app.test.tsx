@@ -404,6 +404,37 @@ describe("controlled native reconciliation", () => {
     expect(() => app.registerHotkey("Ctrl", () => {})).toThrow(TypeError);
   });
 
+  test("registerHotkey waits while a modal is open unless whileModal", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    let saves = 0;
+    let paletteToggles = 0;
+    app.registerHotkey("Ctrl+S", () => { saves++; });
+    app.registerHotkey("Ctrl+K", () => { paletteToggles++; }, { whileModal: true });
+    bridge.emit({ type: "shortcut", shortcut: "Ctrl+S", modal: true });
+    bridge.emit({ type: "shortcut", shortcut: "Ctrl+K", modal: true });
+    expect([saves, paletteToggles]).toEqual([0, 1]);
+    bridge.emit({ type: "shortcut", shortcut: "Ctrl+S" });
+    expect(saves).toBe(1);
+    app.close();
+  });
+
+  test("registerHotkey matches the layout's own key, then the US key", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const ran: string[] = [];
+    const cyrillicL = { type: "shortcut", shortcut: "Ctrl+Д", fallback: "Ctrl+L" } as const;
+    const unregisterOwn = app.registerHotkey("Ctrl+Д", () => { ran.push("own"); });
+    app.registerHotkey("Ctrl+L", () => { ran.push("us"); });
+    bridge.emit(cyrillicL);
+    unregisterOwn();
+    bridge.emit(cyrillicL);
+    expect(ran).toEqual(["own", "us"]);
+    app.close();
+  });
+
   test("the tray shows the app icon unless it names its own", async () => {
     const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
     const bridge = new FakeBridge();

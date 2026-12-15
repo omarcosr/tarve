@@ -10,7 +10,7 @@ import type { Signal } from "./signal";
 import { NodeSetsCommand } from "./app/node-sets";
 import { collectInBackground, noteFlushedValues, noteUpdate } from "./app/gc-pacer";
 import { resolveStyleString } from "./theme";
-import { normalizeHotkey, type HotkeyHandler } from "./hotkeys";
+import { normalizeHotkey, type HotkeyHandler, type HotkeyOptions } from "./hotkeys";
 import { jsx, type VNode } from "./jsx-runtime";
 import { createElementDispatcher } from "./app/element-events";
 import { textBindingBatch } from "./reconciler/bindings";
@@ -280,7 +280,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let closedSettled = false;
   let terminalError: Error | undefined;
   const listeners = new Set<(event: NativeEvent) => void>();
-  const hotkeys = new Map<string, Set<HotkeyHandler>>();
+  /** Each shortcut's handlers, with whether they also run while a modal is open. */
+  const hotkeys = new Map<string, Map<HotkeyHandler, boolean>>();
   let resolveReady!: () => void;
   let rejectReady!: (error: Error) => void;
   let resolveClosed!: () => void;
@@ -1044,10 +1045,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     }
 
     if (!ended && event.type === "shortcut") {
-      const handlers = hotkeys.get(event.shortcut);
+      const handlers = hotkeys.get(event.shortcut) ?? (event.fallback === undefined ? undefined : hotkeys.get(event.fallback));
       if (handlers) {
         let succeeded = false;
-        for (const handler of [...handlers]) {
+        for (const [handler, whileModal] of [...handlers]) {
+          if (event.modal && !whileModal) continue;
           try {
             noteHandlerResult(handler() as unknown);
             succeeded = true;
@@ -1431,10 +1433,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       };
       return controller;
     },
-    registerHotkey(shortcut: string, handler: HotkeyHandler): () => void {
+    registerHotkey(shortcut: string, handler: HotkeyHandler, hotkeyOptions?: HotkeyOptions): () => void {
       const canonical = normalizeHotkey(shortcut);
-      const handlers = hotkeys.get(canonical) ?? new Set<HotkeyHandler>();
-      handlers.add(handler);
+      const handlers = hotkeys.get(canonical) ?? new Map<HotkeyHandler, boolean>();
+      handlers.set(handler, hotkeyOptions?.whileModal === true);
       hotkeys.set(canonical, handlers);
       return () => {
         handlers.delete(handler);

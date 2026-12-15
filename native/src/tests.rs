@@ -34,6 +34,7 @@ mod popups;
 mod retained_scene;
 mod rich_async;
 mod seam_bench;
+mod shortcuts;
 mod slider;
 mod style_inheritance;
 mod surface_boxes;

@@ -119,7 +119,7 @@ type App struct {
 	reqMu   sync.Mutex
 	pending map[string]chan map[string]any
 
-	hotkeys      map[string][]func()
+	hotkeys      map[string][]*hotkey
 	tray         *TrayOptions
 	trayHandlers map[string]func()
 	trayIconSent string
@@ -196,7 +196,7 @@ func (b *lazyBridge[T]) start(doc, windowIcon []byte) error {
 func newApp(view func() Child, options Options, bridge nativeBridge) *App {
 	return &App{bridge: bridge, view: view, options: options, scope: newRenderScope(), loadedMedia: map[string]*MediaRequest{}, edited: map[string]bool{},
 		posted: make(chan func(), 1024), wake: make(chan struct{}, 1), events: make(chan map[string]any, 1024),
-		pending: map[string]chan map[string]any{}, hotkeys: map[string][]func(){}, trayHandlers: map[string]func(){},
+		pending: map[string]chan map[string]any{}, hotkeys: map[string][]*hotkey{}, trayHandlers: map[string]func(){},
 		ready: make(chan struct{}), closed: make(chan struct{})}
 }
 
@@ -769,9 +769,16 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		a.Update()
 	case "shortcut":
 		name, _ := ev["shortcut"].(string)
+		if fallback, ok := ev["fallback"].(string); ok && len(a.hotkeys[name]) == 0 {
+			name = fallback
+		}
+		modal := ev["modal"] == true
 		succeeded := false
-		for _, h := range append([]func(){}, a.hotkeys[name]...) {
-			if a.invoke("hotkey", name, h) {
+		for _, h := range append([]*hotkey{}, a.hotkeys[name]...) {
+			if modal && !h.whileModal {
+				continue
+			}
+			if a.invoke("hotkey", name, h.run) {
 				succeeded = true
 			}
 		}
@@ -1047,14 +1054,30 @@ func NormalizeHotkey(shortcut string) string {
 	return strings.Join(append(out, key), "+")
 }
 
-// RegisterHotkey runs handler on the shortcut; the returned func removes it.
-func (a *App) RegisterHotkey(shortcut string, handler func()) func() {
+// HotkeyOptions is registerHotkey's options. WhileModal also runs the hotkey while a modal is open
+// (a CommandPalette's own toggle); other hotkeys wait for it to close.
+type HotkeyOptions struct {
+	WhileModal bool
+}
+
+type hotkey struct {
+	run        func()
+	whileModal bool
+}
+
+// RegisterHotkey runs handler on the shortcut, not while a modal is open unless options say
+// WhileModal; the returned func removes it. On a non-Latin layout a key also means the US key at its place.
+func (a *App) RegisterHotkey(shortcut string, handler func(), options ...HotkeyOptions) func() {
 	name := NormalizeHotkey(shortcut)
-	a.hotkeys[name] = append(a.hotkeys[name], handler)
+	entry := &hotkey{run: handler}
+	for _, o := range options {
+		entry.whileModal = entry.whileModal || o.WhileModal
+	}
+	a.hotkeys[name] = append(a.hotkeys[name], entry)
 	return func() {
 		list := a.hotkeys[name]
 		for i, h := range list {
-			if fmt.Sprintf("%p", h) == fmt.Sprintf("%p", handler) {
+			if h == entry {
 				a.hotkeys[name] = append(list[:i:i], list[i+1:]...)
 				break
 			}

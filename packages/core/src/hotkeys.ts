@@ -52,3 +52,8 @@ export function normalizeHotkey(shortcut: string): string {
 }
 
 export type HotkeyHandler = () => void;
+
+export interface HotkeyOptions {
+  /** Also run while a modal is open (a CommandPalette's own toggle); other hotkeys wait for it to close. */
+  whileModal?: boolean;
+}

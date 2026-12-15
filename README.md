@@ -742,6 +742,17 @@ const target = await app.saveFileDialog({
 unregisterSave();
 ```
 
+Hotkeys fire only while a window of the app has focus, never system-wide, and not for a key the focused text field takes.
+
+- **Keyboard layouts:** a hotkey matches the key the active layout types first, then the US key at the same place, as GTK and Qt do. On a Russian layout `Ctrl+С` runs a `"Ctrl+С"` hotkey if one is registered, else `"Ctrl+C"`; `Ctrl+Б` runs `"Ctrl+,"`. On a non-Latin layout, a letter key that types punctuation means its US key: Hebrew's `/` on Q runs `"Ctrl+Q"`. Latin layouts keep their own keys: AZERTY's `,` on M is `"Ctrl+,"`. A character typed through AltGr is its own key, so German AltGr+M (`µ`) never runs an `"M"` hotkey. Linux does not report the active layout, so there the US key is used only for letters of a non-Latin script, not for punctuation.
+- **Modals:** while a `Modal`, `AlertDialog`, modal `Sheet` or `CommandPalette` is open, hotkeys wait for it to close. The modal's fields keep their editing keys, and Escape still closes it. Pass `{ whileModal: true }` for a hotkey that must also run then, such as the one that toggles a palette:
+
+```tsx
+app.registerHotkey("Ctrl+K", () => { paletteOpen = !paletteOpen; }, { whileModal: true });
+```
+
+In Go: `app.RegisterHotkey("Ctrl+K", toggle, tarve.HotkeyOptions{WhileModal: true})`.
+
 Other `AppHandle` APIs include `update`, `close`, `focus`, `scrollToItem`, event listeners, debug inspection, and deterministic screen capture.
 
 ### Notifications

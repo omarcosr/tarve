@@ -233,7 +233,10 @@ let tab = "general", dark = false, size = "m", open = false;
 - Values: `onChange`/`onSubmit` (Input, TextArea), `onCheckedChange`, `onValueChange`, `onOpenChange`.
 - Keyboard: `onKeyDown(key)` and `onEscape` on fields and on boxes with `focusable`; `onFocus`/`onBlur`;
   `app.focus(id)`, `app.blur()`; app shortcuts with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister; they fire
-  only while a window of the app has focus, never system-wide).
+  only while a window of the app has focus, never system-wide). A hotkey matches the layout's own key first, then the
+  US key at the same place (Russian `Ctrl+С` runs `"Ctrl+С"`, else `"Ctrl+C"`; Hebrew's `/` on Q runs `"Ctrl+Q"`);
+  Latin layouts and AltGr characters keep their own keys. While a modal is open, hotkeys wait for it to close unless
+  registered with `{ whileModal: true }` (a palette's own toggle: `registerHotkey("Ctrl+K", toggle, { whileModal: true })`).
 - Layout: `onSize({ width, height })`, `Scroll` `onScroll(offset, max)`; `app.layout(ids)` reads boxes.
 - Desktop (`AppHandle`): `openFileDialog({ title, filters })`, `openFilesDialog`, `openFolderDialog`,
   `saveFileDialog({ fileName })`, `notify({ title, body, onClick })`, `clipboard`, `tray`, `close()`.

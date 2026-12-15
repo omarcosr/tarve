@@ -3,7 +3,7 @@ import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
 import { type CanvasController } from "../canvas";
 import { type NativeBridge } from "../bridge";
-import { type HotkeyHandler } from "../hotkeys";
+import { type HotkeyHandler, type HotkeyOptions } from "../hotkeys";
 import { type VNode } from "../jsx-runtime";
 import { type WebSignInOptions } from "./requests";
 import { type TrayHandle, type TrayOptions } from "./tray";
@@ -265,8 +265,11 @@ export interface AppHandle {
    * an update sent just before. A missing axis keeps its offset.
    */
   scrollTo(id: string, position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void;
-  /** Runs `handler` on `shortcut` while a window of this app has focus (not a system-wide hotkey); returns the unregister. */
-  registerHotkey(shortcut: string, handler: HotkeyHandler): () => void;
+  /**
+   * Runs `handler` on `shortcut` while a window of this app has focus (not a system-wide hotkey); returns the unregister.
+   * Not while a modal is open, unless `whileModal`. On a non-Latin layout a key also means the US key at its place.
+   */
+  registerHotkey(shortcut: string, handler: HotkeyHandler, options?: HotkeyOptions): () => void;
   show(): void;
   hide(): void;
   minimize(): void;

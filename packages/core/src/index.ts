@@ -33,7 +33,7 @@ export type { TreeNode, TreeViewProps, DataGridKey, DataGridSortDirection, DataG
 export { normalizeHotkey } from "./hotkeys";
 export { createTextSearchController, findRanges } from "./text-search";
 export type { FindRangesOptions, TextSearchOptions, TextSearchController, TextSearchSnapshot } from "./text-search";
-export type { HotkeyHandler } from "./hotkeys";
+export type { HotkeyHandler, HotkeyOptions } from "./hotkeys";
 export { createApp, render } from "./app";
 export { registerUrlScheme, requestSingleInstance, unregisterUrlScheme } from "./instance";
 export { registerProtocol, unregisterProtocol, registerFileType, unregisterFileType, parseOpenArgs, protocolRegistryCommands, fileTypeRegistryCommands, fileTypeProgId } from "./associations";

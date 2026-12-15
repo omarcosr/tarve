@@ -145,6 +145,7 @@ mod graphics_startup;
 #[cfg(test)]
 mod input_hold_tests;
 mod input_latency;
+mod keyboard_layout;
 mod long_press;
 mod notifications;
 mod os_window;
@@ -242,6 +243,163 @@ pub(crate) fn word_modifier(modifiers: ModifiersState) -> bool {
     }
 }
 
+/// What a key press means to shortcuts: `key` is matched first, then `fallback`, the US key at
+/// the same place.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShortcutKey {
+    pub(crate) key: Key,
+    pub(crate) fallback: Option<Key>,
+}
+
+impl ShortcutKey {
+    /// The key Tarve's own commands read (copy, paste, select all, undo): the US one if any.
+    pub(crate) fn command(&self) -> &Key {
+        self.fallback.as_ref().unwrap_or(&self.key)
+    }
+}
+
+/// As in browsers and native toolkits, a non-Latin layout keeps the US shortcuts at their US
+/// places: a key typing a letter or mark of its script (Ctrl+С) is matched as itself, then as the
+/// US key (Ctrl+C); one typing punctuation or a digit (Hebrew's `/` on Q) means the US key. Latin
+/// layouts (AZERTY, QWERTZ, Dvorak) keep their own keys, and so does a character typed while
+/// AltGr is held (`altgr`), whatever Shift's level types on the key. The key's script is that of
+/// its unmodified character (`unmodified`). `latin_layout` tells whether the active layout types
+/// Latin letters (None where the platform does not say); only punctuation and digits ask it.
+pub(crate) fn shortcut_key(
+    logical: &Key,
+    unmodified: &Key,
+    physical: PhysicalKey,
+    shift: bool,
+    altgr: bool,
+    latin_layout: impl FnOnce() -> Option<bool>,
+) -> ShortcutKey {
+    let own = ShortcutKey {
+        key: logical.clone(),
+        fallback: None,
+    };
+    if altgr || !matches!(logical, Key::Character(_) | Key::Dead(_)) {
+        return own;
+    }
+    let single = |text: &str| {
+        let mut chars = text.chars();
+        chars.next().filter(|_| chars.next().is_none())
+    };
+    let (Key::Character(base), PhysicalKey::Code(code)) = (unmodified, physical) else {
+        return own;
+    };
+    let Some(base) = single(base) else {
+        return own;
+    };
+    let Some(&(_, plain, shifted)) = US_KEYS.iter().find(|(us, ..)| *us == code) else {
+        return own;
+    };
+    let us = Key::Character(if shift { shifted } else { plain }.to_string().into());
+    let script = base.script();
+    if script == Script::Latin {
+        own
+    } else if script.is_real() {
+        ShortcutKey {
+            key: logical.clone(),
+            fallback: Some(us),
+        }
+    } else if latin_layout() == Some(false) {
+        ShortcutKey {
+            key: us,
+            fallback: None,
+        }
+    } else {
+        own
+    }
+}
+
+/// What the US layout types on a key, without Shift and with it.
+const US_KEYS: [(KeyCode, char, char); 47] = [
+    (KeyCode::KeyA, 'a', 'A'),
+    (KeyCode::KeyB, 'b', 'B'),
+    (KeyCode::KeyC, 'c', 'C'),
+    (KeyCode::KeyD, 'd', 'D'),
+    (KeyCode::KeyE, 'e', 'E'),
+    (KeyCode::KeyF, 'f', 'F'),
+    (KeyCode::KeyG, 'g', 'G'),
+    (KeyCode::KeyH, 'h', 'H'),
+    (KeyCode::KeyI, 'i', 'I'),
+    (KeyCode::KeyJ, 'j', 'J'),
+    (KeyCode::KeyK, 'k', 'K'),
+    (KeyCode::KeyL, 'l', 'L'),
+    (KeyCode::KeyM, 'm', 'M'),
+    (KeyCode::KeyN, 'n', 'N'),
+    (KeyCode::KeyO, 'o', 'O'),
+    (KeyCode::KeyP, 'p', 'P'),
+    (KeyCode::KeyQ, 'q', 'Q'),
+    (KeyCode::KeyR, 'r', 'R'),
+    (KeyCode::KeyS, 's', 'S'),
+    (KeyCode::KeyT, 't', 'T'),
+    (KeyCode::KeyU, 'u', 'U'),
+    (KeyCode::KeyV, 'v', 'V'),
+    (KeyCode::KeyW, 'w', 'W'),
+    (KeyCode::KeyX, 'x', 'X'),
+    (KeyCode::KeyY, 'y', 'Y'),
+    (KeyCode::KeyZ, 'z', 'Z'),
+    (KeyCode::Digit1, '1', '!'),
+    (KeyCode::Digit2, '2', '@'),
+    (KeyCode::Digit3, '3', '#'),
+    (KeyCode::Digit4, '4', '$'),
+    (KeyCode::Digit5, '5', '%'),
+    (KeyCode::Digit6, '6', '^'),
+    (KeyCode::Digit7, '7', '&'),
+    (KeyCode::Digit8, '8', '*'),
+    (KeyCode::Digit9, '9', '('),
+    (KeyCode::Digit0, '0', ')'),
+    (KeyCode::Minus, '-', '_'),
+    (KeyCode::Equal, '=', '+'),
+    (KeyCode::BracketLeft, '[', '{'),
+    (KeyCode::BracketRight, ']', '}'),
+    (KeyCode::Backslash, '\\', '|'),
+    (KeyCode::Semicolon, ';', ':'),
+    (KeyCode::Quote, '\'', '"'),
+    (KeyCode::Backquote, '`', '~'),
+    (KeyCode::Comma, ',', '<'),
+    (KeyCode::Period, '.', '>'),
+    (KeyCode::Slash, '/', '?'),
+];
+
+/// The `shortcut` event a key press sends for app hotkeys and menu accelerators: the key's name,
+/// its US `fallback`, and `modal` while a modal is open (only hotkeys registered `whileModal` run
+/// then; the modal's fields keep their editing keys and Escape still closes it). None for a
+/// repeat and for a key the focused text field takes.
+pub(crate) fn app_shortcut(
+    tree: &Tree,
+    key: &ShortcutKey,
+    modifiers: ModifiersState,
+    repeat: bool,
+) -> Option<serde_json::Value> {
+    let editing = ime_allowed_for_node(
+        tree.focused
+            .as_ref()
+            .and_then(|id| tree.entries.get(id))
+            .map(|entry| &*entry.node),
+    );
+    let command = key.command();
+    if repeat
+        || (editing
+            && (text_field_consumes(command, modifiers) || editing_shortcut(command, modifiers)))
+    {
+        return None;
+    }
+    let mut names = std::iter::once(&key.key)
+        .chain(&key.fallback)
+        .filter_map(|key| shortcut_name(key, modifiers));
+    let shortcut = names.next()?;
+    let mut event = json!({"type":"shortcut", "shortcut":shortcut});
+    if let Some(fallback) = names.next().filter(|fallback| *fallback != shortcut) {
+        event["fallback"] = fallback.into();
+    }
+    if tree.active_modal().is_some() {
+        event["modal"] = true.into();
+    }
+    Some(event)
+}
+
 pub(crate) fn shortcut_name(key: &Key, modifiers: ModifiersState) -> Option<String> {
     let key = shortcut_key_name(key)?;
     let mut parts = Vec::with_capacity(5);
@@ -265,12 +423,13 @@ use std::{
     sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant},
 };
+use swash::text::{Codepoint as _, Script};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
     event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    keyboard::{Key, ModifiersState, NamedKey},
+    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId},
 };
 
@@ -1331,6 +1490,7 @@ impl App {
             graphics_stable_since: None,
             ime_target: None,
             ime_enabled: false,
+            altgr: false,
             focus_handoff: None,
             last_titlebar_click: None,
             close_request_pending: false,
@@ -1555,6 +1715,8 @@ struct App {
     graphics_stable_since: Option<Instant>,
     ime_target: Option<String>,
     ime_enabled: bool,
+    /// AltGr is held: what a key types then is its own, not a shortcut's US key.
+    altgr: bool,
     /// Set by the host just before `Focused(false)`: the app's window that took the focus.
     focus_handoff: Option<activation::FocusHandoff>,
     last_titlebar_click: Option<(Instant, (f64, f64))>,
@@ -4794,6 +4956,13 @@ impl ApplicationHandler<Command> for App {
         // DOM-style input events go first; the match below may replace `events`.
         let mut dom_events: Vec<Event> = vec![];
         let mut accessibility_changed = false;
+        if let WindowEvent::KeyboardInput {
+            event: key_event, ..
+        } = &event
+            && key_event.logical_key == Key::Named(NamedKey::AltGraph)
+        {
+            self.altgr = key_event.state == ElementState::Pressed;
+        }
         // Apps that listen to every key (a DOM `keydown`) get both phases first,
         // whatever is focused; Tarve's own key handling still follows.
         if self.document.keyboard_events
@@ -5093,23 +5262,28 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                events = self.clipboard_shortcut(&event.logical_key);
-                let editing = ime_allowed_for_node(
-                    self.tree
-                        .focused
-                        .as_ref()
-                        .and_then(|id| self.tree.entries.get(id))
-                        .map(|entry| &*entry.node),
+                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                let unmodified = {
+                    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+                    event.key_without_modifiers()
+                };
+                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+                let unmodified = event.logical_key.clone();
+                let shortcut = shortcut_key(
+                    &event.logical_key,
+                    &unmodified,
+                    event.physical_key,
+                    self.modifiers.shift_key(),
+                    self.altgr,
+                    keyboard_layout::latin,
                 );
-                let typing = editing && text_field_consumes(&event.logical_key, self.modifiers);
-                if !event.repeat
-                    && !typing
-                    && !(editing && editing_shortcut(&event.logical_key, self.modifiers))
-                    && let Some(shortcut) = shortcut_name(&event.logical_key, self.modifiers)
+                events = self.clipboard_shortcut(shortcut.command());
+                if let Some(shortcut) =
+                    app_shortcut(&self.tree, &shortcut, self.modifiers, event.repeat)
                 {
-                    events.push(json_event!({"type":"shortcut", "shortcut":shortcut}));
+                    events.push(Event::Json(shortcut));
                 }
-                let key = match &event.logical_key {
+                let key = match shortcut.command() {
                     Key::Named(NamedKey::Tab) => Some(if self.modifiers.shift_key() {
                         "ShiftTab"
                     } else {
@@ -5240,6 +5414,7 @@ impl ApplicationHandler<Command> for App {
                 self.sync_overlay_area();
             }
             WindowEvent::Focused(false) => {
+                self.altgr = false;
                 events.push(activation::blur_event(self.focus_handoff.take()).into());
                 events.extend(
                     self.tree

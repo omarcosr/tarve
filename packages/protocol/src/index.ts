@@ -800,7 +800,8 @@ type NativeEventBody =
   | { type: "focus"; id: string }
   /** An `image` node's source failed to load or decode. */
   | { type: "imageError"; id: string; src: string; message: string }
-  | { type: "shortcut"; shortcut: string }
+  /** `fallback`: the US key's name, matched when `shortcut` (the layout's own) has no hotkey. `modal`: a modal is open. */
+  | { type: "shortcut"; shortcut: string; fallback?: string; modal?: boolean }
   /** `fatal: false`: the app stays usable (window finish such as corners); `ready` does not fail. `fatal: true`: it ended the window (`closed` follows). */
   | { type: "error"; message: string; fatal?: boolean }
   | { type: "inspect"; requestId: string; snapshot: Snapshot }
