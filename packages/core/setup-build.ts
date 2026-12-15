@@ -1,6 +1,6 @@
 // `tarve package --format setup`: a Windows installer, itself a Tarve app. The wizard
 // (setup/app.tsx) is built with `tarve build` for the same runtime as the app, with the app's
-// executable (gzipped), icon and setup manifest embedded; the result is
+// executable (gzipped, a Go app's native runtime after it), icon and setup manifest embedded; the result is
 // `<App>-Setup-<version>-win32-x64.exe`. No Inno Setup, NSIS or WiX: it builds from any OS the
 // package builds from. The installed app is removed by a copy of the same executable
 // (`Uninstall.exe --uninstall`), registered under Apps & features.
@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { resolveAppAssociations } from "./associations-config";
 import { appIconImages, resolveAppMetadata, type AppMetadata } from "./package-metadata";
-import { executableInfo, type PackageArtifact, type PackageOptions } from "./package-installer";
+import { executableInfo, goNativeRuntime, type PackageArtifact, type PackageOptions } from "./package-installer";
 import { installFolderName, parseInstallerConfig, type SetupManifest } from "./setup/manifest";
 import type { BuildOptions } from "./build";
 import { addOverlay } from "./src/exe-overlay";
@@ -45,8 +45,8 @@ function nearestPackage(path: string): { manifest: Record<string, unknown>; root
   }
 }
 
-/** The setup manifest of an app: its metadata plus the `tarve.installer` field of its package.json. */
-export function setupManifest(executable: string, metadata: AppMetadata, options: Pick<SetupPackageOptions, "entrypoint" | "protocols" | "fileTypes" | "accent">): SetupManifest {
+/** The setup manifest of an app: its metadata plus the `tarve.installer` field of its package.json; `files` go beside the executable. */
+export function setupManifest(executable: string, metadata: AppMetadata, options: Pick<SetupPackageOptions, "entrypoint" | "protocols" | "fileTypes" | "accent">, files: readonly { name: string; path: string }[] = []): SetupManifest {
   if (!metadata.version) throw new Error("tarve package --format setup needs --version (or \"version\" in package.json with a \"tarve\" field).");
   const found = nearestPackage(options.entrypoint ?? executable);
   const tarve = found?.manifest.tarve as Record<string, unknown> | undefined;
@@ -57,6 +57,7 @@ export function setupManifest(executable: string, metadata: AppMetadata, options
   });
   const appId = metadata.appId ?? (metadata.name.replace(/[^A-Za-z0-9.]+/g, "").replace(/^[^A-Za-z]+/, "") || "TarveApp");
   const homepage = config.homepage ?? (typeof found?.manifest.homepage === "string" ? found.manifest.homepage : undefined);
+  const beside = files.map(file => ({ name: file.name, size: statSync(file.path).size }));
   return {
     name: metadata.name,
     version: metadata.version,
@@ -75,7 +76,8 @@ export function setupManifest(executable: string, metadata: AppMetadata, options
     fileTypes: [...associations.fileTypes],
     strings: config.strings,
     ...((options.accent ?? config.accent) ? { accent: options.accent ?? config.accent } : {}),
-    size: statSync(executable).size,
+    files: beside,
+    size: beside.reduce((total, file) => total + file.size, statSync(executable).size),
     icon: !!metadata.icon,
   };
 }
@@ -127,7 +129,10 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
     name: options.name, version: options.version, description: options.description, publisher: options.publisher,
     copyright: options.copyright, icon: options.icon, appId: options.appId,
   });
-  const manifest = setupManifest(executable, metadata, options);
+  const app = readFileSync(executable);
+  const runtime = goNativeRuntime(app, info, options.nativeLibrary);
+  const beside = runtime ? [runtime] : [];
+  const manifest = setupManifest(executable, metadata, options, beside);
   const outDir = resolve(options.outDir ?? dirname(executable));
   mkdirSync(outDir, { recursive: true });
   const outfile = join(outDir, setupFileName(metadata, info.arch));
@@ -160,7 +165,7 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
     const built = await build(buildOptions);
     // The app rides as an overlay after the wizard's own runtime image; the installed
     // Uninstall.exe is the wizard alone (writeWithoutOverlay), not a second copy of the app.
-    writeFileSync(built, addOverlay(new Uint8Array(readFileSync(built)), gzipSync(readFileSync(executable), { level: 9 })));
+    writeFileSync(built, addOverlay(new Uint8Array(readFileSync(built)), gzipSync(Buffer.concat([app, ...beside.map(file => readFileSync(file.path))]), { level: 9 })));
     return {
       format: "setup",
       path: built,

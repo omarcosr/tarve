@@ -265,10 +265,15 @@ export interface InstallResult {
   executable: string;
 }
 
+/** The app's files in its install folder: the executable, the files beside it and the `.old` copy of each a running app kept. */
+export function appFileNames(manifest: Pick<SetupManifest, "executable" | "files">): string[] {
+  return [manifest.executable, ...manifest.files.map(file => file.name)].flatMap(name => [name, `${name}.old`]);
+}
+
 /**
- * Installs the app: the payload (the gzipped executable) goes to the chosen folder with the
- * uninstaller beside it, then shortcuts, the Apps & features entry, startup, deep links and file
- * types, the hooks and the chosen options' commands.
+ * Installs the app: the payload (the gzipped executable, then the files beside it) goes to the
+ * chosen folder with the uninstaller beside it, then shortcuts, the Apps & features entry,
+ * startup, deep links and file types, the hooks and the chosen options' commands.
  */
 export async function install(manifest: SetupManifest, payload: string, choices: SetupChoices, system: SetupSystem, progress: SetupProgress = () => {}): Promise<InstallResult> {
   const problem = directoryProblem(choices.directory) ?? (directoryWritable(choices.directory) ? undefined : "directoryNotWritable");
@@ -279,12 +284,16 @@ export async function install(manifest: SetupManifest, payload: string, choices:
   const staging = mkdtempSync(join(tmpdir(), "tarve-setup-"));
   try {
     const fresh = join(staging, manifest.executable);
-    writeFileSync(fresh, gunzipSync(readFileSync(payload)));
+    const data = gunzipSync(readFileSync(payload));
+    let offset = data.length - manifest.files.reduce((total, file) => total + file.size, 0);
+    writeFileSync(fresh, data.subarray(0, offset));
+    for (const file of manifest.files) writeFileSync(join(staging, file.name), data.subarray(offset, offset += file.size));
     progress("stepStop", 0.15);
     await runHooks(system, fresh, manifest.hooks.beforeInstall, "stopFailed");
     progress("stepCopy", 0.3);
     mkdirSync(directory, { recursive: true });
     for (const name of manifest.previous.files) rmSync(join(directory, name), { force: true });
+    for (const file of manifest.files) replaceFile(join(directory, file.name), join(staging, file.name));
     replaceFile(paths.executable, fresh);
     if (resolve(system.self) !== resolve(paths.uninstaller)) {
       // The uninstaller is this installer without the app it carries (its overlay).
@@ -321,7 +330,7 @@ export async function install(manifest: SetupManifest, payload: string, choices:
     regAdd(system, paths.uninstallKey, "QuietUninstallString", `${uninstall} --silent`);
     regAdd(system, paths.uninstallKey, "NoModify", "1", "REG_DWORD");
     regAdd(system, paths.uninstallKey, "NoRepair", "1", "REG_DWORD");
-    regAdd(system, paths.uninstallKey, "EstimatedSize", String(installSizeKb(directory, paths.executable)), "REG_DWORD");
+    regAdd(system, paths.uninstallKey, "EstimatedSize", String(installSizeKb(directory, paths.executable, manifest.files.map(file => file.name))), "REG_DWORD");
     if (manifest.publisher) regAdd(system, paths.uninstallKey, "Publisher", manifest.publisher);
     if (manifest.homepage) regAdd(system, paths.uninstallKey, "URLInfoAbout", manifest.homepage);
     const command = [paths.executable];
@@ -377,7 +386,7 @@ export async function uninstall(manifest: SetupManifest, directory: string, syst
   rmSync(paths.startMenuShortcut, { force: true });
   if (paths.desktopShortcut) rmSync(paths.desktopShortcut, { force: true });
   progress("stepCleanup", 0.8);
-  for (const name of [manifest.executable, `${manifest.executable}.old`, UNINSTALLER_NAME, SETUP_STATE_NAME, ...manifest.previous.files]) {
+  for (const name of [...appFileNames(manifest), UNINSTALLER_NAME, SETUP_STATE_NAME, ...manifest.previous.files]) {
     rmSync(join(paths.directory, name), { force: true });
   }
   if (existsSync(paths.directory) && readdirSync(paths.directory).length === 0) rmSync(paths.directory, { recursive: true, force: true });

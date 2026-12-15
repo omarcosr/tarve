@@ -33,6 +33,14 @@ function pe(): Uint8Array {
   return bytes;
 }
 
+/** `bytes` as a Go build of a Tarve app: Go's build info and the go/tarve package's symbols in it. */
+function goBuild(bytes: Uint8Array): Uint8Array {
+  const out = bytes.slice();
+  out.set(Buffer.from("\xff Go buildinf:", "latin1"), 0x400);
+  out.set(Buffer.from("github.com/omarcosr/tarve/go/tarve.CreateApp"), 0x500);
+  return out;
+}
+
 function project(name: string): string {
   const directory = join(root, name);
   mkdirSync(join(directory, "dist"), { recursive: true });
@@ -146,6 +154,31 @@ describe("tarve package", () => {
     expect(manifest).toContain('<rescap:Capability Name="runFullTrust" />');
     for (const logo of ["StoreLogo", "Square44x44Logo", "Square150x150Logo"]) expect(existsSync(join(artifact!.path, "Assets", `${logo}.png`))).toBe(true);
     expect(readFileSync(join(artifact!.path, "AcmeNotes.exe")).equals(Buffer.from(pe()))).toBe(true);
+  });
+
+  test("ships a Go app's native runtime beside its executable, under the name it loads", () => {
+    const go = project("go-app");
+    const goLinux = join(go, "dist", "AcmeNotes");
+    writeFileSync(goLinux, goBuild(elf()));
+    const goWindows = join(go, "dist", "AcmeNotes.exe");
+    writeFileSync(goWindows, goBuild(pe()));
+    const so = join(go, "built-runtime.so");
+    writeFileSync(so, "linux runtime");
+    const dll = join(go, "built-runtime.dll");
+    writeFileSync(dll, "windows runtime");
+
+    const [deb, tar] = packageApp({ executable: goLinux, format: ["deb", "tar"], nativeLibrary: so, outDir: join(go, "linux"), mtime: MTIME });
+    const data = readTar(new Uint8Array(gunzipSync(readAr(new Uint8Array(readFileSync(deb!.path)))[2]!.data)));
+    expect(decoder.decode(data.find(entry => entry.path === "./opt/acme-notes/libtarve_native.so")!.data)).toBe("linux runtime");
+    const archive = readTar(new Uint8Array(gunzipSync(readFileSync(tar!.path))));
+    expect(decoder.decode(archive.find(entry => entry.path === "acme-notes-1.2.3/libtarve_native.so")!.data)).toBe("linux runtime");
+    expect(decoder.decode(archive.find(entry => entry.path.endsWith("install.sh"))!.data)).toContain(`cp "$here/"'libtarve_native.so' "$app/"'libtarve_native.so'`);
+
+    const [zip, msix] = packageApp({ executable: goWindows, format: ["zip", "msix"], makeappx: false, nativeLibrary: dll, outDir: join(go, "windows"), mtime: MTIME });
+    const entries = readZip(new Uint8Array(readFileSync(zip!.path)));
+    expect(entries.map(entry => entry.path)).toEqual(["Acme-Notes-1.2.3/", "Acme-Notes-1.2.3/AcmeNotes.exe", "Acme-Notes-1.2.3/tarve_native.dll"]);
+    expect(decoder.decode(entries[2]!.data)).toBe("windows runtime");
+    expect(readFileSync(join(msix!.path, "tarve_native.dll"), "utf8")).toBe("windows runtime");
   });
 
   test("rejects a format for the wrong OS and invalid values", () => {

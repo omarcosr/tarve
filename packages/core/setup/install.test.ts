@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { readShellLink } from "../src/shell-link";
 import { syncInstallRecord } from "../src/install-record";
@@ -92,7 +92,7 @@ function manifest(overrides: Partial<SetupManifest> = {}, installer: unknown = u
     name: "Acme Notes", version: "1.2.3", appId: "Acme.Notes", publisher: "Acme", description: "Notes", homepage: "https://acme.test",
     executable: "AcmeNotes.exe", directory: "Acme Notes", shortcutName: "Acme Notes",
     languages: [...config.languages], options: config.options, hooks: config.hooks, previous: config.previous, protocols: ["acmenotes"], fileTypes: [{ ext: "acmenote", name: "Acme note" }],
-    strings: {}, size: 4096, icon: false, ...overrides,
+    strings: {}, files: [], size: 4096, icon: false, ...overrides,
   };
 }
 
@@ -201,6 +201,30 @@ describe.skipIf(!windows)("install and uninstall", () => {
     // Packs go; the app's own data beside them stays.
     expect(existsSync(join(system.env.LOCALAPPDATA!, "Acme.Notes", "packs"))).toBe(false);
     expect(existsSync(join(system.env.LOCALAPPDATA!, "Acme.Notes", "settings.json"))).toBe(true);
+  });
+
+  test("a Go app's native runtime goes beside the executable, there for its hooks too, counts in Apps & features, and leaves with it", async () => {
+    const system = fakeSystem("go");
+    const exe = Buffer.concat([Buffer.from("MZ-go-app"), Buffer.alloc(1 << 20)]);
+    const runtime = Buffer.alloc(8 << 20, "native runtime");
+    const m = manifest({ files: [{ name: "tarve_native.dll", size: runtime.length }] }, { hooks: { beforeInstall: ["--stop"] } });
+    const choices = { ...defaultChoices(m, system, "en"), launch: false };
+    const paths = setupPaths(m, choices.directory, system);
+    const runtimeBesideHook: boolean[] = [];
+    system.run = async executable => {
+      runtimeBesideHook.push(readFileSync(join(dirname(executable), "tarve_native.dll")).equals(runtime));
+      return 0;
+    };
+    const path = join(root, "go.gz");
+    writeFileSync(path, gzipSync(Buffer.concat([exe, runtime])));
+    await install(m, path, choices, system);
+    expect(runtimeBesideHook).toEqual([true]);
+    expect(readFileSync(paths.executable).equals(exe)).toBe(true);
+    expect(readFileSync(join(choices.directory, "tarve_native.dll")).equals(runtime)).toBe(true);
+    const installed = exe.length + runtime.length + statSync(paths.uninstaller).size;
+    expect(Number(system.registry.get(paths.uninstallKey)!.get("EstimatedSize"))).toBe(Math.ceil(installed / 1024));
+    await uninstall(m, choices.directory, { ...system, self: paths.uninstaller });
+    expect(existsSync(choices.directory)).toBe(false);
   });
 
   test("a self-updated app brings its Apps & features entry to the running version", async () => {

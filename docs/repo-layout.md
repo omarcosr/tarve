@@ -57,7 +57,7 @@ Os dois foram separados com `git subtree split` (histórico preservado: 49 e 5 c
 | --- | --- | --- | ---: |
 | `bench/frameworks/` | Benchmark entre frameworks (Electron, Tauri, Flutter, Dioxus, egui) | `@tarve/core` no app `tarve/` | ~81 (com `bench/render`) |
 | `bench/render/` | Microbenchmarks de render/memória | importa `packages/core/src/*` por caminho relativo | (acima) |
-| `go/` | Port em Go (`github.com/omarcosr/tarve/go`, purego) | carrega a biblioteca nativa (`TARVE_NATIVE` ou `native/bin/current.json`); `go/parity` e `go/bench` importam `packages/core/src` | ~57 |
+| `go/` | Port em Go (`github.com/omarcosr/tarve/go`, purego) | carrega a biblioteca nativa (`TARVE_NATIVE`, ao lado do executável ou `native/bin/current.json`); `go/parity` e `go/bench` importam `packages/core/src` | ~57 |
 
 ## Fronteiras aplicadas hoje
 
@@ -79,7 +79,7 @@ Os dois foram separados com `git subtree split` (histórico preservado: 49 e 5 c
 
 1. **Site sem caminhos relativos ao core** (para não exigir o clone aninhado): trocar a leitura de `packages/core/src` (extração de API, playground) e `native/` (WebAssembly) por `@tarve/core`/`@tarve/headless` publicados ou por artefatos da release (ex.: `api.json`, `.wasm`).
 2. **Bench e Go sem caminhos relativos.** `bench/render/*`, `go/parity/*` e `go/bench/ts-bench.tsx` importam `../../packages/core/src/...`; trocar por `@tarve/core` (APIs internas como `compileTree`/`nativeShadow` precisam de um export interno estável, ex.: `@tarve/core-internal`).
-3. **Biblioteca nativa para Go.** `go/tarve/locate.go` procura `native/bin/current.json` subindo diretórios; no repo separado, baixar o runtime da release (ou exigir `TARVE_NATIVE`) e documentar.
+3. **Biblioteca nativa para Go.** `go/tarve/locate.go` procura a biblioteca ao lado do executável (onde `tarve package` a põe) e `native/bin/current.json` subindo diretórios; no repo separado, baixar o runtime da release (ou exigir `TARVE_NATIVE`) e documentar.
 4. **Histórico:** separar com `git subtree split --prefix=<pasta>` (ou `git filter-repo`) numa worktree — nunca no checkout compartilhado.
 5. **Versões:** definir como site/Go/bench fixam a versão do core (tag ou faixa semver) e quem atualiza.
 

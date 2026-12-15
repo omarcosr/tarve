@@ -10,7 +10,7 @@ import { Button, Checkbox, Column, Image, Input, Progress, Row, Select, Text, Ti
 import type { AppHandle } from "../src/app/types";
 import type { ThemeDefinition } from "../src/theme";
 import type { Child, VNode } from "../src/jsx-runtime";
-import { applyArgs, defaultChoices, defaultSystem, directoryProblem, directoryWritable, effectiveSetupArgv, install, installedDirectory, launchInstalled, parseSetupArgs, relaunchUninstallerFromTemp, sweepUninstallerCopies, uninstall, SetupError, type InstallResult, type SetupSystem } from "./install";
+import { appFileNames, applyArgs, defaultChoices, defaultSystem, directoryProblem, directoryWritable, effectiveSetupArgv, install, installedDirectory, launchInstalled, parseSetupArgs, relaunchUninstallerFromTemp, sweepUninstallerCopies, uninstall, SetupError, type InstallResult, type SetupSystem } from "./install";
 import { localizedText, parseSetupManifest } from "./manifest";
 import { LANGUAGE_NAMES, formatSize, pickLanguage, setupText, type SetupStringKey } from "./strings";
 
@@ -56,7 +56,7 @@ function wizardTheme(accent: string | undefined, dark: boolean): ThemeDefinition
 }
 
 export interface RunSetupOptions {
-  /** The gzipped app executable; default the overlay of this executable (src/exe-overlay.ts). */
+  /** The gzipped app executable, then the manifest's `files`; default the overlay of this executable (src/exe-overlay.ts). */
   payload?: string;
   /** The app icon as a .png (an embedded file), when it has one. */
   icon?: string;
@@ -133,7 +133,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
     if (!state.directoryProblem) {
       try {
         const directory = state.choices.directory.trim();
-        if (existsSync(directory) && readdirSync(directory).some(name => ![manifest.executable, `${manifest.executable}.old`, "Uninstall.exe", "tarve-setup.json"].includes(name))) state.directoryNote = "directoryNotEmpty";
+        if (existsSync(directory) && readdirSync(directory).some(name => ![...appFileNames(manifest), "Uninstall.exe", "tarve-setup.json"].includes(name))) state.directoryNote = "directoryNotEmpty";
       } catch { /* unreadable: the install reports it */ }
     }
   };

@@ -72,6 +72,12 @@ export interface SetupPrevious {
   shortcuts: string[];
 }
 
+/** A file the installer puts beside the app's executable. */
+export interface SetupFile {
+  name: string;
+  size: number;
+}
+
 /** Everything the installer executable knows about the app it installs. */
 export interface SetupManifest {
   name: string;
@@ -97,7 +103,9 @@ export interface SetupManifest {
   strings: Record<string, Record<string, string>>;
   /** Theme colour of the wizard (`#RRGGBB`); default the Tarve theme's primary. */
   accent?: string;
-  /** Size of the installed executable in bytes (the uninstall entry's EstimatedSize). */
+  /** Files installed beside the executable, after it in the payload: a Go app's native runtime. */
+  files: SetupFile[];
+  /** Bytes the executable and `files` take installed (the wizard's space required). */
   size: number;
   /** Whether the app has an icon the wizard shows (embedded beside the payload). */
   icon: boolean;

@@ -2,12 +2,15 @@
 // portable archives without external tools: a Debian package (.deb), a Linux .tar.gz with a
 // desktop entry and a per-user install script, a Windows portable .zip, an MSIX layout
 // (packed into .msix when makeappx is available), a zipped macOS .app (`app-zip`) and, through
-// setup-build.ts, a Windows installer that is itself a Tarve app (`setup`).
+// setup-build.ts, a Windows installer that is itself a Tarve app (`setup`). A Go executable
+// (go/tarve) gets Tarve's native runtime beside it in each of them, since a Go build does not embed it.
 // A .dmg needs hdiutil on a Mac and is not written yet. Node.js and Bun alike: node: modules only.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { nativePath } from "#tarve/runtime";
+import { hostBuildTarget, targetConfig } from "./targets";
 import { appIconImages, resolveAppMetadata, type AppMetadata } from "./package-metadata";
 import { createAr, createTarGz, createZip, type ArchiveEntry } from "./archive-formats";
 import { decodePng, encodePng, resizeSquare } from "./src/png";
@@ -52,6 +55,8 @@ export interface PackageOptions {
   protocols?: readonly string[];
   /** File types the app opens, beside package.json `tarve.fileTypes`. */
   fileTypes?: readonly FileTypeAssociation[];
+  /** A Go executable's native runtime (default: the one `tarve build` embeds for the target: this host's for its own OS, the Tarve package's native/<platform>/ for another). */
+  nativeLibrary?: string;
 }
 
 export interface PackageArtifact {
@@ -111,6 +116,32 @@ export function executableInfo(path: string): ExecutableInfo {
   const mac = machOArch(header.subarray(0, length));
   if (mac) return { platform: "darwin", arch: mac };
   throw new Error(`${path} is not a Linux (ELF), Windows (PE) or macOS (Mach-O) executable. Build it first with tarve build.`);
+}
+
+const GO_BUILD_INFO = Buffer.from("\xff Go buildinf:", "latin1");
+const GO_HOST_PACKAGE = Buffer.from("github.com/omarcosr/tarve/go/tarve.");
+
+/** Whether `bytes` is a Go build of a Tarve app: Go's build info and the symbols of the go/tarve package. */
+export function isGoHostExecutable(bytes: Uint8Array): boolean {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return buffer.includes(GO_BUILD_INFO) && buffer.includes(GO_HOST_PACKAGE);
+}
+
+/**
+ * The native runtime a Go app loads from beside its executable (go/tarve/locate.go), as the file
+ * name the app looks for and the library to copy there; undefined for an executable that embeds
+ * its runtime (`tarve build`). Defaults to the library `tarve build` embeds for the target.
+ */
+export function goNativeRuntime(bytes: Uint8Array, info: ExecutableInfo, nativeLibrary?: string): { name: string; path: string } | undefined {
+  if (!isGoHostExecutable(bytes)) return undefined;
+  const target = hostBuildTarget(info.platform, info.arch);
+  if (!target) throw new Error(`Tarve has no native runtime for ${info.platform}-${info.arch}.`);
+  const config = targetConfig(target);
+  const path = resolve(nativeLibrary ?? (target === hostBuildTarget()
+    ? nativePath()
+    : join(import.meta.dirname, "../../native", config.nativeDirectory, config.nativeName)));
+  if (!existsSync(path)) throw new Error(`Tarve native library missing for ${target}: ${path}. Use a Tarve package containing that target runtime or pass nativeLibrary.`);
+  return { name: config.nativeName, path };
 }
 
 /** Debian package name: lowercase letters, digits, `+ - .`, starting with a letter or digit. */
@@ -183,6 +214,8 @@ interface Context {
   icon?: { png: Uint8Array; size: number };
   /** Deep links and file types the app opens. */
   associations: AppAssociations;
+  /** Files that go beside the executable: a Go app's native runtime. */
+  beside: { name: string; data: Uint8Array }[];
 }
 
 const encoder = new TextEncoder();
@@ -236,7 +269,7 @@ function directories(paths: readonly string[]): ArchiveEntry[] {
   return out;
 }
 
-/** Debian package: /opt/<pkg>/<exe>, /usr/bin/<pkg> symlink, desktop entry and hicolor icon. */
+/** Debian package: /opt/<pkg>/<exe> (a Go app's runtime beside it), /usr/bin/<pkg> symlink, desktop entry and hicolor icon. */
 function packageDeb(context: Context): PackageArtifact {
   if (context.info.platform !== "linux") throw new Error("--format deb needs a Linux executable (tarve build --target linux-x64).");
   const { exe, pkg, wmClass, iconId } = linuxIds(context);
@@ -244,6 +277,7 @@ function packageDeb(context: Context): PackageArtifact {
   const arch = context.info.arch === "arm64" ? "arm64" : "amd64";
   const files: ArchiveEntry[] = [
     { path: `./opt/${pkg}/${exe}`, data: context.bytes, mode: 0o755 },
+    ...context.beside.map(file => ({ path: `./opt/${pkg}/${file.name}`, data: file.data })),
     { path: `./usr/share/applications/${iconId}.desktop`, data: encoder.encode(desktopEntry({
       name: context.metadata.name, comment: context.metadata.description, exec: `/usr/bin/${pkg} %U`,
       icon: context.icon ? iconId : undefined, wmClass, categories: context.options.categories, mimeTypes: linuxMimeTypes(context),
@@ -295,7 +329,7 @@ function packageDeb(context: Context): PackageArtifact {
   return { format: "deb", path, note: `install: sudo apt install ./${basename(path)}` };
 }
 
-/** Linux .tar.gz: the executable, desktop entry, icon and install.sh (per-user, ~/.local). */
+/** Linux .tar.gz: the executable (a Go app's runtime beside it), desktop entry, icon and install.sh (per-user, ~/.local). */
 function packageTar(context: Context): PackageArtifact {
   if (context.info.platform === "darwin") throw new Error("--format tar is for Linux; package a macOS app with --format app-zip.");
   const { exe, pkg, wmClass, iconId } = linuxIds(context);
@@ -322,6 +356,7 @@ function packageTar(context: Context): PackageArtifact {
     `mkdir -p "$app" "$bin" "$data/applications"${iconPath ? ` "$data/${dirname(iconPath)}"` : ""}${[...new Set(associations.map(file => dirname(file.path)))].map(directory => ` "$data/${directory}"`).join("")}`,
     `cp "$here/"${q(exe)} "$app/"${q(exe)}`,
     `chmod 755 "$app/"${q(exe)}`,
+    ...context.beside.map(file => `cp "$here/"${q(file.name)} "$app/"${q(file.name)}`),
     `ln -sf "$app/"${q(exe)} "$bin/${pkg}"`,
     ...(iconPath ? [`cp "$here/${iconId}.png" "$data/${iconPath}"`] : []),
     ...associations.map(file => `cp "$here/share/${file.path}" "$data/${file.path}"`),
@@ -334,6 +369,7 @@ function packageTar(context: Context): PackageArtifact {
   const entries: ArchiveEntry[] = [
     { path: `${root}/`, type: "directory" },
     { path: `${root}/${exe}`, data: context.bytes, mode: 0o755 },
+    ...context.beside.map(file => ({ path: `${root}/${file.name}`, data: file.data })),
     ...(context.info.platform === "linux" ? [
       { path: `${root}/${iconId}.desktop`, data: encoder.encode(desktopEntry({
         name: context.metadata.name, comment: context.metadata.description, exec: `${pkg} %U`,
@@ -349,7 +385,7 @@ function packageTar(context: Context): PackageArtifact {
   return { format: "tar", path, note: context.info.platform === "linux" ? "install: tar xzf, then ./install.sh (per-user, ~/.local)" : undefined };
 }
 
-/** Portable .zip: one folder with the executable (and the icon). */
+/** Portable .zip: one folder with the executable (and a Go app's runtime beside it). */
 function packageZip(context: Context): PackageArtifact {
   if (context.info.platform === "darwin") throw new Error("--format zip is for Windows and Linux executables; package a macOS app with --format app-zip.");
   const exe = basename(context.executable);
@@ -359,6 +395,7 @@ function packageZip(context: Context): PackageArtifact {
   writeFileSync(path, createZip([
     { path: `${root}/`, type: "directory" },
     { path: `${root}/${exe}`, data: context.bytes, mode: 0o755 },
+    ...context.beside.map(file => ({ path: `${root}/${file.name}`, data: file.data })),
   ], context.options.mtime));
   return { format: "zip", path };
 }
@@ -427,7 +464,7 @@ export function findMakeAppx(explicit?: string | false): string | undefined {
   return undefined;
 }
 
-/** MSIX: the package folder (AppxManifest.xml, logos, executable), packed by makeappx when available. */
+/** MSIX: the package folder (AppxManifest.xml, logos, executable and a Go app's runtime), packed by makeappx when available. */
 function packageMsix(context: Context): PackageArtifact {
   if (context.info.platform !== "win32") throw new Error("--format msix needs a Windows executable (tarve build --target windows-x64).");
   const { metadata } = context;
@@ -442,6 +479,7 @@ function packageMsix(context: Context): PackageArtifact {
   rmSync(folder, { recursive: true, force: true });
   mkdirSync(join(folder, "Assets"), { recursive: true });
   writeFileSync(join(folder, exe), context.bytes);
+  for (const file of context.beside) writeFileSync(join(folder, file.name), file.data);
   writeFileSync(join(folder, "Assets", "StoreLogo.png"), logo(context, 50));
   writeFileSync(join(folder, "Assets", "Square44x44Logo.png"), logo(context, 44));
   writeFileSync(join(folder, "Assets", "Square150x150Logo.png"), logo(context, 150));
@@ -494,6 +532,9 @@ function pngSize(png: Uint8Array): number {
   return new DataView(png.buffer, png.byteOffset, png.byteLength).getUint32(16);
 }
 
+/** The formats that ship a Go app's native runtime beside its executable (setup: packageSetup). */
+const RUNTIME_FORMATS = new Set<PackageFormat>(["deb", "tar", "zip", "msix"]);
+
 /** Packages a built executable into each requested format; returns the written files. */
 export function packageApp(options: PackageOptions): PackageArtifact[] {
   const executable = resolve(options.executable);
@@ -511,10 +552,13 @@ export function packageApp(options: PackageOptions): PackageArtifact[] {
   const outDir = resolve(options.outDir ?? dirname(executable));
   mkdirSync(outDir, { recursive: true });
   const png = metadata.icon ? appIconImages(metadata.icon).png : undefined;
+  const bytes = new Uint8Array(readFileSync(bundle?.executable ?? executable));
+  const runtime = formats.some(format => RUNTIME_FORMATS.has(format)) ? goNativeRuntime(bytes, info, options.nativeLibrary) : undefined;
   const context: Context = {
-    executable, bytes: new Uint8Array(readFileSync(bundle?.executable ?? executable)), info, metadata, outDir, options,
+    executable, bytes, info, metadata, outDir, options,
     icon: png ? { png, size: pngSize(png) } : undefined,
     associations: resolveAppAssociations(options.entrypoint ?? executable, { protocols: options.protocols ? [...options.protocols] : undefined, fileTypes: options.fileTypes ? [...options.fileTypes] : undefined }),
+    beside: runtime ? [{ name: runtime.name, data: new Uint8Array(readFileSync(runtime.path)) }] : [],
   };
   const writers: Record<PackageFormat, (context: Context) => PackageArtifact> = {
     deb: packageDeb, tar: packageTar, zip: packageZip, msix: packageMsix, "app-zip": packageAppZip,

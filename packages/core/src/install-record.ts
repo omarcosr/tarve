@@ -48,10 +48,10 @@ const reg: RegistryCommand = args => {
   return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
 };
 
-/** The Apps & features size of an install folder in KB: the executable and the uninstaller. */
-export function installSizeKb(directory: string, executable: string): number {
+/** The Apps & features size of an install folder in KB: the executable, the `files` beside it and the uninstaller. */
+export function installSizeKb(directory: string, executable: string, files: readonly string[] = []): number {
   let bytes = 0;
-  for (const path of [executable, join(directory, UNINSTALLER_NAME)]) {
+  for (const path of [executable, ...files.map(name => join(directory, name)), join(directory, UNINSTALLER_NAME)]) {
     try { bytes += statSync(path).size; } catch { /* missing: not counted */ }
   }
   return Math.max(1, Math.ceil(bytes / 1024));

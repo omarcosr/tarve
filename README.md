@@ -149,6 +149,8 @@ bunx tarve package app.tsx --format zip,msix --version 1.2.0 --publisher "Acme I
 | `zip` | `<App>-<version>-windows-x64.zip`: portable folder with the `.exe` |
 | `msix` | MSIX folder with `AppxManifest.xml` and logos; packed into an unsigned `.msix` when `makeappx` (Windows SDK, `TARVE_MAKEAPPX`) is found |
 
+A Go executable (built against `go/tarve`) does not embed the native runtime, so every format puts it beside the executable (`tarve_native.dll`, `libtarve_native.so`), where the Go host loads it: the runtime `tarve build` would embed for that target.
+
 Name, version, icon, description and publisher come from the same `package.json` `"tarve"` metadata as `tarve build` (flags override them). Sign `.msix` files with `signtool` using a certificate whose subject matches `CN=<publisher>`. AppImage is not produced (it needs the AppImage runtime and squashfs); use `tar`. The API is `packageApp({ executable, format })` from `@tarve/core/package`.
 
 ## Auto-updates

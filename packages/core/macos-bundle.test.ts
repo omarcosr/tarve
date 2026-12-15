@@ -181,6 +181,18 @@ describe("tarve package --format app-zip", () => {
     expect([...zip.get("Acme Notes.app/Contents/MacOS/Acme Notes")!.data]).toEqual([...machO()]);
   });
 
+  test("zips a Go app's .app without a darwin runtime to ship beside it", () => {
+    const app = join(root, "Counter.app");
+    mkdirSync(join(app, "Contents", "MacOS"), { recursive: true });
+    writeFileSync(join(app, "Contents", "Info.plist"), infoPlist({ name: "Counter", executable: "Counter", identifier: "com.acme.counter", version: "1.0.0" }));
+    const go = Buffer.concat([machO(), Buffer.from("\xff Go buildinf:", "latin1"), Buffer.from("github.com/omarcosr/tarve/go/tarve.CreateApp")]);
+    writeFileSync(join(app, "Contents", "MacOS", "Counter"), go);
+    const [artifact] = packageApp({ executable: app, format: "app-zip", nativeLibrary: join(root, "missing", "libtarve_native.dylib"), outDir: join(root, "go-out"), version: "1.0.0", mtime: 1_700_000_000 });
+    const zip = readZip(readFileSync(artifact!.path));
+    expect([...zip.keys()]).toEqual(["Counter.app/", "Counter.app/Contents/", "Counter.app/Contents/Info.plist", "Counter.app/Contents/MacOS/", "Counter.app/Contents/MacOS/Counter"]);
+    expect(Buffer.from(zip.get("Counter.app/Contents/MacOS/Counter")!.data).equals(go)).toBe(true);
+  });
+
   test("rejects other formats for a .app and app-zip for other executables", () => {
     const app = buildApp();
     expect(() => packageApp({ executable: app, format: "deb", outDir: join(root, "out"), version: "1.0.0" })).toThrow("Linux executable");

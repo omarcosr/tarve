@@ -10,7 +10,10 @@ cd go
 go run ./examples/counter
 ```
 
-The library is found through `TARVE_NATIVE` or `native/bin/current.json` (`bun run build:native`).
+The library is found through `TARVE_NATIVE`, beside the executable (`tarve_native.dll`,
+`libtarve_native.so`), or `native/bin/current.json` (`bun run build:native`). `tarve package` takes a
+Go executable (`go build -o dist/App.exe ./examples/counter`) and ships the runtime beside it in
+every format (zip, tar, deb, msix, setup).
 
 [YouTube Music](https://github.com/omarcosr/youtube-music) has a Go version in its `go/` folder: the
 same app as its TypeScript one, node for node, built against this module.
