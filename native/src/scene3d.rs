@@ -3,6 +3,8 @@
 //! renders into a texture Vello draws in the same frame, so the box's corners, clip, opacity and
 //! what is drawn over it apply as to any picture. Elsewhere (D3D11, the CPU renderer, Vello on
 //! GL) it renders on a GPU device of its own and the picture is read back.
+#[cfg(test)]
+mod bench;
 mod gpu;
 mod input;
 mod orbit;

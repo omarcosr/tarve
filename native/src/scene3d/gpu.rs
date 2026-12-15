@@ -39,6 +39,25 @@ pub(crate) fn scoped<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> Resu
     }
 }
 
+// Where a compute pass writes its start and end times: in a test timing the passes
+// (`bench::timed`), else nowhere.
+#[cfg(test)]
+use super::bench::timed;
+#[cfg(not(test))]
+fn timed(_: &str) -> Option<(wgpu::QuerySet, u32)> {
+    None
+}
+
+fn timestamp_writes(
+    timed: Option<&(wgpu::QuerySet, u32)>,
+) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+    timed.map(|(query_set, at)| wgpu::ComputePassTimestampWrites {
+        query_set,
+        beginning_of_pass_write_index: Some(*at),
+        end_of_pass_write_index: Some(at + 1),
+    })
+}
+
 fn error(id: &str, message: String) -> Value {
     scene_event(id, "error", json!({ "message": message }))
 }
@@ -120,28 +139,41 @@ pub(crate) enum Stage {
     },
 }
 
-/// The uniform block's WGSL struct and bytes, laid out as WGSL lays out a `var<uniform>`.
-pub(crate) fn uniform_block(uniforms: &[(String, Vec<f32>)]) -> Option<(String, Vec<u8>)> {
+/// A uniform's WGSL type and alignment, by how many numbers it holds.
+fn uniform_type(numbers: usize) -> (&'static str, usize) {
+    match numbers {
+        1 => ("f32", 4),
+        2 => ("vec2<f32>", 8),
+        3 => ("vec3<f32>", 16),
+        4 => ("vec4<f32>", 16),
+        _ => ("mat4x4<f32>", 16),
+    }
+}
+
+/// The uniform block's bytes, laid out as WGSL lays out a `var<uniform>`: none without uniforms.
+pub(crate) fn uniform_bytes(uniforms: &[(String, Vec<f32>)]) -> Option<Vec<u8>> {
     if uniforms.is_empty() {
         return None;
     }
-    let mut fields = String::new();
     let mut bytes = Vec::new();
-    for (name, values) in uniforms {
-        let (wgsl, align) = match values.len() {
-            1 => ("f32", 4),
-            2 => ("vec2<f32>", 8),
-            3 => ("vec3<f32>", 16),
-            4 => ("vec4<f32>", 16),
-            _ => ("mat4x4<f32>", 16),
-        };
-        bytes.resize(bytes.len().next_multiple_of(align), 0);
-        for value in values {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        let _ = writeln!(fields, "    {name}: {wgsl},");
+    for (_, values) in uniforms {
+        bytes.resize(
+            bytes.len().next_multiple_of(uniform_type(values.len()).1),
+            0,
+        );
+        push_f32s(&mut bytes, values);
     }
     bytes.resize(bytes.len().next_multiple_of(16), 0);
+    Some(bytes)
+}
+
+/// The uniform block's WGSL struct and bytes.
+fn uniform_block(uniforms: &[(String, Vec<f32>)]) -> Option<(String, Vec<u8>)> {
+    let bytes = uniform_bytes(uniforms)?;
+    let mut fields = String::new();
+    for (name, values) in uniforms {
+        let _ = writeln!(fields, "    {name}: {},", uniform_type(values.len()).0);
+    }
     Some((format!("struct Uniforms {{\n{fields}}}\n"), bytes))
 }
 
@@ -222,21 +254,73 @@ impl Pipeline {
     }
 }
 
+/// A compute pipeline, run by every pass made from its source, layout and entry point.
+struct Shared {
+    source: String,
+    entries: Vec<wgpu::BindGroupLayoutEntry>,
+    entry: String,
+    /// The pass it was made for: wgpu's errors carry its label, so only that pass is told its
+    /// error (another makes its own).
+    label: String,
+    pipeline: Pipeline,
+    /// Its error, until the pass it was made for is told.
+    error: Option<String>,
+    /// The passes running it: it goes with the last.
+    users: usize,
+}
+
+impl Shared {
+    /// Made from `wgsl` then `code`, `entries` and `entry`.
+    fn made_from(
+        &self,
+        wgsl: &str,
+        code: &str,
+        entries: &[wgpu::BindGroupLayoutEntry],
+        entry: &str,
+    ) -> bool {
+        self.entry == entry
+            && self.entries == entries
+            && self.source.len() == wgsl.len() + code.len()
+            && self.source.starts_with(wgsl)
+            && self.source.ends_with(code)
+    }
+}
+
 struct Compute {
     id: String,
     node: Arc<Node>,
     props: props::Compute,
-    /// What the pipeline is made from: an equal source and layout keep it.
-    source: String,
-    entries: Vec<wgpu::BindGroupLayoutEntry>,
-    pipeline: Pipeline,
+    /// Its pipeline's key in `Work::pipelines`: none while its bindings are unresolved.
+    pipeline: Option<u64>,
     bound: Vec<Bound>,
     uniforms: Option<wgpu::Buffer>,
     bind_group: Option<wgpu::BindGroup>,
     /// Its error was reported: it does not run until it or the resources change.
     failed: bool,
+    /// Its pipeline's error was told: not again while what the pipeline is made from stays.
+    told: bool,
+    /// It ran on its own since its pipeline, bind group or workgroups last changed: it is
+    /// recorded with the frame's other passes.
+    verified: bool,
     /// Why its bindings could not be resolved, as told: not told again for the same props.
     unresolved: Option<String>,
+}
+
+/// Who a dispatch's error is told to: a model writing vertices or a compute pass, by its index
+/// among the frame's.
+#[derive(Clone, Copy)]
+enum Owner {
+    Model(usize),
+    Pass(usize),
+}
+
+/// One dispatch of the frame's work.
+struct Dispatch {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    workgroups: [u32; 3],
+    timed: Option<(wgpu::QuerySet, u32)>,
+    owner: Owner,
 }
 
 /// WGSL every compute pass sees besides its bindings.
@@ -249,13 +333,17 @@ fn compute_prelude(frame: u32) -> String {
     )
 }
 
-/// `<model vertices>`: per vertex, its position in the mesh, the four matrices (indices into
-/// `matrices`) that place it and their weights; one matrix for a mesh that is not skinned.
+/// `<model vertices>`: per vertex, `STRIDE` words: its position in the mesh, the four matrices
+/// (indices into `matrices`, two to a word unless `WIDE`) that place it and their weights; one
+/// matrix for a mesh that is not skinned.
 const SKINNING: &str = "
-struct Source { position: vec4<f32>, joints: vec4<u32>, weights: vec4<f32> }
-@group(0) @binding(0) var<storage, read> sources: array<Source>;
+@group(0) @binding(0) var<storage, read> sources: array<u32>;
 @group(0) @binding(1) var<storage, read> matrices: array<mat4x4<f32>>;
 @group(0) @binding(2) var<storage, read_write> positions: array<vec4<f32>>;
+
+fn number(at: u32) -> f32 {
+    return bitcast<f32>(sources[at]);
+}
 
 @compute @workgroup_size(64)
 fn main(
@@ -265,15 +353,53 @@ fn main(
 ) {
     // Workgroups spill into y and z when one dimension cannot hold them.
     let i = ((group.z * groups.y + group.y) * groups.x + group.x) * 64u + local;
-    if i >= arrayLength(&sources) || i >= arrayLength(&positions) {
+    if i >= arrayLength(&sources) / STRIDE || i >= arrayLength(&positions) {
         return;
     }
-    let v = sources[i];
-    let placed = v.weights.x * matrices[v.joints.x] + v.weights.y * matrices[v.joints.y]
-        + v.weights.z * matrices[v.joints.z] + v.weights.w * matrices[v.joints.w];
-    positions[i] = vec4<f32>((placed * vec4<f32>(v.position.xyz, 1.0)).xyz, 1.0);
+    let at = i * STRIDE;
+    var joints: vec4<u32>;
+    if WIDE {
+        joints = vec4<u32>(sources[at + 3u], sources[at + 4u], sources[at + 5u], sources[at + 6u]);
+    } else {
+        let low = sources[at + 3u];
+        let high = sources[at + 4u];
+        joints = vec4<u32>(low & 0xffffu, low >> 16u, high & 0xffffu, high >> 16u);
+    }
+    let w = at + STRIDE - 4u;
+    let weights = vec4<f32>(number(w), number(w + 1u), number(w + 2u), number(w + 3u));
+    let placed = weights.x * matrices[joints.x] + weights.y * matrices[joints.y]
+        + weights.z * matrices[joints.z] + weights.w * matrices[joints.w];
+    let position = vec4<f32>(number(at), number(at + 1u), number(at + 2u), 1.0);
+    positions[i] = vec4<f32>((placed * position).xyz, 1.0);
 }
 ";
+
+/// The words a vertex to skin takes: its position, its four joints (two to a word unless
+/// `wide`) and their weights.
+const fn source_words(wide: bool) -> u32 {
+    if wide { 11 } else { 9 }
+}
+
+fn skinning_source(wide: bool) -> String {
+    format!(
+        "const WIDE: bool = {wide};\nconst STRIDE: u32 = {}u;\n{SKINNING}",
+        source_words(wide)
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Models write their vertices with 32-bit joint indices however few their matrices (tests).
+    pub(super) static WIDE_JOINTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A model of `matrices` joint matrices indexes them in 32 bits when 16 cannot.
+fn wide_joints(matrices: u64) -> bool {
+    let wide = matrices > 1 << 16;
+    #[cfg(test)]
+    let wide = wide || WIDE_JOINTS.get();
+    wide
+}
 
 /// A mesh a model's vertices come from: its joints (with their inverse bind poses) when skinned,
 /// else its own transform places it.
@@ -288,6 +414,8 @@ pub(crate) struct Writer {
     pub(crate) buffer: String,
     sources: Vec<Source>,
     count: u32,
+    /// Its vertices index their joints in 32 bits.
+    wide: bool,
     /// The vertices the skinning reads and the workgroups it is dispatched as: why not, when
     /// the GPU cannot take them.
     vertices: Result<(wgpu::Buffer, [u32; 3]), String>,
@@ -443,14 +571,29 @@ pub(crate) struct Work {
     /// The resource nodes, by id.
     names: HashMap<String, Named>,
     computes: Vec<Compute>,
+    /// The compute passes' pipelines, by key.
+    pipelines: HashMap<u64, Shared>,
+    /// The key the next pipeline made takes.
+    next_pipeline: u64,
     samplers: HashMap<(bool, Address), wgpu::Sampler>,
     /// The frame's time, which compute passes read.
     frame: Option<wgpu::Buffer>,
-    skinning: Option<Pipeline>,
-    /// Why `skinning` could not be made, told to each model writing vertices.
-    skinning_failed: Option<String>,
+    /// The skinning of models' vertices, joints in 16 bits and in 32.
+    skinning: [Option<Pipeline>; 2],
+    /// Why each could not be made, told to each model writing vertices with it.
+    skinning_failed: [Option<String>; 2],
     /// Counts the resources made, made again or gone: what binds them binds again.
     generation: u64,
+    /// The nodes the last sync was given.
+    synced: Vec<Arc<Node>>,
+    /// Syncing `synced` again would change nothing: no resource waits to be made again.
+    settled: bool,
+    /// The frame's dispatches that ran cleanly before, recorded together.
+    batch: Vec<Dispatch>,
+    commands: Vec<wgpu::CommandBuffer>,
+    /// The pipelines and bind groups made for compute passes (tests).
+    #[cfg(test)]
+    made: (usize, usize),
 }
 
 impl Work {
@@ -460,11 +603,19 @@ impl Work {
             resources: HashMap::new(),
             names: HashMap::new(),
             computes: Vec::new(),
+            pipelines: HashMap::new(),
+            next_pipeline: 0,
             samplers: HashMap::new(),
             frame: None,
-            skinning: None,
-            skinning_failed: None,
+            skinning: [None, None],
+            skinning_failed: [None, None],
             generation: 0,
+            synced: Vec::new(),
+            settled: false,
+            batch: Vec::new(),
+            commands: Vec::new(),
+            #[cfg(test)]
+            made: (0, 0),
         }
     }
 
@@ -480,6 +631,18 @@ impl Work {
     /// Brings the resources, then the compute passes, up to date with the scene's `<buffer>`,
     /// `<texture>` and `<compute>` nodes (in tree order).
     pub(crate) fn sync(&mut self, nodes: &[Arc<Node>], events: &mut Vec<Value>) -> Synced {
+        if self.settled
+            && nodes.len() == self.synced.len()
+            && nodes
+                .iter()
+                .zip(&self.synced)
+                .all(|(node, synced)| Arc::ptr_eq(node, synced))
+        {
+            return Synced {
+                changed: false,
+                resources: false,
+            };
+        }
         let before = self.generation;
         let mut changed = false;
         // The nodes naming a resource, in tree order, with the description of those read again.
@@ -560,6 +723,8 @@ impl Work {
         if self.resources.len() != count {
             self.generation += 1;
         }
+        // A name whose resource could not be made is tried again at the next sync.
+        self.settled = self.resources.len() == owners.len();
         let resources = self.generation != before;
         let mut previous: HashMap<String, Compute> = self
             .computes
@@ -570,18 +735,27 @@ impl Work {
         for node in nodes.iter().filter(|node| node.kind == NodeKind::Compute) {
             let compute = match previous.remove(node.id.as_str()) {
                 Some(compute) if Arc::ptr_eq(&compute.node, node) && !resources => compute,
+                Some(compute) if !resources => {
+                    changed = true;
+                    self.patch(node, compute, events)
+                }
                 existing => {
                     changed = true;
-                    self.compute(node, existing, events)
+                    self.compute(node, props::compute(node), existing, events)
                 }
             };
             computes.push(compute);
         }
         changed |= !previous.is_empty();
+        for compute in previous.into_values() {
+            self.release(compute.pipeline);
+        }
         self.computes = computes;
         if self.computes.is_empty() {
             self.frame = None;
         }
+        self.synced.clear();
+        self.synced.extend_from_slice(nodes);
         Synced {
             changed: changed || resources,
             resources,
@@ -972,65 +1146,66 @@ impl Work {
     fn compute(
         &mut self,
         node: &Arc<Node>,
+        props: props::Compute,
         existing: Option<Compute>,
         events: &mut Vec<Value>,
     ) -> Compute {
-        let props = props::compute(node);
-        let (entry, source, entries, pipeline, uniforms, unresolved) = match existing {
+        let (key, told, uniforms, unresolved) = match existing {
             Some(existing) => {
                 // Told already, unless the pass changed since.
                 let unresolved = existing.unresolved.filter(|_| existing.props == props);
                 (
-                    existing.props.entry,
-                    existing.source,
-                    existing.entries,
                     existing.pipeline,
+                    existing.told,
                     existing.uniforms,
                     unresolved,
                 )
             }
-            None => (
-                String::new(),
-                String::new(),
-                Vec::new(),
-                Pipeline::Failed,
-                None,
-                None,
-            ),
+            None => (None, false, None, None),
         };
         let mut compute = Compute {
             id: node.id.clone(),
             node: node.clone(),
             props,
-            source,
-            entries,
-            pipeline,
+            pipeline: None,
             bound: Vec::new(),
             uniforms: None,
             bind_group: None,
             failed: false,
+            told: false,
+            verified: false,
             unresolved: None,
         };
         match self.resolve(&compute.props.bindings, Stage::Compute) {
             Ok(layout) => {
-                let source = format!("{}{}", layout.wgsl, compute.props.code);
-                if source != compute.source
-                    || layout.entries != compute.entries
-                    || entry != compute.props.entry
-                {
-                    compute.pipeline = Pipeline::start(
-                        &self.gpu,
-                        &compute.id,
-                        source.clone(),
-                        layout.entries.clone(),
-                        compute.props.entry.clone(),
-                    );
-                    compute.source = source;
-                    compute.entries = layout.entries;
-                } else if matches!(compute.pipeline, Pipeline::Failed) {
-                    // Its error was reported, and nothing it is made from changed.
-                    compute.failed = true;
-                }
+                let kept = key.filter(|key| {
+                    self.pipelines.get(key).is_some_and(|shared| {
+                        shared.made_from(
+                            &layout.wgsl,
+                            &compute.props.code,
+                            &layout.entries,
+                            &compute.props.entry,
+                        )
+                    })
+                });
+                compute.pipeline = Some(match kept {
+                    Some(key) => {
+                        // Its error was reported, and nothing it is made from changed.
+                        compute.told = told;
+                        compute.failed = told;
+                        key
+                    }
+                    None => {
+                        self.release(key);
+                        self.share(
+                            &compute.id,
+                            layout.wgsl,
+                            &compute.props.code,
+                            layout.entries,
+                            &compute.props.entry,
+                        )
+                    }
+                });
                 compute.uniforms = layout.uniforms.map(|bytes| self.uniforms(uniforms, &bytes));
                 compute.bound = layout.bound;
             }
@@ -1039,13 +1214,111 @@ impl Work {
                     events.push(error(&compute.id, format!("compute: {message}")));
                 }
                 compute.unresolved = Some(message);
-                compute.pipeline = Pipeline::Failed;
-                compute.source.clear();
-                compute.entries.clear();
+                self.release(key);
                 compute.failed = true;
             }
         }
         compute
+    }
+
+    /// A pass whose node changed while the resources did not: new uniform values or workgroups
+    /// keep its pipeline and bind group, the values written into its uniform buffer; anything
+    /// else makes it again.
+    fn patch(
+        &mut self,
+        node: &Arc<Node>,
+        mut compute: Compute,
+        events: &mut Vec<Value>,
+    ) -> Compute {
+        let props = props::compute(node);
+        if compute.failed
+            || compute.unresolved.is_some()
+            || props.code != compute.props.code
+            || props.entry != compute.props.entry
+            || !props.bindings.same_layout(&compute.props.bindings)
+        {
+            return self.compute(node, props, Some(compute), events);
+        }
+        if props.bindings.uniforms != compute.props.bindings.uniforms
+            && let Some(buffer) = &compute.uniforms
+            && let Some(bytes) = uniform_bytes(&props.bindings.uniforms)
+        {
+            self.gpu.queue.write_buffer(buffer, 0, &bytes);
+        }
+        // More workgroups than the GPU dispatches are told to this pass alone.
+        compute.verified &= props.workgroups == compute.props.workgroups;
+        compute.node = node.clone();
+        compute.props = props;
+        compute
+    }
+
+    /// The key of the pipeline made from `wgsl` then `code`, `entries` and `entry`: one a pass
+    /// runs already unless it failed, else one made now for the pass `label`.
+    fn share(
+        &mut self,
+        label: &str,
+        wgsl: String,
+        code: &str,
+        entries: Vec<wgpu::BindGroupLayoutEntry>,
+        entry: &str,
+    ) -> u64 {
+        if let Some((key, shared)) = self.pipelines.iter_mut().find(|(_, shared)| {
+            !matches!(shared.pipeline, Pipeline::Failed)
+                && shared.made_from(&wgsl, code, &entries, entry)
+        }) {
+            shared.users += 1;
+            return *key;
+        }
+        let mut source = wgsl;
+        source.push_str(code);
+        self.make_pipeline(label, source, entries, entry.to_string())
+    }
+
+    fn make_pipeline(
+        &mut self,
+        label: &str,
+        source: String,
+        entries: Vec<wgpu::BindGroupLayoutEntry>,
+        entry: String,
+    ) -> u64 {
+        let key = self.next_pipeline;
+        self.next_pipeline += 1;
+        #[cfg(test)]
+        {
+            self.made.0 += 1;
+        }
+        let pipeline = Pipeline::start(
+            &self.gpu,
+            label,
+            source.clone(),
+            entries.clone(),
+            entry.clone(),
+        );
+        self.pipelines.insert(
+            key,
+            Shared {
+                source,
+                entries,
+                entry,
+                label: label.to_string(),
+                pipeline,
+                error: None,
+                users: 1,
+            },
+        );
+        key
+    }
+
+    /// A pass no longer runs the pipeline `key`.
+    fn release(&mut self, key: Option<u64>) {
+        if let Some(key) = key
+            && let Some(shared) = self.pipelines.get_mut(&key)
+        {
+            shared.users -= 1;
+            if shared.users == 0 {
+                self.pipelines.remove(&key);
+            }
+        }
     }
 
     pub(crate) fn bind_group(
@@ -1087,37 +1360,56 @@ impl Work {
     /// `buffer`.
     pub(crate) fn writer(&self, world: &World, content: Entity, buffer: String) -> Writer {
         let inverse_bindposes = world.resource::<Assets<SkinnedMeshInverseBindposes>>();
-        let mut sources = Vec::new();
-        let mut bytes = Vec::new();
-        let mut matrices = 0u32;
-        for (entity, mesh) in meshes(world, content) {
-            let positions = positions(mesh);
-            let skin = world.get::<SkinnedMesh>(entity).and_then(|skin| {
-                let poses = inverse_bindposes.get(&skin.inverse_bindposes)?;
-                let Some(VertexAttributeValues::Uint16x4(joints)) =
-                    mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
-                else {
-                    return None;
-                };
-                let Some(VertexAttributeValues::Float32x4(weights)) =
-                    mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-                else {
-                    return None;
-                };
-                if joints.len() != positions.len() || weights.len() != positions.len() {
-                    return None;
-                }
-                let joints_of: Vec<(Entity, Mat4)> = skin
-                    .joints
-                    .iter()
-                    .zip(poses.iter())
-                    .map(|(joint, pose)| (*joint, *pose))
-                    .collect();
-                Some((joints_of, joints, weights))
-            });
-            let base = matrices;
+        let skinned: Vec<_> = meshes(world, content)
+            .into_iter()
+            .map(|(entity, mesh)| {
+                let positions = positions(mesh);
+                let skin = world.get::<SkinnedMesh>(entity).and_then(|skin| {
+                    let poses = inverse_bindposes.get(&skin.inverse_bindposes)?;
+                    let Some(VertexAttributeValues::Uint16x4(joints)) =
+                        mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
+                    else {
+                        return None;
+                    };
+                    let Some(VertexAttributeValues::Float32x4(weights)) =
+                        mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+                    else {
+                        return None;
+                    };
+                    if joints.len() != positions.len() || weights.len() != positions.len() {
+                        return None;
+                    }
+                    let joints_of: Vec<(Entity, Mat4)> = skin
+                        .joints
+                        .iter()
+                        .zip(poses.iter())
+                        .map(|(joint, pose)| (*joint, *pose))
+                        .collect();
+                    Some((joints_of, joints, weights))
+                });
+                (entity, positions, skin)
+            })
+            .collect();
+        let held = |skin: &Option<(Vec<(Entity, Mat4)>, _, _)>| {
+            skin.as_ref()
+                .map_or(1, |(joints, ..)| joints.len().max(1) as u32)
+        };
+        let matrices: u64 = skinned
+            .iter()
+            .map(|(_, _, skin)| u64::from(held(skin)))
+            .sum();
+        let wide = wide_joints(matrices);
+        let words = source_words(wide) as usize;
+        let vertices: usize = skinned
+            .iter()
+            .map(|(_, positions, _)| positions.len())
+            .sum();
+        let mut bytes = Vec::with_capacity(vertices * words * 4);
+        let mut sources = Vec::with_capacity(skinned.len());
+        let mut base = 0u32;
+        for (entity, positions, skin) in skinned {
             for (vertex, position) in positions.iter().enumerate() {
-                push_f32s(&mut bytes, &[position[0], position[1], position[2], 1.0]);
+                push_f32s(&mut bytes, position);
                 let (joints, weights) = match &skin {
                     Some((_, joints, weights)) => (
                         joints[vertex].map(|joint| base + u32::from(joint)),
@@ -1125,18 +1417,22 @@ impl Work {
                     ),
                     None => ([base; 4], [1.0, 0.0, 0.0, 0.0]),
                 };
-                for joint in joints {
-                    bytes.extend_from_slice(&joint.to_le_bytes());
+                if wide {
+                    for joint in joints {
+                        bytes.extend_from_slice(&joint.to_le_bytes());
+                    }
+                } else {
+                    for pair in [[joints[0], joints[1]], [joints[2], joints[3]]] {
+                        bytes.extend_from_slice(&(pair[0] | pair[1] << 16).to_le_bytes());
+                    }
                 }
                 push_f32s(&mut bytes, &weights);
             }
+            base += held(&skin);
             let joints = skin.map(|(joints, ..)| joints);
-            matrices += joints
-                .as_ref()
-                .map_or(1, |joints| joints.len().max(1) as u32);
             sources.push(Source { entity, joints });
         }
-        let count = (bytes.len() / 48) as u32;
+        let count = (bytes.len() / (words * 4)) as u32;
         let device = &self.gpu.device;
         let limits = device.limits();
         // Bound whole as a storage buffer.
@@ -1154,7 +1450,7 @@ impl Work {
         ) {
             let vertices = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tarve-model-vertices"),
-                size: size.max(48),
+                size: size.max(words as u64 * 4),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1168,7 +1464,7 @@ impl Work {
         };
         let matrices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tarve-model-joints"),
-            size: u64::from(matrices.max(1)) * 64,
+            size: matrices.max(1) * 64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1176,6 +1472,7 @@ impl Work {
             buffer,
             sources,
             count,
+            wide,
             vertices,
             matrices,
             staging: Vec::new(),
@@ -1199,14 +1496,16 @@ impl Work {
         true
     }
 
-    /// Records `writer`'s pass: this frame's joint matrices, then the skinning.
+    /// `writer`'s skinning, told as the model `owner` of the frame's, its joint matrices for
+    /// this frame written.
     fn write_vertices(
         &mut self,
         id: &str,
         writer: &mut Writer,
         world: &World,
         events: &mut Vec<Value>,
-    ) -> Option<wgpu::CommandBuffer> {
+        owner: usize,
+    ) -> Option<Dispatch> {
         if writer.count == 0 {
             return None;
         }
@@ -1228,11 +1527,12 @@ impl Work {
             tell(&mut writer.told, id, &message, events);
             return None;
         };
-        let skinning = self.skinning.get_or_insert_with(|| {
+        let wide = usize::from(writer.wide);
+        let skinning = self.skinning[wide].get_or_insert_with(|| {
             // Each array's element: a buffer too small for one is refused as its bind group is
             // made, not at each dispatch.
             let entries = (0..3)
-                .zip([48, 64, 16])
+                .zip([u64::from(source_words(writer.wide)) * 4, 64, 16])
                 .map(|(binding, element)| wgpu::BindGroupLayoutEntry {
                     binding,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -1249,7 +1549,7 @@ impl Work {
             Pipeline::start(
                 &self.gpu,
                 "tarve-model-vertices",
-                SKINNING.to_string(),
+                skinning_source(writer.wide),
                 entries,
                 "main".into(),
             )
@@ -1257,7 +1557,7 @@ impl Work {
         let (pipeline, layout) = match skinning.poll() {
             Ok(Some(ready)) => ready,
             Ok(None) => {
-                if let Some(message) = &self.skinning_failed {
+                if let Some(message) = &self.skinning_failed[wide] {
                     tell(&mut writer.told, id, message, events);
                 }
                 return None;
@@ -1265,7 +1565,7 @@ impl Work {
             Err(message) => {
                 let message = format!("vertices: {message}");
                 tell(&mut writer.told, id, &message, events);
-                self.skinning_failed = Some(message);
+                self.skinning_failed[wide] = Some(message);
                 return None;
             }
         };
@@ -1337,36 +1637,32 @@ impl Work {
         self.gpu
             .queue
             .write_buffer(&writer.matrices, 0, &writer.staging);
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("tarve-model-vertices"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tarve-model-vertices"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            let [x, y, z] = workgroups;
-            pass.dispatch_workgroups(x, y, z);
-        }
-        Some(encoder.finish())
+        Some(Dispatch {
+            pipeline: pipeline.clone(),
+            bind_group: bind_group.clone(),
+            workgroups,
+            timed: timed("tarve-model-vertices"),
+            owner: Owner::Model(owner),
+        })
     }
 
     /// Records and submits this frame's work: the models' vertices, then each compute pass in
-    /// tree order. `world`: the scene's, animated and placed for this frame.
+    /// tree order. `world`: the scene's, animated and placed for this frame. A pass runs on its
+    /// own, its errors caught, until it ran cleanly; then with the others, in one compute pass.
     pub(crate) fn run<'a>(
         &mut self,
         world: &World,
         writers: impl Iterator<Item = (&'a str, &'a mut Writer)>,
         events: &mut Vec<Value>,
     ) {
-        let mut commands = Vec::new();
+        let mut batch = std::mem::take(&mut self.batch);
+        let mut commands = std::mem::take(&mut self.commands);
+        let mut models = Vec::new();
         for (id, writer) in writers {
-            commands.extend(self.write_vertices(id, writer, world, events));
+            if let Some(dispatch) = self.write_vertices(id, writer, world, events, models.len()) {
+                batch.push(dispatch);
+                models.push(id);
+            }
         }
         if !self.computes.is_empty() {
             let time = world.resource::<Time>();
@@ -1386,65 +1682,252 @@ impl Work {
             self.gpu.queue.write_buffer(frame, 0, &bytes);
         }
         let mut computes = std::mem::take(&mut self.computes);
-        for compute in &mut computes {
+        for index in 0..computes.len() {
+            let compute = &computes[index];
             if compute.failed {
                 continue;
             }
-            match self.encode(compute) {
-                Ok(Some(buffer)) => commands.push(buffer),
-                Ok(None) => {}
+            if compute.verified
+                && let Some(Pipeline::Ready(pipeline, _)) = compute
+                    .pipeline
+                    .and_then(|key| self.pipelines.get(&key))
+                    .map(|shared| &shared.pipeline)
+                && let Some(bind_group) = &compute.bind_group
+            {
+                batch.push(Dispatch {
+                    pipeline: pipeline.clone(),
+                    bind_group: bind_group.clone(),
+                    workgroups: compute.props.workgroups,
+                    timed: timed(&compute.id),
+                    owner: Owner::Pass(index),
+                });
+                continue;
+            }
+            let dispatch = match self.prepare(&mut computes[index], index) {
+                Ok(Some(dispatch)) => Ok(dispatch),
+                Ok(None) => continue,
+                Err(message) => Err(message),
+            };
+            // What comes before it is recorded first.
+            self.flush(&mut batch, &mut commands, &mut computes, &models, events);
+            let recorded = dispatch
+                .and_then(|dispatch| self.record(std::slice::from_ref(&dispatch), &computes));
+            let compute = &mut computes[index];
+            match recorded {
+                Ok(buffer) => {
+                    commands.push(buffer);
+                    compute.verified = true;
+                }
                 Err(message) => {
                     compute.failed = true;
                     events.push(error(&compute.id, format!("compute: {message}")));
                 }
             }
         }
+        self.flush(&mut batch, &mut commands, &mut computes, &models, events);
         self.computes = computes;
+        self.batch = batch;
         if !commands.is_empty() {
-            self.gpu.queue.submit(commands);
+            self.gpu.queue.submit(commands.drain(..));
         }
+        self.commands = commands;
     }
 
-    /// Records one compute pass, once its pipeline is made.
-    fn encode(&self, compute: &mut Compute) -> Result<Option<wgpu::CommandBuffer>, String> {
-        let Some((pipeline, layout)) = compute.pipeline.poll()? else {
+    /// The pass's dispatch, once its pipeline is made, its bind group made first.
+    fn prepare(&mut self, compute: &mut Compute, index: usize) -> Result<Option<Dispatch>, String> {
+        let Some((pipeline, layout)) = self.pipeline(compute).inspect_err(|_| {
+            compute.told = true;
+        })?
+        else {
             return Ok(None);
         };
         if compute.bind_group.is_none() {
             compute.bind_group = Some(self.bind_group(
                 &compute.id,
-                layout,
+                &layout,
                 &compute.bound,
                 compute.uniforms.as_ref(),
             )?);
-        }
-        let bind_group = compute.bind_group.as_ref().expect("made above");
-        let [x, y, z] = compute.props.workgroups;
-        let device = &self.gpu.device;
-        scoped(device, || {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(&compute.id),
-            });
+            #[cfg(test)]
             {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&compute.id),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, bind_group, &[]);
+                self.made.1 += 1;
+            }
+        }
+        Ok(Some(Dispatch {
+            pipeline,
+            bind_group: compute.bind_group.clone().expect("made above"),
+            workgroups: compute.props.workgroups,
+            timed: timed(&compute.id),
+            owner: Owner::Pass(index),
+        }))
+    }
+
+    /// The pass's pipeline once made; its error, once, when it could not be. A pipeline that
+    /// failed is made again for each other pass sharing it: wgpu's error names its own.
+    fn pipeline(
+        &mut self,
+        compute: &mut Compute,
+    ) -> Result<Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>, String> {
+        loop {
+            let Some(key) = compute.pipeline else {
+                return Ok(None);
+            };
+            let shared = self
+                .pipelines
+                .get_mut(&key)
+                .expect("a pass's pipeline is kept while it runs it");
+            let polled = shared
+                .pipeline
+                .poll()
+                .map(|ready| ready.map(|(pipeline, layout)| (pipeline.clone(), layout.clone())));
+            match polled {
+                Ok(Some(ready)) => return Ok(Some(ready)),
+                Ok(None) if shared.pipeline.making() => return Ok(None),
+                Ok(None) => {}
+                Err(message) => shared.error = Some(message),
+            }
+            if shared.label == compute.id
+                && let Some(message) = shared.error.take()
+            {
+                return Err(message);
+            }
+            let (source, entries, entry) = (
+                shared.source.clone(),
+                shared.entries.clone(),
+                shared.entry.clone(),
+            );
+            self.release(Some(key));
+            compute.pipeline = Some(self.make_pipeline(&compute.id, source, entries, entry));
+        }
+    }
+
+    /// Records the batched dispatches together; when that fails, each on its own, its error told
+    /// to its own model or pass.
+    fn flush(
+        &self,
+        batch: &mut Vec<Dispatch>,
+        commands: &mut Vec<wgpu::CommandBuffer>,
+        computes: &mut [Compute],
+        models: &[&str],
+        events: &mut Vec<Value>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        // Models' vertices alone are recorded as they always run: without catching errors.
+        if batch
+            .iter()
+            .all(|dispatch| matches!(dispatch.owner, Owner::Model(_)))
+        {
+            commands.push(self.encode(batch, computes));
+        } else {
+            match self.record(batch, computes) {
+                Ok(buffer) => commands.push(buffer),
+                Err(together) => {
+                    let mut found = false;
+                    for dispatch in batch.iter() {
+                        match self.record(std::slice::from_ref(dispatch), computes) {
+                            Ok(buffer) => commands.push(buffer),
+                            Err(message) => {
+                                found = true;
+                                match dispatch.owner {
+                                    Owner::Model(index) => events
+                                        .push(error(models[index], format!("vertices: {message}"))),
+                                    Owner::Pass(index) => {
+                                        let compute = &mut computes[index];
+                                        compute.failed = true;
+                                        compute.verified = false;
+                                        events.push(error(
+                                            &compute.id,
+                                            format!("compute: {message}"),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Gone once recorded apart (a passing shortage of memory): every pass that
+                    // was batched is told, and runs alone again until it shows it runs cleanly.
+                    if !found {
+                        for dispatch in batch.iter() {
+                            if let Owner::Pass(index) = dispatch.owner {
+                                let compute = &mut computes[index];
+                                compute.verified = false;
+                                events.push(error(&compute.id, format!("compute: {together}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        batch.clear();
+    }
+
+    /// `dispatches` recorded, the device's errors caught.
+    fn record(
+        &self,
+        dispatches: &[Dispatch],
+        computes: &[Compute],
+    ) -> Result<wgpu::CommandBuffer, String> {
+        scoped(&self.gpu.device, || self.encode(dispatches, computes))
+    }
+
+    /// `dispatches` recorded in order into one command buffer: those not timed in one compute
+    /// pass (each is a usage scope of its own, its writes seen by the next).
+    fn encode(&self, dispatches: &[Dispatch], computes: &[Compute]) -> wgpu::CommandBuffer {
+        let label = |dispatches: &[Dispatch]| match dispatches {
+            [dispatch] => match dispatch.owner {
+                Owner::Model(_) => "tarve-model-vertices",
+                Owner::Pass(index) => computes[index].id.as_str(),
+            },
+            _ => "tarve-scene-compute",
+        };
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(label(dispatches)),
+            });
+        for dispatches in dispatches.chunk_by(|a, b| a.timed.is_none() && b.timed.is_none()) {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label(dispatches)),
+                timestamp_writes: timestamp_writes(dispatches[0].timed.as_ref()),
+            });
+            for dispatch in dispatches {
+                pass.set_pipeline(&dispatch.pipeline);
+                pass.set_bind_group(0, &dispatch.bind_group, &[]);
+                let [x, y, z] = dispatch.workgroups;
                 pass.dispatch_workgroups(x, y, z);
             }
-            encoder.finish()
-        })
-        .map(Some)
+        }
+        encoder.finish()
     }
 
     /// A compute pipeline is still compiling: frames keep coming until it shows.
     pub(crate) fn pipelines_pending(&self) -> bool {
-        self.computes
-            .iter()
-            .any(|compute| compute.pipeline.making())
-            || self.skinning.as_ref().is_some_and(Pipeline::making)
+        self.pipelines
+            .values()
+            .any(|shared| shared.pipeline.making())
+            || self.skinning.iter().flatten().any(Pipeline::making)
+    }
+
+    /// How many pipelines and bind groups were made for compute passes, and how many pipelines
+    /// are held (tests).
+    #[cfg(test)]
+    pub(crate) fn made(&self) -> (usize, usize, usize) {
+        (self.made.0, self.made.1, self.pipelines.len())
+    }
+
+    /// Sets a pass's workgroups as if it had run with them (tests: a pass failing among those
+    /// recorded together).
+    #[cfg(test)]
+    pub(crate) fn set_workgroups(&mut self, id: &str, workgroups: [u32; 3]) {
+        let compute = self
+            .computes
+            .iter_mut()
+            .find(|compute| compute.id == id)
+            .expect("a pass of that id");
+        compute.props.workgroups = workgroups;
     }
 
     /// A buffer's contents, read back (tests).

@@ -1,6 +1,7 @@
 // The fire fox's fire: a GPU fluid simulation (after three.js's webgpu_volume_fire) in the app's own
 // WGSL. The fox's animated vertices heat the cells they pass through; the heat rises, swirls and
 // cools in a velocity field kept divergence-free, and a box ray-marches the result additively.
+import { memo } from "@tarve/core";
 
 /** The volume: DIMS cells of H metres from ORIGIN, around the fox and the room its flames rise into. */
 const DIMS = [48, 72, 96] as const;
@@ -45,10 +46,16 @@ fn noise(p: vec3<f32>) -> f32 {
 /** Fixed-point scale of the heat the skin deposits per cell (atomics add integers). */
 const DEPOSIT = 4096;
 
+/** Smoke below this is not drawn. */
+const VISIBLE = 0.002;
+/** Heat at or below this glows not at all (where the colour ramp starts). */
+const GLOW = 0.05;
+
 /**
  * Each triangle of the fox's skin heats the cells it passes through this frame: sampled on a grid
  * finer than a cell, each sample spread over the 8 cells around it, the heat per cell being the
- * skin's area in it (in cell faces), so the whole surface burns evenly.
+ * skin's area in it (in cell faces), so the whole surface burns evenly. A workgroup takes a
+ * triangle, its 64 threads sharing out the samples. It also empties the gas bounds advectGas finds.
  */
 const splat = common + `
 fn heat(at: vec3<f32>, amount: f32) {
@@ -66,23 +73,28 @@ fn heat(at: vec3<f32>, amount: f32) {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  if id.x * 3u + 2u >= arrayLength(&triangles) { return; }
-  let a = points[triangles[id.x * 3u]].xyz;
-  let b = points[triangles[id.x * 3u + 1u]].xyz;
-  let c = points[triangles[id.x * 3u + 2u]].xyz;
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) local: u32) {
+  if group.x == 0u && local < 12u { bounds[local] = 0u; }
+  let t = group.x;
+  if t * 3u + 2u >= arrayLength(&triangles) { return; }
+  let a = points[triangles[t * 3u]].xyz;
+  let b = points[triangles[t * 3u + 1u]].xyz;
+  let c = points[triangles[t * 3u + 2u]].xyz;
   let longest = max(length(b - a), max(length(c - b), length(a - c)));
   let n = u32(clamp(ceil(longest / (H * 0.5)), 1.0, 32.0));
   let samples = f32((n + 1u) * (n + 2u) / 2u);
   let amount = length(cross(b - a, c - a)) * 0.5 / (H * H) / samples;
-  for (var i = 0u; i <= n; i++) {
-    for (var j = 0u; i + j <= n; j++) {
+  for (var i = local / 8u; i <= n; i += 8u) {
+    for (var j = local % 8u; i + j <= n; j += 8u) {
       heat(a + (b - a) * (f32(i) / f32(n)) + (c - a) * (f32(j) / f32(n)), amount);
     }
   }
 }`;
 
-/** Velocity carried by itself, then pushed: hot gas rises, turbulence swirls it, wind bends it. */
+/**
+ * Velocity carried by itself, then pushed: hot gas rises, turbulence swirls it, wind bends it.
+ * The last frame's gas it reads is copied on for advectGas to carry.
+ */
 const advectVelocity = common + `
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -92,11 +104,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let uvw = (vec3<f32>(c) + 0.5) / vec3<f32>(DIMS);
   var v = textureSampleLevel(velocity, bilinear, uvw - travel(textureLoad(velocity, c, 0).xyz, dt), 0.0).xyz;
   let dye = textureLoad(gas, c, 0);
+  textureStore(gasCopy, c, dye);
   let heat = dye.g;
   v.y += (heat * uniforms.buoyancy - dye.r * 0.4) * dt;
-  let q = centre(c) * 2.6 + vec3<f32>(0.0, -time() * 1.4, time() * 0.3);
-  let swirl = vec3<f32>(noise(q), noise(q + vec3<f32>(31.4, 7.1, 2.7)), noise(q + vec3<f32>(-5.2, 19.3, 11.9))) - 0.5;
-  v += swirl * uniforms.turbulence * min(heat, 1.5) * dt;
+  // The swirl is scaled by the heat: a cold cell skips its noise.
+  if heat != 0.0 {
+    let q = centre(c) * 2.6 + vec3<f32>(0.0, -time() * 1.4, time() * 0.3);
+    let swirl = vec3<f32>(noise(q), noise(q + vec3<f32>(31.4, 7.1, 2.7)), noise(q + vec3<f32>(-5.2, 19.3, 11.9))) - 0.5;
+    v += swirl * uniforms.turbulence * min(heat, 1.5) * dt;
+  }
   v += uniforms.wind * min(heat + dye.r, 1.0) * dt;
   v *= max(1.0 - 0.5 * dt, 0.0);
   let walls = min(vec3<f32>(c), vec3<f32>(DIMS - 1 - c));
@@ -146,44 +162,77 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   textureStore(next, c, vec4<f32>(v, 0.0));
 }`;
 
-/** Smoke (r), heat (g) and age (b) carried by the flow, cooling and thinning, fed where the fox is. */
+/**
+ * Smoke (r), heat (g) and age (b) carried by the flow, cooling and thinning, fed where the fox is.
+ * The cells the box could draw are bounded for it, in whole workgroups (4x4x4 cells): those with
+ * smoke (bounds 0-5) and those that glow (6-11), per axis the largest of DIMS - cell (0-2, 6-8)
+ * and of cell + 1 (3-5, 9-11), 0 when there are none.
+ */
 const advectGas = common + `
-@compute @workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  if outside(id) { return; }
-  let c = vec3<i32>(id);
-  let dt = step_time();
-  let uvw = (vec3<f32>(c) + 0.5) / vec3<f32>(DIMS);
-  let back = uvw - travel(textureLoad(velocity, c, 0).xyz, dt);
-  let dye = textureSampleLevel(gas, bilinear, back, 0.0);
-  var smoke = dye.r * max(1.0 - uniforms.dissipation * dt, 0.0);
-  var heat = dye.g * max(1.0 - uniforms.cooling * dt, 0.0);
-  var age = textureLoad(gas, at(vec3<i32>(floor(back * vec3<f32>(DIMS)))), 0).b + dt;
-  let hits = f32(atomicExchange(&burning[index(c)], 0u)) / ${DEPOSIT}.0;
-  if hits > 0.0 {
-    let flicker = noise(centre(c) * 9.0 + vec3<f32>(0.0, -time() * 2.5, time() * 0.7)) * 0.85 + 0.15;
-    let added = hits * flicker * uniforms.emit * dt;
-    smoke += added;
-    heat = min(heat + added * uniforms.heat, 4.0);
-    age = mix(age, 0.0, min(added / max(smoke, 0.001), 1.0));
-  }
-  if smoke <= 0.01 { age = 0.0; }
-  textureStore(next, c, vec4<f32>(smoke, heat, age, 1.0));
-}`;
+var<workgroup> seen: array<u32, 64>;
 
-const copy = common + `
 @compute @workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  if outside(id) { return; }
-  textureStore(next, vec3<i32>(id), textureLoad(source, vec3<i32>(id), 0));
+fn main(
+  @builtin(global_invocation_id) id: vec3<u32>,
+  @builtin(workgroup_id) group: vec3<u32>,
+  @builtin(local_invocation_index) local: u32,
+) {
+  var flags = 0u;
+  if !outside(id) {
+    let c = vec3<i32>(id);
+    let dt = step_time();
+    let uvw = (vec3<f32>(c) + 0.5) / vec3<f32>(DIMS);
+    let back = uvw - travel(textureLoad(velocity, c, 0).xyz, dt);
+    let dye = textureSampleLevel(gas, bilinear, back, 0.0);
+    var smoke = dye.r * max(1.0 - uniforms.dissipation * dt, 0.0);
+    var heat = dye.g * max(1.0 - uniforms.cooling * dt, 0.0);
+    var age = textureLoad(gas, at(vec3<i32>(floor(back * vec3<f32>(DIMS)))), 0).b + dt;
+    let cell = index(c);
+    let deposit = atomicLoad(&burning[cell]);
+    if deposit != 0u { atomicStore(&burning[cell], 0u); }
+    let hits = f32(deposit) / ${DEPOSIT}.0;
+    if hits > 0.0 {
+      let flicker = noise(centre(c) * 9.0 + vec3<f32>(0.0, -time() * 2.5, time() * 0.7)) * 0.85 + 0.15;
+      let added = hits * flicker * uniforms.emit * dt;
+      smoke += added;
+      heat = min(heat + added * uniforms.heat, 4.0);
+      age = mix(age, 0.0, min(added / max(smoke, 0.001), 1.0));
+    }
+    if smoke <= 0.01 { age = 0.0; }
+    textureStore(next, c, vec4<f32>(smoke, heat, age, 1.0));
+    // A filtered sample above a level has a cell above it among its 8: 3/4 of the level leaves
+    // room for the filter's and half floats' rounding.
+    flags = select(0u, 1u, smoke > ${VISIBLE * 0.75}) | select(0u, 2u, heat > ${GLOW * 0.75});
+  }
+  seen[local] = flags;
+  workgroupBarrier();
+  if local < 12u {
+    var found = 0u;
+    for (var i = 0u; i < 64u; i++) { found |= seen[i]; }
+    if (found & (1u + local / 6u)) != 0u {
+      var below = vec3<u32>(DIMS) - group * 4u;
+      var above = group * 4u + 4u;
+      atomicMax(&bounds[local], select(below[local % 3u], above[local % 3u], local % 6u >= 3u));
+    }
+  }
 }`;
 
 /** The box marches the camera's ray through the volume, adding the light of its heat. */
 const march = common + `
 fn ramp(t: f32) -> vec3<f32> {
-  var color = mix(vec3<f32>(0.0), vec3<f32>(1.0, 0.0, 0.0), smoothstep(0.05, 0.35, t));
+  var color = mix(vec3<f32>(0.0), vec3<f32>(1.0, 0.0, 0.0), smoothstep(${GLOW}, 0.35, t));
   color = mix(color, vec3<f32>(1.0, 0.171, 0.0015), smoothstep(0.35, 0.65, t));
   return mix(color, vec3<f32>(1.0, 0.79, 0.262), smoothstep(0.65, 1.0, t));
+}
+
+/** Where the ray enters and leaves the box of advectGas's bounds from first on (0: smoke, 6: glow),
+ *  widened by a cell: the half a sample's filter reaches and a half to spare. */
+fn reach(first: u32, eye: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
+  let low = ORIGIN + (vec3<f32>(DIMS) - vec3<f32>(f32(bounds[first]), f32(bounds[first + 1u]), f32(bounds[first + 2u])) - 1.0) * H;
+  let high = ORIGIN + (vec3<f32>(f32(bounds[first + 3u]), f32(bounds[first + 4u]), f32(bounds[first + 5u])) + 1.0) * H;
+  let a = (low - eye) / dir;
+  let b = (high - eye) / dir;
+  return vec2<f32>(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)));
 }
 
 fn fragment(in: VertexOutput) -> vec4<f32> {
@@ -203,19 +252,44 @@ fn fragment(in: VertexOutput) -> vec4<f32> {
   let steps = 72;
   let span = (far - near) / f32(steps);
   let jitter = fract(sin(dot(in.position.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
-  var p = eye + dir * (near + span * jitter);
+  // Only the steps that can change the light sample: from the first that can see smoke to the
+  // last that can see it glow (after it, nothing adds light), and a step more on either side.
+  var first = 1.0;
+  var last = 0.0;
+  if bounds[3] != 0u && bounds[9] != 0u {
+    let smoky = reach(0u, eye, dir);
+    let glowing = reach(6u, eye, dir);
+    first = ceil((smoky.x - near) / span - jitter) - 1.0;
+    last = floor((min(smoky.y, glowing.y) - near) / span - jitter) + 1.0;
+  }
+  let start = eye + dir * (near + span * jitter);
+  // Behind the last step that glows nothing adds light, so that step is looked for from the back,
+  // without the noise. Those positions are figured from the start rather than stepped to, a
+  // rounding off the march's, so it looks for half the glow.
+  if last > f32(steps - 1) { last = f32(steps - 1); }
+  while last >= max(first, 0.0) {
+    let q = start + dir * span * last;
+    if textureSampleLevel(gas, bilinear, (q - ORIGIN) / size, 0.0).g > ${GLOW / 2} { break; }
+    last -= 1.0;
+  }
+  var p = start;
   var light = vec3<f32>(0.0);
   var through = 1.0;
   for (var i = 0; i < steps; i++) {
-    let dye = textureSampleLevel(gas, bilinear, (p - ORIGIN) / size, 0.0);
-    if dye.r > 0.002 {
-      let detail = noise(p * 5.5 + vec3<f32>(0.0, -dye.b * 0.8 - time() * 0.6, 0.0)) * 0.35 + 0.85;
-      let smoke = dye.r * detail;
-      let heat = max(dye.g, 0.0);
-      let fire = ramp(clamp(heat, 0.0, 1.0)) * pow(heat, uniforms.spread) * uniforms.intensity;
-      light += through * fire * (smoke + 0.15) * span;
-      through *= exp(-smoke * uniforms.absorb * span);
+    if f32(i) > last { break; }
+    if f32(i) >= first {
+      let dye = textureSampleLevel(gas, bilinear, (p - ORIGIN) / size, 0.0);
+      if dye.r > ${VISIBLE} {
+        let detail = noise(p * 5.5 + vec3<f32>(0.0, -dye.b * 0.8 - time() * 0.6, 0.0)) * 0.35 + 0.85;
+        let smoke = dye.r * detail;
+        let heat = max(dye.g, 0.0);
+        let fire = ramp(clamp(heat, 0.0, 1.0)) * pow(heat, uniforms.spread) * uniforms.intensity;
+        light += through * fire * (smoke + 0.15) * span;
+        through *= exp(-smoke * uniforms.absorb * span);
+      }
     }
+    // Advanced over skipped steps too: each sample lands exactly where stepping through all of
+    // them puts it.
     p += dir * span;
   }
   return vec4<f32>(light, 1.0);
@@ -226,17 +300,22 @@ const linear = { sampler: "linear" } as const;
 const read = (texture: string) => ({ texture });
 const write = (texture: string) => ({ texture, access: "write" }) as const;
 
-/** The simulation's resources and passes (in the order each frame runs them) and the box drawing it. */
-export function FireVolume(props: {
-  triangles: number; points: string; indices: string; emit: number; wind: [number, number, number]; intensity: number;
+/**
+ * The simulation's resources and passes (in the order each frame runs them) and the box drawing it.
+ * `wind`: its z (m/s). Each frame's gas goes into gasB, which the box draws; the next frame's
+ * advectVelocity copies it into gasA, which advectGas carries.
+ */
+export const FireVolume = memo(function FireVolume(props: {
+  triangles: number; points: string; indices: string; emit: number; wind: number; intensity: number;
 }) {
   const cells = [DIMS[0], DIMS[1], DIMS[2]];
+  const bounds = (type: string) => ({ buffer: "gasBounds", access: "read_write", type }) as const;
   const jacobiPasses = Array.from({ length: JACOBI_STEPS }, (_, step) => {
     const [from, to] = step % 2 === 0 ? ["pressureA", "pressureB"] : ["pressureB", "pressureA"];
     return <compute onError={report} key={`jacobi${step}`} code={jacobi} workgroups={GRID}
       bindings={{ pressure: read(from), spread: read("divergence"), next: write(to) }} />;
   });
-  return [
+  return <>{[
     <texture onError={report} key="velocityA" name="velocityA" size={cells} />,
     <texture onError={report} key="velocityB" name="velocityB" size={cells} />,
     <texture onError={report} key="gasA" name="gasA" size={cells} />,
@@ -245,15 +324,17 @@ export function FireVolume(props: {
     <texture onError={report} key="pressureA" name="pressureA" size={cells} format="r32float" />,
     <texture onError={report} key="pressureB" name="pressureB" size={cells} format="r32float" />,
     <buffer onError={report} key="burning" name="burning" size={CELLS * 4} dataType="u32" />,
-    <compute onError={report} key="splat" code={splat} workgroups={Math.ceil(props.triangles / 64)}
+    <buffer onError={report} key="gasBounds" name="gasBounds" size={12 * 4} dataType="u32" />,
+    <compute onError={report} key="splat" code={splat} workgroups={props.triangles}
       bindings={{
         points: { buffer: props.points, type: "array<vec4<f32>>" },
         triangles: { buffer: props.indices, type: "array<u32>" },
         burning: { buffer: "burning", access: "read_write", type: "array<atomic<u32>>" },
+        bounds: bounds("array<u32>"),
       }} />,
     <compute onError={report} key="advectVelocity" code={advectVelocity} workgroups={GRID}
-      uniforms={{ buoyancy: 6.5, turbulence: 26, wind: props.wind }}
-      bindings={{ velocity: read("velocityA"), gas: read("gasA"), bilinear: linear, next: write("velocityB") }} />,
+      uniforms={{ buoyancy: 6.5, turbulence: 26, wind: [0, 0, props.wind] }}
+      bindings={{ velocity: read("velocityA"), gas: read("gasB"), bilinear: linear, next: write("velocityB"), gasCopy: write("gasA") }} />,
     <compute onError={report} key="divergencePass" code={divergence} workgroups={GRID}
       bindings={{ velocity: read("velocityB"), next: write("divergence") }} />,
     ...jacobiPasses,
@@ -262,11 +343,11 @@ export function FireVolume(props: {
     <compute onError={report} key="advectGas" code={advectGas} workgroups={GRID}
       uniforms={{ emit: props.emit, heat: 1.6, cooling: 2, dissipation: 1.4 }}
       bindings={{ gas: read("gasA"), velocity: read("velocityA"), bilinear: linear,
-        burning: { buffer: "burning", access: "read_write", type: "array<atomic<u32>>" }, next: write("gasB") }} />,
-    <compute onError={report} key="copy" code={copy} workgroups={GRID} bindings={{ source: read("gasB"), next: write("gasA") }} />,
+        burning: { buffer: "burning", access: "read_write", type: "array<atomic<u32>>" }, next: write("gasB"),
+        bounds: bounds("array<atomic<u32>>") }} />,
     <mesh onError={report} key="volume" geometry={{ type: "box", size: SIZE }} position={CENTER}
       material={{ blend: "additive", side: "double", shader: { code: march,
         uniforms: { intensity: props.intensity, spread: 2, absorb: 2.5 },
-        bindings: { gas: read("gasA"), bilinear: linear } } }} />,
-  ];
-}
+        bindings: { gas: read("gasB"), bilinear: linear, bounds: { buffer: "gasBounds", type: "array<u32>" } } } }} />,
+  ]}</>;
+});

@@ -27,7 +27,7 @@ use bevy::render::storage::GpuShaderBuffer;
 use bevy::shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use wgpu::naga;
 
 /// What a shader material's pipelines are made from: equal specs share them.
@@ -139,7 +139,8 @@ impl Composer {
 pub(crate) enum Found {
     /// Bevy would make it invalid: the device would reach no one but the whole scene with it.
     Error(String),
-    /// A module it imports is still loading: checked again with a new material.
+    /// A module it imports is still loading: checked again with a new material. Or the check's
+    /// composer went with the last shader material, so no node wears it.
     Unready,
 }
 
@@ -147,7 +148,9 @@ pub(crate) enum Found {
 /// no error scope catches the device's validation): its bind group layouts together, and the
 /// app's use of the material's bindings in each of its stages, as wgpu validates them.
 pub(crate) struct Check {
-    composer: Arc<Mutex<Composer>>,
+    /// Bevy's pipeline cache keeps each check for the app's life: the composer is the world's,
+    /// freed with its last shader material.
+    composer: Weak<Mutex<Composer>>,
     device: wgpu::Device,
     /// The material's bindings' WGSL names, by binding.
     names: Vec<String>,
@@ -156,16 +159,22 @@ pub(crate) struct Check {
 
 impl Check {
     pub(crate) fn new(
-        composer: Arc<Mutex<Composer>>,
+        composer: &Arc<Mutex<Composer>>,
         device: wgpu::Device,
         names: Vec<String>,
     ) -> Self {
         Self {
-            composer,
+            composer: Arc::downgrade(composer),
             device,
             names,
             found: Mutex::new(None),
         }
+    }
+
+    /// The composer it checks with (tests).
+    #[cfg(test)]
+    pub(crate) fn composer(&self) -> Weak<Mutex<Composer>> {
+        self.composer.clone()
     }
 
     /// What the checks so far found, once.
@@ -177,6 +186,9 @@ impl Check {
     }
 
     fn pipeline(&self, spec: &Spec, descriptor: &RenderPipelineDescriptor) -> Result<(), Found> {
+        let Some(composer) = self.composer.upgrade() else {
+            return Err(Found::Unready);
+        };
         let device = &self.device;
         scoped(device, || {
             let groups: Vec<wgpu::BindGroupLayout> = descriptor
@@ -205,7 +217,7 @@ impl Check {
             stages.push((wgpu::ShaderStages::FRAGMENT, &fragment.shader_defs));
         }
         let composed: Vec<_> = {
-            let mut composer = self.composer.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut composer = composer.lock().unwrap_or_else(PoisonError::into_inner);
             stages
                 .into_iter()
                 .map(|(stage, defs)| (stage, composer.cache.get(0, spec.shader.id(), defs)))

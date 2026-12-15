@@ -6,16 +6,24 @@ use super::props;
 use super::shader::{self, ShaderMaterial};
 use crate::protocol::Node;
 use crate::tree::Tree;
-use bevy::app::{PanicHandlerPlugin, PluginsState, TerminalCtrlCHandlerPlugin};
+use bevy::app::{FixedMain, PanicHandlerPlugin, PluginsState, TerminalCtrlCHandlerPlugin};
 use bevy::asset::io::{AssetSourceBuilder, file::FileAssetReader};
 use bevy::asset::{AssetMetaCheck, RecursiveDependencyLoadState, UnapprovedPathMode};
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::camera::{Hdr, ManualTextureViewHandle, RenderTarget, ScalingMode};
+use bevy::ecs::component::Mutable;
 use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::query::QueryState;
 use bevy::ecs::reflect::AppTypeRegistry;
+use bevy::ecs::schedule::{
+    MultiThreadedExecutor, ScheduleLabel, Schedules, SingleThreadedExecutor,
+};
 use bevy::ecs::system::SystemState;
 use bevy::gltf::Gltf;
+use bevy::light::cluster::GlobalClusterSettings;
+use bevy::light::{DirectionalLightShadowMap, PointLightShadowMap, SimulationLightSystems};
 use bevy::mesh::MeshTag;
+use bevy::pbr::PbrPlugin;
 use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings, RayCastVisibility};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -29,7 +37,7 @@ use bevy::render::renderer::{
 use bevy::render::settings::RenderCreation;
 use bevy::render::texture::{ManualTextureView, ManualTextureViews};
 use bevy::render::view::{Msaa, Tonemapping};
-use bevy::render::{RenderApp, RenderPlugin};
+use bevy::render::{ExtractSchedule, RenderApp, RenderPlugin, RenderStartup};
 use bevy::shader::{ShaderCacheError, ShaderImport};
 use bevy::transform::TransformSystems;
 use bevy::window::{ExitCondition, WindowPlugin};
@@ -44,6 +52,71 @@ use vello::peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
 const FILES: &str = "tarve";
 /// The render target's format: Bevy writes sRGB, the bytes Vello and the CPU renderers read.
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// Bevy clusters lights on the GPU (its default: five passes and a readback per view each frame,
+/// a new world's first frames left without its point and spot lights); false clusters them on
+/// the CPU.
+const GPU_CLUSTERING: bool = false;
+/// Bevy's schedules run on the calling thread until a scene has this many meshes (`Mesh3d`
+/// entities: meshes, `<instances>`' copies, models' primitives), on its thread pool (its default)
+/// from then until it has under 3/4 of it: its systems' work grows with the meshes, the cost of
+/// handing them to the pool's threads does not. 0: always on the pool; `usize::MAX`: never.
+const MULTI_THREADED_FROM: usize = 10_000;
+
+/// How a scene's Bevy works where either way draws the same picture (`tests.rs` compares them).
+#[derive(Clone, Copy)]
+pub(crate) struct Setup {
+    pub gpu_clustering: bool,
+    /// `MULTI_THREADED_FROM`.
+    pub multi_threaded_from: usize,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            gpu_clustering: GPU_CLUSTERING,
+            multi_threaded_from: MULTI_THREADED_FROM,
+        }
+    }
+}
+
+/// Whether Bevy's schedules run on its thread pool in a scene of `meshes`, given whether they do
+/// `now` and the meshes they do `from` (`MULTI_THREADED_FROM`).
+fn runs_multi_threaded(meshes: usize, now: bool, from: usize) -> bool {
+    meshes >= if now { from - from / 4 } else { from }
+}
+
+/// Runs the schedules of `app` and its sub-apps on Bevy's thread pool as Bevy makes them, or all
+/// on the calling thread.
+fn set_executors(app: &mut App, multi_threaded: bool) {
+    // Those Bevy runs on the calling thread (`MainSchedulePlugin`, `RenderPlugin`): they run the
+    // others.
+    let single = [
+        Main.intern(),
+        FixedMain.intern(),
+        RunFixedMainLoop.intern(),
+        RenderStartup.intern(),
+    ];
+    let apps = app.sub_apps_mut();
+    for world in std::iter::once(apps.main.world_mut()).chain(
+        apps.sub_apps
+            .values_mut()
+            .map(|sub_app| sub_app.world_mut()),
+    ) {
+        for (_, schedule) in world.resource_mut::<Schedules>().iter_mut() {
+            if multi_threaded && !single.contains(&schedule.label()) {
+                schedule.set_executor(MultiThreadedExecutor::new());
+            } else {
+                schedule.set_executor(SingleThreadedExecutor::new());
+            }
+            // A new executor applies the commands at the schedule's end: Bevy's `ExtractPlugin`
+            // leaves the extraction's to the render schedule.
+            if schedule.label() == ExtractSchedule.intern() {
+                schedule.set_apply_final_deferred(false);
+            }
+        }
+    }
+}
 
 /// The GPU a scene renders on: Vello's own (drawn in the same frame) or one of its own.
 #[derive(Clone)]
@@ -119,6 +192,89 @@ fn face_camera(
             scale: scale * local.scale,
         }));
     }
+}
+
+/// Whether a light shining `color` at `intensity` darkens anything by its shadow: one at no
+/// intensity or black adds nothing, shadowed or not. It still casts: Bevy chooses which lights it
+/// draws, and which have shadows, by whether they cast.
+fn shines(color: Color, intensity: f32) -> bool {
+    let LinearRgba {
+        red, green, blue, ..
+    } = color.to_linear();
+    intensity != 0.0 && [red, green, blue] != [0.0; 3]
+}
+
+/// Sizes the shadow maps Bevy makes for every view to the shown lights casting shadows: those of
+/// a kind no shown light shining casts get one texel, as Bevy samples them only for a light that
+/// casts and renders only lights shown. Spot lights' shadows are layers of the directional
+/// lights' texture, at its size.
+fn size_shadow_maps(
+    points: Query<(&PointLight, &InheritedVisibility)>,
+    directionals: Query<(&DirectionalLight, &InheritedVisibility)>,
+    spots: Query<(&SpotLight, &InheritedVisibility)>,
+    mut point_map: ResMut<PointLightShadowMap>,
+    mut directional_map: ResMut<DirectionalLightShadowMap>,
+) {
+    let point = if points.iter().any(|(light, shown)| {
+        light.shadow_maps_enabled && shown.get() && shines(light.color, light.intensity)
+    }) {
+        PointLightShadowMap::default().size
+    } else {
+        1
+    };
+    if point_map.size != point {
+        point_map.size = point;
+    }
+    let directional = if directionals.iter().any(|(light, shown)| {
+        light.shadow_maps_enabled && shown.get() && shines(light.color, light.illuminance)
+    }) || spots.iter().any(|(light, shown)| {
+        light.shadow_maps_enabled && shown.get() && shines(light.color, light.intensity)
+    }) {
+        DirectionalLightShadowMap::default().size
+    } else {
+        1
+    };
+    if directional_map.size != directional {
+        directional_map.size = directional;
+    }
+}
+
+/// The light an entity has, of one of the kinds a light node makes.
+type AnyLight<'a> = AnyOf<(&'a DirectionalLight, &'a PointLight, &'a SpotLight)>;
+
+/// Puts the lights just hidden, by their own `visible` or an ancestor's, on again: Bevy renders a
+/// hidden light no more, but its shadow views hold the shadow maps they rendered into until the
+/// light goes.
+fn let_go_of_hidden_lights(
+    mut commands: Commands,
+    hidden: Query<(Entity, &InheritedVisibility, AnyLight), Changed<InheritedVisibility>>,
+) {
+    for (entity, shown, (directional, point, spot)) in &hidden {
+        if shown.get() {
+            continue;
+        }
+        let mut entity = commands.entity(entity);
+        if let Some(light) = directional {
+            entity.remove::<DirectionalLight>().insert(*light);
+        }
+        if let Some(light) = point {
+            entity.remove::<PointLight>().insert(*light);
+        }
+        if let Some(light) = spot {
+            entity.remove::<SpotLight>().insert(*light);
+        }
+    }
+}
+
+/// Puts `light` on `entity`: over the light of its kind it has (whose shadow views Bevy keeps),
+/// else in place of the light it has (Bevy drops that one's views).
+fn put_light<L: Component<Mutability = Mutable>>(entity: &mut EntityWorldMut<'_>, light: L) {
+    if let Some(mut current) = entity.get_mut::<L>() {
+        *current = light;
+        return;
+    }
+    entity.remove::<(DirectionalLight, PointLight, SpotLight)>();
+    entity.insert(light);
 }
 
 /// A material as Bevy holds it: a StandardMaterial, or the app's shader.
@@ -405,8 +561,16 @@ pub(crate) struct World {
     indices_due: bool,
     /// The shader materials' WESL modules, by source: equal sources share one.
     shaders: HashMap<String, AssetId<Shader>>,
-    /// What checks their pipelines: made with the first shader material.
+    /// What checks their pipelines: made with the first shader material, let go with the last.
     composer: Option<Arc<Mutex<shader::Composer>>>,
+    /// The entities moving by themselves, looked for at each frame.
+    motions: QueryState<&'static Motion>,
+    /// The meshes, counted at each frame (`choose_executors`).
+    mesh_entities: QueryState<(), With<Mesh3d>>,
+    /// `Setup::multi_threaded_from`.
+    multi_threaded_from: usize,
+    /// Bevy's schedules run on its thread pool, not the calling thread.
+    multi_threaded: bool,
     /// Shader modules made so far, which name them.
     shaders_made: u64,
     pipeline_watch: PipelineWatch,
@@ -516,7 +680,7 @@ pub(crate) fn scene_event(id: &str, event: &str, extra: Value) -> Value {
     value
 }
 
-fn build_app(gpu: &Gpu, fault: &super::Fault) -> App {
+fn build_app(gpu: &Gpu, fault: &super::Fault, setup: Setup) -> App {
     let mut app = App::new();
     app.register_asset_source(
         FILES,
@@ -548,6 +712,11 @@ fn build_app(gpu: &Gpu, fault: &super::Fault) -> App {
                 synchronous_pipeline_compilation: cfg!(test),
                 ..Default::default()
             })
+            .set(PbrPlugin {
+                // Scenes render forward: no camera has a deferred prepass.
+                add_default_deferred_lighting_plugin: false,
+                ..Default::default()
+            })
             .add_after::<RenderPlugin>(TakeFaults {
                 fault: fault.clone(),
                 device: gpu.device.clone(),
@@ -560,16 +729,36 @@ fn build_app(gpu: &Gpu, fault: &super::Fault) -> App {
             // Tarve's pointer input picks (`World::pick`); Bevy has no window to read it from.
             .disable::<bevy::picking::input::PointerInputPlugin>()
             .disable::<bevy::picking::PickingPlugin>()
-            .disable::<bevy::picking::InteractionPlugin>(),
+            .disable::<bevy::picking::InteractionPlugin>()
+            // Nor keys, a mouse or a screen reader: the host's window has them.
+            .disable::<bevy::input::InputPlugin>()
+            .disable::<bevy::a11y::AccessibilityPlugin>(),
     );
     // Bevy takes no plugin once the app is finished: shader materials are ready in every scene.
     app.add_plugins(MaterialPlugin::<ShaderMaterial>::default());
+    #[cfg(test)]
+    if super::bench::RENDER_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed) {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.add_systems(Update, animate);
+    app.add_systems(
+        PostUpdate,
+        (
+            size_shadow_maps.before(SimulationLightSystems::UpdateDirectionalLightCascades),
+            let_go_of_hidden_lights,
+        )
+            .after(VisibilitySystems::VisibilityPropagate),
+    );
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
     app.finish();
     app.cleanup();
+    if !setup.gpu_clustering {
+        app.world_mut()
+            .resource_mut::<GlobalClusterSettings>()
+            .gpu_clustering = None;
+    }
     app
 }
 
@@ -577,12 +766,24 @@ impl World {
     /// A world on `gpu` whose start tells `fault` what goes wrong on the device; the scenes
     /// then take its callbacks back (`Backend::take_back`).
     pub(crate) fn new(gpu: &Gpu, fault: &super::Fault) -> Self {
-        let mut app = build_app(gpu, fault);
+        Self::with_setup(gpu, fault, Setup::default())
+    }
+
+    /// `new` with its Bevy working as `setup` says.
+    pub(crate) fn with_setup(gpu: &Gpu, fault: &super::Fault, setup: Setup) -> Self {
+        let mut app = build_app(gpu, fault, setup);
+        // A new scene has no meshes.
+        let multi_threaded = runs_multi_threaded(0, false, setup.multi_threaded_from);
+        if !multi_threaded {
+            set_executors(&mut app, false);
+        }
         let world = app.world_mut();
         let root = world
             .spawn((Transform::default(), Visibility::default()))
             .id();
         let pick_state = SystemState::new(world);
+        let motions = world.query::<&Motion>();
+        let mesh_entities = world.query_filtered::<(), With<Mesh3d>>();
         Self {
             app,
             gpu: gpu.clone(),
@@ -601,6 +802,10 @@ impl World {
             indices_due: false,
             shaders: HashMap::new(),
             composer: None,
+            motions,
+            mesh_entities,
+            multi_threaded_from: setup.multi_threaded_from,
+            multi_threaded,
             shaders_made: 0,
             pipeline_watch: PipelineWatch::default(),
             dirty: true,
@@ -974,7 +1179,7 @@ impl World {
             && state.generation == work.generation()
         {
             if let Some(buffer) = &state.uniforms
-                && let Some((_, bytes)) = gpu::uniform_block(&shader.bindings.uniforms)
+                && let Some(bytes) = gpu::uniform_bytes(&shader.bindings.uniforms)
             {
                 self.gpu.queue.write_buffer(buffer, 0, &bytes);
             }
@@ -1015,15 +1220,12 @@ impl World {
             .map(|(name, _)| name.clone())
             .chain(layout.uniforms.as_ref().map(|_| "uniforms".to_string()))
             .collect();
-        let composer = self
-            .composer
-            .get_or_insert_with(|| {
-                Arc::new(Mutex::new(shader::Composer::new(
-                    self.app.world(),
-                    &self.gpu.device.limits(),
-                )))
-            })
-            .clone();
+        let composer = self.composer.get_or_insert_with(|| {
+            Arc::new(Mutex::new(shader::Composer::new(
+                self.app.world(),
+                &self.gpu.device.limits(),
+            )))
+        });
         let check = Arc::new(shader::Check::new(composer, self.gpu.device.clone(), names));
         let handle = self.shader(shader::source(shader, &layout.wgsl));
         let key = shader::Key(Arc::new(shader::Spec {
@@ -1171,26 +1373,31 @@ impl World {
             props::Kind::Light(light) => {
                 let color = srgba(light.color);
                 let mut entity = self.app.world_mut().entity_mut(entity);
-                entity.remove::<(DirectionalLight, PointLight, SpotLight)>();
                 match light.kind {
                     props::LightType::Directional => {
                         let default = DirectionalLight::default();
-                        entity.insert(DirectionalLight {
-                            color,
-                            illuminance: light.intensity.unwrap_or(default.illuminance),
-                            shadow_maps_enabled: light.shadows,
-                            ..default
-                        });
+                        put_light(
+                            &mut entity,
+                            DirectionalLight {
+                                color,
+                                illuminance: light.intensity.unwrap_or(default.illuminance),
+                                shadow_maps_enabled: light.shadows,
+                                ..default
+                            },
+                        );
                     }
                     props::LightType::Point => {
                         let default = PointLight::default();
-                        entity.insert(PointLight {
-                            color,
-                            intensity: light.intensity.unwrap_or(default.intensity),
-                            range: light.range.unwrap_or(default.range),
-                            shadow_maps_enabled: light.shadows,
-                            ..default
-                        });
+                        put_light(
+                            &mut entity,
+                            PointLight {
+                                color,
+                                intensity: light.intensity.unwrap_or(default.intensity),
+                                range: light.range.unwrap_or(default.range),
+                                shadow_maps_enabled: light.shadows,
+                                ..default
+                            },
+                        );
                     }
                     props::LightType::Spot => {
                         let default = SpotLight::default();
@@ -1198,15 +1405,18 @@ impl World {
                             .angle
                             .unwrap_or(default.outer_angle)
                             .clamp(0.0, std::f32::consts::FRAC_PI_2);
-                        entity.insert(SpotLight {
-                            color,
-                            intensity: light.intensity.unwrap_or(default.intensity),
-                            range: light.range.unwrap_or(default.range),
-                            outer_angle: outer,
-                            inner_angle: default.inner_angle.min(outer),
-                            shadow_maps_enabled: light.shadows,
-                            ..default
-                        });
+                        put_light(
+                            &mut entity,
+                            SpotLight {
+                                color,
+                                intensity: light.intensity.unwrap_or(default.intensity),
+                                range: light.range.unwrap_or(default.range),
+                                outer_angle: outer,
+                                inner_angle: default.inner_angle.min(outer),
+                                shadow_maps_enabled: light.shadows,
+                                ..default
+                            },
+                        );
                     }
                 }
             }
@@ -1215,13 +1425,19 @@ impl World {
                 let worn = record.material.clone();
                 let look = self.material(id, record, &material);
                 let mut entity = self.app.world_mut().entity_mut(entity);
-                entity.insert((
-                    Mesh3d(mesh),
-                    Pick {
+                // Put on again, the same mesh would be bounded, extracted and specialized again.
+                if entity
+                    .get::<Mesh3d>()
+                    .is_none_or(|current| current.0 != mesh)
+                {
+                    entity.insert(Mesh3d(mesh));
+                }
+                if !entity.contains::<Pick>() {
+                    entity.insert(Pick {
                         node: id.clone(),
                         index: None,
-                    },
-                ));
+                    });
+                }
                 // A StandardMaterial changes in place: the entity keeps wearing it.
                 if look != worn {
                     Look::put(look.as_ref(), &mut entity, None);
@@ -1637,8 +1853,7 @@ impl World {
         if playing {
             return true;
         }
-        world
-            .query::<&Motion>()
+        self.motions
             .iter(world)
             .any(|motion| motion.tween.is_some() || motion.spin != Vec3::ZERO)
     }
@@ -1665,6 +1880,10 @@ impl World {
         if std::mem::take(&mut self.indices_due) {
             self.write_indices();
         }
+        if self.composer.is_some() && self.records.values().all(|record| record.shader.is_none()) {
+            self.composer = None;
+        }
+        self.choose_executors();
         self.update();
         let was_busy = self.busy;
         self.dirty = false;
@@ -1678,6 +1897,18 @@ impl World {
         self.busy = self.pipelines_pending() || self.loading();
         // The render after the last pipeline or file came in shows everything.
         self.dirty |= was_busy && !self.busy;
+    }
+
+    /// Runs Bevy's schedules on its thread pool or the calling thread as the scene's meshes now
+    /// say (`MULTI_THREADED_FROM`): either draws the same picture.
+    fn choose_executors(&mut self) {
+        let meshes = self.mesh_entities.iter(self.app.world()).len();
+        let multi_threaded =
+            runs_multi_threaded(meshes, self.multi_threaded, self.multi_threaded_from);
+        if multi_threaded != self.multi_threaded {
+            self.multi_threaded = multi_threaded;
+            set_executors(&mut self.app, multi_threaded);
+        }
     }
 
     /// What checking the shader materials' pipelines found as Bevy specialized them: an error is
@@ -1981,6 +2212,16 @@ impl World {
             }
         }
         // Players of models spawned since: found among the model's descendants.
+        let waiting = self.records.values().any(|record| {
+            record
+                .model
+                .as_ref()
+                .and_then(|model| model.playing.as_ref())
+                .is_some_and(|playing| playing.3.is_empty())
+        });
+        if !waiting {
+            return;
+        }
         let mut players = world.query_filtered::<Entity, With<AnimationPlayer>>();
         let found: Vec<Entity> = players.iter(world).collect();
         for record in self.records.values_mut() {
@@ -2016,6 +2257,18 @@ impl World {
     #[cfg(test)]
     pub(crate) fn bevy_world(&mut self) -> &mut bevy::prelude::World {
         self.app.world_mut()
+    }
+
+    /// Bevy's render world (tests).
+    #[cfg(test)]
+    pub(crate) fn render_world(&mut self) -> &mut bevy::prelude::World {
+        self.app.sub_app_mut(RenderApp).world_mut()
+    }
+
+    /// Whether Bevy's schedules run on its thread pool (tests).
+    #[cfg(test)]
+    pub(crate) fn multi_threaded(&self) -> bool {
+        self.multi_threaded
     }
 
     /// The contents of the `<buffer>` named `name` (tests).

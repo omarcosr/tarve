@@ -2456,9 +2456,9 @@ fn a_models_vertices_are_written_when_their_workgroups_overflow_one_dimension_of
 fn a_model_whose_vertices_to_skin_overflow_a_gpu_buffer_is_told_to_its_model_not_the_device() {
     let _turn = gpu_turn();
     // Bevy's mesh buffers take a little over 1 MiB: a GPU whose buffers hold 1.25 MiB, and a
-    // model whose 48 bytes per vertex to skin take more.
+    // model whose 36 bytes per vertex to skin take more.
     let most = 5 << 18;
-    let count = (most as usize / 48 / 3 + 1) * 3;
+    let count = (most as usize / 36 / 3 + 1) * 3;
     let file = std::env::temp_dir().join(format!("tarve-scene3d-many-{}.glb", std::process::id()));
     std::fs::write(&file, many_triangles(count)).unwrap();
     let gpu = gpu_with(wgpu::Limits {
@@ -2812,7 +2812,7 @@ fn measure_ten_thousand_instances() {
         }},
     ]));
     let gpu = vello_like_gpu();
-    let mut world = world::World::new(&gpu, &Fault::default());
+    let mut world = world::World::with_setup(&gpu, &Fault::default(), super::bench::setup());
     let started = Instant::now();
     world.sync(&tree, "scene");
     println!("sync 10k: {:?}", started.elapsed());
@@ -2915,4 +2915,848 @@ fn an_orbit_keeps_its_distance_and_a_fling_slows_to_a_stop() {
     assert_eq!(orbit.distance, 1.0, "the wheel stops at minDistance");
     orbit.zoom(10_000.0);
     assert_eq!(orbit.distance, 10.0, "and at maxDistance");
+}
+
+/// A floor and a box over it seen at a slant, lit by `light` (a light node's `scene3d`) alone:
+/// where a light, and the box's shadow, show.
+fn lit(light: Option<Value>) -> Tree {
+    lit_with(light, Vec::new())
+}
+
+/// `lit`'s scene with the entities `more`.
+fn lit_with(light: Option<Value>, more: Vec<Value>) -> Tree {
+    let mut entities = vec![
+        json!({"id": "camera", "kind": "camera", "scene3d": {
+            "position": [0, 4, 5], "lookAt": [0, 0, 0],
+        }}),
+        json!({"id": "floor", "kind": "mesh", "scene3d": {
+            "geometry": {"type": "plane", "size": [8, 8]}, "material": {"color": "#cccccc"},
+        }}),
+        json!({"id": "box", "kind": "mesh", "scene3d": {
+            "position": [0, 0.8, 0], "geometry": {"type": "box", "size": [1, 1, 1]},
+            "material": {"color": "#ff8800"},
+        }}),
+    ];
+    if let Some(light) = light {
+        entities.push(json!({"id": "light", "kind": "light", "scene3d": light}));
+    }
+    entities.extend(more);
+    document(Value::Array(entities))
+}
+
+fn pixels(world: &world::World) -> Vec<u8> {
+    world.read_pixels().unwrap().data.data().to_vec()
+}
+
+/// The picture `tree`'s scene shows in a world of its own (`picture_with`).
+fn settled_picture(tree: &Tree) -> Vec<u8> {
+    picture_with(tree, world::Setup::default())
+}
+
+/// The picture `world` settles on once its scene is `tree`.
+fn picture_after(world: &mut world::World, tree: &Tree) -> Vec<u8> {
+    world.sync(tree, "scene");
+    render_still(world);
+    assert!(world.take_events().is_empty());
+    pixels(world)
+}
+
+fn assert_same_picture(seen: &[u8], expected: &[u8], what: &str) {
+    assert_eq!(seen.len(), expected.len(), "{what}: the picture's size");
+    let differing = seen
+        .chunks(4)
+        .zip(expected.chunks(4))
+        .filter(|(seen, expected)| seen != expected)
+        .count();
+    let most = seen
+        .iter()
+        .zip(expected)
+        .map(|(seen, expected)| seen.abs_diff(*expected))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        differing, 0,
+        "{what}: pixels differing (by up to {most} in a channel)"
+    );
+}
+
+fn with(light: &Value, changes: Value) -> Value {
+    let mut light = light.clone();
+    if let (Some(light), Value::Object(changes)) = (light.as_object_mut(), changes) {
+        light.extend(changes);
+    }
+    light
+}
+
+#[test]
+fn a_light_casting_shadows_draws_as_one_made_so_once_turned_on_off_and_on_again() {
+    let _turn = gpu_turn();
+    for light in [
+        json!({"type": "directional", "position": [2, 4, 1], "intensity": 8000}),
+        json!({"type": "point", "position": [1.5, 3, 1]}),
+        json!({"type": "spot", "position": [1.5, 3, 1], "angle": 0.8}),
+    ] {
+        let casting = with(&light, json!({"shadows": true}));
+        let shadowed = settled_picture(&lit(Some(casting.clone())));
+        let unshadowed = settled_picture(&lit(Some(light.clone())));
+        assert!(shadowed != unshadowed, "{light}: the box casts a shadow");
+        let mut world = world_of(&lit(Some(light.clone())));
+        render_still(&mut world);
+        for (step, light, expected) in [
+            ("turned on", &casting, &shadowed),
+            ("off", &light, &unshadowed),
+            ("on again", &casting, &shadowed),
+        ] {
+            let seen = picture_after(&mut world, &lit(Some(light.clone())));
+            assert_same_picture(&seen, expected, &format!("{light}: shadows {step}"));
+        }
+    }
+}
+
+#[test]
+fn a_shadow_casting_light_turned_to_nothing_draws_as_none_and_as_before_once_back() {
+    let _turn = gpu_turn();
+    let dark = settled_picture(&lit(None));
+    for light in [
+        json!({"type": "directional", "position": [2, 4, 1], "intensity": 8000, "shadows": true}),
+        json!({"type": "point", "position": [1.5, 3, 1], "shadows": true}),
+        json!({"type": "spot", "position": [1.5, 3, 1], "angle": 0.8, "shadows": true}),
+    ] {
+        let shining = settled_picture(&lit(Some(light.clone())));
+        let mut world = world_of(&lit(Some(light.clone())));
+        render_still(&mut world);
+        for nothing in [
+            json!({"intensity": 0}),
+            json!({"color": "#000000"}),
+            json!({"visible": false}),
+        ] {
+            let seen = picture_after(&mut world, &lit(Some(with(&light, nothing.clone()))));
+            assert_same_picture(&seen, &dark, &format!("{light} with {nothing}"));
+            let seen = picture_after(&mut world, &lit(Some(light.clone())));
+            assert_same_picture(&seen, &shining, &format!("{light} back from {nothing}"));
+        }
+    }
+}
+
+#[test]
+fn a_light_changed_in_place_or_to_another_kind_draws_as_one_made_so() {
+    let _turn = gpu_turn();
+    let mut world = world_of(&lit(Some(json!({
+        "type": "spot", "position": [1.5, 3, 1], "color": "#ffeedd", "shadows": true,
+    }))));
+    render_still(&mut world);
+    for light in [
+        json!({"type": "spot", "position": [1.5, 3, 1], "color": "#88aaff",
+               "intensity": 300000, "range": 12, "angle": 0.5, "shadows": true}),
+        json!({"type": "point", "position": [-1, 2, 2], "color": "#ff8844", "shadows": true}),
+        json!({"type": "point", "position": [-1, 2, 2], "intensity": 600000, "range": 9}),
+        json!({"type": "directional", "position": [2, 4, 1], "intensity": 5000, "shadows": true}),
+        json!({"type": "directional", "position": [-2, 3, 2], "intensity": 9000,
+               "color": "#ffddaa", "shadows": true}),
+    ] {
+        let expected = settled_picture(&lit(Some(light.clone())));
+        let seen = picture_after(&mut world, &lit(Some(light.clone())));
+        assert_same_picture(&seen, &expected, &light.to_string());
+    }
+}
+
+#[test]
+fn a_shadow_casting_light_giving_nothing_takes_no_place_among_more_directional_lights_than_bevy_draws()
+ {
+    let _turn = gpu_turn();
+    // Bevy draws ten directional lights, those casting shadows after the others, which go latest
+    // made first: a red one, nine lighting only what is unseen (from below), then one giving
+    // nothing, which leaves the red one drawn.
+    let mut suns = vec![json!({"id": "red", "kind": "light", "scene3d": {
+        "type": "directional", "position": [2, 4, 1], "intensity": 6000, "color": "#ff2200",
+    }})];
+    suns.extend((0..9).map(|i| {
+        json!({"id": format!("under{i}"), "kind": "light", "scene3d": {
+            "type": "directional", "rotation": [std::f64::consts::FRAC_PI_2, 0, 0],
+            "intensity": 400,
+        }})
+    }));
+    let expected = settled_picture(&lit_with(None, suns.clone()));
+    let casting = json!({"type": "directional", "position": [-2, 4, 1], "shadows": true});
+    for nothing in [json!({"intensity": 0}), json!({"color": "#000000"})] {
+        let mut lights = suns.clone();
+        lights.push(json!({"id": "nothing", "kind": "light",
+                           "scene3d": with(&casting, nothing.clone())}));
+        let seen = settled_picture(&lit_with(None, lights));
+        assert_same_picture(&seen, &expected, &format!("a light with {nothing}"));
+    }
+}
+
+/// The bytes of the directional and spot lights' shadow maps and of the point lights' that the
+/// scene's device holds, where its backend tells; else those its view binds.
+fn shadow_map_bytes(world: &mut world::World, gpu: &Gpu) -> (u64, u64) {
+    if let Some(report) = gpu.device.generate_allocator_report() {
+        let held = |label: &str| {
+            report
+                .allocations
+                .iter()
+                .filter(|allocation| allocation.name == label)
+                .map(|allocation| allocation.size)
+                .sum()
+        };
+        return (
+            held("directional_light_shadow_map_texture"),
+            held("point_light_shadow_map_texture"),
+        );
+    }
+    let bytes = |texture: &wgpu::Texture| {
+        let size = texture.size();
+        u64::from(size.width) * u64::from(size.height) * u64::from(size.depth_or_array_layers) * 4
+    };
+    let render = world.render_world();
+    let mut views = render.query::<&bevy::pbr::ViewShadowBindings>();
+    views
+        .iter(render)
+        .fold((0, 0), |(directional, point), view| {
+            (
+                directional + bytes(&view.directional_light_depth_texture),
+                point + bytes(&view.point_light_depth_texture),
+            )
+        })
+}
+
+#[test]
+fn shadow_maps_shrink_while_no_light_casts_one_and_grow_back_once_one_does() {
+    let _turn = gpu_turn();
+    let gpu = vello_like_gpu();
+    let mut world = world::World::new(&gpu, &Fault::default());
+    world.resize((160, 120));
+    let sun = json!({"type": "directional", "position": [2, 4, 1], "intensity": 8000});
+    let casting = with(&sun, json!({"shadows": true}));
+    let mut held = |sun: &Value, lamp: bool| {
+        let tree = lit_with(
+            Some(sun.clone()),
+            vec![json!({"id": "lamp", "kind": "light", "scene3d": {
+                "type": "point", "position": [-1, 2, 2], "shadows": lamp,
+            }})],
+        );
+        world.sync(&tree, "scene");
+        // Bevy lets go of a texture no frame used for three frames.
+        for _ in 0..5 {
+            world.render();
+        }
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        shadow_map_bytes(&mut world, &gpu)
+    };
+    const MIB: u64 = 1 << 20;
+    // Bevy's sizes: a 2048² layer of 4-byte depth per cascade, six 1024² faces per point light.
+    let (cascades, cube) = (16 * MIB, 24 * MIB);
+    let (directional, point) = held(&sun, false);
+    assert!(directional < MIB && point < MIB, "{directional} {point}");
+    let (directional, point) = held(&casting, false);
+    assert!(
+        directional >= cascades && point < MIB,
+        "{directional} {point}"
+    );
+    let (directional, point) = held(&sun, true);
+    assert!(directional < MIB && point >= cube, "{directional} {point}");
+    let (directional, point) = held(&casting, true);
+    assert!(
+        directional >= cascades && point >= cube,
+        "{directional} {point}"
+    );
+    for nothing in [json!({"intensity": 0}), json!({"visible": false})] {
+        let (directional, point) = held(&with(&casting, nothing.clone()), false);
+        assert!(
+            directional < MIB && point < MIB,
+            "{nothing}: {directional} {point}"
+        );
+        let (directional, point) = held(&casting, false);
+        assert!(
+            directional >= cascades && point < MIB,
+            "back from {nothing}: {directional} {point}"
+        );
+    }
+    let (directional, point) = held(&sun, false);
+    assert!(directional < MIB && point < MIB, "{directional} {point}");
+}
+
+#[test]
+fn a_shadow_casting_light_hidden_with_its_group_lets_go_of_its_shadow_maps_until_shown_again() {
+    let _turn = gpu_turn();
+    let gpu = vello_like_gpu();
+    let mut world = world::World::new(&gpu, &Fault::default());
+    world.resize((160, 120));
+    const MIB: u64 = 1 << 20;
+    for shown in [true, false, true] {
+        let tree = lit_with(
+            None,
+            vec![
+                json!({"id": "group", "kind": "group", "scene3d": {"visible": shown},
+                    "children": [
+                        {"id": "sun", "kind": "light", "scene3d": {
+                            "type": "directional", "position": [2, 4, 1], "intensity": 3000,
+                            "shadows": true,
+                        }},
+                        {"id": "lamp", "kind": "light", "scene3d": {
+                            "type": "point", "position": [-1, 2, 2], "shadows": true,
+                        }},
+                        {"id": "beam", "kind": "light", "scene3d": {
+                            "type": "spot", "position": [1.5, 3, -1], "angle": 0.6,
+                            "shadows": true,
+                        }},
+                    ],
+                }),
+            ],
+        );
+        world.sync(&tree, "scene");
+        // Bevy lets go of a texture no frame used for three frames.
+        for _ in 0..5 {
+            world.render();
+        }
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let (directional, point) = shadow_map_bytes(&mut world, &gpu);
+        if shown {
+            // Bevy's sizes: a 2048² layer of 4-byte depth per cascade, six 1024² faces per point
+            // light.
+            assert!(
+                directional >= 16 * MIB && point >= 24 * MIB,
+                "shown: {directional} {point}"
+            );
+            assert_same_picture(&pixels(&world), &settled_picture(&tree), "shown");
+        } else {
+            assert!(
+                directional < MIB && point < MIB,
+                "hidden: {directional} {point}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lights_giving_nothing_let_go_of_their_shadow_maps_with_the_last_light_shining_casting() {
+    let _turn = gpu_turn();
+    let gpu = vello_like_gpu();
+    let mut world = world::World::new(&gpu, &Fault::default());
+    world.resize((160, 120));
+    const MIB: u64 = 1 << 20;
+    for casting in [true, false, true] {
+        let tree = lit_with(
+            None,
+            vec![
+                json!({"id": "ember", "kind": "light", "scene3d": {
+                    "type": "point", "position": [-1, 2, 2], "intensity": 0, "shadows": true,
+                }}),
+                json!({"id": "glow", "kind": "light", "scene3d": {
+                    "type": "spot", "position": [1.5, 3, 1], "angle": 0.8, "intensity": 0,
+                    "shadows": true,
+                }}),
+                json!({"id": "lamp", "kind": "light", "scene3d": {
+                    "type": "point", "position": [1, 2, 2], "shadows": casting,
+                }}),
+                json!({"id": "beam", "kind": "light", "scene3d": {
+                    "type": "spot", "position": [-1.5, 3, 1], "angle": 0.8, "shadows": casting,
+                }}),
+            ],
+        );
+        world.sync(&tree, "scene");
+        // Bevy lets go of a texture no frame used for three frames.
+        for _ in 0..5 {
+            world.render();
+        }
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let (directional, point) = shadow_map_bytes(&mut world, &gpu);
+        if casting {
+            // Bevy's sizes: a 2048² layer of 4-byte depth per spot light, six 1024² faces per
+            // point light.
+            assert!(
+                directional >= 16 * MIB && point >= 24 * MIB,
+                "casting: {directional} {point}"
+            );
+            assert_same_picture(&pixels(&world), &settled_picture(&tree), "casting");
+        } else {
+            assert!(
+                directional < MIB && point < MIB,
+                "not casting: {directional} {point}"
+            );
+        }
+    }
+}
+
+/// Bevy as it works by default: each of `world::Setup`'s choices made as Bevy makes it.
+const BEVY_SETUP: world::Setup = world::Setup {
+    gpu_clustering: true,
+    multi_threaded_from: 0,
+};
+
+/// The picture `tree`'s scene shows with Bevy working as `setup` says, settled and a frame more:
+/// Bevy's GPU clustering leaves a new world's point and spot lights out of the frames a still
+/// scene may stop at in tests (which compile pipelines at once).
+fn picture_with(tree: &Tree, setup: world::Setup) -> Vec<u8> {
+    let mut world = world::World::with_setup(&vello_like_gpu(), &Fault::default(), setup);
+    world.sync(tree, "scene");
+    world.resize((160, 120));
+    render_still(&mut world);
+    world.render();
+    assert!(world.take_events().is_empty());
+    pixels(&world)
+}
+
+#[test]
+fn each_setup_choice_draws_the_picture_bevys_own_does() {
+    let _turn = gpu_turn();
+    let copies: Vec<f64> = (0..48)
+        .flat_map(|i| {
+            let (x, z) = (f64::from(i % 8) * 0.9 - 3.2, f64::from(i / 8) * 0.9 - 2.4);
+            [x, 0.15, z, 0.0, f64::from(i) * 0.3, 0.0, 1.0]
+        })
+        .collect();
+    let tree = lit_with(
+        Some(json!({
+            "type": "directional", "position": [2, 4, 1], "intensity": 3000, "shadows": true,
+        })),
+        vec![
+            json!({"id": "lamp", "kind": "light", "scene3d": {
+                "type": "point", "position": [-1, 1.5, 1], "range": 6, "shadows": true,
+            }}),
+            json!({"id": "lamp2", "kind": "light", "scene3d": {
+                "type": "point", "position": [0.5, 1, 1.5], "range": 4, "color": "#4488ff",
+            }}),
+            json!({"id": "spot", "kind": "light", "scene3d": {
+                "type": "spot", "position": [1.5, 3, -1], "angle": 0.6, "color": "#ffaa66",
+            }}),
+            json!({"id": "dots", "kind": "instances", "scene3d": {
+                "geometry": {"type": "box", "size": [0.3, 0.3, 0.3]},
+                "material": {"color": "#22cc88"}, "instances": copies,
+            }}),
+            json!({"id": "glass", "kind": "mesh", "scene3d": {
+                "position": [-1.2, 0.8, 0.8], "geometry": {"type": "sphere", "radius": 0.5},
+                "material": {"color": "#ffffff", "opacity": 0.5},
+            }}),
+            json!({"id": "painted", "kind": "mesh", "scene3d": {
+                "position": [1.4, 0.6, 0.8], "geometry": {"type": "box", "size": [0.8, 0.8, 0.8]},
+                "material": {"shader": {"code": "fn fragment(in: VertexOutput) -> vec4<f32> {\n    \
+                    return vec4<f32>(fract(in.world_position.xyz * 2.0), 1.0);\n}"}},
+            }}),
+        ],
+    );
+    let expected = picture_with(&tree, BEVY_SETUP);
+    for (choice, setup) in [
+        (
+            "CPU clustering",
+            world::Setup {
+                gpu_clustering: false,
+                ..BEVY_SETUP
+            },
+        ),
+        (
+            "schedules on the calling thread",
+            world::Setup {
+                multi_threaded_from: usize::MAX,
+                ..BEVY_SETUP
+            },
+        ),
+    ] {
+        assert_same_picture(&picture_with(&tree, setup), &expected, choice);
+    }
+}
+
+#[test]
+fn a_shader_material_worn_again_after_the_last_went_is_checked_as_the_first_was() {
+    let _turn = gpu_turn();
+    let scene = |material: Value| {
+        let mut entities = box_scene().as_array().unwrap().clone();
+        entities.extend([
+            json!({"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}}),
+            json!({"id": "large", "kind": "mesh", "scene3d": {
+                "geometry": {"type": "box"}, "position": [0, 0, -3], "material": material,
+            }}),
+        ]);
+        document(Value::Array(entities))
+    };
+    let large = json!({"shader": {
+        "code": "fn fragment(in: VertexOutput) -> vec4<f32> {\n    return cells[3];\n}",
+        "bindings": {"cells": {"buffer": "cells", "type": "array<vec4<f32>, 4>"}},
+    }});
+    let mut world = world_of(&scene(large.clone()));
+    for round in 0..2 {
+        render_still(&mut world);
+        let events = world.take_events();
+        assert_eq!(events.len(), 1, "round {round}: {events:?}");
+        assert_eq!(
+            (&events[0]["id"], &events[0]["message"]),
+            (
+                &json!("large"),
+                &json!(
+                    "material.shader: \"cells\": its type takes 64 bytes, more than its buffer's 16"
+                )
+            ),
+            "round {round}"
+        );
+        world.sync(&scene(json!({"color": "#00ff00"})), "scene");
+        render_still(&mut world);
+        assert!(world.take_events().is_empty(), "round {round}");
+        world.sync(&scene(large.clone()), "scene");
+    }
+    assert_eq!(world.fault(), None, "nothing reached the device's handler");
+}
+
+/// A scene's GPU work alone on a GPU made as Vello's, and the Bevy world whose time its passes
+/// read.
+fn gpu_work() -> (gpu::Work, bevy::ecs::world::World) {
+    bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+    let mut world = bevy::ecs::world::World::new();
+    world.insert_resource(bevy::time::Time::<()>::default());
+    (gpu::Work::new(&vello_like_gpu()), world)
+}
+
+/// `nodes` as the scene hands them to its GPU work: each a version of its own.
+fn gpu_nodes(nodes: Value) -> Vec<std::sync::Arc<Node>> {
+    serde_json::from_value::<Vec<Node>>(nodes)
+        .unwrap()
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect()
+}
+
+/// Syncs `work` with `nodes`, then runs `frames` frames: the events told.
+fn sync_and_run(
+    work: &mut gpu::Work,
+    world: &bevy::ecs::world::World,
+    nodes: Value,
+    frames: usize,
+) -> Vec<Value> {
+    let mut events = Vec::new();
+    work.sync(&gpu_nodes(nodes), &mut events);
+    for _ in 0..frames {
+        work.run(world, std::iter::empty(), &mut events);
+    }
+    events
+}
+
+#[test]
+fn passes_recorded_together_run_in_tree_order_each_seeing_the_writes_before_it() {
+    let _turn = gpu_turn();
+    let (mut work, world) = gpu_work();
+    let scene = |added: f64| {
+        json!([
+            {"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16, "data": [1, 0, 0, 0]}},
+            {"id": "volume", "kind": "texture", "scene3d": {
+                "name": "volume", "dimension": "3d", "size": [1, 1, 1], "format": "r32float",
+            }},
+            cells_pass("double", "cells[0] = cells[0] * 2.0;"),
+            {"id": "store", "kind": "compute", "scene3d": {
+                "code": format!("@compute @workgroup_size(1)\nfn main() {{\n    \
+                    textureStore(volume, vec3<u32>(0u), vec4<f32>(cells[0] + {added:.1}));\n}}"),
+                "bindings": {
+                    "cells": {"buffer": "cells"},
+                    "volume": {"texture": "volume", "access": "write"},
+                },
+            }},
+            {"id": "load", "kind": "compute", "scene3d": {
+                "code": "@compute @workgroup_size(1)\nfn main() {\n    \
+                    cells[1] = textureLoad(volume, vec3<i32>(0), 0).r;\n}",
+                "bindings": {
+                    "cells": {"buffer": "cells", "access": "read_write"},
+                    "volume": {"texture": "volume"},
+                },
+            }},
+            cells_pass("sum", "cells[2] = cells[2] + cells[1];"),
+        ])
+    };
+    // Two frames, the second recorded together; then the middle pass made again runs on its own
+    // between the others.
+    let mut events = sync_and_run(&mut work, &world, scene(1.0), 2);
+    events.extend(sync_and_run(&mut work, &world, scene(2.0), 2));
+    assert!(events.is_empty(), "{events:?}");
+    // Doubled each frame from 1; stored plus 1 (then 2), loaded, and summed.
+    let (doubled, loaded) = (16.0, 16.0 + 2.0);
+    let summed = (2.0 + 1.0) + (4.0 + 1.0) + (8.0 + 2.0) + loaded;
+    assert_eq!(
+        floats(&work.read_buffer("cells")),
+        [doubled, loaded, summed, 0.0]
+    );
+}
+
+#[test]
+fn a_pass_failing_among_those_recorded_together_is_told_alone_and_the_others_run_on() {
+    let _turn = gpu_turn();
+    let (mut work, world) = gpu_work();
+    let scene = json!([
+        {"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}},
+        cells_pass("a", "cells[0] = cells[0] + 1.0;"),
+        cells_pass("b", "cells[1] = cells[1] + 1.0;"),
+        cells_pass("c", "cells[2] = cells[2] + 1.0;"),
+    ]);
+    let events = sync_and_run(&mut work, &world, scene, 2);
+    assert!(events.is_empty(), "{events:?}");
+    // More workgroups than the GPU dispatches, as if "b" had run with them.
+    work.set_workgroups("b", [1 << 20, 1, 1]);
+    let mut told = Vec::new();
+    for _ in 0..2 {
+        work.run(&world, std::iter::empty(), &mut told);
+    }
+    assert_eq!(told.len(), 1, "told once: {told:?}");
+    assert_eq!(told[0]["id"], "b");
+    assert!(
+        told[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("compute: "),
+        "{told:?}"
+    );
+    assert_eq!(
+        floats(&work.read_buffer("cells")),
+        [4.0, 2.0, 4.0, 0.0],
+        "the others ran each frame"
+    );
+}
+
+#[test]
+fn new_workgroups_more_than_the_gpu_dispatches_are_told_to_their_pass_alone() {
+    let _turn = gpu_turn();
+    let (mut work, world) = gpu_work();
+    let scene = |workgroups: u32| {
+        let mut wide = cells_pass("b", "cells[1] = cells[1] + 1.0;");
+        wide["scene3d"]["workgroups"] = json!([workgroups, 1, 1]);
+        json!([
+            {"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}},
+            cells_pass("a", "cells[0] = cells[0] + 1.0;"),
+            wide,
+            cells_pass("c", "cells[2] = cells[2] + 1.0;"),
+        ])
+    };
+    let events = sync_and_run(&mut work, &world, scene(1), 2);
+    assert!(events.is_empty(), "{events:?}");
+    let told = sync_and_run(&mut work, &world, scene(1 << 20), 2);
+    assert_eq!(told.len(), 1, "told once: {told:?}");
+    assert_eq!(told[0]["id"], "b");
+    assert_eq!(floats(&work.read_buffer("cells")), [4.0, 2.0, 4.0, 0.0]);
+    // Back to one workgroup, it runs again.
+    let events = sync_and_run(&mut work, &world, scene(1), 1);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(floats(&work.read_buffer("cells")), [5.0, 3.0, 5.0, 0.0]);
+}
+
+#[test]
+fn new_uniform_values_reach_a_pass_without_making_its_pipeline_or_bind_group_again() {
+    let _turn = gpu_turn();
+    let (mut work, world) = gpu_work();
+    let scene = |value: f64| {
+        json!([
+            {"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}},
+            {"id": "fill", "kind": "compute", "scene3d": {
+                "code": "@compute @workgroup_size(1)\nfn main() {\n    cells[0] = uniforms.value;\n}",
+                "bindings": {"cells": {"buffer": "cells", "access": "read_write"}},
+                "uniforms": {"value": value},
+            }},
+        ])
+    };
+    let events = sync_and_run(&mut work, &world, scene(1.0), 2);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(floats(&work.read_buffer("cells"))[0], 1.0);
+    let made = work.made();
+    let events = sync_and_run(&mut work, &world, scene(5.0), 1);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(floats(&work.read_buffer("cells"))[0], 5.0, "the new value");
+    assert_eq!(work.made(), made, "no pipeline or bind group made again");
+}
+
+#[test]
+fn passes_of_the_same_code_and_bindings_share_a_pipeline_that_goes_with_the_last() {
+    let _turn = gpu_turn();
+    let (mut work, world) = gpu_work();
+    let cells = json!({"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}});
+    let twin = |id: &str| cells_pass(id, "cells[0] = cells[0] + 1.0;");
+    let other = cells_pass("other", "cells[1] = cells[1] + 1.0;");
+    let events = sync_and_run(
+        &mut work,
+        &world,
+        json!([cells, twin("t1"), twin("t2"), other]),
+        1,
+    );
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(floats(&work.read_buffer("cells")), [2.0, 1.0, 0.0, 0.0]);
+    let (made, _, held) = work.made();
+    assert_eq!((made, held), (2, 2), "the twins share one");
+    sync_and_run(&mut work, &world, json!([cells, twin("t2"), other]), 1);
+    assert_eq!(floats(&work.read_buffer("cells")), [3.0, 2.0, 0.0, 0.0]);
+    assert_eq!(work.made().2, 2, "kept for the twin left");
+    sync_and_run(&mut work, &world, json!([cells, other]), 0);
+    assert_eq!(work.made().2, 1, "gone with the last twin");
+    sync_and_run(&mut work, &world, json!([cells]), 0);
+    assert_eq!(work.made().2, 0);
+}
+
+#[test]
+fn passes_sharing_a_pipeline_that_fails_are_each_told_their_own_error_once() {
+    let _turn = gpu_turn();
+    let (mut work, world) = gpu_work();
+    let broken = |id: &str| {
+        json!({"id": id, "kind": "compute", "scene3d": {
+            "code": "@compute @workgroup_size(1)\nfn main() { undefined(); }",
+        }})
+    };
+    let events = sync_and_run(&mut work, &world, json!([broken("a"), broken("b")]), 3);
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (event, id, other) in [(&events[0], "a", "b"), (&events[1], "b", "a")] {
+        assert_eq!(event["id"], id);
+        let message = event["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("compute: ")
+                && message.contains(&format!("'{id}'"))
+                && !message.contains(&format!("'{other}'")),
+            "{id}: {message}"
+        );
+    }
+}
+
+#[test]
+fn the_same_gpu_nodes_again_change_nothing_but_a_resource_not_made_is_tried_again() {
+    let _turn = gpu_turn();
+    let (mut work, _) = gpu_work();
+    let mut events = Vec::new();
+    let nodes = gpu_nodes(
+        json!([{"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}}]),
+    );
+    assert!(work.sync(&nodes, &mut events).resources);
+    let again = work.sync(&nodes, &mut events);
+    assert!(!again.changed && !again.resources);
+    assert!(events.is_empty(), "{events:?}");
+    // Larger than the GPU makes: tried, and told, at each sync.
+    let nodes = gpu_nodes(json!([
+        {"id": "huge", "kind": "buffer", "scene3d": {"name": "huge", "size": 1u64 << 50}},
+    ]));
+    for round in 1..=2 {
+        assert!(work.sync(&nodes, &mut events).resources);
+        assert_eq!(events.len(), round, "{events:?}");
+    }
+}
+
+#[test]
+fn a_models_vertices_skinned_with_16_bit_joint_indices_match_those_with_32() {
+    let _turn = gpu_turn();
+    let points = |wide: bool| {
+        gpu::WIDE_JOINTS.set(wide);
+        let mut world = world_of(&document(json!([
+            {"id": "camera", "kind": "camera", "scene3d": {"position": [0, 1, 4], "lookAt": [0, 0.7, 0]}},
+            {"id": "points", "kind": "buffer", "scene3d": {"name": "points", "size": fox_vertex_count() * 16}},
+            {"id": "fox", "kind": "model", "src": FOX, "scene3d": {
+                "scale": 0.02, "vertices": "points", "animation": {"playing": false},
+            }},
+        ])));
+        let mut events = render_until_loaded(&mut world);
+        for _ in 0..3 {
+            world.render();
+        }
+        gpu::WIDE_JOINTS.set(false);
+        events.extend(world.take_events());
+        assert!(
+            !events.iter().any(|event| event["event"] == "error"),
+            "{events:?}"
+        );
+        floats(&world.read_buffer("points"))
+    };
+    let narrow = points(false);
+    assert!(narrow.iter().any(|value| *value != 0.0), "written");
+    assert_eq!(narrow, points(true));
+}
+
+#[test]
+fn the_composer_is_freed_with_the_last_shader_material_and_a_new_one_is_still_checked() {
+    let _turn = gpu_turn();
+    let scene = |material: Value| {
+        let mut entities = box_scene().as_array().unwrap().clone();
+        entities.extend([
+            json!({"id": "cells", "kind": "buffer", "scene3d": {"name": "cells", "size": 16}}),
+            json!({"id": "painted", "kind": "mesh", "scene3d": {
+                "geometry": {"type": "box"}, "position": [0, 0, -3], "material": material,
+            }}),
+        ]);
+        document(Value::Array(entities))
+    };
+    let mut world = world_of(&scene(json!({"shader": {
+        "code": "fn fragment(in: VertexOutput) -> vec4<f32> {\n    return vec4<f32>(1.0);\n}",
+    }})));
+    render_still(&mut world);
+    assert!(world.take_events().is_empty());
+    let composer = {
+        let materials = world
+            .bevy_world()
+            .resource::<bevy::asset::Assets<shader::ShaderMaterial>>();
+        let (_, material) = materials.iter().next().expect("the shader material");
+        material.key.0.check.composer()
+    };
+    assert!(
+        composer.upgrade().is_some(),
+        "made with the shader material"
+    );
+    world.sync(&scene(json!({"color": "#00ff00"})), "scene");
+    render_still(&mut world);
+    assert!(world.take_events().is_empty());
+    assert_eq!(
+        composer.strong_count(),
+        0,
+        "freed with the last shader material"
+    );
+    world.sync(
+        &scene(json!({"shader": {
+            "code": "fn fragment(in: VertexOutput) -> vec4<f32> {\n    return cells[3];\n}",
+            "bindings": {"cells": {"buffer": "cells", "type": "array<vec4<f32>, 4>"}},
+        }})),
+        "scene",
+    );
+    render_still(&mut world);
+    let events = world.take_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        (&events[0]["id"], &events[0]["message"]),
+        (
+            &json!("painted"),
+            &json!(
+                "material.shader: \"cells\": its type takes 64 bytes, more than its buffer's 16"
+            )
+        )
+    );
+    assert_eq!(world.fault(), None, "nothing reached the device's handler");
+}
+
+#[test]
+fn a_scene_growing_onto_bevys_thread_pool_and_shrinking_off_it_draws_as_one_made_so() {
+    let _turn = gpu_turn();
+    // The floor, the box and `count` copies: on the pool from 8 meshes, until under 6.
+    let scene = |count: u32| {
+        let copies: Vec<f64> = (0..count)
+            .flat_map(|i| {
+                let i = f64::from(i);
+                [i * 0.6 - 1.5, 0.15, 1.6, 0.0, i * 0.4, 0.0, 1.0]
+            })
+            .collect();
+        lit_with(
+            Some(json!({
+                "type": "directional", "position": [2, 4, 1], "intensity": 3000, "shadows": true,
+            })),
+            vec![json!({"id": "dots", "kind": "instances", "scene3d": {
+                "geometry": {"type": "box", "size": [0.3, 0.3, 0.3]},
+                "material": {"color": "#22cc88"}, "instances": copies,
+            }})],
+        )
+    };
+    let setup = world::Setup {
+        multi_threaded_from: 8,
+        ..world::Setup::default()
+    };
+    let mut world = world::World::with_setup(&vello_like_gpu(), &Fault::default(), setup);
+    world.resize((160, 120));
+    for (count, multi_threaded) in [
+        (2, false),
+        (6, true),
+        (4, true),
+        (3, false),
+        (5, false),
+        (6, true),
+    ] {
+        let seen = picture_after(&mut world, &scene(count));
+        assert_eq!(world.multi_threaded(), multi_threaded, "{count} copies");
+        assert_same_picture(
+            &seen,
+            &settled_picture(&scene(count)),
+            &format!("{count} copies"),
+        );
+    }
 }

@@ -199,6 +199,7 @@
     "smoke:svelte-input": "bun scripts/smoke-svelte-input.ts",
     "bench": "bun scripts/benchmark.tsx",
     "bench:reconcile": "bun scripts/bench-reconcile.tsx",
+    "bench:scene3d": "bun scripts/bench-scene3d.ts",
     "bench:svelte": "bun packages/svelte/bench/bench.ts"
   },
   "type": "module",
