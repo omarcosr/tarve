@@ -62,6 +62,7 @@ function usage(target?: BuildTarget): string {
     "  --app-id Acme.App               Windows AppUserModelID / Linux app id",
     "  --description, --publisher, --copyright  build: executable details",
     "                                  each defaults to the \"tarve\" field of package.json",
+    "  --macos-minimum-version 12.0    build, package (darwin-*): LSMinimumSystemVersion (default: package.json tarve.macos, then 11.0)",
     "  --target-executable path        build (node): target OS Node binary for offline cross-builds",
     "  --packs                         build: the executable also runs app packs (tarve pack) newer than the app it embeds",
     "  --artifact platform=path        release: repeatable, platform is <os>-<arch> (win32-x64, linux-x64, darwin-arm64=dist/App.app)",
@@ -122,7 +123,7 @@ async function main(): Promise<number> {
     options: {
       outfile: { type: "string" }, name: { type: "string" }, version: { type: "string" },
       icon: { type: "string" }, "app-id": { type: "string" }, description: { type: "string" },
-      publisher: { type: "string" }, copyright: { type: "string" },
+      publisher: { type: "string" }, copyright: { type: "string" }, "macos-minimum-version": { type: "string" },
       target: { type: "string" }, runtime: { type: "string" }, "compile-jsx": { type: "boolean" }, smol: { type: "boolean" }, trim: { type: "boolean" }, aot: { type: "boolean" },
       "native-features": { type: "string" },
       "target-executable": { type: "string" }, keystore: { type: "string" },
@@ -221,6 +222,7 @@ async function main(): Promise<number> {
       aot: values.aot,
       targetExecutable: values["target-executable"],
       nativeFeatures: values["native-features"],
+      macos: { minimumSystemVersion: values["macos-minimum-version"] },
       updateKey: values.packs ? updateKey(values.key, "tarve build --packs") : undefined,
     }));
     return 0;
@@ -344,6 +346,7 @@ async function packageCommand(input: string | undefined, count: number, values: 
         entrypoint: input, outfile: byTarget.size === 1 ? string("outfile") : undefined, ...metadata, target, runtime,
         compileJsx: values["compile-jsx"] === true, smol: values.smol === true, trim: values.trim === true, aot: values.aot === true,
         targetExecutable: string("target-executable"), nativeFeatures: string("native-features"),
+        macos: { minimumSystemVersion: string("macos-minimum-version") },
       });
       await emit(executable, targetFormats);
     }

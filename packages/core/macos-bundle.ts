@@ -4,7 +4,7 @@
 // `hdiutil`, so it is not written here (see reports/gap/macos-ts.md).
 // Node.js and Bun alike: node: modules only.
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { createZip, type ArchiveEntry } from "./archive-formats";
 import type { AppMetadata } from "./package-metadata";
 import { decodePng, encodePng, isIco, isPng, largestIcoPng, resizeSquare } from "./src/png";
@@ -124,6 +124,55 @@ export interface InfoPlistFields {
   copyright?: string;
   /** LSApplicationCategoryType, e.g. `public.app-category.productivity`. */
   category?: string;
+}
+
+export interface MacosConfig {
+  /** LSMinimumSystemVersion; not below MACOS_MINIMUM_SYSTEM_VERSION, the runtime's deployment target. */
+  minimumSystemVersion?: string;
+  /** LSApplicationCategoryType, e.g. `public.app-category.productivity`. */
+  category?: string;
+}
+
+function checkMacosConfig(config: MacosConfig, where: string): MacosConfig {
+  const { minimumSystemVersion: version, category } = config;
+  if (version !== undefined) {
+    if (typeof version !== "string" || !/^\d+(\.\d+){0,2}$/.test(version)) throw new TypeError(`${where}.minimumSystemVersion must be a macOS version such as "12.0"`);
+    const [major = 0, minor = 0] = version.split(".").map(Number);
+    const [floorMajor = 0, floorMinor = 0] = MACOS_MINIMUM_SYSTEM_VERSION.split(".").map(Number);
+    if (major < floorMajor || (major === floorMajor && minor < floorMinor)) {
+      throw new RangeError(`${where}.minimumSystemVersion ${version} is below ${MACOS_MINIMUM_SYSTEM_VERSION}, the oldest macOS the Tarve runtime runs on`);
+    }
+  }
+  if (category !== undefined && (typeof category !== "string" || !/^public\.app-category\.[a-z-]+$/.test(category))) {
+    throw new TypeError(`${where}.category must be an LSApplicationCategoryType such as "public.app-category.productivity"`);
+  }
+  return { ...(version !== undefined ? { minimumSystemVersion: version } : {}), ...(category !== undefined ? { category } : {}) };
+}
+
+/**
+ * package.json `tarve.macos` (and `tarve.apps["<entry>"].macos` for one entry of a multi-app
+ * package), then `overrides` (build options and CLI flags):
+ * `{ "minimumSystemVersion": "12.0", "category": "public.app-category.productivity" }`.
+ */
+export function macosConfig(entrypoint: string, overrides: MacosConfig = {}): MacosConfig {
+  const entry = resolve(entrypoint);
+  let configured: MacosConfig = {};
+  for (let directory = dirname(entry); ; directory = dirname(directory)) {
+    const path = join(directory, "package.json");
+    if (existsSync(path)) {
+      const tarve = (JSON.parse(readFileSync(path, "utf8")) as { tarve?: { macos?: unknown; apps?: Record<string, { macos?: unknown }> } }).tarve;
+      const key = relative(directory, entry).replaceAll("\\", "/");
+      for (const [where, macos] of [["package.json tarve.macos", tarve?.macos], [`package.json tarve.apps["${key}"].macos`, (tarve?.apps?.[key] ?? tarve?.apps?.["./" + key])?.macos]] as const) {
+        if (macos === undefined) continue;
+        if (!macos || typeof macos !== "object" || Array.isArray(macos)) throw new TypeError(`${where} must be an object`);
+        configured = { ...configured, ...checkMacosConfig(macos as MacosConfig, where) };
+      }
+      break;
+    }
+    if (dirname(directory) === directory) break;
+  }
+  const flags = Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined)) as MacosConfig;
+  return { ...configured, ...checkMacosConfig(flags, "option macos") };
 }
 
 /** The Info.plist of a Tarve app bundle. */

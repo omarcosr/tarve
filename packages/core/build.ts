@@ -10,7 +10,7 @@ import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { prebundleForBun } from "./bun-prebundle";
 import { windowsVersionText } from "./windows-version";
 import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
-import { bundleExecutableName, macAppPath, writeMacAppBundle } from "./macos-bundle";
+import { bundleExecutableName, macAppPath, macosConfig, writeMacAppBundle, type MacosConfig } from "./macos-bundle";
 import type { NativeFeature } from "./native-features";
 import { pluginNativesForBuild, pluginNativeRuntimeLines } from "./plugins-build";
 import {
@@ -37,6 +37,8 @@ export interface BuildOptions {
   appId?: string;
   /** darwin-arm64/darwin-x64 build a `<name>.app` bundle (outfile gets `.app`), with the runtime in Contents/Frameworks. */
   target?: BuildTarget;
+  /** Info.plist settings of a macOS bundle, over package.json `tarve.macos`. */
+  macos?: MacosConfig;
   /** Override for building the repository against a freshly compiled release library. */
   nativeLibrary?: string;
   /** "txiki": a txiki.js (QuickJS-ng) executable, no Bun or Node.js at run time. */
@@ -262,6 +264,7 @@ export async function build(options: BuildOptions): Promise<string> {
       writeMacAppBundle(outfile, {
         executable: new Uint8Array(readFileSync(macExecutable)), nativeLibrary: libraryBytes, metadata,
         icon: metadata.icon ? new Uint8Array(readFileSync(metadata.icon)) : undefined,
+        ...macosConfig(options.entrypoint, options.macos),
       });
       // Plugin dylibs sit beside the runtime and are signed with the bundle.
       for (const embed of pluginPlan.embeds) {

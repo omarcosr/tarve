@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { readZip as readZipEntries } from "./archive-readers";
 import {
   ICNS_ICON_TYPES, bundleExecutableName, bundleIdentifier, bundleVersion, encodeIcns, encodePlist, icnsFromImage,
-  infoPlist, macAppBundleEntries, macAppPath, parseIcns, parsePlist, readMacAppBundle, writeMacAppBundle,
+  infoPlist, macAppBundleEntries, macAppPath, macosConfig, parseIcns, parsePlist, readMacAppBundle, writeMacAppBundle,
 } from "./macos-bundle";
 import { executableInfo, packageApp, packageFormatPlatform, parsePackageFormats } from "./package-installer";
 import { decodePng, encodePng } from "./src/png";
@@ -81,6 +81,33 @@ describe("Info.plist", () => {
     expect(bundleExecutableName("A/B:C")).toBe("A-B-C");
     expect(macAppPath("dist/App")).toBe("dist/App.app");
     expect(macAppPath("dist/App.app")).toBe("dist/App.app");
+  });
+});
+
+describe("tarve.macos settings", () => {
+  test("reach the bundle's Info.plist from package.json, per entry and from options", () => {
+    const project = join(root, "macos-config");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "package.json"), JSON.stringify({
+      tarve: { macos: { minimumSystemVersion: "12.0", category: "public.app-category.productivity" }, apps: { "editor.tsx": { macos: { minimumSystemVersion: "13.1" } } } },
+    }));
+    expect(macosConfig(join(project, "app.tsx"))).toEqual({ minimumSystemVersion: "12.0", category: "public.app-category.productivity" });
+    expect(macosConfig(join(project, "editor.tsx"))).toEqual({ minimumSystemVersion: "13.1", category: "public.app-category.productivity" });
+    const config = macosConfig(join(project, "app.tsx"), { minimumSystemVersion: "14.2", category: undefined });
+    expect(config).toEqual({ minimumSystemVersion: "14.2", category: "public.app-category.productivity" });
+    const plist = parsePlist(new TextDecoder().decode(macAppBundleEntries({ executable: machO(), nativeLibrary: Uint8Array.of(9), metadata: { name: "Notes" }, ...config })
+      .find(entry => entry.path === "Contents/Info.plist")!.data!));
+    expect(plist.LSMinimumSystemVersion).toBe("14.2");
+    expect(plist.LSApplicationCategoryType).toBe("public.app-category.productivity");
+  });
+
+  test("refuse versions the runtime cannot run on and malformed values", () => {
+    const project = join(root, "macos-config-bad");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "package.json"), JSON.stringify({ tarve: { macos: { minimumSystemVersion: "10.15" } } }));
+    expect(() => macosConfig(join(project, "app.tsx"))).toThrow("below 11.0");
+    expect(() => macosConfig(join(root, "none.tsx"), { minimumSystemVersion: "twelve" })).toThrow("macOS version");
+    expect(() => macosConfig(join(root, "none.tsx"), { category: "productivity" })).toThrow("LSApplicationCategoryType");
   });
 });
 
