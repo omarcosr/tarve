@@ -36,7 +36,7 @@ const REQUIRED: Record<string, Record<string, unknown>> = {
 };
 /** SVG shapes only render inside <Svg> and 3D entities inside <Scene>; classes and test helpers are not components. */
 const NOT_RENDERABLE = new Set(["BunFfiBridge", "PluginFfiUnsupportedError", "MessageWindowUnsupportedError", "WindowDwmUnsupportedError", "Signal", "CanvasGradient", "CanvasPattern", "CanvasRenderingContext2D", "ImageData", "Path2D", "OffscreenCanvas", "ImageBitmap", "Locator", "TestRenderer", "Circle", "Ellipse", "Line", "Path", "Polygon", "Polyline", "SvgRect",
-  "Group", "Camera", "Light", "Mesh", "Model", "Instances"]);
+  "Group", "Camera", "Light", "Mesh", "Model", "Instances", "GpuBuffer", "GpuTexture", "Compute"]);
 
 function propsFor(variant: number, calls: string[], name = ""): object {
   const values: Record<string, unknown> = {
