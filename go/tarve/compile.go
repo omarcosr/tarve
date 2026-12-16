@@ -415,7 +415,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		rovingTrue, notFocusable, focusableTrue    bool
 		keys                                       bool
 		drop, fileDrop, size, pointer, closeHandle bool
-		focusWithin                                bool
+		selection, focusWithin                     bool
 		hasDropTarget, hasFileDropTarget           bool
 		pointerHandlers                            int
 		uaMargin                                   float64
@@ -446,8 +446,12 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 			setField(k, v)
 		case "language", "path", "showLineNumbers", "wordDiff", "maxLines", "highlight", "oldText", "newText", "svg",
 			"collapsedPaths", "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "virtualList", "disabled", "modal",
-			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "maxLength", "inert", "disableAutoDimming":
+			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "maxLength", "inert", "disableAutoDimming",
+			"inputMode", "enterKeyHint", "autoCapitalize":
 			setField(k, v)
+		case "autoCorrect", "spellCheck":
+			// HTML's "on"/"off" and "true"/"false" as the booleans native takes.
+			setField(k, v == true || v == "on" || v == "true")
 		case "dropTarget":
 			hasDropTarget = true
 			setField(k, v)
@@ -481,6 +485,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					pointerHandlers |= 4
 				case "onContextMenu":
 					pointerHandlers |= 8
+				case "onSelectionChange":
+					selection = true
 				case "onFocusEnter", "onFocusLeave":
 					focusWithin = true
 				case "onCloseRequest":
@@ -618,6 +624,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	if pointerHandlers != 0 {
 		node.set("pointerHandlers", pointerHandlers)
+	}
+	if selection && inputLike[kind] {
+		node.set("reportSelection", true)
 	}
 	// As the TypeScript reconciler: keys reach onKeyDown from an input, a textarea or a focus target.
 	if keys && (kind == "input" || kind == "textarea" || focusableTrue && focusTargetKinds[kind]) {

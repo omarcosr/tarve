@@ -68,6 +68,12 @@ function sameChildren(a: NativeNode, b: NativeNode): boolean {
   return true;
 }
 
+/** A text field's keyboard hints and `reportSelection`, which only text fields carry. */
+function textFieldHintsChanged(old: NativeNode, node: NativeNode): boolean {
+  return old.inputMode !== node.inputMode || old.enterKeyHint !== node.enterKeyHint || old.autoCapitalize !== node.autoCapitalize
+    || old.autoCorrect !== node.autoCorrect || old.spellCheck !== node.spellCheck || old.reportSelection !== node.reportSelection;
+}
+
 // Object-valued properties are compared deeply only when not the same reference: on
 // QuickJS a call per property costs more than the identity check that usually settles it.
 function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = false): boolean {
@@ -88,6 +94,7 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = f
     || old.modal !== node.modal || old.rovingGroup !== node.rovingGroup || old.portal !== node.portal || old.dismissOnOutside !== node.dismissOnOutside || (old.labelledBy !== node.labelledBy && !sameValue(old.labelledBy, node.labelledBy)) || old.closeIntercept !== node.closeIntercept || old.focusable !== node.focusable
     || old.dragRegion !== node.dragRegion || old.draggable !== node.draggable || old.dropTarget !== node.dropTarget || old.fileDropTarget !== node.fileDropTarget || old.reportSize !== node.reportSize || old.longPress !== node.longPress || old.pinch !== node.pinch || old.reportPointer !== node.reportPointer || old.pointerHandlers !== node.pointerHandlers || old.keepFocus !== node.keepFocus || old.focusTarget !== node.focusTarget || old.reportKeys !== node.reportKeys || old.inert !== node.inert || old.disableAutoDimming !== node.disableAutoDimming || old.reportFocusWithin !== node.reportFocusWithin || old.windowAction !== node.windowAction || (old.motionFrom !== node.motionFrom && !sameValue(old.motionFrom, node.motionFrom))
     || (old.highlight !== node.highlight && !sameValue(old.highlight, node.highlight))
+    || ((node.kind === "input" || node.kind === "textarea") && textFieldHintsChanged(old, node))
     || (old.scene3d !== node.scene3d && !sameValue(old.scene3d, node.scene3d))
     || (old.control !== node.control && !sameFields(old.control ?? {}, node.control ?? {}))
     || (old.style !== node.style && !sameStyle(old.style, node.style));

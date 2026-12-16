@@ -122,6 +122,14 @@ var fixtures = map[string]func() Child{
 			Audio(Props{"id": "player", "src": "https://example.com/a.mp3", "controls": true, "muted": true, "ariaLabel": "Song", "style": S{"width": 400}}),
 			Audio(Props{"id": "silent", "src": "https://example.com/b.mp3"}))
 	},
+	"editing": func() Child {
+		return Window(Props{"title": "editing", "width": 800, "height": 600},
+			Input(Props{"id": "code", "type": "tel", "inputMode": "numeric", "enterKeyHint": "done", "autoCapitalize": "off", "autoCorrect": "off",
+				"spellCheck": false, "onSelectionChange": func(TextSelection) {}}),
+			Input(Props{"id": "plain", "placeholder": "plain"}),
+			TextArea(Props{"id": "note", "enterKeyHint": "send", "autoCapitalize": "sentences", "autoCorrect": true, "spellCheck": "true",
+				"onSelectionChange": func(TextSelection) {}}))
+	},
 }
 
 func diffJSON(path string, a, b any, out *[]string) {
@@ -173,7 +181,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity"} {
+	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

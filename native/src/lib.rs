@@ -49,6 +49,8 @@ mod device;
 use tarve_downmix as downmix;
 #[cfg(target_os = "windows")]
 mod dwm;
+#[cfg(any(target_os = "android", test))]
+mod editor_session;
 mod environment;
 mod event;
 #[cfg(target_os = "windows")]
@@ -61,6 +63,10 @@ mod glass;
 #[cfg(target_os = "windows")]
 mod gpu_timer;
 mod image_loader;
+#[cfg(target_os = "windows")]
+mod input_scope;
+#[cfg(any(target_os = "windows", target_os = "android", test))]
+mod keyboard_hints;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media;
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "media")))]

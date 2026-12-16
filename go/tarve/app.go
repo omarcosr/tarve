@@ -1062,6 +1062,99 @@ func (a *App) Blur(id ...string) {
 	a.sendAfterRender(c)
 }
 
+// TextSelection is where a text field's selection is (DOM selectionStart, selectionEnd,
+// selectionDirection): UTF-16 offsets into its value, as the TypeScript API and the DOM count
+// them (utf16.Encode([]rune(value)) indexes them). Direction is "forward", "backward" or "none".
+type TextSelection struct {
+	Start, End int
+	Direction  string
+}
+
+// TextField is the DOM editing API of an Input or TextArea (app.textField in TypeScript). Only
+// the focused field holds a selection: Selection reports none for another field, and
+// SetSelectionRange focuses the field first.
+type TextField struct {
+	app *App
+	ID  string
+}
+
+// TextField returns the editing API of the Input or TextArea with this id.
+func (a *App) TextField(id string) TextField {
+	if id == "" {
+		panic("tarve: TextField requires a field id")
+	}
+	return TextField{app: a, ID: id}
+}
+
+// maxTextOffset is the largest offset sent: native clamps it to the value's end.
+const maxTextOffset = 0x7fffffff
+
+func textOffset(value int, name string) int {
+	if value < 0 {
+		panic("tarve: " + name + " must be a nonnegative integer")
+	}
+	return min(value, maxTextOffset)
+}
+
+// Selection reads the field's selection from native; ok is false while it does not have focus.
+func (f TextField) Selection() (selection TextSelection, ok bool) {
+	ev, err := f.app.Request(S{"type": "selection", "id": f.ID}, time.Second)
+	if err != nil {
+		return TextSelection{}, false
+	}
+	if _, ok := ev["start"].(float64); !ok {
+		return TextSelection{}, false
+	}
+	direction, _ := ev["direction"].(string)
+	return TextSelection{Start: int(fnum(ev["start"])), End: int(fnum(ev["end"])), Direction: direction}, true
+}
+
+// SetSelectionRange selects start..end (clamped; a start past the end starts there), the caret
+// at the end direction ("forward", "backward" or "none") names; start == end places the caret.
+// The field takes focus first.
+func (f TextField) SetSelectionRange(start, end int, direction string) {
+	c := S{"type": "setSelection", "id": f.ID, "start": textOffset(start, "start"), "end": textOffset(end, "end")}
+	if direction != "" && direction != "none" {
+		c["direction"] = direction
+	}
+	f.app.sendAfterRender(c)
+}
+
+// Select selects the whole value (DOM select()), focusing the field.
+func (f TextField) Select() {
+	f.app.sendAfterRender(S{"type": "setSelection", "id": f.ID, "start": 0, "end": maxTextOffset})
+}
+
+// SetRangeText replaces start..end with text (DOM setRangeText): typed as a paste is, one undo
+// step and onChange with the new value, cut to maxLength; a read-only field, or a number field it
+// would make invalid, keeps its value. selectMode ("select", "start", "end", or "preserve" when
+// empty) places the selection after it.
+func (f TextField) SetRangeText(text string, start, end int, selectMode string) {
+	start, end = textOffset(start, "start"), textOffset(end, "end")
+	if start > end {
+		panic("tarve: SetRangeText start must not be after end")
+	}
+	f.replace(S{"type": "replaceText", "id": f.ID, "text": text, "start": start, "end": end}, selectMode)
+}
+
+// ReplaceSelection replaces the selection with text (DOM setRangeText(text)); a field without
+// focus has its caret at the end.
+func (f TextField) ReplaceSelection(text string, selectMode string) {
+	f.replace(S{"type": "replaceText", "id": f.ID, "text": text}, selectMode)
+}
+
+// InsertText replaces the selection with text, the caret after it (execCommand("insertText")).
+func (f TextField) InsertText(text string) {
+	f.ReplaceSelection(text, "end")
+}
+
+func (f TextField) replace(c S, selectMode string) {
+	if selectMode != "" && selectMode != "preserve" {
+		c["selectMode"] = selectMode
+	}
+	f.app.sendAfterRender(c)
+}
+
 // ScrollToItem scrolls a VirtualList to item index (offset px from its top).
 func (a *App) ScrollToItem(id string, index int, offset float64, smooth bool) {
 	c := S{"type": "scrollToItem", "id": id, "index": index}

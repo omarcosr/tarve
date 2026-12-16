@@ -1,4 +1,5 @@
-import type { AppBarEdge, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, Snapshot, TextRendering } from "../protocol";
+import type { AppBarEdge, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering } from "../protocol";
+import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
 import { type CanvasController } from "../canvas";
@@ -212,6 +213,41 @@ export interface OpenWindowOptions extends Pick<AppOptions, "rememberWindow" | "
   id?: string;
 }
 
+/**
+ * An Input or TextArea, as script reaches an HTML `<input>`/`<textarea>` (`app.textField(id)`).
+ * Offsets are UTF-16 code units of its value, as in the DOM. Only the focused field holds a
+ * selection: reads give `null` for another field, and `setSelectionRange` focuses the field first.
+ */
+export interface TextFieldHandle {
+  readonly id: string;
+  /** DOM `selectionStart`, read synchronously from native; `null` while the field does not have focus. */
+  readonly selectionStart: number | null;
+  /** DOM `selectionEnd`; equal to `selectionStart` at a caret. */
+  readonly selectionEnd: number | null;
+  /** DOM `selectionDirection`: `"backward"` when the caret is at the start; `"none"` at a caret. */
+  readonly selectionDirection: SelectionDirection | null;
+  /** The three in one native read; `null` while the field does not have focus. */
+  selection(): TextSelectionRange | null;
+  /**
+   * DOM `setSelectionRange`: selects `start..end` (clamped to the value; a start past the end
+   * starts there), the caret at the end `direction` names. `setSelectionRange(n, n)` places the
+   * caret. The field takes focus first. Applied after a render `update()` queued.
+   */
+  setSelectionRange(start: number, end: number, direction?: SelectionDirection): void;
+  /** DOM `select()`: selects the whole value (and focuses the field). */
+  select(): void;
+  /**
+   * DOM `setRangeText`: `text` replaces `start..end`, or without them the selection (a field
+   * without focus has its caret at the end). Typed as a paste is: one undo step (Ctrl+Z restores
+   * the text it replaced), `onChange` with the new value, cut to `maxLength`; a read-only field,
+   * or a number field it would make invalid, keeps its value. `selectMode` places the selection
+   * after it (default `"preserve"`).
+   */
+  setRangeText(text: string, start?: number, end?: number, selectMode?: SelectMode): void;
+  /** `document.execCommand("insertText")`: `text` replaces the selection, the caret after it. */
+  insertText(text: string): void;
+}
+
 export interface AppHandle {
   ready: Promise<void>;
   closed: Promise<void>;
@@ -242,6 +278,12 @@ export interface AppHandle {
    * synchronously. `undefined` when nothing editable has focus or the bridge cannot answer.
    */
   textSelection(): { id: string; anchor: number; focus: number } | undefined;
+  /**
+   * The DOM editing API of Input or TextArea `id` (`selectionStart`, `setSelectionRange`,
+   * `setRangeText`…), in UTF-16 offsets into its value as the DOM counts them. No render is
+   * needed; the handle stays valid while the id does.
+   */
+  textField(id: string): TextFieldHandle;
   close(): void;
   /**
    * Opens another window of the app, rendering `view` (a `<Window>` of its own: title,

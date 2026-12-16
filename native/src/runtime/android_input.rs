@@ -54,6 +54,18 @@ impl App {
                 }
             }
         }
+        // A hinted field's keyboard (`android::editor`): its composition, commits and deletes, as
+        // an IME's, in the field its session is for.
+        let edits = crate::android::editor::take_edits();
+        if !edits.is_empty() {
+            let mut events = self.editor_session.apply(&mut self.tree, edits);
+            events.extend(self.tree.take_interaction_events());
+            self.emit(events);
+            self.tree.dirty.paint = true;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
         if self.is_main {
             crate::android::media::sync(&self.media.playing(), &self.event_proxy);
             // The status bar's icons sit over the top bar when there is one, else the app.

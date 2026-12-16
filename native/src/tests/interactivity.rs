@@ -451,6 +451,176 @@ fn the_node_losing_focus_blurs_before_its_subtree_hears_focus_leave_and_the_new_
     }
 }
 
+#[test]
+fn a_composition_is_committed_once_in_its_field_as_focus_leaves_it_but_not_into_one_removed() {
+    let form = |disabled: bool, inert: bool| {
+        let mut form = column("form", vec![]);
+        form.report_focus_within = true;
+        form.disabled = disabled;
+        form.inert = inert;
+        form
+    };
+    let document = || {
+        let mut holder = form(false, false);
+        holder.children = vec![input("inner", "input", "ab")];
+        root(vec![input("other", "input", ""), holder])
+    };
+    let mut tree = Tree::new(document());
+    tree.compute(400.0, 400.0).unwrap();
+    // The IME starts a composition in the focused field (winit's `Ime::Enabled`, or a new editor
+    // session on Android).
+    let compose = |tree: &mut Tree| {
+        tree.focus("inner");
+        tree.take_interaction_events();
+        tree.ime_enabled("inner");
+        tree.ime_preedit("inner", "日", None);
+    };
+    let moves = |events: Vec<Event>| -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match event["value"].as_str() {
+                Some(value) => format!("{} {value}", event.kind()),
+                None => format!("{} {}", event.kind(), event["id"].as_str().unwrap()),
+            })
+            .collect()
+    };
+
+    compose(&mut tree);
+    let blurred = tree.focus("other");
+    let mut events = tree.blur_events(blurred);
+    events.extend(tree.take_interaction_events());
+    assert_eq!(
+        moves(events),
+        [
+            "change ab日",
+            "blur inner",
+            "focusLeave form",
+            "focus other"
+        ]
+    );
+    // What the IME sends of it once focus is back is not typed again.
+    tree.focus("inner");
+    assert!(tree.ime_commit("inner", "日").is_empty());
+
+    compose(&mut tree);
+    let blurred = tree.release_focus();
+    assert_eq!(
+        moves(tree.blur_events(blurred)),
+        ["change ab日日", "blur inner"]
+    );
+
+    for (disabled, inert, value) in [(true, false, "ab日日日"), (false, true, "ab日日日日")]
+    {
+        tree.patch(vec![form(false, false)]).unwrap();
+        compose(&mut tree);
+        tree.patch(vec![form(disabled, inert)]).unwrap();
+        assert_eq!(
+            moves(tree.take_interaction_events()),
+            [
+                format!("change {value}").as_str(),
+                "blur inner",
+                "focusLeave form"
+            ]
+        );
+        assert_eq!(
+            tree.entries["inner"].node.extra().value.as_deref(),
+            Some(value)
+        );
+    }
+
+    tree.patch(vec![form(false, false)]).unwrap();
+    compose(&mut tree);
+    tree.update(root(vec![input("other", "input", "")]));
+    let events = tree.take_interaction_events();
+    assert!(
+        events.iter().all(|event| event.kind() != "change"),
+        "a removed field takes no commit: {events:?}"
+    );
+    assert!(!tree.ime_active());
+}
+
+#[test]
+fn the_ime_drops_a_composition_focus_finished_and_its_reset_commit_reaches_no_other_field() {
+    let mut tree = Tree::new(root(vec![
+        input("a", "input", "ab"),
+        input("b", "input", ""),
+    ]));
+    tree.compute(400.0, 400.0).unwrap();
+    tree.ime_reset_commits = true;
+    let value = |tree: &Tree, id: &str| tree.entries[id].node.extra().value.clone();
+    tree.focus("a");
+    tree.take_interaction_events();
+    assert!(
+        !tree.take_ime_discard(),
+        "nothing composed, nothing to drop"
+    );
+    tree.ime_enabled("a");
+    tree.ime_preedit("a", "하", None);
+    let blurred = tree.focus("b");
+    tree.blur_events(blurred);
+    tree.take_interaction_events();
+    assert!(
+        tree.take_ime_discard(),
+        "the platform IME drops what the field took"
+    );
+    assert!(!tree.take_ime_discard());
+
+    // A Wayland IME commits what it held on its reset, once focus already moved.
+    tree.ime_enabled("b");
+    tree.ime_preedit("b", "", None);
+    assert!(tree.ime_commit("b", "하").is_empty());
+    assert_eq!(value(&tree, "a").as_deref(), Some("ab하"));
+    assert_eq!(value(&tree, "b").as_deref(), Some(""));
+
+    // What the user commits afterwards is typed.
+    assert!(!tree.ime_commit("b", "하").is_empty());
+    assert_eq!(value(&tree, "b").as_deref(), Some("하"));
+
+    // Where an IME's reset commits nothing (all but Wayland), a keyboard's direct commit of the
+    // same text in the next field is the user's (Android's Gboard in a password field).
+    tree.ime_reset_commits = false;
+    tree.focus("a");
+    tree.take_interaction_events();
+    tree.ime_enabled("a");
+    tree.ime_preedit("a", "x", None);
+    let blurred = tree.focus("b");
+    tree.blur_events(blurred);
+    tree.take_interaction_events();
+    tree.ime_enabled("b");
+    assert!(!tree.ime_commit("b", "x").is_empty());
+    assert_eq!(value(&tree, "b").as_deref(), Some("하x"));
+}
+
+#[test]
+fn a_field_made_read_only_mid_composition_keeps_what_it_shows_once() {
+    let field = |read_only: bool| {
+        let mut field = input("a", "input", "ab");
+        field.read_only = read_only;
+        field
+    };
+    let mut tree = Tree::new(root(vec![field(false)]));
+    tree.compute(400.0, 400.0).unwrap();
+    tree.focus("a");
+    tree.take_interaction_events();
+    tree.ime_enabled("a");
+    tree.ime_preedit("a", "日", None);
+    tree.patch(vec![field(true)]).unwrap();
+    let changes: Vec<_> = tree
+        .take_interaction_events()
+        .into_iter()
+        .filter(|event| event.kind() == "change")
+        .map(|event| event["value"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(changes, ["ab日"]);
+    assert_eq!(tree.focused.as_deref(), Some("a"));
+    assert!(!tree.ime_active());
+    assert!(tree.ime_commit("a", "日").is_empty());
+    assert_eq!(
+        tree.entries["a"].node.extra().value.as_deref(),
+        Some("ab日")
+    );
+}
+
 /// A popup layer (a portal) held by `holder`, drawn over the `under` control.
 fn layer_document(disabled: bool, inert: bool, disable_auto_dimming: bool) -> Node {
     let mut popup = node(

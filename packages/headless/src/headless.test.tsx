@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, type RgbaImage } from "@tarve/core";
+import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, type RgbaImage, type TextSelectionRange } from "@tarve/core";
 import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
@@ -119,6 +119,44 @@ describe("@tarve/headless", () => {
       await renderer.getByText("hello worldZ").waitFor();
       expect(counts).toEqual([1, 1]);
       expect(doubles).toBe(0);
+    } finally {
+      renderer.close();
+    }
+  });
+
+  test("a text field's editing API selects, replaces as one undo step and reports selections", async () => {
+    let value = "hello world";
+    const changes: string[] = [];
+    const selections: TextSelectionRange[] = [];
+    const renderer = await createHeadlessTestRenderer(() => (
+      <Window width={400} height={200}>
+        <Column gap={8} padding={16}>
+          <Input id="field" style={{ width: 300 }} value={value} inputMode="email" enterKeyHint="send" autoCorrect="off"
+            onChange={(next) => { value = next; changes.push(next); }} onSelectionChange={(selection) => selections.push(selection)} />
+        </Column>
+      </Window>
+    ));
+    try {
+      const field = renderer.app.textField("field");
+      expect(field.selection()).toBeNull();
+      field.setSelectionRange(6, 11, "backward");
+      await renderer.waitFor(snapshot => snapshot.focused === "field");
+      expect(field.selection()).toEqual({ start: 6, end: 11, direction: "backward" });
+      await renderer.waitFor(() => selections.length > 0);
+      expect(selections.at(-1)).toEqual({ start: 6, end: 11, direction: "backward" });
+      field.insertText("thére");
+      await renderer.getByText("hello thére").waitFor();
+      expect(changes).toEqual(["hello thére"]);
+      expect(field.selection()).toEqual({ start: 11, end: 11, direction: "none" });
+      await renderer.getById("field").press("Undo");
+      await renderer.getByText("hello world").waitFor();
+      expect(changes).toEqual(["hello thére", "hello world"]);
+      // UTF-16 offsets: the emoji is two.
+      field.setRangeText("👋", 0, 5, "select");
+      await renderer.getByText("👋 world").waitFor();
+      expect(field.selection()).toEqual({ start: 0, end: 2, direction: "forward" });
+      await renderer.waitFor(() => selections.at(-1)?.end === 2);
+      expect(selections.at(-1)).toEqual({ start: 0, end: 2, direction: "forward" });
     } finally {
       renderer.close();
     }

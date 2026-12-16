@@ -400,6 +400,18 @@ export interface NativeNode {
   readOnly?: boolean;
   /** The most characters the user can bring an `input`/`textarea` to; a paste is cut to fit. */
   maxLength?: number;
+  /** An `input`/`textarea`'s soft keyboard (HTML `inputmode`); `none` keeps it closed. */
+  inputMode?: InputMode;
+  /** What the soft keyboard's Enter key shows (HTML `enterkeyhint`). */
+  enterKeyHint?: EnterKeyHint;
+  /** HTML `autocapitalize` for the soft keyboard. */
+  autoCapitalize?: AutoCapitalize;
+  /** The soft keyboard corrects words as they are typed (HTML `autocorrect`). */
+  autoCorrect?: boolean;
+  /** The soft keyboard suggests spellings (HTML `spellcheck`). */
+  spellCheck?: boolean;
+  /** Emit `selectionChange` when the selection or caret of this focused `input`/`textarea` moves. */
+  reportSelection?: boolean;
   scrollSpeed?: number;
   scrollOrientation?: ScrollOrientation;
   /** A scroll area (or a `textarea`) keeps its end in view while content grows, while it is at the end. */
@@ -450,6 +462,16 @@ export interface NativeNode {
   motionFrom?: MotionValues;
 }
 export type ScrollOrientation = "vertical" | "horizontal" | "both";
+/** HTML `inputmode`: the soft keyboard a text field asks for. */
+export type InputMode = "none" | "text" | "decimal" | "numeric" | "tel" | "search" | "email" | "url";
+/** HTML `enterkeyhint`: the label of the soft keyboard's Enter key. */
+export type EnterKeyHint = "enter" | "done" | "go" | "next" | "previous" | "search" | "send";
+/** HTML `autocapitalize` (`off` is `none`, `on` is `sentences`). */
+export type AutoCapitalize = "off" | "none" | "on" | "sentences" | "words" | "characters";
+/** DOM `selectionDirection`. */
+export type SelectionDirection = "forward" | "backward" | "none";
+/** DOM `setRangeText`'s `selectMode`. */
+export type SelectMode = "select" | "start" | "end" | "preserve";
 /**
  * What moved a scroll container: input (wheel, scrollbar, keyboard, assistive
  * technology), the app (scrollToItem, including each step of a smooth one), or
@@ -656,8 +678,18 @@ export type NativeCommand =
   /** A scroll area's offsets, applied after the next layout; a missing axis stays, offsets clamp to the end. */
   | { type: "scrollTo"; id: string; x?: number; y?: number; smooth?: boolean }
   | { type: "inspect"; requestId: string }
-  /** The focused text field and its selection, as UTF-8 offsets (answered synchronously). */
-  | { type: "selection"; requestId: string }
+  /**
+   * The focused text field and its selection, as UTF-8 offsets and as UTF-16 `start`/`end`
+   * (answered synchronously). With `id`, only while that field has focus.
+   */
+  | { type: "selection"; requestId: string; id?: string }
+  /** DOM `setSelectionRange` (UTF-16 offsets into the value, clamped): the field takes focus first. */
+  | { type: "setSelection"; id: string; start: number; end: number; direction?: SelectionDirection }
+  /**
+   * DOM `setRangeText`: `text` replaces `start..end` (UTF-16 offsets) or, without them, the
+   * selection; one undoable edit that sends `change` as typing does.
+   */
+  | { type: "replaceText"; id: string; text: string; start?: number; end?: number; selectMode?: SelectMode }
   /** Lay the window out now and answer with these nodes' boxes (a synchronous layout read). */
   | { type: "layout"; requestId: string; ids: string[] }
   | { type: "stats"; requestId: string; reset?: boolean }
@@ -886,6 +918,8 @@ type NativeEventBody =
   /** Files dropped from the system outside every file drop target. */
   | { type: "fileDrop"; paths: string[]; x: number; y: number }
   | { type: "key"; id: string; key: string }
+  /** A focused `reportSelection` field's selection or caret moved (UTF-16 offsets). */
+  | { type: "selectionChange"; id: string; start: number; end: number; direction: SelectionDirection }
   | { type: "pointer"; phase: "down" | "up" | "wheel"; id: string | null; x: number; y: number; button?: number; deltaX?: number; deltaY?: number; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
   | { type: "keyboard"; phase: "down" | "up"; id: string | null; key: string; code: string; repeat: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
   | { type: "blur"; id: string }
@@ -903,7 +937,7 @@ type NativeEventBody =
   | { type: "error"; message: string; fatal?: boolean }
   | { type: "inspect"; requestId: string; snapshot: Snapshot }
   | { type: "layout"; requestId: string; boxes: Record<string, LayoutBox> }
-  | { type: "selection"; requestId: string; target: string | null; anchor: number; focus: number }
+  | { type: "selection"; requestId: string; target: string | null; anchor: number; focus: number; start?: number; end?: number; direction?: SelectionDirection }
   /** A `canvasRead`'s pixels: straight-alpha RGBA rows (base64 where the host takes no byte handles), or why there are none. */
   | { type: "canvasPixels"; requestId: string; rgba?: Uint8Array | string; error?: string }
   | { type: "stats"; requestId: string; stats: NativeStats }

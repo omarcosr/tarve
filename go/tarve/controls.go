@@ -360,7 +360,9 @@ func Diff(p Props) *VNode {
 	return jsx("diff", q)
 }
 
-// TextArea props: value, placeholder, disabled, readOnly, maxLength, followTail, submitOnEnter, wrap ("soft" | "off"), onChange(string), onSubmit(string), style.
+// TextArea props: value, placeholder, disabled, readOnly, maxLength, followTail, submitOnEnter, wrap ("soft" | "off"), inputMode,
+// enterKeyHint, autoCapitalize, autoCorrect, spellCheck, onChange(string), onSubmit(string),
+// onSelectionChange(TextSelection), style.
 func TextArea(p Props) *VNode {
 	q := copyProps(p)
 	delete(q, "wrap")

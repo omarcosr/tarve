@@ -186,6 +186,7 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
         else run("hover", handlers?.onHover as never, event.entered, event.index);
         break;
       case "key": run("key", handlers?.onKeyDown as never, event.key); break;
+      case "selectionChange": run("selectionChange", handlers?.onSelectionChange as never, { start: event.start, end: event.end, direction: event.direction }); break;
       case "blur": run("blur", handlers?.onBlur); break;
       case "focus": run("focus", handlers?.onFocus); break;
       case "focusEnter": run("focusEnter", handlers?.onFocusEnter as never, { target: event.target, relatedTarget: event.relatedTarget ?? null }); break;

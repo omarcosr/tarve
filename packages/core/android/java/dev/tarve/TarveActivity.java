@@ -8,11 +8,18 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -29,11 +36,19 @@ import java.util.List;
  * Opens that arrive before the runtime started wait here until it calls {@link #attach}.
  * The window's insets (system bars, display cutout, keyboard) go to the runtime too
  * (native/src/android/insets.rs): edge-to-edge, the native content rect no longer excludes them.
+ * A text field with keyboard hints (inputMode, enterKeyHint…) types through {@link EditorView}
+ * (native/src/android/editor.rs).
  */
 public class TarveActivity extends NativeActivity {
     static native void nativeOpen(String[] urls, String[] files, boolean initial);
     static native void nativeInsets(int left, int top, int right, int bottom);
     static native void nativeText(String text);
+    static native void nativeCompose(int session, String text);
+    static native void nativeCommit(int session, String text);
+    static native void nativeDelete(int session, int before, int after, boolean codePoints);
+
+    /** The view the soft keyboard of a hinted field serves; made the first time one has focus. */
+    private EditorView editor;
 
     private static final Object insetsLock = new Object();
     private static boolean insetsAttached;
@@ -160,6 +175,159 @@ public class TarveActivity extends NativeActivity {
     private static void sendInsets() {
         if (insets == null) return;
         try { nativeInsets(insets[0], insets[1], insets[2], insets[3]); } catch (UnsatisfiedLinkError ignored) { }
+    }
+
+    /**
+     * Called by the runtime when a field with keyboard hints takes focus (or its hints change):
+     * the soft keyboard serves {@link EditorView}, whose EditorInfo carries `inputType` and
+     * `imeOptions`, through a connection of `session`. Fields without hints keep
+     * NativeActivity's own keyboard (winit's).
+     */
+    void showEditor(final int inputType, final int imeOptions, final int session) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (editor == null) {
+                    editor = new EditorView(TarveActivity.this);
+                    addContentView(editor, new ViewGroup.LayoutParams(1, 1));
+                }
+                editor.inputType = inputType;
+                editor.imeOptions = imeOptions;
+                editor.session = session;
+                editor.requestFocus();
+                InputMethodManager input = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                input.restartInput(editor);
+                input.showSoftInput(editor, 0);
+            }
+        });
+    }
+
+    /**
+     * Called by the runtime when another field with the same hints takes focus, or the native
+     * side dropped the composition (a press in the field, an edit or selection by the app): the
+     * connection lets go of its composition and the keyboard restarts on a new, empty one of
+     * `session`. Whatever the old one still sends carries the old session, which the runtime
+     * drops.
+     */
+    void resetEditor(final int session) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (editor == null) return;
+                editor.session = session;
+                if (editor.connection != null) editor.connection.clear();
+                InputMethodManager input = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                input.restartInput(editor);
+            }
+        });
+    }
+
+    /**
+     * Called by the runtime when the hinted field loses focus (`keyboard`: the next field takes
+     * the native keyboard) or asks for none (`inputMode="none"`): focus goes back to the native
+     * content view, whose keyboard is shown or hidden.
+     */
+    void hideEditor(final boolean keyboard) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                View content = ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+                if (content == null) return;
+                content.requestFocus();
+                InputMethodManager input = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (keyboard) input.showSoftInput(content, 0);
+                else input.hideSoftInputFromWindow(content.getWindowToken(), 0);
+            }
+        });
+    }
+
+    /** A view that only takes the soft keyboard of a hinted field: it draws nothing and takes no touch (the native input queue does). */
+    static final class EditorView extends View {
+        int inputType = EditorInfo.TYPE_CLASS_TEXT;
+        int imeOptions;
+        /** The session the next connection carries (native/src/editor_session.rs). */
+        int session;
+        EditorConnection connection;
+
+        EditorView(TarveActivity activity) {
+            super(activity);
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+        }
+
+        @Override public boolean onCheckIsTextEditor() { return true; }
+
+        @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+            info.inputType = inputType;
+            info.imeOptions = imeOptions;
+            connection = new EditorConnection(this, session);
+            return connection;
+        }
+    }
+
+    /**
+     * The keyboard's edits, in the native field, tagged with the connection's session: a
+     * composition is the field's IME preedit, a commit types it and a delete removes exactly the
+     * text it names around the caret. The connection keeps no text (BaseInputConnection's dummy
+     * mode); the Enter action comes as a key event, as from a keyboard without hints.
+     */
+    static final class EditorConnection extends BaseInputConnection {
+        private final int session;
+
+        EditorConnection(View view, int session) {
+            super(view, false);
+            this.session = session;
+        }
+
+        /** Drops the composition it holds, so closing it commits nothing. */
+        void clear() {
+            Editable content = getEditable();
+            if (content == null) return;
+            removeComposingSpans(content);
+            content.clear();
+        }
+
+        @Override public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            super.setComposingText(text, newCursorPosition);
+            try { nativeCompose(session, text.toString()); } catch (UnsatisfiedLinkError ignored) { }
+            return true;
+        }
+
+        @Override public boolean commitText(CharSequence text, int newCursorPosition) {
+            Editable content = getEditable();
+            if (content != null) content.clear();
+            String typed = text.toString();
+            if ("\n".equals(typed)) {
+                key(KeyEvent.KEYCODE_ENTER);
+                return true;
+            }
+            try { nativeCommit(session, typed); } catch (UnsatisfiedLinkError ignored) { }
+            return true;
+        }
+
+        @Override public boolean finishComposingText() {
+            Editable content = getEditable();
+            String composed = content == null ? "" : content.toString();
+            if (content != null) content.clear();
+            if (!composed.isEmpty()) {
+                try { nativeCommit(session, composed); } catch (UnsatisfiedLinkError ignored) { }
+            }
+            return true;
+        }
+
+        @Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            try { nativeDelete(session, beforeLength, afterLength, false); } catch (UnsatisfiedLinkError ignored) { }
+            return true;
+        }
+
+        @Override public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+            try { nativeDelete(session, beforeLength, afterLength, true); } catch (UnsatisfiedLinkError ignored) { }
+            return true;
+        }
+
+        private void key(int code) {
+            long now = SystemClock.uptimeMillis();
+            int flags = KeyEvent.FLAG_SOFT_KEYBOARD | KeyEvent.FLAG_KEEP_TOUCH_MODE;
+            sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, 0, -1, 0, flags));
+            sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0, 0, -1, 0, flags));
+        }
     }
 
     /** A document's bytes in the app's cache (`opened/<hash>/<display name>`), as a path the app can read. */

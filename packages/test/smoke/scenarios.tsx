@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { Button, Checkbox, Column, Field, Input, Row, Switch, Text, Window, darkTheme, type RgbaImage } from "@tarve/core";
 import { renderToRgba } from "@tarve/headless";
 import counterSnapshot from "../__snapshots__/counter.png" with { type: "file" };
-import { fireEvent, render, toMatchImageSnapshot, type RenderResult } from "../src/index";
+import { fireEvent, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
 
 export interface Scenario {
   name: string;
@@ -121,6 +121,32 @@ export const scenarios: Scenario[] = [
       await fireEvent.clear(field);
       equal(name, "", "cleared value");
       await view.findByText("Hello stranger");
+    },
+  },
+  {
+    name: "a text field's editing API: setSelectionRange, selectionChange and setRangeText undone in one step",
+    async run() {
+      let value = "hello world";
+      const changes: string[] = [];
+      const selections: string[] = [];
+      const view = await render(() => (
+        <Input id="field" value={value} onChange={(next) => { value = next; changes.push(next); }}
+          onSelectionChange={({ start, end, direction }) => selections.push(`${start}-${end} ${direction}`)} />
+      ));
+      const field = view.app.textField("field");
+      equal(field.selection(), null, "no selection without focus");
+      field.setSelectionRange(6, 11, "backward");
+      await waitFor(() => equal(selections.at(-1), "6-11 backward", "selectionChange"));
+      equal((await view.app.inspect()).focused, "field", "focused by setSelectionRange");
+      const selected = field.selection();
+      equal(`${selected?.start}-${selected?.end} ${selected?.direction}`, "6-11 backward", "selection()");
+      field.setRangeText("👋", 0, 5, "select");
+      await waitFor(() => equal(view.getByTestId("field").value, "👋 world", "replaced value"));
+      equal(changes.join("|"), "👋 world", "onChange as typing");
+      await waitFor(() => equal(selections.at(-1), "0-2 forward", "the replacement selected, in UTF-16 units"));
+      await view.fireEvent.key("Undo", "field");
+      await waitFor(() => equal(view.getByTestId("field").value, "hello world", "one undo step"));
+      equal(changes.join("|"), "👋 world|hello world", "onChange after undo");
     },
   },
   {

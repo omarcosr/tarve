@@ -1,5 +1,6 @@
 import type { Control, MotionProperty, MotionValues, StateStyle, Style, SvgNode, TextHighlight } from "./protocol";
 import type { ImageSource } from "./components/image";
+import type { TextEditingProps } from "./components/input";
 import { styleWithClassName } from "./tailwind";
 import type { Signal } from "./signal";
 
@@ -293,7 +294,7 @@ export interface ImgProps extends Omit<BaseProps, "style" | "children"> {
   fit?: "cover" | "contain";
 }
 export type IntrinsicInputType = "text" | "password" | "email" | "number" | "search" | "tel" | "url" | "checkbox" | "radio" | "range" | "date" | "file" | "color" | "time";
-export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children"> {
+export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children">, TextEditingProps {
   style?: IntrinsicStyle;
   type?: IntrinsicInputType;
   /** Form field name: `<form onSubmit>` receives values keyed by it. */
@@ -328,7 +329,7 @@ export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children
   /** The most characters the user can bring the value to, as HTML `maxlength`. */
   maxLength?: number;
 }
-export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "children"> {
+export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "children">, TextEditingProps {
   style?: IntrinsicStyle;
   /** Form field name: `<form onSubmit>` receives the text keyed by it. */
   name?: string;

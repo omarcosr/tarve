@@ -179,8 +179,8 @@ update your state in the callback.
 | --- | --- |
 | `Button` | `variant` (`default secondary outline ghost destructive`), `size` (`sm default lg`), `disabled`, `onClick` |
 | `Pressable` | any clickable box: `onClick onDoubleClick onPointerDown onPointerUp onContextMenu onLongPress onHover disabled focusable` |
-| `Input` | `value onChange onSubmit placeholder type` (`text password email number search tel url`) `readOnly maxLength autoFocus onContextMenu` |
-| `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus wrap onContextMenu` |
+| `Input` | `value onChange onSubmit placeholder type` (`text password email number search tel url`) `readOnly maxLength autoFocus onContextMenu`, soft keyboard `inputMode enterKeyHint autoCapitalize autoCorrect spellCheck`, `onSelectionChange` |
+| `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus wrap onContextMenu`, the same keyboard hints and `onSelectionChange` |
 | `Checkbox`, `Switch` | `checked label onCheckedChange disabled` (`label` is required) |
 | `Select` | `id` (required) `value options={[{ value, label }]} onValueChange placeholder` |
 | `RadioGroup` | `value options onValueChange orientation` |
@@ -246,6 +246,16 @@ let tab = "general", dark = false, size = "m", open = false;
   under the pointer from scrolling by that turn. Double click selects a word, triple click a paragraph, in
   `Input`, `TextArea` and selectable text.
 - Values: `onChange`/`onSubmit` (Input, TextArea), `onCheckedChange`, `onValueChange`, `onOpenChange`.
+- Text fields from code, as the DOM's `<input>`: `const field = app.textField("name")` (or `textField(id)` inside a
+  handler) gives `selectionStart`/`selectionEnd`/`selectionDirection` (read from native; `null` unless the field has
+  focus), `setSelectionRange(start, end, direction?)` (focuses it; `(n, n)` places the caret), `select()`,
+  `setRangeText(text, start?, end?, selectMode?)` and `insertText(text)`: one undo step and `onChange`, as a paste.
+  Offsets are UTF-16, as in JavaScript strings. `onSelectionChange({ start, end, direction })` reports the caret and
+  selection moving while the field has focus.
+- Soft keyboard: `inputMode` (`text numeric decimal tel email url search none`; `none` keeps Android's closed),
+  `enterKeyHint` (`enter done go next previous search send`; the key still sends Enter), `autoCapitalize`,
+  `autoCorrect`, `spellCheck`: Android's keyboard and Windows' touch keyboard (`inputMode` only); a field without them
+  keeps the default keyboard.
 - Keyboard: `onKeyDown(key)` and `onEscape` on fields and on boxes with `focusable`; `onFocus`/`onBlur`;
   `onFocusEnter`/`onFocusLeave({ target, relatedTarget })` on containers (focus came into or left the subtree);
   `app.focus(id, { preventScroll? })`, `app.blur()`; app shortcuts with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister; they fire

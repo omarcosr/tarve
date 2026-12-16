@@ -11,6 +11,7 @@ mod errors;
 pub(crate) mod schema;
 mod style_table;
 mod style_validation;
+pub mod text_hints;
 #[cfg(test)]
 mod validate_tests;
 pub mod wire;
@@ -22,6 +23,7 @@ pub(crate) use style_table::clear_style_table;
 use style_table::{install_style_table, intern_style, root_then_clear};
 #[allow(unused_imports)]
 pub(crate) use style_validation::*;
+pub use text_hints::{SelectMode, SelectionDirection};
 
 pub const VERSION: u32 = 69;
 
@@ -534,6 +536,8 @@ pub struct NodeExtra {
     /// to (HTML `maxlength`): typing past it is dropped and a paste is cut to fit. A longer
     /// `value` set by the app is kept and can only shrink.
     pub max_length: Option<usize>,
+    /// An `input`/`textarea`'s keyboard hints and `reportSelection`.
+    pub text_hints: text_hints::TextHints,
     pub scroll_speed: f64,
     pub virtual_list: Option<Box<VirtualListLayout>>,
     pub control: Option<Box<Control>>,
@@ -568,6 +572,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     value: None,
     placeholder: String::new(),
     max_length: None,
+    text_hints: text_hints::TextHints::NONE,
     scroll_speed: 1.0,
     virtual_list: None,
     control: None,
@@ -993,6 +998,18 @@ struct NodeJson {
     pub read_only: bool,
     #[serde(default)]
     pub max_length: Option<usize>,
+    #[serde(default)]
+    pub input_mode: Option<text_hints::InputMode>,
+    #[serde(default)]
+    pub enter_key_hint: Option<text_hints::EnterKeyHint>,
+    #[serde(default)]
+    pub auto_capitalize: Option<text_hints::AutoCapitalize>,
+    #[serde(default)]
+    pub auto_correct: Option<bool>,
+    #[serde(default)]
+    pub spell_check: Option<bool>,
+    #[serde(default)]
+    pub report_selection: bool,
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed: f64,
     #[serde(default = "default_scroll_orientation")]
@@ -1093,6 +1110,14 @@ impl From<NodeJson> for Node {
             value: json.value,
             placeholder: json.placeholder,
             max_length: json.max_length,
+            text_hints: text_hints::TextHints {
+                input_mode: json.input_mode,
+                enter_key_hint: json.enter_key_hint,
+                auto_capitalize: json.auto_capitalize,
+                auto_correct: json.auto_correct,
+                spell_check: json.spell_check,
+                report_selection: json.report_selection,
+            },
             scroll_speed: json.scroll_speed,
             virtual_list: json.virtual_list,
             control: json.control,
@@ -1184,6 +1209,18 @@ struct NodeJsonRef<'a> {
     submit_on_enter: bool,
     read_only: bool,
     max_length: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_mode: Option<text_hints::InputMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enter_key_hint: Option<text_hints::EnterKeyHint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_capitalize: Option<text_hints::AutoCapitalize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_correct: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spell_check: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    report_selection: bool,
     scroll_speed: f64,
     scroll_orientation: &'a str,
     follow_tail: bool,
@@ -1251,6 +1288,12 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             submit_on_enter: node.submit_on_enter,
             read_only: node.read_only,
             max_length: extra.max_length,
+            input_mode: extra.text_hints.input_mode,
+            enter_key_hint: extra.text_hints.enter_key_hint,
+            auto_capitalize: extra.text_hints.auto_capitalize,
+            auto_correct: extra.text_hints.auto_correct,
+            spell_check: extra.text_hints.spell_check,
+            report_selection: extra.text_hints.report_selection,
             scroll_speed: extra.scroll_speed,
             scroll_orientation: node.scroll_orientation_name(),
             follow_tail: node.follow_tail,
@@ -1962,6 +2005,13 @@ pub enum Command {
     /// The Markdown and code worker finished parses waiting to be taken.
     #[serde(skip)]
     RichReady,
+    /// The PRIMARY selection's text for a middle press on field `id` (Linux).
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    PrimaryText {
+        id: String,
+        text: String,
+    },
     /// The GPU device the first frames were drawn without exists: windows switch to it.
     #[cfg(windows)]
     #[serde(skip)]
@@ -2021,10 +2071,32 @@ pub enum Command {
         #[serde(rename = "requestId")]
         request_id: String,
     },
-    /// The focused text field and its selection (UTF-8 offsets), answered synchronously.
+    /// The focused text field and its selection (UTF-8 offsets, and UTF-16 `start`/`end`),
+    /// answered synchronously. With `id`, only when that field has focus.
     Selection {
         #[serde(rename = "requestId")]
         request_id: String,
+        #[serde(default)]
+        id: Option<String>,
+    },
+    /// DOM `setSelectionRange` on text field `id` (UTF-16 offsets into its value, clamped):
+    /// the field takes focus first, as only the focused field holds a selection.
+    SetSelection {
+        id: String,
+        start: usize,
+        end: usize,
+        #[serde(default)]
+        direction: SelectionDirection,
+    },
+    /// DOM `setRangeText` and `execCommand("insertText")`: `text` replaces `start..end` (UTF-16
+    /// offsets) or, without them, the selection; one undoable edit that sends `change` as typing.
+    ReplaceText {
+        id: String,
+        text: String,
+        start: Option<usize>,
+        end: Option<usize>,
+        #[serde(default, rename = "selectMode")]
+        select_mode: SelectMode,
     },
     /// Lay the window out now and answer with these nodes' boxes (a synchronous layout read).
     Layout {

@@ -32,7 +32,7 @@ export type { ImageBytesSource, ImageErrorEvent, ImageHttpCacheMode, ImageProps,
 export { Scroll, ScrollArea } from "./components/scroll";
 export type { ScrollProps, ScrollAreaProps } from "./components/scroll";
 export { Input, TextArea } from "./components/input";
-export type { InputType, InputProps, TextAreaProps } from "./components/input";
+export type { InputType, InputProps, TextAreaProps, TextEditingProps, TextSelectionRange } from "./components/input";
 export { TitleBar } from "./components/titlebar";
 export type { TitleBarProps } from "./components/titlebar";
 export { Modal, Dialog } from "./components/modal";

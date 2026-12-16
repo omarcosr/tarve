@@ -22,6 +22,7 @@ mod child_ranges;
 mod deferral;
 mod deferred_layout;
 mod edit_menu;
+mod editor_session;
 mod focus;
 mod gestures;
 mod images;
@@ -43,6 +44,7 @@ mod slider;
 mod style_inheritance;
 mod surface_boxes;
 mod text_align;
+mod text_editing_api;
 mod text_geometry;
 mod text_style;
 mod titlebar_index;
@@ -1641,7 +1643,7 @@ fn ime_preedit_replaces_selection_visually_and_commits_once() {
 }
 
 #[test]
-fn ime_cancel_focus_change_and_controlled_reconciliation_reject_stale_commit() {
+fn ime_focus_change_commits_and_controlled_reconciliation_rejects_stale_commit() {
     let mut first = node("first", "input", json!({"width":180,"height":38}), vec![]);
     first.extra_mut().value = Some("hello".into());
     let mut second = node("second", "input", json!({"width":180,"height":38}), vec![]);
@@ -1681,13 +1683,34 @@ fn ime_cancel_focus_change_and_controlled_reconciliation_reject_stale_commit() {
     tree.ime_enabled("first");
     tree.ime_preedit("first", "再", Some(("再".len(), "再".len())));
     assert!(tree.ime_active());
+    tree.take_interaction_events();
     let blurred = tree.focus("second");
     assert_eq!(blurred.as_deref(), Some("first"));
     assert!(!tree.ime_active());
+    // Committed where it was composed (the caret the new value left at 5), before the move's
+    // blur and focus.
+    let mut events = tree.blur_events(blurred);
+    events.extend(tree.take_interaction_events());
+    assert_eq!(
+        events,
+        vec![
+            json!({"type":"change", "id":"first", "value":"serve再r"}),
+            json!({"type":"blur", "id":"first"}),
+            json!({"type":"focus", "id":"second"}),
+        ]
+    );
     assert!(tree.ime_commit("first", "stale").is_empty());
     assert_eq!(
         tree.entries["second"].node.extra().value.as_deref(),
         Some("other")
+    );
+    // Back in the first field, what the IME still sends of that composition is not typed again.
+    tree.focus("first");
+    tree.ime_preedit("first", "再", None);
+    assert!(tree.ime_commit("first", "再").is_empty());
+    assert_eq!(
+        tree.entries["first"].node.extra().value.as_deref(),
+        Some("serve再r")
     );
 }
 

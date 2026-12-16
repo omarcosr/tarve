@@ -40,7 +40,7 @@ function keySegment(key: string | number): string {
 }
 /** Children paths whose repeated `key` was already reported (warned once, not every render). */
 const warnedDuplicateKeys = new Set<string>();
-import { handlersOf, markPointerHandlers, type Handlers } from "./reconciler/handlers";
+import { handlersOf, markEventFlags, type Handlers } from "./reconciler/handlers";
 import { boundControlValue, boundLabel, boundText, signalParts, type NodeBinding } from "./reconciler/bindings";
 import { finishStyle, INHERITING_TEXT, TEXT_KINDS } from "./reconciler/fonts";
 import {
@@ -93,6 +93,7 @@ function focusOutlineOverrides(style: NonNullable<NativeNode["style"]["focus"]> 
 const COPIED_PROPS = [
   "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "followTail", "maxLength", "virtualList", "disabled", "modal",
   "portal", "dismissOnOutside", "focusable", "dragRegion", "draggable", "dropTarget", "fileDropTarget", "windowAction", "inert", "disableAutoDimming",
+  "inputMode", "enterKeyHint", "autoCapitalize", "autoCorrect", "spellCheck",
 ] as const;
 /** Handlers and the node flag each turns on: native sends those events only to nodes with it. */
 const HANDLER_FLAGS = [["onFocusEnter", "reportFocusWithin"], ["onFocusLeave", "reportFocusWithin"]] as const;
@@ -1011,7 +1012,7 @@ export function compileTree(
     if (p.onLongPress) node.longPress = true;
     if (p.onPinch) node.pinch = true;
     if (p.onPointerMove || p.onPointerLeave) node.reportPointer = true;
-    if (nodeHandlers) markPointerHandlers(node, nodeHandlers);
+    if (nodeHandlers) markEventFlags(node, nodeHandlers);
     // `focusable` on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
     // the app, and Enter/Space are no clicks.
     if (p.focusable === true && FOCUS_TARGET_KINDS.has(nativeType)) {

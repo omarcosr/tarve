@@ -1,6 +1,6 @@
 // Views exercising what the examples do not: variants, inline runs, HTML elements, glass, audio
 // controls. go/tarve/fixtures_test.go builds the same views in Go.
-import { Accordion, Badge, Button, Card, Checkbox, Code, Column, darkTheme, Diff, Glass, Link, Markdown, Pressable, Progress, RadioGroup, Row, Separator, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
+import { Accordion, Badge, Button, Card, Checkbox, Code, Column, darkTheme, Diff, Glass, Input, Link, Markdown, Pressable, Progress, RadioGroup, Row, Separator, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
 
 const dark = Theme.create(darkTheme, { colors: { primary: "#ff0033" } });
 
@@ -108,6 +108,13 @@ export const fixtures: Record<string, () => unknown> = {
     <Window title="audio" width={800} height={600}>
       <audio id="player" src="https://example.com/a.mp3" controls muted ariaLabel="Song" style={{ width: 400 }} />
       <audio id="silent" src="https://example.com/b.mp3" />
+    </Window>
+  ),
+  editing: () => (
+    <Window title="editing" width={800} height={600}>
+      <Input id="code" type="tel" inputMode="numeric" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} onSelectionChange={() => {}} />
+      <Input id="plain" placeholder="plain" />
+      <TextArea id="note" enterKeyHint="send" autoCapitalize="sentences" autoCorrect spellCheck="true" onSelectionChange={() => {}} />
     </Window>
   ),
 };

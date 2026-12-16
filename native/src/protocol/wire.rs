@@ -116,6 +116,9 @@ macro_rules! set_field {
     (named, $node:ident . $field:ident = $value:ident as $name:literal) => {
         $node.$field(de($value, $name)?)
     };
+    (hints, $node:ident . $field:ident = $value:ident as $name:literal) => {
+        $node.extra_mut().text_hints.$field = de($value, $name)?
+    };
 }
 
 macro_rules! node_props {
@@ -198,6 +201,12 @@ node_props! {
     "inert" => node inert,
     "disableAutoDimming" => node disable_auto_dimming,
     "reportFocusWithin" => node report_focus_within,
+    "inputMode" => hints input_mode,
+    "enterKeyHint" => hints enter_key_hint,
+    "autoCapitalize" => hints auto_capitalize,
+    "autoCorrect" => hints auto_correct,
+    "spellCheck" => hints spell_check,
+    "reportSelection" => hints report_selection,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

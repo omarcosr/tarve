@@ -66,3 +66,37 @@ The `PlainEditor` spike was not started. Tarve keeps its own editing code becaus
 - The existing editor is now covered by the parity tests above, which also fixed its two known gaps.
 
 Revisit when Parley's editor gains undo and can render from an external layout, or when bidirectional/vertical text requires visual cursor movement that `TextEngine` does not model.
+
+## The app's editing API (protocol additions, not yet versioned)
+
+What browsers give script on an `<input>`/`<textarea>`, built on the editor above (`native/src/tree/text_api.rs`):
+
+| API | DOM equivalent | Behaviour |
+|---|---|---|
+| `app.textField(id).selectionStart/End/Direction`, `.selection()` | `selectionStart`, `selectionEnd`, `selectionDirection` | Read synchronously (`selection` request with `id`); UTF-16 offsets. `null` unless the field has focus: Tarve keeps one caret and selection, the focused field's (`Tree::caret`). |
+| `.setSelectionRange(start, end, direction?)`, `.select()` | `setSelectionRange`, `select()` | `setSelection` command. Clamped to the value, a start past the end starts there, offsets inside a surrogate pair name its character. The field takes focus first (the DOM keeps a selection per field instead). |
+| `.setRangeText(text, start?, end?, selectMode?)`, `.insertText(text)` | `setRangeText`, `execCommand("insertText")` | `replaceText` command. Without a range it replaces the selection (a field without focus: its end). Typed as a paste is: `\r\n`/`\r` become `\n`, control characters a text area does not keep are dropped, cut to `maxLength`; a read-only, disabled or inert field (or one in a disabled or inert container) or a number field it would make invalid keeps its value. One undo step (`EditKind::Other` through `commit_edit`) and `change`, as typing. `selectMode` follows the DOM's rule, `preserve` by default, and applies to a focused field even when the value stays the same (the same text, an empty insert): then only `selectionChange`, no `change`. |
+| `onSelectionChange({ start, end, direction })` | `selectionchange`, `select` | `reportSelection` node flag (set only with the handler) and `selectionChange` event, queued with the interaction events after each input or command when the focused field's anchor or caret moved: one per input, never for a field without the handler. |
+| `inputMode`, `enterKeyHint`, `autoCapitalize`, `autoCorrect`, `spellCheck` | the same attributes | Node fields (`NodeExtra::text_hints`, wire ids after `pointerHandlers`). See below. |
+
+The Go host has the same: `App.TextField(id)` with `Selection`, `SetSelectionRange`, `Select`, `SetRangeText`, `ReplaceSelection`, `InsertText`, and `onSelectionChange(TextSelection)`.
+
+Protocol additions (the version is bumped with the wave): commands `setSelection { id, start, end, direction? }` and `replaceText { id, text, start?, end?, selectMode? }`; `selection` takes an optional `id` and its answer adds `start`, `end`, `direction`; event `selectionChange { id, start, end, direction }`; node fields `inputMode`, `enterKeyHint`, `autoCapitalize`, `autoCorrect`, `spellCheck`, `reportSelection`.
+
+### Soft-keyboard hints by platform
+
+`native/src/keyboard_hints.rs` maps them; a field that sets none keeps the keyboard every field had before, with no call made for it.
+
+| Platform | `inputMode` | `enterKeyHint` | `autoCapitalize`, `autoCorrect`, `spellCheck` |
+|---|---|---|---|
+| Android | `EditorInfo.inputType`: text, number, number+decimal, phone, email, URI classes (a number field: signed decimal; a password: its variation). `none` hides the keyboard while the field keeps focus. | `imeOptions` action (enter: none, done, go, next, previous, search, send; a text area without one: no Enter action, Enter breaks the line). The action key arrives as Enter: `onKeyDown("Enter")`, `onSubmit` on an Input, as Chrome does. | `TYPE_TEXT_FLAG_CAP_*`, `AUTO_CORRECT`, `NO_SUGGESTIONS` (either off). |
+| Windows | Touch keyboard `InputScope` (`SetInputScope`, msctf loaded on first use): digits, number, telephone, email, URL, search. `none`: the default scope. Tarve never opens the touch keyboard itself, but no input scope keeps it closed when Windows opens it for a touch tap on a field. | No equivalent: no-op. | No equivalent: no-op. |
+| Linux, macOS | No-op: winit 0.30 only exposes `ImePurpose` Normal/Password/Terminal, so Wayland's text-input content types are out of reach. | No-op. | No-op. Tarve draws no spelling marks on any platform. |
+
+On Android a hinted field types through `TarveActivity.EditorView` (its `EditorInfo` carries the hints): the keyboard's composition is the field's IME preedit, a commit is typed, and `deleteSurroundingText`/`…InCodePoints` delete exactly the UTF-16 units or code points named before and after the selection or composition (`Tree::delete_surrounding`, one undo step; a count ending inside a character takes all of it), not a Backspace per unit. The Enter action comes as a key event (BaseInputConnection's dummy mode). Each connection carries a session (`native/src/editor_session.rs`): its edits apply only to the field it was opened for while it is current. When focus moves to another hinted field, or the tree drops the composition (a press in the field, `setSelectionRange`, `setRangeText`, a new value from the app), the runtime starts a new session and `resetEditor` clears the connection and restarts the keyboard; what the old connection still sends (its composition, committed as it closes) is dropped, never typed into the next field or at the moved caret. A keyboard restart on the same field (its hints change, or `inputMode="none"` closes it) commits the open composition into the field first, as an EditText's `restartInput` does. Fields without hints keep NativeActivity's own keyboard.
+
+On every platform, a composition still open when focus leaves its field (another field, a press elsewhere, `blur()`, the window losing focus, the field disabled or made inert) is committed into that field, as Chrome does on blur: one `onChange`, sent before the `onBlur` and the next node's `onFocus` (`Tree::ime_finish`, `blur_events`). A field removed mid-composition takes nothing. What the IME or the old connection still sends for that composition is ignored, so it is never typed twice.
+
+### PRIMARY selection (Linux)
+
+Selecting text in a field or in selectable text sets PRIMARY once the selection is made (after the drag, or the key), and a middle press in an editable field moves the caret under the pointer and pastes PRIMARY there. A worker thread (`runtime/primary_selection.rs`, started by the first selection or middle press) holds arboard's X11 connection, which serves the selection while it lives; the event loop only hands it the latest text, and offers waiting together are set once. Password fields never set it. It works on X11 and on Wayland through XWayland (compositors bridge X11's PRIMARY to the Wayland primary selection). Missing: a Wayland session without XWayland has no PRIMARY, as the native `zwp_primary_selection` protocol is not wired (arboard's `wayland-data-control` covers only wlroots/KDE's data-control). Windows and macOS have no PRIMARY: unchanged.

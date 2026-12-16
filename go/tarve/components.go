@@ -507,7 +507,9 @@ func Icon(p Props) *VNode {
 	return Svg(q, nodes...)
 }
 
-// Input props: type, value, placeholder, disabled, onChange(string), onSubmit(string), style.
+// Input props: type, value, placeholder, disabled, readOnly, maxLength, inputMode, enterKeyHint,
+// autoCapitalize, autoCorrect, spellCheck, onChange(string), onSubmit(string),
+// onSelectionChange(TextSelection), style.
 func Input(p Props) *VNode {
 	t := orString(p["type"], "text")
 	if !inputTypes[t] {

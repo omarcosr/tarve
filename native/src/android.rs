@@ -56,6 +56,7 @@ fn android_main(app: AndroidApp) {
     let _ = APP.set(app.clone());
     configure_environment(&app);
     insets::attach();
+    editor::attach();
     let (tx, rx) = mpsc::channel();
     let _ = MAIN.set(Mutex::new(tx.clone()));
     let guest = app;
@@ -541,6 +542,7 @@ pub(crate) fn wait_host(seen: &mut u64, timeout: Duration) -> bool {
 }
 
 pub(crate) mod device;
+pub(crate) mod editor;
 pub(crate) mod insets;
 pub(crate) mod keys;
 pub(crate) mod media;

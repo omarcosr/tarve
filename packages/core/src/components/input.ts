@@ -1,10 +1,45 @@
 import { _nativeJsx, type BaseProps, type ElementContextMenuEvent, type FocusProps, type VNode } from "../jsx-runtime";
+import type { AutoCapitalize, EnterKeyHint, InputMode, SelectionDirection } from "../protocol";
 import { theme } from "../theme";
 import { glassControl, glassWash, resolveGlass, type GlassProp } from "./glass";
 
 export type InputType = "text" | "password" | "email" | "number" | "search" | "tel" | "url";
 
-export interface InputProps extends BaseProps, FocusProps {
+/** Where a field's selection is, as DOM `selectionStart`, `selectionEnd` and `selectionDirection`: UTF-16 offsets into its value. */
+export interface TextSelectionRange { start: number; end: number; direction: SelectionDirection }
+
+/**
+ * What an Input or TextArea asks of the platform's soft keyboard (Android's, Windows' touch
+ * keyboard), and its selection events. A field that sets no hint keeps the keyboard every field gets.
+ */
+export interface TextEditingProps {
+  /** HTML `inputmode`: the keyboard to show; `"none"` keeps a soft keyboard closed (a physical keyboard still types). */
+  inputMode?: InputMode;
+  /** HTML `enterkeyhint`: what the soft keyboard's Enter key shows. It still sends Enter: `onKeyDown("Enter")`, and `onSubmit` on an Input. */
+  enterKeyHint?: EnterKeyHint;
+  /** HTML `autocapitalize`: the soft keyboard's capitals. */
+  autoCapitalize?: AutoCapitalize;
+  /** HTML `autocorrect`: `false` (`"off"`) turns the soft keyboard's corrections and suggestions off. */
+  autoCorrect?: boolean | "on" | "off";
+  /** HTML `spellcheck`: `false` turns the soft keyboard's suggestions off. Tarve draws no spelling marks itself. */
+  spellCheck?: boolean | "true" | "false";
+  /**
+   * The selection or caret moved while the field has focus (DOM `selectionchange`): typing, keys,
+   * the pointer, `setSelectionRange`, focus. Once per input, with where it ended up.
+   */
+  onSelectionChange?: (selection: TextSelectionRange) => void;
+}
+
+/** `autoCorrect` and `spellCheck` as the booleans native takes; nothing when neither is set. */
+function keyboardToggles(autoCorrect: TextEditingProps["autoCorrect"], spellCheck: TextEditingProps["spellCheck"]): { autoCorrect?: boolean; spellCheck?: boolean } | undefined {
+  if (autoCorrect === undefined && spellCheck === undefined) return undefined;
+  const toggles: { autoCorrect?: boolean; spellCheck?: boolean } = {};
+  if (autoCorrect !== undefined) toggles.autoCorrect = autoCorrect === true || autoCorrect === "on";
+  if (spellCheck !== undefined) toggles.spellCheck = spellCheck === true || spellCheck === "true";
+  return toggles;
+}
+
+export interface InputProps extends BaseProps, FocusProps, TextEditingProps {
   type?: InputType;
   value?: string;
   placeholder?: string;
@@ -32,7 +67,7 @@ function sized(style: BaseProps["style"]): boolean {
   return style !== undefined && (style.width !== undefined || style.flex !== undefined || style.grow !== undefined || style.basis !== undefined);
 }
 
-export function Input({ type = "text", value, glass, style, ...props }: InputProps): VNode {
+export function Input({ type = "text", value, glass, style, autoCorrect, spellCheck, ...props }: InputProps): VNode {
   const resolved = resolveGlass(glass);
   const surface = resolved ? { ...resolved, tint: undefined } : undefined;
   if (!inputTypes.has(type)) throw new TypeError(`Unsupported Input type: ${String(type)}`);
@@ -41,6 +76,7 @@ export function Input({ type = "text", value, glass, style, ...props }: InputPro
   }
   return _nativeJsx("input", {
     ...props,
+    ...keyboardToggles(autoCorrect, spellCheck),
     value,
     inputType: type,
     style: {
@@ -72,7 +108,7 @@ export function Input({ type = "text", value, glass, style, ...props }: InputPro
   });
 }
 
-export interface TextAreaProps extends BaseProps, FocusProps {
+export interface TextAreaProps extends BaseProps, FocusProps, TextEditingProps {
   value?: string;
   placeholder?: string;
   disabled?: boolean;
@@ -95,9 +131,10 @@ export interface TextAreaProps extends BaseProps, FocusProps {
   onContextMenu?: (event: ElementContextMenuEvent) => void;
 }
 
-export function TextArea({ style, value, followTail, wrap, ...props }: TextAreaProps): VNode {
+export function TextArea({ style, value, followTail, wrap, autoCorrect, spellCheck, ...props }: TextAreaProps): VNode {
   return _nativeJsx("textarea", {
     ...props,
+    ...keyboardToggles(autoCorrect, spellCheck),
     ...(followTail ? { followTail: true } : {}),
     // Line breaks are \n, as an HTML textarea's value: a Windows file's \r\n would
     // draw an empty line after every line and give the caret a stop in between.

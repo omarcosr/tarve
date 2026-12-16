@@ -91,6 +91,65 @@ pub(super) fn set_ime_allowed(window: &Window, allowed: bool) {
     window.set_ime_allowed(allowed);
 }
 
+/// Has the platform's IME drop the composition the tree committed itself (`Tree::ime_finish`),
+/// as Chrome does on blur: winit's `set_ime_allowed(false)` leaves it in the IME, which would
+/// resume it at the next key and commit it again. Linux needs none: X11 recreates its input
+/// context, and a Wayland IME's reset commit is ignored (`Tree::ime_commit`); Android's editor
+/// session ends it (`EditorSession::restart`).
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(super) fn discard_composition(_: &Window) {}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(super) fn discard_composition(window: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    match handle.as_raw() {
+        #[cfg(target_os = "windows")]
+        RawWindowHandle::Win32(handle) => {
+            use std::ffi::c_void;
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmGetContext(window: *mut c_void) -> *mut c_void;
+                fn ImmNotifyIME(context: *mut c_void, action: u32, index: u32, value: u32) -> i32;
+                fn ImmReleaseContext(window: *mut c_void, context: *mut c_void) -> i32;
+            }
+            const NI_COMPOSITIONSTR: u32 = 0x15;
+            const CPS_CANCEL: u32 = 0x4;
+            let hwnd = handle.hwnd.get() as *mut c_void;
+            unsafe {
+                let context = ImmGetContext(hwnd);
+                if !context.is_null() {
+                    ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    ImmReleaseContext(hwnd, context);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(handle) => {
+            use std::ffi::{c_char, c_void};
+            #[link(name = "objc")]
+            unsafe extern "C" {
+                fn sel_registerName(name: *const c_char) -> *mut c_void;
+                fn objc_msgSend();
+            }
+            type Send = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+            unsafe {
+                let send: Send = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let context = send(
+                    handle.ns_view.as_ptr(),
+                    sel_registerName(c"inputContext".as_ptr()),
+                );
+                if !context.is_null() {
+                    send(context, sel_registerName(c"discardMarkedText".as_ptr()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl App {
     /// While the renderer shows anchored overlays past the window (Windows' D3D11), gives the
     /// monitor's work area to the tree (root coordinates: where it places them) and to the
@@ -142,11 +201,13 @@ impl App {
 
     /// Android: the user can hide the soft keyboard (Back, the keyboard's own hide key) while
     /// the editor keeps focus, which `set_ime_allowed`'s cache never hears about. A press on
-    /// the focused editor forgets the cached value, so the next `sync_cursor` shows it again.
-    pub(super) fn reopen_ime_on_focused_press(&self) {
+    /// the focused editor forgets the cached value (and the hinted keyboard set up, whose
+    /// composition the press ended), so the next `sync_cursor` shows it again.
+    pub(super) fn reopen_ime_on_focused_press(&mut self) {
         #[cfg(target_os = "android")]
         if self.ime_target.is_some() && self.tree.focused == self.ime_target {
             IME_ALLOWED.store(2, std::sync::atomic::Ordering::Relaxed);
+            self.keyboard = Default::default();
         }
     }
 

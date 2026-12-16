@@ -231,4 +231,10 @@ export const NODE_PROPS: readonly string[] = [
   "inert",
   "disableAutoDimming",
   "reportFocusWithin",
+  "inputMode",
+  "enterKeyHint",
+  "autoCapitalize",
+  "autoCorrect",
+  "spellCheck",
+  "reportSelection",
 ];

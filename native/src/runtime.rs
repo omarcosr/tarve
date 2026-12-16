@@ -148,11 +148,15 @@ pub(crate) mod hotkeys;
 #[cfg(test)]
 mod input_hold_tests;
 mod input_latency;
+#[cfg(any(target_os = "windows", target_os = "android"))]
+mod keyboard;
 mod keyboard_layout;
 mod long_press;
 mod notifications;
 mod os_window;
 mod pointer;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod primary_selection;
 mod remote_image;
 mod system_requests;
 mod viewport;
@@ -160,7 +164,7 @@ use os_window::{
     os_cursor_in_client, os_cursor_over_popup, os_cursor_over_window, show_inactive,
     show_without_activation, window_dpi_scale,
 };
-use viewport::{layout_viewport, request_frame, set_ime_allowed};
+use viewport::{discard_composition, layout_viewport, request_frame, set_ime_allowed};
 #[cfg(target_os = "android")]
 mod android_input;
 #[cfg(any(target_os = "android", target_os = "windows"))]
@@ -1667,6 +1671,12 @@ impl App {
             graphics_stable_since: None,
             ime_target: None,
             ime_enabled: false,
+            #[cfg(any(target_os = "windows", target_os = "android"))]
+            keyboard: Default::default(),
+            #[cfg(target_os = "android")]
+            editor_session: Default::default(),
+            #[cfg(target_os = "linux")]
+            primary: Default::default(),
             hotkeys: hotkeys::Hotkeys::default(),
             altgr: false,
             focus_handoff: None,
@@ -1899,6 +1909,15 @@ struct App {
     graphics_stable_since: Option<Instant>,
     ime_target: Option<String>,
     ime_enabled: bool,
+    /// The keyboard the platform was last set up for (`sync_keyboard`).
+    #[cfg(any(target_os = "windows", target_os = "android"))]
+    keyboard: crate::keyboard_hints::Keyboard,
+    /// The session of the soft keyboard's editor view (`editor_session`).
+    #[cfg(target_os = "android")]
+    editor_session: crate::editor_session::EditorSession,
+    /// The PRIMARY selection's worker, from the first selection on (`primary_selection`).
+    #[cfg(target_os = "linux")]
+    primary: primary_selection::PrimarySelection,
     /// The shortcuts this window's app has hotkeys for.
     hotkeys: hotkeys::Hotkeys,
     /// AltGr is held: what a key types then is its own, not a shortcut's US key.
@@ -3711,6 +3730,8 @@ impl App {
         self.after_present();
     }
     fn sync_cursor(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.offer_primary_selection();
         if let Some(window) = self.window.clone() {
             if let Some(direction) = self.resize_direction() {
                 window.set_cursor(CursorIcon::from(direction));
@@ -3788,6 +3809,21 @@ impl App {
                 .as_ref()
                 .filter(|id| ime_allowed_for_node(Some(&self.tree.entries[*id].node)))
                 .cloned();
+            #[cfg(any(target_os = "windows", target_os = "android"))]
+            let keyboard = target
+                .as_deref()
+                .map(|id| crate::keyboard_hints::Keyboard::of(&self.tree.entries[id].node))
+                .unwrap_or_default();
+            // Android: a hinted field's keyboard is the activity's editor view (`sync_keyboard`),
+            // which winit's show and hide would take over or close.
+            #[cfg(target_os = "android")]
+            let winit_keyboard = !keyboard.hinted();
+            #[cfg(not(target_os = "android"))]
+            let winit_keyboard = true;
+            // Before the IME is turned off: Windows drops the input context that holds it.
+            if self.tree.take_ime_discard() {
+                discard_composition(&window);
+            }
             if target != self.ime_target {
                 activation::editing_changed(
                     &window,
@@ -3795,11 +3831,23 @@ impl App {
                     target.is_some(),
                 );
                 self.tree.ime_cancel();
-                set_ime_allowed(&window, false);
+                if winit_keyboard {
+                    set_ime_allowed(&window, false);
+                }
                 self.ime_enabled = false;
                 self.ime_target = target.clone();
             }
-            set_ime_allowed(&window, target.is_some());
+            #[cfg(any(target_os = "windows", target_os = "android"))]
+            self.sync_keyboard(&window, keyboard);
+            #[cfg(target_os = "android")]
+            self.sync_editor();
+            // A keyboard restart (`sync_keyboard`) commits the composition too.
+            if self.tree.take_ime_discard() {
+                discard_composition(&window);
+            }
+            if winit_keyboard {
+                set_ime_allowed(&window, target.is_some());
+            }
             if self.ime_enabled
                 && target.is_some()
                 && let Some(rect) = self.tree.ime_cursor_area()
@@ -4066,6 +4114,14 @@ impl ApplicationHandler<Command> for App {
                         install_dpi_scaled_size(&window, self.is_main);
                         activation::install(&window, self.document.window.activation);
                         self.window = Some(window.clone());
+                        #[cfg(target_os = "linux")]
+                        {
+                            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                            self.tree.ime_reset_commits =
+                                window.window_handle().is_ok_and(|handle| {
+                                    matches!(handle.as_raw(), RawWindowHandle::Wayland(_))
+                                });
+                        }
                         self.sync_display_rate();
                         self.motion_epoch = Instant::now();
                         self.apply_initial_window_position(event_loop, &window, false);
@@ -4633,6 +4689,12 @@ impl ApplicationHandler<Command> for App {
             Command::Notify(request) => self.notify(request),
             Command::ScheduleNotification(request) => self.schedule_notification(request),
             Command::ImagesReady => self.images_ready(),
+            #[cfg(target_os = "linux")]
+            Command::PrimaryText { id, text } => {
+                let events = self.tree.paste_primary(&id, &text);
+                self.emit(events);
+                accessibility_changed = true;
+            }
             // Assistive technology hears of it as of an update (`take_rich_landed`).
             Command::RichReady => {
                 if self.tree.collect_rich() {
@@ -4685,16 +4747,17 @@ impl ApplicationHandler<Command> for App {
                 }
             }
             Command::Focus { id, prevent_scroll } => {
-                if let Some(blurred) = self.tree.focus_with_scroll(&id, prevent_scroll) {
-                    self.events.push(json!({"type":"blur", "id":blurred}));
-                }
+                let blurred = self.tree.focus_with_scroll(&id, prevent_scroll);
+                let events = self.tree.blur_events(blurred);
+                self.emit(events);
                 accessibility_changed = true;
             }
             Command::Blur { id } => {
                 if (id.is_none() || self.tree.focused == id)
                     && let Some(blurred) = self.tree.release_focus()
                 {
-                    self.events.push(json!({"type":"blur", "id":blurred}));
+                    let events = self.tree.blur_events(Some(blurred));
+                    self.emit(events);
                     accessibility_changed = true;
                 }
             }
@@ -4734,14 +4797,32 @@ impl ApplicationHandler<Command> for App {
                     self.events.push(error(message));
                 }
             }
-            Command::Selection { request_id } => {
-                let focused = self.tree.focused.clone();
-                let selection = focused
-                    .as_deref()
-                    .and_then(|id| self.tree.accessibility_text_selection(id));
-                let (anchor, focus) = selection.unwrap_or((0, 0));
-                let id = focused.filter(|_| selection.is_some());
-                self.events.push(json!({"type":"selection", "requestId":request_id, "target":id, "anchor":anchor, "focus":focus}));
+            Command::Selection { request_id, id } => {
+                self.events
+                    .push(self.tree.selection_answer(&request_id, id.as_deref()));
+            }
+            Command::SetSelection {
+                id,
+                start,
+                end,
+                direction,
+            } => {
+                let events = self.tree.set_text_selection(&id, start, end, direction);
+                self.emit(events);
+                accessibility_changed = true;
+            }
+            Command::ReplaceText {
+                id,
+                text,
+                start,
+                end,
+                select_mode,
+            } => {
+                let events = self
+                    .tree
+                    .replace_text(&id, &text, start.zip(end), select_mode);
+                self.emit(events);
+                accessibility_changed = true;
             }
             Command::Layout { ids, request_id } => {
                 let size = self
@@ -5470,6 +5551,11 @@ impl ApplicationHandler<Command> for App {
                 events = self
                     .tree
                     .pointer_button(pointer::button_code(button), state == ElementState::Pressed);
+                #[cfg(target_os = "linux")]
+                if button == MouseButton::Middle && state == ElementState::Pressed {
+                    events.extend(self.paste_primary_selection());
+                    accessibility_changed = true;
+                }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 // A notch: the system's lines per notch of ~33 px (100 px as browsers), eased.
@@ -5523,6 +5609,7 @@ impl ApplicationHandler<Command> for App {
                 self.tree.set_modifiers(pointer::keys(self.modifiers));
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                self.tree.forget_finished_composition();
                 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
                 let unmodified = {
                     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -5597,9 +5684,8 @@ impl ApplicationHandler<Command> for App {
                 }
                 self.ime_target = None;
                 events.extend(self.tree.cancel_pointer_drag());
-                if let Some(blurred) = self.tree.blur() {
-                    events.push(json_event!({"type":"blur", "id":blurred}));
-                }
+                let blurred = self.tree.blur();
+                events.extend(self.tree.blur_events(blurred));
                 accessibility_changed = true;
             }
             _ => {}

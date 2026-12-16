@@ -1,4 +1,5 @@
-import type { AppBarEdge, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, Snapshot } from "./protocol";
+import type { AppBarEdge, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot } from "./protocol";
+import type { TextSelectionRange } from "./components/input";
 import { readFileSync } from "node:fs";
 import { environmentKey, initialViewport, setEnvironment, trackViewport } from "./viewport";
 import { applyMediaEvent, quietMediaEvent, type MediaController } from "./media-element";
@@ -72,14 +73,16 @@ let automationClaimed = false;
 export type { TrayAvailability, TrayMenuItem, TrayOptions, TrayHandle } from "./app/tray";
 export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, FocusOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
-export type { WindowFocusChange } from "./app/types";
-import type { WindowFocusChange } from "./app/types";
+export type { TextFieldHandle, WindowFocusChange } from "./app/types";
+import type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
 import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions } from "./app/types";
 const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", "listener", "hotkey", "process"]);
 // <input type="file"> and <audio controls> reach the app that is rendering or
 // handling an event through this slot, as DOM elements reach their document.
 const ACTIVE_APP_KEY = Symbol.for("tarve.activeApp");
+/** The largest text offset sent to native (`app.textField`): a value's end for any text there is. */
+const MAX_OFFSET = 0x7fff_ffff;
 
 /** A node whose `onEscape` means "Escape while I have focus" (a text field, a focus target), not an overlay's close. */
 function focusEscape(tree: CompiledTree, id: string): boolean {
@@ -1277,6 +1280,51 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         reportError(error, { source: "bridge", event: "selection" });
         return undefined;
       }
+    },
+    textField(id: string): TextFieldHandle {
+      if (!id) throw new TypeError("textField requires a field id");
+      const selection = (): TextSelectionRange | null => {
+        if (ended || closing || !bridge.requestSync) return null;
+        // A field an update just added or changed is native's only once that update is sent.
+        if (queued) renderQueued();
+        try {
+          const event = perf.sync(() => bridge.requestSync!({ type: "selection", id, requestId: crypto.randomUUID() }, 1000));
+          return event?.type === "selection" && event.start !== undefined && event.end !== undefined
+            ? { start: event.start, end: event.end, direction: event.direction ?? "none" } : null;
+        } catch (error) {
+          reportError(error, { source: "bridge", event: "selection" });
+          return null;
+        }
+      };
+      // Offsets past the value clamp to its end natively; past MAX_OFFSET they are clamped here,
+      // so a 32-bit native (WebAssembly) reads them too.
+      const offset = (value: number, name: string): number => {
+        if (!Number.isInteger(value) || value < 0) throw new RangeError(`${name} must be a nonnegative integer`);
+        return Math.min(value, MAX_OFFSET);
+      };
+      const replace = (text: string, start: number | undefined, end: number | undefined, selectMode: SelectMode | undefined): void => {
+        if (typeof text !== "string") throw new TypeError("setRangeText text must be a string");
+        if ((start === undefined) !== (end === undefined)) throw new TypeError("setRangeText takes start and end together");
+        const range = start === undefined ? undefined : { start: offset(start, "start"), end: offset(end!, "end") };
+        if (range && range.start > range.end) throw new RangeError("setRangeText start must not be after end");
+        if (!ended) sendAfterRender({ type: "replaceText", id, text, ...range, ...(selectMode && selectMode !== "preserve" ? { selectMode } : {}) });
+      };
+      return {
+        id,
+        get selectionStart() { return selection()?.start ?? null; },
+        get selectionEnd() { return selection()?.end ?? null; },
+        get selectionDirection() { return selection()?.direction ?? null; },
+        selection,
+        setSelectionRange(start: number, end: number, direction?: SelectionDirection): void {
+          const range = { start: offset(start, "start"), end: offset(end, "end") };
+          if (!ended) sendAfterRender({ type: "setSelection", id, ...range, ...(direction && direction !== "none" ? { direction } : {}) });
+        },
+        select(): void {
+          if (!ended) sendAfterRender({ type: "setSelection", id, start: 0, end: MAX_OFFSET });
+        },
+        setRangeText: replace,
+        insertText(text: string): void { replace(text, undefined, undefined, "end"); },
+      };
     },
     openWindow(windowView: () => VNode, windowOptions: OpenWindowOptions = {}): AppHandle {
       if (ended || closing) throw new Error("The app has closed");

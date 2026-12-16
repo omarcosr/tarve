@@ -260,6 +260,31 @@ impl WebTree {
                     self.events.push(crate::protocol::error(message).into());
                 }
             }
+            Command::Selection { request_id, id } => {
+                let answer = self.tree.selection_answer(&request_id, id.as_deref());
+                self.events.push(answer);
+            }
+            Command::SetSelection {
+                id,
+                start,
+                end,
+                direction,
+            } => {
+                let events = self.tree.set_text_selection(&id, start, end, direction);
+                self.events.extend(events);
+            }
+            Command::ReplaceText {
+                id,
+                text,
+                start,
+                end,
+                select_mode,
+            } => {
+                let events = self
+                    .tree
+                    .replace_text(&id, &text, start.zip(end), select_mode);
+                self.events.extend(events);
+            }
             Command::FrameOverlay { enabled } => {
                 self.tree.set_frame_overlay(enabled);
             }

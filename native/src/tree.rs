@@ -80,6 +80,7 @@ mod rich_async;
 #[cfg(test)]
 pub(crate) use rich_async::RICH_SYNC_BYTES;
 mod slider;
+mod text_api;
 mod touch_target;
 mod wheel;
 use css_layout::{LayoutStyles, layout_style, shared_layout_style};
@@ -2225,8 +2226,27 @@ pub struct Tree {
     text_dragging: bool,
     static_selection: Option<StaticTextSelection>,
     static_text_dragging: bool,
+    /// The focused field's handle, anchor and caret its last `selectionChange` reported.
+    reported_selection: Option<(NodeKey, usize, usize)>,
+    /// The selection the PRIMARY selection last took its text from (`take_primary_selection`).
+    primary_mark: Option<text_api::SelectionMark>,
     ime: Option<ImeComposition>,
     ime_blocked: Option<ImeBlock>,
+    /// The commit of the composition a focus move ended (`ime_finish`), sent before that move's
+    /// `blur` (`blur_events`).
+    ime_ended: Vec<Event>,
+    /// What `ime_finish` committed, until the IME composes again, a key goes down or the next
+    /// commit: a Wayland IME commits what it held on its reset, after focus moved, into
+    /// whichever field has it. Only where that happens (`ime_reset_commits`): elsewhere a
+    /// keyboard's direct commit of the same text (Android's Gboard) is the user's.
+    ime_finished: Option<String>,
+    /// The window's IME commits what it held when it is reset (Wayland).
+    pub(crate) ime_reset_commits: bool,
+    /// `ime_finish` committed a composition the platform's IME still holds (`take_ime_discard`).
+    ime_discard: bool,
+    /// While `ime_finish` commits: a field that turned read-only still takes the composition
+    /// it showed while editable.
+    ime_finishing: bool,
     modal_focus_returns: Vec<(String, Option<String>)>,
     pub layouts: u64,
     /// The window size of the last full layout; a layout within boundaries keeps it.
@@ -3040,8 +3060,15 @@ impl Tree {
             text_dragging: false,
             static_selection: None,
             static_text_dragging: false,
+            reported_selection: None,
+            primary_mark: None,
             ime: None,
             ime_blocked: None,
+            ime_ended: Vec::new(),
+            ime_finished: None,
+            ime_reset_commits: false,
+            ime_discard: false,
+            ime_finishing: false,
             modal_focus_returns: Vec::new(),
             layouts: 0,
             laid_out_size: None,
@@ -5358,7 +5385,13 @@ impl Tree {
     }
 
     pub fn take_interaction_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.pending_interaction_events)
+        self.note_selection_change();
+        if self.ime_ended.is_empty() {
+            return std::mem::take(&mut self.pending_interaction_events);
+        }
+        let mut events = std::mem::take(&mut self.ime_ended);
+        events.append(&mut self.pending_interaction_events);
+        events
     }
     pub fn compute(&mut self, width: f32, height: f32) -> Result<(), String> {
         self.land_rich();
@@ -9268,7 +9301,8 @@ impl Tree {
         self.set_focus_visible(how.visible);
         let mut blurred = None;
         if self.focused.as_deref() != Some(id) {
-            self.ime_cancel();
+            let ended = self.ime_finish();
+            self.ime_ended.extend(ended);
             blurred = self.focused.replace(id.to_string());
             // The subtrees focus left and came into hear it before the node that took it (the
             // caller sends the blur first).
@@ -9411,13 +9445,28 @@ impl Tree {
         if !keep_hovered {
             self.hovered = None;
         }
+        // A field that turned read-only keeps focus, and what it shows of a composition is
+        // committed there, as Firefox does when the IME state changes.
+        if keep_focused
+            && let Some(target) = self.ime_target()
+            && self.focused.as_deref() == Some(target)
+            && self
+                .entries
+                .get(target)
+                .is_some_and(|entry| entry.node.read_only)
+        {
+            let ended = self.ime_finish();
+            self.ime_ended.extend(ended);
+        }
         // A modal's first control takes focus when the modal opens or the focused node is gone,
         // not when focus was cleared on purpose inside it (a press on the panel, `app.blur()`).
         let lost = self.focused.is_some();
         if !keep_focused {
             // A node still there that can no longer hold focus (disabled, inert, hidden, outside
-            // a modal) hears it go, before what held it hears focus leave (`sync_focus_within`);
-            // a node that went has no one to tell.
+            // a modal) hears it go, after the commit of its composition and before what held it
+            // hears focus leave (`sync_focus_within`); a node that went has no one to tell.
+            let ended = self.ime_finish();
+            self.ime_ended.extend(ended);
             if let Some(id) = self
                 .focused
                 .clone()
@@ -9429,7 +9478,6 @@ impl Tree {
             // Moving focus into a modal keeps the input modality: a mouse-opened
             // dialog must not paint a keyboard ring on its first control.
             let keyboard = self.focus_visible;
-            self.ime_cancel();
             // A removed one left its nearest remaining ancestor there (`remove_entries`).
             if let Some(id) = self
                 .focused
@@ -10039,7 +10087,8 @@ impl Tree {
         self.scroll_drag = None;
         self.text_dragging = false;
         self.static_text_dragging = false;
-        self.ime_cancel();
+        let ended = self.ime_finish();
+        self.ime_ended.extend(ended);
         let blurred = self.focused.take();
         if blurred.is_some() {
             self.last_focused.clone_from(&blurred);
@@ -10055,13 +10104,21 @@ impl Tree {
         self.sync_focus_within();
         blurred
     }
+    /// The events of focus leaving `blurred`: the commit of the composition the move ended
+    /// (`ime_finish`), then its `blur`.
+    pub(crate) fn blur_events(&mut self, blurred: Option<String>) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.ime_ended);
+        events.extend(blurred.map(|blurred| json_event!({"type":"blur", "id":blurred})));
+        events
+    }
     /// Clears keyboard focus alone (DOM `blur()`, a press on something that cannot take focus):
     /// a press in progress keeps its click. The node that had it, if any.
     pub fn release_focus(&mut self) -> Option<String> {
         self.focused.as_ref()?;
         self.vertical_goal = None;
         self.text_dragging = false;
-        self.ime_cancel();
+        let ended = self.ime_finish();
+        self.ime_ended.extend(ended);
         let blurred = self.focused.take();
         self.last_focused.clone_from(&blurred);
         self.focus_visible = false;
@@ -10213,9 +10270,8 @@ impl Tree {
             .as_deref()
             .is_some_and(|id| matches!(self.entries[id].node.kind.as_str(), "input" | "textarea"));
         if let Some(id) = self.hovered.clone().filter(|_| hovered_field) {
-            if let Some(blurred) = self.focus_with_visibility(&id, false) {
-                events.push(json_event!({"type":"blur", "id":blurred}));
-            }
+            let blurred = self.focus_with_visibility(&id, false);
+            events.extend(self.blur_events(blurred));
             {
                 if self.ime_target() == Some(id.as_str()) {
                     self.ime_cancel();
@@ -10259,9 +10315,7 @@ impl Tree {
                 PressFocus::Keep => None,
                 PressFocus::Release => self.release_focus(),
             };
-            if let Some(blurred) = blurred {
-                events.push(json_event!({"type":"blur", "id":blurred}));
-            }
+            events.extend(self.blur_events(blurred));
         }
         if hovered_field {
             self.static_selection = None;
@@ -10887,6 +10941,14 @@ impl Tree {
         }
     }
 
+    /// Whether the tree cancelled a composition in `target` and ignores the rest of it.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn ime_blocked_on(&self, target: &str) -> bool {
+        self.ime_blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked.target == target)
+    }
+
     #[cfg(test)]
     pub(crate) fn ime_display_text(&self) -> Option<String> {
         let target = self.ime.as_ref()?.target.as_str();
@@ -10975,6 +11037,7 @@ impl Tree {
         if restart {
             self.ime_cancel();
             self.ime_blocked = None;
+            self.ime_finished = None;
             let caret = floor_boundary(&value, self.caret.min(value.len()));
             let (replace_start, replace_end) = self.selected_range().unwrap_or((caret, caret));
             self.ime = Some(ImeComposition {
@@ -11004,6 +11067,45 @@ impl Tree {
         self.dirty.paint = true;
         self.dirty.full_paint = true;
         self.ensure_focused_textarea_caret_visible();
+    }
+
+    /// Ends the composition as its field loses focus or the keyboard restarts on it: what it
+    /// shows is committed there, as a browser does on blur, and what the IME still sends of it
+    /// is ignored (`ime_blocked`). A field that went takes nothing. The commit's events.
+    pub(crate) fn ime_finish(&mut self) -> Vec<Event> {
+        let ended = self
+            .ime
+            .as_ref()
+            .filter(|ime| !ime.preedit.is_empty())
+            .map(|ime| (ime.target.clone(), ime.preedit.clone()));
+        self.ime_finishing = true;
+        let events = match &ended {
+            Some((target, text)) => self.ime_commit(target, text),
+            None => vec![],
+        };
+        self.ime_finishing = false;
+        self.ime_cancel();
+        if let Some((target, text)) = ended {
+            self.ime_blocked = Some(ImeBlock {
+                target,
+                boundary_seen: false,
+            });
+            if self.ime_reset_commits {
+                self.ime_finished = Some(text);
+            }
+            self.ime_discard = true;
+        }
+        events
+    }
+
+    /// Whether the platform's IME still holds a composition `ime_finish` committed, once.
+    pub(crate) fn take_ime_discard(&mut self) -> bool {
+        std::mem::take(&mut self.ime_discard)
+    }
+
+    /// A key went down: what the IME commits now is the user's, not a finished composition's.
+    pub(crate) fn forget_finished_composition(&mut self) {
+        self.ime_finished = None;
     }
 
     pub(crate) fn ime_cancel(&mut self) {
@@ -11043,6 +11145,9 @@ impl Tree {
         }
 
         let Some(ime) = self.ime.take() else {
+            if self.ime_finished.take().as_deref() == Some(text) {
+                return vec![];
+            }
             if self
                 .ime_blocked
                 .as_ref()
@@ -11242,8 +11347,9 @@ impl Tree {
                     scroll: true,
                     select_all: true,
                 };
-                if let Some(blurred) = self.focus_by(&ids[next], how) {
-                    return vec![json_event!({"type":"blur", "id":blurred})];
+                let blurred = self.focus_by(&ids[next], how);
+                if blurred.is_some() {
+                    return self.blur_events(blurred);
                 }
             }
             return vec![];
@@ -11791,7 +11897,7 @@ impl Tree {
             let count = value.chars().count();
             count > max && count > before.chars().count()
         });
-        if node.read_only || too_long {
+        if (node.read_only && !self.ime_finishing) || too_long {
             self.caret = origin.0;
             self.selection_anchor = origin.1;
             return vec![];
@@ -11996,18 +12102,16 @@ impl Tree {
     }
 
     pub(crate) fn accessibility_focus(&mut self, id: &str) -> Vec<Event> {
-        self.focus(id).map_or_else(Vec::new, |blurred| {
-            vec![json_event!({"type":"blur", "id":blurred})]
-        })
+        let blurred = self.focus(id);
+        self.blur_events(blurred)
     }
 
     pub(crate) fn accessibility_blur(&mut self, id: &str) -> Vec<Event> {
         if self.focused.as_deref() != Some(id) {
             return vec![];
         }
-        self.blur()
-            .map(|blurred| vec![json_event!({"type":"blur", "id":blurred})])
-            .unwrap_or_default()
+        let blurred = self.blur();
+        self.blur_events(blurred)
     }
 
     pub(crate) fn accessibility_click(&self, id: &str) -> Vec<Event> {
