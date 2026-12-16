@@ -49,6 +49,20 @@ type Size struct{ Width, Height float64 }
 // Point is a position inside a node (onContextMenu, onPointerMove).
 type Point struct{ X, Y float64 }
 
+// FocusWithinEvent is keyboard focus coming into (onFocusEnter) or leaving (onFocusLeave) a
+// container's subtree: Target took or lost focus, RelatedTarget is the node on the other side of
+// the move (nil for none).
+type FocusWithinEvent struct {
+	Target        string
+	RelatedTarget *string
+}
+
+// FocusOptions are Focus's options, as DOM focus() takes them.
+type FocusOptions struct {
+	// PreventScroll leaves every scroll area where it is.
+	PreventScroll bool
+}
+
 // PointerEvent is where and how the pointer pressed, released or clicked on a node, as in the
 // TypeScript API (onClick, onPointerDown, onPointerUp, onPointerCancel, onDoubleClick).
 // X, Y are in the node and WindowX, WindowY in the window (logical px); Button is 0 primary,
@@ -1013,7 +1027,15 @@ func (a *App) Close() {
 	a.sendPublic(S{"type": "close"})
 	a.closing = true
 }
-func (a *App) Focus(id string) { a.sendAfterRender(S{"type": "focus", "id": id}) }
+// Focus gives node id keyboard focus; its scroll ancestors scroll to show it with room for its focus
+// ring, unless PreventScroll.
+func (a *App) Focus(id string, options ...FocusOptions) {
+	c := S{"type": "focus", "id": id}
+	if len(options) > 0 && options[0].PreventScroll {
+		c["preventScroll"] = true
+	}
+	a.sendAfterRender(c)
+}
 
 // Blur clears keyboard focus (DOM blur()); given an id, only when that node has it.
 func (a *App) Blur(id ...string) {

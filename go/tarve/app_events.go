@@ -161,6 +161,18 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 		if f, ok := h("onFocus").(func()); ok {
 			run(kind, f)
 		}
+	case "focusEnter", "focusLeave":
+		name := "onFocusEnter"
+		if kind == "focusLeave" {
+			name = "onFocusLeave"
+		}
+		if f, ok := h(name).(func(FocusWithinEvent)); ok {
+			e := FocusWithinEvent{Target: str("target")}
+			if s, ok := ev["relatedTarget"].(string); ok {
+				e.RelatedTarget = &s
+			}
+			run(kind, func() { f(e) })
+		}
 	case "imageError":
 		if f, ok := h("onError").(func(src, message string)); ok {
 			run(kind, func() { f(str("src"), str("message")) })

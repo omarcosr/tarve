@@ -195,6 +195,9 @@ node_props! {
     "scene3d" => extra scene3d,
     "canvas" => extra canvas,
     "pointerHandlers" => node pointer_handlers,
+    "inert" => node inert,
+    "disableAutoDimming" => node disable_auto_dimming,
+    "reportFocusWithin" => node report_focus_within,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

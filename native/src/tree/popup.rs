@@ -106,18 +106,22 @@ impl Tree {
     /// Where the layer `id` takes the pointer, in root coordinates: the boxes `hit` stops at in
     /// its subtree (targets, `block` surfaces, scroll areas, delegating labels), each cut by the
     /// clips it is hit within. What it lets through (a muted box, a plain lane around a tooltip,
-    /// a disabled subtree) is not part of it: a press there reaches what lies below.
+    /// a disabled subtree, all of it under a disabled or inert holder) is not part of it: a press
+    /// there reaches what lies below.
     pub(crate) fn beyond_root_region(&self, id: &str) -> Vec<BoxRect> {
         let mut region = Vec::new();
         let clip = self.portal_clip(id, self.entries[&self.root].rect);
-        self.collect_hit_region(
-            id,
-            self.ancestor_scroll_offset(id),
-            clip,
-            Affine::IDENTITY,
-            self.pointer_muted_above(id),
-            &mut region,
-        );
+        let layer = self.layer_pointer(id);
+        if layer.takes_presses() {
+            self.collect_hit_region(
+                id,
+                self.ancestor_scroll_offset(id),
+                clip,
+                Affine::IDENTITY,
+                layer.muted,
+                &mut region,
+            );
+        }
         // A press anywhere in a dismissable layer's bounds is no outside press
         // (`outside_dismissal_at_pointer`): padding and borders stay the owner's.
         let entry = &self.entries[id];
@@ -153,6 +157,7 @@ impl Tree {
         let bounds = entry.bounds + Vec2::new(-offset.x, -offset.y);
         if bounds.intersect(clip).is_zero_area()
             || entry.node.disabled
+            || entry.node.inert
             || entry.node.string("display", "flex") == "none"
         {
             return;

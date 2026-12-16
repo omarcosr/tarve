@@ -133,6 +133,88 @@ describe("@tarve/test", () => {
     expect(clicks).toBe(0);
   });
 
+  test("a disabled container or fieldset takes no clicks or Tab until enabled; inert lets presses through", async () => {
+    let disabled = true;
+    const clicks: string[] = [];
+    const view = await render(() => (
+      <Column gap={8} padding={8}>
+        <Input id="first" />
+        <Column id="form" disabled={disabled}>
+          <Button id="save" onClick={() => clicks.push("save")}>Save</Button>
+        </Column>
+        <fieldset disabled={disabled}>
+          <legend id="legend">Account</legend>
+          <input id="email" />
+        </fieldset>
+        <Pressable id="behind" onClick={() => clicks.push("behind")} style={{ padding: 8 }}>
+          <View id="cover" inert><Button id="more" onClick={() => clicks.push("more")}>More</Button></View>
+        </Pressable>
+      </Column>
+    ));
+    const tabFrom = async (id: string) => {
+      await fireEvent.key("Tab", id);
+      return (await view.app.inspect()).focused;
+    };
+    expect(view.getByRole("button", { name: "Save" }).disabled).toBe(true);
+    expect(view.getByTestId("email").disabled).toBe(true);
+    expect(view.getByTestId("legend").disabled).toBe(false);
+    expect(view.getByRole("button", { name: "More" }).inert).toBe(true);
+    await fireEvent.click("save");
+    await fireEvent.click("more");
+    expect(clicks).toEqual(["behind"]);
+    expect(await tabFrom("first")).toBe("behind");
+
+    disabled = false;
+    view.app.update();
+    await view.settle();
+    expect(view.getByRole("button", { name: "Save" }).disabled).toBe(false);
+    await fireEvent.click("save");
+    expect(clicks).toEqual(["behind", "save"]);
+    expect(await tabFrom("first")).toBe("save");
+    expect(await tabFrom("save")).toBe("email");
+    expect(await tabFrom("email")).toBe("behind");
+  });
+
+  test("Tab selects a field's text, a container hears focus enter and leave, and focus may skip scrolling", async () => {
+    let name = "Ada";
+    const moves: string[] = [];
+    const view = await render(() => (
+      <Column gap={8} padding={8}>
+        <Input id="first" />
+        <Column id="group" onFocusEnter={(event) => moves.push(`enter ${event.target} from ${event.relatedTarget}`)}
+          onFocusLeave={(event) => moves.push(`leave ${event.target} to ${event.relatedTarget}`)}>
+          <Input id="name" value={name} onChange={(next) => (name = next)} />
+          <Input id="other" />
+        </Column>
+        <Scroll id="list" style={{ height: 80 }}>
+          {Array.from({ length: 20 }, (_, i) => <Text>Row {String(i)}</Text>)}
+          <Input id="far" />
+        </Scroll>
+      </Column>
+    ));
+    await fireEvent.key("Tab", "first");
+    view.app.debug({ type: "input", action: "text", text: "Grace" });
+    await view.settle();
+    expect(name).toBe("Grace");
+    await fireEvent.key("Tab");
+    await fireEvent.key("Tab");
+    expect(moves).toEqual(["enter name from first", "leave other to far"]);
+
+    const scrolled = async () => (await view.app.inspect()).nodes.find((node) => node.id === "list")!.scroll;
+    expect(await scrolled()).toBeGreaterThan(0);
+    view.app.blur();
+    await fireEvent.scroll("list", -10_000);
+    expect(await scrolled()).toBe(0);
+    view.app.focus("far", { preventScroll: true });
+    await view.settle();
+    expect((await view.app.inspect()).focused).toBe("far");
+    expect(await scrolled()).toBe(0);
+    view.app.blur();
+    view.app.focus("far");
+    await view.settle();
+    expect(await scrolled()).toBeGreaterThan(0);
+  });
+
   test("within, getAll and the printed tree", async () => {
     const view = await render(
       <Column>

@@ -130,8 +130,14 @@ export class TestElement {
     return this.node.placeholder;
   }
 
+  /** It or a container holding it is disabled (a disabled View or `<fieldset>`), as screen readers read it. */
   get disabled(): boolean {
-    return this.node.disabled === true;
+    return this.closest((element) => element.node.disabled === true) !== undefined;
+  }
+
+  /** It or a container holding it is `inert`: no input, hidden from screen readers. */
+  get inert(): boolean {
+    return this.closest((element) => element.node.inert === true) !== undefined;
   }
 
   get checked(): boolean | undefined {

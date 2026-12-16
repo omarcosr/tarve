@@ -57,6 +57,7 @@ pub(crate) use image_decode::{DecodeTarget, DecodedImage, RemoteJob, decode_remo
 #[allow(unused_imports)]
 use image_decode::{is_remote_image, prepare_image, rgba_image_data};
 mod inherit;
+mod interactivity;
 mod keyframes;
 mod long_press;
 mod multi_click;
@@ -1021,6 +1022,17 @@ enum SelectableTextHit {
     Miss,
     Blocked,
     Text(String),
+}
+
+/// How `Tree::focus_by` gives a node keyboard focus.
+#[derive(Clone, Copy)]
+struct FocusHow {
+    /// The focus ring shows (`:focus-visible`): keyboard and app focus, not a press.
+    visible: bool,
+    /// Its scroll ancestors scroll to show it and its ring (no DOM `preventScroll`).
+    scroll: bool,
+    /// A text field selects its whole value (keyboard focus), not a caret at the end.
+    select_all: bool,
 }
 
 /// What a press on something that cannot take focus does with keyboard focus.
@@ -2132,6 +2144,17 @@ pub struct Tree {
     visual_snapshot_ids: Vec<String>,
     /// Extra ids to re-check at the next sync (e.g. `disabled` changed).
     state_candidates: Vec<String>,
+    /// Nodes inside a disabled node that dims them (`NodeFlags::DIMS`): they take their own
+    /// `disabled` look. Kept by `refresh_blocked_subtrees`.
+    dimmed: HashSet<NodeKey>,
+    /// Inert nodes and everything inside them.
+    inert_keys: HashSet<NodeKey>,
+    /// A dimming (`NodeFlags::DIMS`) or inert node, or the tree's shape, changed since `dimmed`
+    /// and `inert_keys` were worked out.
+    blocked_dirty: bool,
+    /// The focused node at the last `sync_focus_within`, and the `report_focus_within` nodes
+    /// holding it then, innermost first.
+    focus_within: (Option<String>, Vec<String>),
     /// Textarea, caret, x and value of the last Up/Down move (the goal column).
     /// Any other caret change clears it, as browsers do: keys, typing, clicks,
     /// focus and blur, IME, undo, assistive-technology edits and selections, and
@@ -2364,6 +2387,11 @@ impl NodeFlags {
     const REPORT_PRESS: u32 = 1 << 16;
     const DOUBLE_CLICK: u32 = 1 << 17;
     const REPORT_WHEEL: u32 = 1 << 18;
+    /// A disabled container (no control: a control draws what it holds itself), and what it
+    /// holds takes its `disabled` look (`Tree::dimmed`).
+    const DIMS: u32 = 1 << 19;
+    const INERT: u32 = 1 << 20;
+    const FOCUS_WITHIN: u32 = 1 << 21;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
@@ -2416,6 +2444,12 @@ impl NodeFlags {
                 node.pointer_handlers & pointer_handlers::WHEEL != 0,
                 Self::REPORT_WHEEL,
             ),
+            (
+                node.disabled && !node.disable_auto_dimming && !node.is_control(),
+                Self::DIMS,
+            ),
+            (node.inert, Self::INERT),
+            (node.report_focus_within, Self::FOCUS_WITHIN),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2456,6 +2490,9 @@ pub(crate) struct NodeIndex {
     wheel_reporters: HashSet<String>,
     group_hover_styled: HashSet<String>,
     titlebars: HashSet<String>,
+    dims: HashSet<String>,
+    inert: HashSet<String>,
+    focus_reporters: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
 }
@@ -2467,6 +2504,9 @@ impl Tree {
             return;
         }
         let changed = old.bits ^ new.bits;
+        if changed & (NodeFlags::DIMS | NodeFlags::INERT) != 0 {
+            self.blocked_dirty = true;
+        }
         let index = &mut self.index;
         let reading = !index.virtual_lists.is_empty() || !index.report_sizes.is_empty();
         for (bit, set) in [
@@ -2489,6 +2529,9 @@ impl Tree {
             (NodeFlags::REPORT_PRESS, &mut index.press_reporters),
             (NodeFlags::DOUBLE_CLICK, &mut index.double_clickers),
             (NodeFlags::REPORT_WHEEL, &mut index.wheel_reporters),
+            (NodeFlags::DIMS, &mut index.dims),
+            (NodeFlags::INERT, &mut index.inert),
+            (NodeFlags::FOCUS_WITHIN, &mut index.focus_reporters),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -2518,7 +2561,10 @@ impl Tree {
             | NodeFlags::GROUP_HOVER
             | NodeFlags::REPORT_PRESS
             | NodeFlags::DOUBLE_CLICK
-            | NodeFlags::REPORT_WHEEL;
+            | NodeFlags::REPORT_WHEEL
+            | NodeFlags::DIMS
+            | NodeFlags::INERT
+            | NodeFlags::FOCUS_WITHIN;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -2891,6 +2937,10 @@ impl Tree {
             group_hovered: Vec::new(),
             visual_snapshot_ids: Vec::new(),
             state_candidates: Vec::new(),
+            dimmed: HashSet::default(),
+            inert_keys: HashSet::default(),
+            blocked_dirty: false,
+            focus_within: (None, Vec::new()),
             vertical_goal: None,
             animating: HashSet::default(),
             focused: None,
@@ -3364,6 +3414,8 @@ impl Tree {
         let key = self.key_for(&old, &root.id);
         self.insert(root, key, &mut old, None);
         self.rebuild_index();
+        self.blocked_dirty = true;
+        self.refresh_blocked_subtrees();
         if !old.is_empty() {
             self.dirty = Dirty::all();
         }
@@ -3865,6 +3917,7 @@ impl Tree {
             let key = previous.node.key;
             self.reconcile_node(node, key, children, Some(previous), true);
         }
+        self.refresh_blocked_subtrees();
         self.prune_images();
         let (modal_changed, restore_focus) =
             self.modal_focus_transition(previous_modal, previous_focus);
@@ -4219,7 +4272,9 @@ impl Tree {
         }
         if structure_changed {
             self.order = std::cell::OnceCell::new();
+            self.blocked_dirty = true;
         }
+        self.refresh_blocked_subtrees();
         self.prune_images();
         let (modal_changed, restore_focus) =
             self.modal_focus_transition(previous_modal, previous_focus);
@@ -5790,6 +5845,7 @@ impl Tree {
             let entry = &self.entries[id];
             if entry.rect.width() <= 0.0
                 || entry.rect.height() <= 0.0
+                || self.is_inert(*id)
                 || self.is_virtual_parked(self.entries.id(*id))
                 || !matches!(
                     entry.node.kind.as_str(),
@@ -6319,7 +6375,7 @@ impl Tree {
             && self.group_hovered.is_empty()
         {
             return VisualState {
-                disabled: node.disabled,
+                disabled: node.disabled || self.in_dimmed(node.key),
                 ..VisualState::default()
             };
         }
@@ -6365,7 +6421,7 @@ impl Tree {
                 || otp_slot_focused
                 || delegate_focused)
                 && self.focus_visible,
-            disabled: node.disabled,
+            disabled: node.disabled || self.in_dimmed(node.key),
         }
     }
 
@@ -8245,16 +8301,25 @@ impl Tree {
     /// transform styled by hover may move what the pointer is over.
     fn refresh_hover_chain_path(&mut self) -> Option<Vec<String>> {
         let path = self.hover_path();
-        let next: Vec<String> = path
-            .iter()
-            .filter(|id| {
-                self.entries.get(id.as_str()).is_some_and(|entry| {
-                    !entry.node.disabled
-                        && entry.node.style.get("hover").is_some_and(Value::is_object)
-                })
-            })
-            .cloned()
-            .collect();
+        // A disabled node and what it holds take no hover style: the path is open above it. A
+        // portal layer's path starts at its root, below the nodes holding it.
+        let layer_disabled = path
+            .first()
+            .is_some_and(|first| *first != self.root && self.layer_pointer(first).disabled);
+        let mut open = if layer_disabled { 0 } else { path.len() };
+        let mut next: Vec<String> = Vec::new();
+        for (index, id) in path[..open].iter().enumerate() {
+            let Some(entry) = self.entries.get(id.as_str()) else {
+                continue;
+            };
+            if entry.node.disabled {
+                open = index;
+                break;
+            }
+            if entry.node.style.get("hover").is_some_and(Value::is_object) {
+                next.push(id.clone());
+            }
+        }
         let mut unchanged = true;
         if next != self.hover_styled {
             let previous = std::mem::take(&mut self.hover_styled);
@@ -8265,7 +8330,7 @@ impl Tree {
         // `group-hover:`: every `groupHover`-styled node inside a hovered `group` ancestor.
         let mut groups: Vec<String> = Vec::new();
         if !self.index.group_hover_styled.is_empty() {
-            for id in &path {
+            for id in &path[..open] {
                 let Some(group) = self
                     .entries
                     .get(id)
@@ -8316,12 +8381,16 @@ impl Tree {
         let root_rect = self.entries[&self.root].rect;
         let portals = &self.portal_order;
         for portal in portals.iter().rev() {
+            let layer = self.layer_pointer(portal);
+            if layer.inert {
+                continue;
+            }
             if let Some(path) = self.hover_path_in(
                 portal,
                 self.ancestor_scroll_offset(portal),
                 self.portal_clip(portal, root_rect),
                 self.mouse.into(),
-                self.pointer_muted_above(portal),
+                layer.muted,
             ) {
                 return path;
             }
@@ -8347,6 +8416,7 @@ impl Tree {
             None => (mouse, clip),
         };
         if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(mouse)
+            || entry.node.inert
             || entry.node.string("display", "flex") == "none"
             || entry.node.kind.is_scene_entity()
         {
@@ -8385,13 +8455,17 @@ impl Tree {
         let root_rect = self.entries[&self.root].rect;
         let portals = &self.portal_order;
         for portal in portals.iter().rev() {
+            let layer = self.layer_pointer(portal);
+            if !layer.takes_presses() {
+                continue;
+            }
             if let Some(id) = self.hit(
                 portal,
                 self.ancestor_scroll_offset(portal),
                 self.portal_clip(portal, root_rect),
                 scroll_only,
                 self.mouse.into(),
-                self.pointer_muted_above(portal),
+                layer.muted,
             ) {
                 return Some(id);
             }
@@ -8410,6 +8484,9 @@ impl Tree {
         let root_rect = self.entries[&self.root].rect;
         let portals = &self.portal_order;
         for portal in portals.iter().rev() {
+            if !self.layer_pointer(portal).takes_presses() {
+                continue;
+            }
             match self.selectable_text_hit(
                 portal,
                 self.ancestor_scroll_offset(portal),
@@ -8430,6 +8507,7 @@ impl Tree {
         let entry = &self.entries[id];
         if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(self.mouse)
             || entry.node.disabled
+            || entry.node.inert
             || entry.node.string("display", "flex") == "none"
         {
             return SelectableTextHit::Miss;
@@ -8500,7 +8578,8 @@ impl Tree {
         if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(mouse) {
             return None;
         }
-        if entry.node.disabled || entry.node.string("display", "flex") == "none" {
+        if entry.node.disabled || entry.node.inert || entry.node.string("display", "flex") == "none"
+        {
             return None;
         }
         let muted = Self::pointer_muted(&entry.node, muted);
@@ -8579,7 +8658,10 @@ impl Tree {
             let Some(node) = self.entries.get(child) else {
                 continue;
             };
-            if node.node.disabled || node.node.string("display", "flex") == "none" {
+            if node.node.disabled
+                || node.node.inert
+                || node.node.string("display", "flex") == "none"
+            {
                 continue;
             }
             if matches!(node.node.kind.as_str(), "input" | "textarea") {
@@ -8603,14 +8685,17 @@ impl Tree {
             .is_some_and(|target| target.node.interactive())
             && self.enabled_chain(id)
     }
-    /// No node from `id` up to the root is disabled or `display: none`.
+    /// No node from `id` up to the root is disabled, inert or `display: none`.
     fn enabled_chain(&self, id: &str) -> bool {
         let mut current = Some(id);
         while let Some(current_id) = current {
             let Some(entry) = self.entries.get(current_id) else {
                 return false;
             };
-            if entry.node.disabled || entry.node.string("display", "flex") == "none" {
+            if entry.node.disabled
+                || entry.node.inert
+                || entry.node.string("display", "flex") == "none"
+            {
                 return false;
             }
             current = self.entries.parent_of(entry);
@@ -8967,28 +9052,46 @@ impl Tree {
     }
 
     fn focus_with_visibility(&mut self, id: &str, visible: bool) -> Option<String> {
+        self.focus_by(
+            id,
+            FocusHow {
+                visible,
+                scroll: true,
+                select_all: false,
+            },
+        )
+    }
+
+    fn focus_by(&mut self, id: &str, how: FocusHow) -> Option<String> {
         self.vertical_goal = None;
         self.pending_roving = None;
         if !self.takes_focus(id) {
             return None;
         }
-        self.set_focus_visible(visible);
+        self.set_focus_visible(how.visible);
         let mut blurred = None;
         if self.focused.as_deref() != Some(id) {
             self.ime_cancel();
             blurred = self.focused.replace(id.to_string());
+            // The subtrees focus left and came into hear it before the node that took it (the
+            // caller sends the blur first).
+            self.sync_focus_within();
             self.pending_interaction_events
                 .push(json_event!({"type":"focus", "id":id}));
             self.selection_anchor = None;
             self.text_dragging = false;
             self.static_selection = None;
             self.static_text_dragging = false;
-            self.caret = self.entries[id]
-                .node
-                .extra()
-                .value
-                .as_deref()
-                .map_or(0, str::len);
+            let entry = &self.entries[id];
+            self.caret = entry.node.extra().value.as_deref().map_or(0, str::len);
+            // A single-line field only, as browsers do: a text area keeps its caret at the end.
+            if how.select_all
+                && self.caret > 0
+                && entry.node.kind == NodeKind::Input
+                && self.user_select_mode(id) != UserSelectMode::None
+            {
+                self.selection_anchor = Some(0);
+            }
             self.dirty.paint = true;
             self.dirty.full_paint = true;
             self.touch_caret();
@@ -8998,11 +9101,16 @@ impl Tree {
         if let Err(message) = self.finish_deferred_holding(id) {
             self.warnings.push(message);
         }
-        let mut ancestor = self.entries[id].parent;
+        let ring = if how.scroll {
+            self.focus_ring_margin(id)
+        } else {
+            0.0
+        };
+        let mut ancestor = self.entries[id].parent.filter(|_| how.scroll);
         while let Some(parent_id) = ancestor {
             if self.entries[&parent_id].node.kind == "scroll"
                 && let (Some(target), Some(viewport)) = (
-                    self.visible_rect(id),
+                    self.visible_rect(id).map(|rect| rect.inflate(ring, ring)),
                     self.visible_rect(self.entries.id(parent_id)),
                 )
             {
@@ -9059,6 +9167,17 @@ impl Tree {
     pub fn focus(&mut self, id: &str) -> Option<String> {
         self.focus_with_visibility(id, true)
     }
+    /// `focus`, scrolling nothing to show it with `prevent_scroll` (DOM `focus({ preventScroll })`).
+    pub fn focus_with_scroll(&mut self, id: &str, prevent_scroll: bool) -> Option<String> {
+        self.focus_by(
+            id,
+            FocusHow {
+                visible: true,
+                scroll: !prevent_scroll,
+                select_all: false,
+            },
+        )
+    }
     /// `modal_changed`: the update opened, closed or switched the active modal.
     fn prune_interaction(&mut self, modal_changed: bool) {
         self.edit_history.retain(|id, _| {
@@ -9099,6 +9218,17 @@ impl Tree {
         // not when focus was cleared on purpose inside it (a press on the panel, `app.blur()`).
         let lost = self.focused.is_some();
         if !keep_focused {
+            // A node still there that can no longer hold focus (disabled, inert, hidden, outside
+            // a modal) hears it go, before what held it hears focus leave (`sync_focus_within`);
+            // a node that went has no one to tell.
+            if let Some(id) = self
+                .focused
+                .clone()
+                .filter(|id| self.entries.contains_key(id.as_str()))
+            {
+                self.pending_interaction_events
+                    .push(json_event!({"type":"blur", "id":id}));
+            }
             // Moving focus into a modal keeps the input modality: a mouse-opened
             // dialog must not paint a keyboard ring on its first control.
             let keyboard = self.focus_visible;
@@ -9142,14 +9272,16 @@ impl Tree {
             self.dirty.full_paint = true;
         }
         self.sync_virtual_focus();
+        self.sync_focus_within();
     }
 
-    /// The last modal in document order.
+    /// The last modal in document order that takes input: one disabled or inert, or held by
+    /// such a node, traps nothing.
     pub(crate) fn active_modal(&self) -> Option<&str> {
         self.index
             .modals
             .iter()
-            .filter(|id| self.entries.contains_key(*id))
+            .filter(|id| self.entries.contains_key(*id) && !self.blocked(id))
             .max_by(|a, b| self.document_order(a, b))
             .map(String::as_str)
     }
@@ -9171,6 +9303,9 @@ impl Tree {
         let Some(entry) = self.entries.get(id) else {
             return UserSelectMode::None;
         };
+        if self.is_inert(entry.node.key) {
+            return UserSelectMode::None;
+        }
         match entry.node.string("userSelect", "auto") {
             "none" => UserSelectMode::None,
             "all" => UserSelectMode::All,
@@ -9402,7 +9537,10 @@ impl Tree {
             let Some(entry) = self.entries.get(current_id) else {
                 return false;
             };
-            if entry.node.disabled || entry.node.string("display", "flex") == "none" {
+            if entry.node.disabled
+                || entry.node.inert
+                || entry.node.string("display", "flex") == "none"
+            {
                 return false;
             }
             current = self.entries.parent_of(entry);
@@ -9429,7 +9567,10 @@ impl Tree {
             let Some(entry) = self.entries.get(current_id) else {
                 return false;
             };
-            if entry.node.disabled || entry.node.string("display", "flex") == "none" {
+            if entry.node.disabled
+                || entry.node.inert
+                || entry.node.string("display", "flex") == "none"
+            {
                 return false;
             }
             current = self.entries.parent_of(entry);
@@ -9450,7 +9591,9 @@ impl Tree {
             .portal_order
             .iter()
             .rev()
-            .find(|id| self.entries.get(*id).is_some_and(|entry| entry.node.modal))
+            .find(|id| {
+                self.entries.get(*id).is_some_and(|entry| entry.node.modal) && !self.blocked(id)
+            })
             .cloned();
         let mut best: Option<(f64, &String)> = None;
         for id in self.entries.keys() {
@@ -9693,6 +9836,7 @@ impl Tree {
             self.dirty.full_paint = true;
         }
         self.sync_virtual_focus();
+        self.sync_focus_within();
         blurred
     }
     /// Clears keyboard focus alone (DOM `blur()`, a press on something that cannot take focus):
@@ -9709,6 +9853,7 @@ impl Tree {
         self.dirty.paint = true;
         self.dirty.full_paint = true;
         self.sync_virtual_focus();
+        self.sync_focus_within();
         blurred
     }
     /// Where a press (on anything but a text field) sends keyboard focus, as a DOM `mousedown`
@@ -10837,7 +10982,12 @@ impl Tree {
                 } else {
                     index.map_or(0, |i| (i + 1) % ids.len())
                 };
-                if let Some(blurred) = self.focus(&ids[next]) {
+                let how = FocusHow {
+                    visible: true,
+                    scroll: true,
+                    select_all: true,
+                };
+                if let Some(blurred) = self.focus_by(&ids[next], how) {
                     return vec![json_event!({"type":"blur", "id":blurred})];
                 }
             }
@@ -12053,7 +12203,9 @@ impl Tree {
             let Some(rect) = self.visible_rect(&id) else {
                 continue;
             };
-            if !rect.contains(vello::kurbo::Point::new(self.mouse.0, self.mouse.1)) {
+            if !rect.contains(vello::kurbo::Point::new(self.mouse.0, self.mouse.1))
+                || !self.enabled_chain(&id)
+            {
                 continue;
             }
             let hovered = self.hit_root(false);

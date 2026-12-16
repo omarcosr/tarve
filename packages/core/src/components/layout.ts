@@ -1,8 +1,8 @@
 import type { Style } from "../protocol";
 import { markPure } from "../memo";
-import { jsx, type BaseProps, type BindableChild, type DropTargetProps, type FileDropTargetProps, type FocusProps, type Reactive, type VNode } from "../jsx-runtime";
+import { jsx, type BaseProps, type BindableChild, type ContainerInteractivityProps, type DropTargetProps, type FileDropTargetProps, type FocusProps, type Reactive, type VNode } from "../jsx-runtime";
 
-export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps, FocusProps {
+export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps, FocusProps, ContainerInteractivityProps {
   /** Values may be signals: setting one restyles this box without a render. */
   style?: Reactive<Style>;
   children?: BindableChild;

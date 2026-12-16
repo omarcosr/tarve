@@ -70,12 +70,12 @@ export function appFinished(app: AppHandle): Promise<void> {
 let automationClaimed = false;
 
 export type { TrayAvailability, TrayMenuItem, TrayOptions, TrayHandle } from "./app/tray";
-export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace } from "./app/types";
+export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, FocusOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { WindowFocusChange } from "./app/types";
 import type { WindowFocusChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
-import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle } from "./app/types";
+import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions } from "./app/types";
 const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", "listener", "hotkey", "process"]);
 // <input type="file"> and <audio controls> reach the app that is rendering or
 // handling an event through this slot, as DOM elements reach their document.
@@ -1281,8 +1281,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       sendPublic({ type: "close" });
       closing = true;
     },
-    focus(id: string): void {
-      if (!ended) sendAfterRender({ type: "focus", id });
+    focus(id: string, options?: FocusOptions): void {
+      if (!ended) sendAfterRender(options?.preventScroll ? { type: "focus", id, preventScroll: true } : { type: "focus", id });
     },
     blur(id?: string): void {
       if (!ended) sendAfterRender(id === undefined ? { type: "blur" } : { type: "blur", id });

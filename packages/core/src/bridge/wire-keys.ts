@@ -222,4 +222,7 @@ export const NODE_PROPS: readonly string[] = [
   "scene3d",
   "canvas",
   "pointerHandlers",
+  "inert",
+  "disableAutoDimming",
+  "reportFocusWithin",
 ];

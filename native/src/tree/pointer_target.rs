@@ -7,13 +7,17 @@ impl Tree {
         let root_rect = self.entries.get(&self.root)?.rect;
         let mouse = vello::kurbo::Point::new(point.0, point.1);
         for portal in self.portal_order.iter().rev() {
+            let layer = self.layer_pointer(portal);
+            if !layer.takes_presses() {
+                continue;
+            }
             if let Some(id) = self.hit(
                 portal,
                 self.ancestor_scroll_offset(portal),
                 self.portal_clip(portal, root_rect),
                 false,
                 mouse,
-                self.pointer_muted_above(portal),
+                layer.muted,
             ) {
                 return Some(id);
             }

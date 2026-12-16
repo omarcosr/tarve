@@ -201,6 +201,11 @@ export interface WindowFocusChange {
   /** The node of that window under the pointer that a press reaches (the click that took the focus). */
   pointerTarget?: string;
 }
+/** `app.focus` options, as DOM `focus()` takes them. */
+export interface FocusOptions {
+  /** Leave every scroll area where it is instead of scrolling the node into view. */
+  preventScroll?: boolean;
+}
 /** Options of a window opened with `app.openWindow`: an app of its own on the same native app. */
 export interface OpenWindowOptions extends Pick<AppOptions, "rememberWindow" | "debug" | "renderer" | "componentAdapters" | "onError" | "dev" | "maxFps" | "msaa" | "textRendering" | "lowPower" | "keyboardEvents" | "pointerEvents" | "closeBehavior"> {
   /** Names the window in native events; unique among the app's open windows. Default `window-<n>`. */
@@ -246,8 +251,11 @@ export interface AppHandle {
    * stay with the first window. Closing the first window closes every other one.
    */
   openWindow(view: () => VNode, options?: OpenWindowOptions): AppHandle;
-  /** Gives node `id` keyboard focus; ignored when it cannot take focus or does not exist. */
-  focus(id: string): void;
+  /**
+   * Gives node `id` keyboard focus; ignored when it cannot take focus or does not exist. Its scroll
+   * ancestors scroll to show it with room for its focus ring, unless `preventScroll`.
+   */
+  focus(id: string, options?: FocusOptions): void;
   /**
    * DOM `blur()`: clears keyboard focus, so typing no longer reaches a text field. With `id`, only
    * when that node has focus (`app.blur("search")`). The node that had focus gets `onBlur`.

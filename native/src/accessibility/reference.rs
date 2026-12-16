@@ -81,6 +81,18 @@ fn effectively_disabled(tree: &Tree, id: &str) -> bool {
     false
 }
 
+fn effectively_inert(tree: &Tree, id: &str) -> bool {
+    let mut current = Some(id);
+    while let Some(current_id) = current {
+        let entry = &tree.entries[current_id];
+        if entry.node.inert {
+            return true;
+        }
+        current = tree.entries.parent_of(entry);
+    }
+    false
+}
+
 fn hidden(tree: &Tree, id: &str, modal: Option<&str>) -> bool {
     if tree.is_virtual_parked(id) {
         return true;
@@ -88,7 +100,7 @@ fn hidden(tree: &Tree, id: &str, modal: Option<&str>) -> bool {
     let mut current = Some(id);
     while let Some(current_id) = current {
         let entry = &tree.entries[current_id];
-        if entry.node.string("display", "flex") == "none" {
+        if entry.node.string("display", "flex") == "none" || entry.node.inert {
             return true;
         }
         current = tree.entries.parent_of(entry);
@@ -370,7 +382,7 @@ fn build(
             }
         }
 
-        if !effectively_disabled(tree, native_id) {
+        if !effectively_disabled(tree, native_id) && !effectively_inert(tree, native_id) {
             if tarve_node.takes_focus() {
                 node.add_action(Action::Focus);
             }
@@ -506,8 +518,10 @@ fn row(index: usize, step: usize) -> serde_json::Value {
             "control":{"role":"checkbox","label":label,"checked":changed},"children":[]}),
         5 => json!({"id":id("radios"),"kind":"column",
             "control":{"role":"radiogroup","label":"Choice"},"children":radios}),
-        6 => json!({"id":id("off"),"kind":"view","disabled":disabled,"children":[
-            {"id":id("off-button"),"kind":"button","text":label,"children":[]}]}),
+        6 => {
+            json!({"id":id("off"),"kind":"view","disabled":disabled,"inert":index % 64 == 22,"children":[
+            {"id":id("off-button"),"kind":"button","text":label,"children":[]}]})
+        }
         7 => json!({"id":id("gone"),"kind":"view","style":{"display":display},"children":[
             {"id":id("gone-text"),"kind":"text","text":label,"children":[]}]}),
         8 => {

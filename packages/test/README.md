@@ -49,8 +49,9 @@ button, link, checkbox, tab… A failed query prints the tree. `within(element)`
 a subtree; `view.debug()` returns the printed tree.
 
 Elements (`TestElement`) are live and stable: one object per node id, whose `text`,
-`textContent`, `value`, `name`, `role`, `checked`, `disabled`, `parent`, `children` and `node` (the
-compiled `NativeNode`) always read the current tree. `isConnected` turns false when the node is gone.
+`textContent`, `value`, `name`, `role`, `checked`, `disabled`, `inert`, `parent`, `children` and `node` (the
+compiled `NativeNode`) always read the current tree. `disabled` and `inert` are true when the element or a
+container holding it has the prop (a disabled `Column` or `<fieldset>`), as screen readers read it. `isConnected` turns false when the node is gone.
 
 ## Events
 

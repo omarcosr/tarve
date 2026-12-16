@@ -279,7 +279,17 @@ export function labelText(children: BindableChild): BindableChild {
   return items.some(isLabelable) ? items.filter(item => !isLabelable(item)) : children;
 }
 function block(props: Record<string, any>, extra: Record<string, unknown>, children: Child, uaMargin?: { block: number; inline?: number }): VNode {
-  return View({ ...(props.id ? { id: props.id } : {}), ...(uaMargin ? { uaMargin } : {}), style: { ...extra, ...canonicalizeIntrinsicStyle(props.style) }, children } as never);
+  return View({ ...(props.id ? { id: props.id } : {}), ...(uaMargin ? { uaMargin } : {}),
+    ...(props.onFocusEnter ? { onFocusEnter: props.onFocusEnter } : {}), ...(props.onFocusLeave ? { onFocusLeave: props.onFocusLeave } : {}),
+    style: { ...extra, ...canonicalizeIntrinsicStyle(props.style) }, children } as never);
+}
+
+/**
+ * `inert` of an element its parent's expansion builds (a list item, a legend, a cell): global, so
+ * the node built for it takes it, as the reconciler gives it to the node an element expands to.
+ */
+function inertOf(props: Record<string, any> | undefined, held = false): { inert?: true } {
+  return held || props?.inert === true ? { inert: true } : {};
 }
 
 /** Lists, tables, fieldsets and details, with Chromium's user-agent spacing. */
@@ -308,9 +318,11 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       const legendProps = legend?.props as Record<string, any> | undefined;
       return block(props, { direction: "column", gap: 4, position: "relative", padding: { top: legend ? 10 : 6, right: 12, bottom: 10, left: 12 },
         margin: { left: 2, right: 2, top: legend ? 9 : 0 }, borderWidth: 1, borderColor: "#b4b4b4" }, [
-        legend ? View({ ...(legendProps!.id ? { id: legendProps!.id } : {}), style: { position: "absolute", top: -10, left: 8, padding: { left: 2, right: 2 }, background: theme.colors.background,
+        legend ? View({ ...(legendProps!.id ? { id: legendProps!.id } : {}), ...inertOf(legendProps), style: { position: "absolute", top: -10, left: 8, padding: { left: 2, right: 2 }, background: theme.colors.background,
           ...canonicalizeIntrinsicStyle(legendProps!.style) }, children: Text({ children: legendProps!.children }) } as never) : null,
-        jsx(View, { control: { role: "group", label: textOf(legend) }, style: { direction: "column", gap: 4 }, children: rest }),
+        // A disabled fieldset disables what it holds but its first legend (HTML).
+        jsx(View, { control: { role: "group", label: textOf(legend) }, disabled: props.disabled === true || undefined,
+          disableAutoDimming: props.disableAutoDimming === true || undefined, style: { direction: "column", gap: 4 }, children: rest }),
       ]);
     }
     case "legend":
@@ -323,7 +335,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
         if (!isElement(item, "li")) return item;
         const marker = type === "ul" ? "•" : `${number++}.`;
         const itemProps = item.props as Record<string, any>;
-        return Row({ key: itemProps.id ?? index, align: "start", style: { width: "100%" }, children: [
+        return Row({ key: itemProps.id ?? index, ...inertOf(itemProps), align: "start", style: { width: "100%" }, children: [
           View({ style: { position: "absolute", left: -40, width: 34, align: "end" }, children: Text({ children: marker }) }),
           View({ ...(itemProps.id ? { id: itemProps.id } : {}), style: { flex: 1, direction: "column", ...canonicalizeIntrinsicStyle(itemProps.style) }, children: flow(itemProps.children) }),
         ] } as never);
@@ -346,7 +358,8 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       const rest = items.filter(child => child !== summary);
       const toggle = () => { const next = !open; state.set(id, next); props.onToggle?.(next); };
       return block({ ...props, id }, { direction: "column" }, [
-        Pressable({ id: `${id}-summary`, control: { role: "button", label: textOf(summary, "Details"), expanded: open } as never, onClick: toggle,
+        Pressable({ id: `${id}-summary`, ...inertOf(summary?.props as Record<string, any> | undefined),
+          control: { role: "button", label: textOf(summary, "Details"), expanded: open } as never, onClick: toggle,
           style: { direction: "row", gap: 6, align: "center", radius: 0 }, children: [
             Icon({ name: open ? "chevron-down" : "chevron-right", size: 12 } as never),
             ...(summary ? childList((summary.props as Record<string, any>).children).map(child => typeof child === "string" ? Text({ children: child }) : child) : [Text({ children: "Details" })]),
@@ -385,7 +398,8 @@ export function textOf(child: BindableChild | undefined, fallback = ""): string 
 
 /** HTML tables lay out as a CSS grid of auto columns; `border-spacing: 2px`, cell padding 1px. */
 function expandTable(props: Record<string, any>): VNode {
-  const rows: { cells: VNode[]; style: Record<string, unknown>; section: string }[] = [];
+  /** `inert`: the row, or the row group holding it, is inert, and with it each of its cells. */
+  const rows: { cells: VNode[]; style: Record<string, unknown>; section: string; inert: boolean }[] = [];
   let caption: VNode | undefined;
   // Text directly in a table, row group or row is no table content: the HTML parser moves each run
   // of it holding more than white space before the table ("foster parenting"), all into one text node.
@@ -404,18 +418,20 @@ function expandTable(props: Record<string, any>): VNode {
     end();
     return out;
   };
-  const collect = (children: Child, section: string) => {
+  const collect = (children: Child, section: string, inert: boolean) => {
     for (const child of elements(children)) {
       if (isElement(child, "caption")) caption = child;
-      else if (isElement(child, "thead") || isElement(child, "tbody") || isElement(child, "tfoot")) collect((child.props as Record<string, any>).children, String(child.type));
-      else if (isElement(child, "tr")) {
+      else if (isElement(child, "thead") || isElement(child, "tbody") || isElement(child, "tfoot")) {
+        const groupProps = child.props as Record<string, any>;
+        collect(groupProps.children, String(child.type), inert || groupProps.inert === true);
+      } else if (isElement(child, "tr")) {
         const trProps = child.props as Record<string, any>;
-        rows.push({ section, style: canonicalizeIntrinsicStyle(trProps.style) as Record<string, unknown>,
+        rows.push({ section, style: canonicalizeIntrinsicStyle(trProps.style) as Record<string, unknown>, inert: inert || trProps.inert === true,
           cells: elements(trProps.children).filter(cell => isElement(cell, "td") || isElement(cell, "th")) as VNode[] });
       } else throw new Error("table children must be caption, thead, tbody, tfoot or tr");
     }
   };
-  collect(props.children, "tbody");
+  collect(props.children, "tbody", false);
   // Columns: the widest row, counting colSpan and cells still spanning down from rows above.
   let columns = 1;
   const carried: number[] = [];
@@ -440,7 +456,7 @@ function expandTable(props: Record<string, any>): VNode {
       && typeof (cellProps.children as VNode).type !== "string"
       ? cellProps.children
       : Text({ ...(header ? { weight: 700 } : {}), style: { textAlign: header ? "center" : "start" }, children: cellProps.children });
-    return View({ key: `${r}:${c}`, ...(cellProps.id ? { id: cellProps.id } : {}),
+    return View({ key: `${r}:${c}`, ...(cellProps.id ? { id: cellProps.id } : {}), ...inertOf(cellProps, row.inert),
       style: { padding: 1, justify: "center", ...(colSpan > 1 ? { gridColumn: `span ${colSpan}` } : {}), ...(rowSpan > 1 ? { gridRow: `span ${rowSpan}` } : {}), ...(background ? { background } : {}), ...canonicalizeIntrinsicStyle(cellProps.style) },
       children: content } as never);
   }));
@@ -450,7 +466,7 @@ function expandTable(props: Record<string, any>): VNode {
   // A table is as wide as its content (CSS display: table), not its container's
   // width as a block would be; a caption is centred over it.
   const table = caption
-    ? View({ style: { display: "grid", columns: "auto", justify: "start" }, children: [Text({ style: { textAlign: "center", width: "100%" }, children: (caption.props as Record<string, any>).children }), grid] } as never)
+    ? View({ style: { display: "grid", columns: "auto", justify: "start" }, children: [Text({ ...inertOf(caption.props as Record<string, any>), style: { textAlign: "center", width: "100%" }, children: (caption.props as Record<string, any>).children }), grid] } as never)
     : grid;
   // A signal's text may be empty: then, as in a browser, nothing stands before the table.
   const before = fostered.length ? Text({ children: fostered, ...(fostered.some(isSignal) ? { collapseEmpty: true } : {}) } as never) : undefined;

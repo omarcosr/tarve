@@ -685,6 +685,13 @@ pub struct Node {
     /// Emit a `key` event for every key Tarve handles while it has focus (`onKeyDown` on a text
     /// field or a focus target), after its own handling of the key.
     pub report_keys: bool,
+    /// It and everything inside it take no pointer, focus or activation and are hidden from
+    /// assistive technology, search and copy, with no change to how they look (HTML `inert`).
+    pub inert: bool,
+    /// On a disabled node: what it holds keeps its own look instead of its `disabled` style.
+    pub disable_auto_dimming: bool,
+    /// Emit `focusEnter`/`focusLeave` when keyboard focus comes into or leaves its subtree.
+    pub report_focus_within: bool,
 }
 
 impl PartialEq for Node {
@@ -722,6 +729,9 @@ impl PartialEq for Node {
             keep_focus,
             focus_target,
             report_keys,
+            inert,
+            disable_auto_dimming,
+            report_focus_within,
         } = self;
         *id == other.id
             && *kind == other.kind
@@ -754,6 +764,9 @@ impl PartialEq for Node {
                 *keep_focus,
                 *focus_target,
                 *report_keys,
+                *inert,
+                *disable_auto_dimming,
+                *report_focus_within,
             ] == [
                 other.native,
                 other.disabled,
@@ -776,6 +789,9 @@ impl PartialEq for Node {
                 other.keep_focus,
                 other.focus_target,
                 other.report_keys,
+                other.inert,
+                other.disable_auto_dimming,
+                other.report_focus_within,
             ]
             && *children == other.children
     }
@@ -829,6 +845,9 @@ impl Node {
             keep_focus: false,
             focus_target: false,
             report_keys: false,
+            inert: false,
+            disable_auto_dimming: false,
+            report_focus_within: false,
         };
         node.set_kind(kind);
         node
@@ -1023,6 +1042,12 @@ struct NodeJson {
     pub focus_target: bool,
     #[serde(default)]
     pub report_keys: bool,
+    #[serde(default)]
+    pub inert: bool,
+    #[serde(default)]
+    pub disable_auto_dimming: bool,
+    #[serde(default)]
+    pub report_focus_within: bool,
 }
 
 fn default_true() -> bool {
@@ -1115,6 +1140,9 @@ impl From<NodeJson> for Node {
             keep_focus: json.keep_focus,
             focus_target: json.focus_target,
             report_keys: json.report_keys,
+            inert: json.inert,
+            disable_auto_dimming: json.disable_auto_dimming,
+            report_focus_within: json.report_focus_within,
         }
     }
 }
@@ -1181,6 +1209,9 @@ struct NodeJsonRef<'a> {
     keep_focus: bool,
     focus_target: bool,
     report_keys: bool,
+    inert: bool,
+    disable_auto_dimming: bool,
+    report_focus_within: bool,
 }
 
 impl<'a> From<&'a Node> for NodeJsonRef<'a> {
@@ -1244,6 +1275,9 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             keep_focus: node.keep_focus,
             focus_target: node.focus_target,
             report_keys: node.report_keys,
+            inert: node.inert,
+            disable_auto_dimming: node.disable_auto_dimming,
+            report_focus_within: node.report_focus_within,
         }
     }
 }
@@ -1271,17 +1305,23 @@ impl Node {
             Text | Markdown | Code | Button | Input | Textarea
         )
     }
-    pub fn interactive(&self) -> bool {
+    /// A control (a button, field, pressable, slider or splitter), whatever its state: what it
+    /// holds is part of it, not controls of their own.
+    pub fn is_control(&self) -> bool {
         use NodeKind::*;
-        !self.disabled
-            && matches!(
-                self.kind,
-                Button | Input | Textarea | Pressable | Slider | Splitter
-            )
+        matches!(
+            self.kind,
+            Button | Input | Textarea | Pressable | Slider | Splitter
+        )
+    }
+    pub fn interactive(&self) -> bool {
+        !self.disabled && !self.inert && self.is_control()
     }
     /// Whether the node itself can hold keyboard focus (ancestors and modals aside).
     pub fn takes_focus(&self) -> bool {
-        !self.disabled && (self.focus_target || (self.focusable && self.interactive()))
+        !self.disabled
+            && !self.inert
+            && (self.focus_target || (self.focusable && self.interactive()))
     }
     pub fn text_value(&self) -> &str {
         if matches!(self.kind, NodeKind::Input | NodeKind::Textarea) {
@@ -1929,6 +1969,9 @@ pub enum Command {
     },
     Focus {
         id: String,
+        /// DOM `focus({ preventScroll })`: no scroll area moves to show it.
+        #[serde(default, rename = "preventScroll")]
+        prevent_scroll: bool,
     },
     /// Clears keyboard focus (DOM `blur()`): only from `id` when one is given.
     Blur {

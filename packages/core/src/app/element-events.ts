@@ -178,6 +178,8 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "key": run("key", handlers?.onKeyDown as never, event.key); break;
       case "blur": run("blur", handlers?.onBlur); break;
       case "focus": run("focus", handlers?.onFocus); break;
+      case "focusEnter": run("focusEnter", handlers?.onFocusEnter as never, { target: event.target, relatedTarget: event.relatedTarget ?? null }); break;
+      case "focusLeave": run("focusLeave", handlers?.onFocusLeave as never, { target: event.target, relatedTarget: event.relatedTarget ?? null }); break;
       case "imageError": run("imageError", handlers?.onError as never, { src: event.src, message: event.message }); break;
       case "motionComplete": run("motionComplete", handlers?.onTransitionEnd as never, { property: event.property }); break;
     }

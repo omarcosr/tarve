@@ -4496,8 +4496,8 @@ impl ApplicationHandler<Command> for App {
                     self.redraw();
                 }
             }
-            Command::Focus { id } => {
-                if let Some(blurred) = self.tree.focus(&id) {
+            Command::Focus { id, prevent_scroll } => {
+                if let Some(blurred) = self.tree.focus_with_scroll(&id, prevent_scroll) {
                     self.events.push(json!({"type":"blur", "id":blurred}));
                 }
                 accessibility_changed = true;

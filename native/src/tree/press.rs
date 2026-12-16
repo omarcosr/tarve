@@ -257,13 +257,15 @@ impl Tree {
         )
     }
 
-    /// The nodes of `path` (the hover path) with handler `bit`, innermost first; the node
-    /// holding pointer capture alone, while one does.
+    /// The nodes of `path` (the hover path) with handler `bit` that take input (none disabled
+    /// or inert, nor held by such a node, as for a click), innermost first; the node holding
+    /// pointer capture alone, while one does.
     fn handler_targets(&self, path: &[String], bit: u8) -> Vec<String> {
         let takes = |id: &String| {
             self.entries
                 .get(id)
                 .is_some_and(|entry| entry.node.pointer_handlers & bit != 0)
+                && !self.blocked(id)
         };
         match &self.pointer_capture {
             Some(id) if takes(id) => vec![id.clone()],
@@ -379,8 +381,8 @@ impl Tree {
     }
 
     /// A primary release that ended a second press in a row and `clicked` (no drop, no long
-    /// press): `doubleClick` for the nodes the press took that are still under the pointer
-    /// (DOM `dblclick`).
+    /// press): `doubleClick` for the nodes the press took that are still under the pointer and
+    /// still take input (DOM `dblclick`).
     pub(super) fn report_double_click(&mut self, clicked: bool) -> Vec<Event> {
         let targets = std::mem::take(&mut self.press.double_clicks);
         if !clicked || targets.is_empty() || self.press.count != 2 {
@@ -389,7 +391,7 @@ impl Tree {
         let path = self.hover_path();
         targets
             .iter()
-            .filter(|id| path.contains(id))
+            .filter(|id| path.contains(id) && !self.blocked(id))
             .map(|id| Event::Json(self.pointer_event("doubleClick", id, id, 0, 0.0, 2)))
             .collect()
     }

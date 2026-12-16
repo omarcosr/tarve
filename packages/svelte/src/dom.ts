@@ -625,7 +625,7 @@ const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
 
 const TAG_NAMES = new Map<string, [string, string]>();
 
-const BOOLEAN_PROPS = ["disabled", "checked", "selected", "required", "readOnly", "multiple", "hidden", "open", "autofocus"] as const;
+const BOOLEAN_PROPS = ["disabled", "inert", "checked", "selected", "required", "readOnly", "multiple", "hidden", "open", "autofocus"] as const;
 
 export class TElement extends TNode {
   override nodeType = ELEMENT_NODE;

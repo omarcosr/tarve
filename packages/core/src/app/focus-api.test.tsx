@@ -29,6 +29,59 @@ test("app.blur clears focus, optionally only from one node", async () => {
   app.close();
 });
 
+test("app.focus asks native not to scroll only with preventScroll", async () => {
+  const bridge = new FocusBridge();
+  const app = createApp(() => <Window><Input id="search" /></Window>, { bridge });
+  await app.ready;
+  app.focus("search");
+  app.focus("search", { preventScroll: true });
+  app.focus("search", { preventScroll: false });
+  await tick();
+  expect(bridge.commands.filter(command => command.type === "focus")).toEqual([
+    { type: "focus", id: "search" }, { type: "focus", id: "search", preventScroll: true }, { type: "focus", id: "search" },
+  ]);
+  app.close();
+});
+
+test("onFocusEnter and onFocusLeave of a View, div or fieldset get the nodes either side of the move", async () => {
+  const bridge = new FocusBridge();
+  const calls: unknown[] = [];
+  const handlers = (name: string) => ({
+    onFocusEnter: (event: unknown) => calls.push([name, "enter", event]),
+    onFocusLeave: (event: unknown) => calls.push([name, "leave", event]),
+  });
+  const app = createApp(() => (
+    <Window>
+      <View id="form" {...handlers("view")}><Input id="name" /></View>
+      <div id="box" {...handlers("div")}><input id="note" /></div>
+      <fieldset id="set" {...handlers("fieldset")}><input id="email" /></fieldset>
+    </Window>
+  ), { bridge });
+  await app.ready;
+  bridge.emit({ type: "focusEnter", id: "form", target: "name", relatedTarget: null });
+  bridge.emit({ type: "focusLeave", id: "form", target: "name", relatedTarget: "note" });
+  bridge.emit({ type: "focusEnter", id: "box", target: "note", relatedTarget: "name" });
+  bridge.emit({ type: "focusLeave", id: "set", target: "email", relatedTarget: null });
+  expect(calls).toEqual([
+    ["view", "enter", { target: "name", relatedTarget: null }],
+    ["view", "leave", { target: "name", relatedTarget: "note" }],
+    ["div", "enter", { target: "note", relatedTarget: "name" }],
+    ["fieldset", "leave", { target: "email", relatedTarget: null }],
+  ]);
+  app.close();
+});
+
+test("only a node with onFocusEnter or onFocusLeave asks native for focus enter and leave", () => {
+  const tree = compileTree(<Window>
+    <View id="enter" onFocusEnter={() => {}} />
+    <View id="leave" onFocusLeave={() => {}} />
+    <View id="plain" />
+  </Window>);
+  expect(tree.nodes.get("enter")!.reportFocusWithin).toBe(true);
+  expect(tree.nodes.get("leave")!.reportFocusWithin).toBe(true);
+  expect(tree.nodes.get("plain")!.reportFocusWithin).toBeUndefined();
+});
+
 test("Input and TextArea get onFocus, onBlur, onKeyDown and their own onEscape", async () => {
   const bridge = new FocusBridge();
   const calls: string[] = [];

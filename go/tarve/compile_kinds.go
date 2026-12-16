@@ -5,7 +5,7 @@ var interactiveKinds = set("button", "input", "textarea", "pressable", "slider",
 var focusTargetKinds = set("view", "row", "column", "surface")
 var handlerProps = set("onClick", "onMarkdownLink", "onToggleFile", "onShowMore", "onLineClick", "onHighlight", "onContextMenu", "onOutsideClick", "onChange", "onSubmit",
 	"onPaste", "onValueChange", "onScroll", "onScrollPosition", "onVirtualListLayout", "onVirtualListScrollToItem", "onVirtualListFocus", "onEscape", "onKeyDown", "onBlur", "onFocus",
-	"onCloseRequest", "onTransitionEnd", "onDragStart", "onDragMove", "onDragEnd", "onDragEnter", "onDragLeave", "onDrop", "onFileDragEnter", "onFileDragLeave", "onFileDrop",
+	"onFocusEnter", "onFocusLeave", "onCloseRequest", "onTransitionEnd", "onDragStart", "onDragMove", "onDragEnd", "onDragEnter", "onDragLeave", "onDrop", "onFileDragEnter", "onFileDragLeave", "onFileDrop",
 	"onSize", "onPointerMove", "onPointerLeave", "onHover", "onError", "onPointerDown", "onPointerUp", "onPointerCancel", "onDoubleClick", "onWheel")
 var inheritedFont = []string{"fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace"}
 var inheritedFontSet = set(inheritedFont...)

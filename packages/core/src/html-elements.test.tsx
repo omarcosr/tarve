@@ -246,6 +246,28 @@ test("details toggles its content and fieldset groups with a legend label", () =
   expect([...tree.nodes.values()].some(node => node.control?.role === "group" && node.control.label === "Account")).toBe(true);
 });
 
+test("inert on a list item, legend, row group, row, cell, caption or summary reaches the node built for it", () => {
+  const tree = compileTree(<Window>
+    <ul><li id="item" inert>a</li><li id="free">b</li></ul>
+    <fieldset><legend id="legend" inert>Account</legend><input id="field" /></fieldset>
+    <table>
+      <caption inert>Totals</caption>
+      <tbody inert><tr><td id="grouped">1</td></tr></tbody>
+      <tr inert><th id="row-cell">2</th></tr>
+      <tr><td id="cell" inert>3</td><td id="open">4</td></tr>
+    </table>
+    <details id="d" open><summary inert>More</summary>body</details>
+  </Window>);
+  const inert = (id: string) => tree.nodes.get(id)!.inert;
+  for (const id of ["legend", "grouped", "row-cell", "cell", "d-summary"]) expect([id, inert(id)]).toEqual([id, true]);
+  for (const id of ["free", "field", "open"]) expect([id, inert(id)]).toEqual([id, undefined]);
+  const itemOf = (id: string) => [...tree.nodes.values()].find(node => node.children.some(child => child.id === id))!;
+  const holds = (node: NativeNode, text: string): boolean => node.text === text || node.children.some(child => holds(child, text));
+  expect([itemOf("item").inert, holds(itemOf("item"), "•")]).toEqual([true, true]);
+  expect(itemOf("free").inert).toBeUndefined();
+  expect([...tree.nodes.values()].find(node => node.text === "Totals")!.inert).toBe(true);
+});
+
 test("a legend, caption or summary holding a signal names its control and renames it without a render", async () => {
   const bridge = new FakeBridge();
   const step = signal(1);

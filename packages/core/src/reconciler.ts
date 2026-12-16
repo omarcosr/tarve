@@ -92,10 +92,17 @@ function focusOutlineOverrides(style: NonNullable<NativeNode["style"]["focus"]> 
 /** Props copied to the native node unchanged when they are set. */
 const COPIED_PROPS = [
   "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "followTail", "maxLength", "virtualList", "disabled", "modal",
-  "portal", "dismissOnOutside", "focusable", "dragRegion", "draggable", "dropTarget", "fileDropTarget", "windowAction",
+  "portal", "dismissOnOutside", "focusable", "dragRegion", "draggable", "dropTarget", "fileDropTarget", "windowAction", "inert", "disableAutoDimming",
 ] as const;
+/** Handlers and the node flag each turns on: native sends those events only to nodes with it. */
+const HANDLER_FLAGS = [["onFocusEnter", "reportFocusWithin"], ["onFocusLeave", "reportFocusWithin"]] as const;
 
-const COPIED_PROP_SET: ReadonlySet<string> = new Set(COPIED_PROPS);
+/**
+ * The node key each prop above writes. Written by key, not `node.name = …`: JavaScriptCore gives
+ * every node a compile creates a slot per property name written to it by name, set or not, so a
+ * prop few nodes carry would make them all bigger.
+ */
+const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS]);
 /** The memo entry lists of `ids` registered in `map`, or one shared empty list. */
 function claimedEntries<T>(map: Map<string, T>, ids: readonly string[]): [string, T][] {
   if (map.size === 0) return EMPTY_ENTRIES as [string, T][];
@@ -769,6 +776,10 @@ export function compileTree(
       intrinsicContext.form = currentForm;
       const expanded = expandIntrinsic(child, path, intrinsicContext);
       if (expanded) {
+        // `inert` is global: the element an intrinsic expands to takes it.
+        if (child.props.inert === true && expanded.element.props.inert === undefined) {
+          expanded.element = { ...expanded.element, props: { ...expanded.element.props, inert: true } };
+        }
         if (!expanded.form) return visit(expanded.element, path, group);
         const previous = currentForm;
         currentForm = expanded.form;
@@ -1047,8 +1058,14 @@ export function compileTree(
       node.image = imageSource.image;
       node.fit = p.fit ?? "cover";
     }
-    // Props has a few keys; COPIED_PROPS has fifteen.
-    for (const key in p) if (COPIED_PROP_SET.has(key) && p[key] !== undefined) optional[key] = p[key];
+    // Props has a few keys; NODE_KEYS has twenty-odd.
+    for (const key in p) {
+      const target = NODE_KEYS.get(key);
+      if (target === undefined) continue;
+      const value = p[key];
+      if (target === key) { if (value !== undefined) optional[key] = value; }
+      else if (value) optional[target] = true;
+    }
     if (p.submitOnEnter !== undefined) node.submitOnEnter = p.submitOnEnter === true;
     if (p.readOnly !== undefined) node.readOnly = p.readOnly === true;
     if (rovingGroup) node.rovingGroup = rovingGroup;

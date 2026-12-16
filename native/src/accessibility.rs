@@ -49,6 +49,8 @@ struct Inherited {
     ignored: bool,
     /// It or an ancestor is disabled.
     disabled: bool,
+    /// It or an ancestor is inert: hidden, with no action.
+    inert: bool,
     /// It or an ancestor has `display: none`.
     display_none: bool,
     /// It or an ancestor is the row a virtual list keeps parked.
@@ -261,6 +263,7 @@ impl AccessibilityTree {
                 .parent
                 .and_then(|parent| inherited.get(&parent).copied());
             let disabled = node.disabled || parent.is_some_and(|parent| parent.disabled);
+            let inert = node.inert || parent.is_some_and(|parent| parent.inert);
             // A `<scene>`'s entities are 3D content, not boxes assistive technology can visit.
             let display_none = node.string("display", "flex") == "none"
                 || node.kind.is_scene_entity()
@@ -299,6 +302,7 @@ impl AccessibilityTree {
                         && !node.takes_focus()
                         && !referenced.contains(node.id.as_str()),
                     disabled,
+                    inert,
                     display_none,
                     parked,
                     parks: node
@@ -309,6 +313,7 @@ impl AccessibilityTree {
                     in_modal,
                     hidden: parked
                         || display_none
+                        || inert
                         || (modal.is_some()
                             && Some(key) != root
                             && !in_modal
@@ -834,7 +839,7 @@ impl AccessibilityTree {
                 }
             }
 
-            if !inherited_here.disabled {
+            if !inherited_here.disabled && !inherited_here.inert {
                 if tarve_node.takes_focus() {
                     node.add_action(Action::Focus);
                 }
@@ -1210,6 +1215,44 @@ mod tests {
         assert!(!locked.supports_action(Action::SetTextSelection));
         let normal = &by_id[&builder.ids["normal"]];
         assert!(normal.supports_action(Action::SetTextSelection));
+    }
+
+    #[test]
+    fn disabled_and_inert_containers_reach_the_controls_they_hold() {
+        let document = |off: bool| {
+            node(json!({"id":"root","kind":"window","children":[
+                {"id":"form","kind":"column","disabled":off,"children":[
+                    {"id":"save","kind":"button","text":"Save","children":[]}]},
+                {"id":"aside","kind":"view","inert":off,"children":[
+                    {"id":"more","kind":"button","text":"More","children":[]}]}
+            ]}))
+        };
+        let mut tree = Tree::new(document(true));
+        tree.compute(400.0, 300.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Window", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        let save = &by_id[&builder.ids["save"]];
+        assert!(save.is_disabled());
+        assert!(!save.is_hidden());
+        assert!(!save.supports_action(Action::Click));
+        assert!(!save.supports_action(Action::Focus));
+        let more = &by_id[&builder.ids["more"]];
+        assert!(more.is_hidden());
+        assert!(!more.supports_action(Action::Click));
+        assert!(!more.supports_action(Action::Focus));
+
+        tree.update(document(false));
+        tree.compute(400.0, 300.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Window", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        for id in ["save", "more"] {
+            let button = &by_id[&builder.ids[id]];
+            assert!(!button.is_disabled() && !button.is_hidden(), "{id}");
+            assert!(button.supports_action(Action::Click), "{id}");
+            assert!(button.supports_action(Action::Focus), "{id}");
+        }
     }
 
     #[test]

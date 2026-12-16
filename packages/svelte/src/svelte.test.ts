@@ -24,6 +24,7 @@ const { default: Rich } = await import("./fixtures/Rich.svelte");
 const { default: VideoFixture } = await import("./fixtures/Video.svelte");
 const { default: FlexItems } = await import("./fixtures/FlexItems.svelte");
 const { default: HtmlClass } = await import("./fixtures/HtmlClass.svelte");
+const { default: Inert } = await import("./fixtures/Inert.svelte");
 
 class FakeBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -247,6 +248,18 @@ describe("@tarve/svelte", () => {
     bridge.emit({ type: "click", id: radio.id } as NativeEvent);
     await settle();
     expect(latest("size")).toBe("s");
+  });
+
+  test("inert is a boolean, written as an attribute or bound to a value", async () => {
+    const { bridge, mounted } = start<{ setLocked(value: boolean): void }>(Inert);
+    await mounted.app.ready;
+    const node = (suffix: string) => find(bridge.document!.root, item => item.id.endsWith(suffix))!;
+    expect(node("static").inert).toBe(true);
+    expect(node("bound").inert).toBe(true);
+    mounted.component.setLocked(false);
+    await settle();
+    const patched = bridge.commands.flatMap(command => command.type === "patch" ? command.nodes : []);
+    expect(patched.filter(item => item.id.endsWith("bound")).map(item => item.inert)).toEqual([undefined]);
   });
 
   test("window keys, focus, element and window sizes, double clicks", async () => {

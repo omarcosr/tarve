@@ -152,7 +152,7 @@ pub(super) fn paint_slider<P: PaintTarget>(
     let fill_vector = animated.get("foreground").cloned().unwrap_or_else(|| {
         paint_vector(
             visual_value(node, "foreground", state),
-            if node.disabled { "#a1a1aa" } else { "#18181b" },
+            if state.disabled { "#a1a1aa" } else { "#18181b" },
         )
     });
     let track_value = visual_value(node, "trackBackground", state);

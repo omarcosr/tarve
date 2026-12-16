@@ -153,6 +153,34 @@ export interface BaseProps {
    * caret away. Without it such a press clears focus, as in the DOM; title bars keep it anyway.
    */
   keepFocus?: boolean;
+  /**
+   * HTML `inert`: it and everything inside it take no press, hover, keyboard focus or activation
+   * (Tab skips them), and are hidden from screen readers, search and copy. They look the same.
+   */
+  inert?: boolean;
+}
+/**
+ * Keyboard focus came into or left a container's subtree (DOM `focusin`/`focusout` that
+ * did not stay inside it): `target` took (enter) or lost (leave) focus, `relatedTarget` is the node on
+ * the other side of the move, `null` when there is none.
+ */
+export interface FocusWithinEvent { target: string; relatedTarget: string | null }
+/**
+ * Interactivity of a container: `disabled` and focus coming into and leaving its subtree.
+ */
+export interface ContainerInteractivityProps {
+  /**
+   * Disables everything inside it (HTML `<fieldset disabled>`): no presses, hover or keyboard
+   * activation, Tab skips it, screen readers read it disabled, and controls inside take their
+   * `disabled` look (dimmed). Setting it back to `false` restores all of it.
+   */
+  disabled?: boolean;
+  /** With `disabled`: what it holds keeps its own look (style it yourself), input stays off. */
+  disableAutoDimming?: boolean;
+  /** Keyboard focus came into the subtree from outside it (or from nowhere); moves inside it do not fire. */
+  onFocusEnter?: (event: FocusWithinEvent) => void;
+  /** Keyboard focus left the subtree (to `relatedTarget`, or nowhere); moves inside it do not fire. */
+  onFocusLeave?: (event: FocusWithinEvent) => void;
 }
 /** Focus and key callbacks of a node that can hold keyboard focus. */
 export interface FocusProps {
@@ -196,7 +224,7 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   disabled?: IntrinsicStateStyle;
 };
 export type DivStyle = IntrinsicStyle;
-export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps {
+export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps, ContainerInteractivityProps {
   style?: IntrinsicStyle;
   children?: BindableChild;
   gap?: number;
@@ -441,6 +469,8 @@ export interface IntrinsicFormProps extends IntrinsicFlowProps {
   ariaLabel?: string;
 }
 export interface IntrinsicListProps extends IntrinsicFlowProps { start?: number }
+/** `disabled` disables every control in it but those in its first `<legend>` (HTML). */
+export interface IntrinsicFieldsetProps extends IntrinsicFlowProps, ContainerInteractivityProps {}
 export interface IntrinsicDetailsProps extends IntrinsicFlowProps { open?: boolean; onToggle?: (open: boolean) => void }
 export interface IntrinsicCellProps extends IntrinsicFlowProps { colSpan?: number; rowSpan?: number }
 export interface IntrinsicCanvasProps extends IntrinsicBlockProps {
@@ -477,7 +507,7 @@ export namespace JSX {
     texture: import("./scene").TextureProps;
     compute: import("./scene").ComputeProps;
     abbr: TextElementProps & { title?: string };
-    fieldset: IntrinsicFlowProps;
+    fieldset: IntrinsicFieldsetProps;
     legend: IntrinsicFlowProps;
     ul: IntrinsicListProps;
     ol: IntrinsicListProps;

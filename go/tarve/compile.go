@@ -415,6 +415,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		rovingTrue, notFocusable, focusableTrue    bool
 		keys                                       bool
 		drop, fileDrop, size, pointer, closeHandle bool
+		focusWithin                                bool
 		hasDropTarget, hasFileDropTarget           bool
 		pointerHandlers                            int
 		uaMargin                                   float64
@@ -445,7 +446,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 			setField(k, v)
 		case "language", "path", "showLineNumbers", "wordDiff", "maxLines", "highlight", "oldText", "newText", "svg",
 			"collapsedPaths", "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "virtualList", "disabled", "modal",
-			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "maxLength":
+			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "maxLength", "inert", "disableAutoDimming":
 			setField(k, v)
 		case "dropTarget":
 			hasDropTarget = true
@@ -478,6 +479,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					pointerHandlers |= 2
 				case "onWheel":
 					pointerHandlers |= 4
+				case "onFocusEnter", "onFocusLeave":
+					focusWithin = true
 				case "onCloseRequest":
 					closeHandle = true
 				case "onKeyDown":
@@ -617,6 +620,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	// As the TypeScript reconciler: keys reach onKeyDown from an input, a textarea or a focus target.
 	if keys && (kind == "input" || kind == "textarea" || focusableTrue && focusTargetKinds[kind]) {
 		node.set("reportKeys", true)
+	}
+	if focusWithin {
+		node.set("reportFocusWithin", true)
 	}
 	if isRichLeaf {
 		syntax := map[string]any{}

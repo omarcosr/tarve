@@ -26,6 +26,7 @@ mod gestures;
 mod images;
 mod inline_boxes;
 mod input_and_scroll;
+mod interactivity;
 mod layout_bench;
 mod long_press;
 mod placement;

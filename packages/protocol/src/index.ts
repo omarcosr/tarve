@@ -411,6 +411,12 @@ export interface NativeNode {
   focusTarget?: boolean;
   /** Emit `key` events for every key handled while it has focus. */
   reportKeys?: boolean;
+  /** It and its subtree take no pointer, focus or activation and are hidden from assistive technology, search and copy, looking the same (HTML `inert`). */
+  inert?: boolean;
+  /** On a disabled node: what it holds keeps its own look instead of taking its `disabled` style. */
+  disableAutoDimming?: boolean;
+  /** Emit `focusEnter`/`focusLeave` when keyboard focus comes into or leaves its subtree. */
+  reportFocusWithin?: boolean;
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   /** Optional initial numeric values used only when the native node is first mounted. */
   motionFrom?: MotionValues;
@@ -607,7 +613,8 @@ export type NativeCommand =
   | { type: "frameRate"; maxFps: number | null }
   /** `requestAnimationFrame` callbacks wait (`enabled`): every frame emits `frame`, and frames keep coming at the display's rate. */
   | { type: "frameCallbacks"; enabled: boolean }
-  | { type: "focus"; id: string }
+  /** `preventScroll`: no scroll area moves to show it (DOM `focus({ preventScroll })`). */
+  | { type: "focus"; id: string; preventScroll?: boolean }
   /** Clears keyboard focus; with `id`, only when that node has it. */
   | { type: "blur"; id?: string }
   | { type: "capturePointer"; id: string | null }
@@ -827,6 +834,11 @@ type NativeEventBody =
   | { type: "keyboard"; phase: "down" | "up"; id: string | null; key: string; code: string; repeat: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
   | { type: "blur"; id: string }
   | { type: "focus"; id: string }
+  /**
+   * Keyboard focus came into (`focusEnter`) or left (`focusLeave`) the subtree of `id` (a node with
+   * `reportFocusWithin`), not moving inside it: `target` took or lost focus, `relatedTarget` lost or took it.
+   */
+  | { type: "focusEnter" | "focusLeave"; id: string; target: string; relatedTarget: string | null }
   /** An `image` node's source failed to load or decode. */
   | { type: "imageError"; id: string; src: string; message: string }
   /** `fallback`: the US key's name, matched when `shortcut` (the layout's own) has no hotkey. `modal`: a modal is open. */

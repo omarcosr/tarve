@@ -44,7 +44,7 @@ export type { AppMenuBarProps } from "./menu-bar";
 export type { InstanceLaunch, SingleInstance, SingleInstanceOptions, UrlSchemeOptions } from "./instance";
 export { checkForUpdate, downloadUpdate, installUpdate, canInstallUpdate, cleanupUpdate, compareVersions, verifyUpdateManifest, validateUpdateManifest, isValidVersion, assertUpdateUrl, updatePlatform } from "./updates";
 export type { Update, UpdateArtifact, UpdatePack, UpdateManifest, SignedUpdateManifest, CheckForUpdateOptions, DownloadUpdateOptions, InstallUpdateOptions } from "./updates";
-export type { AppErrorEvent, AppErrorSource, AppHandle, AppJsStats, AppOptions, AppPerformance, AppStats, SyncRequestStats, WindowFocusChange, MenuBarItem, MenuBarOptions, NotifyOptions, NotifyResult, NotificationPlace, OpenEvent, OpenFilesListener, OpenUrlListener, OpenWindowOptions, SystemMediaSession, TrayAvailability, TrayHandle, TrayMenuItem, TrayOptions } from "./app";
+export type { AppErrorEvent, AppErrorSource, AppHandle, AppJsStats, AppOptions, AppPerformance, AppStats, SyncRequestStats, WindowFocusChange, FocusOptions, MenuBarItem, MenuBarOptions, NotifyOptions, NotifyResult, NotificationPlace, OpenEvent, OpenFilesListener, OpenUrlListener, OpenWindowOptions, SystemMediaSession, TrayAvailability, TrayHandle, TrayMenuItem, TrayOptions } from "./app";
 export type { WebSignInOptions } from "./app/requests";
 export { share, getCurrentPosition, watchPosition, authenticate, recognizeSpeech, keepAlive, moveToBackground, secureStore, clipboard } from "./device";
 export type { AppClipboard } from "./app/types";
@@ -72,7 +72,7 @@ export { theme, Theme, lightTheme, darkTheme, createTheme, buttonVariants } from
 export type { ThemeColors, ThemeFocusOutline, ThemeDefinition, ThemeOverrides, ButtonVariant } from "./theme";
 export { Style } from "./style";
 export type { StateStyle, OutlineStyle, BorderStyle, TextShadow, BoxShadow, Transform, Gradient, GradientStop, GradientSide, GradientLength, GradientCentre, RadialExtent, LinearGradient, RadialGradient, ConicGradient, ConicGradientStop, UserSelect, TextDecoration, GlassMaterial, Renderer, TextRendering, WindowPosition, WindowPositionPreset, WindowLevel, WindowBackdrop, WindowBackdropOptions, WindowChrome, WindowActivation, AppBarEdge, ScreenInfo, DesktopWidget, FileDialogFilter, FileDialogOptions, ScrollOrientation, ScrollPosition, ScrollSource, ScrollInfo, MotionProperty, NumericMotionProperty, MotionEasing, MotionTransition, MotionTransitions, MotionValues, MemoryReading, NativeStats, PhaseSummary } from "./protocol";
-export type { VNode, Child, PastePayload, DragPosition, DragMoveEvent, DragEndEvent, DropEvent, SizeEvent, DraggableProps, DropTargetProps, FileDropEvent, FileDropTargetProps, ElementPointerEvent, ElementWheelEvent } from "./jsx-runtime";
+export type { VNode, Child, PastePayload, DragPosition, DragMoveEvent, DragEndEvent, DropEvent, SizeEvent, DraggableProps, DropTargetProps, FileDropEvent, FileDropTargetProps, ElementPointerEvent, ElementWheelEvent, FocusWithinEvent, ContainerInteractivityProps } from "./jsx-runtime";
 export { BunFfiBridge, openExternal } from "./bridge";
 export type { NativeBridge, BunFfiBridgeOptions } from "./bridge";
 export { CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, OffscreenCanvas, ImageBitmap, createImageBitmap, parseCanvasFont } from "./canvas";
