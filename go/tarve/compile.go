@@ -412,7 +412,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		children                                   Child
 		handlers                                   Handlers
 		fields                                     map[string]any
-		rovingTrue, notFocusable                   bool
+		rovingTrue, notFocusable, focusableTrue    bool
+		keys                                       bool
 		drop, fileDrop, size, pointer, closeHandle bool
 		hasDropTarget, hasFileDropTarget           bool
 		pointerHandlers                            int
@@ -440,7 +441,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		case "rovingGroup":
 			rovingTrue = v == true
 		case "focusable":
-			notFocusable = v == false
+			notFocusable, focusableTrue = v == false, v == true
 			setField(k, v)
 		case "language", "path", "showLineNumbers", "wordDiff", "maxLines", "highlight", "oldText", "newText", "svg",
 			"collapsedPaths", "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "virtualList", "disabled", "modal",
@@ -479,6 +480,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					pointerHandlers |= 4
 				case "onCloseRequest":
 					closeHandle = true
+				case "onKeyDown":
+					keys = true
 				}
 			}
 		}
@@ -610,6 +613,10 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	if pointerHandlers != 0 {
 		node.set("pointerHandlers", pointerHandlers)
+	}
+	// As the TypeScript reconciler: keys reach onKeyDown from an input, a textarea or a focus target.
+	if keys && (kind == "input" || kind == "textarea" || focusableTrue && focusTargetKinds[kind]) {
+		node.set("reportKeys", true)
 	}
 	if isRichLeaf {
 		syntax := map[string]any{}
