@@ -1192,6 +1192,38 @@ impl ItemList {
         replay(&self.items, target);
     }
 
+    /// Makes the paint calls from the list's first glass box to its last one on `target`, the
+    /// layers open at the first pushed before.
+    pub(crate) fn replay_between_glass<P: PaintTarget>(&self, target: &mut P) {
+        let glass = |item: &DisplayItem<'_>| matches!(item, DisplayItem::GlassBox { .. });
+        let (Some(first), Some(last)) = (
+            self.items.iter().position(glass),
+            self.items.iter().rposition(glass),
+        ) else {
+            return;
+        };
+        let mut open = Vec::new();
+        let mut index = 0;
+        while index < first {
+            let item = &self.items[index];
+            if let DisplayItem::PushClip { close, .. }
+            | DisplayItem::PushOpacity { close, .. }
+            | DisplayItem::PushGradientMask { close, .. }
+            | DisplayItem::CacheBegin { close, .. } = item
+            {
+                if index + close < first {
+                    index += close + 1;
+                    continue;
+                }
+                if item.opens_layer() {
+                    open.push(item);
+                }
+            }
+            index += 1;
+        }
+        replay(open.into_iter().chain(&self.items[first..last]), target);
+    }
+
     /// The items as stable text, one per line (see [`snapshot`]).
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> String {

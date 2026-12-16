@@ -92,9 +92,9 @@ fn a_picture_under_glass_draws_the_backdrop_again_only_when_it_changes() {
         }),
     };
     let backdrop = |frame: &crate::video::VideoFrame| {
-        let mut scene = scene::GlassScene::new(Some(plan.clone()));
+        let mut scene = scene::GlassScene::new(Some(plan.clone()), &[]);
         scene.draw_video("c", frame, Affine::IDENTITY);
-        scene.finish().1.unwrap().base_hash
+        scene.finish().1.unwrap().stages[0].hash
     };
     let still = picture(1);
     assert_eq!(backdrop(&still), backdrop(&still), "the same picture");

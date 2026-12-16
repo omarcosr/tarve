@@ -3901,16 +3901,12 @@ impl D3d11Graphics {
             ];
             for (first, b, own_uv) in passes {
                 let base = self.indices[first as usize] as usize;
-                let corners = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]];
-                for (vertex, [x, y]) in self.vertices[base..base + 4].iter_mut().zip(corners) {
-                    vertex.pos = [
-                        x * 2.0 / width.max(1) as f32 - 1.0,
-                        1.0 - y * 2.0 / height.max(1) as f32,
-                    ];
-                    if own_uv {
-                        vertex.uv = [x - origin[0], y - origin[1]];
-                    }
-                }
+                Self::place_quad(
+                    &mut self.vertices[base..base + 4],
+                    b,
+                    (width, height),
+                    own_uv.then_some([origin[0], origin[1]]),
+                );
             }
             for (later, _, _) in absorbed.iter().rev() {
                 Self::remove_command(
@@ -3922,6 +3918,28 @@ impl D3d11Graphics {
                 );
             }
             index += 1;
+        }
+    }
+
+    /// Moves a quad (four vertices from its top left, clockwise) onto device rect `b` in a
+    /// frame of `width` × `height`: where it is drawn and where its clip and mask are read
+    /// (`dev`), and with `origin` its uv, relative to that point.
+    fn place_quad(
+        vertices: &mut [Vertex],
+        b: [f32; 4],
+        (width, height): (u32, u32),
+        origin: Option<[f32; 2]>,
+    ) {
+        let corners = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]];
+        for (vertex, [x, y]) in vertices.iter_mut().zip(corners) {
+            vertex.pos = [
+                x * 2.0 / width.max(1) as f32 - 1.0,
+                1.0 - y * 2.0 / height.max(1) as f32,
+            ];
+            vertex.dev = [x, y];
+            if let Some(origin) = origin {
+                vertex.uv = [x - origin[0], y - origin[1]];
+            }
         }
     }
 
@@ -8259,6 +8277,38 @@ mod tests {
         };
         assert_eq!(merged(0), [4]);
         assert_eq!(merged(1), [3]);
+    }
+
+    /// Fused glass widens its first box's quad to the union of its shapes. The shader reads
+    /// the clip and the mask at each vertex's `dev`: left at the first box's corners, both
+    /// would be squeezed toward that box over the whole surface.
+    #[test]
+    fn a_widened_glass_quad_reads_its_clip_and_mask_where_it_is_drawn() {
+        use super::{D3d11Graphics, Vertex};
+        let (width, height) = (400_u32, 200_u32);
+        let at = |[x, y]: [f32; 2]| Vertex {
+            pos: [x * 2.0 / width as f32 - 1.0, 1.0 - y * 2.0 / height as f32],
+            dev: [x, y],
+            ..Vertex::default()
+        };
+        let mut quad = [[39.0, 59.0], [141.0, 59.0], [141.0, 141.0], [39.0, 141.0]].map(at);
+        D3d11Graphics::place_quad(
+            &mut quad,
+            [18.0, 38.0, 382.0, 162.0],
+            (width, height),
+            Some([90.0, 100.0]),
+        );
+        for vertex in quad {
+            let drawn = [
+                (vertex.pos[0] + 1.0) / 2.0 * width as f32,
+                (1.0 - vertex.pos[1]) / 2.0 * height as f32,
+            ];
+            assert!(
+                (vertex.dev[0] - drawn[0]).abs() < 1e-3 && (vertex.dev[1] - drawn[1]).abs() < 1e-3,
+                "drawn at {drawn:?}, clipped and masked at {:?}",
+                vertex.dev
+            );
+        }
     }
 }
 

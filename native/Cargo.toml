@@ -57,6 +57,8 @@ png = "0.18.1"
 # Scaled JPEG decoding (1/2, 1/4, 1/8 in the DCT) for images drawn smaller than they are.
 jpeg-decoder = { version = "0.3", default-features = false }
 base64 = "0.22"
+# A frame's few glass captures and calls without a heap allocation (already in the tree via vello/wgpu).
+smallvec = "1.16"
 resvg = { version = "=0.48.1", default-features = false }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"

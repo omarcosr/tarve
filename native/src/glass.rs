@@ -1,12 +1,13 @@
 //! Liquid glass on the renderers that draw the whole frame at once (Vello on the GPU, the CPU
-//! renderer): what was painted before the first glass box is drawn again at a lower resolution
-//! (the backdrop), each glass surface is shaded from it into an atlas (blurred, bent at the
+//! renderer): what was painted before the glass is drawn again at a lower resolution (the
+//! backdrop), each glass surface is shaded from it into an atlas (blurred, bent at the
 //! rounded edge, saturated, tinted, lit), and the frame draws the atlas where the glass is.
 //! The D3D11 renderer reads its own render target instead (d3d11.rs); the shading here follows
 //! its shader (shaders/ui.hlsl, `glassShade`) so every renderer shows the same glass.
 //!
-//! The backdrop of every glass box is the frame up to the first one: content painted between
-//! two glass boxes does not show through the later one.
+//! A surface shows the frame as painted before its first box, earlier glass included. The
+//! frame is captured again only before a surface that something painted since the last
+//! capture reaches (`captures`); the surfaces in between share the capture before them.
 use crate::paint::GlassParams;
 use vello::kurbo::{Affine, Rect};
 use vello::peniko::Color;
@@ -16,11 +17,11 @@ pub(crate) mod cpu;
 mod retained;
 mod scene;
 pub(crate) use retained::SceneCache;
-pub(crate) use scene::GlassFrame;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scene::paint_scene;
 #[cfg(test)]
 pub(crate) use scene::paint_scene_unretained;
+pub(crate) use scene::{GlassFrame, GlassStage};
 
 /// Shapes one merged surface fuses (as the D3D11 renderer).
 pub(crate) const MAX_SHAPES: usize = 8;
@@ -101,6 +102,12 @@ impl GlassCall {
         Rect::new(cx - hx, cy - hy, cx + hx, cy + hy).inflate(grow, grow)
     }
 
+    /// Device pixels the call paints: its box and the bridge to merged neighbours.
+    fn bounds(&self) -> Rect {
+        let margin = f64::from(self.backdrop_margin());
+        self.reach().inflate(-margin, -margin)
+    }
+
     fn extent(&self) -> f32 {
         1.0 + if self.merge == 0 { 0.0 } else { self.blend }
     }
@@ -176,10 +183,109 @@ pub(crate) fn cpu_scale(device_scale: f64) -> f64 {
     gpu_scale(device_scale) * 0.5
 }
 
+/// Per call, the surface it is drawn to, surfaces numbered by their first call: calls with one
+/// merge key share one, up to `MAX_SHAPES` calls each.
+fn surface_of(calls: &[GlassCall]) -> Few<usize> {
+    let mut surfaces: Few<(u64, usize)> = Few::new();
+    calls
+        .iter()
+        .map(|call| {
+            if call.merge != 0
+                && let Some(index) = surfaces
+                    .iter()
+                    .position(|&(key, shapes)| key == call.merge && shapes < MAX_SHAPES)
+            {
+                surfaces[index].1 += 1;
+                return index;
+            }
+            surfaces.push((call.merge, 1));
+            surfaces.len() - 1
+        })
+        .collect()
+}
+
+/// Per call, in paint order: whether the frame is captured again before it, as the backdrop of
+/// the surface it starts and of the next ones up to the next capture. The first surface is
+/// captured; a later one when what was painted since the last capture reaches what its blur
+/// and lens read: a surface drawn since then, or paint after call `from` and before call `to`
+/// inside device rect `area` (`painted(from, to, area)`).
+pub(crate) fn captures(
+    calls: &[GlassCall],
+    painted: impl Fn(usize, usize, Rect) -> bool,
+) -> Few<bool> {
+    // Each surface's first call, and its calls' reach and bounds.
+    let mut surfaces: Few<(usize, Rect, Rect)> = Few::new();
+    for (index, (call, surface)) in calls.iter().zip(surface_of(calls)).enumerate() {
+        match surfaces.get_mut(surface) {
+            Some((_, reach, bounds)) => {
+                *reach = reach.union(call.reach());
+                *bounds = bounds.union(call.bounds());
+            }
+            None => surfaces.push((index, call.reach(), call.bounds())),
+        }
+    }
+    let mut captures: Few<bool> = smallvec::smallvec![false; calls.len()];
+    let mut last = 0;
+    for (index, &(first, reach, _)) in surfaces.iter().enumerate() {
+        let reaches = |area: Rect| area.intersect(reach).area() > 0.0;
+        if index == 0
+            || surfaces[last..index]
+                .iter()
+                .any(|&(_, _, bounds)| reaches(bounds))
+            || painted(surfaces[last].0, first, reach)
+        {
+            captures[first] = true;
+            last = index;
+        }
+    }
+    captures
+}
+
+/// What a frame paints between its glass calls, for `captures`: per gap between two calls, the
+/// device pixels of each paint and their union.
+#[derive(Default)]
+pub(crate) struct Painted {
+    rects: Few<Rect>,
+    /// Per gap (after call `j`, before call `j + 1`): its first rect and their union.
+    gaps: Few<(usize, Rect)>,
+}
+
+/// A frame's glass calls, surfaces and paints between them, held inline for the usual few.
+pub(crate) type Few<T> = smallvec::SmallVec<[T; 8]>;
+
+impl Painted {
+    /// A paint over device pixels `bounds` after `calls` glass calls (at least one).
+    pub(crate) fn add(&mut self, calls: usize, bounds: Rect) {
+        while self.gaps.len() < calls {
+            self.gaps.push((self.rects.len(), Rect::ZERO));
+        }
+        let (start, union) = &mut self.gaps[calls - 1];
+        *union = if *start == self.rects.len() {
+            bounds
+        } else {
+            union.union(bounds)
+        };
+        self.rects.push(bounds);
+    }
+
+    /// Whether what was painted after glass call `from` and before call `to` reaches `area`.
+    pub(crate) fn reaches(&self, from: usize, to: usize, area: Rect) -> bool {
+        let meets = |rect: &Rect| rect.intersect(area).area() > 0.0;
+        (from..to.min(self.gaps.len())).any(|gap| {
+            let (start, union) = self.gaps[gap];
+            let end = self
+                .gaps
+                .get(gap + 1)
+                .map_or(self.rects.len(), |next| next.0);
+            meets(&union) && self.rects[start..end].iter().any(meets)
+        })
+    }
+}
+
 /// Groups `calls` into surfaces and lays them out in the atlas.
 pub(crate) fn plan(calls: &[GlassCall], frame: (u32, u32), k: f64) -> Option<GlassPlan> {
     let screen = Rect::new(0.0, 0.0, f64::from(frame.0), f64::from(frame.1));
-    // Each surface with its merge key and its first box's opacity.
+    // Each surface with its merge key and its first box's opacity, numbered as `surface_of`.
     let mut surfaces: Vec<(GlassSurface, u64, f32)> = Vec::new();
     let mut first_of = vec![None; calls.len()];
     for (index, call) in calls.iter().enumerate() {
@@ -197,11 +303,7 @@ pub(crate) fn plan(calls: &[GlassCall], frame: (u32, u32), k: f64) -> Option<Gla
                 },
             ]
         };
-        let reach = call.reach();
-        let bounds = reach.inflate(
-            -f64::from(call.backdrop_margin()),
-            -f64::from(call.backdrop_margin()),
-        );
+        let (reach, bounds) = (call.reach(), call.bounds());
         if call.merge != 0
             && let Some((surface, _, base)) = surfaces
                 .iter_mut()

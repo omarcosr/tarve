@@ -1,11 +1,14 @@
 // Liquid glass on the GPU renderer (renderer/glass_gpu.rs): the backdrop blurred into each
 // surface's slot of an atlas (two separable gaussian passes), then shaded as
-// glass/mod.rs `shade` (and shaders/ui.hlsl `glassShade`) does.
+// glass/mod.rs `shade` (and shaders/ui.hlsl `glassShade`) does. A frame captured more than
+// once runs the passes per backdrop, each over its own surfaces' slots.
 struct Globals {
     // Backdrop region origin (device px), backdrop pixels per device pixel, surface count.
     region: vec4<f32>,
     // Backdrop width, height; atlas width, height.
     sizes: vec4<f32>,
+    // The surfaces shaded from this backdrop: first, end.
+    stage: vec4<f32>,
 }
 struct Surface {
     // Texels of the slot: x0, y0, x1, y1.
@@ -35,6 +38,11 @@ fn find(t: vec2<f32>) -> i32 {
         }
     }
     return -1;
+}
+
+// Whether surface `i` is shaded from another backdrop: its texels are left as they are.
+fn elsewhere(i: i32) -> bool {
+    return f32(i) < globals.stage.x || f32(i) >= globals.stage.y;
 }
 
 fn blur(p: vec2<f32>, dir: vec2<f32>, sigma: f32, dims: vec2<f32>, lim: vec4<f32>) -> vec3<f32> {
@@ -74,6 +82,9 @@ fn blur_h(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(dst, id.xy, vec4<f32>(0.0));
         return;
     }
+    if (elsewhere(i)) {
+        return;
+    }
     let k = globals.region.z;
     let s = surfaces[i];
     let p = t + 0.5 - s.slot.xy + (s.reach.xy - globals.region.xy) * k;
@@ -91,6 +102,9 @@ fn blur_v(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = find(t);
     if (i < 0) {
         textureStore(dst, id.xy, vec4<f32>(0.0));
+        return;
+    }
+    if (elsewhere(i)) {
         return;
     }
     let s = surfaces[i];
@@ -135,6 +149,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = find(t);
     if (i < 0) {
         textureStore(dst, id.xy, vec4<f32>(0.0));
+        return;
+    }
+    if (elsewhere(i)) {
         return;
     }
     let s = surfaces[i];

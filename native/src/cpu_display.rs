@@ -28,8 +28,8 @@ pub(crate) use glyph_blit::{GlyphBlits, GlyphMasks};
 pub(crate) use scroll::{ScrollBlit, merge_regions, scroll_damage};
 
 use crate::paint::{
-    CpuCachedImage, GlassParams, GradientGeometry, PaintGlyph, PaintGradient, PaintTarget,
-    cached_cpu_pixmap,
+    CpuCachedImage, EVERYWHERE, GlassParams, GradientGeometry, PaintGlyph, PaintGradient,
+    PaintTarget, cached_cpu_pixmap, device, run_bounds, stroke_bounds,
 };
 
 /// Hashing for damage and span reuse (the shape itself lives in `paint::display_list`).
@@ -92,8 +92,15 @@ pub(crate) struct DisplayList {
     /// The frame's glass boxes in paint order, and the op of the first one.
     glass: Vec<GlassCall>,
     first_glass: usize,
+    /// The glass boxes the frame is captured again before (`glass::captures`), each as its
+    /// index in `glass` and its op; the first box first.
+    glass_captures: smallvec::SmallVec<[(usize, usize); 1]>,
+    /// With more than one glass box, the op of each.
+    glass_ops: crate::glass::Few<usize>,
     /// The masks that hold glass boxes, each with the indices in `glass` of those it holds.
     glass_masks: Vec<(std::ops::Range<usize>, GlassMask)>,
+    /// The glass boxes inside clips, each as its index in `glass` and the ops of its clips.
+    glass_clips: Vec<(usize, Vec<usize>)>,
     /// The outermost scroll containers' content, in paint order.
     scroll_groups: Vec<ScrollGroup>,
 }
@@ -140,20 +147,80 @@ impl DisplayList {
 /// where it is the same). Keys are hashes already: they index the table as they are.
 type SpanMap = crate::paint::KeyMap<(std::ops::Range<usize>, Vec2)>;
 
-/// Everything when bounds cannot be computed (a non-finite transform).
-const EVERYWHERE: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+/// A glass surface shaded from a capture after the frame's first (glass/cpu.rs): drawn where
+/// its first box (glass call `call`) is painted, inside the layers around it, from premultiplied
+/// pixels over whole device pixels `rect`.
+pub(crate) struct GlassImage {
+    pub call: usize,
+    pub rect: Rect,
+    pub pixmap: Arc<Pixmap>,
+}
 
-fn device(transform: Affine, local: Rect) -> Rect {
-    let rect = transform.transform_rect_bbox(local);
-    if [rect.x0, rect.y0, rect.x1, rect.y1]
-        .iter()
-        .all(|value| value.is_finite())
-    {
-        // Antialiasing reaches one pixel past the geometry.
-        rect.inflate(1.0, 1.0)
-    } else {
-        EVERYWHERE
+/// Device pixels the shape of layer `op` lets through (a layer clips to its shape).
+fn layer_shape(op: &DisplayItem<'_>) -> Rect {
+    match op {
+        DisplayItem::PushClip {
+            transform, path, ..
+        }
+        | DisplayItem::PushOpacity {
+            transform, path, ..
+        } => device(*transform, path.bez().bounding_box()),
+        DisplayItem::PushMask {
+            transform, path, ..
+        } => device(*transform, path.bounding_box()),
+        _ => EVERYWHERE,
     }
+}
+
+/// What the ops between the first and the last glass box (`glass_ops`) paint, for
+/// `glass::captures`: each op cut to the layers around it (content scrolled out of a viewport
+/// paints nothing), the gradient a mask is made of left out.
+fn painted_between(ops: &[Arc<Recorded>], glass_ops: &[usize]) -> crate::glass::Painted {
+    let (start, end) = (glass_ops[0], glass_ops[glass_ops.len() - 1]);
+    let mut shapes: crate::glass::Few<Rect> = crate::glass::Few::new();
+    let push = |shapes: &mut crate::glass::Few<Rect>, op: &DisplayItem<'_>| {
+        let shape = layer_shape(op);
+        shapes.push(shapes.last().map_or(shape, |outer| outer.intersect(shape)));
+    };
+    // The layers open at the first glass box.
+    let mut index = 0;
+    while index < start {
+        if let DisplayItem::PushClip { close, .. }
+        | DisplayItem::PushOpacity { close, .. }
+        | DisplayItem::PushMask { close, .. } = &ops[index].op
+        {
+            if index + close < start {
+                index += close + 1;
+                continue;
+            }
+            push(&mut shapes, &ops[index].op);
+        }
+        index += 1;
+    }
+    let mut painted = crate::glass::Painted::default();
+    let mut calls = 1;
+    let mut index = start + 1;
+    while index < end {
+        let op = &ops[index];
+        index += 1;
+        match &op.op {
+            DisplayItem::PushClip { .. } | DisplayItem::PushOpacity { .. } => {
+                push(&mut shapes, &op.op);
+            }
+            DisplayItem::PushMask { close, .. } => index += close,
+            DisplayItem::Pop => {
+                shapes.pop();
+            }
+            DisplayItem::Glass { .. } => calls += 1,
+            _ => painted.add(
+                calls,
+                shapes
+                    .last()
+                    .map_or(op.bounds, |shape| shape.intersect(op.bounds)),
+            ),
+        }
+    }
+    painted
 }
 
 /// A clip's device pixels when it is an axis-aligned rectangle on whole pixels: every pixel is
@@ -432,6 +499,7 @@ pub(crate) struct CpuRecorder<'a> {
     /// The glass boxes recorded before each open mask, and the masks that hold some.
     masks: Vec<usize>,
     glass_masks: Vec<(std::ops::Range<usize>, GlassMask)>,
+    glass_clips: Vec<(usize, Vec<usize>)>,
     /// Opacity of the open layers (a fading merged glass shape shrinks away).
     opacity: Vec<f32>,
     /// Scroll containers open, outermost first, and the outermost ones recorded.
@@ -466,6 +534,7 @@ impl<'a> CpuRecorder<'a> {
             glass: Vec::new(),
             masks: Vec::new(),
             glass_masks: Vec::new(),
+            glass_clips: Vec::new(),
             opacity: Vec::new(),
             scrolls: Vec::new(),
             scroll_groups: Vec::new(),
@@ -524,12 +593,41 @@ impl<'a> CpuRecorder<'a> {
             .iter()
             .position(|op| matches!(op.op, DisplayItem::Glass { .. }))
             .unwrap_or(self.ops.len());
+        let (glass_captures, glass_ops) = if self.glass.len() > 1 {
+            let glass_ops: crate::glass::Few<usize> = (first_glass..)
+                .zip(&self.ops[first_glass..])
+                .filter(|(_, op)| matches!(op.op, DisplayItem::Glass { .. }))
+                .map(|(index, _)| index)
+                .collect();
+            let painted = painted_between(&self.ops, &glass_ops);
+            let captures = crate::glass::captures(&self.glass, |from, to, area| {
+                painted.reaches(from, to, area)
+            });
+            let captures = captures
+                .into_iter()
+                .zip(&glass_ops)
+                .enumerate()
+                .filter(|(_, (captured, _))| *captured)
+                .map(|(call, (_, &op))| (call, op))
+                .collect();
+            (captures, glass_ops)
+        } else if first_glass < self.ops.len() {
+            (
+                smallvec::smallvec![(0, first_glass)],
+                crate::glass::Few::new(),
+            )
+        } else {
+            (smallvec::SmallVec::new(), crate::glass::Few::new())
+        };
         DisplayList {
             ops: self.ops,
             spans: self.spans,
             glass: self.glass,
             first_glass,
+            glass_captures,
+            glass_ops,
             glass_masks: self.glass_masks,
+            glass_clips: self.glass_clips,
             scroll_groups: self.scroll_groups,
         }
     }
@@ -625,9 +723,7 @@ impl PaintTarget for CpuRecorder<'_> {
         hash_color(&mut hasher, color);
         hash_stroke(&mut hasher, stroke);
         hash_path(&mut hasher, &path);
-        // Miter joins reach up to miter_limit × half the width past the path.
-        let reach = stroke.width * stroke.miter_limit.max(1.0) / 2.0 + 1.0;
-        let bounds = device(transform, shape.bounding_box().inflate(reach, reach));
+        let bounds = stroke_bounds(stroke, transform, shape.bounding_box());
         self.push(
             DisplayItem::Stroke {
                 stroke: stroke.clone(),
@@ -883,6 +979,16 @@ impl PaintTarget for CpuRecorder<'_> {
         let mut hasher = DefaultHasher::new();
         11u8.hash(&mut hasher);
         hash_glass(&mut hasher, &call);
+        // glass/cpu.rs composites the glass outside the layers: it applies their clips itself.
+        let clips: Vec<usize> = self
+            .open
+            .iter()
+            .copied()
+            .filter(|&index| matches!(self.ops[index].op, DisplayItem::PushClip { .. }))
+            .collect();
+        if !clips.is_empty() {
+            self.glass_clips.push((self.glass.len(), clips));
+        }
         self.glass.push(call);
         // A glass box shows what lies around it: it changes wherever its backdrop can.
         self.push(DisplayItem::Glass { call }, hasher, call.reach());
@@ -920,11 +1026,7 @@ impl PaintTarget for CpuRecorder<'_> {
             y0 = y0.min(f64::from(glyph.y));
             y1 = y1.max(f64::from(glyph.y));
         }
-        // Glyphs sit on their baseline origin: generous room for ascenders, descenders,
-        // the last glyph's advance and italic or swash overhang.
-        let size = f64::from(font_size.abs());
-        let local = Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size);
-        let bounds = device(transform, local);
+        let bounds = run_bounds(transform, font_size, [x0, y0, x1, y1]);
         self.push(
             DisplayItem::Glyphs {
                 font: std::borrow::Cow::Owned(font.clone()),
@@ -1116,32 +1218,46 @@ pub(crate) fn damage(previous: &DisplayList, next: &DisplayList) -> Vec<Rect> {
         return rects;
     }
     // A glass box shows what changed under or around it. With the same glass boxes, only a
-    // change to the ops before the first of them (the backdrop every surface is shaded from,
-    // glass/cpu.rs) reaches the glass: what is painted over it (a slider on a glass card)
-    // keeps its damage small.
-    let reaches = if previous.glass == next.glass {
-        let mut under = Vec::new();
-        damage_into(
-            previous,
-            next,
-            |index| index < previous.first_glass,
-            |index| index < next.first_glass,
-            &mut under,
-        );
-        under
-            .into_iter()
-            .filter(|r| r.area() > 0.0)
-            .reduce(|a, r| a.union(r))
-    } else {
-        rects.iter().copied().reduce(|a, r| a.union(r))
-    };
-    if let Some(mut under) = reaches {
-        for op in &next.ops {
-            if matches!(op.op, DisplayItem::Glass { .. }) && op.bounds.intersect(under).area() > 0.0
-            {
-                under = under.union(op.bounds);
-                rects.push(op.bounds);
+    // change to the ops before the capture it is shaded from (glass/cpu.rs) reaches it: what is
+    // painted over it (a slider on a glass card) keeps its damage small.
+    let same = previous.glass == next.glass;
+    let mut under = (!same)
+        .then(|| rects.iter().copied().reduce(|a, r| a.union(r)))
+        .flatten();
+    // The captures (an op in each frame) the changes in `under` were found before, and the glass
+    // boxes found to change.
+    let mut window = None;
+    let mut changed: Option<Rect> = None;
+    let mut call = 0;
+    for op in &next.ops {
+        if !matches!(op.op, DisplayItem::Glass { .. }) {
+            continue;
+        }
+        if same {
+            let captured = (previous.capture_before(call), next.capture_before(call));
+            if window != Some(captured) {
+                window = Some(captured);
+                let mut found = Vec::new();
+                damage_into(
+                    previous,
+                    next,
+                    |index| index < captured.0,
+                    |index| index < captured.1,
+                    &mut found,
+                );
+                under = found
+                    .into_iter()
+                    .filter(|r| r.area() > 0.0)
+                    .reduce(|a, r| a.union(r));
             }
+        }
+        call += 1;
+        let Some(reached) = under.into_iter().chain(changed).reduce(|a, r| a.union(r)) else {
+            continue;
+        };
+        if op.bounds.intersect(reached).area() > 0.0 {
+            changed = Some(changed.map_or(op.bounds, |all| all.union(op.bounds)));
+            rects.push(op.bounds);
         }
     }
     rects

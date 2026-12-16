@@ -74,6 +74,57 @@ mod snap_tests {
     }
 }
 
+/// Everything when bounds cannot be computed (a non-finite transform).
+pub(crate) const EVERYWHERE: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+
+/// Device pixels a paint of `local` under `transform` can change.
+pub(crate) fn device(transform: Affine, local: Rect) -> Rect {
+    let rect = transform.transform_rect_bbox(local);
+    if [rect.x0, rect.y0, rect.x1, rect.y1]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        // Antialiasing reaches one pixel past the geometry.
+        rect.inflate(1.0, 1.0)
+    } else {
+        EVERYWHERE
+    }
+}
+
+/// Device pixels `stroke` along a path within `local` can paint.
+pub(crate) fn stroke_bounds(stroke: &Stroke, transform: Affine, local: Rect) -> Rect {
+    // Miter joins reach up to miter_limit × half the width past the path.
+    let reach = stroke.width * stroke.miter_limit.max(1.0) / 2.0 + 1.0;
+    device(transform, local.inflate(reach, reach))
+}
+
+/// Device pixels a glyph run can paint, from the extent of its glyphs' origins (`x0`, `y0`,
+/// `x1`, `y1`) at `size`: generous room for ascenders, descenders, the last glyph's advance and
+/// italic or swash overhang.
+pub(crate) fn run_bounds(transform: Affine, size: f32, [x0, y0, x1, y1]: [f64; 4]) -> Rect {
+    let size = f64::from(size.abs());
+    device(
+        transform,
+        Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size),
+    )
+}
+
+/// The extent of the origins of `glyphs` (`run_bounds`).
+pub(crate) fn glyph_extent(glyphs: &[PaintGlyph]) -> [f64; 4] {
+    glyphs.iter().fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |[x0, y0, x1, y1], glyph| {
+            let (x, y) = (f64::from(glyph.x), f64::from(glyph.y));
+            [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
+        },
+    )
+}
+
 /// Fraction of a turn (0..1) of `point` around `center`, clockwise from
 /// `from` (radians, 0 pointing up) in y-down coordinates, as CSS conics.
 pub(crate) fn conic_turn(center: Point, from: f64, point: Point) -> f64 {

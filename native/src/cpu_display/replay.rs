@@ -1,4 +1,4 @@
-//! Rasterizing a recorded frame, or the part of it before or after its first glass box.
+//! Rasterizing a recorded frame, or the part of it between its glass captures.
 use super::*;
 
 impl DisplayList {
@@ -33,36 +33,31 @@ impl DisplayList {
             shadows,
             false,
             skip,
+            &[],
         );
     }
 
-    /// Rasterizes the ops before the first glass box (`before`) or from it on into a context
-    /// the size of `frame` (the whole frame, or a region of it drawn at the context's origin);
-    /// glass ops paint nothing (glass/cpu.rs composites the glass).
+    /// Rasterizes the ops of `range` (around the frame's glass captures, `glass_captures`) into
+    /// a context the size of `frame` (the whole frame, or a region of it drawn at the context's
+    /// origin); glass ops paint nothing (glass/cpu.rs composites the glass) but the `images` of
+    /// the surfaces they start. False, with nothing drawn, when none of them paints inside
+    /// `frame`.
     pub(crate) fn replay_around_glass(
         &self,
         context: &mut RenderContext,
         resources: &mut Resources,
         frame: Rect,
         shadows: Option<&mut ShadowCache>,
-        before: bool,
+        range: std::ops::Range<usize>,
+        images: &[GlassImage],
     ) -> bool {
-        let range = if before {
-            0..self.first_glass
-        } else {
-            self.first_glass..self.ops.len()
-        };
         // Nothing to draw (glass boxes only, or nothing on screen): no layers to open either.
-        let paints = self.ops[range.clone()].iter().any(|op| {
-            !matches!(
-                op.op,
-                DisplayItem::PushClip { .. }
-                    | DisplayItem::PushOpacity { .. }
-                    | DisplayItem::PushMask { .. }
-                    | DisplayItem::Pop
-                    | DisplayItem::Glass { .. }
-            ) && op.bounds.intersect(frame).area() > 0.0
-        });
+        let paints = self
+            .painting(range.clone())
+            .any(|op| op.bounds.intersect(frame).area() > 0.0)
+            || images
+                .iter()
+                .any(|image| image.rect.intersect(frame).area() > 0.0);
         if !paints {
             return false;
         }
@@ -76,23 +71,165 @@ impl DisplayList {
             shadows,
             true,
             None,
+            images,
         );
         true
     }
 
-    /// What the ops before the first glass box paint, in order: two frames with equal lists
-    /// rasterize the same backdrop (op hashes are what `damage` compares too).
-    pub(crate) fn backdrop_ops(&self, out: &mut Vec<(u64, Rect)>) {
+    /// What the frame's glass is shaded from, for `plan`: what the ops before its first glass
+    /// box paint, in order, and the clips around glass opened after it; then per later capture
+    /// what is painted from the first box on inside the reach of the surfaces shaded from it.
+    /// Two frames with equal lists composite the same glass (op hashes are what `damage`
+    /// compares too).
+    pub(crate) fn backdrop_ops(&self, plan: &GlassPlan, out: &mut Vec<(u64, Rect)>) {
         out.clear();
+        let first = self.first_glass;
+        out.extend(self.ops[..first].iter().map(|op| (op.hash, op.bounds)));
         out.extend(
-            self.ops[..self.first_glass.min(self.ops.len())]
+            self.glass_clips
                 .iter()
-                .map(|op| (op.hash, op.bounds)),
+                .flat_map(|(_, clips)| clips)
+                .filter(|&&index| index >= first)
+                .map(|&index| (self.ops[index].hash, self.ops[index].bounds)),
         );
+        for (stage, &(call, end)) in self.glass_captures.iter().enumerate().skip(1) {
+            let until = self
+                .glass_captures
+                .get(stage + 1)
+                .map_or(plan.first_of.len(), |&(next, _)| next);
+            let Some(reach) = plan.first_of[call..until]
+                .iter()
+                .flatten()
+                .map(|&surface| plan.surfaces[surface].reach)
+                .reduce(|all, reach| all.union(reach))
+            else {
+                continue;
+            };
+            out.push((stage as u64, reach));
+            // Layers outside the reach are left out with all they hold.
+            let mut index = first;
+            while index < end {
+                let op = &self.ops[index];
+                let inside = op.bounds.intersect(reach).area() > 0.0;
+                match &op.op {
+                    DisplayItem::PushClip { close, .. }
+                    | DisplayItem::PushOpacity { close, .. }
+                    | DisplayItem::PushMask { close, .. }
+                        if !inside =>
+                    {
+                        index += close + 1;
+                        continue;
+                    }
+                    DisplayItem::Pop => out.push((op.hash, op.bounds)),
+                    _ if inside => out.push((op.hash, op.bounds)),
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+    }
+
+    /// The coverage of the clips around glass call `call` over `region` (whole device pixels)
+    /// as the alpha of premultiplied RGBA rows in `out`, rasterized with `context`. False, with
+    /// nothing drawn, when no clip holds the call.
+    pub(crate) fn glass_clip(
+        &self,
+        context: &mut RenderContext,
+        resources: &mut Resources,
+        call: usize,
+        region: Rect,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Ok(at) = self.glass_clips.binary_search_by_key(&call, |&(of, _)| of) else {
+            return false;
+        };
+        let (width, height) = (region.width() as u16, region.height() as u16);
+        context.reset_and_resize(width, height);
+        let origin = Affine::translate((-region.x0, -region.y0));
+        let opened: Vec<Opened> = self.glass_clips[at]
+            .1
+            .iter()
+            .map(|&index| self.open(context, origin, index))
+            .collect();
+        context.set_transform(Affine::IDENTITY);
+        context.set_fill_rule(Fill::NonZero);
+        context.set_paint(Color::WHITE);
+        context.fill_rect(&Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
+        for push in opened.into_iter().rev() {
+            push.close(context);
+        }
+        context.flush();
+        out.clear();
+        out.resize(usize::from(width) * usize::from(height) * 4, 0);
+        if let Some(pixmap) = vello_cpu::PixmapMut::new(width, height, out) {
+            context.render(pixmap, resources);
+        }
+        true
     }
 
     pub(crate) fn has_glass(&self) -> bool {
         !self.glass.is_empty()
+    }
+
+    /// The glass boxes the frame is captured again before, in paint order, each as its index
+    /// among the frame's glass calls and its op: a surface is shaded from the frame as painted
+    /// up to the last of them at or before its first box (`glass::captures`).
+    pub(crate) fn glass_captures(&self) -> &[(usize, usize)] {
+        &self.glass_captures
+    }
+
+    /// The op of the frame's first glass box: what follows is painted over the glass shaded
+    /// from its first capture (the end of the list without glass).
+    pub(crate) fn first_glass(&self) -> usize {
+        self.first_glass
+    }
+
+    /// The op of the capture glass call `call` is shaded from at the latest: the last one at
+    /// or before it.
+    pub(super) fn capture_before(&self, call: usize) -> usize {
+        self.glass_captures
+            .iter()
+            .rev()
+            .find(|&&(at, _)| at <= call)
+            .map_or(self.first_glass, |&(_, op)| op)
+    }
+
+    /// The device pixels the ops of `range` paint, if any.
+    pub(crate) fn painted_bounds(&self, range: std::ops::Range<usize>) -> Option<Rect> {
+        self.painting(range)
+            .map(|op| op.bounds)
+            .reduce(|all, bounds| all.union(bounds))
+    }
+
+    /// The ops of `range` that paint pixels themselves: not layers' pushes and pops, nor glass
+    /// boxes (glass/cpu.rs composites the glass), nor the gradient a mask is made of.
+    fn painting(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = &Recorded> {
+        let end = range.end.min(self.ops.len());
+        let mut index = range.start;
+        std::iter::from_fn(move || {
+            while index < end {
+                let op = &self.ops[index];
+                index += 1;
+                match &op.op {
+                    DisplayItem::PushMask { close, .. } => index += close,
+                    DisplayItem::PushClip { .. }
+                    | DisplayItem::PushOpacity { .. }
+                    | DisplayItem::Pop
+                    | DisplayItem::Glass { .. } => {}
+                    _ => return Some(&**op),
+                }
+            }
+            None
+        })
+    }
+
+    /// The image of the surface glass op `index` starts, among `images`.
+    fn glass_image<'a>(&self, index: usize, images: &'a [GlassImage]) -> Option<&'a GlassImage> {
+        let call = self.glass_ops.binary_search(&index).ok()?;
+        let at = images
+            .binary_search_by_key(&call, |image| image.call)
+            .ok()?;
+        images.get(at)
     }
 
     /// The masks that hold glass boxes, each with the indices among the frame's glass calls of
@@ -117,6 +254,7 @@ impl DisplayList {
         mut shadows: Option<&mut ShadowCache>,
         glass_composited: bool,
         skip: Option<&[bool]>,
+        images: &[GlassImage],
     ) {
         let end = range.end.min(self.ops.len());
         // Painted over by a later opaque box: left out. Whole-pixel origins only, where the
@@ -177,6 +315,23 @@ impl DisplayList {
                 DisplayItem::Glass { call, .. } => {
                     if !glass_composited {
                         draw_glass_tint(context, origin, call);
+                    } else if !images.is_empty()
+                        && let Some(image) = self.glass_image(index, images)
+                        && image.rect.intersect(region).area() > 0.0
+                    {
+                        // Whole-pixel placement: the shaded pixels land unchanged.
+                        let (width, height) = (
+                            f64::from(image.pixmap.width()),
+                            f64::from(image.pixmap.height()),
+                        );
+                        context.set_transform(
+                            origin * Affine::translate((image.rect.x0, image.rect.y0)),
+                        );
+                        context.set_paint(CpuImage {
+                            image: CpuImageSource::Pixmap(image.pixmap.clone()),
+                            sampler: vello_cpu::peniko::ImageSampler::default(),
+                        });
+                        context.fill_rect(&Rect::new(0.0, 0.0, width, height));
                     }
                 }
                 _ if !visible => {}
@@ -724,13 +879,12 @@ mod tests {
                 op(DisplayItem::Pop, Rect::ZERO),
                 op(fill(square, red), square.inflate(1.0, 1.0)),
             ],
-            first_glass: 1,
             ..Default::default()
         };
         let frame = Rect::new(32.0, 32.0, 64.0, 64.0);
         let mut context = crate::paint::single_threaded_context(32, 32);
         let mut resources = Resources::new();
-        assert!(list.replay_around_glass(&mut context, &mut resources, frame, None, false));
+        assert!(list.replay_around_glass(&mut context, &mut resources, frame, None, 1..4, &[]));
         context.flush();
         let mut got = vec![0_u8; 32 * 32 * 4];
         if let Some(pixmap) = vello_cpu::PixmapMut::new(32, 32, &mut got) {

@@ -113,6 +113,17 @@ pub(crate) fn pixel_differences(a: &[u8], b: &[u8], width: u32) -> String {
 
 /// `scene` rendered by Vello on the GPU over black: RGBA rows of `width` × `height`.
 pub(crate) fn render_scene(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
+    let (device, queue, mut renderer) = vello_device();
+    read_render(
+        (&device, &queue, &mut renderer),
+        scene,
+        (width, height),
+        Color::BLACK,
+    )
+}
+
+/// A GPU device with a Vello renderer on it.
+pub(crate) fn vello_device() -> (wgpu::Device, wgpu::Queue, Renderer) {
     let adapter = adapter();
     let features = adapter.features() & wgpu::Features::SHADER_F16;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -120,7 +131,7 @@ pub(crate) fn render_scene(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
         ..Default::default()
     }))
     .expect("a GPU device for Vello");
-    let mut renderer = Renderer::new(
+    let renderer = Renderer::new(
         &device,
         RendererOptions {
             antialiasing_support: AaSupport::area_only(),
@@ -128,6 +139,16 @@ pub(crate) fn render_scene(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
         },
     )
     .expect("Vello renderer");
+    (device, queue, renderer)
+}
+
+/// `scene` rendered by `renderer` over `base`: RGBA rows of `width` × `height`.
+pub(crate) fn read_render(
+    (device, queue, renderer): (&wgpu::Device, &wgpu::Queue, &mut Renderer),
+    scene: &Scene,
+    (width, height): (u32, u32),
+    base: Color,
+) -> Vec<u8> {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -144,12 +165,12 @@ pub(crate) fn render_scene(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
     });
     renderer
         .render_to_texture(
-            &device,
-            &queue,
+            device,
+            queue,
             scene,
             &texture.create_view(&Default::default()),
             &RenderParams {
-                base_color: Color::BLACK,
+                base_color: base,
                 width,
                 height,
                 antialiasing_method: AaConfig::Area,
