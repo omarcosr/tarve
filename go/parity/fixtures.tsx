@@ -23,6 +23,9 @@ export const fixtures: Record<string, () => unknown> = {
       <Text style={{ textTransform: "uppercase" }}>shout this</Text>
       <Text style={{ textTransform: "capitalize" }}>every word here <strong>bold one</strong></Text>
       <Text style={{ whiteSpace: "pre" }}>{"  pre  kept "}</Text>
+      <View style={{ wordBreak: "keep-all", overflowWrap: "break-word", textIndent: 12 }}>
+        <Text>inherits <code style={{ background: "#eeeeee", padding: { left: 4, right: 4 }, radius: 4, textDecoration: "underline", textDecorationColor: "#ff0000", textDecorationThickness: 2, textUnderlineOffset: 3 }}>chip</code></Text>
+      </View>
     </Window>
   ),
   html: () => (
@@ -71,6 +74,7 @@ export const fixtures: Record<string, () => unknown> = {
       <Code code="let a = 1" language="ts" showLineNumbers />
       <Diff oldText={"a\nb"} newText={"a\nc"} />
       <TextArea value={"line\r\nnext"} placeholder="type" submitOnEnter />
+      <TextArea value="a long line kept whole" wrap="off" />
       <Link href="https://example.com" style={{ fontSize: 18 }}>Docs</Link>
     </Window>
   ),

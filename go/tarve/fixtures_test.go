@@ -32,7 +32,10 @@ var fixtures = map[string]func() Child{
 			Text(Props{"style": S{"whiteSpace": "pre-line"}}, "keep\n  lines   here\nsecond"),
 			Text(Props{"style": S{"textTransform": "uppercase"}}, "shout this"),
 			Text(Props{"style": S{"textTransform": "capitalize"}}, "every word here ", E("strong", nil, "bold one")),
-			Text(Props{"style": S{"whiteSpace": "pre"}}, "  pre  kept "))
+			Text(Props{"style": S{"whiteSpace": "pre"}}, "  pre  kept "),
+			View(Props{"style": S{"wordBreak": "keep-all", "overflowWrap": "break-word", "textIndent": 12}},
+				Text(nil, "inherits ", E("code", Props{"style": S{"background": "#eeeeee", "padding": S{"left": 4, "right": 4}, "radius": 4,
+					"textDecoration": "underline", "textDecorationColor": "#ff0000", "textDecorationThickness": 2, "textUnderlineOffset": 3}}, "chip"))))
 	},
 	"html": func() Child {
 		return Window(Props{"title": "html", "width": 800, "height": 600},
@@ -86,6 +89,7 @@ var fixtures = map[string]func() Child{
 			Code(Props{"code": "let a = 1", "language": "ts", "showLineNumbers": true}),
 			Diff(Props{"oldText": "a\nb", "newText": "a\nc"}),
 			TextArea(Props{"value": "line\r\nnext", "placeholder": "type", "submitOnEnter": true}),
+			TextArea(Props{"value": "a long line kept whole", "wrap": "off"}),
 			Link(Props{"href": "https://example.com", "style": S{"fontSize": 18}}, "Docs"))
 	},
 	"bar": func() Child {

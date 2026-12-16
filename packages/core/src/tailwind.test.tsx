@@ -164,7 +164,9 @@ describe("tailwind classes", () => {
   });
 
   test("font size with line height and arbitrary colours with opacity", () => {
-    expect(tw("text-sm/6")).toEqual({ fontSize: 14, lineHeight: 1.714 });
+    expect(tw("text-sm/6")).toEqual({ fontSize: 14, lineHeight: "24px" });
+    // A length is a length whatever font size the text ends up with.
+    expect(tw("leading-6")).toEqual({ lineHeight: "24px" });
     expect(tw("text-base/tight")).toEqual({ fontSize: 16, lineHeight: 1.25 });
     expect(tw("text-[#fff]/50 bg-[#102030]/25")).toEqual({ foreground: "#ffffff80", background: "#10203040" });
   });

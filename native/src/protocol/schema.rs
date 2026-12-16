@@ -199,10 +199,10 @@ style_schema! {
     FontFeatureSettings "fontFeatureSettings" Node String,
     TextTransform "textTransform" Node Enum("none", "uppercase", "lowercase", "capitalize"),
     WhiteSpace "whiteSpace" Node Enum("normal", "nowrap", "pre", "pre-wrap", "pre-line"),
-    TextOverflow "textOverflow" Node Enum("clip", "ellipsis"),
+    TextOverflow "textOverflow" Node Enum("clip", "ellipsis", "ellipsis-start", "ellipsis-middle"),
     LineClamp "lineClamp" Node Number,
     TextDecorationStyle "textDecorationStyle" Node Enum("solid", "double", "dotted", "dashed", "wavy"),
-    LineHeight "lineHeight" Node Number,
+    LineHeight "lineHeight" Node Mixed,
     TextAlign "textAlign" Node Enum("start", "center", "end", "justify", "left", "right", "match-parent"),
     UserSelect "userSelect" Node Enum("auto", "text", "none", "all"),
     // Style: paint and motion
@@ -274,6 +274,12 @@ style_schema! {
     BaselineShift "baselineShift" Run Number,
     // Appended: wire ids of the keys above stay as they were.
     WindowBackdrop "windowBackdrop" Node Enum("none", "blur"),
+    WordBreak "wordBreak" Node Enum("normal", "break-all", "keep-all"),
+    OverflowWrap "overflowWrap" Node Enum("normal", "anywhere", "break-word"),
+    TextIndent "textIndent" Node Number,
+    TextDecorationColor "textDecorationColor" State Color,
+    TextDecorationThickness "textDecorationThickness" State Mixed,
+    TextUnderlineOffset "textUnderlineOffset" State Mixed,
 }
 
 /// Properties `motionFrom` and AnimatePresence enter/exit values take (numbers).

@@ -533,6 +533,23 @@ impl TextEngine {
         rects
     }
 
+    /// `TextEngine::line_extent` of a text shaped in chunks.
+    pub(super) fn chunk_line_extent(&mut self, id: NodeKey, width: Option<f32>) -> (f32, f32) {
+        let Some(text) = self.chunked.get_mut(&id) else {
+            return (0.0, 0.0);
+        };
+        let key = text.key(width);
+        text.place(key);
+        let align = text.align;
+        let mut extent = (f32::MAX, f32::MIN);
+        for chunk in &mut text.chunks {
+            chunk.break_at(key, align);
+            let (low, high) = super::layout_line_extent(&chunk.layout);
+            extent = (extent.0.min(low), extent.1.max(high));
+        }
+        extent
+    }
+
     pub(super) fn chunk_hit_at(
         &mut self,
         id: NodeKey,

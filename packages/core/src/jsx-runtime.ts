@@ -337,6 +337,8 @@ export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "child
   maxLength?: number;
   /** Keeps the end in view as the value grows while scrolled to the end. */
   followTail?: boolean;
+  /** As HTML `wrap`: `off` keeps each line whole and scrolls sideways. */
+  wrap?: "soft" | "off";
 }
 export interface IntrinsicButtonProps extends Omit<BaseProps, "style" | "children"> {
   style?: IntrinsicStyle;

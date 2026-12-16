@@ -10,7 +10,7 @@ const COLOR_FACE: &str = "Tarve Colorful";
 
 /// Inter (shipped for the headless build) cut down to one static upright regular face named
 /// `family`: without its variation tables bold and italic have to be synthesized. `extra`
-/// adds tables.
+/// adds tables, or replaces Inter's of the same tag.
 pub(crate) fn single_face_font(family: &str, extra: &[([u8; 4], &[u8])]) -> Vec<u8> {
     const SOURCE: &[u8] = include_bytes!("../../../packages/headless/fonts/InterVariable.ttf");
     let read16 = |at: usize| usize::from(u16::from_be_bytes([SOURCE[at], SOURCE[at + 1]]));
@@ -26,7 +26,7 @@ pub(crate) fn single_face_font(family: &str, extra: &[([u8; 4], &[u8])]) -> Vec<
             !matches!(
                 tag,
                 b"fvar" | b"gvar" | b"avar" | b"HVAR" | b"MVAR" | b"STAT"
-            )
+            ) && extra.iter().all(|(extra, _)| extra != tag)
         })
         .collect();
     for (tag, data) in &mut tables {
@@ -180,6 +180,7 @@ fn painted(style: serde_json::Value, color: Color) -> PaintLog {
             width: 400.0,
             visible_y: (0.0, 100.0),
             scroll_x: 0.0,
+            editing: false,
         },
         color,
         1.0,

@@ -28,13 +28,68 @@ use vello::{
 };
 
 /// Run colour, plus CSS `vertical-align: super | sub`: `.1` is the baseline
-/// shift (px, up) and `.2` the run's own line box height (px).
+/// shift (px, up) and `.2` the run's own line box height (px). `.4` is the part of the
+/// characters' letter spacing that keeps padded run boxes' sides clear (`shape::chip_padding`);
+/// `draw_chip` paints a side only in it or past a line's end.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TextBrush(pub Option<String>, pub f32, pub f32, pub DecorationStyle);
+pub struct TextBrush(
+    pub Option<String>,
+    pub f32,
+    pub f32,
+    pub DecorationStyle,
+    pub ChipSpacing,
+);
+
+// Each style of every layout holds three brushes (its own, underline's and strikethrough's):
+// `.4` fits in what was alignment padding, so no text pays for padded run boxes.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    std::mem::size_of::<TextBrush>() == 40
+        && std::mem::size_of::<parley::Style<TextBrush>>() == 200
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    std::mem::size_of::<TextBrush>() == 24
+        && std::mem::size_of::<parley::Style<TextBrush>>() == 148
+);
 
 impl TextBrush {
     pub fn color(color: String) -> Self {
-        Self(Some(color), 0.0, 0.0, DecorationStyle::Solid)
+        Self(
+            Some(color),
+            0.0,
+            0.0,
+            DecorationStyle::Solid,
+            ChipSpacing(0),
+        )
+    }
+}
+
+/// A padded run box's side kept clear, in sixteenths of a pixel: two bytes keep `TextBrush` its
+/// size, and a sixteenth is finer than a device pixel at any scale a screen uses. Up to
+/// `u16::MAX` sixteenths (4095.9375px); a wider side clamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChipSpacing(pub u16);
+
+impl ChipSpacing {
+    const STEPS_PER_PX: f32 = 16.0;
+
+    /// The nearest step to `px`, clamped to `[0, u16::MAX]` steps.
+    pub fn from_px(px: f32) -> Self {
+        Self(
+            (px * Self::STEPS_PER_PX)
+                .round()
+                .clamp(0.0, f32::from(u16::MAX)) as u16,
+        )
+    }
+
+    pub fn px(self) -> f32 {
+        f32::from(self.0) / Self::STEPS_PER_PX
+    }
+
+    /// Both sides' steps together, clamped as `from_px` clamps.
+    pub fn saturating_add(self, other: Self) -> Self {
+        Self(self.0.saturating_add(other.0))
     }
 }
 
@@ -192,7 +247,7 @@ pub(crate) fn shifted_line_extents(layout: &Layout<TextBrush>) -> Option<Vec<(f3
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                     continue;
                 };
-                let TextBrush(_, shift, line_box, _) = &glyph_run.style().brush;
+                let TextBrush(_, shift, line_box, ..) = &glyph_run.style().brush;
                 if *shift == 0.0 {
                     continue;
                 }
@@ -223,6 +278,38 @@ pub(crate) fn shifted_y(layout: &Layout<TextBrush>, y: f64) -> f64 {
     y
 }
 
+/// Where `layout`'s lines reach sideways, from the left of the leftmost to the right of the
+/// rightmost, as a selection of them all covers (`(f32::MAX, f32::MIN)` with none).
+fn layout_line_extent(layout: &Layout<TextBrush>) -> (f32, f32) {
+    layout
+        .lines()
+        .fold((f32::MAX, f32::MIN), |(low, high), line| {
+            let metrics = line.metrics();
+            let left = metrics.offset + metrics.inline_min_coord;
+            (low.min(left), high.max(left + metrics.advance))
+        })
+}
+
+/// The boxes covering bytes `start..end` of `layout`, one per line part, on their lines.
+fn layout_range_rects(
+    layout: &Layout<TextBrush>,
+    start: usize,
+    end: usize,
+) -> Vec<parley::BoundingBox> {
+    let anchor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
+    let focus = Cursor::from_byte_index(layout, end, Affinity::Upstream);
+    Selection::new(anchor, focus)
+        .geometry(layout)
+        .into_iter()
+        .map(|(mut rect, _)| {
+            let dy = shifted_y(layout, rect.y0) - rect.y0;
+            rect.y0 += dy;
+            rect.y1 += dy;
+            rect
+        })
+        .collect()
+}
+
 /// Cumulative offset of each line once shifted runs have grown the lines above it.
 pub(crate) fn shifted_line_offsets(extents: &[(f32, f32)]) -> (Vec<f32>, f32) {
     let mut offsets = Vec::with_capacity(extents.len());
@@ -245,6 +332,8 @@ pub struct TextDrawArea {
     pub width: f32,
     pub visible_y: (f64, f64),
     pub scroll_x: f64,
+    /// An `Input` being edited shows its whole line (it scrolls): `textOverflow` cuts it at rest.
+    pub editing: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -447,15 +536,184 @@ pub const TEXT_KEYS: &[&str] = &[
     "fontVariantNumeric",
     "fontFeatureSettings",
     "whiteSpace",
+    "wordBreak",
+    "overflowWrap",
+    "textIndent",
     "textOverflow",
     "textDecorationStyle",
     "lineClamp",
     "overflow",
 ];
 
+/// CSS `word-break` and `overflow-wrap`; nothing is pushed for their defaults.
+fn push_wrap_style(builder: &mut parley::RangedBuilder<'_, TextBrush>, node: &Node) {
+    match node.style["wordBreak"].as_str() {
+        Some("break-all") => {
+            builder.push_default(StyleProperty::WordBreak(parley::WordBreak::BreakAll))
+        }
+        Some("keep-all") => {
+            builder.push_default(StyleProperty::WordBreak(parley::WordBreak::KeepAll))
+        }
+        _ => {}
+    }
+    match node.style["overflowWrap"].as_str() {
+        Some("anywhere") => {
+            builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere))
+        }
+        Some("break-word") => {
+            builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::BreakWord))
+        }
+        _ => {}
+    }
+}
+
+fn overflow_wrap_break_word(node: &Node) -> bool {
+    node.style["overflowWrap"] == "break-word"
+}
+
+/// Where a text breaks for its min-content size, which layout asks as a wrap at 0: CSS
+/// `overflow-wrap: break-word` breaks inside a word only where it overflows its line, so its
+/// min-content width is still its longest word's (`anywhere` narrows it to a character).
+fn min_content_break(layout: &Layout<TextBrush>, break_word: bool) -> f32 {
+    if break_word {
+        layout.calculate_content_widths().min
+    } else {
+        0.0
+    }
+}
+
 /// CSS `white-space: nowrap | pre` keep a text node on its source lines.
 pub(crate) fn text_nowrap(node: &Node) -> bool {
     node.kind == "text" && matches!(node.string("whiteSpace", "normal"), "nowrap" | "pre")
+}
+
+/// A `TextArea` with `white-space: nowrap | pre` (HTML `wrap="off"`) keeps its lines whole and
+/// scrolls sideways.
+pub(crate) fn field_nowrap(node: &Node) -> bool {
+    node.kind == "textarea" && matches!(node.string("whiteSpace", "pre-wrap"), "nowrap" | "pre")
+}
+
+/// A run's `background` with `padding` or `radius`: a box of its own on each line it spans (CSS
+/// `box-decoration-break: clone`). Adjacent runs with the same three values (a box's nested
+/// runs) are one box.
+pub(crate) struct TextChip<'a> {
+    pub range: Range<usize>,
+    pub background: &'a str,
+    /// Top, right, bottom, left. Right and left in `ChipSpacing` steps, as the text keeps them
+    /// clear.
+    pub padding: [f32; 4],
+    /// Top-left, top-right, bottom-right, bottom-left.
+    pub radii: [f32; 4],
+    style: &'a Value,
+}
+
+pub(crate) fn text_chips<'a>(runs: &[TextRun<'a>]) -> Vec<TextChip<'a>> {
+    let mut chips: Vec<TextChip<'a>> = Vec::new();
+    for run in runs {
+        let style = run.style;
+        let Some(background) = style["background"].as_str() else {
+            continue;
+        };
+        if style["padding"].is_null() && style["radius"].is_null() {
+            continue;
+        }
+        if let Some(last) = chips.last_mut()
+            && last.range.end == run.start
+            && last.background == background
+            && last.style["padding"] == style["padding"]
+            && last.style["radius"] == style["radius"]
+        {
+            last.range.end = run.end;
+            continue;
+        }
+        let [top, right, bottom, left] =
+            crate::protocol::insets(&style["padding"]).map(|side| side.max(0.0));
+        let step = |side: f32| ChipSpacing::from_px(side).px();
+        chips.push(TextChip {
+            range: run.start..run.end,
+            background,
+            padding: [top, step(right), bottom, step(left)],
+            radii: crate::tree::corner_radii(&style["radius"]).unwrap_or([0.0; 4]),
+            style,
+        });
+    }
+    chips
+}
+
+/// Paints `chip` on each line it spans: from its glyphs' ascent to their descent, grown by its
+/// padding, on the outer sides of the parts of it a line shows (bidi text splits it). A side
+/// lies in the room the text keeps clear there (`shape::chip_padding`: the extra letter spacing
+/// of the box's rightmost cluster, or of the cluster left of it), or past the line's end; with
+/// neither (an inner side, or a line wrapped away from the room) it has none.
+fn draw_chip<P: PaintTarget>(
+    target: &mut P,
+    layout: &Layout<TextBrush>,
+    chip: &TextChip<'_>,
+    origin: (f64, f64),
+    scale: f64,
+) {
+    let [top, right, bottom, left] = chip.padding.map(f64::from);
+    let [top_left, top_right, bottom_right, bottom_left] = chip.radii.map(f64::from);
+    let color = crate::tree::color(chip.background);
+    let offsets = shifted_line_extents(layout).map(|extents| shifted_line_offsets(&extents).0);
+    let anchor = Cursor::from_byte_index(layout, chip.range.start, Affinity::Downstream);
+    let focus = Cursor::from_byte_index(layout, chip.range.end, Affinity::Upstream);
+    Selection::new(anchor, focus).geometry_with(layout, |rect, index| {
+        let Some(line) = layout.get(index) else {
+            return;
+        };
+        let metrics = line.metrics();
+        let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                let range = glyph_run.run().text_range();
+                if range.start < chip.range.end && chip.range.start < range.end {
+                    let font = glyph_run.run().font_metrics();
+                    ascent = ascent.max(font.ascent);
+                    descent = descent.max(font.descent);
+                }
+            }
+        }
+        if ascent + descent <= 0.0 {
+            (ascent, descent) = (
+                metrics.baseline - metrics.content_block_min_coord,
+                metrics.content_block_max_coord - metrics.baseline,
+            );
+        }
+        let baseline = f64::from(metrics.baseline)
+            + offsets
+                .as_ref()
+                .map_or(0.0, |offsets| f64::from(offsets[index]));
+        let middle = ((rect.y0 + rect.y1) / 2.0) as f32;
+        let at = |x: f64| {
+            parley::Cluster::from_point_exact(layout, x as f32, middle).map(|(cluster, _)| cluster)
+        };
+        let kept =
+            |cluster: parley::Cluster<'_, TextBrush>| f64::from(cluster.style().brush.4.px());
+        // The spacing of its rightmost cluster (with a box right of it's left padding) lies inside
+        // the line's geometry.
+        let (ink_right, right) = match at(rect.x1 - 0.01)
+            .filter(|cluster| chip.range.contains(&cluster.text_range().start))
+            .map(kept)
+        {
+            Some(room) if room > 0.0 => (rect.x1 - room, right.min(room)),
+            _ if at(rect.x1 + 0.01).is_none() => (rect.x1, right),
+            _ => (rect.x1, 0.0),
+        };
+        let left = at(rect.x0 - 0.01).map_or(left, |before| left.min(kept(before)));
+        let rect = Rect::new(
+            origin.0 + rect.x0 - left,
+            origin.1 + baseline - f64::from(ascent) - top,
+            origin.0 + ink_right + right,
+            origin.1 + baseline + f64::from(descent) + bottom,
+        );
+        target.fill(
+            Fill::NonZero,
+            Affine::scale(scale),
+            color,
+            &RoundedRect::from_rect(rect, (top_left, top_right, bottom_right, bottom_left)),
+        );
+    });
 }
 
 /// Lines a text node may show: `lineClamp`, or one for a single-line ellipsis.
@@ -469,12 +727,34 @@ fn text_line_clamp(node: &Node) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-/// CSS `text-overflow: ellipsis` applies to a box that clips its overflow.
+/// Which part of a line `text-overflow` cuts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Elide {
+    End,
+    Start,
+    Middle,
+}
+
+fn text_overflow(node: &Node) -> Option<Elide> {
+    match node.style["textOverflow"].as_str()? {
+        "ellipsis" => Some(Elide::End),
+        "ellipsis-start" => Some(Elide::Start),
+        "ellipsis-middle" => Some(Elide::Middle),
+        _ => None,
+    }
+}
+
+/// CSS `text-overflow` applies to a text box that clips its overflow, and to an `Input`'s line.
 fn text_ellipsis(node: &Node) -> bool {
-    node.kind == "text"
-        && (text_line_clamp(node).is_some()
-            || (node.string("textOverflow", "clip") == "ellipsis"
-                && matches!(node.string("overflow", "visible"), "hidden" | "clip")))
+    match node.kind.as_str() {
+        "text" => {
+            text_line_clamp(node).is_some()
+                || (text_overflow(node).is_some()
+                    && matches!(node.string("overflow", "visible"), "hidden" | "clip"))
+        }
+        "input" => text_overflow(node).is_some(),
+        _ => false,
+    }
 }
 
 /// A run of a text node: `{ start, end, style, id }` with byte offsets.
@@ -553,11 +833,31 @@ pub(crate) fn font_features(style: &Value) -> Option<String> {
     (!features.is_empty()).then(|| features.join(", "))
 }
 
+/// The brush a run's `style` gives its text over the text's `base` font size and line height:
+/// `None` when it sets none of colour, baseline shift and decoration style.
+pub(crate) fn run_brush(style: &Value, base: (f32, LineHeight)) -> Option<TextBrush> {
+    let shift = style["baselineShift"].as_f64().unwrap_or(0.0) as f32;
+    let decoration = style["textDecorationStyle"]
+        .as_str()
+        .map_or(DecorationStyle::Solid, DecorationStyle::parse);
+    if !style["foreground"].is_string() && shift == 0.0 && decoration == DecorationStyle::Solid {
+        return None;
+    }
+    let size = crate::environment::scaled(style["fontSize"].as_f64()).unwrap_or(base.0);
+    Some(TextBrush(
+        style["foreground"].as_str().map(str::to_string),
+        shift,
+        crate::environment::line_box(base.1, size),
+        decoration,
+        ChipSpacing(0),
+    ))
+}
+
 fn push_text_style(
     builder: &mut parley::RangedBuilder<'_, TextBrush>,
     style: &Value,
     range: std::ops::Range<usize>,
-    base: (f32, f32),
+    base: (f32, LineHeight),
 ) {
     if let Some(size) = crate::environment::scaled(style["fontSize"].as_f64()) {
         builder.push(StyleProperty::FontSize(size), range.clone());
@@ -582,21 +882,8 @@ fn push_text_style(
             range.clone(),
         );
     }
-    let shift = style["baselineShift"].as_f64().unwrap_or(0.0) as f32;
-    let decoration = style["textDecorationStyle"]
-        .as_str()
-        .map_or(DecorationStyle::Solid, DecorationStyle::parse);
-    if style["foreground"].is_string() || shift != 0.0 || decoration != DecorationStyle::Solid {
-        let size = crate::environment::scaled(style["fontSize"].as_f64()).unwrap_or(base.0);
-        builder.push(
-            StyleProperty::Brush(TextBrush(
-                style["foreground"].as_str().map(str::to_string),
-                shift,
-                size * base.1,
-                decoration,
-            )),
-            range.clone(),
-        );
+    if let Some(brush) = run_brush(style, base) {
+        builder.push(StyleProperty::Brush(brush), range.clone());
     }
     if let Some(spacing) = style["letterSpacing"].as_f64() {
         builder.push(StyleProperty::LetterSpacing(spacing as f32), range.clone());
@@ -619,8 +906,40 @@ fn push_text_style(
         );
         builder.push(
             StyleProperty::Strikethrough(value.contains("line-through")),
-            range,
+            range.clone(),
         );
+    }
+    // Read back by `draw_layout_with`: a brush colours the line, a size is its thickness and an
+    // offset puts the underline's top edge that far below the baseline.
+    if let Some(color) = style["textDecorationColor"].as_str() {
+        let brush = TextBrush::color(color.to_string());
+        builder.push(
+            StyleProperty::UnderlineBrush(Some(brush.clone())),
+            range.clone(),
+        );
+        builder.push(
+            StyleProperty::StrikethroughBrush(Some(brush)),
+            range.clone(),
+        );
+    }
+    if let Some(thickness) = style["textDecorationThickness"]
+        .as_f64()
+        .filter(|thickness| thickness.is_finite() && *thickness >= 0.0)
+    {
+        builder.push(
+            StyleProperty::UnderlineSize(Some(thickness as f32)),
+            range.clone(),
+        );
+        builder.push(
+            StyleProperty::StrikethroughSize(Some(thickness as f32)),
+            range.clone(),
+        );
+    }
+    if let Some(offset) = style["textUnderlineOffset"]
+        .as_f64()
+        .filter(|offset| offset.is_finite())
+    {
+        builder.push(StyleProperty::UnderlineOffset(Some(offset as f32)), range);
     }
 }
 
@@ -871,9 +1190,16 @@ struct InlineMeasured {
     baseline: Option<f32>,
 }
 
-/// A paint width's ellipsized layout (`None` when the text fits), with the ellipsis advance and
-/// the length of the text before its ellipsis.
-type Truncated = (u32, Option<f32>, Option<Layout<TextBrush>>, usize);
+/// A paint width's ellipsized layout (`None` when the text fits), with the ellipsis advance,
+/// the length of the text before its ellipsis and, when the text's end follows the ellipsis,
+/// where that end starts in the text and in the layout.
+type Truncated = (
+    u32,
+    Option<f32>,
+    Option<Layout<TextBrush>>,
+    usize,
+    Option<(usize, usize)>,
+);
 
 /// A width a markdown was measured at (`None`: unbounded), and its size there.
 type MarkdownSizeAt = (Option<f32>, (f32, f32));
@@ -955,6 +1281,8 @@ pub struct TextEngine {
     scale_context: swash::scale::ScaleContext,
     /// Text nodes laid out on their source lines (`white-space: nowrap | pre`).
     nowrap: HashSet<NodeKey>,
+    /// Text nodes with `overflow-wrap: break-word` (`measure` at min-content).
+    break_word: HashSet<NodeKey>,
     /// `lineClamp` per text node.
     pub(crate) clamps: HashMap<NodeKey, usize>,
     /// How `draw` last broke and aligned each layout (wrap width bits, alignment). Anything
@@ -1497,10 +1825,21 @@ fn draw_layout_with<P: PaintTarget>(
                 }
                 if x1 > x0 {
                     let baseline = origin.1 + f64::from(glyph_run.baseline());
-                    let thickness = f64::from((run.font_size() * 0.07).clamp(1.0, 2.0));
+                    // `auto` thickness, and the underline's `auto` place below the baseline.
+                    let auto = f64::from((run.font_size() * 0.07).clamp(1.0, 2.0));
                     let style = glyph_run.style().brush.3;
-                    if glyph_run.style().underline.is_some() {
-                        let y = baseline + thickness;
+                    // `textDecorationColor`, `textDecorationThickness` and `textUnderlineOffset`
+                    // ride in the decoration (`push_text_style`).
+                    let paint = |decoration: &parley::Decoration<TextBrush>| {
+                        let decoration_color = match &decoration.brush.0 {
+                            Some(brush) if !solid => crate::tree::color(brush),
+                            _ => color,
+                        };
+                        (decoration_color, decoration.size.map_or(auto, f64::from))
+                    };
+                    if let Some(underline) = &glyph_run.style().underline {
+                        let (color, thickness) = paint(underline);
+                        let y = baseline + underline.offset.map_or(auto, f64::from);
                         draw_decoration(
                             target,
                             Affine::scale(scale),
@@ -1512,7 +1851,8 @@ fn draw_layout_with<P: PaintTarget>(
                             style,
                         );
                     }
-                    if glyph_run.style().strikethrough.is_some() {
+                    if let Some(strikethrough) = &glyph_run.style().strikethrough {
+                        let (color, thickness) = paint(strikethrough);
                         let y = baseline - f64::from(run.font_size() * 0.3);
                         draw_decoration(
                             target,
@@ -1532,7 +1872,7 @@ fn draw_layout_with<P: PaintTarget>(
 }
 
 fn diff_line_height(node: &Node) -> f32 {
-    (node.font_size(13.0) * node.number("lineHeight", 1.5)).max(1.0)
+    node.line_height_px(node.font_size(13.0), 1.5).max(1.0)
 }
 
 const DIFF_ACCENT_WIDTH: f64 = 3.0;
@@ -1765,6 +2105,7 @@ impl TextEngine {
             code_gutter_styles: HashMap::default(),
             unwrapped_code: HashSet::default(),
             nowrap: HashSet::default(),
+            break_word: HashSet::default(),
             clamps: HashMap::default(),
             truncated: HashMap::default(),
             upstream_hits: HashMap::default(),
@@ -1936,6 +2277,11 @@ impl TextEngine {
         } else {
             self.nowrap.remove(&node.key);
         }
+        if overflow_wrap_break_word(node) {
+            self.break_word.insert(node.key);
+        } else if !self.break_word.is_empty() {
+            self.break_word.remove(&node.key);
+        }
         match text_line_clamp(node) {
             Some(lines) => self.clamps.insert(node.key, lines),
             None => self.clamps.remove(&node.key),
@@ -2010,7 +2356,7 @@ impl TextEngine {
         // and still look vertically offset because its glyph box and line
         // box use different metrics.
         let gutter_size = node.font_size(13.0);
-        let gutter_line_height = node.number("lineHeight", 1.5);
+        let gutter_line_height = node.line_height(1.5);
         let gutter_weight = node.number("fontWeight", 400.0);
         let family = node.string("fontFamily", "monospace").to_string();
         let line_count = content.split('\n').count().max(1);
@@ -2027,9 +2373,7 @@ impl TextEngine {
             gutter.push_default(StyleProperty::FontSize(gutter_size));
             gutter.push_default(StyleProperty::FontWeight(FontWeight::new(gutter_weight)));
             gutter.push_default(StyleProperty::FontFamily(font_family_from_name(&family)));
-            gutter.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-                gutter_line_height,
-            )));
+            gutter.push_default(StyleProperty::LineHeight(gutter_line_height));
             let mut gutter = compact(gutter.build(&number));
             gutter.break_all_lines(None);
             gutters.push(gutter);
@@ -2044,9 +2388,22 @@ impl TextEngine {
     #[cfg(test)]
     pub(crate) fn truncated_metrics(&mut self, node: &Node, width: f32) -> Option<(f32, usize)> {
         self.ensure_truncated(node, width);
-        let (_, _, layout, _) = self.truncated.get_mut(&node.key)?;
+        let (_, _, layout, _, _) = self.truncated.get_mut(&node.key)?;
         let layout = layout.as_mut()?;
         Some((layout.width(), layout.len()))
+    }
+    /// The string the ellipsized layout painted for `id` shows (`None` when the text fits).
+    #[cfg(test)]
+    pub(crate) fn truncated_text(&mut self, node: &Node, width: f32) -> Option<String> {
+        self.ensure_truncated(node, width);
+        let (_, _, layout, head, tail) = self.truncated.get(&node.key)?;
+        layout.as_ref()?;
+        let text = display_text(node);
+        let start = text[..*head].trim_end();
+        Some(match tail {
+            Some((from, _)) => format!("{start}…{}", &text[*from..]),
+            None => format!("{start}…"),
+        })
     }
     fn wrap_width(&self, id: NodeKey, width: Option<f32>) -> Option<f32> {
         if self.nowrap.contains(&id) {
@@ -2059,13 +2416,16 @@ impl TextEngine {
     /// followed by "…", fits the clamp (or the width for a nowrap line). The cut is read off
     /// the glyphs of the line the ellipsis ends, as laid out already, so the ellipsized text is
     /// shaped once (again only where shaping across the cut widens it past the width).
+    /// `ellipsis-start` and `ellipsis-middle` keep the longest end (or start and end, each about
+    /// half the room) of a single line that does not wrap.
     fn ensure_truncated(&mut self, node: &Node, width: f32) {
         let cached = self.truncated.get(&node.key);
-        if cached.is_some_and(|(bits, _, _, _)| *bits == width.to_bits()) {
+        if cached.is_some_and(|(bits, _, _, _, _)| *bits == width.to_bits()) {
             return;
         }
-        let known_advance = cached.and_then(|(_, advance, _, _)| *advance);
-        let nowrap = self.nowrap.contains(&node.key);
+        let known_advance = cached.and_then(|(_, advance, _, _, _)| *advance);
+        // An `Input` keeps one line (shaped `NoWrap`): cut as a nowrap text.
+        let nowrap = self.nowrap.contains(&node.key) || node.kind == "input";
         let clamp = self.clamps.get(&node.key).copied().unwrap_or(1);
         let wrap = if nowrap { None } else { Some(width) };
         self.drawn.remove(&node.key);
@@ -2093,9 +2453,11 @@ impl TextEngine {
         let too_wide = layout.width() > width + 0.5 && (nowrap || layout.len() == 1);
         if layout.len() <= clamp && !too_wide {
             self.truncated
-                .insert(node.key, (width.to_bits(), known_advance, None, 0));
+                .insert(node.key, (width.to_bits(), known_advance, None, 0, None));
             return;
         }
+        let elide =
+            text_overflow(node).filter(|elide| *elide != Elide::End && nowrap && layout.len() == 1);
         let text = display_text(node);
         // The ellipsis ends the last line kept, or a nowrap text's first line too wide.
         let kept = layout.len().min(clamp);
@@ -2107,25 +2469,17 @@ impl TextEngine {
                     })
             })
             .unwrap_or_else(|| kept.saturating_sub(1));
-        // Each cluster end of that line, with the advance of its text before it (trailing
-        // whitespace trimmed, as the ellipsized text trims it).
-        let mut cuts: Vec<(usize, f32)> = Vec::new();
+        // The clusters of that line in text order, with their advances.
+        let mut clusters: Vec<(Range<usize>, f32)> = Vec::new();
+        let mut line_start = 0;
         if let Some(line) = layout.get(last) {
-            let mut clusters: Vec<(Range<usize>, f32)> = line
-                .runs()
-                .flat_map(|run| run.clusters())
-                .map(|cluster| (cluster.text_range(), cluster.advance()))
-                .collect();
+            clusters.extend(
+                line.runs()
+                    .flat_map(|run| run.clusters())
+                    .map(|cluster| (cluster.text_range(), cluster.advance())),
+            );
             clusters.sort_unstable_by_key(|(range, _)| range.start);
-            cuts.push((line.text_range().start, 0.0));
-            let (mut advance, mut trimmed) = (0.0_f32, 0.0_f32);
-            for (range, cluster_advance) in clusters {
-                advance += cluster_advance;
-                if !text[range.clone()].chars().all(char::is_whitespace) {
-                    trimmed = advance;
-                }
-                cuts.push((range.end, trimmed));
-            }
+            line_start = line.text_range().start;
         }
         let mut ellipsis = None;
         let ellipsis_advance = match known_advance {
@@ -2139,6 +2493,38 @@ impl TextEngine {
             }
         };
         let limit = if nowrap { width + 0.5 } else { width };
+        if let Some(elide) = elide {
+            let (result, head, tail) = self.elide_line(
+                node,
+                &text,
+                &clusters,
+                elide,
+                (limit - ellipsis_advance, limit),
+            );
+            self.truncated.insert(
+                node.key,
+                (
+                    width.to_bits(),
+                    Some(ellipsis_advance),
+                    Some(result),
+                    head,
+                    Some(tail),
+                ),
+            );
+            return;
+        }
+        // Each cluster end of that line, with the advance of its text before it (trailing
+        // whitespace trimmed, as the ellipsized text trims it).
+        let mut cuts: Vec<(usize, f32)> = Vec::with_capacity(clusters.len() + 1);
+        cuts.push((line_start, 0.0));
+        let (mut advance, mut trimmed) = (0.0_f32, 0.0_f32);
+        for (range, cluster_advance) in clusters {
+            advance += cluster_advance;
+            if !text[range.clone()].chars().all(char::is_whitespace) {
+                trimmed = advance;
+            }
+            cuts.push((range.end, trimmed));
+        }
         let mut index = cuts
             .iter()
             .rposition(|(_, advance)| advance + ellipsis_advance <= limit)
@@ -2150,7 +2536,9 @@ impl TextEngine {
             .truncated
             .remove(&node.key)
             .filter(|_| node.rich.is_none())
-            .and_then(|(_, _, layout, prefix)| Some((layout?, prefix)));
+            .and_then(|(_, _, layout, prefix, tail)| {
+                Some((layout.filter(|_| tail.is_none())?, prefix))
+            });
         while let Some(&(cut, _)) = cuts.get(index) {
             let prefix = text[..cut].trim_end();
             let built = match previous.take_if(|(_, shaped)| *shaped == prefix.len()) {
@@ -2187,8 +2575,61 @@ impl TextEngine {
                 Some(ellipsis_advance),
                 Some(result),
                 prefix,
+                None,
             ),
         );
+    }
+    /// `ellipsis-start` / `ellipsis-middle` of a one-line `text` whose `clusters` (text order,
+    /// with advances) are wider than `limit`: the layout of the start kept, "…" and the end
+    /// kept, the length of that start and where the end is in `text` and in the layout. `room`
+    /// is the limit less the ellipsis; where shaping across the cut widens the line past the
+    /// limit, a cluster more goes.
+    fn elide_line(
+        &mut self,
+        node: &Node,
+        text: &str,
+        clusters: &[(Range<usize>, f32)],
+        elide: Elide,
+        (room, limit): (f32, f32),
+    ) -> (Layout<TextBrush>, usize, (usize, usize)) {
+        let count = clusters.len();
+        let mut sums = Vec::with_capacity(count + 1);
+        sums.push(0.0_f32);
+        for (_, advance) in clusters {
+            sums.push(sums[sums.len() - 1] + advance);
+        }
+        let end_advance = |from: usize| sums[count] - sums[from];
+        // Clusters kept at the start (`head`), and the first kept at the end (`tail`).
+        let mut head = match elide {
+            Elide::Middle => sums.iter().rposition(|sum| *sum <= room / 2.0).unwrap_or(0),
+            _ => 0,
+        };
+        let mut tail = (head..=count)
+            .find(|&from| sums[head] + end_advance(from) <= room)
+            .unwrap_or(count);
+        loop {
+            let head_end = clusters
+                .get(head.wrapping_sub(1))
+                .map_or(0, |(range, _)| range.end);
+            let tail_start = clusters
+                .get(tail)
+                .map_or(text.len(), |(range, _)| range.start);
+            let start = text[..head_end].trim_end();
+            let end = text[tail_start..].trim_start();
+            let from = text.len() - end.len();
+            let at = start.len() + '…'.len_utf8();
+            let mut built =
+                self.build_spliced_layout(node, &format!("{start}…{end}"), start.len(), (from, at));
+            built.break_all_lines(None);
+            if built.width() <= limit || (head == 0 && tail == count) {
+                return (built, start.len(), (from, at));
+            }
+            if head > 0 && (tail == count || sums[head] >= end_advance(tail)) {
+                head -= 1;
+            } else {
+                tail += 1;
+            }
+        }
     }
     /// One layout per source line. With the style it was shaped with, the lines before the
     /// first change from the previous content keep their layouts as they are, and a later line
@@ -2357,9 +2798,8 @@ impl TextEngine {
                         node,
                         default_ui_generic_family(),
                     )));
-                    builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-                        node.number("lineHeight", 1.5),
-                    )));
+                    builder.push_default(StyleProperty::LineHeight(node.line_height(1.5)));
+                    push_wrap_style(&mut builder, node);
                     for span in &local {
                         push_span(&mut builder, span, node, node.font_size(14.0));
                     }
@@ -2386,9 +2826,7 @@ impl TextEngine {
                 None => {
                     let mut builder = self.context.ranged_builder(&mut self.fonts, "", 1.0, true);
                     builder.push_default(StyleProperty::FontSize(node.font_size(14.0)));
-                    builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-                        node.number("lineHeight", 1.5),
-                    )));
+                    builder.push_default(StyleProperty::LineHeight(node.line_height(1.5)));
                     (builder.build(""), None, Vec::new())
                 }
             };
@@ -2623,6 +3061,12 @@ impl TextEngine {
         } else {
             width.map(|w| w.max(0.0))
         };
+        let break_at = match wrap {
+            Some(at) if at == 0.0 && self.break_word.contains(&id) => {
+                Some(min_content_break(layout, true))
+            }
+            _ => wrap,
+        };
         // Layout asks for the same text at a handful of widths on every pass
         // (min-content, max-content, the final width), and a window resize asks
         // again for every text: answer repeats from the cache, and any width at
@@ -2674,7 +3118,7 @@ impl TextEngine {
                 self.measure_scratch = Some((Arc::downgrade(shared), (**shared).clone()));
             }
             let (_, copy) = self.measure_scratch.as_mut().expect("set above");
-            copy.break_all_lines(wrap);
+            copy.break_all_lines(break_at);
             copy
         } else {
             // Breaking for a measure undoes how `draw` and `prepare` broke and aligned it.
@@ -2688,7 +3132,7 @@ impl TextEngine {
             let Some(layout) = self.layouts.get_mut(&id).map(Arc::make_mut) else {
                 return (0.0, 0.0);
             };
-            layout.break_all_lines(wrap);
+            layout.break_all_lines(break_at);
             layout
         };
         let mut height = layout.height();
@@ -2943,6 +3387,7 @@ impl TextEngine {
             width,
             visible_y,
             scroll_x,
+            editing,
         } = area;
         if node.kind == "markdown" {
             #[cfg(test)]
@@ -2997,7 +3442,7 @@ impl TextEngine {
             return;
         }
         let gutter_width = self.code_gutter_width(node);
-        let ellipsis = text_ellipsis(node);
+        let ellipsis = text_ellipsis(node) && !editing;
         if ellipsis {
             self.ensure_truncated(node, width.max(0.0));
         }
@@ -3006,7 +3451,7 @@ impl TextEngine {
             && self
                 .truncated
                 .get(&node.key)
-                .is_some_and(|(_, _, layout, _)| layout.is_some());
+                .is_some_and(|(_, _, layout, _, _)| layout.is_some());
         let wrap = if matches!(
             node.kind.as_str(),
             "text" | "markdown" | "textarea" | "input"
@@ -3039,7 +3484,7 @@ impl TextEngine {
             let layout = if truncated {
                 self.truncated
                     .get_mut(&node.key)
-                    .and_then(|(_, _, layout, _)| layout.as_mut())
+                    .and_then(|(_, _, layout, _, _)| layout.as_mut())
             } else {
                 self.layouts.get_mut(&node.key).map(Arc::make_mut)
             };
@@ -3072,18 +3517,15 @@ impl TextEngine {
                 self.drawn.insert(node.key, key);
             }
         }
-        let layout: &Layout<TextBrush> = if truncated {
-            match self
-                .truncated
-                .get(&node.key)
-                .and_then(|(_, _, layout, _)| layout.as_ref())
-            {
-                Some(layout) => layout,
-                None => return,
+        // The node's runs lie in a truncated layout where its start and end were kept.
+        let (layout, window): (&Layout<TextBrush>, shape::RunWindow) = if truncated {
+            match self.truncated.get(&node.key) {
+                Some((_, _, Some(layout), head, tail)) => (layout, (*head, *tail)),
+                _ => return,
             }
         } else {
             match self.layouts.get(&node.key) {
-                Some(layout) => layout,
+                Some(layout) => (layout, (usize::MAX, None)),
                 None => return,
             }
         };
@@ -3163,10 +3605,14 @@ impl TextEngine {
         };
         if node.kind == "text" && node.extra().runs.is_array() {
             let text = display_text(node);
-            for run in text_runs(node, text.len(), &text) {
+            let runs = shape::window_runs(node, &text, window);
+            for run in &runs {
                 let Some(background) = run.style["background"].as_str() else {
                     continue;
                 };
+                if !run.style["padding"].is_null() || !run.style["radius"].is_null() {
+                    continue;
+                }
                 let anchor = Cursor::from_byte_index(layout, run.start, Affinity::Downstream);
                 let focus = Cursor::from_byte_index(layout, run.end, Affinity::Upstream);
                 for (rect, _) in Selection::new(anchor, focus).geometry(layout) {
@@ -3182,6 +3628,9 @@ impl TextEngine {
                         ),
                     );
                 }
+            }
+            for chip in text_chips(&runs) {
+                draw_chip(target, layout, &chip, origin, scale);
             }
         }
         draw_layout(target, layout, origin, color, scale);
@@ -3602,9 +4051,7 @@ impl TextEngine {
         builder.push_default(StyleProperty::FontFamily(font_family_from_name(
             node.string("fontFamily", "monospace"),
         )));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-            node.number("lineHeight", 1.5),
-        )));
+        builder.push_default(StyleProperty::LineHeight(node.line_height(1.5)));
         if matches!(row.kind, DiffRowKind::Header | DiffRowKind::Hunk) {
             builder.push_default(StyleProperty::FontWeight(FontWeight::new(650.0)));
         }
@@ -3660,9 +4107,7 @@ impl TextEngine {
         builder.push_default(StyleProperty::FontFamily(font_family_from_name(
             node.string("fontFamily", "monospace"),
         )));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-            node.number("lineHeight", 1.5),
-        )));
+        builder.push_default(StyleProperty::LineHeight(node.line_height(1.5)));
         let mut layout = compact(builder.build(value));
         layout.break_all_lines(None);
         layout
@@ -3819,21 +4264,88 @@ impl TextEngine {
             }
             return result;
         }
+        // Hidden text lies under the ellipsis.
+        if let Some((layout, head, (from, at))) = self.elided(id) {
+            let start = if start <= head {
+                start
+            } else if start < from {
+                head
+            } else {
+                start - from + at
+            };
+            let end = if end <= head {
+                end
+            } else if end <= from {
+                at
+            } else {
+                end - from + at
+            };
+            return layout_range_rects(layout, start, end);
+        }
         let Some(layout) = self.broken_layout(id, width) else {
             return vec![];
         };
-        let anchor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
-        let focus = Cursor::from_byte_index(layout, end, Affinity::Upstream);
-        Selection::new(anchor, focus)
-            .geometry(layout)
-            .into_iter()
-            .map(|(mut rect, _)| {
-                let dy = shifted_y(layout, rect.y0) - rect.y0;
-                rect.y0 += dy;
-                rect.y1 += dy;
-                rect
-            })
-            .collect()
+        layout_range_rects(layout, start, end)
+    }
+    /// Whether the text of `id` runs right to left (its first paragraph's direction).
+    pub fn is_rtl(&self, id: NodeKey) -> bool {
+        if let Some(text) = self.chunked.get(&id) {
+            return text
+                .chunks
+                .first()
+                .is_some_and(|chunk| chunk.layout.is_rtl());
+        }
+        self.layouts.get(&id).is_some_and(|layout| layout.is_rtl())
+    }
+    /// Where the lines of `id` broken at `width` reach sideways (`layout_line_extent`).
+    pub fn line_extent(&mut self, id: NodeKey, width: Option<f32>) -> (f32, f32) {
+        if self.chunked.contains_key(&id) {
+            return self.chunk_line_extent(id, width);
+        }
+        self.broken_layout(id, width)
+            .map_or((0.0, 0.0), layout_line_extent)
+    }
+    /// `range_rects` of the text `start..end` shows: none over the ellipsis, which hides the rest
+    /// (an inline run's ink).
+    pub fn shown_range_rects(
+        &mut self,
+        id: NodeKey,
+        start: usize,
+        end: usize,
+        width: Option<f32>,
+    ) -> Vec<parley::BoundingBox> {
+        let Some((_, head, (from, _))) = self.elided(id) else {
+            return self.range_rects(id, start, end, width);
+        };
+        let mut rects = self.range_rects(id, start, end.min(head), width);
+        rects.extend(self.range_rects(id, start.max(from), end, width));
+        rects
+    }
+    /// A one-line static text cut at its start or middle as last painted (`elide_line`): that
+    /// layout, the end of the start kept, and where the end kept starts in the text and in the
+    /// layout. Its runs, selection and pointer go by what it shows.
+    fn elided(&self, id: NodeKey) -> Option<(&Layout<TextBrush>, usize, (usize, usize))> {
+        if self.truncated.is_empty() || !self.nowrap.contains(&id) {
+            return None;
+        }
+        let (_, _, layout, head, tail) = self.truncated.get(&id)?;
+        Some((layout.as_ref()?, *head, (*tail)?))
+    }
+    /// The baseline of the line at `y` (as `range_rects` places lines) of a text shaped as one
+    /// layout; `None` for markdown and chunked texts.
+    pub fn line_baseline(&mut self, id: NodeKey, y: f64, width: Option<f32>) -> Option<f64> {
+        if self.chunked.contains_key(&id) || self.markdown_lines.contains_key(&id) {
+            return None;
+        }
+        let layout = self.broken_layout(id, width)?;
+        let offsets = shifted_line_extents(layout).map(|extents| shifted_line_offsets(&extents).0);
+        let last = layout.len().checked_sub(1)?;
+        layout.lines().enumerate().find_map(|(index, line)| {
+            let offset = offsets.as_ref().map_or(0.0, |offsets| offsets[index]);
+            let metrics = line.metrics();
+            (y < f64::from(metrics.block_max_coord + offset) || index == last)
+                .then(|| f64::from(metrics.baseline + offset))
+        })
     }
     pub fn index_at(&mut self, id: NodeKey, x: f32, y: f32, width: Option<f32>) -> Option<usize> {
         self.hit_at(id, x, y, width).map(|(index, _)| index)
@@ -3865,6 +4377,19 @@ impl TextEngine {
             let cursor = Cursor::from_point(&line.layout, x + scroll, (y - line.y).max(0.0));
             return Some((
                 (line.range.start + cursor.index()).min(line.content_end),
+                cursor.affinity() == Affinity::Upstream,
+            ));
+        }
+        // Past the ellipsis' start: at the end of the text it hides, or in the end kept.
+        if let Some((layout, head, (from, at))) = self.elided(id) {
+            let cursor = Cursor::from_point(layout, x, y);
+            let index = cursor.index();
+            return Some((
+                if index <= head {
+                    index
+                } else {
+                    index.max(at) - at + from
+                },
                 cursor.affinity() == Affinity::Upstream,
             ));
         }

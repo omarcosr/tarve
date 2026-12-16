@@ -96,7 +96,7 @@ export const STYLE_KEYS: readonly (readonly [name: string, values?: readonly str
   ["fontFeatureSettings"],
   ["textTransform", ["none", "uppercase", "lowercase", "capitalize"]],
   ["whiteSpace", ["normal", "nowrap", "pre", "pre-wrap", "pre-line"]],
-  ["textOverflow", ["clip", "ellipsis"]],
+  ["textOverflow", ["clip", "ellipsis", "ellipsis-start", "ellipsis-middle"]],
   ["lineClamp"],
   ["textDecorationStyle", ["solid", "double", "dotted", "dashed", "wavy"]],
   ["lineHeight"],
@@ -165,6 +165,12 @@ export const STYLE_KEYS: readonly (readonly [name: string, values?: readonly str
   ["dark"],
   ["baselineShift"],
   ["windowBackdrop", ["none", "blur"]],
+  ["wordBreak", ["normal", "break-all", "keep-all"]],
+  ["overflowWrap", ["normal", "anywhere", "break-word"]],
+  ["textIndent"],
+  ["textDecorationColor"],
+  ["textDecorationThickness"],
+  ["textUnderlineOffset"],
 ];
 
 /** Node fields by wire id (`NODE_PROPS`). */

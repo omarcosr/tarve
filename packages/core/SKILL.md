@@ -159,8 +159,11 @@ Main `style` keys (numbers are logical px; lengths also take `"50%"` and viewpor
   `align`: `start center end stretch baseline`; `justify`: `start center end between around evenly`.
 - Paint: `background` (colour or gradient string/object), `foreground` (text colour), `borderColor`,
   `radius`, `opacity`, `boxShadow`, `textShadow`, `transform`, `cursor`, `pointerEvents`, `userSelect`.
-- Text: `fontSize fontWeight fontFamily fontStyle lineHeight` (a multiple, not px) `letterSpacing textAlign
-  whiteSpace textOverflow lineClamp textTransform textDecoration`.
+- Text: `fontSize fontWeight fontFamily fontStyle lineHeight` (a multiple, or `"20px"`) `letterSpacing textAlign
+  whiteSpace wordBreak overflowWrap textIndent textOverflow` (`clip ellipsis ellipsis-start ellipsis-middle`)
+  `lineClamp textTransform textDecoration textDecorationStyle textDecorationColor textDecorationThickness
+  textUnderlineOffset`. A run inside text with `background` plus `padding`/`radius` gets a rounded box per
+  line it wraps onto (inline code chips). `<TextArea wrap="off">` keeps lines whole and scrolls sideways.
 - States and variants: `hover focus focusVisible active disabled groupHover` (with `group: true` on an
   ancestor) `focusWithin dark first last odd even sm md lg xl 2xl portrait landscape motionReduce`.
 
@@ -177,7 +180,7 @@ update your state in the callback.
 | `Button` | `variant` (`default secondary outline ghost destructive`), `size` (`sm default lg`), `disabled`, `onClick` |
 | `Pressable` | any clickable box: `onClick onDoubleClick onPointerDown onPointerUp onContextMenu onLongPress onHover disabled focusable` |
 | `Input` | `value onChange onSubmit placeholder type` (`text password email number search tel url`) `readOnly maxLength autoFocus` |
-| `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus` |
+| `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus wrap` |
 | `Checkbox`, `Switch` | `checked label onCheckedChange disabled` (`label` is required) |
 | `Select` | `id` (required) `value options={[{ value, label }]} onValueChange placeholder` |
 | `RadioGroup` | `value options onValueChange orientation` |
@@ -422,7 +425,7 @@ typing, logs, metrics, reload). Config: `{ "mcpServers": { "tarve": { "command":
 - One `<Window>` root per view; node `id`s must be unique (a duplicate throws). `Select`, `Tooltip`,
   `DropdownMenu`, `AnimatePresence` and variable-height `VirtualList` require an `id`.
 - Style keys are Tarve's: text colour is `foreground` (or `Text`'s `color` prop), corners are `radius`,
-  `justify: "between"` not `"space-between"`, `lineHeight` is a multiple. No `em`, `rem`, `calc()`.
+  `justify: "between"` not `"space-between"`, `lineHeight` is a multiple or `"Npx"`. No `em`, `rem`, `calc()`.
   Intrinsic HTML elements also accept `color`, `backgroundColor`, `borderRadius`, `alignItems`.
 - Flex items do not shrink below their content unless `minWidth: 0` / `minHeight: 0`: long text in a
   `Row` overflows otherwise. Give text a width, `flex: 1` plus `minWidth: 0`, or `lineClamp`.

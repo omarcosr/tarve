@@ -1348,12 +1348,16 @@ impl Node {
         }
     }
     pub fn insets(&self, key: &str) -> [f32; 4] {
-        let value = &self.style[key];
-        if let Some(n) = value.as_f64() {
-            return [n as f32; 4];
-        }
-        ["top", "right", "bottom", "left"].map(|side| value[side].as_f64().unwrap_or(0.0) as f32)
+        insets(&self.style[key])
     }
+}
+
+/// An `Insets` value (top, right, bottom, left): a number for every side, or `{ top, right, bottom, left }`.
+pub(crate) fn insets(value: &Value) -> [f32; 4] {
+    if let Some(n) = value.as_f64() {
+        return [n as f32; 4];
+    }
+    ["top", "right", "bottom", "left"].map(|side| value[side].as_f64().unwrap_or(0.0) as f32)
 }
 
 #[derive(Clone, Debug, Deserialize)]

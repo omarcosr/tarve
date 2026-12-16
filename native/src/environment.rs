@@ -54,10 +54,43 @@ pub(crate) fn scaled_hasher() -> std::hash::DefaultHasher {
     hasher
 }
 
+/// CSS `line-height`: a number is a multiple of each run's font size, `"Npx"` a length, scaled by
+/// the system's text size as font sizes are (or lines would be too short for their glyphs).
+pub(crate) fn line_height(value: &serde_json::Value, fallback: f32) -> parley::LineHeight {
+    if let Some(multiple) = value.as_f64().map(|n| n as f32).filter(|n| n.is_finite()) {
+        return parley::LineHeight::FontSizeRelative(multiple);
+    }
+    value
+        .as_str()
+        .and_then(|value| value.strip_suffix("px"))
+        .and_then(|px| px.trim().parse::<f32>().ok())
+        .filter(|px| px.is_finite() && *px >= 0.0)
+        .map_or(parley::LineHeight::FontSizeRelative(fallback), |px| {
+            parley::LineHeight::Absolute(px * text_scale())
+        })
+}
+
+/// The height of a line of text set at `font_size` under `line_height`.
+pub(crate) fn line_box(line_height: parley::LineHeight, font_size: f32) -> f32 {
+    match line_height {
+        parley::LineHeight::Absolute(px) => px,
+        parley::LineHeight::FontSizeRelative(multiple)
+        | parley::LineHeight::MetricsRelative(multiple) => multiple * font_size,
+    }
+}
+
 impl Node {
     /// `fontSize` (or the kind's default) scaled by the system's text size.
     pub fn font_size(&self, fallback: f32) -> f32 {
         self.number("fontSize", fallback) * text_scale()
+    }
+    /// `lineHeight` (`fallback` when unset: a multiple), see `line_height`.
+    pub fn line_height(&self, fallback: f32) -> parley::LineHeight {
+        line_height(&self.style["lineHeight"], fallback)
+    }
+    /// The height of a line of this text set at `font_size`.
+    pub fn line_height_px(&self, font_size: f32, fallback: f32) -> f32 {
+        line_box(self.line_height(fallback), font_size)
     }
 }
 

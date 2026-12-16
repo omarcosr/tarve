@@ -126,6 +126,12 @@ export interface StateStyle {
   /** Thumb shadows, as `boxShadow` (object, list or CSS string; `inset` paints inside the thumb). */
   thumbShadow?: BoxShadow | readonly BoxShadow[] | string;
   textDecoration?: TextDecoration;
+  /** CSS `text-decoration-color` of the box's `textDecoration` (and of a text run's); default the text colour. */
+  textDecorationColor?: string;
+  /** CSS `text-decoration-thickness` in px; `auto` (the default) follows the font size. */
+  textDecorationThickness?: number | "auto";
+  /** CSS `text-underline-offset`: the underline's top edge this many px below the baseline; `auto` (the default) is Tarve's own place. */
+  textUnderlineOffset?: number | "auto";
   /** Text, button, Input and TextArea text. Offset copy, optionally blurred. */
   /** Object form, or CSS text-shadow syntax such as "1px 2px 4px #0006". */
   textShadow?: TextShadow | string;
@@ -198,8 +204,23 @@ export interface Style extends StateStyle {
   /** CSS `scrollbar-width` on scroll boxes and text areas: `none` hides the bar (still scrollable), `thin` narrows it. */
   scrollbarWidth?: "auto" | "thin" | "none";
   textTransform?: "none" | "uppercase" | "lowercase" | "capitalize";
+  /** A `TextArea` with `nowrap` or `pre` keeps its lines whole and scrolls sideways (HTML `wrap="off"`). */
   whiteSpace?: "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line";
-  textOverflow?: "clip" | "ellipsis"; lineClamp?: number;
+  /** CSS `word-break`: `break-all` breaks inside words anywhere, `keep-all` keeps CJK runs together. */
+  wordBreak?: "normal" | "break-all" | "keep-all";
+  /**
+   * CSS `overflow-wrap`: a word wider than its line breaks inside (`anywhere` also narrows the box's
+   * min-content width to one character, `break-word` does not).
+   */
+  overflowWrap?: "normal" | "anywhere" | "break-word";
+  /** CSS `text-indent` in px: the first line starts this far in (negative hangs it out). */
+  textIndent?: number;
+  /**
+   * `ellipsis` cuts the end, `ellipsis-start` the start and `ellipsis-middle` the middle of a line
+   * that does not fit (a `nowrap` text with `overflow: hidden`, or an `Input` at rest); clamped
+   * lines (`lineClamp`) end in an ellipsis.
+   */
+  textOverflow?: "clip" | "ellipsis" | "ellipsis-start" | "ellipsis-middle"; lineClamp?: number;
   /** CSS `transform: matrix(a, b, c, d, e, f)` with `transform-origin: 0 0`, inside `transform`. */
   transformMatrix?: [number, number, number, number, number, number];
   /** CSS `clip-path: path([nonzero | evenodd,] "<svg path>")` in the box's coordinates. */
@@ -208,8 +229,8 @@ export interface Style extends StateStyle {
   textDecorationStyle?: "solid" | "double" | "dotted" | "dashed" | "wavy";
   /** CSS `overflow`: `hidden`/`clip` clip children to the box and let it shrink below its content. */
   overflow?: "visible" | "hidden" | "clip";
-  /** Line height as a multiple of the font size (CSS unitless `line-height`), not px. */
-  lineHeight?: number;
+  /** CSS `line-height`: a number is a multiple of the font size (unitless), `"20px"` a length. */
+  lineHeight?: number | `${number}px`;
   /**
    * CSS `text-align`. `start`/`end` follow the text direction; `left`/`right` are physical and never flip
    * for right-to-left text; `match-parent` takes the parent's value with `start`/`end` resolved against the
@@ -330,7 +351,13 @@ export type NativeImageSource =
 /** A styled range of a text node, in UTF-8 byte offsets; `id` makes it a click target. */
 export interface TextRun {
   start: number; end: number; id?: string;
-  /** Run overrides; `textDecoration` may combine lines ("underline line-through") as in CSS. */
+  /**
+   * Run overrides; `textDecoration` may combine lines ("underline line-through") as in CSS. A run's
+   * `background` with `padding` or `radius` is a box of its own on each line it spans (CSS
+   * `box-decoration-break: clone`): the glyphs' height grown by the padding, its left and right
+   * padding kept clear at the run's two ends, in 1/16px steps up to 4095.9375px (a wider side
+   * clamps there). Adjacent runs with the same three values are one box.
+   */
   style: Partial<Omit<Style, "textDecoration">> & {
     textDecoration?: string;
     /** CSS `vertical-align: super | sub`: baseline shift in px, up. */

@@ -323,6 +323,7 @@ fn cpu_target_rasterizes_default_ui_digits_at_stats_weights() {
                     width: 252.0,
                     visible_y: (0.0, 64.0),
                     scroll_x: 0.0,
+                    editing: false,
                 },
                 Color::from_rgb8(20, 20, 20),
                 1.0,

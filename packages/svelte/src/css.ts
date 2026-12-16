@@ -136,10 +136,10 @@ function length(part: string, property: string, context: CssContext): number | u
 
 function cssValue(property: string, raw: string, context: CssContext): unknown {
   const value = raw.trim();
-  // `line-height: 20px` is a length; Tarve's lineHeight is a multiple of the font size.
-  if (property === "lineHeight") {
-    const px = /^(\d*\.?\d+)px$/.exec(value);
-    if (px) return Number(px[1]) / context.fontSize;
+  // A number is a multiple of the font size; a length (`20px`, `1.5rem`, `2em`) is Tarve's `"Npx"`.
+  if (property === "lineHeight" && !/^\d*\.?\d+$/.test(value)) {
+    const px = length(value, property, context);
+    if (px !== undefined) return `${px}px`;
   }
   const parts = words(value);
   // Percentages stay CSS text per side (`padding: 5% 10%`): native resolves them against the box.
@@ -370,7 +370,7 @@ function sideColor(style: Record<string, unknown>, side: string, value: string):
 
 export function cssStyle(declarations: Map<string, string> | Iterable<[string, string]> | string, context: CssContext = DEFAULT_CONTEXT, variables?: ReadonlyMap<string, string>): Record<string, unknown> {
   const entries = [...(typeof declarations === "string" ? parseDeclarations(declarations) : declarations)];
-  // `em` lengths and a px `line-height` are of the element's own font size when the rule sets one.
+  // `em` lengths are of the element's own font size when the rule sets one.
   const ownSize = entries.findLast(([name]) => name === "font-size");
   if (ownSize && !/em$|%$/.test(ownSize[1].trim())) {
     const size = length(ownSize[1].trim(), "fontSize", context);
@@ -382,7 +382,7 @@ export function cssStyle(declarations: Map<string, string> | Iterable<[string, s
     const raw = resolveMath(rawValue.includes("var(") ? substitute(rawValue, variables) : rawValue, context);
     if (!raw) continue;
     let property = camelCase(name);
-    // `em` and a px `line-height` are of the element's own font size once the rule sets it.
+    // `em` lengths are of the element's own font size once the rule sets it.
     if (typeof style.fontSize === "number" && context.fontSize !== style.fontSize) context = { ...context, fontSize: style.fontSize };
     if (property === "border" || property === "outline" || /^border(Top|Right|Bottom|Left)$/.test(property)) {
       const side = /^border(Top|Right|Bottom|Left)$/.exec(property)?.[1]?.toLowerCase();

@@ -36,8 +36,17 @@ describe("Svelte CSS", () => {
     expect(cssStyle("transform: none")).toEqual({ transform: {} });
     expect(cssStyle("transform: scale(2) translateX(10px)").transformMatrix).toBeDefined();
     expect(cssStyle("font: italic 600 14px/20px Inter, sans-serif; width: 50vw", { width: 1000, height: 800, fontSize: 16 })).toEqual({
-      fontStyle: "italic", fontWeight: 600, fontSize: 14, lineHeight: 20 / 14, fontFamily: "Inter, sans-serif", width: 500,
+      fontStyle: "italic", fontWeight: 600, fontSize: 14, lineHeight: "20px", fontFamily: "Inter, sans-serif", width: 500,
     });
+  });
+
+  test("a line-height length is a px line box whatever the font size; a number stays a multiple", () => {
+    const context = { width: 1000, height: 800, fontSize: 16 };
+    expect(cssStyle("font-size: 20px; line-height: 30px", context)).toEqual({ fontSize: 20, lineHeight: "30px" });
+    expect(cssStyle("line-height: 1.5rem", context)).toEqual({ lineHeight: "24px" });
+    expect(cssStyle("font-size: 10px; line-height: 2em", context)).toEqual({ fontSize: 10, lineHeight: "20px" });
+    expect(cssStyle("line-height: calc(10px + 8px)", context)).toEqual({ lineHeight: "18px" });
+    expect(cssStyle("font-size: 20px; line-height: 1.5", context)).toEqual({ fontSize: 20, lineHeight: 1.5 });
   });
 
   test("compound, descendant, child, sibling and structural selectors", () => {

@@ -43,6 +43,7 @@ mod style_inheritance;
 mod surface_boxes;
 mod text_align;
 mod text_geometry;
+mod text_style;
 mod titlebar_index;
 mod window_options;
 

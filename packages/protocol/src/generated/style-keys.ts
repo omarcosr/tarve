@@ -163,6 +163,12 @@ export const STYLE_KEYS = [
   "motionSafe",
   "dark",
   "windowBackdrop",
+  "wordBreak",
+  "overflowWrap",
+  "textIndent",
+  "textDecorationColor",
+  "textDecorationThickness",
+  "textUnderlineOffset",
 ] as const;
 export type StyleKey = (typeof STYLE_KEYS)[number];
 
@@ -207,6 +213,9 @@ export const STATE_STYLE_KEYS = [
   "textShadow",
   "boxShadow",
   "transform",
+  "textDecorationColor",
+  "textDecorationThickness",
+  "textUnderlineOffset",
 ] as const;
 export type StateStyleKey = (typeof STATE_STYLE_KEYS)[number];
 
@@ -333,7 +342,7 @@ export const STYLE_KEY_KINDS = {
   textOverflow: "enum",
   lineClamp: "number",
   textDecorationStyle: "enum",
-  lineHeight: "number",
+  lineHeight: "mixed",
   textAlign: "enum",
   userSelect: "enum",
   transition: "object",
@@ -399,6 +408,12 @@ export const STYLE_KEY_KINDS = {
   dark: "style",
   baselineShift: "number",
   windowBackdrop: "enum",
+  wordBreak: "enum",
+  overflowWrap: "enum",
+  textIndent: "number",
+  textDecorationColor: "color",
+  textDecorationThickness: "mixed",
+  textUnderlineOffset: "mixed",
 } as const;
 
 /** The accepted strings of each enum key. */
@@ -421,13 +436,15 @@ export const STYLE_ENUMS = {
   fontStyle: ["normal", "italic", "oblique"],
   textTransform: ["none", "uppercase", "lowercase", "capitalize"],
   whiteSpace: ["normal", "nowrap", "pre", "pre-wrap", "pre-line"],
-  textOverflow: ["clip", "ellipsis"],
+  textOverflow: ["clip", "ellipsis", "ellipsis-start", "ellipsis-middle"],
   textDecorationStyle: ["solid", "double", "dotted", "dashed", "wavy"],
   textAlign: ["start", "center", "end", "justify", "left", "right", "match-parent"],
   userSelect: ["auto", "text", "none", "all"],
   scrollbarWidth: ["auto", "thin", "none"],
   pointerEvents: ["auto", "block", "delegate", "none"],
   windowBackdrop: ["none", "blur"],
+  wordBreak: ["normal", "break-all", "keep-all"],
+  overflowWrap: ["normal", "anywhere", "break-word"],
 } as const;
 
 /** Properties `motionFrom` and AnimatePresence enter/exit values take. */

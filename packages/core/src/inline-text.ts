@@ -30,7 +30,7 @@ const INLINE_CONTROLS = new Set(["input", "button", "select", "textarea", "meter
 /** Where a child of the text lies in its lines (native text layout puts an inline box there). */
 const INLINE_OBJECT = "\uFFFC";
 
-const RUN_KEYS = ["fontWeight", "fontStyle", "fontSize", "fontFamily", "foreground", "background", "textDecoration", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "textTransform", "baselineShift", "textDecorationStyle"] as const;
+const RUN_KEYS = ["fontWeight", "fontStyle", "fontSize", "fontFamily", "foreground", "background", "textDecoration", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "textTransform", "baselineShift", "textDecorationStyle", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset", "padding", "radius"] as const;
 type RunStyle = Record<string, unknown>;
 /** A run of text; `signal`'s value in place of `text` when it is bound to one; `object` when it holds children's places. */
 type Piece = { text: string; style: RunStyle; id?: string; transform?: string; signal?: Signal<unknown>; object?: true } | { br: true };

@@ -24,7 +24,7 @@ var inlineTags = map[string]S{
 	"abbr":  {},
 }
 
-var runKeys = []string{"fontWeight", "fontStyle", "fontSize", "fontFamily", "foreground", "background", "textDecoration", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "textTransform", "baselineShift", "textDecorationStyle"}
+var runKeys = []string{"fontWeight", "fontStyle", "fontSize", "fontFamily", "foreground", "background", "textDecoration", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "textTransform", "baselineShift", "textDecorationStyle", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset", "padding", "radius"}
 
 // OpenExternal opens a link's href (<a href>) with the system handler; set by the app.
 var OpenExternal = func(href string) {}

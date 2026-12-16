@@ -1571,6 +1571,8 @@ pub struct Entry {
 #[derive(Default)]
 struct EntryRare {
     /// Sideways scroll of a single-line `Input`'s text in its content box (see `input_scroll_x`).
+    /// For a `TextArea` that keeps its lines whole, where its scroll range starts in its text's
+    /// coordinates: left of 0 where right-to-left lines overflow (`scroll_x` counts from there).
     input_scroll_x: f64,
     virtual_anchor: Option<VirtualRowAnchor>,
     virtual_following_tail: bool,
@@ -1611,9 +1613,20 @@ impl Entry {
         self.rare.get_or_insert_with(Box::default)
     }
 
-    /// Sideways scroll of a single-line `Input`'s text in its content box (`Tree::input_scroll_x`).
+    /// Sideways scroll of a single-line `Input`'s text in its content box (`Tree::input_scroll_x`);
+    /// a `TextArea`'s scroll origin (`EntryRare::input_scroll_x`).
     pub(crate) fn input_scroll_x(&self) -> f64 {
         self.rare.as_deref().map_or(0.0, |rare| rare.input_scroll_x)
+    }
+
+    /// Moves a `TextArea`'s sideways scroll range to start at `origin` (`EntryRare::input_scroll_x`),
+    /// its text kept where it shows.
+    fn set_scroll_origin_x(&mut self, origin: f64) {
+        let previous = self.input_scroll_x();
+        if previous.to_bits() != origin.to_bits() {
+            self.scroll_x += previous - origin;
+            self.rare_mut().input_scroll_x = origin;
+        }
     }
 
     fn virtual_anchor(&self) -> Option<&VirtualRowAnchor> {
@@ -2358,6 +2371,17 @@ fn pins_layout(node: &Node) -> bool {
         )
 }
 
+/// A text's `textDecoration` lines as the box setting it draws them (`text_decoration_paint_for`):
+/// `None` for what it leaves `auto` (the text colour, a thickness by font size, Tarve's own
+/// underline place).
+#[derive(Default)]
+struct DecorationPaint {
+    style: crate::text::DecorationStyle,
+    color: Option<Color>,
+    thickness: Option<f64>,
+    offset: Option<f64>,
+}
+
 /// A textarea's text width and visible height inside its padding and border.
 fn textarea_viewport(node: &Node, rect: BoxRect) -> (f32, f64) {
     let pad = node.insets("padding");
@@ -2365,6 +2389,28 @@ fn textarea_viewport(node: &Node, rect: BoxRect) -> (f32, f64) {
     let width = (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
     let height = (rect.height() - (pad[0] + pad[2] + border[0] + border[2]) as f64).max(0.0);
     (width, height)
+}
+
+/// Where a `TextArea` that keeps its lines whole scrolls sideways, in its text's coordinates:
+/// its content box `[0, width]` and its lines past it. Left-to-right lines that start in it
+/// reach their longest line and the caret after it (as an `Input`'s); right-to-left ones
+/// overflow on the left, with a pixel for the caret after a line that overflows on the right.
+fn textarea_line_extent(
+    text: &mut crate::text::TextEngine,
+    key: NodeKey,
+    width: f32,
+) -> (f64, f64) {
+    let (low, high) = text.line_extent(key, Some(width));
+    if low >= 0.0 && !text.is_rtl(key) {
+        let longest = f64::from(text.measure(key, Some(width)).0);
+        return (0.0, (longest + 1.0).max(f64::from(width)));
+    }
+    let width = f64::from(width);
+    let high = f64::from(high);
+    (
+        f64::from(low),
+        if high > width { high + 1.0 } else { width },
+    )
 }
 
 fn is_link(node: &Node) -> bool {
@@ -5819,7 +5865,7 @@ impl Tree {
             && ((entry.node.kind == "scroll" && entry.node.extra().virtual_list.is_none())
                 || entry.node.kind == "textarea");
         let horizontal = entry.node.scroll_orientation == ScrollOrientation::Horizontal;
-        let (before_x, before_y) = (entry.scroll_x, entry.scroll);
+        let (mut before_x, before_y) = (entry.scroll_x, entry.scroll);
         let (was_rect, was_bounds) = (entry.rect, entry.bounds);
         let at_end = follow
             && if horizontal {
@@ -5846,6 +5892,18 @@ impl Tree {
                 + f64::from(self.text.code_gutter_inset(&entry.node))
                 - viewport)
                 .max(0.0)
+        } else if entry.node.kind == NodeKind::Textarea {
+            let (low, high, width) = if crate::text::field_nowrap(&entry.node) {
+                let (width, _) = textarea_viewport(&entry.node, entry.rect);
+                let (low, high) = textarea_line_extent(&mut self.text, id, width);
+                (low, high, f64::from(width))
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            // An origin the text moved is no scroll.
+            before_x += entry.input_scroll_x() - low;
+            entry.set_scroll_origin_x(low);
+            (high - low - width).max(0.0)
         } else {
             0.0
         };
@@ -6144,8 +6202,7 @@ impl Tree {
             else {
                 return;
             };
-            let line_height =
-                (node.font_size(13.0) * node.number("lineHeight", 1.5)).max(1.0) as f64;
+            let line_height = node.line_height_px(node.font_size(13.0), 1.5).max(1.0) as f64;
             (
                 0.0,
                 row as f64 * line_height,
@@ -6547,8 +6604,9 @@ impl Tree {
         "none".into()
     }
 
-    /// `text-decoration-style` of the box whose `text-decoration` applies.
-    fn text_decoration_style_for(&self, id: &str) -> crate::text::DecorationStyle {
+    /// How the box whose `text-decoration` applies draws it: its `text-decoration-style`, and
+    /// its `text-decoration-color`, `-thickness` and `text-underline-offset` in its state.
+    fn text_decoration_paint_for(&self, id: &str) -> DecorationPaint {
         let mut current = Some(id);
         while let Some(current_id) = current {
             let Some(entry) = self.entries.get(current_id) else {
@@ -6559,14 +6617,26 @@ impl Tree {
                 continue;
             }
             let state = self.visual_state_for(current_id, &entry.node);
-            if visual_value(&entry.node, "textDecoration", state).is_string() {
-                return entry.node.style["textDecorationStyle"]
-                    .as_str()
-                    .map_or_else(Default::default, crate::text::DecorationStyle::parse);
+            let node = &entry.node;
+            if visual_value(node, "textDecoration", state).is_string() {
+                return DecorationPaint {
+                    style: node.style["textDecorationStyle"]
+                        .as_str()
+                        .map_or_else(Default::default, crate::text::DecorationStyle::parse),
+                    color: visual_value(node, "textDecorationColor", state)
+                        .as_str()
+                        .map(color),
+                    thickness: visual_value(node, "textDecorationThickness", state)
+                        .as_f64()
+                        .filter(|thickness| thickness.is_finite() && *thickness >= 0.0),
+                    offset: visual_value(node, "textUnderlineOffset", state)
+                        .as_f64()
+                        .filter(|offset| offset.is_finite()),
+                };
             }
             current = self.entries.parent_of(entry);
         }
-        Default::default()
+        DecorationPaint::default()
     }
 
     fn link_foreground_for(&self, id: &str) -> Option<String> {
@@ -6678,6 +6748,7 @@ impl Tree {
                     width,
                     visible_y,
                     scroll_x: 0.0,
+                    editing: false,
                 },
                 color(&foreground),
                 scale,
@@ -7917,6 +7988,7 @@ impl Tree {
                 width: available_width,
                 visible_y: visible_text_y,
                 scroll_x: if node.kind == "code" { scroll_x } else { 0.0 },
+                editing: self.focused.as_deref() == Some(id),
             };
             if let Some(gradient) = &foreground_gradient {
                 self.text
@@ -7926,8 +7998,8 @@ impl Tree {
                     .draw(target, render_node, text_area, color(&foreground), scale);
             }
             let decoration = self.text_decoration_for(id);
-            let decoration_style = self.text_decoration_style_for(id);
             if decoration != "none" {
+                let paint = self.text_decoration_paint_for(id);
                 if let Some(source_clip) = code_source_clip {
                     target.push_clip(Fill::NonZero, transform, &source_clip);
                 }
@@ -7938,13 +8010,28 @@ impl Tree {
                         "text" | "markdown" | "textarea" | "input"
                     )
                     .then_some(available_width);
-                    let thickness = f64::from((node.font_size(14.0) * 0.06).clamp(1.0, 2.0));
+                    let thickness = paint.thickness.unwrap_or_else(|| {
+                        f64::from((node.font_size(14.0) * 0.06).clamp(1.0, 2.0))
+                    });
+                    let line_color = paint.color.unwrap_or_else(|| color(&foreground));
                     for line in
                         self.text
                             .range_rects(render_node.key, 0, display_text.len(), wrap_width)
                     {
                         let line_y = match decoration.as_str() {
-                            "underline" => y + line.y1 - thickness,
+                            // With an offset: that far below the line's baseline (CSS).
+                            "underline" => match paint.offset.and_then(|offset| {
+                                self.text
+                                    .line_baseline(
+                                        render_node.key,
+                                        (line.y0 + line.y1) * 0.5,
+                                        wrap_width,
+                                    )
+                                    .map(|baseline| baseline + offset)
+                            }) {
+                                Some(top) => y + top,
+                                None => y + line.y1 - thickness,
+                            },
                             "overline" => y + line.y0,
                             "line-through" => y + (line.y0 + line.y1) * 0.5 - thickness * 0.5,
                             _ => continue,
@@ -7952,12 +8039,12 @@ impl Tree {
                         crate::text::draw_decoration(
                             target,
                             transform,
-                            color(&foreground),
+                            line_color,
                             x + line.x0,
                             x + line.x1,
                             line_y,
                             thickness,
-                            decoration_style,
+                            paint.style,
                         );
                     }
                 }
@@ -8335,7 +8422,7 @@ impl Tree {
                 ),
             );
         }
-        if node.kind == "scroll" && scroll_max_x > 0.0 && bar > 0.0 {
+        if matches!(node.kind.as_str(), "scroll" | "textarea") && scroll_max_x > 0.0 && bar > 0.0 {
             let track = rect.width() - 12.0;
             let thumb = (track * rect.width() / (rect.width() + scroll_max_x))
                 .max(28.0)
@@ -10337,7 +10424,8 @@ impl Tree {
                 1.0
             };
             let (dx, dy) = match entry.node.kind.as_str() {
-                "textarea" => (0.0, delta_y),
+                // Sideways only for one that keeps its lines whole (`scroll_max_x` 0 otherwise).
+                "textarea" => (delta_x, delta_y),
                 "code" => {
                     let horizontal = if delta_x.abs() > f64::EPSILON {
                         delta_x
@@ -10403,7 +10491,7 @@ impl Tree {
                 return Some((id, ScrollbarAxis::Vertical, grab));
             }
         }
-        if entry.node.kind == "scroll" && entry.scroll_max_x > 0.0 {
+        if matches!(entry.node.kind.as_str(), "scroll" | "textarea") && entry.scroll_max_x > 0.0 {
             let track = rect.width() - 12.0;
             if track > 0.0
                 && self.mouse.1 >= rect.y1 - 10.0
@@ -10702,10 +10790,15 @@ impl Tree {
     /// box shows `[scroll, scroll + width]`. Like a browser's inner editor, a focused field scrolls
     /// just enough to keep the caret in view and a blurred one rests at its start (`0`; a
     /// right-to-left line that overflows starts left of `0`, where `textAlign` placed it).
+    /// A `TextArea` that keeps its lines whole scrolls as a scroll area (`scroll_x`), from where
+    /// its lines start (left of 0 when right-to-left ones overflow).
     pub(crate) fn input_scroll_x(&mut self, id: &str) -> f64 {
         let Some(entry) = self.entries.get(id) else {
             return 0.0;
         };
+        if entry.node.kind == "textarea" {
+            return entry.scroll_x + entry.input_scroll_x();
+        }
         if entry.node.kind != "input" {
             return 0.0;
         }
@@ -12407,7 +12500,7 @@ impl Tree {
                     run.id.is_some()
                         && self
                             .text
-                            .range_rects(self.key_of(&id), run.start, run.end, Some(width))
+                            .shown_range_rects(self.key_of(&id), run.start, run.end, Some(width))
                             .iter()
                             .any(|r| {
                                 f64::from(x) >= r.x0
@@ -12450,8 +12543,12 @@ impl Tree {
         if y < 0.0 {
             return None;
         }
-        let line_height =
-            f64::from((entry.node.font_size(13.0) * entry.node.number("lineHeight", 1.5)).max(1.0));
+        let line_height = f64::from(
+            entry
+                .node
+                .line_height_px(entry.node.font_size(13.0), 1.5)
+                .max(1.0),
+        );
         let index = (y / line_height).floor() as usize;
         let RichContent::Diff { rows, .. } = entry.node.rich.as_ref()?.as_ref() else {
             return None;
@@ -12741,7 +12838,13 @@ impl Tree {
         let (width, _, value) = self.textarea_metrics(id)?;
         let caret = floor_boundary(&value, self.caret.min(value.len()));
         let cursor = self.text.caret_rect(self.key_of(id), caret, Some(width))?;
-        let x = if end { width } else { 0.0 };
+        // A line kept whole may reach past the box on either side: its ends are wherever it ends.
+        let (left, right) = if crate::text::field_nowrap(&self.entries[id].node) {
+            (f32::MIN, f32::MAX)
+        } else {
+            (0.0, width)
+        };
+        let x = if end { right } else { left };
         let y = ((cursor.y0 + cursor.y1) * 0.5) as f32;
         let next = self.text.index_at(self.key_of(id), x, y, Some(width))?;
         Some(floor_boundary(&value, next.min(value.len())))
@@ -12764,9 +12867,11 @@ impl Tree {
         else {
             return;
         };
-        let content_height = self.text.measure(layout.node.key, Some(width)).1 as f64;
+        let (_, content_height) = self.text.measure(layout.node.key, Some(width));
+        let nowrap = crate::text::field_nowrap(&layout.node)
+            .then(|| textarea_line_extent(&mut self.text, layout.node.key, width));
         let entry = self.entries.get_mut(&id).unwrap();
-        entry.scroll_max = (content_height - viewport_height).max(0.0);
+        entry.scroll_max = (f64::from(content_height) - viewport_height).max(0.0);
         let next = if cursor.y0 < entry.scroll {
             cursor.y0
         } else if cursor.y1 > entry.scroll + viewport_height {
@@ -12775,6 +12880,21 @@ impl Tree {
             entry.scroll
         };
         entry.scroll = next.clamp(0.0, entry.scroll_max);
+        if let Some((low, high)) = nowrap {
+            // As an `Input`'s line: just enough to show the caret, one pixel wide.
+            let width = f64::from(width);
+            entry.set_scroll_origin_x(low);
+            entry.scroll_max_x = (high - low - width).max(0.0);
+            let shown = entry.scroll_x + low;
+            let next = if cursor.x0 < shown {
+                cursor.x0
+            } else if cursor.x0 + 1.0 > shown + width {
+                cursor.x0 + 1.0 - width
+            } else {
+                shown
+            };
+            entry.scroll_x = (next - low).clamp(0.0, entry.scroll_max_x);
+        }
     }
 
     pub fn snapshots(&self) -> Vec<Value> {

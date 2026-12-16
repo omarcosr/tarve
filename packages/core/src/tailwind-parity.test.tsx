@@ -49,7 +49,10 @@ const CLASSES = [
   "leading-none", "leading-tight", "leading-normal", "leading-6", "tracking-tight", "tracking-wide", "tracking-widest",
   "text-left", "text-center", "text-right", "uppercase", "lowercase", "capitalize", "normal-case",
   "underline", "overline", "line-through", "no-underline", "decoration-wavy", "decoration-dotted",
-  "truncate", "text-ellipsis", "text-clip", "line-clamp-2", "whitespace-nowrap", "whitespace-pre-wrap",
+  "decoration-red-500", "decoration-2", "decoration-auto", "underline-offset-4", "-underline-offset-2", "underline-offset-auto",
+  "truncate", "text-ellipsis", "text-clip", "line-clamp-2", "whitespace-nowrap", "whitespace-pre-wrap", "whitespace-pre",
+  "break-normal", "break-words", "break-all", "break-keep", "wrap-normal", "wrap-break-word", "wrap-anywhere",
+  "indent-4", "-indent-2", "indent-px", "leading-px", "text-sm/6",
   // colours
   "bg-red-500", "bg-zinc-900", "bg-slate-50", "bg-emerald-950", "bg-white", "bg-black", "bg-transparent",
   "text-white", "text-slate-400", "text-rose-700", "border-blue-200", "bg-red-500/50", "text-white/80", "border-black/10",
@@ -74,7 +77,8 @@ const CLASSES = [
   "rotate-45", "-rotate-12", "rotate-[17deg]", "skew-x-6", "-skew-y-3", "origin-top-left", "origin-bottom",
   // arbitrary values
   "p-[10px]", "w-[200px]", "w-[50%]", "h-[2rem]", "bg-[#123456]", "text-[13px]", "text-[#fff]", "rounded-[6px]", "z-[100]", "gap-[3px]",
-  "opacity-[0.3]", "tracking-[0.2em]", "leading-[1.2]", "scale-[1.02]",
+  "opacity-[0.3]", "tracking-[0.2em]", "leading-[1.2]", "leading-[20px]", "leading-[2rem]", "scale-[1.02]",
+  "indent-[10px]", "decoration-[3px]", "decoration-[#ff0000]", "underline-offset-[3px]",
   // variants
   "hover:bg-red-600", "hover:text-white", "hover:-translate-y-1", "hover:shadow-lg", "focus:ring-2", "focus-visible:ring-4",
   "active:scale-95", "active:opacity-80", "disabled:opacity-50", "disabled:cursor-not-allowed",
@@ -327,11 +331,6 @@ function expected(compiled: Decls): Decls {
     if (place) { out[`align-${place[1]}`] = normalize(`align-${place[1]}`, value); out[`justify-${place[1]}`] = normalize(`justify-${place[1]}`, value); continue; }
     out[prop] = normalize(prop, value);
   }
-  // Tailwind writes line-height in px next to the font size; Tarve keeps a multiple of it.
-  if (out["line-height"] !== undefined && Number(out["line-height"]) > 4) {
-    const font = Number(out["font-size"] ?? FONT);
-    out["line-height"] = String(Math.round((Number(out["line-height"]) / font) * 1000) / 1000);
-  }
   return out;
 }
 
@@ -424,6 +423,12 @@ function toCss(style: Style | StateStyle): Decls {
   if (s.textTransform !== undefined) out["text-transform"] = s.textTransform;
   if (s.textDecoration !== undefined) out["text-decoration-line"] = s.textDecoration;
   if (s.textDecorationStyle !== undefined) out["text-decoration-style"] = s.textDecorationStyle;
+  if (s.textDecorationColor !== undefined) out["text-decoration-color"] = s.textDecorationColor;
+  if (s.textDecorationThickness !== undefined) out["text-decoration-thickness"] = String(s.textDecorationThickness);
+  if (s.textUnderlineOffset !== undefined) out["text-underline-offset"] = String(s.textUnderlineOffset);
+  if (s.textIndent !== undefined) out["text-indent"] = String(s.textIndent);
+  if (s.wordBreak !== undefined) out["word-break"] = s.wordBreak;
+  if (s.overflowWrap !== undefined) out["overflow-wrap"] = s.overflowWrap;
   if (s.whiteSpace !== undefined) out["white-space"] = s.whiteSpace;
   if (s.textOverflow !== undefined) out["text-overflow"] = s.textOverflow;
   if (s.overflow !== undefined) out.overflow = s.overflow;

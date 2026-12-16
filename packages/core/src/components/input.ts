@@ -85,11 +85,13 @@ export interface TextAreaProps extends BaseProps, FocusProps {
   submitOnEnter?: boolean;
   /** Focus the area when it first appears (HTML `autofocus`). */
   autoFocus?: boolean;
+  /** HTML `wrap`: `off` keeps each line whole and scrolls sideways (`style.whiteSpace: "pre"`); `soft` (the default) wraps. */
+  wrap?: "soft" | "off";
   onChange?: (value: string) => void;
   onSubmit?: (value: string) => void;
 }
 
-export function TextArea({ style, value, followTail, ...props }: TextAreaProps): VNode {
+export function TextArea({ style, value, followTail, wrap, ...props }: TextAreaProps): VNode {
   return _nativeJsx("textarea", {
     ...props,
     ...(followTail ? { followTail: true } : {}),
@@ -113,6 +115,7 @@ export function TextArea({ style, value, followTail, ...props }: TextAreaProps):
       lineHeight: theme.font.lineHeight,
       fontSize: theme.font.size,
       userSelect: "text",
+      ...(wrap === "off" ? { whiteSpace: "pre" } : {}),
       ...style,
     },
   });

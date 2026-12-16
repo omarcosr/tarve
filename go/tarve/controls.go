@@ -360,15 +360,21 @@ func Diff(p Props) *VNode {
 	return jsx("diff", q)
 }
 
-// TextArea props: value, placeholder, disabled, readOnly, maxLength, followTail, submitOnEnter, onChange(string), onSubmit(string), style.
+// TextArea props: value, placeholder, disabled, readOnly, maxLength, followTail, submitOnEnter, wrap ("soft" | "off"), onChange(string), onSubmit(string), style.
 func TextArea(p Props) *VNode {
 	q := copyProps(p)
+	delete(q, "wrap")
 	if v, ok := p["value"].(string); ok {
 		q["value"] = normalizeNewlines(v)
 	}
-	q["style"] = merge(S{"width": "100%", "height": 120, "minWidth": 180, "minHeight": 72, "padding": 12, "radius": RadiusSm, "borderWidth": 1,
+	base := S{"width": "100%", "height": 120, "minWidth": 180, "minHeight": 72, "padding": 12, "radius": RadiusSm, "borderWidth": 1,
 		"borderColor": T.Border, "background": T.Input, "foreground": T.Foreground, "placeholderColor": T.Placeholder, "selectionColor": T.Selection,
-		"caretColor": T.Foreground, "lineHeight": LineHeight, "fontSize": FontSize, "userSelect": "text"}, styleOf(p))
+		"caretColor": T.Foreground, "lineHeight": LineHeight, "fontSize": FontSize, "userSelect": "text"}
+	// HTML wrap="off": each line stays whole and the area scrolls sideways.
+	if p["wrap"] == "off" {
+		base["whiteSpace"] = "pre"
+	}
+	q["style"] = merge(base, styleOf(p))
 	return nativeJsx("textarea", q)
 }
 

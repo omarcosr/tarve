@@ -568,4 +568,20 @@ describe("control kit", () => {
     expect(log?.followTail).toBe(true);
     expect((tree.nodes.get("plain") as Record<string, unknown> | undefined)?.followTail).toBeUndefined();
   });
+
+  test("wrap=\"off\" keeps a TextArea's lines whole, as HTML's textarea, and style still wins", () => {
+    const tree = compileTree(
+      <Window>
+        <TextArea id="off" value="a" wrap="off" />
+        <textarea id="html" value="b" wrap="off" />
+        <TextArea id="styled" value="c" wrap="off" style={{ whiteSpace: "pre-wrap" }} />
+        <TextArea id="soft" value="d" />
+      </Window>,
+    );
+    expect(tree.nodes.get("off")?.style.whiteSpace).toBe("pre");
+    expect(tree.nodes.get("html")?.style.whiteSpace).toBe("pre");
+    expect(tree.nodes.get("styled")?.style.whiteSpace).toBe("pre-wrap");
+    expect(tree.nodes.get("soft")?.style.whiteSpace).toBeUndefined();
+    expect((tree.nodes.get("off") as Record<string, unknown> | undefined)?.wrap).toBeUndefined();
+  });
 });

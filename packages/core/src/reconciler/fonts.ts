@@ -6,7 +6,7 @@ import { theme } from "../theme";
  * theme font is the initial value at the root; Code, Diff and `<code>` set
  * monospace explicitly, like the user-agent style sheet.
  */
-export const INHERITED_FONT = ["fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace", "textShadow"] as const;
+export const INHERITED_FONT = ["fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace", "textShadow", "wordBreak", "overflowWrap", "textIndent"] as const;
 export const INHERITED_FONT_SET: ReadonlySet<string> = new Set(INHERITED_FONT);
 /** The computed value of `text-align: match-parent` under a parent whose computed value is `parent`. */
 export function matchParentTextAlign(parent: unknown): string {
@@ -47,7 +47,7 @@ export function finishStyle(
     fontStyle.fontFamily ??= theme.font.family;
   }
   let ownFont = parentFont;
-  // A style has a few keys; INHERITED_FONT has thirteen.
+  // A style has a few keys; INHERITED_FONT has seventeen.
   for (const key in fontStyle) {
     if (!INHERITED_FONT_SET.has(key)) continue;
     const value = fontStyle[key];

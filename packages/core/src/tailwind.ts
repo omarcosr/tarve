@@ -56,6 +56,10 @@ const STATIC: Record<string, Out> = {
   "line-through": { textDecoration: "line-through" }, "no-underline": { textDecoration: "none" },
   "decoration-solid": { textDecorationStyle: "solid" }, "decoration-double": { textDecorationStyle: "double" },
   "decoration-dotted": { textDecorationStyle: "dotted" }, "decoration-dashed": { textDecorationStyle: "dashed" }, "decoration-wavy": { textDecorationStyle: "wavy" },
+  "decoration-auto": { textDecorationThickness: "auto" }, "underline-offset-auto": { textUnderlineOffset: "auto" },
+  "break-normal": { wordBreak: "normal", overflowWrap: "normal" }, "break-words": { overflowWrap: "break-word" },
+  "break-all": { wordBreak: "break-all" }, "break-keep": { wordBreak: "keep-all" },
+  "wrap-normal": { overflowWrap: "normal" }, "wrap-break-word": { overflowWrap: "break-word" }, "wrap-anywhere": { overflowWrap: "anywhere" },
   "tabular-nums": { fontVariantNumeric: "tabular-nums" }, "normal-nums": { fontVariantNumeric: "normal" },
   "slashed-zero": { fontVariantNumeric: "slashed-zero" },
   "select-none": { userSelect: "none" }, "select-text": { userSelect: "text" }, "select-all": { userSelect: "all" }, "select-auto": { userSelect: "auto" },
@@ -319,8 +323,22 @@ const HANDLERS: Record<string, Handler> = {
     if (named !== undefined) { out.lineHeight = named; return; }
     const raw = arbitrary(value);
     if (raw !== undefined && /^\d*\.?\d+$/.test(raw)) { out.lineHeight = Number(raw); return; }
-    const resolved = length(raw ?? value, false);
-    if (typeof resolved === "number") out.lineHeight = Math.round((resolved / fontSizeOf(out)) * 1000) / 1000;
+    const resolved = raw !== undefined ? px(raw) : length(value, false);
+    if (typeof resolved === "number") out.lineHeight = `${resolved}px`;
+  },
+  indent: (out, value, negative) => {
+    const resolved = length(value, false);
+    if (typeof resolved === "number") out.textIndent = negative ? -resolved : resolved;
+  },
+  decoration: (out, value) => {
+    const thickness = px(arbitrary(value) ?? value);
+    if (thickness !== undefined) { out.textDecorationThickness = thickness; return; }
+    const resolved = color(value);
+    if (resolved !== undefined) out.textDecorationColor = resolved;
+  },
+  "underline-offset": (out, value, negative) => {
+    const offset = px(arbitrary(value) ?? value);
+    if (offset !== undefined) out.textUnderlineOffset = negative ? -offset : offset;
   },
   tracking: (out, value, negative) => {
     const em = TRACKING[value];

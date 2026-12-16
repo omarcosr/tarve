@@ -3,6 +3,10 @@ use super::*;
 
 /// Content hash, style hash and whether the text is a button's.
 pub(super) type ShapeKey = (u64, u64, bool);
+/// The node's runs a shaped string carries: those within its first `.0` bytes and, with `.1`
+/// `(from, at)`, those over the node's text from byte `from`, moved to byte `at` (a truncated
+/// copy keeps the text's start and end around its ellipsis).
+pub(super) type RunWindow = (usize, Option<(usize, usize)>);
 /// A layout shaped ahead, broken into unwrapped lines, with its min-content size.
 pub(super) type Preshaped = (Layout<TextBrush>, Option<(f32, f32)>);
 
@@ -22,12 +26,21 @@ fn preshape_part(
 ) -> Vec<(ShapeKey, Preshaped)> {
     part.iter()
         .map(|(key, node, content)| {
-            let mut layout = shape_text(fonts, context, node, content, content.len(), None, None);
+            let mut layout = shape_text(
+                fonts,
+                context,
+                node,
+                content,
+                (content.len(), None),
+                None,
+                None,
+            );
             // Layout asks a text for its min-content size (wrapped at 0) first.
             let min_content =
                 (node.kind == "text" && !text_nowrap(node) && text_line_clamp(node).is_none())
                     .then(|| {
-                        layout.break_all_lines(Some(0.0));
+                        let at = min_content_break(&layout, overflow_wrap_break_word(node));
+                        layout.break_all_lines(Some(at));
                         let mut height = layout.height();
                         if let Some(extents) = shifted_line_extents(&layout) {
                             height += shifted_line_offsets(&extents).1;
@@ -219,7 +232,18 @@ impl TextEngine {
         content: &str,
         run_limit: usize,
     ) -> Layout<TextBrush> {
-        self.build_text_layout_at(node, content, run_limit, None)
+        self.shape_window(node, content, (run_limit, None), None)
+    }
+    /// `build_text_layout` of a truncated copy whose end, from byte `tail.1`, is the node's
+    /// text from byte `tail.0`: its runs there move with it.
+    pub(super) fn build_spliced_layout(
+        &mut self,
+        node: &Node,
+        content: &str,
+        head: usize,
+        tail: (usize, usize),
+    ) -> Layout<TextBrush> {
+        self.shape_window(node, content, (head, Some(tail)), None)
     }
     /// `build_text_layout` of the part of the node's text starting at byte `offset` (a
     /// chunk): only the rich spans over that part, moved to its start. With it, whether
@@ -229,6 +253,15 @@ impl TextEngine {
         node: &Node,
         content: &str,
         run_limit: usize,
+        offset: Option<(usize, bool)>,
+    ) -> Layout<TextBrush> {
+        self.shape_window(node, content, (run_limit, None), offset)
+    }
+    fn shape_window(
+        &mut self,
+        node: &Node,
+        content: &str,
+        runs: RunWindow,
         offset: Option<(usize, bool)>,
     ) -> Layout<TextBrush> {
         // A tab has no glyph (fonts draw it as a missing-glyph box): shape it as a
@@ -256,7 +289,7 @@ impl TextEngine {
             &mut self.context,
             node,
             content,
-            run_limit,
+            runs,
             tab_spacing.map(|spacing| (spacing, tabs)),
             offset,
         )
@@ -296,9 +329,50 @@ pub(super) fn shape_text(
     context: &mut LayoutContext<TextBrush>,
     node: &Node,
     content: &str,
-    run_limit: usize,
+    window: RunWindow,
     tabs: Option<(f32, Vec<usize>)>,
     offset: Option<(usize, bool)>,
+) -> Layout<TextBrush> {
+    let runs = window_runs(node, content, window);
+    let chips = text_chips(&runs);
+    let shape = |fonts: &mut FontContext,
+                 context: &mut LayoutContext<TextBrush>,
+                 padding: &[(Range<usize>, ChipSpacing)]| {
+        build_layout(
+            fonts,
+            context,
+            node,
+            (content, &runs),
+            tabs.as_ref(),
+            offset,
+            padding,
+        )
+    };
+    let mut layout = shape(fonts, context, &[]);
+    if chips.is_empty() {
+        return layout;
+    }
+    // Where its lines place a box's sides and the clusters beside them (right-to-left text puts
+    // them elsewhere than its logical ends), and which clusters shape as one there.
+    layout.break_all_lines(None);
+    let padding = chip_padding(&chips, |chip, edge| {
+        visual_chip_edges(&layout, content, chip, &chips, edge);
+    });
+    if padding.is_empty() {
+        return layout;
+    }
+    shape(fonts, context, &padding)
+}
+
+/// `shape_text` with the extra letter spacing that keeps padded run boxes clear (`chip_padding`).
+fn build_layout(
+    fonts: &mut FontContext,
+    context: &mut LayoutContext<TextBrush>,
+    node: &Node,
+    (content, runs): (&str, &[TextRun<'_>]),
+    tabs: Option<&(f32, Vec<usize>)>,
+    offset: Option<(usize, bool)>,
+    padding: &[(Range<usize>, ChipSpacing)],
 ) -> Layout<TextBrush> {
     let mut builder = context.ranged_builder(fonts, content, 1.0, true);
     builder.push_default(StyleProperty::FontSize(node.font_size(14.0)));
@@ -312,14 +386,15 @@ pub(super) fn shape_text(
         node,
         default_ui_generic_family(),
     )));
-    builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-        node.number("lineHeight", 1.5),
-    )));
-    // A single-line `Input` breaks at its content box (so `textAlign` has a line box to
-    // align in) but never wraps: an overflowing line scrolls sideways instead.
-    if node.kind == "input" {
+    let line_height = node.line_height(1.5);
+    builder.push_default(StyleProperty::LineHeight(line_height));
+    // A single-line `Input` (and a `TextArea` that keeps its lines) breaks at its content box
+    // (so `textAlign` has a line box to align in) but never wraps: an overflowing line scrolls
+    // sideways instead.
+    if node.kind == "input" || field_nowrap(node) {
         builder.push_default(StyleProperty::TextWrapMode(parley::TextWrapMode::NoWrap));
     }
+    push_wrap_style(&mut builder, node);
     if matches!(node.string("fontStyle", "normal"), "italic" | "oblique") {
         builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
     }
@@ -354,22 +429,52 @@ pub(super) fn shape_text(
             }
         }
     }
-    for run in text_runs(node, run_limit.min(content.len()), content) {
+    for run in runs {
         push_text_style(
             &mut builder,
             run.style,
             run.start..run.end,
-            (node.font_size(14.0), node.number("lineHeight", 1.5)),
+            (node.font_size(14.0), line_height),
         );
     }
     if let Some((spacing, tabs)) = tabs {
         let base = node.style["letterSpacing"].as_f64().unwrap_or(0.0) as f32;
-        for index in tabs {
+        for &index in tabs {
             builder.push(
                 StyleProperty::LetterSpacing(base + spacing),
                 index..index + 1,
             );
         }
+    }
+    for (range, amount) in padding {
+        let base = letter_spacing_at(node, runs, range.start);
+        builder.push(
+            StyleProperty::LetterSpacing(base + amount.px()),
+            range.clone(),
+        );
+        // Letter spacing turns optional ligatures off; a ligature spaced whole (`spaced_range`)
+        // stays one where the text's own spacing kept it.
+        if base == 0.0 && content[range.clone()].graphemes(true).nth(1).is_some() {
+            let features = match features_at(node, runs, range.start) {
+                Some(features) => format!("\"liga\" 1, \"clig\" 1, {features}"),
+                None => "\"liga\" 1, \"clig\" 1".to_string(),
+            };
+            builder.push(
+                StyleProperty::FontFeatures(parley::FontFeatures::Source(std::borrow::Cow::Owned(
+                    features,
+                ))),
+                range.clone(),
+            );
+        }
+        // Its brush as the runs set it, with the same steps: paint finds a box's side there.
+        let mut brush = runs
+            .iter()
+            .rev()
+            .filter(|run| run.start <= range.start && range.start < run.end)
+            .find_map(|run| run_brush(run.style, (node.font_size(14.0), line_height)))
+            .unwrap_or_default();
+        brush.4 = *amount;
+        builder.push(StyleProperty::Brush(brush), range.clone());
     }
     // A text's U+FFFC holds one of its children (a control in its lines), sized as the layout
     // places it (`TextEngine::measure_inline`); none is shaped as a glyph.
@@ -386,7 +491,174 @@ pub(super) fn shape_text(
             });
         }
     }
-    compact(builder.build(content))
+    let mut layout = compact(builder.build(content));
+    // CSS `text-indent`: the text's first line, not each chunk's.
+    if let Some(indent) = node.style["textIndent"]
+        .as_f64()
+        .filter(|indent| indent.is_finite() && *indent != 0.0)
+        && offset.is_none_or(|(at, _)| at == 0)
+    {
+        layout.set_text_indent(indent as f32, parley::IndentOptions::default());
+    }
+    layout
+}
+
+/// The node's runs over `content` as `window` places them (`RunWindow`). `content` is the
+/// shaped string or, for its head, the node's own text: the two agree there.
+pub(super) fn window_runs<'a>(
+    node: &'a Node,
+    content: &str,
+    (run_limit, tail): RunWindow,
+) -> Vec<TextRun<'a>> {
+    let mut runs = text_runs(node, run_limit.min(content.len()), content);
+    if let Some((from, at)) = tail {
+        let source = display_text(node);
+        runs.extend(
+            text_runs(node, source.len(), &source)
+                .into_iter()
+                .filter(|run| run.end > from)
+                .map(|run| TextRun {
+                    start: run.start.max(from) - from + at,
+                    end: run.end - from + at,
+                    ..run
+                }),
+        );
+    }
+    runs
+}
+
+/// The letter spacing the node's runs give the character at `index`, else the node's own.
+fn letter_spacing_at(node: &Node, runs: &[TextRun<'_>], index: usize) -> f32 {
+    runs.iter()
+        .rev()
+        .find(|run| run.start <= index && index < run.end)
+        .and_then(|run| run.style["letterSpacing"].as_f64())
+        .or_else(|| node.style["letterSpacing"].as_f64())
+        .unwrap_or(0.0) as f32
+}
+
+/// The font features the node's runs give the character at `index`, else the node's own.
+fn features_at(node: &Node, runs: &[TextRun<'_>], index: usize) -> Option<String> {
+    runs.iter()
+        .rev()
+        .filter(|run| run.start <= index && index < run.end)
+        .find_map(|run| font_features(run.style))
+        .or_else(|| font_features(&node.style))
+}
+
+/// The side of a padded run box a cluster's extra letter spacing keeps clear. Letter spacing
+/// lies right of a cluster, so the right padding goes on the box's rightmost cluster and the
+/// left padding on the cluster left of the box.
+#[derive(Clone, Copy)]
+enum ChipEdge {
+    Right,
+    Left,
+}
+
+/// Each cluster's extra letter spacing that keeps padded run boxes' sides clear (`text_chips`),
+/// in text order: `edges` names, for a box, those clusters on each line it spans. A box's right
+/// padding meets the next box's left one.
+fn chip_padding(
+    chips: &[TextChip<'_>],
+    mut edges: impl FnMut(&TextChip<'_>, &mut dyn FnMut(Range<usize>, ChipEdge)),
+) -> Vec<(Range<usize>, ChipSpacing)> {
+    let mut extra: Vec<(Range<usize>, ChipSpacing)> = Vec::new();
+    for chip in chips {
+        edges(chip, &mut |range, edge| {
+            let amount = ChipSpacing::from_px(match edge {
+                ChipEdge::Right => chip.padding[1],
+                ChipEdge::Left => chip.padding[3],
+            });
+            if amount.0 == 0 {
+                return;
+            }
+            match extra.iter_mut().find(|(at, _)| *at == range) {
+                Some((_, total)) => *total = total.saturating_add(amount),
+                None => extra.push((range, amount)),
+            }
+        });
+    }
+    extra.sort_unstable_by_key(|(range, _)| range.start);
+    extra
+}
+
+/// `chip_padding`'s clusters as the unpadded `layout`'s lines (broken where the text breaks)
+/// order them: on each line of the box, its rightmost cluster and the one left of it. A line
+/// that wraps elsewhere keeps no room for a side its spacing went to another line for
+/// (`draw_chip` paints none there).
+fn visual_chip_edges(
+    layout: &Layout<TextBrush>,
+    content: &str,
+    chip: &TextChip<'_>,
+    chips: &[TextChip<'_>],
+    edge: &mut dyn FnMut(Range<usize>, ChipEdge),
+) {
+    let ink =
+        |cluster: &parley::Cluster<'_, TextBrush>| !content[cluster.text_range()].contains('\n');
+    for line in layout.lines() {
+        let range = line.text_range();
+        if range.end <= chip.range.start || chip.range.end <= range.start {
+            continue;
+        }
+        let clusters: Vec<parley::Cluster<'_, TextBrush>> =
+            line.runs().flat_map(|run| run.visual_clusters()).collect();
+        let inside = |cluster: &parley::Cluster<'_, TextBrush>| {
+            chip.range.contains(&cluster.text_range().start) && ink(cluster)
+        };
+        let Some(left) = clusters.iter().position(inside) else {
+            continue;
+        };
+        let right = clusters.iter().rposition(inside).unwrap_or(left);
+        edge(
+            spaced_range(&clusters[right], &chip.range, true, chips),
+            ChipEdge::Right,
+        );
+        if let Some(before) = left.checked_sub(1).map(|index| &clusters[index])
+            && ink(before)
+        {
+            edge(
+                spaced_range(before, &chip.range, false, chips),
+                ChipEdge::Left,
+            );
+        }
+    }
+}
+
+/// The text whose letter spacing keeps a box's side clear beside `cluster` (`inside` the box
+/// or out of it): all of the atom it shapes in (a ligature, which spacing a part of would break)
+/// when that lies on its side of the box and no box of `chips` has a side inside it, else the
+/// cluster alone, as CSS breaks shaping at a padded box's side.
+fn spaced_range(
+    cluster: &parley::Cluster<'_, TextBrush>,
+    chip: &Range<usize>,
+    inside: bool,
+    chips: &[TextChip<'_>],
+) -> Range<usize> {
+    let mut first = *cluster;
+    while first.is_ligature_continuation()
+        && let Some(previous) = first.previous_logical()
+    {
+        first = previous;
+    }
+    let mut last = *cluster;
+    while let Some(next) = last
+        .next_logical()
+        .filter(parley::Cluster::is_ligature_continuation)
+    {
+        last = next;
+    }
+    let atom = first.text_range().start..last.text_range().end;
+    let own_side = if inside {
+        chip.start <= atom.start && atom.end <= chip.end
+    } else {
+        atom.end <= chip.start || chip.end <= atom.start
+    };
+    let splits = |at: usize| atom.start < at && at < atom.end;
+    let whole = own_side
+        && !chips
+            .iter()
+            .any(|other| splits(other.range.start) || splits(other.range.end));
+    if whole { atom } else { cluster.text_range() }
 }
 
 /// U+FFFC OBJECT REPLACEMENT CHARACTER: where a text's child lies in its lines.
