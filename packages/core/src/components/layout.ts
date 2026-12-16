@@ -22,16 +22,22 @@ export interface ViewProps extends Omit<BaseProps, "style" | "children">, DropTa
   onOutsideClick?: () => void;
   dragRegion?: boolean;
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
-  /** On a View, Row or Column: takes keyboard focus without click activation (see `Surface` `focusable`). */
+  /**
+   * On a View, Row, Column or Scroll: takes keyboard focus without click activation (see `Surface`
+   * `focusable`). A focused Scroll scrolls with the arrows, Page Up/Down, Space and Home/End.
+   */
   focusable?: boolean;
-  /** Focus it when it first appears (HTML `autofocus`): a Pressable, or a View, Row or Column with `focusable`. */
+  /** Focus it when it first appears (HTML `autofocus`): a Pressable, or a View, Row, Column or Scroll with `focusable`. */
   autoFocus?: boolean;
   /**
    * With `focusable`: Escape pressed while it has focus (it keeps focus; overlays' onEscape does not run).
    * Without it, an overlay's close: the topmost open node's `onEscape` runs on Escape (Modal, Combobox, Command).
    */
   onEscape?: () => void;
-  /** With `focusable`: each named key pressed while it has focus, after Tarve handled it. */
+  /**
+   * With `focusable`: each named key pressed while it has focus, after Tarve handled it. The keys are
+   * then its own: they do not scroll the Scroll around it (as a DOM keydown calling `preventDefault`).
+   */
   onKeyDown?: (key: string) => void;
 }
 

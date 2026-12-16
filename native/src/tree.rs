@@ -58,6 +58,7 @@ pub(crate) use image_decode::{DecodeTarget, DecodedImage, RemoteJob, decode_remo
 use image_decode::{is_remote_image, prepare_image, rgba_image_data};
 mod inherit;
 mod interactivity;
+mod key_scroll;
 mod keyframes;
 mod long_press;
 mod multi_click;
@@ -748,7 +749,7 @@ pub(crate) fn key_reveals_focus(key: &str, editable_focus: bool) -> bool {
         .unwrap_or(key);
     match unshifted {
         "Tab" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End"
-        | "PageUp" | "PageDown" => true,
+        | "ModHome" | "ModEnd" | "PageUp" | "PageDown" => true,
         "Enter" | "Space" => !editable_focus,
         _ => false,
     }
@@ -845,6 +846,8 @@ struct ScrollAnimation {
     wheel: bool,
     /// Per-ms rate a smooth scroll that replaced a running one goes on at (`carry_tail`).
     carry: f64,
+    /// A key's trip to the end (`End`): heads for where the end is at each frame.
+    to_end: bool,
 }
 
 impl ScrollAnimation {
@@ -861,6 +864,7 @@ impl ScrollAnimation {
             duration_ms,
             wheel: false,
             carry,
+            to_end: false,
         }
     }
 
@@ -2164,6 +2168,16 @@ pub struct Tree {
     /// pointer ticks visit only animating nodes instead of the whole tree.
     animating: HashSet<String>,
     pub focused: Option<String>,
+    /// The node that had focus before it went, for the keys that scroll with nothing focused.
+    last_focused: Option<String>,
+    /// `last_focused` is what remains of a focused node that went away (not a blur or a press
+    /// elsewhere): keys keep scrolling there, wherever the pointer is, as Chromium's focus
+    /// navigation starting point stays where a removed focused node was.
+    focus_gone: bool,
+    /// A variable virtual list End took to its end, and the offset it left it at: it stays at
+    /// its end as the rows there are rendered and come out taller or shorter than estimated
+    /// (`restore_virtual_anchors`), unless scrolled away from there meanwhile.
+    key_end: Option<(String, f64)>,
     pub(crate) focus_visible: bool,
     pressed: Option<String>,
     long_press: long_press::LongPress,
@@ -2181,6 +2195,8 @@ pub struct Tree {
     active_linger: Option<String>,
     drag_threshold: f64,
     pub mouse: (f64, f64),
+    /// Where the pointer left the window, (-1, -1) before it first did.
+    pointer_left_at: (f64, f64),
     caret: usize,
     selection_anchor: Option<usize>,
     text_dragging: bool,
@@ -2944,6 +2960,9 @@ impl Tree {
             vertical_goal: None,
             animating: HashSet::default(),
             focused: None,
+            last_focused: None,
+            focus_gone: false,
+            key_end: None,
             focus_visible: false,
             pressed: None,
             long_press: Default::default(),
@@ -2957,6 +2976,7 @@ impl Tree {
             active_linger: None,
             drag_threshold: DRAG_THRESHOLD,
             mouse: (-1.0, -1.0),
+            pointer_left_at: (-1.0, -1.0),
             caret: 0,
             selection_anchor: None,
             text_dragging: false,
@@ -3170,6 +3190,11 @@ impl Tree {
                 animation.start_ms = now - 1000.0 / 60.0;
                 self.scroll_animations.insert(id.clone(), animation);
             }
+            if animation.to_end {
+                // Rows laid out on the way can outgrow their estimate.
+                animation.to = self.entries[&id].scroll_max;
+                self.scroll_animations.insert(id.clone(), animation);
+            }
             let (offset, _, done) = animation.at(now);
             let mut events = self.scroll_to(&id, offset);
             if !animation.wheel {
@@ -3180,6 +3205,9 @@ impl Tree {
             self.pending_layout_events.extend(events);
             if done {
                 self.scroll_animations.remove(&id);
+                if animation.to_end {
+                    self.key_end_arrived(&id, self.entries[&id].scroll);
+                }
             }
         }
     }
@@ -3413,6 +3441,21 @@ impl Tree {
         self.root = root.id.clone();
         let key = self.key_for(&old, &root.id);
         self.insert(root, key, &mut old, None);
+        // As `remove_entries` does: a focused node gone leaves its nearest remaining ancestor.
+        if let Some(id) = self
+            .focused
+            .as_deref()
+            .filter(|id| !self.entries.contains_key(*id))
+        {
+            let mut parent = old.get(id).and_then(|entry| entry.parent);
+            while let Some(key) = parent.filter(|key| !self.entries.contains_key(*key)) {
+                parent = old.get(key).and_then(|entry| entry.parent);
+            }
+            if let Some(key) = parent {
+                self.last_focused = Some(self.entries.id(key).to_string());
+                self.focus_gone = true;
+            }
+        }
         self.rebuild_index();
         self.blocked_dirty = true;
         self.refresh_blocked_subtrees();
@@ -4478,6 +4521,26 @@ impl Tree {
                     .map_err(|error| error.to_string())?;
             }
         }
+        // A focused node going away leaves its nearest remaining ancestor as where focus last
+        // was: keys pressed with nothing focused scroll around it (a virtual list's row
+        // scrolled out of its window).
+        if let Some(mut key) = self
+            .focused
+            .as_deref()
+            .and_then(|id| self.entries.key(id))
+            .filter(|key| remove_keys.contains(key))
+        {
+            while remove_keys.contains(&key) {
+                match self.entries[key].parent {
+                    Some(parent) => key = parent,
+                    None => break,
+                }
+            }
+            if !remove_keys.contains(&key) {
+                self.last_focused = Some(self.entries.id(key).to_string());
+                self.focus_gone = true;
+            }
+        }
         let removed = self.entries.remove_all(remove_keys);
         self.retired_entries.reserve(removed.len());
         for removed in removed {
@@ -5031,6 +5094,27 @@ impl Tree {
         }
     }
     fn restore_virtual_anchors(&mut self) {
+        // The list End took to its end stays there while it was left there; on its way, the
+        // ease heads for the end itself.
+        let easing_to_end = self.key_end.as_ref().is_some_and(|(id, _)| {
+            self.scroll_animations
+                .get(id)
+                .is_some_and(|animation| animation.to_end)
+        });
+        let mut following_end = self
+            .key_end
+            .as_ref()
+            .filter(|(id, at)| {
+                !easing_to_end
+                    && self
+                        .entries
+                        .get(id)
+                        .is_some_and(|entry| (entry.scroll - at).abs() <= 0.5)
+            })
+            .map(|(id, _)| id.clone());
+        if following_end.is_none() && !easing_to_end {
+            self.key_end = None;
+        }
         let lists: Vec<VirtualListRestore> = self
             .index
             .virtual_lists
@@ -5041,7 +5125,8 @@ impl Tree {
                 Some(VirtualListRestore {
                     list_id: list_id.clone(),
                     anchor: entry.virtual_anchor().cloned(),
-                    following_tail: entry.virtual_following_tail(),
+                    following_tail: entry.virtual_following_tail()
+                        || following_end.as_ref() == Some(list_id),
                     initial_layout: entry.virtual_initial_layout(),
                     bottom_aligned: metadata.alignment == "bottom",
                     scroll_request: metadata
@@ -5061,6 +5146,13 @@ impl Tree {
             scroll_request,
         } in lists
         {
+            // A scrollToItem takes the list away from End's trip, as a wheel or a drag does.
+            if scroll_request.is_some()
+                && self.key_end.as_ref().is_some_and(|(id, _)| *id == list_id)
+            {
+                self.key_end = None;
+                following_end = None;
+            }
             let Some(list) = self.entries.get(&list_id) else {
                 continue;
             };
@@ -5151,6 +5243,12 @@ impl Tree {
                 }
                 .into(),
             );
+        }
+        // Once the last rows are rendered, the end is no estimate: End's trip is over.
+        if let Some(id) = following_end
+            && let Some(scroll) = self.entries.get(&id).map(|list| list.scroll)
+        {
+            self.key_end_arrived(&id, scroll);
         }
     }
     fn measure_virtual_rows(&mut self) {
@@ -8452,6 +8550,10 @@ impl Tree {
     }
 
     fn hit_root(&self, scroll_only: bool) -> Option<String> {
+        self.hit_root_at(scroll_only, self.mouse.into())
+    }
+
+    fn hit_root_at(&self, scroll_only: bool, mouse: vello::kurbo::Point) -> Option<String> {
         let root_rect = self.entries[&self.root].rect;
         let portals = &self.portal_order;
         for portal in portals.iter().rev() {
@@ -8464,20 +8566,13 @@ impl Tree {
                 self.ancestor_scroll_offset(portal),
                 self.portal_clip(portal, root_rect),
                 scroll_only,
-                self.mouse.into(),
+                mouse,
                 layer.muted,
             ) {
                 return Some(id);
             }
         }
-        self.hit(
-            &self.root,
-            Vec2::ZERO,
-            root_rect,
-            scroll_only,
-            self.mouse.into(),
-            false,
-        )
+        self.hit(&self.root, Vec2::ZERO, root_rect, scroll_only, mouse, false)
     }
 
     fn selectable_text_hit_root(&self) -> Option<String> {
@@ -9233,7 +9328,15 @@ impl Tree {
             // dialog must not paint a keyboard ring on its first control.
             let keyboard = self.focus_visible;
             self.ime_cancel();
-            self.focused = None;
+            // A removed one left its nearest remaining ancestor there (`remove_entries`).
+            if let Some(id) = self
+                .focused
+                .take()
+                .filter(|id| self.entries.contains_key(id))
+            {
+                self.last_focused = Some(id);
+                self.focus_gone = false;
+            }
             self.focus_visible = false;
             self.caret = 0;
             self.selection_anchor = None;
@@ -9813,6 +9916,9 @@ impl Tree {
         for (id, ..) in std::mem::take(&mut self.last_pointer_report) {
             events.push(json_event!({"type":"pointerLeave", "id":id}));
         }
+        if self.mouse.0 >= 0.0 {
+            self.pointer_left_at = self.mouse;
+        }
         self.mouse = (-1.0, -1.0);
         self.refresh_hover_chain();
         if let Some(id) = self.hovered.take() {
@@ -9828,6 +9934,9 @@ impl Tree {
         self.static_text_dragging = false;
         self.ime_cancel();
         let blurred = self.focused.take();
+        if blurred.is_some() {
+            self.last_focused.clone_from(&blurred);
+        }
         self.focus_visible = false;
         if blurred.is_some() || self.pressed.take().is_some() {
             self.caret = 0;
@@ -9847,6 +9956,7 @@ impl Tree {
         self.text_dragging = false;
         self.ime_cancel();
         let blurred = self.focused.take();
+        self.last_focused.clone_from(&blurred);
         self.focus_visible = false;
         self.caret = 0;
         self.selection_anchor = None;
@@ -9923,6 +10033,7 @@ impl Tree {
     /// that take it, then what the press does.
     pub fn pointer_down(&mut self) -> Vec<Event> {
         self.press.unit = None;
+        self.focus_gone = false;
         let target = self.hit_root(false);
         let mut events = self.report_press_down(0, target.clone());
         events.extend(self.press_primary(target));
@@ -10927,6 +11038,17 @@ impl Tree {
         self.static_selected_text()
     }
     pub fn key(&mut self, key: &str) -> Vec<Event> {
+        let editable_focus = self
+            .focused
+            .as_deref()
+            .and_then(|id| self.entries.get(id))
+            .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"));
+        // In a text field Shift+Space types a space, as Space does.
+        let key = if editable_focus && key == "ShiftSpace" {
+            "Space"
+        } else {
+            key
+        };
         // `onKeyDown` of a focused field or focus target: queued, so it follows what the key did.
         if let Some(id) = self.focused.as_deref().filter(|id| {
             self.entries
@@ -10939,25 +11061,28 @@ impl Tree {
         self.pending_roving = None;
         if !matches!(
             key,
-            "ArrowUp" | "ArrowDown" | "ShiftArrowUp" | "ShiftArrowDown"
+            "ArrowUp"
+                | "ArrowDown"
+                | "ShiftArrowUp"
+                | "ShiftArrowDown"
+                | "PageUp"
+                | "PageDown"
+                | "ShiftPageUp"
+                | "ShiftPageDown"
         ) {
             self.vertical_goal = None;
         }
         if key == "Escape" && self.pointer_drag.as_ref().is_some_and(|drag| drag.active) {
             return self.cancel_pointer_drag();
         }
-        let editable_focus = self
-            .focused
-            .as_deref()
-            .and_then(|id| self.entries.get(id))
-            .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"));
         if key_reveals_focus(key, editable_focus) {
             self.set_focus_visible(true);
         }
         let key = if !editable_focus && matches!(key, "ShiftEnter" | "ModEnter") {
             "Enter"
         } else if !editable_focus {
-            // Word navigation only means something inside a text field.
+            // Word navigation and the text's start and end only mean something inside a text
+            // field.
             match key {
                 "WordLeft" => "ArrowLeft",
                 "WordRight" => "ArrowRight",
@@ -10965,6 +11090,10 @@ impl Tree {
                 "ShiftWordRight" => "ShiftArrowRight",
                 "WordBackspace" => "Backspace",
                 "WordDelete" => "Delete",
+                "ModHome" => "Home",
+                "ModEnd" => "End",
+                "ShiftModHome" => "ShiftHome",
+                "ShiftModEnd" => "ShiftEnd",
                 _ => key,
             }
         } else {
@@ -11016,7 +11145,7 @@ impl Tree {
             return vec![];
         }
         let Some(id) = self.focused.clone() else {
-            return vec![];
+            return self.scroll_for_key(None, key);
         };
         if self.ime_target() == Some(id.as_str())
             && matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea")
@@ -11095,35 +11224,45 @@ impl Tree {
             .as_ref()
             .is_some_and(|control| control.role == "link");
         if matches!(node.kind.as_str(), "button" | "pressable")
-            && (key == "Enter" || (key == "Space" && !is_link))
+            && (key == "Enter" || (matches!(key, "Space" | "ShiftSpace") && !is_link))
         {
             return vec![json_event!({"type":"click", "id": id})];
         }
+        // The keys a slider or splitter does not use (Space, a splitter's other arrows) scroll,
+        // as a browser's range input leaves them.
         if self.entries[&id].node.kind == "slider" {
             let control = self.entries[&id].node.extra().control.as_ref().unwrap();
+            // A browser's big step: a tenth of the range, never less than a step.
+            let page = ((control.max - control.min) / 10.0).max(control.step);
             let value = match key {
-                "ArrowRight" | "ArrowUp" => control.value + control.step,
-                "ArrowLeft" | "ArrowDown" => control.value - control.step,
-                "Home" => control.min,
-                "End" => control.max,
-                _ => return vec![],
+                "ArrowRight" | "ArrowUp" => Some(control.value + control.step),
+                "ArrowLeft" | "ArrowDown" => Some(control.value - control.step),
+                "PageUp" => Some(control.value + page),
+                "PageDown" => Some(control.value - page),
+                "Home" => Some(control.min),
+                "End" => Some(control.max),
+                _ => None,
             };
-            return self.set_slider(&id, value);
+            if let Some(value) = value {
+                return self.set_slider(&id, value);
+            }
         }
         if self.entries[&id].node.kind == "splitter" {
             let control = self.entries[&id].node.extra().control.as_ref().unwrap();
             let value = match (control.orientation.as_str(), key) {
                 ("vertical", "ArrowDown") | ("horizontal", "ArrowRight") => {
-                    control.value + control.step
+                    Some(control.value + control.step)
                 }
                 ("vertical", "ArrowUp") | ("horizontal", "ArrowLeft") => {
-                    control.value - control.step
+                    Some(control.value - control.step)
                 }
-                (_, "Home") => control.min,
-                (_, "End") => control.max,
-                _ => return vec![],
+                (_, "Home") => Some(control.min),
+                (_, "End") => Some(control.max),
+                _ => None,
             };
-            return self.set_slider(&id, value);
+            if let Some(value) = value {
+                return self.set_slider(&id, value);
+            }
         }
         if let Some(control) = &self.entries[&id].node.extra().control
             && !control.group.is_empty()
@@ -11266,7 +11405,11 @@ impl Tree {
                 });
         }
         if !matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea") {
-            return vec![];
+            // A focus target with `onKeyDown` takes its keys itself (a terminal, a game).
+            if self.entries[&id].node.report_keys {
+                return vec![];
+            }
+            return self.scroll_for_key(Some(&id), key);
         }
         let user_select = self.user_select_mode(&id);
         let multiline = self.entries[&id].node.kind == "textarea";
@@ -11337,6 +11480,21 @@ impl Tree {
                     self.selection_anchor = None;
                 }
             }
+            "ModHome" | "ModEnd" => {
+                self.caret = if key == "ModHome" { 0 } else { value.len() };
+                if !selecting {
+                    self.selection_anchor = None;
+                }
+            }
+            "PageUp" | "PageDown" if multiline => {
+                let direction = if key == "PageUp" { -1.0 } else { 1.0 };
+                if let Some(next) = self.textarea_page(&id, direction) {
+                    self.caret = next;
+                }
+                if !selecting {
+                    self.selection_anchor = None;
+                }
+            }
             "ArrowLeft" => {
                 self.caret = previous_boundary(&value, self.caret);
                 if !selecting {
@@ -11362,7 +11520,7 @@ impl Tree {
                 }
             }
             "ArrowUp" if multiline => {
-                if let Some(next) = self.textarea_vertical_index(&id, -1.0) {
+                if let Some(next) = self.textarea_vertical_index(&id, -1.0, None) {
                     self.caret = next;
                 }
                 if !selecting {
@@ -11370,7 +11528,7 @@ impl Tree {
                 }
             }
             "ArrowDown" if multiline => {
-                if let Some(next) = self.textarea_vertical_index(&id, 1.0) {
+                if let Some(next) = self.textarea_vertical_index(&id, 1.0, None) {
                     self.caret = next;
                 }
                 if !selecting {
@@ -12530,7 +12688,14 @@ impl Tree {
         self.caret
     }
 
-    fn textarea_vertical_index(&mut self, id: &str, direction: f32) -> Option<usize> {
+    /// Where the caret goes a line (`page`: None) or `page` px up or down, at the column a run of
+    /// vertical moves started from.
+    fn textarea_vertical_index(
+        &mut self,
+        id: &str,
+        direction: f32,
+        page: Option<f32>,
+    ) -> Option<usize> {
         let (width, _, value) = self.textarea_metrics(id)?;
         let caret = floor_boundary(&value, self.caret.min(value.len()));
         let cursor = self.text.caret_rect(self.key_of(id), caret, Some(width))?;
@@ -12543,14 +12708,32 @@ impl Tree {
                 goal_id == id && *goal_caret == caret && *goal_value == value
             })
             .map_or(cursor.x0 as f32, |(_, _, x, _)| *x);
-        let y = if direction < 0.0 {
-            (cursor.y0 as f32 - 1.0).max(0.0)
-        } else {
-            cursor.y1 as f32 + 1.0
+        let y = match page {
+            Some(page) => (((cursor.y0 + cursor.y1) * 0.5) as f32 + direction * page).max(0.0),
+            None if direction < 0.0 => (cursor.y0 as f32 - 1.0).max(0.0),
+            None => cursor.y1 as f32 + 1.0,
         };
         let next = self.text.index_at(self.key_of(id), x, y, Some(width))?;
         let next = floor_boundary(&value, next.min(value.len()));
         self.vertical_goal = Some((id.to_string(), next, x, value));
+        Some(next)
+    }
+
+    /// Page Up/Down in a text area: the caret goes a page up or down at its column and the text
+    /// scrolls a page with it; from the first or last line it goes to the start or the end.
+    fn textarea_page(&mut self, id: &str, direction: f32) -> Option<usize> {
+        let entry = self.entries.get(id)?;
+        let page = key_scroll::page_step(textarea_viewport(&entry.node, entry.rect).1);
+        let end = entry.node.extra().value.as_deref().map_or(0, str::len);
+        let caret = self.caret;
+        let next = self.textarea_vertical_index(id, direction, Some(page as f32))?;
+        let next = match next {
+            next if next != caret => next,
+            _ if direction < 0.0 => 0,
+            _ => end,
+        };
+        let entry = self.entries.get_mut(id)?;
+        entry.scroll = (entry.scroll + f64::from(direction) * page).clamp(0.0, entry.scroll_max);
         Some(next)
     }
 

@@ -1879,6 +1879,15 @@ pub enum Command {
     MenuBar {
         menu: Option<Vec<TrayMenuItem>>,
     },
+    /// The app's first hotkey for `shortcut` (`registered`), or its last one gone, and again as
+    /// `whileModal` changes: a key press that runs one does nothing else. `whileModal`: one of
+    /// them also runs while a modal is open (then Escape no longer closes it).
+    Hotkey {
+        shortcut: String,
+        registered: bool,
+        #[serde(default, rename = "whileModal")]
+        while_modal: bool,
+    },
     SystemMedia {
         session: Option<SystemMediaSession>,
     },

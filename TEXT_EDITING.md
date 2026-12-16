@@ -14,6 +14,8 @@ Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to 
 | Word left/right, select by word | `key` → `*_word_boundary` | `word_boundaries_…`, `word_keys_move_select_and_delete_by_word` | yes (`move_word_*`, `select_word_*`) |
 | Home/End (input: text edges; textarea: visual line) | `key`, `textarea_visual_edge` | `shift_home_and_end_select_to_the_edges` | yes |
 | Up/Down in textarea (visual column) | `textarea_vertical_index` | `textarea_edits_multiple_lines_…` (1 case) | yes (`move_up/down`) |
+| Page Up/Down in textarea: caret a page at its column, text scrolls a page | `textarea_page` | `page_down_and_up_move_a_text_areas_caret_a_page_and_scroll_it` | no |
+| Ctrl/Cmd+Home/End in textarea: start/end of the text | `key` (`ModHome`/`ModEnd`) | `ctrl_home_and_end_go_to_the_start_and_end_of_a_text_area` | yes (`move_to_text_start/end`) |
 | Shift+movement extends selection | `key` (`selecting`) | `ShiftArrow*`, `ShiftWord*` | yes |
 | Select all | `key` | yes | yes |
 | Backspace/Delete, by grapheme and by word | `key` | Backspace, word variants, `delete_removes_the_grapheme_after_the_caret_or_the_selection` | yes |

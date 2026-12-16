@@ -142,6 +142,7 @@ mod cursor;
 /// benchmarks run beside someone's work without touching their screen, mouse or
 /// keyboard. Rendering and keyboard focus inside the app are unaffected.
 mod graphics_startup;
+pub(crate) mod hotkeys;
 #[cfg(test)]
 mod input_hold_tests;
 mod input_latency;
@@ -365,13 +366,12 @@ const US_KEYS: [(KeyCode, char, char); 47] = [
 
 /// The `shortcut` event a key press sends for app hotkeys and menu accelerators: the key's name,
 /// its US `fallback`, and `modal` while a modal is open (only hotkeys registered `whileModal` run
-/// then; the modal's fields keep their editing keys and Escape still closes it). None for a
-/// repeat and for a key the focused text field takes.
+/// then; the modal's fields keep their editing keys and Escape still closes it). None for a key
+/// the focused text field takes.
 pub(crate) fn app_shortcut(
     tree: &Tree,
     key: &ShortcutKey,
     modifiers: ModifiersState,
-    repeat: bool,
 ) -> Option<serde_json::Value> {
     let editing = ime_allowed_for_node(
         tree.focused
@@ -380,9 +380,7 @@ pub(crate) fn app_shortcut(
             .map(|entry| &*entry.node),
     );
     let command = key.command();
-    if repeat
-        || (editing
-            && (text_field_consumes(command, modifiers) || editing_shortcut(command, modifiers)))
+    if editing && (text_field_consumes(command, modifiers) || editing_shortcut(command, modifiers))
     {
         return None;
     }
@@ -398,6 +396,49 @@ pub(crate) fn app_shortcut(
         event["modal"] = true.into();
     }
     Some(event)
+}
+
+/// What a key press does past copy and paste: its `shortcut` event (not for a repeat), then the
+/// focused node's or Escape's own action and the text it types, unless the key runs one of the
+/// app's `hotkeys`, which takes it and its repeats as `preventDefault` would. While a modal is
+/// open only a hotkey registered `whileModal` takes Escape from closing it.
+pub(crate) fn key_press(
+    tree: &mut Tree,
+    hotkeys: &hotkeys::Hotkeys,
+    key: &ShortcutKey,
+    modifiers: ModifiersState,
+    repeat: bool,
+    text: Option<&str>,
+) -> Vec<Event> {
+    let shortcut = app_shortcut(tree, key, modifiers);
+    let hotkey = shortcut
+        .as_ref()
+        .is_some_and(|shortcut| hotkeys.runs(shortcut));
+    let mut events: Vec<Event> = shortcut
+        .filter(|_| !repeat)
+        .map(Event::Json)
+        .into_iter()
+        .collect();
+    if hotkey {
+        return events;
+    }
+    let command = key.command();
+    if *command == Key::Named(NamedKey::Escape) {
+        events.extend(tree.escape());
+    }
+    let name = tree_key_name(command, modifiers);
+    if let Some(name) = name {
+        events.extend(tree.key(name));
+    }
+    if !modifiers.control_key()
+        && !modifiers.super_key()
+        && !tree.ime_active()
+        && matches!(name, None | Some("Space" | "ShiftSpace"))
+        && let Some(text) = text
+    {
+        events.extend(tree.type_text(text));
+    }
+    events
 }
 
 pub(crate) fn shortcut_name(key: &Key, modifiers: ModifiersState) -> Option<String> {
@@ -494,6 +535,119 @@ pub(crate) fn text_field_consumes(key: &Key, modifiers: ModifiersState) -> bool 
         ),
         _ => false,
     }
+}
+
+/// The name `Tree::key` takes for a pressed key and its modifiers (Escape goes to
+/// `Tree::escape`, typed text to `Tree::type_text`).
+pub(crate) fn tree_key_name(key: &Key, modifiers: ModifiersState) -> Option<&'static str> {
+    let shift = modifiers.shift_key();
+    let command = modifiers.control_key() || modifiers.super_key();
+    let word = word_modifier(modifiers);
+    Some(match key {
+        Key::Named(NamedKey::Tab) => {
+            if shift {
+                "ShiftTab"
+            } else {
+                "Tab"
+            }
+        }
+        Key::Named(NamedKey::Enter) => {
+            if command {
+                "ModEnter"
+            } else if shift {
+                "ShiftEnter"
+            } else {
+                "Enter"
+            }
+        }
+        Key::Named(NamedKey::Space) => {
+            if shift {
+                "ShiftSpace"
+            } else {
+                "Space"
+            }
+        }
+        Key::Named(NamedKey::Backspace) => {
+            if word {
+                "WordBackspace"
+            } else {
+                "Backspace"
+            }
+        }
+        Key::Named(NamedKey::Delete) => {
+            if word {
+                "WordDelete"
+            } else {
+                "Delete"
+            }
+        }
+        Key::Named(NamedKey::ArrowLeft) => match (word, shift) {
+            (true, true) => "ShiftWordLeft",
+            (true, false) => "WordLeft",
+            (false, true) => "ShiftArrowLeft",
+            (false, false) => "ArrowLeft",
+        },
+        Key::Named(NamedKey::ArrowRight) => match (word, shift) {
+            (true, true) => "ShiftWordRight",
+            (true, false) => "WordRight",
+            (false, true) => "ShiftArrowRight",
+            (false, false) => "ArrowRight",
+        },
+        Key::Named(NamedKey::ArrowUp) => {
+            if shift {
+                "ShiftArrowUp"
+            } else {
+                "ArrowUp"
+            }
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            if shift {
+                "ShiftArrowDown"
+            } else {
+                "ArrowDown"
+            }
+        }
+        Key::Named(NamedKey::Home) => match (command, shift) {
+            (true, true) => "ShiftModHome",
+            (true, false) => "ModHome",
+            (false, true) => "ShiftHome",
+            (false, false) => "Home",
+        },
+        Key::Named(NamedKey::End) => match (command, shift) {
+            (true, true) => "ShiftModEnd",
+            (true, false) => "ModEnd",
+            (false, true) => "ShiftEnd",
+            (false, false) => "End",
+        },
+        Key::Named(NamedKey::PageUp) => {
+            if shift {
+                "ShiftPageUp"
+            } else {
+                "PageUp"
+            }
+        }
+        Key::Named(NamedKey::PageDown) => {
+            if shift {
+                "ShiftPageDown"
+            } else {
+                "PageDown"
+            }
+        }
+        Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("a") => {
+            "SelectAll"
+        }
+        Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("z") => {
+            if shift {
+                "Redo"
+            } else {
+                "Undo"
+            }
+        }
+        Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("y") => {
+            "Redo"
+        }
+        _ => return None,
+    })
 }
 
 pub(crate) fn anchored_window_position(
@@ -1492,6 +1646,7 @@ impl App {
             graphics_stable_since: None,
             ime_target: None,
             ime_enabled: false,
+            hotkeys: hotkeys::Hotkeys::default(),
             altgr: false,
             focus_handoff: None,
             close_request_pending: false,
@@ -1720,6 +1875,8 @@ struct App {
     graphics_stable_since: Option<Instant>,
     ime_target: Option<String>,
     ime_enabled: bool,
+    /// The shortcuts this window's app has hotkeys for.
+    hotkeys: hotkeys::Hotkeys,
     /// AltGr is held: what a key types then is its own, not a shortcut's US key.
     altgr: bool,
     /// Set by the host just before `Focused(false)`: the app's window that took the focus.
@@ -4070,6 +4227,11 @@ impl ApplicationHandler<Command> for App {
             }
             Command::CancelCloseRequest => self.close_request_pending = false,
             Command::ReleaseMemory => self.release_memory(),
+            Command::Hotkey {
+                shortcut,
+                registered,
+                while_modal,
+            } => self.hotkeys.set(shortcut, registered, while_modal),
             Command::MenuBar { menu } => {
                 if let Err(message) = self.apply_menu_bar(menu) {
                     self.events.push(error(format!("menu bar: {message}")));
@@ -5312,109 +5474,14 @@ impl ApplicationHandler<Command> for App {
                     keyboard_layout::latin,
                 );
                 events = self.clipboard_shortcut(shortcut.command());
-                if let Some(shortcut) =
-                    app_shortcut(&self.tree, &shortcut, self.modifiers, event.repeat)
-                {
-                    events.push(Event::Json(shortcut));
-                }
-                let key = match shortcut.command() {
-                    Key::Named(NamedKey::Tab) => Some(if self.modifiers.shift_key() {
-                        "ShiftTab"
-                    } else {
-                        "Tab"
-                    }),
-                    Key::Named(NamedKey::Enter) => Some(
-                        if self.modifiers.control_key() || self.modifiers.super_key() {
-                            "ModEnter"
-                        } else if self.modifiers.shift_key() {
-                            "ShiftEnter"
-                        } else {
-                            "Enter"
-                        },
-                    ),
-                    Key::Named(NamedKey::Space) => Some("Space"),
-                    Key::Named(NamedKey::Backspace) => Some(if word_modifier(self.modifiers) {
-                        "WordBackspace"
-                    } else {
-                        "Backspace"
-                    }),
-                    Key::Named(NamedKey::Delete) => Some(if word_modifier(self.modifiers) {
-                        "WordDelete"
-                    } else {
-                        "Delete"
-                    }),
-                    Key::Named(NamedKey::ArrowLeft) => Some(
-                        match (word_modifier(self.modifiers), self.modifiers.shift_key()) {
-                            (true, true) => "ShiftWordLeft",
-                            (true, false) => "WordLeft",
-                            (false, true) => "ShiftArrowLeft",
-                            (false, false) => "ArrowLeft",
-                        },
-                    ),
-                    Key::Named(NamedKey::ArrowRight) => Some(
-                        match (word_modifier(self.modifiers), self.modifiers.shift_key()) {
-                            (true, true) => "ShiftWordRight",
-                            (true, false) => "WordRight",
-                            (false, true) => "ShiftArrowRight",
-                            (false, false) => "ArrowRight",
-                        },
-                    ),
-                    Key::Named(NamedKey::ArrowUp) => Some(if self.modifiers.shift_key() {
-                        "ShiftArrowUp"
-                    } else {
-                        "ArrowUp"
-                    }),
-                    Key::Named(NamedKey::ArrowDown) => Some(if self.modifiers.shift_key() {
-                        "ShiftArrowDown"
-                    } else {
-                        "ArrowDown"
-                    }),
-                    Key::Named(NamedKey::Home) => Some(if self.modifiers.shift_key() {
-                        "ShiftHome"
-                    } else {
-                        "Home"
-                    }),
-                    Key::Named(NamedKey::End) => Some(if self.modifiers.shift_key() {
-                        "ShiftEnd"
-                    } else {
-                        "End"
-                    }),
-                    Key::Named(NamedKey::Escape) => {
-                        events.extend(self.tree.escape());
-                        None
-                    }
-                    Key::Character(value)
-                        if self.modifiers.control_key() && value.eq_ignore_ascii_case("a") =>
-                    {
-                        Some("SelectAll")
-                    }
-                    Key::Character(value)
-                        if self.modifiers.control_key() && value.eq_ignore_ascii_case("z") =>
-                    {
-                        Some(if self.modifiers.shift_key() {
-                            "Redo"
-                        } else {
-                            "Undo"
-                        })
-                    }
-                    Key::Character(value)
-                        if self.modifiers.control_key() && value.eq_ignore_ascii_case("y") =>
-                    {
-                        Some("Redo")
-                    }
-                    _ => None,
-                };
-                if let Some(key) = key {
-                    events.extend(self.tree.key(key));
-                }
-                if !self.modifiers.control_key()
-                    && !self.modifiers.super_key()
-                    && !self.tree.ime_active()
-                    && (key.is_none() || key == Some("Space"))
-                    && let Some(text) = event.text
-                {
-                    events.extend(self.tree.type_text(&text));
-                }
+                events.extend(key_press(
+                    &mut self.tree,
+                    &self.hotkeys,
+                    &shortcut,
+                    self.modifiers,
+                    event.repeat,
+                    event.text.as_deref(),
+                ));
                 accessibility_changed = true;
             }
             WindowEvent::Ime(Ime::Enabled) => {

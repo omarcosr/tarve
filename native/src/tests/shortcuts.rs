@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::{app_shortcut, shortcut_key};
+use crate::runtime::{ShortcutKey, app_shortcut, hotkeys::Hotkeys, key_press, shortcut_key};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 const CTRL: ModifiersState = ModifiersState::CONTROL;
@@ -46,7 +46,7 @@ fn press_altgr(
         altgr,
         || latin_layout,
     );
-    app_shortcut(tree, &key, modifiers, false)
+    app_shortcut(tree, &key, modifiers)
 }
 
 /// The event's shortcut and fallback names.
@@ -267,4 +267,49 @@ fn app_shortcuts_say_when_a_modal_is_open() {
     tree.update(root(vec![trigger]));
     tree.compute(300.0, 200.0).unwrap();
     assert_eq!(save(&tree).unwrap().get("modal"), None);
+}
+
+#[test]
+fn an_escape_hotkey_leaves_escape_to_close_a_modal_unless_it_runs_while_modal() {
+    let escape = ShortcutKey {
+        key: Key::Named(NamedKey::Escape),
+        fallback: None,
+    };
+    let press = |tree: &mut Tree, hotkeys: &Hotkeys| {
+        key_press(tree, hotkeys, &escape, ModifiersState::empty(), false, None)
+            .iter()
+            .map(|event| event.kind().to_string())
+            .collect::<Vec<_>>()
+    };
+    let mut tree = page();
+    let mut hotkeys = Hotkeys::default();
+    hotkeys.set("Escape".into(), true, false);
+    assert_eq!(
+        press(&mut tree, &hotkeys),
+        ["shortcut"],
+        "the hotkey takes it"
+    );
+
+    let trigger = node("trigger", "button", json!({"height":36}), vec![]);
+    let mut modal = node(
+        "modal",
+        "column",
+        json!({"position":"absolute","top":0,"right":0,"bottom":0,"left":0}),
+        vec![node("ok", "button", json!({"height":36}), vec![])],
+    );
+    modal.modal = true;
+    tree.update(root(vec![trigger, modal]));
+    tree.compute(300.0, 200.0).unwrap();
+    tree.focus("ok");
+    assert_eq!(
+        press(&mut tree, &hotkeys),
+        ["shortcut", "escape"],
+        "the modal closes, and the hotkey waits for it"
+    );
+    hotkeys.set("Escape".into(), true, true);
+    assert_eq!(
+        press(&mut tree, &hotkeys),
+        ["shortcut"],
+        "a hotkey that runs while a modal is open takes it"
+    );
 }

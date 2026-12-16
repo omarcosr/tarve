@@ -387,6 +387,20 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     }
   }
 
+  /** What native knows of a shortcut's hotkeys: none (undefined), else whether one runs while a modal is open. */
+  function nativeHotkey(shortcut: string): boolean | undefined {
+    const handlers = hotkeys.get(shortcut);
+    return handlers && [...handlers.values()].includes(true);
+  }
+
+  /** Sends the shortcut's hotkeys to native when they changed from `was`: a key with a hotkey runs nothing else (a scroll, a click, Escape's close of a modal). */
+  function tellNativeHotkey(shortcut: string, was: boolean | undefined): void {
+    const now = nativeHotkey(shortcut);
+    if (ended || now === was) return;
+    if (now === undefined) sendPublic({ type: "hotkey", shortcut, registered: false });
+    else sendPublic(now ? { type: "hotkey", shortcut, registered: true, whileModal: true } : { type: "hotkey", shortcut, registered: true });
+  }
+
   const requests = createNativeRequests({
     send: command => bridge.send(command),
     reportError,
@@ -1437,12 +1451,17 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     registerHotkey(shortcut: string, handler: HotkeyHandler, hotkeyOptions?: HotkeyOptions): () => void {
       const canonical = normalizeHotkey(shortcut);
+      const was = nativeHotkey(canonical);
       const handlers = hotkeys.get(canonical) ?? new Map<HotkeyHandler, boolean>();
       handlers.set(handler, hotkeyOptions?.whileModal === true);
       hotkeys.set(canonical, handlers);
+      tellNativeHotkey(canonical, was);
       return () => {
+        if (hotkeys.get(canonical) !== handlers || !handlers.has(handler)) return;
+        const was = nativeHotkey(canonical);
         handlers.delete(handler);
         if (handlers.size === 0) hotkeys.delete(canonical);
+        tellNativeHotkey(canonical, was);
       };
     },
     openFileDialog: async dialogOptions => (await requests.fileDialog("openFile", dialogOptions))[0],

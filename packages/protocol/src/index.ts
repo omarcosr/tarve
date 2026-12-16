@@ -598,6 +598,12 @@ export type NativeCommand =
   | { type: "tray"; tray: NativeTrayOptions | null }
   /** The window's native menu bar (Windows); null removes it. */
   | { type: "menuBar"; menu: NativeTrayMenuItem[] | null }
+  /**
+   * The app's first hotkey for `shortcut` (`registered`), or its last one gone, and again as `whileModal`
+   * changes: a key press that runs one does nothing else (no scroll, no click). `whileModal`: one also
+   * runs while a modal is open (then Escape no longer closes it).
+   */
+  | { type: "hotkey"; shortcut: string; registered: boolean; whileModal?: boolean }
   | { type: "systemMedia"; session: NativeSystemMediaSession | null }
   /** A system notification; its `notificationClick` carries the same `id`. */
   | { type: "notify"; title: string; body: string; id?: string }

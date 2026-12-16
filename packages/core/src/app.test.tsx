@@ -404,6 +404,48 @@ describe("controlled native reconciliation", () => {
     expect(() => app.registerHotkey("Ctrl", () => {})).toThrow(TypeError);
   });
 
+  test("native learns a shortcut when its first hotkey comes and its last goes, to run nothing else on the key", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const hotkeyCommands = () => bridge.commands.filter(command => command.type === "hotkey");
+    const registered = { type: "hotkey" as const, shortcut: "Space", registered: true };
+    const unregistered = { type: "hotkey" as const, shortcut: "Space", registered: false };
+    const first = app.registerHotkey("space", () => {});
+    const second = app.registerHotkey("Space", () => {});
+    expect(hotkeyCommands()).toEqual([registered]);
+    first();
+    first();
+    expect(hotkeyCommands()).toEqual([registered]);
+    second();
+    expect(hotkeyCommands()).toEqual([registered, unregistered]);
+    // An unregister called again once the shortcut has a new hotkey leaves that one in place.
+    app.registerHotkey("Space", () => {});
+    second();
+    expect(hotkeyCommands()).toEqual([registered, unregistered, registered]);
+  });
+
+  test("native learns when a shortcut gains and loses its hotkeys that run while a modal is open", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const hotkeyCommands = () => bridge.commands.filter(command => command.type === "hotkey");
+    const registered = { type: "hotkey" as const, shortcut: "Escape", registered: true };
+    const whileModal = { ...registered, whileModal: true };
+    const unregistered = { type: "hotkey" as const, shortcut: "Escape", registered: false };
+    const plain = app.registerHotkey("Escape", () => {});
+    const palette = app.registerHotkey("Escape", () => {}, { whileModal: true });
+    const other = app.registerHotkey("escape", () => {}, { whileModal: true });
+    expect(hotkeyCommands()).toEqual([registered, whileModal]);
+    palette();
+    expect(hotkeyCommands()).toEqual([registered, whileModal]);
+    other();
+    expect(hotkeyCommands()).toEqual([registered, whileModal, registered]);
+    plain();
+    expect(hotkeyCommands()).toEqual([registered, whileModal, registered, unregistered]);
+    app.close();
+  });
+
   test("registerHotkey waits while a modal is open unless whileModal", async () => {
     const bridge = new FakeBridge();
     const app = createApp(() => <Window />, { bridge });

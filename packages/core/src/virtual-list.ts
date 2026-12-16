@@ -18,6 +18,8 @@ export interface VirtualListProps<T> extends BaseProps {
   renderItem: (item: T, index: number) => Child;
   /** `info.source` tells the user's scrolling from a scrollToItem (and its smooth steps). */
   onScroll: (offset: number, max: number, info: ScrollInfo) => void;
+  /** The viewport takes keyboard focus (a press inside it, Tab): the arrows, Page Up/Down, Space and Home/End scroll it. */
+  focusable?: boolean;
 }
 
 export interface VariableVirtualListProps<T> extends Omit<VirtualListProps<T>, "itemHeight" | "keyForItem"> {

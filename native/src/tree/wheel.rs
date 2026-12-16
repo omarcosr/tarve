@@ -5,7 +5,7 @@
 use super::*;
 
 /// Which axes a node scrolls along: (horizontal, vertical).
-fn axes(node: &Node) -> (bool, bool) {
+pub(super) fn axes(node: &Node) -> (bool, bool) {
     match node.kind.as_str() {
         "textarea" => (false, true),
         "code" => (true, false),
@@ -178,32 +178,49 @@ impl Tree {
             } else {
                 1.0
             };
-            let running = self.scroll_animations.get(&id);
-            let base = running
-                .filter(|animation| animation.wheel)
-                .map_or(entry.scroll, |animation| animation.to);
-            let velocity = running.map_or(0.0, |animation| animation.at(self.motion_time_ms).1);
-            let to = (base + delta_y * speed).clamp(0.0, entry.scroll_max.max(0.0));
-            let from = entry.scroll;
-            self.scroll_animations.clear();
-            if (to - from).abs() > 1e-6 {
-                self.scroll_animations.insert(
-                    id,
-                    ScrollAnimation {
-                        from,
-                        to,
-                        start_ms: f64::NAN,
-                        duration_ms: wheel_ease_ms(to - from, velocity),
-                        wheel: true,
-                        carry: 0.0,
-                    },
-                );
-                self.dirty.paint = true;
-                self.dirty.full_paint = true;
-            }
+            let to = (self.wheel_target(&id, entry.scroll) + delta_y * speed)
+                .clamp(0.0, entry.scroll_max.max(0.0));
+            self.ease_scroll_to(id, to);
             return vec![];
         }
         self.wheel_2d(delta_x, delta_y)
+    }
+
+    /// Where the wheel notches easing `id` are headed, else `scroll`, where it is.
+    pub(super) fn wheel_target(&self, id: &str, scroll: f64) -> f64 {
+        self.scroll_animations
+            .get(id)
+            .filter(|animation| animation.wheel)
+            .map_or(scroll, |animation| animation.to)
+    }
+
+    /// Eases `id` vertically to `to` as a wheel notch does: over the next frames, leaving at the
+    /// speed it already moves. The user's own scrolling takes over from every smooth scrollTo;
+    /// other areas' wheel and key easing goes on.
+    pub(super) fn ease_scroll_to(&mut self, id: String, to: f64) {
+        let velocity = self
+            .scroll_animations
+            .get(&id)
+            .map_or(0.0, |animation| animation.at(self.motion_time_ms).1);
+        let from = self.entries[&id].scroll;
+        self.scroll_animations
+            .retain(|other, animation| animation.wheel && *other != id);
+        if (to - from).abs() > 1e-6 {
+            self.scroll_animations.insert(
+                id,
+                ScrollAnimation {
+                    from,
+                    to,
+                    start_ms: f64::NAN,
+                    duration_ms: wheel_ease_ms(to - from, velocity),
+                    wheel: true,
+                    carry: 0.0,
+                    to_end: false,
+                },
+            );
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        }
     }
 
     /// The wheel notches of a frame, summed per axis (`App::flush_wheel`): each axis applies as

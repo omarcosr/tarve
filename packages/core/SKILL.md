@@ -244,9 +244,22 @@ let tab = "general", dark = false, size = "m", open = false;
   US key at the same place (Russian `Ctrl+С` runs `"Ctrl+С"`, else `"Ctrl+C"`; Hebrew's `/` on Q runs `"Ctrl+Q"`);
   Latin layouts and AltGr characters keep their own keys. While a modal is open, hotkeys wait for it to close unless
   registered with `{ whileModal: true }` (a palette's own toggle: `registerHotkey("Ctrl+K", toggle, { whileModal: true })`).
+  A key with a hotkey runs it instead of its own action (a `Space` hotkey does not also scroll or click), as
+  `preventDefault` on a browser's keydown; Escape still closes an open modal unless its hotkey is `whileModal`.
 - Interactivity: `disabled` on a `View`/`Row`/`Column`/`<div>`/`<fieldset>` disables every control inside
   (no presses, hover, Tab or activation; read as disabled; dimmed unless `disableAutoDimming`); `inert` on any
   element also hides it from screen readers, search and copy without changing its look.
+- Keyboard scrolling, as in a browser: the arrows (a line), Page Up/Down and Space/Shift+Space (a page),
+  Home/End and Ctrl/Cmd+Home/End (start/end) scroll the nearest `Scroll`/`VirtualList` around the focused
+  node, or with nothing focused the one under the pointer (else around the last focused node, or its
+  nearest remaining ancestor once it is gone). It eases like the wheel (at once with reduced motion); End
+  follows a variable `VirtualList` to its last row as rows measure taller than the estimate. An area keeps
+  the keys until it reaches its edge; only a key pressed there moves the area around it. Fields, tabs,
+  grids and buttons keep their keys (a link takes Enter, Space scrolls); a slider takes the arrows,
+  Home/End and Page Up/Down (a tenth of its range, at least a step) and leaves Space to scrolling; a
+  TextArea moves its caret a page on Page Up/Down and to its start/end on Ctrl/Cmd+Home/End. `focusable` on
+  a `Scroll` or `VirtualList` lets the area itself take focus; a focusable box with `onKeyDown` keeps its
+  keys from scrolling.
 - Layout: `onSize({ width, height })`, `Scroll` `onScroll(offset, max)`; `app.layout(ids)` reads boxes.
 - Desktop (`AppHandle`): `openFileDialog({ title, filters })`, `openFilesDialog`, `openFolderDialog`,
   `saveFileDialog({ fileName })`, `notify({ title, body, onClick })`, `clipboard`, `tray`, `close()`.

@@ -79,7 +79,7 @@ const kinds = new Set(["window", "titlebar", "view", "row", "column", "text", "m
 for (const kind of SCENE_KINDS) kinds.add(kind);
 const interactiveKinds = new Set(["button", "input", "textarea", "pressable", "slider", "splitter"]);
 /** Kinds `focusable` turns into a focus target. */
-const FOCUS_TARGET_KINDS = new Set(["view", "row", "column", "surface"]);
+const FOCUS_TARGET_KINDS = new Set(["view", "row", "column", "scroll", "surface"]);
 
 function focusOutlineOverrides(style: NonNullable<NativeNode["style"]["focus"]> | undefined) {
   if (!style) return {};

@@ -275,6 +275,7 @@ export interface AppHandle {
   scrollTo(id: string, position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void;
   /**
    * Runs `handler` on `shortcut` while a window of this app has focus (not a system-wide hotkey); returns the unregister.
+   * The key then does nothing else (a `Space` hotkey does not scroll or click), as `preventDefault` on a browser's keydown.
    * Not while a modal is open, unless `whileModal`. On a non-Latin layout a key also means the US key at its place.
    */
   registerHotkey(shortcut: string, handler: HotkeyHandler, options?: HotkeyOptions): () => void;

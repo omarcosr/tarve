@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Button, Checkbox, Column, Field, Input, Pressable, Scroll, Slider, Switch, Text, View, Window, darkTheme, signal } from "@tarve/core";
+import { Button, Checkbox, Column, Field, Input, Pressable, Scroll, Slider, Switch, Text, View, VirtualList, Window, darkTheme, signal } from "@tarve/core";
 import { Counter } from "../smoke/scenarios";
 import { cleanup, fireEvent, render, tarveMatchers, toMatchImageSnapshot, waitFor, waitForElementToBeRemoved, within } from "./index";
 
@@ -270,6 +270,111 @@ describe("@tarve/test", () => {
     expect(slider.node.control?.value).toBe(51);
     await fireEvent.scroll(view.getByTestId("list"), 120);
     expect(offset).toBeGreaterThan(0);
+  });
+
+  test("keys scroll a focused Scroll and VirtualList; a focused button keeps Enter and Space", async () => {
+    let pressed = 0;
+    let offset = 0;
+    let max = 0;
+    let listOffset = 0;
+    const items = Array.from({ length: 200 }, (_, i) => `Item ${i}`);
+    const view = await render(() => (
+      <Column>
+        <Scroll id="page" focusable style={{ height: 100 }} onScroll={(value, end) => ((offset = value), (max = end))}>
+          <Button id="go" onClick={() => pressed++}>Go</Button>
+          {Array.from({ length: 30 }, (_, i) => <Text>Row {String(i)}</Text>)}
+        </Scroll>
+        <VirtualList
+          id="list"
+          focusable
+          items={items}
+          itemHeight={20}
+          height={100}
+          offset={listOffset}
+          renderItem={(item) => <Text>{item}</Text>}
+          onScroll={(value) => (listOffset = value)}
+        />
+      </Column>
+    ));
+    const settle = () => view.advance(500);
+
+    await fireEvent.key("PageDown", "page");
+    await settle();
+    expect(offset).toBeGreaterThan(50);
+    expect(offset).toBeLessThan(100);
+    await fireEvent.key("End");
+    await settle();
+    expect(max).toBeGreaterThan(0);
+    expect(offset).toBe(max);
+    await fireEvent.key("Home");
+    await settle();
+    expect(offset).toBe(0);
+
+    await fireEvent.key("Space", "go");
+    await fireEvent.key("Enter");
+    await settle();
+    expect(pressed).toBe(2);
+    expect(offset).toBe(0);
+
+    expect(view.queryByText("Item 199")).toBeNull();
+    await fireEvent.key("End", "list");
+    await settle();
+    expect(listOffset).toBe(200 * 20 - 100);
+    expect(view.getByText("Item 199")).toBeDefined();
+    await fireEvent.key("ArrowUp");
+    await settle();
+    expect(listOffset).toBeLessThan(200 * 20 - 100);
+  });
+
+  test("keys go on scrolling a VirtualList once its focused row has scrolled out of the window", async () => {
+    let offset = 0;
+    const items = Array.from({ length: 200 }, (_, i) => `Item ${i}`);
+    const view = await render(() => (
+      <VirtualList
+        id="list"
+        items={items}
+        itemHeight={30}
+        height={150}
+        offset={offset}
+        renderItem={(item, i) => <Button id={`b${i}`}>{item}</Button>}
+        onScroll={(value) => (offset = value)}
+      />
+    ));
+    await fireEvent.key("PageDown", "b0");
+    for (let page = 1; page < 5; page++) {
+      await view.advance(500);
+      await fireEvent.key("PageDown");
+    }
+    await view.advance(500);
+    expect(view.queryByText("Item 0")).toBeNull();
+    // Five pages of the 150 px viewport, each less its 18.75 px overlap.
+    expect(offset).toBeCloseTo(5 * (150 - 150 / 8));
+  });
+
+  test("End takes a variable VirtualList to its last row when its rows come out taller than the estimate", async () => {
+    let offset = 0;
+    let max = 0;
+    const items = Array.from({ length: 500 }, (_, i) => `Item ${i}`);
+    const view = await render(() => (
+      <VirtualList
+        id="list"
+        focusable
+        items={items}
+        estimatedItemHeight={30}
+        height={300}
+        offset={offset}
+        keyForItem={(item) => item}
+        renderItem={(item) => <Text style={{ height: 60, shrink: 0 }}>{item}</Text>}
+        onScroll={(value, end) => ((offset = value), (max = end))}
+      />
+    ));
+    await fireEvent.key("End", "list");
+    for (let frame = 0; frame < 80; frame++) await view.advance(16);
+    expect(max).toBeGreaterThan(500 * 30 - 300);
+    expect(offset).toBe(max);
+    const list = (await view.box("list"))!;
+    const last = (await view.box(view.getByText("Item 499")))!;
+    expect(last.y + last.height).toBeCloseTo(list.y + list.height);
   });
 
   test("pointer handlers get the press's button, place and click count, and a double click", async () => {

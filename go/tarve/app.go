@@ -1127,22 +1127,53 @@ type hotkey struct {
 	whileModal bool
 }
 
-// RegisterHotkey runs handler on the shortcut, not while a modal is open unless options say
-// WhileModal; the returned func removes it. On a non-Latin layout a key also means the US key at its place.
+// RegisterHotkey runs handler on the shortcut, instead of the key's own action (a scroll, a
+// click), not while a modal is open unless options say WhileModal; the returned func removes it.
+// On a non-Latin layout a key also means the US key at its place.
 func (a *App) RegisterHotkey(shortcut string, handler func(), options ...HotkeyOptions) func() {
 	name := NormalizeHotkey(shortcut)
 	entry := &hotkey{run: handler}
 	for _, o := range options {
 		entry.whileModal = entry.whileModal || o.WhileModal
 	}
+	was := a.nativeHotkey(name)
 	a.hotkeys[name] = append(a.hotkeys[name], entry)
+	a.tellNativeHotkey(name, was)
 	return func() {
 		list := a.hotkeys[name]
 		for i, h := range list {
 			if h == entry {
+				was := a.nativeHotkey(name)
 				a.hotkeys[name] = append(list[:i:i], list[i+1:]...)
+				a.tellNativeHotkey(name, was)
 				break
 			}
 		}
 	}
+}
+
+// nativeHotkeyState is what native knows of a shortcut's hotkeys: whether it has any, and whether
+// one of them runs while a modal is open.
+type nativeHotkeyState struct{ registered, whileModal bool }
+
+func (a *App) nativeHotkey(name string) nativeHotkeyState {
+	state := nativeHotkeyState{registered: len(a.hotkeys[name]) > 0}
+	for _, h := range a.hotkeys[name] {
+		state.whileModal = state.whileModal || h.whileModal
+	}
+	return state
+}
+
+// tellNativeHotkey sends the shortcut's hotkeys to native when they changed from was: a key with a
+// hotkey runs nothing else (a scroll, a click, Escape's close of a modal).
+func (a *App) tellNativeHotkey(name string, was nativeHotkeyState) {
+	now := a.nativeHotkey(name)
+	if now == was {
+		return
+	}
+	command := S{"type": "hotkey", "shortcut": name, "registered": now.registered}
+	if now.whileModal {
+		command["whileModal"] = true
+	}
+	a.sendPublic(command)
 }

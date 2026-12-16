@@ -16,7 +16,30 @@ pub(crate) fn text_scale() -> f32 {
 
 /// The system asks for no animation: style transitions apply at once.
 pub(crate) fn reduced_motion() -> bool {
+    #[cfg(test)]
+    if let Some(reduced) = TEST_REDUCED_MOTION.get() {
+        return reduced;
+    }
     REDUCED_MOTION.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own `reduced_motion`: the setting is process-wide and tests run in parallel.
+    static TEST_REDUCED_MOTION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reduced motion on this test's thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn reduce_motion_for_test() -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_REDUCED_MOTION.set(None);
+        }
+    }
+    TEST_REDUCED_MOTION.set(Some(true));
+    Restore
 }
 
 /// A style's `fontSize` scaled by the system's text size.
