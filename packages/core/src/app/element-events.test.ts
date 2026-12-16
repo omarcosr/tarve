@@ -16,12 +16,20 @@ function harness(table: Record<string, Handlers>) {
 }
 
 describe("createElementDispatcher", () => {
-  test("routes an event to the node's handler with its payload", () => {
+  test("onContextMenu gets the position and keeps the built-in menu shut only when it calls preventDefault", () => {
     const seen: unknown[] = [];
-    const { dispatch, calls } = harness({ box: { onContextMenu: position => { seen.push(position); } } });
-    expect(dispatch({ type: "context", id: "box", x: 3, y: 4 })).toEqual({ handled: true, succeeded: true });
-    expect(seen).toEqual([{ x: 3, y: 4 }]);
-    expect(calls).toEqual(["context@box"]);
+    let prevent = false;
+    const { dispatch, calls } = harness({ box: { onContextMenu: event => {
+      seen.push([event.x, event.y, event.defaultPrevented]);
+      if (prevent) event.preventDefault();
+      seen.push(event.defaultPrevented);
+    } } });
+    expect(dispatch({ type: "context", id: "box", x: 3, y: 4, seq: 1 })).toEqual({ handled: true, succeeded: true, consumed: false });
+    prevent = true;
+    expect(dispatch({ type: "context", id: "box", x: 5, y: 6, seq: 2 })).toEqual({ handled: true, succeeded: true, consumed: true });
+    expect(seen).toEqual([[3, 4, false], false, [5, 6, false], true]);
+    expect(calls).toEqual(["context@box", "context@box"]);
+    expect(dispatch({ type: "context", id: "other", x: 0, y: 0 })).toEqual({ handled: false, succeeded: true });
   });
 
   test("surface events run onSurface with the panel handle and pixel size", () => {

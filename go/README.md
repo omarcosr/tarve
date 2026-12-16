@@ -40,6 +40,10 @@ Row(Props{"gap": 10},
 `onClick` takes `func()` or `func(PointerEvent)`; `onPointerDown`, `onPointerUp`, `onPointerCancel` and
 `onDoubleClick` take `func(PointerEvent)` (position, button, `ClickCount`, `PointerType`, pressure, pen tilt,
 modifiers), and `onWheel` takes `func(*WheelEvent)`, whose `PreventDefault()` keeps the turn from scrolling.
+`onContextMenu` takes `func(*ContextMenuEvent)` (or `func(Point)`), with `X`/`Y` in the window; it runs for a
+secondary click, and for the Menu key or Shift+F10 on the focused node (with nothing focused, on the text the
+page's selection ends in). Its `PreventDefault()` keeps the built-in
+edit menu of a text field or selectable text (Undo, Redo, Cut, Copy, Paste, Delete, Select All) shut.
 
 Handlers, renders and `Post`ed functions run on the goroutine in `app.Run()`; network work runs in
 goroutines that `app.Post` their results back.

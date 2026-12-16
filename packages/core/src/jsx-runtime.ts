@@ -63,6 +63,19 @@ export interface ElementWheelEvent extends ElementPointerEvent {
   preventDefault(): void;
   readonly defaultPrevented: boolean;
 }
+/**
+ * A context menu asked for on an element (DOM `contextmenu`): the secondary button, or the Menu
+ * key or Shift+F10 while it has focus (with nothing focused, on the text the page's selection
+ * ends in).
+ */
+export interface ElementContextMenuEvent {
+  /** In the window, logical px: the pointer, or from the keyboard under a text field's caret (else the element's centre). */
+  x: number;
+  y: number;
+  /** Keeps the built-in edit menu of a text field or selectable text shut: the app shows its own, or none. */
+  preventDefault(): void;
+  readonly defaultPrevented: boolean;
+}
 export interface DragPosition { x: number; y: number }
 /** Pointer position while dragging and the drop target currently under it. */
 export interface DragMoveEvent extends DragPosition { over: string | null }
@@ -239,7 +252,7 @@ export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTar
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   focusable?: boolean;
   onClick?: (event: ElementPointerEvent) => void;
-  onContextMenu?: (position: { x: number; y: number }) => void;
+  onContextMenu?: (event: ElementContextMenuEvent) => void;
   /** The press was held still for 500 ms (touch or mouse); its release sends no `onClick`. */
   onLongPress?: () => void;
   /** Two fingers pinching over this node (touch screen, macOS trackpad); `scale` is cumulative, 1 at "start". */
@@ -308,6 +321,8 @@ export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children
   disabled?: boolean;
   onChange?: (value: string) => void;
   onSubmit?: (value: string) => void;
+  /** `event.preventDefault()` keeps the built-in edit menu shut, as on an HTML `contextmenu`. */
+  onContextMenu?: (event: ElementContextMenuEvent) => void;
   /** Focusable and selectable but not editable, as HTML `readonly`. */
   readOnly?: boolean;
   /** The most characters the user can bring the value to, as HTML `maxlength`. */
@@ -331,6 +346,8 @@ export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "child
   richText?: Child;
   onChange?: (value: string) => void;
   onSubmit?: (value: string) => void;
+  /** `event.preventDefault()` keeps the built-in edit menu shut, as on an HTML `contextmenu`. */
+  onContextMenu?: (event: ElementContextMenuEvent) => void;
   /** Focusable, selectable and scrollable but not editable, as HTML `readonly`. */
   readOnly?: boolean;
   /** The most characters the user can bring the value to, as HTML `maxlength`. */

@@ -233,7 +233,7 @@ describe("popup and selection components", () => {
     expect(tree.nodes.get("short-combobox-results")?.style.height).toBe(68);
   });
 
-  test("ContextMenu opens from the native context-menu handler and returns selected values", () => {
+  test("ContextMenu opens from the native context-menu handler, in place of the built-in edit menu, and returns selected values", () => {
     const openChanges: boolean[] = [];
     const selected: string[] = [];
     const tree = compileTree(
@@ -248,7 +248,9 @@ describe("popup and selection components", () => {
         />
       </Window>,
     );
-    tree.handlers.get("context-trigger")?.onContextMenu?.({ x: 12, y: 18 });
+    let prevented = false;
+    tree.handlers.get("context-trigger")?.onContextMenu?.({ x: 12, y: 18, preventDefault: () => { prevented = true; }, defaultPrevented: false });
+    expect(prevented).toBe(true);
     tree.handlers.get("context-item-copy")?.onClick?.();
     expect(openChanges).toEqual([true, false]);
     expect(selected).toEqual(["copy"]);

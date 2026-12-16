@@ -66,6 +66,8 @@ Every call waits until the app has handled it and re-rendered.
 | `fireEvent.key(key, el?)` | Presses a key, on `el` when given (it gets focus first) |
 | `fireEvent.scroll(el, deltaY \| { deltaX, deltaY })` | Mouse wheel over the element |
 | `fireEvent.hover(el)` | Moves the pointer over it |
+| `fireEvent.contextMenu(el, { via? })` | A secondary click at the element's centre (`via: "keyboard"`: the Menu key with it focused): `onContextMenu` runs, and a text field or selectable text opens its edit menu unless that called `preventDefault()` |
+| `fireEvent.chooseMenuItem(action)` | Chooses `undo`, `redo`, `cut`, `copy`, `paste`, `delete` or `selectAll` in the open edit menu, as a click on it does; throws when it is disabled. `view.editMenu()` reads the open menu (items, enabled, where), or null |
 | `fireEvent.native(event)` | Any native event (`{ type: "change", id, value }`…), dispatched like the native tree's |
 
 `fireEvent` works with elements of any open render; `view.fireEvent` also takes node ids.
@@ -134,7 +136,8 @@ runs the scenarios in `smoke/scenarios.tsx` on all three runtimes (`node --test`
 
 ## Limits
 
-- No window: dialogs, clipboard, tray, notifications and the OS accessibility tree are desktop-only.
+- No window: dialogs, clipboard, tray, notifications and the OS accessibility tree are desktop-only
+  (the edit menu's Cut, Copy and Paste do nothing, and Paste is never enabled).
   Roles come from Tarve's `control` metadata, not from a platform accessibility API.
 - Queries see the whole compiled tree, including nodes scrolled out of view or clipped; use
   `box(el)` to check what is laid out. Pointer events need the element laid out with a size.

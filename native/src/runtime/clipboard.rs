@@ -1,6 +1,35 @@
-//! Ctrl+C/X/V in text fields and the app's `clipboard` requests: the system clipboard
-//! (arboard; the activity's on Android).
+//! Ctrl+C/X/V in text fields, the edit menu's Copy, Cut and Paste, and the app's `clipboard`
+//! requests: the system clipboard (arboard; the activity's on Android).
 use super::*;
+use crate::tree::{EditAction, TextClipboard};
+
+/// Whether the system clipboard holds text: the edit menu's Paste is enabled then.
+pub(super) fn has_text() -> bool {
+    read_text().is_ok_and(|text| text.is_some_and(|text| !text.is_empty()))
+}
+
+#[cfg(not(target_os = "android"))]
+impl TextClipboard for arboard::Clipboard {
+    fn text(&mut self) -> Option<String> {
+        self.get_text().ok()
+    }
+    fn set_text(&mut self, text: String) -> bool {
+        arboard::Clipboard::set_text(self, text).is_ok()
+    }
+}
+
+#[cfg(target_os = "android")]
+struct ActivityClipboard;
+
+#[cfg(target_os = "android")]
+impl TextClipboard for ActivityClipboard {
+    fn text(&mut self) -> Option<String> {
+        crate::android::clipboard_text()
+    }
+    fn set_text(&mut self, text: String) -> bool {
+        crate::android::set_clipboard_text(&text)
+    }
+}
 
 /// `clipboard` request: `read` answers the clipboard's text (none when it holds no text),
 /// `write` replaces it. `supported: false` with `error` when the system clipboard is unreachable
@@ -60,51 +89,50 @@ impl App {
         let Key::Character(key) = key else {
             return vec![];
         };
-        let key = key.to_ascii_lowercase();
-        if !matches!(key.as_str(), "c" | "v" | "x") {
-            return vec![];
-        }
+        let action = match key.to_ascii_lowercase().as_str() {
+            "c" => EditAction::Copy,
+            "x" => EditAction::Cut,
+            "v" => EditAction::Paste,
+            _ => return vec![],
+        };
+        self.clipboard_action(action)
+    }
+    /// Copy, Cut or Paste on the system clipboard, from its shortcut or the edit menu.
+    pub(super) fn clipboard_action(&mut self, action: EditAction) -> Vec<Event> {
         #[cfg(target_os = "android")]
         {
-            if key == "v" {
-                return match crate::android::clipboard_text() {
-                    Some(text) if !text.is_empty() => self.tree.type_text(&text),
-                    _ => vec![],
-                };
-            }
-            let Some(text) = self.tree.selected_text() else {
-                return vec![];
-            };
-            if crate::android::set_clipboard_text(&text) && key == "x" {
-                return self.tree.key("Backspace");
-            }
-            vec![]
+            self.tree
+                .clipboard_edit(action, &mut ActivityClipboard)
+                .unwrap_or_default()
         }
         #[cfg(not(target_os = "android"))]
         {
             let Ok(mut clipboard) = arboard::Clipboard::new() else {
                 return vec![];
             };
-            if key == "v" {
-                if let Ok(text) = clipboard.get_text()
-                    && !text.is_empty()
-                {
-                    return self.tree.type_text(&text);
-                }
-                return self
+            match self.tree.clipboard_edit(action, &mut clipboard) {
+                Some(events) => events,
+                None => self
                     .rich_paste(&mut clipboard)
                     .into_iter()
                     .map(Event::from)
-                    .collect();
+                    .collect(),
             }
-            let Some(text) = self.tree.selected_text() else {
-                return vec![];
-            };
-            if clipboard.set_text(text).is_ok() && key == "x" {
-                return self.tree.key("Backspace");
-            }
-            vec![]
         }
+    }
+    /// Runs an edit menu item as its shortcut does.
+    pub(super) fn run_edit_action(&mut self, action: EditAction) -> Vec<Event> {
+        match action {
+            EditAction::Cut | EditAction::Copy | EditAction::Paste => self.clipboard_action(action),
+            _ => self.tree.edit_action(action),
+        }
+    }
+    /// The item chosen in the tree's drawn menu since the last call, run.
+    pub(super) fn run_chosen_edit_action(&mut self) -> Vec<Event> {
+        self.tree
+            .take_edit_action()
+            .map(|action| self.run_edit_action(action))
+            .unwrap_or_default()
     }
     /// Clipboard payloads without text (file lists, bitmaps) are forwarded to
     /// the focused node as a `paste` event instead of being dropped.

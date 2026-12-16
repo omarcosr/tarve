@@ -7,7 +7,7 @@ use crate::{
     paint::{CpuCachedImage, CpuPaintTarget},
     protocol::{Command, Document},
     text::web_fonts,
-    tree::{Tree, color, image_bitmaps, offscreen},
+    tree::{EditAction, Tree, color, image_bitmaps, offscreen},
 };
 use parley::fontique::GenericFamily;
 use std::collections::HashMap;
@@ -236,6 +236,9 @@ impl WebTree {
                     self.events.extend(events);
                 }
             }
+            Command::ContextResult { seq, prevented } => {
+                self.tree.answer_context(seq, prevented);
+            }
             Command::ScrollToItem {
                 id,
                 index,
@@ -274,7 +277,9 @@ impl WebTree {
                 let layout_events = self.tree.take_layout_events();
                 self.events.extend(layout_events);
                 self.trim_frame_times();
+                let edit_menu = self.tree.edit_menu_snapshot();
                 self.events.push(json_event!({"type":"inspect", "requestId":request_id, "snapshot": {
+                    "editMenu":edit_menu,
                     "frames":self.frames, "fps":self.frame_times.len(), "layouts":self.tree.layouts, "shapes":self.tree.text.shapes,
                     "paints":self.tree.paints, "hovered":self.tree.hovered, "focused":self.tree.focused,
                     "nodes":self.tree.snapshots(), "width":self.width, "height":self.height, "scale":self.scale,
@@ -301,6 +306,12 @@ impl WebTree {
                     "move" => self.tree.pointer_move(x.unwrap_or(0.0), y.unwrap_or(0.0)),
                     "down" if button == 0 => self.tree.pointer_down(),
                     "up" if button == 0 => self.tree.pointer_up(),
+                    // As a desktop window's secondary press: it asks for a context menu too.
+                    "down" if button == 2 => {
+                        let mut events = self.tree.pointer_button(button, true);
+                        events.extend(self.tree.pointer_context());
+                        events
+                    }
                     "down" | "up" => self.tree.pointer_button(button, action == "down"),
                     "wheel" => self
                         .tree
@@ -308,9 +319,16 @@ impl WebTree {
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
                     "key" => self.tree.key(text.as_deref().unwrap_or("")),
+                    "menu" => {
+                        if let Some(action) = text.as_deref().and_then(EditAction::from_name) {
+                            self.tree.choose_edit_menu_item(action);
+                        }
+                        vec![]
+                    }
                     _ => vec![],
                 };
                 self.events.extend(events);
+                self.run_chosen_edit_action();
             }
             Command::MotionAdvance {
                 milliseconds,
@@ -524,8 +542,10 @@ impl WebTree {
     /// Sends a named key (`Enter`, `ShiftArrowLeft`, `Escape`…), as the desktop runtime does.
     /// Returns true when the tree handled it.
     pub fn key(&mut self, name: &str) -> bool {
+        // An open edit menu takes every key.
+        let menu = self.tree.edit_menu_open();
         let events = self.tree.key(name);
-        let handled = !events.is_empty();
+        let handled = menu || !events.is_empty();
         if name == "Escape" && !handled {
             self.events
                 .push(json_event!({"type":"escape", "target":self.tree.focused}));
@@ -553,6 +573,9 @@ impl WebTree {
 
     /// CSS cursor for the hovered node: `text`, `col-resize`/`row-resize`, `pointer` or `default`.
     pub fn cursor(&self) -> String {
+        if self.tree.edit_menu_open() {
+            return "default".into();
+        }
         if self.tree.selectable_text_at_pointer().is_some() {
             return "text".into();
         }
@@ -596,6 +619,7 @@ impl WebTree {
     /// Drains pending native events as a JSON array.
     #[wasm_bindgen(js_name = takeEvents)]
     pub fn take_events(&mut self) -> String {
+        self.run_chosen_edit_action();
         let interaction = self.tree.take_interaction_events();
         self.events.extend(interaction);
         serde_json::to_string(&std::mem::take(&mut self.events)).unwrap_or_else(|_| "[]".into())
@@ -618,5 +642,16 @@ impl WebTree {
             None => crate::tree::decode_remote_image(&bytes),
         };
         self.tree.finish_remote_image(url, result);
+    }
+}
+
+impl WebTree {
+    /// Runs the item chosen in the edit menu as its shortcut does. The browser build has no
+    /// clipboard: Cut, Copy and Paste do nothing, as their shortcuts do here.
+    fn run_chosen_edit_action(&mut self) {
+        if let Some(action) = self.tree.take_edit_action() {
+            let events = self.tree.edit_action(action);
+            self.events.extend(events);
+        }
     }
 }

@@ -152,6 +152,33 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "edit menu: a secondary click or the Menu key opens it, and its items edit the field",
+    async run() {
+      let value = "hello world";
+      const view = await render(() => (
+        <Column gap={8} padding={16}>
+          <Input id="field" style={{ width: 300 }} value={value} onChange={(next) => (value = next)} />
+          <Input id="own" style={{ width: 300 }} value="own" onContextMenu={(event) => event.preventDefault()} />
+        </Column>
+      ));
+      const enabled = async () => (await view.editMenu())?.items.filter((item) => item.enabled).map((item) => item.action).join(",");
+      await fireEvent.contextMenu("field");
+      equal((await view.editMenu())?.target, "field", "menu target after a secondary click");
+      equal(await enabled(), "selectAll", "enabled items with no selection");
+      await fireEvent.chooseMenuItem("selectAll");
+      equal(await view.editMenu(), null, "menu after choosing an item");
+      await fireEvent.contextMenu("field", { via: "keyboard" });
+      equal(await enabled(), "cut,copy,delete,selectAll", "enabled items over a selection");
+      await fireEvent.chooseMenuItem("delete");
+      equal(value, "", "value after Delete");
+      await fireEvent.contextMenu("field", { via: "keyboard" });
+      await fireEvent.chooseMenuItem("undo");
+      equal(value, "hello world", "value after Undo");
+      await fireEvent.contextMenu("own");
+      equal(await view.editMenu(), null, "menu after onContextMenu's preventDefault");
+    },
+  },
+  {
     name: "snapshot: PNG bytes, and the frame matches the stored image",
     async run() {
       const state = { count: 3 };

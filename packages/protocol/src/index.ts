@@ -2,7 +2,7 @@
 export const NATIVE_ABI_VERSION = 14;
 export const PROTOCOL_VERSION = 69;
 /** Bits of `NativeNode.pointerHandlers`. */
-export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4 } as const;
+export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4, contextMenu: 8 } as const;
 export * from "./values";
 import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
 export type { StyleKey, StateStyleKey, RunStyleKey } from "./generated/style-keys";
@@ -429,7 +429,8 @@ export interface NativeNode {
   /**
    * The element pointer events native sends for this node, while the pointer is over it or
    * anything in it, as bits (`POINTER_HANDLERS`): `pointerDown`/`pointerUp`/`pointerCancel`,
-   * `doubleClick`, and `wheel`, whose scroll waits for the app's `wheelResult`.
+   * `doubleClick`, and `wheel`, whose scroll waits for the app's `wheelResult`; and `context`
+   * (`contextMenu`), whose built-in edit menu waits for the app's `contextResult`.
    */
   pointerHandlers?: number;
   /** A press on it (or inside it, on what cannot take focus) leaves keyboard focus where it is. */
@@ -687,8 +688,22 @@ export type NativeCommand =
   | { type: "clipboard"; requestId: string; action: "read" | "write"; text?: string }
   /** The app's answer to each `wheel` event: `consumed` when its handler called `preventDefault()`. The turn scrolls once all its events are answered and none consumed it. */
   | { type: "wheelResult"; seq: number; consumed: boolean }
-  /** `button`: the button `down`/`up` press (DOM `button`, 0 by default). `clickCount`: a `down`'s place in its run of clicks as the script means it (1 starts a run); without it the press counts by time and place like a real one. */
-  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number };
+  /** The app's answer to a `context` event with a `seq`: `prevented` when its handler called `preventDefault()`, which keeps the built-in edit menu shut. */
+  | { type: "contextResult"; seq: number; prevented: boolean }
+  /**
+   * `button`: the button `down`/`up` press (DOM `button`, 0 by default); a secondary `down` asks for a context menu, as a real one does. `clickCount`: a `down`'s place in its run of clicks as the script means it (1 starts a run); without it the press counts by time and place like a real one.
+   * `key` `ContextMenu` is the Menu key (Shift+F10). `menu` chooses the item `text` (an `EditMenuAction`) of the open edit menu, as a click on it would.
+   */
+  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key" | "menu"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number };
+/** An item of the built-in edit menu of text fields and selectable text. */
+export type EditMenuAction = "undo" | "redo" | "cut" | "copy" | "paste" | "delete" | "selectAll";
+/** The open built-in edit menu (drawn by the tree; Windows shows its own popup menu for real input instead): its box and items in window coordinates. */
+export interface EditMenuSnapshot {
+  /** The text field or selectable text it edits. */
+  target: string;
+  x: number; y: number; width: number; height: number;
+  items: { action: EditMenuAction; label: string; enabled: boolean; highlighted: boolean; x: number; y: number; width: number; height: number }[];
+}
 /** A node's laid-out box, like its `size` event: the content size, and the border box in the window. */
 export interface LayoutBox {
   width: number; height: number; x: number; y: number; borderWidth: number; borderHeight: number;
@@ -716,6 +731,8 @@ export interface Snapshot {
   transparencyEffects?: boolean;
   hovered: string | null; focused: string | null; nodes: NodeSnapshot[];
   width: number; height: number; scale: number;
+  /** The open built-in edit menu, or null. */
+  editMenu?: EditMenuSnapshot | null;
 }
 /** Milliseconds of one phase over its recent samples (the last 600 frames or updates). */
 export interface PhaseSummary { count: number; p50: number; p95: number; p99: number; max: number }
@@ -813,7 +830,13 @@ type NativeEventBody =
   | ({ type: "pointerDown" | "pointerUp" | "pointerCancel" | "doubleClick"; id: string } & NativePointerDetail)
   /** A wheel turn over a node with the wheel bit: answer each with `wheelResult` (`seq`); `deltaX`/`deltaY` in px, positive right and down. */
   | ({ type: "wheel"; id: string; seq: number; deltaX: number; deltaY: number } & NativePointerDetail)
-  | { type: "context"; id: string; x: number; y: number }
+  /**
+   * A context menu asked for on a node: the secondary button (`x`, `y` the pointer), or the Menu key or Shift+F10 on the
+   * focused node (`x`, `y` under a text field's caret, else the node's centre) or, with nothing focused, on the text the
+   * page's selection ends in (`x`, `y` under its end), in window coordinates. `seq`: the built-in
+   * edit menu of the text field or selectable text waits for the app's `contextResult` (the node has the contextMenu bit).
+   */
+  | { type: "context"; id: string; x: number; y: number; seq?: number }
   | { type: "longPress"; id: string }
   /** A two-finger pinch: `scale` is cumulative (1 at "start"); `x`, `y` the fingers' midpoint. */
   | { type: "pinch"; id: string; phase: "start" | "move" | "end"; scale: number; x: number; y: number }

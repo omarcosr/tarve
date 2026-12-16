@@ -136,6 +136,8 @@ mod accessibility_sync;
 mod activation;
 mod clipboard;
 mod cursor;
+#[cfg(target_os = "windows")]
+mod edit_menu;
 /// Word-wise caret motion: Ctrl on Windows/Linux, Option (Alt) on macOS.
 /// `TARVE_BACKGROUND=1`: windows open off every monitor, under other windows
 /// and without taking the foreground, so tests and
@@ -367,12 +369,15 @@ const US_KEYS: [(KeyCode, char, char); 47] = [
 /// The `shortcut` event a key press sends for app hotkeys and menu accelerators: the key's name,
 /// its US `fallback`, and `modal` while a modal is open (only hotkeys registered `whileModal` run
 /// then; the modal's fields keep their editing keys and Escape still closes it). None for a key
-/// the focused text field takes.
+/// the focused text field takes, and while the edit menu takes every key.
 pub(crate) fn app_shortcut(
     tree: &Tree,
     key: &ShortcutKey,
     modifiers: ModifiersState,
 ) -> Option<serde_json::Value> {
+    if tree.edit_menu_open() {
+        return None;
+    }
     let editing = ime_allowed_for_node(
         tree.focused
             .as_ref()
@@ -633,6 +638,8 @@ pub(crate) fn tree_key_name(key: &Key, modifiers: ModifiersState) -> Option<&'st
                 "PageDown"
             }
         }
+        Key::Named(NamedKey::ContextMenu) => "ContextMenu",
+        Key::Named(NamedKey::F10) if modifiers == ModifiersState::SHIFT => "ContextMenu",
         Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("a") => {
             "SelectAll"
         }
@@ -1427,6 +1434,8 @@ impl Host {
             {
                 crate::window_ext::release_window(window);
             }
+            #[cfg(windows)]
+            edit_menu::end_open_menu();
             event_loop.exit();
             return;
         }
@@ -1452,6 +1461,8 @@ impl Host {
                 earlier_flow(flow, app.wanted_flow.get())
             });
         event_loop.set_control_flow(flow);
+        #[cfg(windows)]
+        edit_menu::wake_while_open(flow);
     }
 }
 
@@ -1515,6 +1526,13 @@ impl ApplicationHandler<Command> for Host {
             // Every window's `about_to_wait`, which follows, takes the device.
             #[cfg(windows)]
             Command::GpuReady => {}
+            #[cfg(windows)]
+            Command::EditMenuTick => {
+                self.main.about_to_wait(event_loop);
+                for (_, app) in &mut self.others {
+                    app.about_to_wait(event_loop);
+                }
+            }
             Command::ToWindow { window, command } => match *command {
                 // The tray, notifications and the media session are the app's, not a window's.
                 command @ (Command::Tray { .. }
@@ -1570,10 +1588,11 @@ impl App {
         };
         // The tree owns the nodes from here on; move the children instead of
         // deep-cloning the whole document (~11 ms for 6,000 nodes).
-        let tree = Tree::new(Node {
+        let mut tree = Tree::new(Node {
             children: std::mem::take(&mut document.root.children),
             ..document.root.clone()
         });
+        tree.set_clipboard_probe(clipboard::has_text);
         let remote_images = remote_image::image_workers(&tree, &command_proxy);
         let rich_wake = std::sync::Mutex::new(command_proxy.clone());
         tree.set_rich_notify(Arc::new(move || {
@@ -1608,6 +1627,8 @@ impl App {
             restored_bounds: None,
             #[cfg(target_os = "windows")]
             menu_bar: None,
+            #[cfg(target_os = "windows")]
+            edit_menu: edit_menu::NativeEditMenu::default(),
             parked: false,
             iconic: false,
             minimized_collected: false,
@@ -1812,6 +1833,9 @@ struct App {
     /// The window's native menu bar (`menuBar` command, Windows).
     #[cfg(target_os = "windows")]
     menu_bar: Option<crate::menu_bar::MenuBar>,
+    /// The edit menu shown as Windows' own popup menu.
+    #[cfg(target_os = "windows")]
+    edit_menu: edit_menu::NativeEditMenu,
     /// Hidden by the app (`app.hide()`, close-to-tray): no GPU device, no
     /// frames, no motion ticks until it is shown again.
     parked: bool,
@@ -3734,7 +3758,7 @@ impl App {
                     }
                     if set { found } else { intrinsic }
                 };
-                let cursor = if self.tree.pointer_on_scrollbar() {
+                let cursor = if self.tree.pointer_on_scrollbar() || self.tree.edit_menu_open() {
                     CursorIcon::Default
                 } else if self.tree.text_run_at_pointer().is_some() {
                     CursorIcon::Pointer
@@ -4130,6 +4154,8 @@ impl ApplicationHandler<Command> for App {
                 | Command::Mutate { .. }
                 | Command::Update { .. }
         );
+        #[cfg(target_os = "windows")]
+        let answers_context = matches!(command, Command::ContextResult { .. });
         // `motionAdvance` is the hand-off to the deterministic test clock. Do not
         // sample wall time immediately before applying it, otherwise the first
         // deterministic step depends on how long the command spent in transit.
@@ -4684,6 +4710,9 @@ impl ApplicationHandler<Command> for App {
                     accessibility_changed = true;
                 }
             }
+            Command::ContextResult { seq, prevented } => {
+                self.tree.answer_context(seq, prevented);
+            }
             Command::ScrollToItem {
                 id,
                 index,
@@ -4778,7 +4807,9 @@ impl ApplicationHandler<Command> for App {
                         .iter()
                         .filter(|time| time.elapsed() <= Duration::from_secs(1))
                         .count();
+                    let edit_menu = self.tree.edit_menu_snapshot();
                     self.events.push(json!({"type":"inspect", "requestId":request_id, "snapshot": {
+                        "editMenu": edit_menu,
                         "frames": frames, "fps": fps, "layouts":self.tree.layouts, "shapes":self.tree.text.shapes, "paints":self.tree.paints,
                         "hovered":self.tree.hovered, "focused":self.tree.focused, "nodes":self.tree.snapshots(), "width":size.width, "height":size.height, "scale":window.scale_factor(),
                         "layoutNodes":self.tree.layout_node_count(), "layoutNodesCreated":self.tree.layout_nodes_created, "measureCalls":self.tree.measure_calls, "paintedNodes":self.tree.painted_nodes,
@@ -4928,10 +4959,18 @@ impl ApplicationHandler<Command> for App {
                         self.tree.script_click_count(count);
                     }
                 }
-                let events = match action.as_str() {
+                #[cfg(target_os = "windows")]
+                self.edit_menu_input(true);
+                let mut events = match action.as_str() {
                     "move" => self.tree.pointer_move(x.unwrap_or(0.0), y.unwrap_or(0.0)),
                     "down" if button == 0 => self.tree.pointer_down(),
                     "up" if button == 0 => self.tree.pointer_up(),
+                    // As a real secondary press: it asks for a context menu too.
+                    "down" if button == 2 => {
+                        let mut events = self.tree.pointer_button(button, true);
+                        events.extend(self.tree.pointer_context());
+                        events
+                    }
                     "down" | "up" => self.tree.pointer_button(button, action == "down"),
                     "wheel" => {
                         let delta = (delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0));
@@ -4943,8 +4982,17 @@ impl ApplicationHandler<Command> for App {
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
                     "key" => self.tree.key(text.as_deref().unwrap_or("")),
+                    "menu" => {
+                        if let Some(action) =
+                            text.as_deref().and_then(crate::tree::EditAction::from_name)
+                        {
+                            self.tree.choose_edit_menu_item(action);
+                        }
+                        vec![]
+                    }
                     _ => vec![],
                 };
+                events.extend(self.run_chosen_edit_action());
                 self.sync_long_press(action == "down" && button == 0);
                 self.emit(events);
                 accessibility_changed = true;
@@ -5000,6 +5048,10 @@ impl ApplicationHandler<Command> for App {
         self.redraw();
         if update_command {
             self.release_retired_if_no_frame();
+        }
+        #[cfg(target_os = "windows")]
+        if answers_context {
+            self.present_edit_menu();
         }
         self.sync_control_flow(event_loop);
     }
@@ -5071,6 +5123,8 @@ impl ApplicationHandler<Command> for App {
         self.emit(media_events);
         self.sync_file_drag();
         self.sync_menu_selections();
+        #[cfg(target_os = "windows")]
+        self.sync_edit_menu_choice();
         self.sync_transparency_effects();
         self.tick_videos(event_loop);
         if motion_due {
@@ -5128,6 +5182,13 @@ impl ApplicationHandler<Command> for App {
                 | WindowEvent::Ime(_)
         ) {
             self.sync_input_clock();
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+        ) {
+            self.edit_menu_input(false);
         }
         let pointer_button = matches!(event, WindowEvent::MouseInput { .. });
         if matches!(
@@ -5381,6 +5442,8 @@ impl ApplicationHandler<Command> for App {
                 button: MouseButton::Right,
                 ..
             } => {
+                #[cfg(target_os = "windows")]
+                self.edit_menu_secondary(true);
                 // Over an orbiting `<scene>` a right-button drag pans its camera.
                 self.scenes
                     .pressed(&self.tree, crate::scene3d::Button::Right);
@@ -5392,6 +5455,8 @@ impl ApplicationHandler<Command> for App {
                 button: MouseButton::Right,
                 ..
             } => {
+                #[cfg(target_os = "windows")]
+                self.edit_menu_secondary(false);
                 events = self.tree.pointer_button(2, false);
                 let (scene_events, moved) = self
                     .scenes
@@ -5539,6 +5604,7 @@ impl ApplicationHandler<Command> for App {
             }
             _ => {}
         }
+        events.extend(self.run_chosen_edit_action());
         events.extend(self.tree.take_interaction_events());
         if !dom_events.is_empty() {
             dom_events.append(&mut events);
@@ -5575,6 +5641,8 @@ impl ApplicationHandler<Command> for App {
         // A maximize, minimize or restore by the user rewrites the window styles.
         self.keep_window_opacity();
         self.redraw();
+        #[cfg(target_os = "windows")]
+        self.present_edit_menu();
     }
 }
 

@@ -237,7 +237,10 @@ function addEvents(element: TElement, tag: string, out: Record<string, any>): vo
       if (hovers) fireAll(element, ["pointerout", "pointerleave", "mouseout", "mouseleave"], wanted);
     };
   }
-  if (wanted.has("contextmenu")) out.onContextMenu = (point: { x: number; y: number }) => fire(element, "contextmenu", { clientX: point.x, clientY: point.y, pageX: point.x, pageY: point.y, button: 2 });
+  if (wanted.has("contextmenu")) out.onContextMenu = (point: { x: number; y: number; preventDefault(): void }) => {
+    // As in a browser, a cancelled `contextmenu` keeps the built-in edit menu shut.
+    if (fire(element, "contextmenu", { clientX: point.x, clientY: point.y, pageX: point.x, pageY: point.y, button: 2 }).defaultPrevented) point.preventDefault();
+  };
   if (tag === "form") out.onSubmit = () => fire(element, "submit");
   if (tag === "input" || tag === "textarea") {
     const type = element.type;

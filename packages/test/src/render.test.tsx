@@ -464,6 +464,43 @@ describe("@tarve/test", () => {
     expect(offset).toBeGreaterThan(0);
   });
 
+  test("a text field's edit menu opens from a secondary click or the Menu key and its items edit as their shortcuts do", async () => {
+    let value = "hello world";
+    const asked: string[] = [];
+    const view = await render(() => (
+      <Column padding={20} gap={8}>
+        <Input id="field" style={{ width: 300 }} value={value} onChange={(next) => (value = next)} />
+        <Input id="own" style={{ width: 300 }} value="own" onContextMenu={(event) => { asked.push("own"); event.preventDefault(); }} />
+        <Input id="seen" style={{ width: 300 }} value="seen" onContextMenu={() => asked.push("seen")} />
+      </Column>
+    ));
+    const state = async () => (await view.editMenu())?.items.map((item) => `${item.action}${item.enabled ? "" : " (off)"}`);
+
+    await fireEvent.contextMenu("field");
+    expect((await view.editMenu())?.target).toBe("field");
+    expect(await state()).toEqual(["undo (off)", "redo (off)", "cut (off)", "copy (off)", "paste (off)", "delete (off)", "selectAll"]);
+    await fireEvent.chooseMenuItem("selectAll");
+    expect(await view.editMenu()).toBeNull();
+
+    await fireEvent.contextMenu("field", { via: "keyboard" });
+    expect(await state()).toEqual(["undo (off)", "redo (off)", "cut", "copy", "paste (off)", "delete", "selectAll"]);
+    await fireEvent.chooseMenuItem("delete");
+    expect(value).toBe("");
+    await fireEvent.contextMenu("field", { via: "keyboard" });
+    await expect(fireEvent.chooseMenuItem("copy")).rejects.toThrow(/disabled/);
+    await fireEvent.chooseMenuItem("undo");
+    expect(value).toBe("hello world");
+
+    // onContextMenu runs first; preventDefault keeps the built-in menu shut.
+    await fireEvent.contextMenu("own");
+    expect(await view.editMenu()).toBeNull();
+    await fireEvent.contextMenu("seen");
+    expect((await view.editMenu())?.target).toBe("seen");
+    expect(asked).toEqual(["own", "seen"]);
+    await fireEvent.key("Escape");
+    expect(await view.editMenu()).toBeNull();
+  });
+
   test("a double click in an input selects the word under the pointer", async () => {
     let value = `x ${"m".repeat(60)} y`;
     const view = await render(() => (

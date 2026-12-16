@@ -1,5 +1,5 @@
 import type { NativeEvent, NativePointerDetail } from "../protocol";
-import type { ElementPointerEvent, ElementWheelEvent, PastePayload } from "../jsx-runtime";
+import type { ElementContextMenuEvent, ElementPointerEvent, ElementWheelEvent, PastePayload } from "../jsx-runtime";
 import type { Handlers } from "../reconciler";
 import { surfaceEvent } from "../surface";
 import { eventBytes } from "../bridge/bytes";
@@ -12,7 +12,7 @@ export interface DispatchResult {
   handled: boolean;
   /** Every handler that ran returned normally. */
   succeeded: boolean;
-  /** A `wheel` handler called `preventDefault()`: the turn must not scroll. */
+  /** A `wheel` handler called `preventDefault()`: the turn must not scroll; a `context` one: the built-in edit menu stays shut. */
   consumed?: boolean;
 }
 
@@ -126,7 +126,17 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "diffShowMore": run("diffShowMore", handlers?.onDiffShowMore as never, event.hidden, event.path ?? undefined); break;
       case "diffLineClick": run("diffLineClick", handlers?.onDiffLineClick as never, { text: event.text, path: event.path ?? undefined, oldLine: event.oldLine ?? undefined, newLine: event.newLine ?? undefined }); break;
       case "highlight": run("highlight", handlers?.onHighlight as never, { matchCount: event.matchCount, query: event.query, caseSensitive: event.caseSensitive, wholeWord: event.wholeWord }); break;
-      case "context": run("context", handlers?.onContextMenu as never, { x: event.x, y: event.y }); break;
+      case "context": {
+        if (!handlers?.onContextMenu) break;
+        let prevented = false;
+        const context: ElementContextMenuEvent = {
+          x: event.x, y: event.y,
+          get defaultPrevented() { return prevented; },
+          preventDefault() { prevented = true; },
+        };
+        run("context", handlers.onContextMenu as never, context);
+        return { handled, succeeded, consumed: prevented };
+      }
       case "longPress": run("longPress", handlers?.onLongPress); break;
       case "pinch": run("pinch", handlers?.onPinch as never, { phase: event.phase, scale: event.scale, x: event.x, y: event.y }); break;
       case "outside": run("outside", handlers?.onOutsideClick); break;

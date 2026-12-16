@@ -59,6 +59,9 @@ func (r *TestRenderer) Fire(id, handler string, args ...any) error {
 		case t == reflect.TypeOf(&WheelEvent{}):
 			m := v.(map[string]any)
 			in[i] = reflect.ValueOf(&WheelEvent{PointerEvent: pointerEvent(m), DeltaX: fnum(m["deltaX"]), DeltaY: fnum(m["deltaY"])})
+		case t == reflect.TypeOf(&ContextMenuEvent{}):
+			m := v.(map[string]any)
+			in[i] = reflect.ValueOf(&ContextMenuEvent{X: fnum(m["x"]), Y: fnum(m["y"])})
 		case t == reflect.TypeOf(ScrollInfo{}):
 			m := v.(map[string]any)
 			s, _ := m["source"].(string)

@@ -1,4 +1,4 @@
-import { Window, type AppOptions, type PixelComparison, type RgbaImage, type ThemeDefinition, type VNode } from "@tarve/core";
+import { Window, type AppOptions, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type ThemeDefinition, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
 import {
   createHeadlessApp,
@@ -48,6 +48,11 @@ export interface ScrollOptions {
   deltaY?: number;
 }
 
+export interface ContextMenuOptions {
+  /** `pointer` (default): a secondary click at the element's centre. `keyboard`: the Menu key (Shift+F10) with the element focused. */
+  via?: "pointer" | "keyboard";
+}
+
 /** Input for one render. Every call waits until the app has re-rendered (`settle`). */
 export interface FireEvent {
   click(target: Target, options?: ClickOptions): Promise<void>;
@@ -66,6 +71,13 @@ export interface FireEvent {
   key(key: string, target?: Target): Promise<void>;
   /** Wheels over the element's centre: a number is the vertical delta in pixels. */
   scroll(target: Target, options: number | ScrollOptions): Promise<void>;
+  /**
+   * Asks for a context menu on the element as a user does: its `onContextMenu` runs and, unless that called
+   * `preventDefault()`, a text field or selectable text opens its built-in edit menu (`editMenu()`).
+   */
+  contextMenu(target: Target, options?: ContextMenuOptions): Promise<void>;
+  /** Chooses an item of the open edit menu, as a click on it does; throws when none is open or the item is disabled. */
+  chooseMenuItem(action: EditMenuAction): Promise<void>;
   /** Delivers a native event to the app as the native tree would (`{ type: "change", id, value }`…). */
   native(event: NativeEvent): Promise<void>;
 }
@@ -91,6 +103,8 @@ export interface RenderResult extends Queries {
   settle(): Promise<void>;
   /** Layout box of an element from the native tree, or undefined when it is not laid out. */
   box(target: Target): Promise<NodeBox | undefined>;
+  /** The open built-in edit menu (its items, whether each is enabled, where it is), or null. */
+  editMenu(): Promise<EditMenuSnapshot | null>;
   /** The current frame as PNG bytes. */
   snapshot(): Uint8Array;
   /** The current frame as RGBA pixels. */
@@ -218,6 +232,7 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
     const id = resolve(target).id;
     return (await app.inspect()).nodes.find((node) => node.id === id);
   };
+  const editMenu = async () => (await app.inspect()).editMenu ?? null;
   const centre = async (target: Target) => {
     const found = await box(target);
     if (!found || found.width <= 0 || found.height <= 0) return undefined;
@@ -295,6 +310,28 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
       input({ type: "input", action: "wheel", ...wheel });
       await settle();
     },
+    async contextMenu(target, menuOptions = {}) {
+      const element = resolve(target);
+      if (menuOptions.via === "keyboard") {
+        app.focus(element.id);
+        input({ type: "input", action: "key", text: "ContextMenu" });
+      } else {
+        const point = await centre(element);
+        if (!point) throw new Error(`${element} is not laid out: nothing to open a context menu on`);
+        input({ type: "input", action: "move", ...point });
+        input({ type: "input", action: "down", button: 2 });
+        input({ type: "input", action: "up", button: 2 });
+      }
+      await settle();
+    },
+    async chooseMenuItem(action) {
+      const menu = await editMenu();
+      if (!menu) throw new Error("No edit menu is open");
+      const item = menu.items.find((entry) => entry.action === action);
+      if (!item?.enabled) throw new Error(`The edit menu's ${action} is ${item ? "disabled" : "missing"}`);
+      input({ type: "input", action: "menu", text: action });
+      await settle();
+    },
     async native(event) {
       bridge.emit(event);
       await settle();
@@ -331,6 +368,7 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
     },
     settle,
     box,
+    editMenu,
     snapshot: () => app.png(),
     pixels: () => app.pixels(),
     async advance(milliseconds) {
@@ -366,6 +404,8 @@ export const fireEvent: FireEvent = {
   clear: (target) => ownerOf(target).fireEvent.clear(target),
   key: (key, target) => (target === undefined ? latest() : ownerOf(target)).fireEvent.key(key, target),
   scroll: (target, options) => ownerOf(target).fireEvent.scroll(target, options),
+  contextMenu: (target, options) => ownerOf(target).fireEvent.contextMenu(target, options),
+  chooseMenuItem: (action) => latest().fireEvent.chooseMenuItem(action),
   native: (event) => latest().fireEvent.native(event),
 };
 

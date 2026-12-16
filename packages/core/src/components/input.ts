@@ -1,4 +1,4 @@
-import { _nativeJsx, type BaseProps, type FocusProps, type VNode } from "../jsx-runtime";
+import { _nativeJsx, type BaseProps, type ElementContextMenuEvent, type FocusProps, type VNode } from "../jsx-runtime";
 import { theme } from "../theme";
 import { glassControl, glassWash, resolveGlass, type GlassProp } from "./glass";
 
@@ -16,6 +16,8 @@ export interface InputProps extends BaseProps, FocusProps {
   onChange?: (value: string) => void;
   /** Enter (with or without modifiers) submits the current value. */
   onSubmit?: (value: string) => void;
+  /** A context menu asked for on the field; `event.preventDefault()` keeps its built-in edit menu (Undo… Select All) shut. */
+  onContextMenu?: (event: ElementContextMenuEvent) => void;
   /** A Liquid Glass capsule field. */
   glass?: GlassProp;
   /** Focus the field when it first appears (HTML `autofocus`), e.g. in a dialog that just opened. */
@@ -89,6 +91,8 @@ export interface TextAreaProps extends BaseProps, FocusProps {
   wrap?: "soft" | "off";
   onChange?: (value: string) => void;
   onSubmit?: (value: string) => void;
+  /** A context menu asked for on the area; `event.preventDefault()` keeps its built-in edit menu (Undo… Select All) shut. */
+  onContextMenu?: (event: ElementContextMenuEvent) => void;
 }
 
 export function TextArea({ style, value, followTail, wrap, ...props }: TextAreaProps): VNode {

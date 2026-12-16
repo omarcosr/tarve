@@ -46,7 +46,7 @@ type Options struct {
 // Size is a node's laid-out content size (onSize).
 type Size struct{ Width, Height float64 }
 
-// Point is a position inside a node (onContextMenu, onPointerMove).
+// Point is a position: inside the node for onPointerMove, in the window for onContextMenu.
 type Point struct{ X, Y float64 }
 
 // FocusWithinEvent is keyboard focus coming into (onFocusEnter) or leaving (onFocusLeave) a
@@ -92,6 +92,22 @@ func (e *WheelEvent) PreventDefault() { e.prevented = true }
 
 // DefaultPrevented reports whether a handler called PreventDefault.
 func (e *WheelEvent) DefaultPrevented() bool { return e.prevented }
+
+// ContextMenuEvent is a context menu asked for on a node (onContextMenu, which also takes
+// func(Point)): the secondary button, or the Menu key or Shift+F10 while it has focus (with
+// nothing focused, on the text the page's selection ends in). X, Y are in the window: the
+// pointer, or from the keyboard under a text field's caret, the selection's end or the node's
+// centre. PreventDefault keeps the built-in edit menu of a text field or selectable text shut.
+type ContextMenuEvent struct {
+	X, Y      float64
+	prevented bool
+}
+
+// PreventDefault keeps the built-in edit menu shut.
+func (e *ContextMenuEvent) PreventDefault() { e.prevented = true }
+
+// DefaultPrevented reports whether a handler called PreventDefault.
+func (e *ContextMenuEvent) DefaultPrevented() bool { return e.prevented }
 
 func pointerEvent(ev map[string]any) PointerEvent {
 	kind, _ := ev["pointerType"].(string)

@@ -31,6 +31,12 @@ use vello::{
 mod boundaries;
 mod canvas_nodes;
 mod css_layout;
+mod edit_menu;
+pub use edit_menu::EditAction;
+#[cfg(target_os = "windows")]
+pub use edit_menu::EditMenu;
+#[cfg(not(target_arch = "wasm32"))]
+pub use edit_menu::TextClipboard;
 mod entries;
 pub(crate) mod image_bitmaps;
 pub(crate) mod offscreen;
@@ -1053,7 +1059,7 @@ pub(crate) enum UserSelectMode {
     All,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct StaticTextSelection {
     anchor_id: String,
     anchor: usize,
@@ -2088,6 +2094,10 @@ pub struct Tree {
     motion_frame_ms: f64,
     caret_activity_ms: f64,
     edit_history: HashMap<String, EditHistory>,
+    /// The edit menu of text fields and selectable text, from the first one asked for on.
+    edit_menu: Option<Box<edit_menu::EditMenuState>>,
+    /// Whether the clipboard holds text (the edit menu's Paste), as the host reads it.
+    clipboard_has_text: fn() -> bool,
     frame_overlay: Option<VecDeque<f32>>,
     virtual_focus: Option<(String, String)>,
     stacking: HashMap<NodeKey, f32>,
@@ -2965,6 +2975,8 @@ impl Tree {
             motion_frame_ms: MOTION_FRAME_MS,
             caret_activity_ms: 0.0,
             edit_history: HashMap::default(),
+            edit_menu: None,
+            clipboard_has_text: || false,
             frame_overlay: None,
             virtual_focus: None,
             stacking: HashMap::default(),
@@ -6387,6 +6399,9 @@ impl Tree {
             }
             self.paint_changed_depth -= usize::from(changed_above);
         }
+        if self.edit_menu.is_some() {
+            self.paint_edit_menu(scale, target);
+        }
         self.paint_frame_overlay(scale, root_rect, target);
         self.composed_spins = std::mem::take(&mut self.composed_spins_now);
         self.spins_shown = std::mem::take(&mut self.spins_shown_now);
@@ -9463,6 +9478,7 @@ impl Tree {
         }
         self.sync_virtual_focus();
         self.sync_focus_within();
+        self.prune_edit_menu();
     }
 
     /// The last modal in document order that takes input: one disabled or inert, or held by
@@ -9885,6 +9901,9 @@ impl Tree {
         (events, path)
     }
     pub fn pointer_move(&mut self, x: f64, y: f64) -> Vec<Event> {
+        if self.edit_menu_pointer_move(x, y) {
+            return vec![];
+        }
         // A mouse or touchpad moved: the next wheel event picks its area afresh.
         if self.mouse != (x, y) {
             self.wheel_latch = None;
@@ -10015,6 +10034,7 @@ impl Tree {
         events
     }
     pub fn blur(&mut self) -> Option<String> {
+        self.close_edit_menu();
         self.vertical_goal = None;
         self.scroll_drag = None;
         self.text_dragging = false;
@@ -10109,6 +10129,9 @@ impl Tree {
     /// event for the app, naming the focused node (`target`) so that a focused field's own
     /// `onEscape` takes it before the topmost overlay's.
     pub fn escape(&mut self) -> Vec<Event> {
+        if self.close_edit_menu() {
+            return vec![];
+        }
         let handled = self.key("Escape");
         if handled.is_empty() {
             vec![json_event!({"type":"escape", "target":self.focused})]
@@ -10119,6 +10142,9 @@ impl Tree {
     /// A primary press at the pointer: counted (`click_count`), `pointerDown` for the nodes
     /// that take it, then what the press does.
     pub fn pointer_down(&mut self) -> Vec<Event> {
+        if self.edit_menu_press(0) {
+            return vec![];
+        }
         self.press.unit = None;
         self.focus_gone = false;
         let target = self.hit_root(false);
@@ -10285,6 +10311,9 @@ impl Tree {
     /// The primary button released: `pointerUp` for the nodes that take it, what the release
     /// does (a click, a drop), then `doubleClick` when it ended a second press in a row.
     pub fn pointer_up(&mut self) -> Vec<Event> {
+        if self.edit_menu_release(0) {
+            return vec![];
+        }
         let mut events = self.report_press_up(0);
         let dragged = self.pointer_drag.as_ref().is_some_and(|drag| drag.active);
         let long_pressed = self.long_pressed();
@@ -10392,17 +10421,6 @@ impl Tree {
             self.pressed_diff_row = None;
         }
         out
-    }
-    pub fn pointer_context(&mut self) -> Vec<Event> {
-        if let Some(id) = self.outside_dismissal_at_pointer() {
-            return vec![json_event!({"type":"outside", "id":id})];
-        }
-        self.hovered = self.hit_root(false);
-        self.refresh_hover_chain();
-        let Some(id) = self.hovered.clone() else {
-            return vec![];
-        };
-        vec![json_event!({"type":"context", "id":id, "x":self.mouse.0, "y":self.mouse.1})]
     }
     #[cfg(test)]
     pub fn wheel(&mut self, delta: f64) -> Vec<Event> {
@@ -11130,7 +11148,22 @@ impl Tree {
         }
         self.static_selected_text()
     }
+    /// The selectable text Select All takes in whole while no control has focus: the text,
+    /// markdown or code the page's selection ends in.
+    fn static_select_all_target(&self) -> Option<String> {
+        let id = &self.static_selection.as_ref()?.focus_id;
+        let entry = self.entries.get(id)?;
+        (matches!(entry.node.kind.as_str(), "text" | "markdown" | "code")
+            && self.user_select_mode(id) != UserSelectMode::None)
+            .then(|| id.clone())
+    }
     pub fn key(&mut self, key: &str) -> Vec<Event> {
+        if self.edit_menu_key(key) {
+            return vec![];
+        }
+        if key == "ContextMenu" {
+            return self.keyboard_context();
+        }
         let editable_focus = self
             .focused
             .as_deref()
@@ -11216,24 +11249,18 @@ impl Tree {
             return vec![];
         }
         if key == "SelectAll" && self.focused.is_none() {
-            if let Some(selection) = self.static_selection.clone() {
-                let id = selection.focus_id;
-                if let Some(entry) = self.entries.get(&id)
-                    && matches!(entry.node.kind.as_str(), "text" | "markdown" | "code")
-                    && self.user_select_mode(&id) != UserSelectMode::None
-                {
-                    let atomic_root = (self.user_select_mode(&id) == UserSelectMode::All)
-                        .then(|| self.user_select_all_root(&id).unwrap_or_else(|| id.clone()));
-                    self.static_selection = Some(StaticTextSelection {
-                        anchor_id: id.clone(),
-                        anchor: 0,
-                        focus_id: id.clone(),
-                        focus: entry.node.text.len(),
-                        atomic_root,
-                    });
-                    self.dirty.paint = true;
-                    self.dirty.full_paint = true;
-                }
+            if let Some(id) = self.static_select_all_target() {
+                let atomic_root = (self.user_select_mode(&id) == UserSelectMode::All)
+                    .then(|| self.user_select_all_root(&id).unwrap_or_else(|| id.clone()));
+                self.static_selection = Some(StaticTextSelection {
+                    anchor_id: id.clone(),
+                    anchor: 0,
+                    focus_id: id.clone(),
+                    focus: self.entries[&id].node.text.len(),
+                    atomic_root,
+                });
+                self.dirty.paint = true;
+                self.dirty.full_paint = true;
             }
             return vec![];
         }
@@ -11682,6 +11709,9 @@ impl Tree {
         vec![]
     }
     pub fn type_text(&mut self, text: &str) -> Vec<Event> {
+        if self.edit_menu_open() {
+            return vec![];
+        }
         self.vertical_goal = None;
         self.ime_cancel();
         let Some(id) = self.focused.clone() else {

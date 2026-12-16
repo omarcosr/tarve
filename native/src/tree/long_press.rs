@@ -73,6 +73,7 @@ impl Tree {
     /// so far stays as a release would leave it.
     pub fn cancel_press(&mut self) -> Vec<Event> {
         let mut events = self.report_press_cancel();
+        self.cancel_edit_menu_press();
         events.extend(self.cancel_pointer_drag());
         self.long_press.pressed = None;
         self.scroll_drag = None;

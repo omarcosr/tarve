@@ -1,8 +1,10 @@
 package tarve
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -63,6 +65,51 @@ func TestPointerHandlersGetDetailsAndWheelTurnsAreAnswered(t *testing.T) {
 		if !slices.Contains(bridge.sent, answer) {
 			t.Fatalf("sent %q, want %s", bridge.sent, answer)
 		}
+	}
+}
+
+// A context event holding the built-in edit menu (its seq) is answered: prevented when the
+// handler called PreventDefault. onContextMenu also takes func(Point), and a node with it
+// asks native to hold the menu (pointerHandlers bit 8).
+func TestContextMenuEventsAreAnsweredAndHandlersCanPreventTheEditMenu(t *testing.T) {
+	var seen []string
+	view := func() Child {
+		return Window(Props{"title": "t"},
+			Input(Props{"id": "own", "onContextMenu": func(e *ContextMenuEvent) {
+				seen = append(seen, fmt.Sprintf("own %v,%v", e.X, e.Y))
+				e.PreventDefault()
+			}}),
+			Input(Props{"id": "log", "onContextMenu": func(p Point) { seen = append(seen, fmt.Sprintf("log %v,%v", p.X, p.Y)) }}))
+	}
+	bridge := &recordingBridge{scriptedBridge: scriptedBridge{events: []string{
+		`{"type":"ready"}`,
+		`{"type":"context","id":"own","x":12,"y":30,"seq":1}`,
+		`{"type":"context","id":"log","x":5,"y":6,"seq":2}`,
+		`{"type":"context","id":"log","x":7,"y":8}`,
+		`{"type":"closed"}`,
+	}}}
+	a, err := startApp(view, Options{}, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"own 12,30", "log 5,6", "log 7,8"}; !reflect.DeepEqual(seen, want) {
+		t.Fatalf("seen %v, want %v", seen, want)
+	}
+	var answers []string
+	for _, sent := range bridge.sent {
+		if strings.Contains(sent, `"contextResult"`) {
+			answers = append(answers, sent)
+		}
+	}
+	if want := []string{`{"prevented":true,"seq":1,"type":"contextResult"}`, `{"prevented":false,"seq":2,"type":"contextResult"}`}; !reflect.DeepEqual(answers, want) {
+		t.Fatalf("answers %q, want %q", answers, want)
+	}
+	doc := string(RenderDocument(view))
+	if strings.Count(doc, `"pointerHandlers":8`) != 2 {
+		t.Fatalf("both fields should carry the contextMenu bit: %s", doc)
 	}
 }
 

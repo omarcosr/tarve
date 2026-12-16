@@ -2077,6 +2077,21 @@ impl TextEngine {
         (&mut self.fonts, &mut self.context)
     }
 
+    /// One line of `text` in the system UI font at `size` px, for a label the tree draws itself
+    /// (the edit menu's).
+    pub(crate) fn ui_label(&mut self, text: &str, size: f32) -> Layout<TextBrush> {
+        let mut builder = self
+            .context
+            .ranged_builder(&mut self.fonts, text, 1.0, true);
+        builder.push_default(StyleProperty::FontSize(size));
+        builder.push_default(StyleProperty::FontFamily(
+            default_ui_generic_family().into(),
+        ));
+        let mut layout = builder.build(text);
+        layout.break_all_lines(None);
+        layout
+    }
+
     pub fn new() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let mut fonts = app_fonts::context();

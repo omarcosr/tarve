@@ -62,8 +62,16 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 		// Native holds the turn until each of its wheel events is answered.
 		a.sendInternal(S{"type": "wheelResult", "seq": ev["seq"], "consumed": wheel.prevented})
 	case "context":
-		if f, ok := h("onContextMenu").(func(Point)); ok {
-			run(kind, func() { f(Point{fnum(ev["x"]), fnum(ev["y"])}) })
+		context := ContextMenuEvent{X: fnum(ev["x"]), Y: fnum(ev["y"])}
+		switch f := h("onContextMenu").(type) {
+		case func(*ContextMenuEvent):
+			run(kind, func() { f(&context) })
+		case func(Point):
+			run(kind, func() { f(Point{context.X, context.Y}) })
+		}
+		// A seq holds the built-in edit menu until the handler had its say.
+		if seq, ok := ev["seq"]; ok {
+			a.sendInternal(S{"type": "contextResult", "seq": seq, "prevented": context.prevented})
 		}
 	case "outside":
 		if f, ok := h("onOutsideClick").(func()); ok {

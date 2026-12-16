@@ -179,8 +179,8 @@ update your state in the callback.
 | --- | --- |
 | `Button` | `variant` (`default secondary outline ghost destructive`), `size` (`sm default lg`), `disabled`, `onClick` |
 | `Pressable` | any clickable box: `onClick onDoubleClick onPointerDown onPointerUp onContextMenu onLongPress onHover disabled focusable` |
-| `Input` | `value onChange onSubmit placeholder type` (`text password email number search tel url`) `readOnly maxLength autoFocus` |
-| `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus wrap` |
+| `Input` | `value onChange onSubmit placeholder type` (`text password email number search tel url`) `readOnly maxLength autoFocus onContextMenu` |
+| `TextArea` | `value onChange onSubmit submitOnEnter placeholder readOnly followTail autoFocus wrap onContextMenu` |
 | `Checkbox`, `Switch` | `checked label onCheckedChange disabled` (`label` is required) |
 | `Select` | `id` (required) `value options={[{ value, label }]} onValueChange placeholder` |
 | `RadioGroup` | `value options onValueChange orientation` |
@@ -230,7 +230,13 @@ let tab = "general", dark = false, size = "m", open = false;
 
 ## Events
 
-- Pointer: `onClick(event)` (Button, Pressable, intrinsics), `onHover`, `onContextMenu({ x, y })`, `onLongPress`,
+- Context menu: `Input`, `TextArea` and selectable text open a built-in edit menu (Undo, Redo, Cut, Copy, Paste,
+  Delete, Select All; Copy and Select All on text) on a secondary click, the Menu key or Shift+F10; its items do
+  what their shortcuts do. `onContextMenu({ x, y, preventDefault })` runs first (window coordinates; from the
+  keyboard on any focused element, at a field's caret or the element's centre, or with nothing focused on the
+  selected text, under the selection's end): `preventDefault()` keeps the
+  built-in menu shut, to show your own (`ContextMenu` does) or none.
+- Pointer: `onClick(event)` (Button, Pressable, intrinsics), `onHover`, `onContextMenu(event)`, `onLongPress`,
   `onPointerMove({ x, y })`, `onPointerLeave`; drag and drop with `draggable onDragStart onDragMove onDragEnd`
   and `onDrop`; files from the OS with `onFileDrop({ paths })`.
 - Press details on any element: `onPointerDown`, `onPointerUp`, `onPointerCancel`, `onDoubleClick` and `onClick` get

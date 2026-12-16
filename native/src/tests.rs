@@ -21,6 +21,7 @@ mod baseline;
 mod child_ranges;
 mod deferral;
 mod deferred_layout;
+mod edit_menu;
 mod focus;
 mod gestures;
 mod images;

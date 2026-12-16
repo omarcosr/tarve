@@ -398,6 +398,10 @@ impl Tree {
 
     /// A button other than the primary one pressed or released over the window.
     pub fn pointer_button(&mut self, button: i64, pressed: bool) -> Vec<Event> {
+        if (pressed && self.edit_menu_press(button)) || (!pressed && self.edit_menu_release(button))
+        {
+            return vec![];
+        }
         if pressed {
             let target = self.hit_root(false);
             self.report_press_down(button, target)
@@ -412,6 +416,10 @@ impl Tree {
     /// for WHEEL_ANSWER_TIMEOUT (`expire_wheels`); a turn behind a waiting one waits too, so
     /// turns, and the gestures they begin and end, apply in the order they came.
     pub fn wheel_turn(&mut self, turn: WheelTurn, ask: bool) -> (Vec<Event>, Vec<WheelTurn>) {
+        // An open edit menu holds the page still, as a system menu does.
+        if self.edit_menu_open() {
+            return (vec![], vec![]);
+        }
         let targets = if ask && !self.index.wheel_reporters.is_empty() {
             let path = self.hover_path();
             self.handler_targets(&path, pointer_handlers::WHEEL)

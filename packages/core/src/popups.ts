@@ -1,5 +1,5 @@
 import type { Control, Style } from "./protocol";
-import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type Child, type ElementContextMenuEvent, type VNode } from "./jsx-runtime";
 import { Button, Column, Icon, Pressable, Row, Scroll, Text, Input, View, type IconName } from "./components";
 import { theme } from "./theme";
 import { currentRenderScope, requestFocus, scopedState } from "./render-scope";
@@ -60,7 +60,7 @@ interface TriggerOptions {
   fallbackControl?: Control;
   interactiveControl?: Control;
   onClick?: () => void;
-  onContextMenu?: (position: { x: number; y: number }) => void;
+  onContextMenu?: (event: ElementContextMenuEvent) => void;
   onHover?: (hovered: boolean) => void;
   onEscape?: () => void;
   onKeyDown?: (key: string) => void;
@@ -448,7 +448,12 @@ export function ContextMenu({
         rovingGroup: true,
         fallbackControl: { role: "button", label: triggerLabel(label, trigger), expanded: open },
         interactiveControl: { role: "button", label: triggerLabel(label, trigger), expanded: open },
-        onContextMenu: () => setOpen(true),
+        // This menu takes the place of a text trigger's built-in edit menu.
+        onContextMenu: (event: ElementContextMenuEvent) => {
+          if (disabled) return;
+          event.preventDefault();
+          setOpen(true);
+        },
         onEscape: close,
         onKeyDown: (key: string) => {
           if (key === "Escape") close();

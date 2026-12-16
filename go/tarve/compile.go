@@ -479,6 +479,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					pointerHandlers |= 2
 				case "onWheel":
 					pointerHandlers |= 4
+				case "onContextMenu":
+					pointerHandlers |= 8
 				case "onFocusEnter", "onFocusLeave":
 					focusWithin = true
 				case "onCloseRequest":

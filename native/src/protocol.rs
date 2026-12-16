@@ -606,6 +606,9 @@ pub mod pointer_handlers {
     pub const DOUBLE_CLICK: u8 = 2;
     /// `wheel`, which holds the turn's scroll until the app answers (`wheelResult`).
     pub const WHEEL: u8 = 4;
+    /// `context` (`onContextMenu`), which holds the built-in edit menu until the app answers
+    /// (`contextResult`).
+    pub const CONTEXT_MENU: u8 = 8;
 }
 
 /// A node's handle in its tree, which keys the native maps instead of its id: given when the
@@ -1963,6 +1966,10 @@ pub enum Command {
     #[cfg(windows)]
     #[serde(skip)]
     GpuReady,
+    /// An edit menu's popup is open: what `about_to_wait` does is due (runtime/edit_menu.rs).
+    #[cfg(windows)]
+    #[serde(skip)]
+    EditMenuTick,
     #[serde(skip)]
     TrayEvent {
         event: serde_json::Value,
@@ -2064,6 +2071,12 @@ pub enum Command {
     WheelResult {
         seq: u64,
         consumed: bool,
+    },
+    /// The app's answer to a `context` event with a `seq`: whether a handler called
+    /// `preventDefault()`, which keeps the built-in edit menu it held shut.
+    ContextResult {
+        seq: u64,
+        prevented: bool,
     },
     Input {
         action: String,
