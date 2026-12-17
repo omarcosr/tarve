@@ -81,9 +81,11 @@ mod paint_values;
 mod pointer_target;
 mod popup;
 mod press;
+#[cfg(any(windows, target_os = "linux", test))]
+pub use press::DOUBLE_TAP_SLOP;
 #[cfg(any(target_os = "android", target_os = "windows", test))]
 pub use press::PointerKind;
-pub use press::{DOUBLE_TAP_SLOP, DoubleClick, PointerDevice, WheelKind, WheelTurn};
+pub use press::{DoubleClick, PointerDevice, WheelKind, WheelTurn};
 mod rich_async;
 #[cfg(test)]
 pub(crate) use rich_async::RICH_SYNC_BYTES;
