@@ -33,6 +33,7 @@ mod input_and_scroll;
 mod interactivity;
 mod key_scroll;
 mod layout_bench;
+mod layout_motion;
 mod long_press;
 mod placement;
 mod pointer_and_icons;

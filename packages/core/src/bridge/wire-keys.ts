@@ -241,4 +241,5 @@ export const NODE_PROPS: readonly string[] = [
   "dropEffect",
   "reportTypeAhead",
   "paused",
+  "layout",
 ];

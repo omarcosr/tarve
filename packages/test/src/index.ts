@@ -265,7 +265,9 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
   const editMenu = async () => (await app.inspect()).editMenu ?? null;
   const touchSelection = async () => (await app.inspect()).touchSelection ?? null;
   const centre = async (target: Target) => {
-    const found = await box(target);
+    const snapshot = await box(target);
+    // Mid `layout` move, the box is where it is painted: where a user would click it.
+    const found = snapshot?.animatedBox ?? snapshot;
     if (!found || found.width <= 0 || found.height <= 0) return undefined;
     return { x: found.x + found.width / 2, y: found.y + found.height / 2 };
   };

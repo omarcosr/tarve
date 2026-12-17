@@ -22,6 +22,8 @@ declare module "svelte/elements" {
     "drag-region"?: Flag;
     /** Make this element a window control. */
     "window-action"?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close" | undefined | null;
+    /** Animate moves to a new box between layouts, with the `transition` for `layout` (else `all`). */
+    layout?: Flag;
   }
 
   export interface SvelteHTMLElements {

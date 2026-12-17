@@ -140,4 +140,16 @@ export const fixtures: Record<string, () => unknown> = {
       </Svg>
     </Window>
   ),
+  motion: () => (
+    <Window title="motion" width={800} height={600}>
+      <Column>
+        {["a", "b"].map(key => (
+          <View key={key} id={`tile-${key}`} layout style={{ height: 40, transition: { layout: { easing: { type: "spring", stiffness: 300, damping: 20 } } } }}>
+            <Text>{key}</Text>
+          </View>
+        ))}
+        <View id="eased" style={{ transition: { width: { duration: 300, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" }, opacity: { duration: 200, easing: "steps(4, jump-end)" }, transform: { easing: { type: "spring", duration: 400, bounce: 0.2 } } } }} />
+      </Column>
+    </Window>
+  ),
 };

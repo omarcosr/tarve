@@ -211,6 +211,7 @@ node_props! {
     "dropEffect" => extra drop_effect,
     "reportTypeAhead" => extra report_type_ahead,
     "paused" => extra paused,
+    "layout" => extra layout,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

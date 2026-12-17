@@ -344,7 +344,11 @@ initial numeric values at mount. For exits, keep an `AnimatePresence` rendered a
 </AnimatePresence>
 ```
 
-Easings: `linear ease easeIn easeOut easeInOut`. `style.spin` rotates continuously (spinners).
+Easings: `linear ease easeIn easeOut easeInOut spring`, CSS `"cubic-bezier(x1, y1, x2, y2)"` and
+`"steps(n, jump-end)"` (Tailwind `ease-[...]`), or a spring that runs until it rests:
+`{ type: "spring", stiffness, damping, mass, velocity }` or `{ type: "spring", duration, bounce }`.
+`layout` on a node animates its moves between layouts (inserts, removals, reorders, resizes) with
+`transition.layout`; text inside is not stretched. `style.spin` rotates continuously (spinners).
 
 ## Large lists
 

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, type RgbaImage, type TextSelectionRange } from "@tarve/core";
+import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, type MotionEasing, type RgbaImage, type Style, type TextSelectionRange } from "@tarve/core";
 import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
@@ -247,6 +247,111 @@ describe("@tarve/headless", () => {
       expect(await width()).toBeCloseTo(200, 0);
       await app.advanceMotion(100);
       expect(await width()).toBe(300);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("spring, cubic-bezier() and steps() transitions move as their curves say, from styles and Tailwind classes", async () => {
+    let wide = false;
+    const width = (easing: MotionEasing): Style => ({ width: wide ? 200 : 100, height: 20, transition: { width: { duration: 100, easing } } });
+    const app = await createHeadlessApp(() => (
+      <Window width={400} height={200}>
+        <View id="stepped" style={width("steps(4, jump-end)")} />
+        <View id="bezier" style={width("cubic-bezier(0.25, 0.1, 0.25, 1)")} />
+        <View id="spring" style={width({ type: "spring", stiffness: 100, damping: 10 })} />
+        <View id="tailwind" className={`h-5 transition duration-100 ease-[steps(2,jump-start)] ${wide ? "w-[200px]" : "w-[100px]"}`} />
+      </Window>
+    ));
+    try {
+      wide = true;
+      app.update();
+      await app.settle();
+      const widths = async () => Object.fromEntries((await app.inspect()).nodes.map((node) => [node.id, node.width]));
+      // A unit-mass oscillator released 100 px short of its target: ω = 10, ζ = 0.5.
+      const spring = (ms: number) => {
+        const t = ms / 1000, damped = 10 * Math.sqrt(0.75);
+        return 200 - 100 * Math.exp(-5 * t) * (Math.cos(damped * t) + (5 / damped) * Math.sin(damped * t));
+      };
+      await app.advanceMotion(30);
+      let now = await widths();
+      expect(now.stepped).toBe(125);
+      expect(now.tailwind).toBe(150);
+      await app.advanceMotion(20);
+      now = await widths();
+      // CSS `ease` (this curve) is 80.24% of the way at half its duration.
+      expect(Math.abs(now.bezier! - 180.24)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(now.spring! - spring(50))).toBeLessThanOrEqual(0.5);
+      await app.advanceMotion(49);
+      now = await widths();
+      expect(now.stepped).toBe(175);
+      expect(now.tailwind).toBe(200);
+      let peak = 0;
+      for (let ms = 99; ms < 700; ms += 16) {
+        const current = (await widths()).spring!;
+        expect(Math.abs(current - spring(ms))).toBeLessThanOrEqual(0.5);
+        peak = Math.max(peak, current);
+        await app.advanceMotion(16);
+      }
+      // ζ = 0.5 overshoots by 16%, and the spring then comes to rest on its target, frames ending.
+      expect(peak).toBeGreaterThan(214);
+      await app.advanceMotion(3000);
+      const settled = await app.inspect();
+      expect(settled.nodes.find((node) => node.id === "spring")!.width).toBe(200);
+      expect(settled.activeMotions).toBe(0);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a layout node slides to its new box on a spring, painted and hit where it is", async () => {
+    let inserted = false;
+    const clicks: string[] = [];
+    const spring = { type: "spring", stiffness: 300, damping: 20 } as const;
+    const item = (id: string, height: number) => (
+      <Pressable key={id} id={id} layout onClick={() => clicks.push(id)}
+        style={{ width: 100, height, background: id === "card" ? "#ff0000" : "#0000ff", transition: { layout: { easing: spring } } }} />
+    );
+    const app = await createHeadlessApp(() => (
+      <Window width={200} height={200} style={{ background: "#ffffff" }}>
+        <Column>{inserted ? [item("new", 60), item("card", 40)] : [item("card", 40)]}</Column>
+      </Window>
+    ));
+    try {
+      const card = async () => (await app.inspect()).nodes.find((node) => node.id === "card")!;
+      const before = await card();
+      inserted = true;
+      app.update();
+      await app.settle();
+      // Laid out 60 px lower at once, painted where it was.
+      expect((await card()).y).toBe(before.y + 60);
+      expect((await card()).animatedBox).toEqual({ x: before.x, y: before.y, width: 100, height: 40 });
+      // ω = √300, ζ = 20 / (2√300): the oscillator released 60 px above its box.
+      const y = (ms: number) => {
+        const t = ms / 1000, omega = Math.sqrt(300), zeta = 20 / (2 * omega), damped = omega * Math.sqrt(1 - zeta * zeta);
+        return before.y + 60 - 60 * Math.exp(-zeta * omega * t) * (Math.cos(damped * t) + ((zeta * omega) / damped) * Math.sin(damped * t));
+      };
+      await app.advanceMotion(40);
+      const at40 = (await card()).animatedBox!;
+      expect(at40.y).toBeCloseTo(y(40), 2);
+      // The pixels move with it: red where it paints, the window where only its layout box is.
+      const image = app.pixels();
+      expect(pixel(image, before.x + 50, at40.y + 2)).toEqual([255, 0, 0]);
+      expect(pixel(image, before.x + 50, before.y + 98)).toEqual([255, 255, 255]);
+      // A press where it paints is on it.
+      app.debug({ type: "input", action: "move", x: before.x + 50, y: at40.y + 5 });
+      app.debug({ type: "input", action: "down" });
+      app.debug({ type: "input", action: "up" });
+      await app.settle();
+      expect(clicks).toEqual(["card"]);
+      for (let ms = 56; ms < 400; ms += 16) {
+        await app.advanceMotion(16);
+        expect((await card()).animatedBox?.y ?? before.y + 60).toBeCloseTo(y(ms), 2);
+      }
+      await app.advanceMotion(2000);
+      const settled = await app.inspect();
+      expect(settled.nodes.find((node) => node.id === "card")!.animatedBox).toBeUndefined();
+      expect(settled.activeMotions).toBe(0);
     } finally {
       app.close();
     }

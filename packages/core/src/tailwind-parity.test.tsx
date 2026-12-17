@@ -485,7 +485,7 @@ function toCss(style: Style | StateStyle): Decls {
     const all = s.transition.all;
     if (all.duration !== undefined) out["transition-duration"] = String(all.duration);
     if (all.delay !== undefined) out["transition-delay"] = String(all.delay);
-    if (all.easing !== undefined) out["transition-timing-function"] = all.easing;
+    if (typeof all.easing === "string") out["transition-timing-function"] = all.easing;
   }
   if (s.outlineWidth !== undefined) out["--tw-ring-shadow"] = String(s.outlineWidth);
   if (s.outlineOffset !== undefined) out["--tw-ring-offset-width"] = String(s.outlineOffset);
@@ -600,6 +600,18 @@ describe("tw() matches Tailwind CSS 4 class by class", () => {
       variables.delete(colourProp);
       expect(actual(`${size} ${colour}`).base![prop]).toBe(want);
     }
+  });
+
+  test("arbitrary timing functions are the CSS Tailwind writes", async () => {
+    const classes = ["ease-[cubic-bezier(0.95,0.05,0.795,0.035)]", "ease-[steps(4,jump-end)]", "ease-[step-start]", "ease-[step-end]"];
+    const compiled = await compileTailwind(classes);
+    for (const name of classes) {
+      const want = compiled.get(name)!.base!["transition-timing-function"]!.replace(/\s+/g, "");
+      const easing = tw(`duration-300 ${name}`).transition?.all?.easing;
+      expect(typeof easing === "string" ? easing.replace(/\s+/g, "") : easing).toBe(want);
+    }
+    // Anything else in brackets is no timing function: the class is ignored, as an unknown one is.
+    expect(tw("duration-300 ease-[bogus]").transition?.all?.easing).toBeUndefined();
   });
 
   test("gradient composites: direction and stops", async () => {

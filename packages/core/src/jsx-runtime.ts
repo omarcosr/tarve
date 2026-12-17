@@ -156,7 +156,9 @@ export interface BaseProps {
   onHighlight?: (event: { matchCount: number }) => void;
   /** Initial numeric values for a native enter transition. */
   motionFrom?: MotionValues;
-  onTransitionEnd?: (event: { property: MotionProperty }) => void;
+  /** Animate moves to a new box between layouts with `style.transition.layout` (see `NativeNode.layout`). */
+  layout?: boolean;
+  onTransitionEnd?: (event: { property: MotionProperty | "layout" }) => void;
   /** Receives non-text clipboard content (files or a bitmap) pasted while focused. */
   onPaste?: (payload: PastePayload) => void;
   /**

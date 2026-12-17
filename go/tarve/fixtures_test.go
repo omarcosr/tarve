@@ -151,6 +151,18 @@ var fixtures = map[string]func() Child{
 					Children: []SvgElement{SvgChars("A&B<"), {Tag: "tspan", Attrs: []any{"fontWeight", 700}, Children: []SvgElement{SvgChars("!")}}}},
 				SvgElement{Tag: "text", Attrs: []any{"fontSize", 6}, Children: []SvgElement{{Tag: "textPath", Attrs: []any{"href", "#p", "startOffset", "50%"}, Children: []SvgElement{SvgChars("x")}}}}))
 	},
+	"motion": func() Child {
+		tiles := []Child{}
+		for _, key := range []string{"a", "b"} {
+			tiles = append(tiles, View(Props{"key": key, "id": "tile-" + key, "layout": true,
+				"style": S{"height": 40, "transition": S{"layout": S{"easing": S{"type": "spring", "stiffness": 300, "damping": 20}}}}}, Text(nil, key)))
+		}
+		return Window(Props{"title": "motion", "width": 800, "height": 600},
+			Column(nil, tiles, View(Props{"id": "eased", "style": S{"transition": S{
+				"width":     S{"duration": 300, "easing": "cubic-bezier(0.34, 1.56, 0.64, 1)"},
+				"opacity":   S{"duration": 200, "easing": "steps(4, jump-end)"},
+				"transform": S{"easing": S{"type": "spring", "duration": 400, "bounce": 0.2}}}}})))
+	},
 }
 
 func diffJSON(path string, a, b any, out *[]string) {
@@ -202,7 +214,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

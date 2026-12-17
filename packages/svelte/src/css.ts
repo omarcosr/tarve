@@ -310,8 +310,9 @@ const TRANSITION_PROPERTIES: Record<string, string> = {
   "border-radius": "radius", "box-shadow": "boxShadow", "text-shadow": "textShadow", "max-height": "maxHeight", "min-height": "minHeight",
   "max-width": "maxWidth", "min-width": "minWidth", fill: "foreground", stroke: "foreground",
 };
-const MOTION_PROPERTIES = new Set(["all", "width", "height", "top", "right", "bottom", "left", "opacity", "radius", "background", "foreground", "borderColor", "boxShadow", "textShadow", "transform"]);
-const TRANSITION_EASINGS: Record<string, string> = { ease: "ease", linear: "linear", "ease-in": "easeIn", "ease-out": "easeOut", "ease-in-out": "easeInOut" };
+// `layout`: how an element with the `layout` attribute moves to a new box.
+const MOTION_PROPERTIES = new Set(["all", "width", "height", "top", "right", "bottom", "left", "opacity", "radius", "background", "foreground", "borderColor", "boxShadow", "textShadow", "transform", "layout"]);
+const TRANSITION_EASINGS: Record<string, string> = { ease: "ease", linear: "linear", "ease-in": "easeIn", "ease-out": "easeOut", "ease-in-out": "easeInOut", "step-start": "steps(1, jump-start)", "step-end": "steps(1, jump-end)" };
 
 function seconds(text: string): number | undefined {
   const match = /^(-?\d*\.?\d+)(ms|s)$/.exec(text);
@@ -329,8 +330,7 @@ export function cssTransition(value: string): Record<string, { duration: number;
       const time = seconds(part);
       if (time !== undefined) times.push(time);
       else if (TRANSITION_EASINGS[part]) easing = TRANSITION_EASINGS[part];
-      // cubic-bezier() and steps() have no Tarve counterpart: the closest named curve.
-      else if (/^(cubic-bezier|steps)\(/.test(part)) easing = "ease";
+      else if (/^(cubic-bezier|steps)\(.*\)$/.test(part)) easing = part;
       else property = part;
     }
     const [duration = 0, delay] = times;

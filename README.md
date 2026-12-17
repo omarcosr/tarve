@@ -397,6 +397,18 @@ Transitions animate the numeric `width`, `height`, `top`, `right`, `bottom`, `le
 
 Changing a target while it is already moving retargets from the current interpolated value, so the node does not jump back to its previous declarative target. `motionFrom` is mount-only: it provides the initial numeric value when a native node is first created.
 
+`easing` also takes the CSS timing functions `"cubic-bezier(x1, y1, x2, y2)"` and `"steps(n, jump-start | jump-end | jump-none | jump-both)"` (as CSS computes them), in style objects, CSS `transition` strings (Svelte) and Tailwind (`ease-[cubic-bezier(0.34,1.56,0.64,1)]`). A spring object is stepped natively until it comes to rest, whatever the `duration`: physical as Framer Motion's, `{ type: "spring", stiffness: 300, damping: 20, mass: 1, velocity: 0 }`, or perceptual as SwiftUI's, `{ type: "spring", duration: 400, bounce: 0.2 }` (bounce 0 is critically damped, above 0 overshoots). Retargeted mid-flight, a spring keeps the velocity it has.
+
+`layout` animates a node's moves between layouts (FLIP, done natively): when an update puts it in another box (siblings inserted or removed, a keyed reorder, a new size), it is laid out there at once and painted and hit-tested from where it was, moving with `transition.layout` (else `transition.all`, else 200 ms `ease`; springs included). Its box (background, border, shadow) paints at the animated size while what it holds keeps the new layout unscaled, so text never stretches; children ride along, and a `layout` child moves only by its own change inside its `layout` parent. A new move interrupts a running one from where it is. Window resizes, other boxes' transitions and reduced motion move it at once.
+
+```tsx
+{items.map(item => (
+  <Row key={item.id} id={item.id} layout style={{ transition: { layout: { easing: { type: "spring", stiffness: 400, damping: 30 } } } }}>
+    <Text>{item.title}</Text>
+  </Row>
+))}
+```
+
 Use `AnimatePresence` when a node must stay mounted long enough to finish an exit transition. Keep the presence boundary rendered and toggle `present`; removing the boundary itself cannot retain its child for exit.
 
 ```tsx

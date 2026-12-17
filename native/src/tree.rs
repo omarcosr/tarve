@@ -38,6 +38,9 @@ pub use edit_menu::EditAction;
 pub use edit_menu::EditMenu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use edit_menu::TextClipboard;
+mod easing;
+pub(crate) use easing::validate_easing;
+use easing::{MotionEasing, run_timing};
 mod entries;
 pub(crate) mod image_bitmaps;
 pub(crate) mod offscreen;
@@ -236,29 +239,6 @@ const BOX_SHADOW_STRIDE: usize = 9;
 const TEXT_SHADOW_STRIDE: usize = 7;
 const MOTION_FRAME_MS: f64 = 1000.0 / 60.0;
 
-#[derive(Clone, Copy, Debug)]
-enum MotionEasing {
-    Linear,
-    Ease,
-    EaseIn,
-    EaseOut,
-    EaseInOut,
-    /// A damped spring settling within the duration: one soft overshoot, as Liquid Glass moves.
-    Spring,
-}
-
-impl MotionEasing {
-    /// Rate of the eased progress as it leaves 0.
-    fn start_slope(self) -> f64 {
-        match self {
-            Self::Linear => 1.0,
-            Self::EaseOut => 3.0,
-            Self::Spring => 6.0,
-            Self::Ease | Self::EaseIn | Self::EaseInOut => 0.0,
-        }
-    }
-}
-
 /// Look-back for the rate a running track moves at when it is retargeted.
 const MOTION_VELOCITY_SAMPLE_MS: f64 = 1.0;
 
@@ -308,6 +288,7 @@ struct MotionTrack {
     to: Vec<f32>,
     current: Vec<f32>,
     start_ms: f64,
+    /// A spring's: how long it takes to come to rest.
     duration_ms: f64,
     easing: MotionEasing,
     /// Started by a hover/active/focus/disabled change rather than a JS update.
@@ -316,7 +297,8 @@ struct MotionTrack {
     /// (`f64::INFINITY` for ever) and whether every other run goes backwards.
     repeat: Option<(f64, bool)>,
     /// Per-ms rate, per component, a retargeted track starts with beyond its easing's own:
-    /// it fades out over the run, so the curve leaves `from` at the speed it was moving.
+    /// it fades out over the run, so the curve leaves `from` at the speed it was moving. A
+    /// spring carries it as its initial velocity.
     carry: Vec<f32>,
 }
 
@@ -341,7 +323,11 @@ impl MotionTrack {
         {
             return None;
         }
-        Some(Self {
+        let duration_ms = match easing {
+            MotionEasing::Physics(spring) => spring.settle_ms(&from, &to, &[]),
+            _ => duration_ms,
+        };
+        (duration_ms > 0.0).then(|| Self {
             current: from.clone(),
             from,
             to,
@@ -377,11 +363,31 @@ impl MotionTrack {
         {
             return Some(track);
         }
+        let (before, _) = running.value_at(now_ms - MOTION_VELOCITY_SAMPLE_MS);
+        match track.easing {
+            // It goes on at the rate it moves at: that is its initial velocity, not its own.
+            MotionEasing::Physics(mut spring) => {
+                spring.velocity = 0.0;
+                track.easing = MotionEasing::Physics(spring);
+                track.carry = track
+                    .from
+                    .iter()
+                    .zip(&before)
+                    .map(|(now, before)| {
+                        ((f64::from(*now) - f64::from(*before)) / MOTION_VELOCITY_SAMPLE_MS) as f32
+                    })
+                    .collect();
+                track.duration_ms = spring.settle_ms(&track.from, &track.to, &track.carry);
+                return (track.duration_ms > 0.0).then_some(track);
+            }
+            // A stepped run has no rate to carry.
+            MotionEasing::Steps(..) => return Some(track),
+            _ => {}
+        }
         let trip = motion_distance(&running.to, &track.to);
         if trip > 0.0 {
             track.duration_ms *= (motion_distance(&track.from, &track.to) / trip).min(1.0);
         }
-        let (before, _) = running.value_at(now_ms - MOTION_VELOCITY_SAMPLE_MS);
         let slope = track.easing.start_slope() / track.duration_ms;
         track.carry = (0..track.from.len())
             .map(|index| {
@@ -393,6 +399,18 @@ impl MotionTrack {
             })
             .collect();
         Some(track)
+    }
+
+    /// The track moved as far as its target moved to `to`: what is left of its run stays.
+    fn rebased(&self, to: &[f32]) -> Self {
+        let mut track = self.clone();
+        for (index, to) in to.iter().enumerate().take(track.to.len()) {
+            let delta = to - track.to[index];
+            track.from[index] += delta;
+            track.current[index] += delta;
+            track.to[index] = *to;
+        }
+        track
     }
 
     fn value_at(&self, now_ms: f64) -> (Vec<f32>, bool) {
@@ -418,21 +436,16 @@ impl MotionTrack {
                 (if backwards { 1.0 - progress } else { progress }, done)
             }
         };
-        let eased = match self.easing {
-            MotionEasing::Linear => progress,
-            MotionEasing::Ease => progress * progress * (3.0 - 2.0 * progress),
-            MotionEasing::EaseIn => progress * progress * progress,
-            MotionEasing::EaseOut => 1.0 - (1.0 - progress).powi(3),
-            MotionEasing::EaseInOut => {
-                if progress < 0.5 {
-                    4.0 * progress * progress * progress
-                } else {
-                    1.0 - (-2.0 * progress + 2.0).powi(3) / 2.0
-                }
+        let eased = self.easing.at(progress, self.duration_ms);
+        let tail = match self.easing {
+            _ if self.carry.is_empty() => 0.0,
+            // A spring's carried rate is its initial velocity: per s, as its responses.
+            MotionEasing::Physics(spring) if progress < 1.0 => {
+                1000.0 * spring.response(progress * self.duration_ms / 1000.0).1
             }
-            MotionEasing::Spring => spring(progress),
+            MotionEasing::Physics(_) => 0.0,
+            _ => self.duration_ms * carry_tail(progress),
         };
-        let tail = self.duration_ms * carry_tail(progress);
         let value = self
             .from
             .iter()
@@ -454,53 +467,25 @@ impl MotionTrack {
     }
 }
 
-/// Damped spring over the unit interval: about 9% overshoot at 0.4, settled (within 0.3%) at 1.
-fn spring(progress: f64) -> f64 {
-    if progress >= 1.0 {
-        return 1.0;
-    }
-    1.0 - (-6.0 * progress).exp() * (std::f64::consts::PI * 2.5 * progress).cos()
-}
-
-#[cfg(test)]
-#[test]
-fn spring_overshoots_once_and_settles() {
-    assert_eq!(spring(0.0), 0.0);
-    assert_eq!(spring(1.0), 1.0);
-    let peak = (1..100)
-        .map(|i| spring(f64::from(i) / 100.0))
-        .fold(0.0, f64::max);
-    assert!(peak > 1.05 && peak < 1.12, "peak {peak}");
-    assert!((spring(0.95) - 1.0).abs() < 0.01);
-}
-
 fn motion_transition(node: &Node, property: &str) -> Option<(f64, f64, MotionEasing)> {
     let transitions = node.style.get("transition")?.as_object()?;
     let config = transitions
         .get(property)
         .or_else(|| transitions.get("all"))?
         .as_object()?;
-    let duration = config
-        .get("duration")
-        .and_then(Value::as_f64)
-        .unwrap_or(200.0);
-    let delay = config.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
-    if !duration.is_finite() || duration <= 0.0 || !delay.is_finite() || delay < 0.0 {
-        return None;
-    }
-    let easing = match config
-        .get("easing")
-        .and_then(Value::as_str)
-        .unwrap_or("ease")
+    run_timing(config, 200.0)
+}
+
+/// How a `layout` node moves to a new box: `transition.layout`, else `transition.all`, else a
+/// transition's defaults (200 ms, ease). None: it jumps there.
+fn layout_transition(node: &Node) -> Option<(f64, f64, MotionEasing)> {
+    let transitions = node.style.get("transition").and_then(Value::as_object);
+    match transitions
+        .and_then(|transitions| transitions.get("layout").or_else(|| transitions.get("all")))
     {
-        "linear" => MotionEasing::Linear,
-        "easeIn" => MotionEasing::EaseIn,
-        "easeOut" => MotionEasing::EaseOut,
-        "easeInOut" => MotionEasing::EaseInOut,
-        "spring" => MotionEasing::Spring,
-        _ => MotionEasing::Ease,
-    };
-    Some((duration, delay, easing))
+        Some(config) => run_timing(config.as_object()?, 200.0),
+        None => Some((200.0, 0.0, MotionEasing::Ease)),
+    }
 }
 
 fn hex_of(colour: Color) -> String {
@@ -1321,7 +1306,10 @@ fn visual_corner_radii(entry: &Entry, state: VisualState) -> [f64; 4] {
     let value = visual_value(&entry.node, "radius", state);
     animated
         .or_else(|| corner_radii(value))
-        .or_else(|| percent_corner_radii(value, entry.rect.width().min(entry.rect.height())))
+        .or_else(|| {
+            let painted = Tree::painted_rect(entry);
+            percent_corner_radii(value, painted.width().min(painted.height()))
+        })
         .unwrap_or([0.0; 4])
         .map(f64::from)
 }
@@ -1831,6 +1819,7 @@ fn motion_tracks_for_node(
 ) -> HashMap<String, MotionTrack> {
     // Every track is one of MOTION_PROPERTIES and needs a `transition` to start or survive an
     // update, or an `animation`: without either there is none, and no style value need be read.
+    // A `layout` node's move (`animate_layout_moves`) goes on while it keeps `layout`.
     if node
         .style
         .get("transition")
@@ -1841,12 +1830,19 @@ fn motion_tracks_for_node(
             .get("animation")
             .is_none_or(|value| !value.is_object())
     {
-        return HashMap::default();
+        return previous
+            .and_then(|entry| entry.motion("layout"))
+            .filter(|_| node.extra().layout)
+            .map(|track| HashMap::from_iter([("layout".to_string(), track.clone())]))
+            .unwrap_or_default();
     }
     let mut motions = previous
         .and_then(Entry::motions)
         .cloned()
         .unwrap_or_default();
+    if !motions.is_empty() && !node.extra().layout {
+        motions.remove("layout");
+    }
     // JS updates animate the base style; state styles transition separately.
     let base = VisualState::default();
     for property in MOTION_PROPERTIES {
@@ -2262,6 +2258,21 @@ pub struct Tree {
     /// Ids whose entry holds at least one motion track, so frame and
     /// pointer ticks visit only animating nodes instead of the whole tree.
     animating: HashSet<String>,
+    /// `layout` nodes the last layouts gave a new box, with the box they had (`positions`).
+    layout_moves: Vec<(NodeKey, BoxRect)>,
+    /// The window size the last moves of `layout` nodes were animated at: a new size moves
+    /// them without animating.
+    layout_motion_size: Option<(f32, f32)>,
+    /// When (on the motion clock) the first update since the last layout came: the moves of
+    /// `layout` nodes that layout finds are that update's and start then. None: the moves are
+    /// no update's (a transition, a font, a resize) and start no animation.
+    layout_update_ms: Option<f64>,
+    /// Nodes with a running `layout` track and their ancestors: their bounds miss where it
+    /// paints, so culling and hit tests do not go by them (`refresh_layout_hosts`).
+    layout_hosts: HashSet<NodeKey>,
+    /// A change removed or moved one of `layout_hosts` or dropped a `layout` track with its
+    /// prop: they are found again once it is through (`recheck_layout_hosts`).
+    layout_hosts_stale: bool,
     pub focused: Option<String>,
     /// The node that had focus before it went, for the keys that scroll with nothing focused.
     last_focused: Option<String>,
@@ -2560,6 +2571,8 @@ impl NodeFlags {
     const INERT: u32 = 1 << 20;
     const FOCUS_WITHIN: u32 = 1 << 21;
     const DATA_DROP: u32 = 1 << 22;
+    /// Its moves between layouts animate (`layout`): `positions` notes them.
+    const LAYOUT: u32 = 1 << 23;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
@@ -2619,6 +2632,7 @@ impl NodeFlags {
             (node.inert, Self::INERT),
             (node.report_focus_within, Self::FOCUS_WITHIN),
             (node.extra().data_drop_target, Self::DATA_DROP),
+            (node.extra().layout, Self::LAYOUT),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2737,7 +2751,8 @@ impl Tree {
             | NodeFlags::DIMS
             | NodeFlags::INERT
             | NodeFlags::FOCUS_WITHIN
-            | NodeFlags::DATA_DROP;
+            | NodeFlags::DATA_DROP
+            | NodeFlags::LAYOUT;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -3126,6 +3141,11 @@ impl Tree {
             focus_within: (None, Vec::new()),
             vertical_goal: None,
             animating: HashSet::default(),
+            layout_moves: Vec::new(),
+            layout_motion_size: None,
+            layout_update_ms: None,
+            layout_hosts: HashSet::default(),
+            layout_hosts_stale: false,
             focused: None,
             last_focused: None,
             focus_gone: false,
@@ -3312,6 +3332,7 @@ impl Tree {
                 }
             }
         }
+        let layout_ended = completed.iter().any(|(_, property)| property == "layout");
         for (id, property) in completed {
             if let Some(entry) = self.entries.get_mut(&id) {
                 let ended = entry.rare.as_deref_mut().is_none_or(|rare| {
@@ -3324,6 +3345,9 @@ impl Tree {
             }
             self.pending_motion_events
                 .push(json_event!({"type":"motionComplete", "id":id, "property":property}));
+        }
+        if layout_ended {
+            self.refresh_layout_hosts();
         }
         self.advance_scroll_animations();
         self.advance_overscroll();
@@ -3620,6 +3644,7 @@ impl Tree {
         self.caret_activity_ms = self.motion_time_ms;
     }
     pub fn update(&mut self, root: Node) {
+        self.layout_update_ms.get_or_insert(self.motion_time_ms);
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
         // The first build sizes the entries for the document up front (grown by doubling, the
@@ -3654,6 +3679,9 @@ impl Tree {
             self.dirty = Dirty::all();
         }
         for removed in old.values() {
+            if !self.layout_hosts.is_empty() && self.layout_hosts.contains(&removed.node.key) {
+                self.layout_hosts_stale = true;
+            }
             if let Some(layout_id) = removed.layout_id {
                 self.layout
                     .remove(layout_id)
@@ -3681,6 +3709,7 @@ impl Tree {
             self.focus_with_visibility(&id, keyboard);
         }
         self.refresh_stacking();
+        self.recheck_layout_hosts();
     }
     /// The handle `old` held the node with this id under, or a new one.
     fn key_for(&mut self, old: &Entries, id: &str) -> NodeKey {
@@ -3705,6 +3734,14 @@ impl Tree {
             .map(|child| self.key_for(old, &child.id))
             .collect();
         let previous = old.remove(node.id.as_str()).map(|entry| *entry);
+        if !self.layout_hosts.is_empty()
+            && previous
+                .as_ref()
+                .is_some_and(|entry| entry.parent != parent)
+            && self.layout_hosts.contains(&key)
+        {
+            self.layout_hosts_stale = true;
+        }
         self.reconcile_node(node, key, child_keys.clone(), previous, false);
         self.entries[key].parent = parent;
         for (child, child_key) in children.into_iter().zip(child_keys) {
@@ -4051,6 +4088,14 @@ impl Tree {
         {
             self.state_candidates.push(node.id.clone());
         }
+        if !self.layout_hosts.is_empty()
+            && !motions.contains_key("layout")
+            && previous
+                .as_ref()
+                .is_some_and(|entry| entry.motion("layout").is_some())
+        {
+            self.layout_hosts_stale = true;
+        }
         if motions.is_empty() {
             if !self.animating.is_empty() {
                 self.animating.remove(&node.id);
@@ -4132,6 +4177,7 @@ impl Tree {
     /// `patch` of nodes `protocol::validate_patch` passed already: the window's command, which
     /// the bridge validated before sending it.
     pub(crate) fn patch_prevalidated(&mut self, nodes: Vec<Node>) -> Result<(), String> {
+        self.layout_update_ms.get_or_insert(self.motion_time_ms);
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
         // Validate the whole patch before applying any part of it.
@@ -4166,6 +4212,7 @@ impl Tree {
         if self.stacking_stale {
             self.refresh_stacking();
         }
+        self.recheck_layout_hosts();
         Ok(())
     }
 
@@ -4177,6 +4224,7 @@ impl Tree {
     }
 
     pub fn set_nodes(&mut self, sets: Vec<crate::protocol::NodeSet>) -> Result<(), String> {
+        self.layout_update_ms.get_or_insert(self.motion_time_ms);
         // All or nothing: every node must exist before any changes.
         let mut keys: Vec<NodeKey> = Vec::with_capacity(sets.len());
         for set in &sets {
@@ -4356,6 +4404,7 @@ impl Tree {
         if mutations.is_empty() {
             return Ok(());
         }
+        self.layout_update_ms.get_or_insert(self.motion_time_ms);
 
         // Validate the resulting hierarchy before touching retained state, so the whole batch
         // is atomic. The tree before it is a valid one: only what the batch changes is checked
@@ -4487,6 +4536,9 @@ impl Tree {
                 && entry.parent != parent
             {
                 entry.parent = parent;
+                if !self.layout_hosts.is_empty() && self.layout_hosts.contains(&entry.node.key) {
+                    self.layout_hosts_stale = true;
+                }
             }
         }
         for (id, children) in child_updates {
@@ -4520,6 +4572,7 @@ impl Tree {
             self.focus_with_visibility(&id, keyboard);
         }
         self.refresh_stacking();
+        self.recheck_layout_hosts();
         Ok(())
     }
 
@@ -4759,6 +4812,9 @@ impl Tree {
             // Most of these are empty; a removal from one hashes the id all the same.
             if !self.animating.is_empty() {
                 self.animating.remove(id);
+            }
+            if !self.layout_hosts.is_empty() && self.layout_hosts.contains(&key) {
+                self.layout_hosts_stale = true;
             }
             if !self.svgs.is_empty() {
                 self.svgs.remove(id);
@@ -5563,10 +5619,159 @@ impl Tree {
         if self.pending_roving.is_some() {
             self.resolve_pending_roving();
         }
+        let update_ms = self.layout_update_ms.take();
+        let resized = self.layout_motion_size.replace((width, height)) != Some((width, height));
+        if !self.layout_moves.is_empty() {
+            self.animate_layout_moves(update_ms.filter(|_| !resized));
+        }
         // A `scrollTo` or a layout clamp moved content under the pointer.
         let events = self.hover_scrolled_content();
         self.pending_layout_events.extend(events);
         Ok(())
+    }
+
+    /// FLIP for `layout` nodes the layout moved: each is laid out in its new box already and
+    /// paints from where it was, moved (`node_transform`) and sized (`painted_rect`) by its
+    /// `layout` track toward that box. The track holds the box (x, y, width, height) with x and
+    /// y from the nearest `layout` ancestor's laid-out origin (the window's without one): that
+    /// ancestor's own motion carries what it holds, so a child moves only by its own change in
+    /// it. The moves of an update start when it came (`started`); a move no update made (a
+    /// resized window, as a page does, another box's transition, a font) starts none, and a
+    /// running one goes on toward the box, moved with it.
+    fn animate_layout_moves(&mut self, started: Option<f64>) {
+        let moves = std::mem::take(&mut self.layout_moves);
+        let was: HashMap<NodeKey, BoxRect> = moves.iter().copied().collect();
+        let now_ms = self.motion_time_ms;
+        for (key, before) in moves {
+            let Some(entry) = self.entries.get(key) else {
+                continue;
+            };
+            if entry.flags.bits & NodeFlags::LAYOUT == 0 {
+                continue;
+            }
+            let mut anchor = entry.parent;
+            while let Some(parent) = anchor
+                && self.entries[parent].flags.bits & NodeFlags::LAYOUT == 0
+            {
+                anchor = self.entries[parent].parent;
+            }
+            let (anchor_was, anchor_now) = anchor.map_or((Vec2::ZERO, Vec2::ZERO), |parent| {
+                let now = self.entries[parent].rect.origin().to_vec2();
+                (
+                    was.get(&parent).map_or(now, |rect| rect.origin().to_vec2()),
+                    now,
+                )
+            });
+            let relative = |rect: BoxRect, anchor: Vec2| {
+                vec![
+                    (rect.x0 - anchor.x) as f32,
+                    (rect.y0 - anchor.y) as f32,
+                    rect.width() as f32,
+                    rect.height() as f32,
+                ]
+            };
+            let to = relative(entry.rect, anchor_now);
+            let running = entry.motion("layout");
+            let track = match started {
+                None => match running {
+                    Some(running) if running.to != to => Some(running.rebased(&to)),
+                    _ => continue,
+                },
+                Some(start) => layout_transition(&entry.node)
+                    .and_then(|config| match running {
+                        Some(running) => {
+                            MotionTrack::retarget(running, "layout", to, start, config, false)
+                        }
+                        None => MotionTrack::new(
+                            "layout",
+                            relative(before, anchor_was),
+                            to,
+                            start,
+                            config,
+                            false,
+                        ),
+                    })
+                    .and_then(|mut track| {
+                        let (current, done) = track.value_at(now_ms);
+                        track.current = current;
+                        (!done).then_some(track)
+                    }),
+            };
+            let id = entry.node.id.clone();
+            let entry = &mut self.entries[key];
+            match track {
+                Some(track) => {
+                    entry.rare_mut().motions.insert("layout".into(), track);
+                    self.animating.insert(id);
+                }
+                None => {
+                    let Some(rare) = entry.rare.as_deref_mut() else {
+                        continue;
+                    };
+                    if rare.motions.remove("layout").is_none() {
+                        continue;
+                    }
+                    if rare.motions.is_empty() {
+                        self.animating.remove(&id);
+                    }
+                }
+            }
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        }
+        self.refresh_layout_hosts();
+    }
+
+    /// After a tree change, should it have left `layout_hosts` stale.
+    fn recheck_layout_hosts(&mut self) {
+        if self.layout_hosts_stale {
+            self.refresh_layout_hosts();
+        }
+    }
+
+    /// `layout_hosts` for the `layout` tracks running now.
+    fn refresh_layout_hosts(&mut self) {
+        self.layout_hosts_stale = false;
+        self.layout_hosts.clear();
+        for id in &self.animating {
+            let Some(entry) = self.entries.get(id) else {
+                continue;
+            };
+            if entry.motion("layout").is_none() {
+                continue;
+            }
+            let mut next = Some(entry.node.key);
+            while let Some(key) = next
+                && self.layout_hosts.insert(key)
+            {
+                next = self.entries[key].parent;
+            }
+        }
+    }
+
+    /// Where the box paints: laid out, or as much larger or smaller as a running `layout`
+    /// track has it still (its content keeps the laid-out size and is not scaled).
+    fn painted_rect(entry: &Entry) -> BoxRect {
+        match entry.motion("layout") {
+            Some(track) if track.current.len() == 4 => BoxRect::from_origin_size(
+                entry.rect.origin(),
+                (
+                    (entry.rect.width() + f64::from(track.current[2] - track.to[2])).max(0.0),
+                    (entry.rect.height() + f64::from(track.current[3] - track.to[3])).max(0.0),
+                ),
+            ),
+            _ => entry.rect,
+        }
+    }
+
+    /// How far a running `layout` track has the box from where it is laid out.
+    fn layout_shift(entry: &Entry) -> Option<Vec2> {
+        let track = entry.motion("layout")?;
+        let shift = Vec2::new(
+            f64::from(track.current[0] - track.to[0]),
+            f64::from(track.current[1] - track.to[1]),
+        );
+        (shift != Vec2::ZERO).then_some(shift)
     }
 
     /// DOM `scrollTo` on a scroll area (or a textarea, code block): queued until the next
@@ -6065,6 +6270,13 @@ impl Tree {
             (origin.0.round(), origin.1.round()),
             (layout.size.width as f64, layout.size.height as f64),
         );
+        // A box laid out before (a new one is all zero) that moved or changed size.
+        if entry.flags.bits & NodeFlags::LAYOUT != 0
+            && entry.rect != was_rect
+            && (was_rect != BoxRect::ZERO || was_bounds != BoxRect::ZERO)
+        {
+            self.layout_moves.push((id, was_rect));
+        }
         entry.scroll_max_x = if entry.node.kind == NodeKind::Scroll
             && matches!(
                 entry.node.scroll_orientation,
@@ -7002,6 +7214,7 @@ impl Tree {
             || self.dirty.text
             || self.dirty.layout
             || self.stacked_parents.contains(&id)
+            || (!self.layout_hosts.is_empty() && self.layout_hosts.contains(&id))
             // Motions start and end without a patch: looked up each time (there are few).
             || self.animating.iter().any(|child| {
                 self.entries
@@ -7043,6 +7256,7 @@ impl Tree {
             || bounds.y1 <= clip.y0
             || bounds.y0 >= clip.y1)
             && !entry.animates()
+            && (self.layout_hosts.is_empty() || !self.layout_hosts.contains(&entry.node.key))
             && !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Filter)
             && ((self.animating.is_empty() && self.transformed.is_empty())
                 || self.node_transform(id, offset).is_none())
@@ -7324,7 +7538,15 @@ impl Tree {
         target: &mut P,
         filter: &crate::paint::FilterSpec,
     ) -> bool {
-        let bounds = self.entries[id].bounds + Vec2::new(-offset.x, -offset.y);
+        let entry = &self.entries[id];
+        // A `layout` node shrinking paints past its laid-out box, its shadows with it.
+        let painted = Self::painted_rect(entry);
+        let bounds = BoxRect::new(
+            entry.bounds.x0,
+            entry.bounds.y0,
+            entry.bounds.x1 + (painted.x1 - entry.rect.x1).max(0.0),
+            entry.bounds.y1 + (painted.y1 - entry.rect.y1).max(0.0),
+        ) + Vec2::new(-offset.x, -offset.y);
         let reach = filter.reach() / scale;
         let area = bounds
             .inflate(reach, reach)
@@ -7616,12 +7838,22 @@ impl Tree {
         })
     }
 
-    /// The node's transform in layout space, if it is not the identity.
+    /// The node's transform in layout space, if it is not the identity: its own, moved by a
+    /// running `layout` track (`animate_layout_moves`) as a FLIP transform is.
     pub(crate) fn node_transform(&self, id: &str, offset: Vec2) -> Option<Affine> {
         if self.animating.is_empty() && !self.transformed.contains(id) {
             return None;
         }
         let entry = self.entries.get(id)?;
+        let own = self.own_transform(id, entry, offset);
+        match Self::layout_shift(entry) {
+            Some(shift) => Some(Affine::translate(shift) * own.unwrap_or(Affine::IDENTITY)),
+            None => own,
+        }
+    }
+
+    /// `node_transform` without a `layout` track's move.
+    fn own_transform(&self, id: &str, entry: &Entry, offset: Vec2) -> Option<Affine> {
         if !self.transformed.contains(id) && entry.motion("transform").is_none() {
             return None;
         }
@@ -7636,9 +7868,10 @@ impl Tree {
             .unwrap_or_else(|| transform_vector(None));
         let at =
             |index: usize, fallback: f64| values.get(index).map_or(fallback, |v| f64::from(*v));
-        // Percent translations are of the box's own size, as in CSS.
-        let x = at(0, 0.0) + at(9, 0.0) / 100.0 * entry.rect.width();
-        let y = at(1, 0.0) + at(10, 0.0) / 100.0 * entry.rect.height();
+        // Percent translations are of the box's own size, as in CSS: as it paints.
+        let painted = Self::painted_rect(entry);
+        let x = at(0, 0.0) + at(9, 0.0) / 100.0 * painted.width();
+        let y = at(1, 0.0) + at(10, 0.0) / 100.0 * painted.height();
         let (scale_x, scale_y) = (at(2, 1.0), at(3, 1.0));
         let (rotate, skew_x, skew_y) = (at(4, 0.0), at(5, 0.0), at(6, 0.0));
         let (origin_x, origin_y) = (at(7, 0.5), at(8, 0.5));
@@ -7672,7 +7905,7 @@ impl Tree {
         {
             return None;
         }
-        let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
+        let rect = painted + Vec2::new(-offset.x, -offset.y);
         // CSS `transform-origin`: the pivot of rotate, scale and skew; the centre by default.
         let centre = vello::kurbo::Point::new(
             rect.x0 + rect.width() * origin_x,
@@ -7743,7 +7976,8 @@ impl Tree {
         if node.string("display", "flex") == "none" || node.kind.is_scene_entity() {
             return;
         }
-        let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
+        let laid_out = entry.rect + Vec2::new(-offset.x, -offset.y);
+        let rect = Self::painted_rect(entry) + Vec2::new(-offset.x, -offset.y);
         let scroll_x = entry.scroll_x;
         let scroll = entry.scroll;
         let scroll_max_x = entry.scroll_max_x;
@@ -8017,6 +8251,8 @@ impl Tree {
             );
         }
         if node.is_text() {
+            // Text keeps the lines it was laid out in while its box animates (no stretch).
+            let rect = laid_out;
             let ime_display = self.ime_display(id);
             let render_node: &Node = ime_display.as_ref().map_or(&*node, |display| &display.node);
             if ime_display.is_some() {
@@ -8944,7 +9180,7 @@ impl Tree {
             }
             None => (mouse, clip),
         };
-        if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(mouse)
+        if !self.may_hold(entry, offset, mouse)
             || skip == Some(entry.node.key)
             || entry.node.inert
             || entry.node.string("display", "flex") == "none"
@@ -8953,7 +9189,7 @@ impl Tree {
             return None;
         }
         let muted = Self::pointer_muted(&entry.node, muted);
-        let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
+        let rect = Self::painted_rect(entry) + Vec2::new(-offset.x, -offset.y);
         let clips = clips_overflow(&entry.node);
         let clip = if clips { clip.intersect(rect) } else { clip };
         if !clip.contains(mouse) || (clips && !self.rounded_contains(id, rect, mouse)) {
@@ -8980,6 +9216,13 @@ impl Tree {
         }
         (!muted && rect.contains(mouse) && self.rounded_contains(id, rect, mouse))
             .then(|| vec![(id.to_string(), true)])
+    }
+
+    /// Whether what `entry` and its subtree paint may lie under `mouse` (in its space, laid
+    /// out at `offset`): within its bounds, or anywhere while a `layout` move in it runs.
+    fn may_hold(&self, entry: &Entry, offset: Vec2, mouse: vello::kurbo::Point) -> bool {
+        (entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(mouse)
+            || (!self.layout_hosts.is_empty() && self.layout_hosts.contains(&entry.node.key))
     }
 
     fn hit_root(&self, scroll_only: bool) -> Option<String> {
@@ -9103,7 +9346,7 @@ impl Tree {
             }
             None => (mouse, clip),
         };
-        if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(mouse) {
+        if !self.may_hold(entry, offset, mouse) {
             return None;
         }
         if entry.node.disabled || entry.node.inert || entry.node.string("display", "flex") == "none"
@@ -9111,7 +9354,7 @@ impl Tree {
             return None;
         }
         let muted = Self::pointer_muted(&entry.node, muted);
-        let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
+        let rect = Self::painted_rect(entry) + Vec2::new(-offset.x, -offset.y);
         let clips = clips_overflow(&entry.node);
         let clip = if clips { clip.intersect(rect) } else { clip };
         if !clip.contains(mouse) || (clips && !self.rounded_contains(id, rect, mouse)) {
@@ -13424,7 +13667,7 @@ impl Tree {
 
     pub fn snapshots(&self) -> Vec<Value> {
         let mut result = vec![];
-        self.snapshot_node(&self.root, Vec2::ZERO, &mut result);
+        self.snapshot_node(&self.root, Vec2::ZERO, Vec2::ZERO, &mut result);
         result
     }
     fn virtual_list_anchor_snapshot(&self, id: &str) -> Option<Value> {
@@ -13444,10 +13687,12 @@ impl Tree {
             "offset": (top - row.rect.y0).max(0.0)
         }))
     }
-    fn snapshot_node(&self, id: &str, offset: Vec2, out: &mut Vec<Value>) {
+    /// `shift`: how far the `layout` tracks of its ancestors move it from its laid-out box.
+    fn snapshot_node(&self, id: &str, offset: Vec2, shift: Vec2, out: &mut Vec<Value>) {
         let e = &self.entries[id];
         let virtual_list_anchor = self.virtual_list_anchor_snapshot(id);
-        out.push(json!({
+        let shift = shift + Self::layout_shift(e).unwrap_or(Vec2::ZERO);
+        let mut snapshot = json!({
             "id":id,"kind":e.node.kind,
             "x":e.rect.x0-offset.x,"y":e.rect.y0-offset.y,
             "width":e.rect.width(),"height":e.rect.height(),
@@ -13456,11 +13701,19 @@ impl Tree {
             "scrollMaxX":e.scroll_max_x,"scrollMaxY":e.scroll_max,
             "text":e.node.display_text(),"control":e.node.extra().control,
             "virtualListAnchor":virtual_list_anchor
-        }));
+        });
+        if shift != Vec2::ZERO || e.motion("layout").is_some() {
+            let painted = Self::painted_rect(e) + (shift - offset);
+            snapshot["animatedBox"] = json!({
+                "x":painted.x0,"y":painted.y0,"width":painted.width(),"height":painted.height()
+            });
+        }
+        out.push(snapshot);
         for child in &e.children {
             self.snapshot_node(
                 self.entries.id(*child),
                 offset + Vec2::new(e.scroll_x, e.scroll),
+                shift,
                 out,
             );
         }

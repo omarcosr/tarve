@@ -53,35 +53,18 @@ pub(super) fn animation_tracks(
         return;
     };
     let to = animation.get("to").and_then(Value::as_object);
-    let duration = animation
-        .get("duration")
-        .and_then(Value::as_f64)
-        .unwrap_or(1000.0);
-    let delay = animation
-        .get("delay")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if !duration.is_finite() || duration <= 0.0 || !delay.is_finite() || delay < 0.0 {
+    let Some(timing) = animation
+        .as_object()
+        .and_then(|animation| run_timing(animation, 1000.0))
+    else {
         return;
-    }
+    };
     let iterations = match animation.get("iterations") {
         Some(Value::String(text)) if text == "infinite" => f64::INFINITY,
         Some(value) => value.as_f64().filter(|n| *n > 0.0).unwrap_or(1.0),
         None => 1.0,
     };
     let alternate = animation.get("direction").and_then(Value::as_str) == Some("alternate");
-    let easing = match animation
-        .get("easing")
-        .and_then(Value::as_str)
-        .unwrap_or("ease")
-    {
-        "linear" => MotionEasing::Linear,
-        "easeIn" => MotionEasing::EaseIn,
-        "easeOut" => MotionEasing::EaseOut,
-        "easeInOut" => MotionEasing::EaseInOut,
-        "spring" => MotionEasing::Spring,
-        _ => MotionEasing::Ease,
-    };
     for (property, start) in from {
         if !MOTION_PROPERTIES.contains(&property.as_str()) {
             continue;
@@ -102,14 +85,8 @@ pub(super) fn animation_tracks(
         let Some(end) = end else {
             continue;
         };
-        if let Some(mut track) = MotionTrack::new(
-            property,
-            start,
-            end,
-            now_ms,
-            (duration, delay, easing),
-            false,
-        ) {
+        // A spring's run lasts until it comes to rest from `start`.
+        if let Some(mut track) = MotionTrack::new(property, start, end, now_ms, timing, false) {
             track.repeat = Some((iterations, alternate));
             motions.insert(property.clone(), track);
         }

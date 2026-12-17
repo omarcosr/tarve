@@ -34,10 +34,11 @@ if (!requestedRenderer) {
   let width = 100;
   let opacity = 1;
   let duration = 400;
+  let tiles = ["b"];
   const completed: string[] = [];
 
   const test = await createTestRenderer(() => (
-    <Window title="Tarve native motion smoke" width={420} height={180} style={{ background: "#ffffff" }}>
+    <Window title="Tarve native motion smoke" width={420} height={260} style={{ background: "#ffffff" }}>
       <Column style={{ padding: 24 }}>
         <Column
           id="motion-panel"
@@ -54,6 +55,12 @@ if (!requestedRenderer) {
             },
           }}
         />
+        <Column style={{ margin: { top: 12 }, gap: 8 }}>
+          {tiles.map(id => (
+            <Column key={id} id={`tile-${id}`} layout
+              style={{ width: 120, height: 40, background: id === "b" ? "#dc2626" : "#16a34a", transition: { layout: { duration: 100, easing: "linear" } } }} />
+          ))}
+        </Column>
       </Column>
     </Window>
   ), { renderer });
@@ -100,6 +107,8 @@ if (!requestedRenderer) {
     width = 300;
     opacity = 0.5;
     completed.length = 0;
+    // Takes over the motion clock first: the wall time since the last frame is not the step's.
+    await test.advanceMotion(0);
     test.app.update();
     await test.advanceMotion(50);
     const midpoint = await test.inspect();
@@ -139,7 +148,42 @@ if (!requestedRenderer) {
     assert(endPixel[0] > midPixel[0] + 20 && endPixel[1] > midPixel[1] + 15,
       `opacity did not visibly interpolate over the window background: ${midPixel.join(",")} -> ${endPixel.join(",")}`);
 
-    console.log(`Native motion ${label} smoke passed: live frames ${initial.frames}->${live.frames}, deterministic width ${midpointPanel.width}->${finishedPanel.width}.`);
+    // `layout`: a tile inserted above slides the other down from where it was (FLIP), on every renderer.
+    const tileBefore = finished.nodes.find(node => node.id === "tile-b")!;
+    tiles = ["a", "b"];
+    test.app.update();
+    await test.advanceMotion(50);
+    const sliding = await test.inspect();
+    const tile = sliding.nodes.find(node => node.id === "tile-b")!;
+    assert.equal(tile.y, tileBefore.y + 48, "the tile is laid out in its new box at once");
+    assert(tile.animatedBox && Math.abs(tile.animatedBox.y - (tileBefore.y + 24)) < 0.01,
+      `the tile does not paint half-way from its old box: ${JSON.stringify(tile.animatedBox)}`);
+    assert.equal(sliding.activeMotions, 1);
+    const slidingPath = resolve(`work/motion-${label}-layout-50ms.png`);
+    await test.capture(slidingPath);
+    const slidingPng = await readPngRgba(slidingPath);
+    const red = (pixel: readonly number[]) => pixel[0]! > 180 && pixel[1]! < 90 && pixel[2]! < 90;
+    const white = (pixel: readonly number[]) => pixel[0]! > 240 && pixel[1]! > 240 && pixel[2]! > 240;
+    const tileX = tile.x + 60;
+    assert(red(samplePixel(slidingPng, tileX, tileBefore.y + 30)),
+      `the tile is not painted where it slides: ${samplePixel(slidingPng, tileX, tileBefore.y + 30).join(",")}`);
+    assert(white(samplePixel(slidingPng, tileX, tileBefore.y + 80)),
+      `the tile is painted in its layout box ahead of its slide: ${samplePixel(slidingPng, tileX, tileBefore.y + 80).join(",")}`);
+
+    await test.advanceMotion(50);
+    const placed = await test.inspect();
+    assert.equal(placed.nodes.find(node => node.id === "tile-b")!.animatedBox, undefined);
+    assert.equal(placed.activeMotions, 0);
+    const placedPath = resolve(`work/motion-${label}-layout-100ms.png`);
+    await test.capture(placedPath);
+    const placedPng = await readPngRgba(placedPath);
+    assert(red(samplePixel(placedPng, tileX, tileBefore.y + 80)), "the tile did not land in its layout box");
+    await test.waitForIdle({ timeout: 1_000, interval: 20, stableSamples: 2 });
+    const restIdle = await test.inspect();
+    await Bun.sleep(80);
+    assert.equal((await test.inspect()).frames, restIdle.frames, "renderer kept presenting frames after the layout move ended");
+
+    console.log(`Native motion ${label} smoke passed: live frames ${initial.frames}->${live.frames}, deterministic width ${midpointPanel.width}->${finishedPanel.width}, layout slide ${tileBefore.y}->${tile.animatedBox!.y}->${tile.y}.`);
   } finally {
     test.close();
     await test.app.closed;

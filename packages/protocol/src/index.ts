@@ -13,8 +13,30 @@ export type Renderer = "auto" | "gpu" | "cpu";
 export type NumericMotionProperty = "width" | "height" | "top" | "right" | "bottom" | "left" | "opacity" | "radius";
 /** Colour and shadow properties also transition on hover/active/focus/disabled changes. */
 export type MotionProperty = NumericMotionProperty | "background" | "foreground" | "borderColor" | "boxShadow" | "textShadow" | "transform" | "glass";
-/** `spring`: a damped spring with one soft overshoot, settled at the end of the duration. */
-export type MotionEasing = "linear" | "ease" | "easeIn" | "easeOut" | "easeInOut" | "spring";
+/**
+ * `spring`: a damped spring with one soft overshoot, settled at the end of the duration.
+ * `step-start` and `step-end`: CSS's, `steps(1, jump-start)` and `steps(1, jump-end)`.
+ */
+export type NamedMotionEasing = "linear" | "ease" | "easeIn" | "easeOut" | "easeInOut" | "spring" | "step-start" | "step-end";
+/**
+ * A damped spring stepped natively: its run lasts until it comes to rest (the transition's
+ * `duration` does not cut it short), and a retargeted one goes on at the velocity it has.
+ * Physical when `stiffness`, `damping` or `mass` is set (Framer Motion's defaults 100, 10, 1);
+ * else perceptual: `duration` (ms, the transition's by default) and `bounce` (-1 < bounce < 1,
+ * 0 critically damped, above 0 overshoots) as SwiftUI's `.spring(duration:bounce:)`.
+ */
+export interface SpringEasing {
+  type: "spring";
+  stiffness?: number;
+  damping?: number;
+  mass?: number;
+  /** Initial velocity in trips per second toward the target (SwiftUI's `initialVelocity`). */
+  velocity?: number;
+  duration?: number;
+  bounce?: number;
+}
+/** A named curve, CSS `cubic-bezier(x1, y1, x2, y2)` or `steps(n, jump-start|jump-end|jump-none|jump-both)`, or a spring. */
+export type MotionEasing = NamedMotionEasing | `cubic-bezier(${string})` | `steps(${string})` | SpringEasing;
 export interface MotionTransition {
   /** Duration in milliseconds. Defaults to 200 when omitted. */
   duration?: number;
@@ -40,7 +62,8 @@ export interface StyleAnimation {
   iterations?: number | "infinite";
   direction?: "normal" | "alternate";
 }
-export type MotionTransitions = Partial<Record<MotionProperty | "all", MotionTransition>>;
+/** `layout`: how a node with the `layout` prop moves to a new box (`all`, else 200 ms ease, by default). */
+export type MotionTransitions = Partial<Record<MotionProperty | "all" | "layout", MotionTransition>>;
 /** Starting (`motionFrom`, `enter`) or ending (`exit`) values: numbers, and a `transform` (object or CSS string). */
 export type MotionValues = Partial<Record<NumericMotionProperty, number>> & { transform?: Transform | string };
 /**
@@ -348,7 +371,7 @@ export type ProtocolSchemaInSync = [
   Holds<{ [K in EnumKey]: Same<NonNullable<Style[K]>, (typeof STYLE_ENUMS)[K][number]> }[EnumKey]>,
   Holds<Same<NumericMotionProperty, (typeof NUMERIC_MOTION_PROPERTIES)[number]>>,
   Holds<Same<MotionProperty, (typeof MOTION_PROPERTIES)[number]>>,
-  Holds<Same<MotionEasing, (typeof MOTION_EASINGS)[number]>>,
+  Holds<Same<NamedMotionEasing, (typeof MOTION_EASINGS)[number]>>,
 ];
 export interface Control {
   role: "button" | "link" | "checkbox" | "switch" | "radio" | "radiogroup" | "tab" | "tablist" | "navigation" | "menuitem" | "tree" | "treeitem" | "grid" | "row" | "gridcell" | "columnheader" | "toggle" | "togglegroup" | "slider" | "progress" | "virtualList" | "select" | "group" | "field" | "alert" | "status" | "label" | "option" | "otpSlot";
@@ -509,6 +532,13 @@ export interface NativeNode {
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   /** Optional initial numeric values used only when the native node is first mounted. */
   motionFrom?: MotionValues;
+  /**
+   * Animate moves between layouts (FLIP, natively): when a layout puts the node in another box
+   * (siblings inserted or removed, a keyed reorder, a size change) it is laid out there at once
+   * and painted and hit-tested from where it was, moving with `transition.layout`. Its box
+   * paints at the animated size; what it holds keeps its new layout and is not scaled.
+   */
+  layout?: boolean;
 }
 export type ScrollOrientation = "vertical" | "horizontal" | "both";
 /** HTML `inputmode`: the soft keyboard a text field asks for. */
@@ -827,6 +857,8 @@ export interface NodeSnapshot {
   scrollX?: number; scrollY?: number; scrollMaxX?: number; scrollMaxY?: number;
   control?: Control | null;
   virtualListAnchor?: VirtualListAnchor | null;
+  /** While a `layout` move runs (its own or an ancestor's): the box as painted and hit-tested, in the coordinates of `x`/`y`. */
+  animatedBox?: { x: number; y: number; width: number; height: number };
 }
 export interface Snapshot {
   layoutNodes: number; layoutNodesCreated: number; measureCalls: number; paintedNodes: number;

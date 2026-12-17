@@ -17,7 +17,7 @@ mod validate_tests;
 pub mod wire;
 pub use errors::{error, fatal_error, nonfatal_error};
 pub(crate) use schema::StyleKey;
-use schema::{MOTION_EASINGS, MOTION_PROPERTIES, NUMERIC_MOTION_PROPERTIES, STATE_STYLE_KEYS};
+use schema::{MOTION_PROPERTIES, NUMERIC_MOTION_PROPERTIES, STATE_STYLE_KEYS};
 #[cfg(test)]
 pub(crate) use style_table::clear_style_table;
 use style_table::{install_style_table, intern_style, root_then_clear};
@@ -556,6 +556,9 @@ pub struct NodeExtra {
     /// What a drop on this data drop target does: `copy` (by default), `move`, `link` or `none`
     /// (refused: the system shows no-drop and nothing is dropped).
     pub drop_effect: Option<DropEffect>,
+    /// Moves and size changes between layouts animate (`transition.layout`), as Framer Motion's
+    /// `layout` prop.
+    pub layout: bool,
     /// A `<scene>`'s settings and its entities' (camera, light, mesh, …) properties.
     pub scene3d: Value,
     /// Emit `typeAhead` with the text typed while a control in its subtree (or itself) has
@@ -597,6 +600,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     motion_from: Value::Null,
     data_drop_target: false,
     drop_effect: None,
+    layout: false,
     scene3d: Value::Null,
     report_type_ahead: false,
     unknown: [None, None, None],
@@ -1079,6 +1083,8 @@ struct NodeJson {
     #[serde(default)]
     pub drop_effect: Option<DropEffect>,
     #[serde(default)]
+    pub layout: bool,
+    #[serde(default)]
     pub scene3d: Value,
     #[serde(default)]
     pub keep_focus: bool,
@@ -1154,6 +1160,7 @@ impl From<NodeJson> for Node {
             motion_from: json.motion_from,
             data_drop_target: json.data_drop_target,
             drop_effect: json.drop_effect,
+            layout: json.layout,
             scene3d: json.scene3d,
             report_type_ahead: json.report_type_ahead,
             unknown: [
@@ -1280,6 +1287,8 @@ struct NodeJsonRef<'a> {
     data_drop_target: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     drop_effect: Option<DropEffect>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    layout: bool,
     #[serde(skip_serializing_if = "Value::is_null")]
     scene3d: &'a Value,
     keep_focus: bool,
@@ -1357,6 +1366,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             motion_from: &extra.motion_from,
             data_drop_target: extra.data_drop_target,
             drop_effect: extra.drop_effect,
+            layout: extra.layout,
             scene3d: &extra.scene3d,
             keep_focus: node.keep_focus,
             focus_target: node.focus_target,

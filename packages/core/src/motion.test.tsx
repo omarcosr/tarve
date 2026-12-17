@@ -3,6 +3,7 @@ import { Window, View } from "./components";
 import { theme } from "./theme";
 import { AnimatePresence } from "./motion";
 import { compileTree } from "./reconciler";
+import { diffTrees } from "./reconciler/diff";
 import { withRenderScope } from "./render-scope";
 
 const view = (present: boolean, onEnd?: (event: { property: string }) => void) => (
@@ -186,5 +187,31 @@ describe("AnimatePresence", () => {
   test("validates its id and single child", () => {
     expect(() => withRenderScope({}, () => AnimatePresence({ id: "", present: true, exit: {}, children: <View /> }))).toThrow(TypeError);
     expect(() => withRenderScope({}, () => AnimatePresence({ id: "x", present: true, exit: {}, children: [<View />, <View />] as never }))).toThrow(TypeError);
+  });
+});
+
+describe("layout and timing functions", () => {
+  const card = (layout: boolean, stiffness: number) => compileTree(
+    <Window title="motion">
+      <View id="card" layout={layout} style={{ transition: { layout: { easing: { type: "spring", stiffness, damping: 20 } }, width: { duration: 200, easing: "steps(4, jump-start)" }, opacity: { duration: 100, easing: "step-end" } } }} />
+      <View id="plain" />
+    </Window>,
+  );
+
+  test("the layout prop and spring and stepped easings reach the native node; a node without them carries none", () => {
+    const tree = card(true, 300);
+    expect(tree.nodes.get("card")!.layout).toBe(true);
+    expect(tree.nodes.get("card")!.style.transition).toEqual({
+      layout: { easing: { type: "spring", stiffness: 300, damping: 20 } },
+      width: { duration: 200, easing: "steps(4, jump-start)" },
+      opacity: { duration: 100, easing: "step-end" },
+    });
+    expect("layout" in tree.nodes.get("plain")!).toBe(false);
+  });
+
+  test("turning layout off or retuning its spring patches the node", () => {
+    expect(diffTrees(card(true, 300), card(false, 300))!.map(node => node.id)).toEqual(["card"]);
+    expect(diffTrees(card(true, 300), card(true, 400))!.map(node => node.id)).toEqual(["card"]);
+    expect(diffTrees(card(true, 300), card(true, 300))).toEqual([]);
   });
 });

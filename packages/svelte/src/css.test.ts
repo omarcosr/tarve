@@ -40,6 +40,15 @@ describe("Svelte CSS", () => {
     });
   });
 
+  test("transition timing functions reach native as CSS writes them, layout moves included", () => {
+    expect(cssStyle("transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 200ms steps(4, jump-end) 50ms, left 1s step-start").transition).toEqual({
+      transform: { duration: 300, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
+      opacity: { duration: 200, delay: 50, easing: "steps(4, jump-end)" },
+      left: { duration: 1000, easing: "steps(1, jump-start)" },
+    });
+    expect(cssStyle("transition: layout 250ms ease-out").transition).toEqual({ layout: { duration: 250, easing: "easeOut" } });
+  });
+
   test("a line-height length is a px line box whatever the font size; a number stays a multiple", () => {
     const context = { width: 1000, height: 800, fontSize: 16 };
     expect(cssStyle("font-size: 20px; line-height: 30px", context)).toEqual({ fontSize: 20, lineHeight: "30px" });

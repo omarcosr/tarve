@@ -307,8 +307,17 @@ pub(crate) const MOTION_PROPERTIES: &[&str] = &[
 ];
 
 /// `transition.*.easing` and `animation.easing` values.
-pub(crate) const MOTION_EASINGS: &[&str] =
-    &["linear", "ease", "easeIn", "easeOut", "easeInOut", "spring"];
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const MOTION_EASINGS: &[&str] = &[
+    "linear",
+    "ease",
+    "easeIn",
+    "easeOut",
+    "easeInOut",
+    "spring",
+    "step-start",
+    "step-end",
+];
 
 /// The nested state styles native applies (`StyleValueKind::State` keys), in validation order.
 pub(crate) const STATE_STYLE_KEYS: [StyleKey; 7] = [

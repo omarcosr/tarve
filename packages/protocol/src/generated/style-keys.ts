@@ -484,4 +484,6 @@ export const MOTION_EASINGS = [
   "easeOut",
   "easeInOut",
   "spring",
+  "step-start",
+  "step-end",
 ] as const;

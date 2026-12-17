@@ -132,7 +132,10 @@ pub(super) fn validate_motion(node: &Node, style_known: bool) -> Result<(), Stri
             return Err(format!("transition must be an object on {}", node.id));
         };
         for (property, value) in transitions {
-            if property != "all" && !MOTION_PROPERTIES.contains(&property.as_str()) {
+            // `layout`: how a node with `layout` moves to a new box.
+            if !matches!(property.as_str(), "all" | "layout")
+                && !MOTION_PROPERTIES.contains(&property.as_str())
+            {
                 return Err(format!(
                     "Unsupported transition property on {}: {property}",
                     node.id
@@ -168,19 +171,13 @@ pub(super) fn validate_motion(node: &Node, style_known: bool) -> Result<(), Stri
                     }
                 }
             }
-            if let Some(easing) = config.get("easing") {
-                let Some(easing) = easing.as_str() else {
-                    return Err(format!(
-                        "transition.{property}.easing must be a string on {}",
-                        node.id
-                    ));
-                };
-                if !MOTION_EASINGS.contains(&easing) {
-                    return Err(format!(
-                        "Unsupported transition easing on {}: {easing}",
-                        node.id
-                    ));
-                }
+            if let Some(easing) = config.get("easing")
+                && let Err(error) = crate::tree::validate_easing(easing)
+            {
+                return Err(format!(
+                    "Unsupported transition easing on {}: {error}",
+                    node.id
+                ));
             }
         }
     }

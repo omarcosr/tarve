@@ -246,6 +246,38 @@ describe("@tarve/test", () => {
     await expect(view.findByText("Never", undefined, { timeout: 50 })).rejects.toThrow(/waitFor timed out/);
   });
 
+  test("a layout node slides to its new box on the motion clock, and a click finds it where it is painted", async () => {
+    const clicks: string[] = [];
+    let items = ["b"];
+    const view = await render(() => (
+      <Column gap={10}>
+        {items.map(id => (
+          <Pressable key={id} id={id} layout onClick={() => clicks.push(id)}
+            style={{ width: 100, height: 40, transition: { layout: { duration: 100, easing: "linear" } } }} />
+        ))}
+      </Column>
+    ), { width: 320, height: 240 });
+    const before = (await view.box("b"))!;
+    items = ["a", "b"];
+    view.app.update();
+    await view.settle();
+    expect((await view.box("b"))!.y).toBe(before.y + 50);
+    expect((await view.box("b"))!.animatedBox).toEqual({ x: before.x, y: before.y, width: 100, height: 40 });
+    await view.advance(50);
+    expect((await view.box("b"))!.animatedBox!.y).toBe(before.y + 25);
+    // Its layout box's centre (y + 70) is past where it paints (y + 25 to y + 65): a user clicks what they see.
+    await fireEvent.click("b");
+    view.app.debug({ type: "input", action: "move", x: before.x + 50, y: before.y + 80 });
+    view.app.debug({ type: "input", action: "down" });
+    view.app.debug({ type: "input", action: "up" });
+    await view.settle();
+    expect(clicks).toEqual(["b"]);
+    await view.advance(50);
+    const settled = (await view.box("b"))!;
+    expect(settled.animatedBox).toBeUndefined();
+    expect(settled.y).toBe(before.y + 50);
+  });
+
   test("keys and scrolling go through the native tree", async () => {
     let pressed = 0;
     let volume = 50;

@@ -459,7 +459,12 @@ const HANDLERS: Record<string, Handler> = {
   transition: (out) => setTransition(out, { duration: 150, easing: "easeInOut" }),
   duration: (out, value) => { const n = number(value); if (n !== undefined) setTransition(out, { duration: n }); },
   delay: (out, value) => { const n = number(value); if (n !== undefined) setTransition(out, { delay: n }); },
-  ease: (out, value) => { const easing = EASINGS[value]; if (easing) setTransition(out, { easing }); },
+  ease: (out, value) => {
+    const raw = arbitrary(value);
+    // `ease-[cubic-bezier(0.95,0.05,0.795,0.035)]`, `ease-[steps(4,jump-end)]`, `ease-[step-end]`: CSS timing functions.
+    const easing = raw === undefined ? EASINGS[value] : /^((cubic-bezier|steps)\(.*\)|step-start|step-end)$/.test(raw) ? raw as MotionEasing : undefined;
+    if (easing) setTransition(out, { easing });
+  },
   aspect: (out, value) => {
     const raw = arbitrary(value) ?? value;
     if (raw === "auto") { out.aspectRatio = undefined; return; }
