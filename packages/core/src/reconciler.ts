@@ -54,6 +54,20 @@ export { invalidateMemos, setComponentTrace, type ComponentTrace } from "./recon
 export { diffTrees, diffTreeMutations } from "./reconciler/diff";
 export type { Handlers } from "./reconciler/handlers";
 
+let schemeBackground: string | undefined;
+let schemeDark = false;
+/**
+ * As the `dark:` variant: a dark theme is what `prefers-color-scheme` in SVGs reads. Worked out
+ * again only when the theme's background changes, not on every compile.
+ */
+function darkScheme(background: string): boolean {
+  if (background !== schemeBackground) {
+    schemeBackground = background;
+    schemeDark = (luminance(background) ?? 1) < 0.5;
+  }
+  return schemeDark;
+}
+
 function windowBorder(background: string, selected: ThemeDefinition): string {
   const own = luminance(background), themed = luminance(selected.colors.background);
   if (own === null || themed === null || (own < 0.5) === (themed < 0.5)) return selected.colors.border;
@@ -819,6 +833,7 @@ export function compileTree(
         decorations: !p.frameless, resizable: p.resizable ?? true, position: p.position ?? "center", debug,
           visible: visible && p.visible !== false };
         if (p.chrome === "none" || p.chrome === "roundSmall") windowOptions.chrome = p.chrome;
+        if (darkScheme(selectedTheme.colors.background)) windowOptions.colorScheme = "dark";
         if (p.opacity !== undefined) {
           if (typeof p.opacity !== "number" || !Number.isFinite(p.opacity)) throw new RangeError("Window opacity must be a number from 0 to 1");
           if (p.opacity < 1) windowOptions.opacity = Math.max(0, p.opacity);

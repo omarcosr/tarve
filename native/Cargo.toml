@@ -64,6 +64,12 @@ base64 = "0.22"
 # A frame's few glass captures and calls without a heap allocation (already in the tree via vello/wgpu).
 smallvec = "1.16"
 resvg = { version = "=0.48.1", default-features = false }
+# SVG `<text>` (src/svg/text.rs): its style sheets and attribute values, read with the CSS and
+# SVG parsers usvg already builds in, before the text engine lays it out.
+simplecss = "0.2.2"
+svgtypes = "0.16.1"
+# Byte scans of SVG sources (already in the tree through serde_json).
+memchr = "2.7"
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 bytemuck = "=1.25.0"

@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use unicode_segmentation::UnicodeSegmentation;
 use vello::{
     kurbo::{Affine, BezPath, Rect, RoundedRect, Stroke},
@@ -1943,6 +1943,12 @@ pub(crate) mod web_fonts {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Font contexts made on this thread: each builds a collection (the system's font index).
+    pub(crate) static CONTEXTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Fonts the app ships (`createApp(view, { fonts })`), registered before the
 /// tree exists so every `TextEngine` resolves them by family name.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1962,6 +1968,8 @@ pub(crate) mod app_fonts {
     }
 
     pub(crate) fn context() -> parley::FontContext {
+        #[cfg(test)]
+        super::CONTEXTS_MADE.with(|made| made.set(made.get() + 1));
         let mut fonts = parley::FontContext::new();
         #[cfg(target_os = "android")]
         android_monospace(&mut fonts.collection);
@@ -2071,6 +2079,98 @@ pub(crate) fn prefer_han_fallback(fonts: &mut FontContext, locale: Option<Langua
     fonts.collection.set_fallbacks(plain, families.into_iter());
 }
 
+/// The fonts of the newest text engine, for text shaped away from it on any thread (SVG
+/// `<text>`): a copy of a collection shares the system's font index and the font bytes, so
+/// none is built again.
+static ENGINE_FONTS: Mutex<Option<FontContext>> = Mutex::new(None);
+
+fn engine_fonts() -> FontContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut fonts = app_fonts::context();
+    #[cfg(target_arch = "wasm32")]
+    let mut fonts = web_fonts::context();
+    prefer_han_fallback(&mut fonts, ui_locale());
+    fonts
+}
+
+/// Runs `f` with the text engine's fonts; before any engine was made (no window: tests,
+/// tools), with fonts made as an engine makes them.
+pub(crate) fn with_engine_fonts<T>(f: impl FnOnce(&mut FontContext) -> T) -> T {
+    let mut fonts = ENGINE_FONTS.lock().unwrap_or_else(PoisonError::into_inner);
+    f(fonts.get_or_insert_with(engine_fonts))
+}
+
+/// The outlines of a run's glyphs as `draw_layout` draws them: at the run's size and variation,
+/// a faux bold glyph twice (or, `stroked`, widened as `strokeText` traces it).
+pub(crate) struct GlyphOutlines<'a> {
+    scaler: swash::scale::Scaler<'a>,
+    bold: Option<f64>,
+    stroked: bool,
+}
+
+impl<'a> GlyphOutlines<'a> {
+    pub(crate) fn new(
+        run: &parley::Run<'a, TextBrush>,
+        outlines: &'a mut swash::scale::ScaleContext,
+        stroked: bool,
+    ) -> Option<Self> {
+        let font = run.font();
+        let bold = (run.synthesis().embolden() && !is_color_font(font))
+            .then(|| synthetic_bold_offset(run.font_size()));
+        let font_ref = swash::FontRef::from_index(font.data.data(), font.index as usize)?;
+        let coords: Vec<i16> = run
+            .normalized_coords()
+            .iter()
+            .map(|coord| coord.to_bits())
+            .collect();
+        let scaler = outlines
+            .builder(font_ref)
+            .size(run.font_size())
+            .normalized_coords(&coords)
+            .build();
+        Some(Self {
+            scaler,
+            bold,
+            stroked,
+        })
+    }
+
+    /// Glyph `id`'s outline into `path`: its point `(x, y)` from the glyph's origin (y down) at
+    /// `place * (x, y)`.
+    pub(crate) fn append(&mut self, id: u32, place: Affine, path: &mut BezPath) {
+        use swash::zeno::{Command, PathData};
+        let Ok(id) = u16::try_from(id) else {
+            return;
+        };
+        let Some(mut outline) = self.scaler.scale_outline(id) else {
+            return;
+        };
+        // Two traced passes would show each inside the other. swash widens an outline by twice
+        // the strength, its left edge in place.
+        let second = match self.bold {
+            Some(offset) if self.stroked => {
+                outline.embolden(offset as f32 / 2.0, 0.0);
+                None
+            }
+            bold => bold,
+        };
+        for shift in [Some(0.0), second].into_iter().flatten() {
+            let p = |v: swash::zeno::Vector| {
+                place * vello::kurbo::Point::new(shift + f64::from(v.x), -f64::from(v.y))
+            };
+            for command in outline.path().commands() {
+                match command {
+                    Command::MoveTo(a) => path.move_to(p(a)),
+                    Command::LineTo(a) => path.line_to(p(a)),
+                    Command::QuadTo(a, b) => path.quad_to(p(a), p(b)),
+                    Command::CurveTo(a, b, c) => path.curve_to(p(a), p(b), p(c)),
+                    Command::Close => path.close_path(),
+                }
+            }
+        }
+    }
+}
+
 impl TextEngine {
     /// The font and layout contexts, for text shaped apart from nodes (a `<canvas>`).
     pub(crate) fn shaping(&mut self) -> (&mut FontContext, &mut LayoutContext<TextBrush>) {
@@ -2093,11 +2193,8 @@ impl TextEngine {
     }
 
     pub fn new() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut fonts = app_fonts::context();
-        #[cfg(target_arch = "wasm32")]
-        let mut fonts = web_fonts::context();
-        prefer_han_fallback(&mut fonts, ui_locale());
+        let fonts = engine_fonts();
+        *ENGINE_FONTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(fonts.clone());
         Self {
             measure_cache: HashMap::default(),
             fonts,

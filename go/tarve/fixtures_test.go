@@ -143,6 +143,14 @@ var fixtures = map[string]func() Child{
 			TextArea(Props{"id": "note", "enterKeyHint": "send", "autoCapitalize": "sentences", "autoCorrect": true, "spellCheck": "true",
 				"onSelectionChange": func(TextSelection) {}}))
 	},
+	"svgtext": func() Child {
+		return Window(Props{"title": "svgtext", "width": 800, "height": 600, "theme": DarkTheme},
+			Svg(Props{"id": "label", "size": 40, "viewBox": "0 0 40 20", "fill": "currentColor", "stroke": "none"},
+				Path("M0 18 L40 18", "id", "p"),
+				SvgElement{Tag: "text", Attrs: []any{"x", 20, "y", 15, "textAnchor", "middle", "fontFamily", "Arial", "letterSpacing", 1},
+					Children: []SvgElement{SvgChars("A&B<"), {Tag: "tspan", Attrs: []any{"fontWeight", 700}, Children: []SvgElement{SvgChars("!")}}}},
+				SvgElement{Tag: "text", Attrs: []any{"fontSize", 6}, Children: []SvgElement{{Tag: "textPath", Attrs: []any{"href", "#p", "startOffset", "50%"}, Children: []SvgElement{SvgChars("x")}}}}))
+	},
 }
 
 func diffJSON(path string, a, b any, out *[]string) {
@@ -194,7 +202,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

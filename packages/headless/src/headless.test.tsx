@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, store, type RgbaImage, type TextSelectionRange } from "@tarve/core";
+import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, type RgbaImage, type TextSelectionRange } from "@tarve/core";
 import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
@@ -946,6 +946,52 @@ describe("@tarve/headless", () => {
       await app.settle();
       await app.advanceMotion(100);
       expect(shown()).toEqual([0, 255, 0]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("SVG text draws in the bundled fonts, and SVG follows the window's scheme and the node's colour", async () => {
+    const schemed = new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" width="60" height="20"><style>
+      rect { fill: #ff0000 } @media (prefers-color-scheme: dark) { rect { fill: #0000ff } }
+    </style><rect width="20" height="20"/><circle cx="50" cy="10" r="8" fill="currentColor"/></svg>`);
+    let selected = lightTheme;
+    let colour = "#00c800";
+    const app = await createHeadlessApp(() => (
+      <Window width={200} height={110} theme={selected} style={{ background: "#ffffff" }}>
+        <Column padding={10} gap={10}>
+          <Svg width={120} height={60} viewBox="0 0 120 60" fill="#000000" stroke="none">
+            <text x={0} y={22} fontFamily="monospace" fontSize={20}>iiii</text>
+            <text x={0} y={52} fontSize={20}>iiii</text>
+          </Svg>
+          <View style={{ foreground: colour }}>
+            <Image src={{ bytes: schemed, mediaType: "image/svg+xml" }} width={60} height={20} />
+          </View>
+        </Column>
+      </Window>
+    ));
+    const rightmostInk = (y0: number, y1: number) => {
+      const image = app.pixels();
+      let right = -1;
+      for (let y = y0; y < y1; y++) for (let x = 0; x < image.width; x++) if (pixel(image, x, y)[0] < 128) right = Math.max(right, x);
+      return right;
+    };
+    try {
+      await app.settle();
+      const mono = rightmostInk(10, 40);
+      const sans = rightmostInk(40, 70);
+      // JetBrains Mono's "i" is 0.6em wide, Inter's about a quarter of that.
+      expect(mono).toBeGreaterThan(50);
+      expect(sans).toBeGreaterThan(10);
+      expect(sans).toBeLessThan(40);
+      expect(pixel(app.pixels(), 20, 90)).toEqual([255, 0, 0]);
+      expect(pixel(app.pixels(), 60, 90)).toEqual([0, 200, 0]);
+      selected = darkTheme;
+      colour = "#ff00ff";
+      app.update();
+      await app.settle();
+      expect(pixel(app.pixels(), 20, 90)).toEqual([0, 0, 255]);
+      expect(pixel(app.pixels(), 60, 90)).toEqual([255, 0, 255]);
     } finally {
       app.close();
     }

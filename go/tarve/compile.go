@@ -723,6 +723,10 @@ func (c *compiler) windowOptions(p Props, style S) {
 	if ch := str(p, "chrome"); ch == "none" || ch == "roundSmall" {
 		c.window["chrome"] = ch
 	}
+	// As the `dark` variant: a dark theme is what `prefers-color-scheme` in SVGs reads.
+	if l := luminance(c.theme.Colors["background"]); l >= 0 && l < 0.5 {
+		c.window["colorScheme"] = "dark"
+	}
 	backdrop, ok := asMap(p["backdrop"])
 	if !ok {
 		backdrop = map[string]any{"material": p["backdrop"]}

@@ -556,6 +556,8 @@ export interface WindowOptions {
   chrome?: WindowChrome;
   /** Whole-window opacity, 0–1 (default 1). */
   opacity?: number;
+  /** The theme's scheme, which `prefers-color-scheme` in SVGs reads; omitted for `light`. */
+  colorScheme?: "light" | "dark";
   /** No taskbar button or task switcher entry (Windows; Linux on X11). */
   skipTaskbar?: boolean;
   /** Whether showing or clicking the window activates it; omitted for `normal`. */
@@ -696,6 +698,8 @@ export type NativeCommand =
   | { type: "windowBounds"; x?: number; y?: number; width?: number; height?: number; physical?: boolean }
   /** The whole window's opacity, 0–1 (Windows: a layered window; Linux X11: _NET_WM_WINDOW_OPACITY). */
   | { type: "windowOpacity"; opacity: number }
+  /** The theme turned light or dark: SVGs using `prefers-color-scheme` follow. */
+  | { type: "windowColorScheme"; colorScheme: "light" | "dark" }
   /** Another see-through backdrop for the open window; an opaque window cannot become see-through, nor the reverse. */
   | { type: "windowBackdrop"; backdrop: WindowBackdrop; tint?: string; keepInactive?: boolean }
   /**

@@ -704,6 +704,15 @@ func (a *App) renderQueued() {
 	if a.committed.Window["title"] != next.Window["title"] {
 		a.sendInternal(S{"type": "windowTitle", "title": next.Window["title"]})
 	}
+	scheme := func(w S) any {
+		if s, ok := w["colorScheme"]; ok {
+			return s
+		}
+		return "light"
+	}
+	if scheme(a.committed.Window) != scheme(next.Window) {
+		a.sendInternal(S{"type": "windowColorScheme", "colorScheme": scheme(next.Window)})
+	}
 	backdrop := func(w S) any {
 		if b, ok := w["backdrop"]; ok {
 			return b

@@ -467,6 +467,39 @@ export interface IntrinsicSvgRectProps extends IntrinsicSvgElementProps {
   ry?: number | string;
 }
 export interface IntrinsicSvgGroupProps extends IntrinsicSvgElementProps { children?: Child }
+/** SVG `<text>` (and `<tspan>`, `<textPath>` inside it), drawn in the app's fonts. */
+export interface IntrinsicSvgTextProps extends IntrinsicSvgElementProps {
+  x?: number | string;
+  y?: number | string;
+  dx?: number | string;
+  dy?: number | string;
+  rotate?: number | string;
+  textLength?: number | string;
+  lengthAdjust?: "spacing" | "spacingAndGlyphs";
+  fontFamily?: string;
+  fontSize?: number | string;
+  fontWeight?: number | string;
+  fontStyle?: "normal" | "italic" | "oblique";
+  fontStretch?: string;
+  fontVariant?: string;
+  textAnchor?: "start" | "middle" | "end";
+  dominantBaseline?: string;
+  alignmentBaseline?: string;
+  baselineShift?: number | string;
+  letterSpacing?: number | string;
+  wordSpacing?: number | string;
+  textDecoration?: string;
+  writingMode?: string;
+  paintOrder?: string;
+  children?: Child;
+}
+export interface IntrinsicSvgTextPathProps extends IntrinsicSvgTextProps {
+  href?: string;
+  startOffset?: number | string;
+  method?: "align" | "stretch";
+  spacing?: "auto" | "exact";
+  side?: "left" | "right";
+}
 export interface IntrinsicOptionProps {
   key?: string | number;
   value: string;
@@ -630,6 +663,9 @@ export namespace JSX {
     polygon: IntrinsicSvgPolygonProps;
     rect: IntrinsicSvgRectProps;
     g: IntrinsicSvgGroupProps;
+    text: IntrinsicSvgTextProps;
+    tspan: IntrinsicSvgTextProps;
+    textPath: IntrinsicSvgTextPathProps;
     select: IntrinsicSelectProps;
     option: IntrinsicOptionProps;
     progress: IntrinsicProgressProps;

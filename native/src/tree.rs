@@ -2130,6 +2130,12 @@ pub struct Tree {
     image_last_used: HashMap<String, u64>,
     image_generation: u64,
     svgs: HashMap<String, crate::svg::SvgScene>,
+    /// SVG images (by cache key) whose look follows the node's colour or the window's scheme.
+    svg_images: HashMap<String, crate::svg::SvgScene>,
+    /// The window's colour scheme is dark (`prefers-color-scheme` in SVGs).
+    dark_scheme: bool,
+    /// Counts frames that draw SVGs: a variant of one drawn in this frame is kept.
+    svg_frame: u64,
     canvases: canvas_nodes::Canvases,
     virtual_measurements: HashMap<String, HashMap<String, f64>>,
     pending_layout_events: Vec<Event>,
@@ -3057,6 +3063,9 @@ impl Tree {
             image_last_used: HashMap::default(),
             image_generation: 0,
             svgs: HashMap::default(),
+            svg_images: HashMap::default(),
+            dark_scheme: false,
+            svg_frame: 0,
             canvases: Default::default(),
             virtual_measurements: HashMap::default(),
             pending_layout_events: Vec::new(),
@@ -5099,6 +5108,41 @@ impl Tree {
                 .is_some_and(|entry| entry.node.kind == NodeKind::Canvas)
         });
     }
+
+    /// The window's colour scheme, which `prefers-color-scheme` in SVGs reads: the SVGs that
+    /// ask for it paint again (each scheme's look is kept), no others.
+    pub(crate) fn set_color_scheme(&mut self, dark: bool) {
+        if self.dark_scheme == dark {
+            return;
+        }
+        self.dark_scheme = dark;
+        let mut changed: Vec<String> = self
+            .svgs
+            .iter()
+            .filter(|(_, scene)| scene.follows_scheme())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if self.svg_images.values().any(|scene| scene.follows_scheme()) {
+            changed.extend(
+                self.image_ids
+                    .iter()
+                    .filter(|id| {
+                        self.entries.get(*id).is_some_and(|entry| {
+                            image_cache_key(&entry.node)
+                                .and_then(|key| self.svg_images.get(key))
+                                .is_some_and(|scene| scene.follows_scheme())
+                        })
+                    })
+                    .cloned(),
+            );
+        }
+        for id in &changed {
+            self.mark_paint_changed(id.as_str());
+        }
+        if !changed.is_empty() {
+            self.dirty.paint = true;
+        }
+    }
     fn virtual_rows(&self, list_id: &str) -> Option<Vec<(String, String)>> {
         let list = self.entries.get(list_id)?;
         let metadata = list.node.extra().virtual_list.as_ref()?;
@@ -6452,6 +6496,9 @@ impl Tree {
         if self.highlight_dirty {
             self.resolve_highlights();
             self.highlight_dirty = false;
+        }
+        if !self.svgs.is_empty() || !self.svg_images.is_empty() {
+            self.svg_frame += 1;
         }
         self.painted_nodes = 0;
         self.video_painted.clear();
@@ -8362,7 +8409,9 @@ impl Tree {
                         visual_string(&node, "foreground", "#18181b", state),
                     ),
                 ),
+                self.dark_scheme,
                 scale,
+                self.svg_frame,
             );
         }
         if node.kind == NodeKind::Canvas {
@@ -8420,6 +8469,30 @@ impl Tree {
             if clipped {
                 target.push_clip(Fill::NonZero, transform, &shape);
             }
+            // An SVG following the node's colour or the window's scheme: its pixels in them.
+            let variant =
+                cached
+                    .filter(|_| !self.svg_images.is_empty())
+                    .and_then(|(key, image, ..)| {
+                        let scene = self.svg_images.get(key)?;
+                        let foreground = self.current_foreground(
+                            id,
+                            visual_string(&node, "foreground", "currentColor", state),
+                        );
+                        crate::svg::image_variant(
+                            scene,
+                            (image.width, image.height),
+                            color(&foreground),
+                            self.dark_scheme,
+                            self.svg_frame,
+                        )
+                    });
+            let cached = match &variant {
+                Some((key, image)) => {
+                    cached.map(|(_, _, width, height)| (key.as_str(), image, width, height))
+                }
+                None => cached,
+            };
             if let Some((key, image, width, height)) = cached {
                 let sx = rect.width() / width;
                 let sy = rect.height() / height;

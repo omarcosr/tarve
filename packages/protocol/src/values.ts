@@ -5,12 +5,13 @@ export type Length = number | `${number}%` | "auto" | ViewportLength;
 export type ViewportLength = `${number}${"vh" | "vw" | "vmin" | "vmax" | "dvh" | "svh" | "lvh" | "dvw" | "svw" | "lvw"}`;
 
 export type NodeKind = "window" | "titlebar" | "view" | "row" | "column" | "text" | "markdown" | "code" | "diff" | "button" | "image" | "svg" | "scroll" | "input" | "textarea" | "pressable" | "slider" | "splitter" | "video" | "surface" | "canvas" | SceneNodeKind;
-export type SvgElementName = "path" | "circle" | "ellipse" | "g" | "line" | "polygon" | "polyline" | "rect";
+export type SvgElementName = "path" | "circle" | "ellipse" | "g" | "line" | "polygon" | "polyline" | "rect" | "text" | "tspan" | "textPath";
 export type SvgAttributeValue = string | number;
 export type SvgAttributes = Record<string, SvgAttributeValue>;
+/** An element; the children of `text`, `tspan` and `textPath` include their characters as strings. */
 export type SvgNode =
   | readonly [SvgElementName, SvgAttributes]
-  | readonly [SvgElementName, SvgAttributes, readonly SvgNode[]];
+  | readonly [SvgElementName, SvgAttributes, readonly (SvgNode | string)[]];
 export type Insets = number | { top?: number; right?: number; bottom?: number; left?: number };
 /** A margin side: px, a percentage of the container, or `"auto"` (CSS auto margins centre a box or push it aside). */
 export type MarginSide = number | `${number}%` | "auto" | ViewportLength;

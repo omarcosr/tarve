@@ -394,7 +394,10 @@ import logo from "./logo.png" with { type: "file" };   // typed by "@tarve/core/
 lazily off the UI thread and show `placeholderBackground` until decoded. Animated GIF, APNG and WebP
 play (frame delays, loop count) while on screen and their window can be seen (not hidden, minimized
 or, on Windows, macOS and X11, covered), resuming where they stopped; `paused` holds the frame shown,
-and reduced motion shows the first animation frame. Fonts: `createApp(App,
+and reduced motion shows the first animation frame. SVG (an `Image` or `<Svg>` with
+`<text>`/`<tspan>`/`<textPath>`) draws text in the app's fonts (`<Svg>`'s icon stroke applies to it too:
+pass `stroke="none"` for plain text), applies `@media (prefers-color-scheme: dark)`
+when the window's theme is dark, and takes `currentColor` from the node's `color`. Fonts: `createApp(App,
 { fontFaces: [fontPath] })`, then use the family in `fontFamily`. `<video>`/`<audio>` play media.
 
 ## Verify your work

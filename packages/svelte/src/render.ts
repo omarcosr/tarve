@@ -560,7 +560,10 @@ export function build(element: TElement): VNode {
       const px = typeof out[side] === "string" ? /^(\d*\.?\d+)(px)?$/.exec(out[side].trim()) : null;
       if (px) out[side] = Number(px[1]);
     }
-    const shapes = element.childNodes.filter(node => node.nodeType === ELEMENT_NODE).map(node => {
+    // `<text>`, `<tspan>` and `<textPath>` hold their characters too.
+    const text = tag === "text" || tag === "tspan" || tag === "textPath";
+    const shapes = element.childNodes.filter(node => node.nodeType === ELEMENT_NODE || (text && node.nodeType === TEXT_NODE)).map(node => {
+      if (node.nodeType === TEXT_NODE) return (node as TCharacterData).data;
       const shape = build(node as TElement);
       // A shape's own attributes draw it; box styles from CSS rules (`* { … }`) and classes do not apply.
       const { style: _style, class: _class, ...attributes } = shape.props as Record<string, unknown>;

@@ -1527,6 +1527,24 @@ pub struct WindowOptions {
     /// Whole-window opacity, 0–1.
     #[serde(default)]
     pub opacity: Option<f64>,
+    /// The app theme's scheme, which `prefers-color-scheme` in SVGs reads.
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
+}
+
+/// Light or dark, as CSS `prefers-color-scheme`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ColorScheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    pub fn dark(self) -> bool {
+        self == Self::Dark
+    }
 }
 
 /// What a frameless window keeps of the system frame (Windows 11 corners and border).
@@ -1964,6 +1982,11 @@ pub enum Command {
     },
     WindowOpacity {
         opacity: f64,
+    },
+    /// The app theme turned light or dark (`WindowOptions::color_scheme`).
+    #[serde(rename_all = "camelCase")]
+    WindowColorScheme {
+        color_scheme: ColorScheme,
     },
     /// Another see-through backdrop for the open window (`transparent`, `blur`, `mica`,
     /// `acrylic`); an opaque window cannot become see-through, nor the reverse.

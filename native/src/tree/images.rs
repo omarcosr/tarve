@@ -50,6 +50,9 @@ impl Tree {
     /// Puts what an image node's source gave into the cache (see `prepare_image`).
     pub(super) fn store_prepared(&mut self, id: &str, key: String, prepared: Prepared) {
         self.released_images.remove(&key);
+        if !self.svg_images.is_empty() {
+            self.svg_images.remove(&key);
+        }
         match prepared {
             Prepared::Decoded(image) => {
                 self.image_sources.remove(&key);
@@ -57,6 +60,12 @@ impl Tree {
                 if let Err(message) = self.images.insert(key.clone(), image, natural, false) {
                     self.images.remove(&key);
                     self.warnings.push(format!("Image '{id}': {message}"));
+                }
+            }
+            Prepared::Svg(image, scene) => {
+                self.store_prepared(id, key.clone(), Prepared::Decoded(image));
+                if self.images.contains_key(&key) {
+                    self.svg_images.insert(key, scene);
                 }
             }
             Prepared::Pending(natural, bytes) => {
@@ -383,6 +392,7 @@ impl Tree {
                     natural,
                     encoded,
                     animated,
+                    ..
                 }) => {
                     let held = self.images.natural(&key);
                     // Another size than the job was made for: of a source replaced since (dropped).
@@ -556,6 +566,7 @@ impl Tree {
             natural,
             encoded,
             animated,
+            svg,
         } = match result {
             Ok(decoded) => decoded,
             // A sharper copy of an image shown: it stays as it is, tried again once drawn at
@@ -603,6 +614,15 @@ impl Tree {
             None => self.images.drop_kept(&url),
         }
         self.mark_animated(&url, animated);
+        match svg {
+            Some(scene) => {
+                self.svg_images.insert(url.clone(), scene);
+            }
+            None if !self.svg_images.is_empty() => {
+                self.svg_images.remove(&url);
+            }
+            None => {}
+        }
         self.released_images.remove(&url);
         self.image_last_used
             .insert(url.clone(), self.image_generation);

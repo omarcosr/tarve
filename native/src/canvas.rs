@@ -55,11 +55,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parley::{FontContext, FontStyle, FontWeight, Layout, LayoutContext, StyleProperty};
-use swash::{
-    FontRef,
-    scale::ScaleContext,
-    zeno::{Command as OutlineCommand, PathData},
-};
+use swash::{FontRef, scale::ScaleContext};
 use vello::kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Shape, Stroke};
 use vello::peniko::{
     Blob, Color, ColorStop, Fill, Gradient, ImageAlphaType, ImageData, ImageFormat,
@@ -2057,59 +2053,17 @@ fn glyph_outlines(
                 continue;
             };
             let run = glyph_run.run();
-            let font = run.font();
-            let synthesis = run.synthesis();
             let slant = crate::text::synthetic_glyph_transform(
                 Affine::IDENTITY,
-                synthesis,
+                run.synthesis(),
                 glyph_run.baseline(),
             );
-            let bold = (synthesis.embolden() && !crate::text::is_color_font(font))
-                .then(|| crate::text::synthetic_bold_offset(run.font_size()));
-            let Some(font_ref) = FontRef::from_index(font.data.data(), font.index as usize) else {
+            let Some(mut glyphs) = crate::text::GlyphOutlines::new(run, outlines, stroked) else {
                 continue;
             };
-            let coords: Vec<i16> = run
-                .normalized_coords()
-                .iter()
-                .map(|coord| coord.to_bits())
-                .collect();
-            let mut scaler = outlines
-                .builder(font_ref)
-                .size(run.font_size())
-                .normalized_coords(&coords)
-                .build();
             for glyph in glyph_run.positioned_glyphs() {
-                let Ok(id) = u16::try_from(glyph.id) else {
-                    continue;
-                };
-                let Some(mut outline) = scaler.scale_outline(id) else {
-                    continue;
-                };
-                // Two traced passes would show each inside the other. swash widens an outline
-                // by twice the strength, its left edge in place.
-                let second = match bold {
-                    Some(offset) if stroked => {
-                        outline.embolden(offset as f32 / 2.0, 0.0);
-                        None
-                    }
-                    bold => bold,
-                };
-                for shift in [Some(0.0), second].into_iter().flatten() {
-                    let (x, y) = (f64::from(glyph.x) + shift, f64::from(glyph.y));
-                    let p = |v: swash::zeno::Vector| {
-                        slant * Point::new(x + f64::from(v.x), y - f64::from(v.y))
-                    };
-                    for command in outline.path().commands() {
-                        match command {
-                            OutlineCommand::MoveTo(a) => path.move_to(p(a)),
-                            OutlineCommand::LineTo(a) => path.line_to(p(a)),
-                            OutlineCommand::QuadTo(a, b) => path.quad_to(p(a), p(b)),
-                            OutlineCommand::CurveTo(a, b, c) => path.curve_to(p(a), p(b), p(c)),
-                            OutlineCommand::Close => path.close_path(),
-                        }
-                    }
-                }
+                let origin = Affine::translate((f64::from(glyph.x), f64::from(glyph.y)));
+                glyphs.append(glyph.id, slant * origin, &mut path);
             }
         }
     }

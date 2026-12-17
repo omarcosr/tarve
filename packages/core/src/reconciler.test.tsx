@@ -385,6 +385,28 @@ describe("native TSX protocol", () => {
     expect(svg.svg).toContain('<path d="M4 20h52" stroke-width="3" stroke-linecap="round"/>');
     expect(() => compileTree(<Window><path d="M0 0" /></Window>)).toThrow("must be a child of <svg>");
   });
+  test("intrinsic svg text keeps its characters, spans and SVG attribute spellings", () => {
+    const Label = ({ value }: { value: string }) => <tspan fontWeight={700}>{value}</tspan>;
+    const tree = compileTree(
+      <Window>
+        <svg id="label-svg" width={120} height={40} viewBox="0 0 120 40" fill="black" stroke="none">
+          <path id="curve" d="M10 30 Q60 0 110 30" />
+          <text x={60} y={24} textAnchor="middle" fontFamily="Arial" letterSpacing={2} textLength={90} lengthAdjust="spacing">
+            R&amp;D {"<"}{3}{" "}<Label value="now" />
+          </text>
+          <text fontSize={10}><textPath href="#curve" startOffset="50%">along</textPath></text>
+        </svg>
+      </Window>,
+    );
+    const svg = tree.nodes.get("label-svg")!.svg!;
+    expect(svg).toContain('<text x="60" y="24" text-anchor="middle" font-family="Arial" letter-spacing="2" textLength="90" lengthAdjust="spacing">R&amp;D &lt;3 <tspan font-weight="700">now</tspan></text>');
+    expect(svg).toContain('<text font-size="10"><textPath href="#curve" startOffset="50%">along</textPath></text>');
+    expect(() => compileTree(<Window><svg>loose</svg></Window>)).toThrow("outside <text>");
+    expect(() => compileTree(<Window><svg><tspan>a</tspan></svg></Window>)).toThrow("<tspan> must be inside <text>");
+    expect(() => compileTree(<Window><svg><text><path d="M0 0" /></text></svg></Window>)).toThrow("<path> cannot be inside <text>");
+    expect(() => compileTree(<Window><svg><text><text>a</text></text></svg></Window>)).toThrow("<text> cannot be inside <text>");
+    expect(() => compileTree(<Window><tspan>a</tspan></Window>)).toThrow("must be a child of <svg>");
+  });
   test("intrinsic button preserves composed Button semantics", () => {
     const tree = compileTree(
       <Window>

@@ -1657,6 +1657,7 @@ impl App {
             ..document.root.clone()
         });
         tree.set_clipboard_probe(clipboard::has_text);
+        tree.set_color_scheme(document.window.color_scheme.dark());
         let remote_images = remote_image::image_workers(&tree, &command_proxy);
         let rich_wake = std::sync::Mutex::new(command_proxy.clone());
         tree.set_rich_notify(Arc::new(move || {
@@ -4474,6 +4475,11 @@ impl ApplicationHandler<Command> for App {
                     self.events
                         .push(error(format!("window opacity: {message}")));
                 }
+            }
+            Command::WindowColorScheme { color_scheme } => {
+                self.document.window.color_scheme = color_scheme;
+                self.tree.set_color_scheme(color_scheme.dark());
+                self.redraw();
             }
             Command::WindowBackdrop {
                 backdrop,

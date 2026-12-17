@@ -63,44 +63,51 @@ pub(super) fn load_image_path(path: &str) -> Result<ImageData, String> {
 }
 
 fn load_svg_image(path: &str) -> Result<ImageData, String> {
+    load_svg_file(path).map(|(image, _)| image)
+}
+
+/// An SVG file, whose relative `<image href>`s resolve from its own directory.
+pub(super) fn load_svg_file(path: &str) -> Result<SvgPixels, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let resources_dir = fs::canonicalize(path)
+    let resources = fs::canonicalize(path)
         .ok()
-        .and_then(|resolved| resolved.parent().map(Path::to_path_buf));
-    load_svg_data(&bytes, resources_dir)
+        .and_then(|resolved| resolved.parent().map(Path::to_path_buf))
+        .map_or(crate::svg::Resources::Default, crate::svg::Resources::Dir);
+    render_svg(&bytes, resources)
 }
 
 pub(super) fn load_svg_data(
     bytes: &[u8],
     resources_dir: Option<PathBuf>,
 ) -> Result<ImageData, String> {
-    let options = resvg::usvg::Options {
-        resources_dir,
-        ..resvg::usvg::Options::default()
-    };
-    render_svg_tree(bytes, &options)
+    let resources =
+        resources_dir.map_or(crate::svg::Resources::Default, crate::svg::Resources::Dir);
+    render_svg(bytes, resources).map(|(image, _)| image)
 }
+
+/// An SVG's pixels at its own size, and its scene when its look follows the node's colour
+/// (`currentColor`) or the window's scheme (`prefers-color-scheme`).
+pub(super) type SvgPixels = (ImageData, Option<crate::svg::SvgScene>);
 
 /// An SVG from the network: its `<image href>`s may embed data URLs but never
 /// read local files, which usvg's default resolver would.
-pub(super) fn load_untrusted_svg_data(bytes: &[u8]) -> Result<ImageData, String> {
-    let options = resvg::usvg::Options {
-        image_href_resolver: resvg::usvg::ImageHrefResolver {
-            resolve_data: resvg::usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..resvg::usvg::Options::default()
-    };
-    render_svg_tree(bytes, &options)
+pub(super) fn load_untrusted_svg_data(bytes: &[u8]) -> Result<SvgPixels, String> {
+    render_svg(bytes, crate::svg::Resources::Untrusted)
 }
 
-fn render_svg_tree(bytes: &[u8], options: &resvg::usvg::Options) -> Result<ImageData, String> {
+pub(super) fn render_svg(
+    bytes: &[u8],
+    resources: crate::svg::Resources,
+) -> Result<SvgPixels, String> {
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_ENCODED_BYTES {
         return Err(format!(
             "encoded SVG size must be 1..={MAX_IMAGE_ENCODED_BYTES} bytes"
         ));
     }
-    let tree = resvg::usvg::Tree::from_data(bytes, options).map_err(|error| error.to_string())?;
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| resvg::usvg::Error::NotAnUtf8Str.to_string())?;
+    let scene = crate::svg::compile_with(source, resources)?;
+    let tree = scene.tree();
     let intrinsic = tree.size().to_int_size();
     let largest = intrinsic.width().max(intrinsic.height()).max(1);
     let scale = if largest > MAX_SVG_RASTER_DIMENSION {
@@ -113,9 +120,10 @@ fn render_svg_tree(bytes: &[u8], options: &resvg::usvg::Options) -> Result<Image
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| format!("SVG raster target is too large: {width}x{height}"))?;
     resvg::render(
-        &tree,
+        tree,
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    rgba_image_data(width, height, pixmap.take(), true)
+    let image = rgba_image_data(width, height, pixmap.take(), true)?;
+    Ok((image, scene.varies().then_some(scene)))
 }

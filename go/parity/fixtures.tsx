@@ -1,6 +1,6 @@
 // Views exercising what the examples do not: variants, inline runs, HTML elements, glass, audio
 // controls. go/tarve/fixtures_test.go builds the same views in Go.
-import { Accordion, Badge, Button, Card, Checkbox, Code, Column, darkTheme, Diff, Glass, Input, Link, Markdown, Pressable, Progress, RadioGroup, Row, Separator, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
+import { Accordion, Badge, Button, Card, Checkbox, Code, Column, darkTheme, Diff, Glass, Input, Link, Markdown, Pressable, Progress, RadioGroup, Row, Separator, Svg, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
 
 const dark = Theme.create(darkTheme, { colors: { primary: "#ff0033" } });
 
@@ -129,6 +129,15 @@ export const fixtures: Record<string, () => unknown> = {
       <Input id="code" type="tel" inputMode="numeric" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} onSelectionChange={() => {}} />
       <Input id="plain" placeholder="plain" />
       <TextArea id="note" enterKeyHint="send" autoCapitalize="sentences" autoCorrect spellCheck="true" onSelectionChange={() => {}} />
+    </Window>
+  ),
+  svgtext: () => (
+    <Window title="svgtext" width={800} height={600} theme={darkTheme}>
+      <Svg id="label" size={40} viewBox="0 0 40 20" fill="currentColor" stroke="none">
+        <path d="M0 18 L40 18" id="p" />
+        <text x={20} y={15} textAnchor="middle" fontFamily="Arial" letterSpacing={1}>{"A&B<"}<tspan fontWeight={700}>!</tspan></text>
+        <text fontSize={6}><textPath href="#p" startOffset="50%">x</textPath></text>
+      </Svg>
     </Window>
   ),
 };

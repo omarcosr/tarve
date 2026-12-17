@@ -12,6 +12,7 @@ import { VirtualList } from "./virtual-list";
 import type { ComponentAdapter } from "./component-adapter";
 import type { VNode } from "./jsx-runtime";
 import { AnimatePresence } from "./motion";
+import { darkTheme, lightTheme } from "./theme";
 
 class FakeBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -75,6 +76,28 @@ describe("controlled native reconciliation", () => {
     await Promise.resolve();
     expect(bridge.commands.at(-1)).toEqual({ type: "windowBackdrop", backdrop: "acrylic", tint: "#20202080", keepInactive: true });
     app.close();
+  });
+
+  test("the window's colour scheme is its theme's, and follows a theme change", async () => {
+    const bridge = new FakeBridge();
+    let selected = lightTheme;
+    const app = createApp(() => <Window theme={selected}><Text>x</Text></Window>, { bridge });
+    await app.ready;
+    expect(bridge.document?.window.colorScheme).toBeUndefined();
+    bridge.commands.length = 0;
+    selected = darkTheme;
+    app.update();
+    await Promise.resolve();
+    expect(bridge.commands).toContainEqual({ type: "windowColorScheme", colorScheme: "dark" });
+    bridge.commands.length = 0;
+    selected = lightTheme;
+    app.update();
+    await Promise.resolve();
+    expect(bridge.commands).toContainEqual({ type: "windowColorScheme", colorScheme: "light" });
+    const opened = new FakeBridge();
+    const dark = createApp(() => <Window theme={darkTheme}><Text>x</Text></Window>, { bridge: opened });
+    await dark.ready;
+    expect(opened.document?.window.colorScheme).toBe("dark");
   });
 
   test("window focus, native handle, bounds, opacity, AppBar and screens", async () => {

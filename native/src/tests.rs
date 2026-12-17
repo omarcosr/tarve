@@ -45,6 +45,7 @@ mod shortcuts;
 mod slider;
 mod style_inheritance;
 mod surface_boxes;
+mod svg_appearance;
 mod system_drag;
 mod text_align;
 mod text_editing_api;

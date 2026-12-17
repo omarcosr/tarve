@@ -236,6 +236,7 @@ impl Tree {
         self.failed_images.retain(|key| used.contains(key));
         let images = &self.images;
         self.image_sources.retain(|key, _| images.contains_key(key));
+        self.svg_images.retain(|key, _| images.contains_key(key));
         self.released_images.retain(|key| images.contains_key(key));
         self.animated_images
             .retain(|key, _| images.contains_key(key));

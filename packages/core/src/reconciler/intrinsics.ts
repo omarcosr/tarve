@@ -24,7 +24,8 @@ import type { NativeNode } from "../protocol";
  * user-agent defaults. The reconciler compiles the returned element in place.
  */
 
-const svgIntrinsicElements = new Set(["path", "circle", "ellipse", "g", "line", "polygon", "polyline", "rect"]);
+// `text` outside an <svg> stays the native text kind.
+const svgIntrinsicElements = new Set(["path", "circle", "ellipse", "g", "line", "polygon", "polyline", "rect", "tspan", "textPath"]);
 /** User-agent vertical margins in em (Chromium html.css). */
 const UA_HEADING_MARGIN = { h1: 0.67, h2: 0.83, h3: 1, h4: 1.33, h5: 1.67, h6: 2.33 } as const;
 const headingPreset = {

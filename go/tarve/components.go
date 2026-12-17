@@ -355,11 +355,13 @@ func composedContent(c Child, foreground string) Child {
 	return Text(Props{"size": 14, "weight": 500, "color": foreground, "children": c})
 }
 
-// SvgElement is one geometry element of an Svg: a tag and its attributes, in order.
+// SvgElement is one element of an Svg: a tag and its attributes, in order. Without a Tag it is
+// characters (Text) of the <text>, <tspan> or <textPath> holding it.
 type SvgElement struct {
 	Tag      string
 	Attrs    []any
 	Children []SvgElement
+	Text     string
 }
 
 // Path is <path d=…/>; extra are attribute name/value pairs.
@@ -370,6 +372,15 @@ func Path(d string, extra ...any) SvgElement {
 // SvgEl is any geometry element: SvgEl("circle", "cx", 12, "cy", 12, "r", 8).
 func SvgEl(tag string, attrs ...any) SvgElement { return SvgElement{Tag: tag, Attrs: attrs} }
 
+// SvgText is <text>content</text>: SvgText("42", "x", 12, "y", 16, "textAnchor", "middle").
+// For <tspan>s, give a "text" SvgElement Children of SvgChars and "tspan" elements.
+func SvgText(content string, attrs ...any) SvgElement {
+	return SvgElement{Tag: "text", Attrs: attrs, Children: []SvgElement{SvgChars(content)}}
+}
+
+// SvgChars is characters inside <text>, <tspan> or <textPath>.
+func SvgChars(text string) SvgElement { return SvgElement{Text: text} }
+
 func xmlEscape(v any) string {
 	s, ok := jsString(v)
 	if !ok {
@@ -378,9 +389,20 @@ func xmlEscape(v any) string {
 	return strings.NewReplacer("&", "&amp;", "\"", "&quot;", "<", "&lt;", ">", "&gt;").Replace(s)
 }
 
-func svgAttributeName(name string) string { return cssName(name) }
+func svgAttributeName(name string) string {
+	switch name {
+	// SVG attributes spelt in camelCase, which keep it.
+	case "textLength", "lengthAdjust", "startOffset":
+		return name
+	}
+	return cssName(name)
+}
 
 func (e SvgElement) serialize(b *strings.Builder) {
+	if e.Tag == "" {
+		b.WriteString(xmlEscape(e.Text))
+		return
+	}
 	b.WriteString("<" + e.Tag)
 	for i := 0; i+1 < len(e.Attrs); i += 2 {
 		name := e.Attrs[i].(string)

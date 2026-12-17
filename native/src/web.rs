@@ -150,6 +150,7 @@ impl WebTree {
         let mut tree = Tree::new(document.root);
         // The page frames the canvas itself: no custom-window outline or rounded corners.
         tree.set_window_chrome_suppressed(true);
+        tree.set_color_scheme(document.window.color_scheme.dark());
         Ok(WebTree {
             tree,
             background: document.window.background,
@@ -191,6 +192,9 @@ impl WebTree {
                 }
             }
             Command::Update { root } => self.tree.update(*root),
+            Command::WindowColorScheme { color_scheme } => {
+                self.tree.set_color_scheme(color_scheme.dark());
+            }
             Command::Canvas { id, canvas } => {
                 if let Err(error) = self.tree.set_canvas(&id, &canvas) {
                     self.events.push(crate::protocol::error(error).into());

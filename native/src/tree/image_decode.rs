@@ -127,6 +127,8 @@ pub(crate) struct DecodedImage {
     /// An animated GIF, APNG or WebP: how long `image`, its first frame, shows, in ms
     /// (`image_frames`).
     pub(super) animated: Option<f64>,
+    /// An SVG whose look follows the node's colour or the window's scheme.
+    pub(super) svg: Option<crate::svg::SvgScene>,
 }
 
 impl DecodedImage {
@@ -136,6 +138,7 @@ impl DecodedImage {
             image,
             encoded: None,
             animated: None,
+            svg: None,
         }
     }
 
@@ -329,6 +332,7 @@ pub(crate) fn decode_raster_sized(
             natural,
             encoded: None,
             animated,
+            svg: None,
         });
     }
     if side >= natural.0.max(natural.1) {
@@ -356,6 +360,7 @@ pub(crate) fn decode_raster_sized(
         natural,
         encoded: None,
         animated,
+        svg: None,
     })
 }
 
@@ -449,7 +454,10 @@ pub(crate) fn decode_remote_sized(
     target: DecodeTarget,
 ) -> Result<DecodedImage, String> {
     if looks_like_svg(bytes) {
-        return load_untrusted_svg_data(bytes).map(DecodedImage::full);
+        return load_untrusted_svg_data(bytes).map(|(image, svg)| DecodedImage {
+            svg,
+            ..DecodedImage::full(image)
+        });
     }
     let mut decoded = decode_raster_sized(bytes, target)?;
     if decoded.animated.is_some()
@@ -471,10 +479,7 @@ pub(super) fn is_remote_image(node: &Node) -> bool {
 
 /// A local file decoded on the image workers: not an SVG nor a shell icon (those load at once).
 pub(super) fn decodes_off_thread(path: &str) -> bool {
-    let svg = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+    let svg = is_svg_path(path);
     #[cfg(target_os = "windows")]
     let icon = crate::exe_icon::is_icon_path(path);
     #[cfg(not(target_os = "windows"))]
@@ -506,6 +511,9 @@ pub(super) fn encoded_bytes(data: &Payload) -> Result<Bytes, String> {
 pub(super) enum Prepared {
     /// Loaded at once (raw pixels, an SVG, a shell icon).
     Decoded(ImageData),
+    /// An SVG whose look follows the node's colour or the window's scheme: its default pixels
+    /// and its scene.
+    Svg(ImageData, crate::svg::SvgScene),
     /// Its size, from the header, and its bytes when they came with the node: the pixels are
     /// decoded at the size the image is drawn, once it is about to be.
     Pending((u32, u32), Option<Arc<[u8]>>),
@@ -518,7 +526,7 @@ pub(super) fn prepare_image(node: &Node) -> Result<Prepared, String> {
         }) => {
             let bytes = encoded_bytes(data)?;
             if media_type.eq_ignore_ascii_case("image/svg+xml") || looks_like_svg(&bytes) {
-                return load_svg_data(&bytes, None).map(Prepared::Decoded);
+                return render_svg(&bytes, crate::svg::Resources::Default).map(prepared_svg);
             }
             Ok(Prepared::Pending(
                 encoded_dimensions(&bytes)?,
@@ -529,8 +537,25 @@ pub(super) fn prepare_image(node: &Node) -> Result<Prepared, String> {
         None if decodes_off_thread(&node.extra().src) => {
             Ok(Prepared::Pending(file_dimensions(&node.extra().src)?, None))
         }
+        None if is_svg_path(&node.extra().src) => {
+            load_svg_file(&node.extra().src).map(prepared_svg)
+        }
         None => load_image_path(&node.extra().src).map(Prepared::Decoded),
     }
+}
+
+fn prepared_svg((image, scene): SvgPixels) -> Prepared {
+    match scene {
+        Some(scene) => Prepared::Svg(image, scene),
+        None => Prepared::Decoded(image),
+    }
+}
+
+fn is_svg_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
 }
 
 /// Where an image worker reads a local image from.

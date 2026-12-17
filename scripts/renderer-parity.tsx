@@ -5,7 +5,7 @@
 //   bun run test:renderer-parity          # KEEP=1 keeps work/renderer-parity-*.png
 //   PARITY_WGPU_BACKEND=vulkan            # Vello's backend on Windows (default dx12)
 //   TARVE_SMOKE_FORCED_WGPU=0             # leaves Vello out on Windows (it needs a real GPU adapter)
-import { Column, Row, Text, View, Window, compareRgbaImages, createApp, readPngRgba, type Renderer, type RgbaImage, type Style } from "@tarve/core";
+import { Column, Image, Row, Svg, Text, View, Window, compareRgbaImages, createApp, darkTheme, readPngRgba, type Renderer, type RgbaImage, type Style } from "@tarve/core";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -102,9 +102,31 @@ function GlassCases() {
   );
 }
 
+/**
+ * An SVG image whose `<style>` asks for the scheme (the window's theme is dark) and whose
+ * `currentColor` is the node's colour: each renderer draws the same variant.
+ */
+const SCHEMED_SVG = new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" width="140" height="48"><style>
+  .card { fill: #e5e7eb } text { fill: #111827 }
+  @media (prefers-color-scheme: dark) { .card { fill: #1f2937 } text { fill: #f9fafb } }
+</style><rect class="card" width="140" height="48" rx="8"/><circle cx="20" cy="24" r="10" fill="currentColor"/>
+<text x="38" y="30" font-family="Arial, sans-serif" font-size="16" font-weight="bold">Scheme</text></svg>`);
+
+/** SVG text: family, size, weight, style, anchor, letter-spacing, a transform, a stroke and a tspan. */
+function SvgText() {
+  return (
+    <Svg width={290} height={48} viewBox="0 0 290 48" fill="#111827" stroke="none" color="#2563eb">
+      <text x={4} y={20} fontFamily="Arial, sans-serif" fontSize={18} fontWeight={700}>Svg text <tspan fill="currentColor" fontStyle="italic">italic</tspan></text>
+      <text x={286} y={20} textAnchor="end" fontFamily="'Courier New', monospace" fontSize={14} letterSpacing={2}>mono</text>
+      <text x={4} y={44} fontFamily="Georgia, serif" fontSize={16} fill="none" stroke="#dc2626" strokeWidth={1}>Outlined</text>
+      <text transform="translate(200 44) rotate(-12)" fontFamily="Arial, sans-serif" fontSize={13}>rotated</text>
+    </Svg>
+  );
+}
+
 function Scene() {
   return (
-    <Window title="Renderer parity" width={WIDTH} height={780} resizable={false} style={{ background: "#f4f4f5" }}>
+    <Window title="Renderer parity" width={WIDTH} height={840} resizable={false} theme={darkTheme} style={{ background: "#f4f4f5" }}>
       <Row padding={16} gap={16} align="start">
       <Column gap={12}>
         <Text id="touch-words" style={{ fontSize: 14, foreground: "#111827", userSelect: "text" }}>Touch selection handles and toolbar</Text>
@@ -143,6 +165,12 @@ function Scene() {
         </Row>
         <Text style={{ fontSize: 22, fontWeight: 700, foreground: "#111827" }}>Tarve renders this twice</Text>
         <Text style={{ fontSize: 14, foreground: "#374151" }}>Regular text, numbers 0123456789 and punctuation: ,.;!?</Text>
+        <Row gap={12}>
+          <SvgText />
+          <View style={{ foreground: "#16a34a" }}>
+            <Image src={{ bytes: SCHEMED_SVG, mediaType: "image/svg+xml" }} width={140} height={48} />
+          </View>
+        </Row>
         <BlurPairs />
       </Column>
       <GlassCases />

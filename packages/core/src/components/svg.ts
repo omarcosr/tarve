@@ -5,7 +5,11 @@ import { theme } from "../theme";
 import { markPure } from "../memo";
 
 const SVG_ELEMENT = "__tarve_svg_element";
-const SVG_INTRINSIC_ELEMENTS = new Set(["path", "circle", "ellipse", "g", "line", "polygon", "polyline", "rect"]);
+const SVG_INTRINSIC_ELEMENTS = new Set(["path", "circle", "ellipse", "g", "line", "polygon", "polyline", "rect", "text", "tspan", "textPath"]);
+/** Elements whose content is characters (and `tspan`/`textPath`). */
+const SVG_TEXT_ELEMENTS = new Set(["text", "tspan", "textPath"]);
+/** SVG attributes spelt in camelCase, which keep it. */
+const CAMEL_CASE_ATTRIBUTES = new Set(["textLength", "lengthAdjust", "startOffset"]);
 
 export interface SvgProps extends BaseProps {
   size?: number;
@@ -52,19 +56,24 @@ export const Polyline = (props: PolylineProps): VNode => element("polyline", pro
 export const Polygon = (props: PolygonProps): VNode => element("polygon", props);
 export const SvgRect = (props: RectProps): VNode => element("rect", props);
 
-function collect(value: Child, result: SvgNode[]): void {
+/** `inText`: inside `<text>`, where strings are its characters. */
+function collect(value: Child, result: (SvgNode | string)[], inText = false): void {
   if (value == null || typeof value === "boolean") return;
   if (Array.isArray(value)) {
-    for (const child of value) collect(child, result);
+    for (const child of value) collect(child, result, inText);
     return;
   }
-  if (typeof value === "string" || typeof value === "number") throw new Error("Svg cannot contain text nodes.");
+  if (typeof value === "string" || typeof value === "number") {
+    if (!inText) throw new Error("Svg cannot contain text nodes outside <text>.");
+    result.push(String(value));
+    return;
+  }
   if (value.type === Fragment || value.type === "fragment") {
-    collect(value.props.children, result);
+    collect(value.props.children, result, inText);
     return;
   }
   if (typeof value.type === "function") {
-    collect(value.type(value.props), result);
+    collect(value.type(value.props), result, inText);
     return;
   }
   if (typeof value.type === "string" && SVG_INTRINSIC_ELEMENTS.has(value.type)) {
@@ -77,12 +86,18 @@ function collect(value: Child, result: SvgNode[]): void {
       }
       attrs[key] = attr;
     }
-    if (value.type === "g") {
-      const nested: SvgNode[] = [];
-      collect(children, nested);
-      result.push(["g", attrs, nested]);
+    if (value.type === "g" || SVG_TEXT_ELEMENTS.has(value.type)) {
+      const text = value.type !== "g";
+      // `<text>` and `<g>` start outside text; `<tspan>` and `<textPath>` are inside it.
+      if (inText !== (text && value.type !== "text")) {
+        throw new Error(inText ? `SVG <${value.type}> cannot be inside <text>.` : `SVG <${value.type}> must be inside <text>.`);
+      }
+      const nested: (SvgNode | string)[] = [];
+      collect(children, nested, text);
+      result.push([value.type as SvgNode[0], attrs, nested]);
       return;
     }
+    if (inText) throw new Error(`SVG <${value.type}> cannot be inside <text>.`);
     if (children != null && children !== false) {
       throw new Error(`SVG <${value.type}> cannot contain child nodes.`);
     }
@@ -90,8 +105,9 @@ function collect(value: Child, result: SvgNode[]): void {
     return;
   }
   if (value.type !== SVG_ELEMENT) {
-    throw new Error("Svg children must be SVG geometry elements such as path/circle/rect or Tarve Path/Circle/SvgRect components.");
+    throw new Error("Svg children must be SVG elements such as path/circle/rect/text or Tarve Path/Circle/SvgRect components.");
   }
+  if (inText) throw new Error(`SVG <${value.props.tag}> cannot be inside <text>.`);
   result.push([value.props.tag as SvgNode[0], { ...value.props.attrs }]);
 }
 
@@ -115,10 +131,12 @@ function xmlEscape(value: SvgAttributes[string]): string {
 }
 
 function svgAttributeName(name: string): string {
-  return name.replace(/[A-Z]/g, match => `-${match.toLowerCase()}`);
+  return CAMEL_CASE_ATTRIBUTES.has(name) ? name : name.replace(/[A-Z]/g, match => `-${match.toLowerCase()}`);
 }
 
-function serializeSvgNode([tag, attrs, children]: SvgNode): string {
+function serializeSvgNode(node: SvgNode | string): string {
+  if (typeof node === "string") return xmlEscape(node);
+  const [tag, attrs, children] = node;
   const attributes = Object.entries(attrs)
     .filter(([name]) => name !== "key")
     .map(([name, value]) => `${svgAttributeName(name)}="${xmlEscape(value)}"`)
@@ -136,7 +154,7 @@ function serializeSvg(
   strokeWidth: number,
   strokeLinecap: "butt" | "round" | "square",
   strokeLinejoin: "miter" | "round" | "bevel",
-  nodes: readonly SvgNode[],
+  nodes: readonly (SvgNode | string)[],
 ): string {
   const [, , width, height] = viewBox;
   if (!(width > 0) || !(height > 0)) throw new Error("Svg viewBox width/height must be positive.");
@@ -154,7 +172,7 @@ export function Svg({
   size, width, height, viewBox, color = theme.colors.foreground, fill = "none", stroke = "currentColor",
   strokeWidth = 2, strokeLinecap = "round", strokeLinejoin = "round", nodes = [], children, style, ...props
 }: SvgProps): VNode {
-  const elements = [...nodes];
+  const elements: (SvgNode | string)[] = [...nodes];
   collect(children, elements);
   const normalizedViewBox = normalizeViewBox(viewBox);
   return _nativeJsx("svg", {

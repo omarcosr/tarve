@@ -85,6 +85,7 @@ move with `app.advanceMotion(ms)`, so a capture taken mid-animation is reproduci
 - Images load from files and `data:` URIs; remote URLs are not fetched. Relative paths resolve from
   the main script, as in a window; web-style `/assets/a.png` paths resolve from `assetRoot`.
 - Only the bundled fonts exist unless you register more: Arabic, CJK and emoji text needs a font.
+  SVG `<text>` uses them too: `monospace` draws in JetBrains Mono and any other family in Inter.
 
 ## Runtimes
 

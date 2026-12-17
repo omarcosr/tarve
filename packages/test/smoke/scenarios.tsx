@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Button, Checkbox, Column, DataGrid, Field, Image, Input, Row, Scroll, Switch, Text, TreeView, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
+import { Button, Checkbox, Column, DataGrid, Field, Image, Input, Row, Scroll, Svg, Switch, Text, TreeView, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
 import { renderToRgba } from "@tarve/headless";
 import counterSnapshot from "../__snapshots__/counter.png" with { type: "file" };
 import { fireEvent, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
@@ -323,6 +323,33 @@ export const scenarios: Scenario[] = [
       equal(await view.touchSelection(), null, "touch selection after typing");
       await fireEvent.tap(hello);
       equal((await view.touchSelection())?.handles.map((handle) => handle.handle).join(","), "caret", "handle after a tap");
+    },
+  },
+  {
+    name: "SVG text draws in the bundled fonts, and SVG takes the window's scheme and the node's colour",
+    async run() {
+      const schemed = new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" width="60" height="20"><style>
+        rect { fill: #ff0000 } @media (prefers-color-scheme: dark) { rect { fill: #0000ff } }
+      </style><rect width="20" height="20"/><circle cx="50" cy="10" r="8" fill="currentColor"/></svg>`);
+      const image = await renderToRgba(
+        <Window width={200} height={80} theme={darkTheme} style={{ background: "#ffffff" }}>
+          <Column padding={10} gap={10}>
+            <Svg width={120} height={30} viewBox="0 0 120 30" fill="#000000" stroke="none">
+              <text x={0} y={22} fontFamily="monospace" fontSize={20}>iiii</text>
+            </Svg>
+            <View style={{ foreground: "#00c800" }}>
+              <Image src={{ bytes: schemed, mediaType: "image/svg+xml" }} width={60} height={20} />
+            </View>
+          </Column>
+        </Window>,
+      );
+      const at = (x: number, y: number) => [...image.rgba.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)].join(",");
+      let right = -1;
+      for (let y = 10; y < 40; y++) for (let x = 0; x < image.width; x++) if (image.rgba[(y * image.width + x) * 4]! < 128) right = Math.max(right, x);
+      // Four of JetBrains Mono's 0.6em-wide "i" at 20px end past x = 50.
+      if (right <= 50) throw new Error(`the monospace text's ink ends at x = ${right}`);
+      equal(at(20, 60), "0,0,255", "the dark scheme's fill");
+      equal(at(60, 60), "0,200,0", "currentColor");
     },
   },
   {
