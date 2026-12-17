@@ -378,7 +378,8 @@ extern "C" fn perform_drag(view: &AnyObject, _: Sel, sender: *mut AnyObject) -> 
     })
 }
 
-/// Gives winit's view class our dragging destination methods (once): only views registered
+/// Gives the view's class (AccessKit's subclass of winit's view) our dragging destination
+/// methods (once): only views registered
 /// for dragged types (`attach`) get them called.
 fn add_destination_methods(class: &AnyClass) {
     let bool_type = if cfg!(target_arch = "aarch64") {
@@ -395,7 +396,7 @@ fn add_destination_methods(class: &AnyClass) {
     type BoolImp = extern "C" fn(&AnyObject, Sel, *mut AnyObject) -> Bool;
     unsafe {
         let add = |selector: Sel, imp: objc2::ffi::IMP, types: &CStr| {
-            // Not replaced when winit's class already answers it: a NO leaves winit's.
+            // Not replaced when the class itself already answers it: a NO leaves that one.
             objc2::ffi::class_addMethod(class, selector.as_ptr(), imp, types.as_ptr());
         };
         add(

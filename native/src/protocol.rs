@@ -2425,14 +2425,24 @@ pub enum Command {
         #[serde(rename = "longPress", default)]
         long_press: bool,
     },
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     #[serde(skip)]
     Accessibility {
         event: accesskit_winit::Event,
     },
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+))]
 impl From<accesskit_winit::Event> for Command {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Accessibility { event }

@@ -1,5 +1,5 @@
 // Desktop services (tray, file dialogs, paste limits) are shared code that is simply
-// unreferenced on other targets; the AccessKit bridge runs on Windows, Linux and Android.
+// unreferenced on other targets; the AccessKit bridge runs on Windows, Linux, macOS and Android.
 #![cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 // A library trimmed to the features an app uses (`tarve build`) leaves helpers of the others unreferenced.
 #![cfg_attr(
@@ -13,13 +13,18 @@
     allow(dead_code, unused_imports, unused_variables)
 )]
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+))]
 mod accessibility;
 // The platform adapter: accesskit_winit's, or on Android the one injected into NativeActivity.
 #[cfg(target_os = "android")]
 #[path = "accessibility/android.rs"]
 mod accessibility_adapter;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use accesskit_winit as accessibility_adapter;
 #[cfg(target_os = "android")]
 mod android;

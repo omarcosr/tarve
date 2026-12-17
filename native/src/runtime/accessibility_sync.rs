@@ -19,7 +19,12 @@ pub(super) fn accessibility_due(
 }
 
 impl App {
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     pub(super) fn initialize_accessibility(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -32,10 +37,12 @@ impl App {
         ));
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
-    pub(super) fn initialize_accessibility(&mut self, _: &ActiveEventLoop, _: &Window) {}
-
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     pub(super) fn sync_accessibility(&mut self) {
         self.accessibility_pending = false;
         self.last_accessibility_sync = Instant::now();
@@ -47,16 +54,16 @@ impl App {
     }
 
     /// An assistive technology client reads this window's tree: updates are worth building.
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     pub(super) fn accessibility_client(&self) -> bool {
         self.accessibility
             .as_ref()
             .is_some_and(AccessibilityBridge::is_active)
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
-    pub(super) fn accessibility_client(&self) -> bool {
-        false
     }
 
     pub(super) fn defer_accessibility(&mut self) {
@@ -64,7 +71,12 @@ impl App {
             deferred_accessibility(self.accessibility_pending, self.accessibility_client());
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     pub(super) fn sync_accessibility_now(&mut self) {
         if !self.accessibility_client() {
             return;
@@ -90,12 +102,6 @@ impl App {
         if let Some(accessibility) = self.accessibility.as_mut() {
             accessibility.sync(&mut self.tree, &self.document.window.title, scale);
         }
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
-    pub(super) fn sync_accessibility(&mut self) {
-        self.accessibility_pending = false;
-        self.last_accessibility_sync = Instant::now();
     }
 
     /// After a frame is presented: what was left for after it.

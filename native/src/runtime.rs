@@ -10,7 +10,12 @@ use crate::{
     tree::{Tree, WheelKind, WheelTurn, color},
 };
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+))]
 use {
     crate::accessibility::AccessibilityBridge, accesskit::ActionRequest,
     accesskit_winit::WindowEvent as AccessKitWindowEvent,
@@ -130,7 +135,12 @@ fn shortcut_key_name(key: &Key) -> Option<String> {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+))]
 mod accessibility_actions;
 mod accessibility_sync;
 mod activation;
@@ -1614,7 +1624,12 @@ impl ApplicationHandler<Command> for Host {
                     }
                 }
             },
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+            #[cfg(any(
+                target_os = "windows",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android"
+            ))]
             Command::Accessibility { event } => {
                 let id = event.window_id;
                 if self.main.owns(id) {
@@ -1797,7 +1812,12 @@ impl App {
             gpu_check_pending: false,
             #[cfg(target_os = "windows")]
             system_media: None,
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+            #[cfg(any(
+                target_os = "windows",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android"
+            ))]
             accessibility: None,
         }
     }
@@ -2079,7 +2099,12 @@ struct App {
     gpu_check_pending: bool,
     #[cfg(target_os = "windows")]
     system_media: Option<crate::smtc::SystemMedia>,
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     accessibility: Option<AccessibilityBridge>,
 }
 
@@ -4894,7 +4919,12 @@ impl ApplicationHandler<Command> for App {
                     accessibility_changed = true;
                 }
             }
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+            #[cfg(any(
+                target_os = "windows",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android"
+            ))]
             Command::Announce { text, politeness } => {
                 if let Some(accessibility) = self.accessibility.as_mut()
                     && accessibility.is_active()
@@ -4903,8 +4933,6 @@ impl ApplicationHandler<Command> for App {
                     accessibility_changed = true;
                 }
             }
-            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
-            Command::Announce { .. } => {}
             Command::CapturePointer { id } => {
                 for event in self.tree.capture_pointer(id) {
                     self.events.push(event);
@@ -5260,7 +5288,12 @@ impl ApplicationHandler<Command> for App {
                 self.emit(events);
                 accessibility_changed = true;
             }
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+            #[cfg(any(
+                target_os = "windows",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android"
+            ))]
             Command::Accessibility { event } => match event.window_event {
                 AccessKitWindowEvent::InitialTreeRequested => {
                     if let Some(accessibility) = self.accessibility.as_mut() {
@@ -5436,7 +5469,12 @@ impl ApplicationHandler<Command> for App {
         let Some(event) = self.touch_input(event_loop, id, event) else {
             return;
         };
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android"
+        ))]
         if let (Some(accessibility), Some(window)) = (&mut self.accessibility, &self.window) {
             accessibility.process_event(window.as_ref(), &event);
         }

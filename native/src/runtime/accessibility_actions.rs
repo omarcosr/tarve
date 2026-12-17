@@ -1,4 +1,5 @@
-//! Actions a screen reader asks of a node (UI Automation, AT-SPI, TalkBack), carried out on the tree.
+//! Actions a screen reader asks of a node (UI Automation, AT-SPI, NSAccessibility, TalkBack),
+//! carried out on the tree.
 use super::*;
 use crate::tree::AccessibilityScrollAlignment;
 use accesskit::{Action, ActionData, ScrollHint, ScrollUnit};

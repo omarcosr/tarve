@@ -834,7 +834,12 @@ impl Tree {
 
     /// The toolbar's buttons as assistive technology gets them: each item, its label and its
     /// box in root coordinates.
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     pub(crate) fn touch_toolbar_buttons(&mut self) -> Vec<(EditAction, String, BoxRect)> {
         if self.touch_select.is_none() {
             return vec![];

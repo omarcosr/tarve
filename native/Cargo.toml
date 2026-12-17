@@ -167,6 +167,11 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5.2"
 objc2_06 = { package = "objc2", version = "0.6" }
+# VoiceOver: AccessKit's NSAccessibility adapter (accesskit_macos), subclassing winit's view.
+# Unpatched, unlike Windows' and AT-SPI's: it exposes no set size, and it passes focus
+# asked of a disabled node on to the app.
+accesskit = { version = "=0.25.0", features = ["serde"] }
+accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
 
 # tests/softbuffer_dc_thread.rs lists the process's threads.
 [target.'cfg(windows)'.dev-dependencies]
