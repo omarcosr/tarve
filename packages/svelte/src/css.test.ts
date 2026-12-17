@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { interpolateFrames, keyframesOf } from "./dom-animation";
 import { cssStyle, elementStyle, isComponentClass, parseCss, registerCss, resetCss } from "./css";
-import { documentInstance as document, windowInstance, type TElement } from "./dom";
+import { documentInstance as document, TWindow, windowInstance, type TElement } from "./dom";
+import { emitSystemAppearance, setEnvironment, setSystemAppearance, setSystemAppearanceSource } from "../../core/src/viewport";
 
 const styleOf = (element: TElement) => elementStyle(element, (element.getAttribute("class") ?? "").split(/\s+/).filter(Boolean));
 
@@ -175,6 +176,76 @@ describe("Svelte CSS", () => {
     expect(isComponentClass("tile")).toBe(false);
     resetCss();
   });
+});
+
+test("prefers-color-scheme, prefers-contrast and forced-colors follow the system's look, and matchMedia reports their changes", () => {
+  const desktop = { fontScale: 1, reducedMotion: false, pointer: "fine" as const };
+  const palette = {
+    canvas: "#000000", canvasText: "#ffffff", highlight: "#1aebff", highlightText: "#000000",
+    buttonFace: "#000000", buttonText: "#ffffff", grayText: "#3ff23f", linkText: "#ffff00",
+  };
+  setSystemAppearanceSource(() => ({ colorScheme: "light" }));
+  try {
+    registerCss(parseCss(`
+      .card { color: black }
+      @media (prefers-color-scheme: dark) { .card { color: white } }
+      @media (prefers-contrast: more) { .card { opacity: 0.9 } }
+      @media (forced-colors: active) { .card { border-color: CanvasText } }
+    `));
+    const card = document.createElement("div"); card.className = "card";
+    expect(styleOf(card)).toEqual({ color: "black" });
+    const dark = windowInstance.matchMedia("(prefers-color-scheme: dark)");
+    const forced = windowInstance.matchMedia("(forced-colors: active)");
+    const changes: string[] = [];
+    dark.addEventListener("change", (event: { matches: boolean }) => changes.push(`dark ${event.matches}`));
+    forced.addEventListener("change", (event: { matches: boolean }) => changes.push(`forced ${event.matches}`));
+    expect(dark.matches || forced.matches).toBe(false);
+
+    setSystemAppearance({ colorScheme: "dark" });
+    emitSystemAppearance(error => { throw error; });
+    setEnvironment({ ...desktop, highContrast: true, forcedColors: palette });
+    emitSystemAppearance(error => { throw error; });
+    expect(styleOf(card)).toEqual({ color: "white", opacity: 0.9, borderColor: "CanvasText" });
+    expect(changes).toEqual(["dark true", "forced true"]);
+    expect(windowInstance.matchMedia("(prefers-contrast: more)").matches).toBe(true);
+  } finally {
+    setSystemAppearanceSource(undefined);
+    setEnvironment(desktop);
+    resetCss();
+  }
+});
+
+test("matchMedia matches no contrast or forced-colors value css.ts would not, and stops following the system with its last listener", () => {
+  const desktop = { fontScale: 1, reducedMotion: false, pointer: "fine" as const };
+  setSystemAppearanceSource(() => ({ colorScheme: "light" }));
+  try {
+    for (const query of ["(prefers-contrast: less)", "(prefers-contrast: custom)", "(forced-colors: bogus)"]) {
+      expect(windowInstance.matchMedia(query).matches).toBe(false);
+    }
+    expect(windowInstance.matchMedia("(prefers-contrast: no-preference)").matches).toBe(true);
+    expect(windowInstance.matchMedia("(forced-colors: none)").matches).toBe(true);
+
+    const window = new TWindow();
+    let widthReads = 0;
+    Object.defineProperty(window, "innerWidth", { get: () => { widthReads++; return 1120; } });
+    const list = window.matchMedia("(min-width: 100px) and (prefers-contrast: more)");
+    const changes: boolean[] = [];
+    const listener = (event: { matches: boolean }) => changes.push(event.matches);
+    list.addEventListener("change", listener);
+    setEnvironment({ ...desktop, highContrast: true });
+    emitSystemAppearance(error => { throw error; });
+    expect(changes).toEqual([true]);
+
+    list.removeEventListener("change", listener);
+    widthReads = 0;
+    setEnvironment(desktop);
+    emitSystemAppearance(error => { throw error; });
+    expect(widthReads).toBe(0);
+    expect(list.matches).toBe(false);
+  } finally {
+    setSystemAppearanceSource(undefined);
+    setEnvironment(desktop);
+  }
 });
 
 test("a keyframe a @keyframes rule leaves out is implicit: the neutral value, so a to-only spinner turns", () => {

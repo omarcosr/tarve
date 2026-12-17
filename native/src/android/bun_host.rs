@@ -39,6 +39,10 @@ const OP_BYTES_TAKE: u8 = 9;
 /// The payload is the handle (u32 LE), then four ignored bytes.
 const OP_BYTES_RELEASE: u8 = 10;
 // Ops 11 to 20 are OffscreenCanvas calls (`crate::tree::offscreen::remote`).
+/// The payload is the capacity (u32 LE); the answer `tarve_system_appearance`'s JSON.
+const OP_SYSTEM_APPEARANCE: u8 = 21;
+/// The payload is the capacity (u32 LE); the answer `tarve_contrast`'s JSON.
+const OP_CONTRAST: u8 = 22;
 
 unsafe extern "C" {
     fn dup2(old: i32, new: i32) -> i32;
@@ -168,6 +172,8 @@ fn call(op: u8, payload: &[u8], out: &mut Vec<u8>) -> i32 {
         OP_POLL => fill(out, bridge::tarve_poll_events),
         OP_PIPE_NAME => fill(out, bridge::tarve_event_pipe_name),
         OP_LAST_ERROR => fill(out, bridge::tarve_last_error),
+        OP_SYSTEM_APPEARANCE => fill(out, bridge::entry_points::tarve_system_appearance),
+        OP_CONTRAST => fill(out, bridge::entry_points::tarve_contrast),
         OP_OPEN_EXTERNAL => unsafe {
             bridge::tarve_open_external(payload.as_ptr(), payload.len() as u32)
         },

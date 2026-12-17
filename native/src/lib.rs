@@ -116,6 +116,9 @@ mod surface;
 mod surface_gl;
 mod svg;
 use tarve_syntax as syntax;
+// The browser build reads only the contrast settings (`environment`); the rest serves windows.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod system_appearance;
 #[cfg(test)]
 mod tests;
 mod text;

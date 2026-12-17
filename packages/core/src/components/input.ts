@@ -62,6 +62,14 @@ export interface InputProps extends BaseProps, FocusProps, TextEditingProps {
 const inputTypes = new Set<InputType>(["text", "password", "email", "number", "search", "tel", "url"]);
 const numberEditPattern = /^[+-]?(?:\.?|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d*)?)$/;
 
+/**
+ * The theme's selection turns `selectionInactive` while the window is not the active one, as a
+ * field's default selection does on every system; a selection colour of the caller's stays.
+ */
+function inactiveSelection(style: BaseProps["style"]): { inactive?: { selectionColor: string } } {
+  return style?.selectionColor === undefined ? { inactive: { selectionColor: theme.colors.selectionInactive } } : {};
+}
+
 /** The caller sized the field along a row: a width or a flex factor/basis. */
 function sized(style: BaseProps["style"]): boolean {
   return style !== undefined && (style.width !== undefined || style.flex !== undefined || style.grow !== undefined || style.basis !== undefined);
@@ -92,6 +100,7 @@ export function Input({ type = "text", value, glass, style, autoCorrect, spellCh
       foreground: theme.colors.foreground,
       placeholderColor: theme.colors.placeholder,
       selectionColor: theme.colors.selection,
+      ...inactiveSelection(style),
       caretColor: theme.colors.foreground,
       lineHeight: theme.font.lineHeight,
       fontSize: theme.font.size,
@@ -152,6 +161,7 @@ export function TextArea({ style, value, followTail, wrap, autoCorrect, spellChe
       foreground: theme.colors.foreground,
       placeholderColor: theme.colors.placeholder,
       selectionColor: theme.colors.selection,
+      ...inactiveSelection(style),
       caretColor: theme.colors.foreground,
       lineHeight: theme.font.lineHeight,
       fontSize: theme.font.size,

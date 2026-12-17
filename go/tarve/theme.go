@@ -20,6 +20,13 @@ type ThemeColors struct {
 	DiffRemoveBackground, DiffRemoveEmphasisBackground, DiffRemoveForeground, DiffRemoveAccent              string
 	Disabled, DisabledForeground, Placeholder, Selection, Scrollbar, Overlay, ImagePlaceholder, SliderThumb string
 	WindowCloseHover, WindowCloseActive                                                                     string
+	// Accent and AccentForeground: the built-in themes take the system's accent colour
+	// (AccentColor, AccentColorText), which follows its changes; AccentFallback where it has none.
+	Accent, AccentForeground string
+	// SelectionInactive is the built-in fields' selection while the window is not the active one.
+	// A theme without it takes Selection's grey (of the same relative luminance), as the systems
+	// draw it.
+	SelectionInactive string
 }
 
 // Theme mirrors @tarve/core ThemeDefinition.
@@ -33,7 +40,7 @@ var colorNames = []string{"background", "card", "foreground", "muted", "mutedFor
 	"secondary", "secondaryForeground", "secondaryHover", "secondaryActive", "destructive", "destructiveForeground", "destructiveHover", "destructiveActive", "destructiveText",
 	"ring", "ringSoft", "success", "successMuted", "diffAddBackground", "diffAddEmphasisBackground", "diffAddForeground", "diffAddAccent",
 	"diffRemoveBackground", "diffRemoveEmphasisBackground", "diffRemoveForeground", "diffRemoveAccent", "disabled", "disabledForeground", "placeholder", "selection",
-	"scrollbar", "overlay", "imagePlaceholder", "sliderThumb", "windowCloseHover", "windowCloseActive"}
+	"scrollbar", "overlay", "imagePlaceholder", "sliderThumb", "windowCloseHover", "windowCloseActive", "accent", "accentForeground", "selectionInactive"}
 
 func cssName(name string) string {
 	var b strings.Builder
@@ -60,6 +67,8 @@ var T = ThemeColors{
 	ref("diffRemoveBackground"), ref("diffRemoveEmphasisBackground"), ref("diffRemoveForeground"), ref("diffRemoveAccent"),
 	ref("disabled"), ref("disabledForeground"), ref("placeholder"), ref("selection"), ref("scrollbar"), ref("overlay"), ref("imagePlaceholder"), ref("sliderThumb"),
 	ref("windowCloseHover"), ref("windowCloseActive"),
+	ref("accent"), ref("accentForeground"),
+	ref("selectionInactive"),
 }
 
 var keyByRef = func() map[string]string {
@@ -105,8 +114,9 @@ var LightTheme = &Theme{
 		"ring", "#a1a1aa", "ringSoft", "#aeaeb6", "success", "#15803d", "successMuted", "#f0fdf4",
 		"diffAddBackground", "#dcfce7", "diffAddEmphasisBackground", "#bbf7d0", "diffAddForeground", "#14532d", "diffAddAccent", "#15803d",
 		"diffRemoveBackground", "#fee2e2", "diffRemoveEmphasisBackground", "#fecaca", "diffRemoveForeground", "#7f1d1d", "diffRemoveAccent", "#dc2626",
-		"disabled", "#e4e4e7", "disabledForeground", "#a1a1aa", "placeholder", "#a1a1aa", "selection", "#dbeafe", "scrollbar", "#d4d4d8",
-		"overlay", "#00000066", "imagePlaceholder", "#f4f4f5", "sliderThumb", "#ffffff", "windowCloseHover", "#e81123", "windowCloseActive", "#c50f1f"),
+		"disabled", "#e4e4e7", "disabledForeground", "#a1a1aa", "placeholder", "#a1a1aa", "selection", "#dbeafe", "selectionInactive", "#e8e8e8", "scrollbar", "#d4d4d8",
+		"overlay", "#00000066", "imagePlaceholder", "#f4f4f5", "sliderThumb", "#ffffff", "windowCloseHover", "#e81123", "windowCloseActive", "#c50f1f",
+		"accent", "AccentColor", "accentForeground", "AccentColorText"),
 }
 
 var DarkTheme = &Theme{
@@ -123,8 +133,9 @@ var DarkTheme = &Theme{
 		"ring", "#d4d4d8", "ringSoft", "#b1b1b5", "success", "#4ade80", "successMuted", "#052e16",
 		"diffAddBackground", "#052e16", "diffAddEmphasisBackground", "#14532d", "diffAddForeground", "#a7f3d0", "diffAddAccent", "#4ade80",
 		"diffRemoveBackground", "#450a0a", "diffRemoveEmphasisBackground", "#7f1d1d", "diffRemoveForeground", "#fecaca", "diffRemoveAccent", "#f87171",
-		"disabled", "#27272a", "disabledForeground", "#71717a", "placeholder", "#71717a", "selection", "#1e3a5f", "scrollbar", "#52525b",
-		"overlay", "#00000099", "imagePlaceholder", "#18181b", "sliderThumb", "#fafafa", "windowCloseHover", "#e81123", "windowCloseActive", "#c50f1f"),
+		"disabled", "#27272a", "disabledForeground", "#71717a", "placeholder", "#71717a", "selection", "#1e3a5f", "selectionInactive", "#393939", "scrollbar", "#52525b",
+		"overlay", "#00000099", "imagePlaceholder", "#18181b", "sliderThumb", "#fafafa", "windowCloseHover", "#e81123", "windowCloseActive", "#c50f1f",
+		"accent", "AccentColor", "accentForeground", "AccentColorText"),
 }
 
 // ThemeOverrides: colour, syntax and focus-outline values replacing the base theme's.
@@ -146,6 +157,12 @@ func CreateTheme(base *Theme, overrides ThemeOverrides) *Theme {
 	for k, v := range overrides.Colors {
 		t.Colors[k] = v
 	}
+	// A new selection without its own inactive colour turns its own grey, not the base selection's.
+	if _, selection := overrides.Colors["selection"]; selection {
+		if _, inactive := overrides.Colors["selectionInactive"]; !inactive {
+			delete(t.Colors, "selectionInactive")
+		}
+	}
 	for k, v := range base.Syntax {
 		t.Syntax[k] = v
 	}
@@ -159,6 +176,200 @@ func CreateTheme(base *Theme, overrides ThemeOverrides) *Theme {
 		t.FocusOutline[k] = v
 	}
 	return t
+}
+
+// SystemThemes is a light and a dark theme for the system's setting to choose between: a
+// Window "theme" prop that follows it live, as @tarve/core's { light, dark }. The prop also takes
+// a *Theme, or "system" (LightTheme or DarkTheme as the system's setting says).
+type SystemThemes struct{ Light, Dark *Theme }
+
+// chooseTheme is the theme a Window "theme" prop stands for now; one that follows the system
+// reads its setting (SystemAppearance).
+func chooseTheme(choice any) *Theme {
+	var chosen *Theme
+	switch c := choice.(type) {
+	case nil:
+		chosen = LightTheme
+	case *Theme:
+		chosen = c
+		if c == nil {
+			chosen = LightTheme
+		}
+	case string:
+		if c != "system" {
+			panic(`tarve: Window theme must be a *Theme, "system" or SystemThemes`)
+		}
+		chosen = LightTheme
+		if SystemAppearance().ColorScheme == "dark" {
+			chosen = DarkTheme
+		}
+	case SystemThemes:
+		if c.Light == nil || c.Dark == nil {
+			panic("tarve: SystemThemes needs a Light and a Dark theme")
+		}
+		chosen = c.Light
+		if SystemAppearance().ColorScheme == "dark" {
+			chosen = c.Dark
+		}
+	default:
+		panic(`tarve: Window theme must be a *Theme, "system" or SystemThemes`)
+	}
+	return systemColored(contrasted(chosen))
+}
+
+type contrastedTheme struct {
+	key   string
+	theme *Theme
+}
+
+var (
+	themeMu            sync.Mutex
+	contrastedThemes   = map[*Theme]contrastedTheme{}
+	systemColoredTheme = map[*Theme]struct {
+		epoch int64
+		theme *Theme
+	}{}
+	renderedTheme = LightTheme
+)
+
+// contrasted is t under the system's contrast settings, as @tarve/core: with more contrast asked
+// for, rings take the text colour and borders the muted text colour; with a forced palette (a
+// Windows high contrast theme), the theme's colours take the palette's.
+func contrasted(t *Theme) *Theme {
+	high, forced := currentContrast()
+	if !high && forced == nil {
+		return t
+	}
+	key := "more"
+	if forced != nil {
+		key = forcedKey(forced)
+	}
+	themeMu.Lock()
+	defer themeMu.Unlock()
+	if known, ok := contrastedThemes[t]; ok && known.key == key {
+		return known.theme
+	}
+	c := t.Colors
+	var adapted map[string]string
+	if forced != nil {
+		adapted = map[string]string{}
+		for color, names := range map[string][]string{
+			"canvas":        {"background", "card", "muted", "imagePlaceholder", "disabled"},
+			"buttonFace":    {"input", "secondary", "secondaryHover", "secondaryActive", "sliderThumb"},
+			"canvasText":    {"foreground", "mutedForeground", "destructiveText", "border", "scrollbar"},
+			"buttonText":    {"secondaryForeground"},
+			"highlight":     {"ring", "ringSoft", "selection", "selectionInactive", "primary", "primaryHover", "primaryActive", "destructive", "destructiveHover", "destructiveActive", "accent"},
+			"highlightText": {"primaryForeground", "destructiveForeground", "accentForeground"},
+			"grayText":      {"disabledForeground", "placeholder"},
+		} {
+			for _, name := range names {
+				adapted[name] = forced[color]
+			}
+		}
+	} else {
+		adapted = map[string]string{"ring": c["foreground"], "ringSoft": c["foreground"], "border": c["mutedForeground"]}
+	}
+	theme := &Theme{Colors: make(map[string]string, len(c)), Syntax: t.Syntax, FocusOutline: t.FocusOutline}
+	for k, v := range c {
+		theme.Colors[k] = v
+	}
+	for k, v := range adapted {
+		theme.Colors[k] = v
+	}
+	contrastedThemes[t] = contrastedTheme{key, theme}
+	return theme
+}
+
+// systemColored is t, as a new *Theme each time the system colours it resolved (AccentColor,
+// Canvas…) may have changed (appearanceEpoch): resolved styles are cached per theme.
+func systemColored(t *Theme) *Theme {
+	epoch := appearanceEpoch()
+	if epoch == 0 {
+		return t
+	}
+	themeMu.Lock()
+	defer themeMu.Unlock()
+	if known, ok := systemColoredTheme[t]; ok && known.epoch == epoch {
+		return known.theme
+	}
+	copied := *t
+	systemColoredTheme[t] = struct {
+		epoch int64
+		theme *Theme
+	}{epoch, &copied}
+	return &copied
+}
+
+// ThemeColorScheme is "dark" for a theme whose background is dark, else "light": what dark
+// styles, CSS system colours and ColorScheme follow.
+func ThemeColorScheme(t *Theme) string {
+	if l := luminance(t.Colors["background"]); l >= 0 && l < 0.5 {
+		return "dark"
+	}
+	return "light"
+}
+
+func setRenderedTheme(t *Theme) {
+	themeMu.Lock()
+	renderedTheme = t
+	themeMu.Unlock()
+}
+
+// ColorScheme is the colour scheme the UI renders in: its Window theme's (ThemeColorScheme).
+// With the "system" theme it is the system's setting, and changes with it.
+func ColorScheme() string {
+	themeMu.Lock()
+	t := renderedTheme
+	themeMu.Unlock()
+	return ThemeColorScheme(t)
+}
+
+// AccentFallback is the accent colour where the system has none (Windows' default accent).
+const AccentFallback = "#0078d4"
+
+// systemColorNames are the CSS system colours by lowercase name.
+var systemColorNames = func() map[string]string {
+	m := map[string]string{}
+	for _, name := range []string{"accentColor", "accentColorText", "canvas", "canvasText", "highlight", "highlightText", "buttonFace", "buttonText", "grayText", "linkText"} {
+		m[strings.ToLower(name)] = name
+	}
+	return m
+}()
+
+// unforcedColors are the CSS system colours while no palette is forced, for a light and a dark theme (Chromium's).
+var unforcedColors = map[string]map[string]string{
+	"light": {"canvas": "#ffffff", "canvasText": "#000000", "highlight": "#0078d4", "highlightText": "#ffffff", "buttonFace": "#efefef", "buttonText": "#000000", "grayText": "#6d6d6d", "linkText": "#0000ee"},
+	"dark":  {"canvas": "#121212", "canvasText": "#ffffff", "highlight": "#0078d4", "highlightText": "#ffffff", "buttonFace": "#6b6b6b", "buttonText": "#ffffff", "grayText": "#a8a8a8", "linkText": "#9e9eff"},
+}
+
+// systemColor is a CSS system colour name (AccentColor, Canvas…) as the colour the system gives
+// it; anything else unchanged.
+func systemColor(value string, t *Theme) string {
+	if value == "" || value[0] == '#' || value[0] == 'v' {
+		return value
+	}
+	name, ok := systemColorNames[strings.ToLower(value)]
+	if !ok {
+		return value
+	}
+	accentColor, forced := readSystemColors()
+	accent := accentColor
+	if accent == "" {
+		accent = AccentFallback
+	}
+	switch name {
+	case "accentColor":
+		return accent
+	case "accentColorText":
+		if luminance(accent) > 0.5 {
+			return "#000000"
+		}
+		return "#ffffff"
+	}
+	if forced != nil {
+		return forced[name]
+	}
+	return unforcedColors[ThemeColorScheme(t)][name]
 }
 
 var named = func() map[string]string {
@@ -206,6 +417,9 @@ func cssColor(value string) string {
 	}
 	if c, ok := named[input]; ok {
 		return c
+	}
+	if _, ok := systemColorNames[input]; ok {
+		return strings.TrimSpace(value)
 	}
 	if hexColor.MatchString(input) {
 		d := input[1:]
@@ -258,28 +472,70 @@ func cssColor(value string) string {
 }
 
 func resolveThemeColor(value string, t *Theme) string {
+	if color, ok := resolveThemeToken(value, t); ok {
+		return color
+	}
+	return systemColor(value, t)
+}
+
+// themeColor is t's colour key. A theme without selectionInactive (one written before it) takes
+// its selection's grey.
+func themeColor(t *Theme, key string) string {
+	if color, ok := t.Colors[key]; ok || key != "selectionInactive" {
+		return color
+	}
+	// A token resolves to its colour as the theme writes it: rgb(), a name, upper case hex.
+	return luminanceGrey(cssColor(resolveThemeColor(cssColor(t.Colors["selection"]), t)))
+}
+
+// luminanceGrey is the grey of color's relative luminance, its alpha kept: text keeps its
+// contrast on it. color itself when it is no hex colour.
+func luminanceGrey(color string) string {
+	if len(color) != 7 && len(color) != 9 || !hexColor.MatchString(color) {
+		return color
+	}
+	linear := func(at int) float64 {
+		v, _ := strconv.ParseUint(color[at:at+2], 16, 8)
+		c := float64(v) / 255
+		if c <= 0.04045 {
+			return c / 12.92
+		}
+		return math.Pow((c+0.055)/1.055, 2.4)
+	}
+	y := 0.2126*linear(1) + 0.7152*linear(3) + 0.0722*linear(5)
+	encoded := 12.92 * y
+	if y > 0.0031308 {
+		encoded = 1.055*math.Pow(y, 1/2.4) - 0.055
+	}
+	grey := hex2(encoded * 255)
+	return "#" + grey + grey + grey + color[7:]
+}
+
+// resolveThemeToken is a theme token (var(--primary), var(--primary)/50) as the theme's colour;
+// false for any other value.
+func resolveThemeToken(value string, t *Theme) (string, bool) {
 	if key, ok := keyByRef[value]; ok {
-		return t.Colors[key]
+		return systemColor(themeColor(t, key), t), true
 	}
 	m := tokenAlpha.FindStringSubmatch(value)
 	if m == nil {
-		return value
+		return "", false
 	}
 	base, ok := keyByRef[m[1]]
 	if !ok {
-		return value
+		return value, true
 	}
-	color := cssColor(t.Colors[base])
+	color := cssColor(systemColor(themeColor(t, base), t))
 	percent, _ := strconv.Atoi(m[2])
 	percent = max(0, min(100, percent))
 	ch := fmt.Sprintf("%02x", int(math.Round(float64(percent)/100*255)))
 	switch len(color) {
 	case 7:
-		return color + ch
+		return color + ch, true
 	case 9:
-		return color[:7] + ch
+		return color[:7] + ch, true
 	}
-	return color
+	return color, true
 }
 
 type resolveKey struct {
@@ -311,8 +567,11 @@ func resolveStyleString(key, value string, t *Theme) string {
 		r = "currentColor"
 	} else if colorKey.MatchString(key) {
 		r = resolveThemeColor(cssColor(value), t)
+	} else if color, ok := resolveThemeToken(value, t); ok {
+		// Not a colour key: Canvas may name a font, only a token is a colour here.
+		r = color
 	} else {
-		r = resolveThemeColor(value, t)
+		r = value
 	}
 	resolvedMu.Lock()
 	if len(resolvedStrings) > 4096 {
@@ -344,8 +603,9 @@ func resolveThemeStyle(style S, t *Theme) S {
 			out[k] = resolveStyleString(k, s, t)
 			continue
 		}
-		// groupHover and focusWithin are state styles too (applied while an ancestor is hovered or focus is inside).
-		if isStateKey(k) || k == "groupHover" || k == "focusWithin" {
+		// groupHover, focusWithin and inactive are state styles too (applied while an ancestor is
+		// hovered, focus is inside or the window is not the active one).
+		if isStateKey(k) || k == "groupHover" || k == "focusWithin" || k == "inactive" {
 			if m, ok := asMap(v); ok {
 				m = resolveCssLayers(m, t)
 				next := make(S, len(m))

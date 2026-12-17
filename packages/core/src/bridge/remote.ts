@@ -14,9 +14,10 @@ const OP = {
   // native/src/tree/offscreen.rs `remote`.
   canvasNew: 11, canvasDraw: 12, canvasRead: 13, canvasSnapshot: 14, canvasTransfer: 15, canvasPixels: 16, canvasRelease: 17, canvasStats: 18,
   canvasEncode: 19, canvasImageBitmap: 20,
+  systemAppearance: 21, contrast: 22,
 } as const;
 
-type Symbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_events" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & {
+type Symbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_events" | "tarve_open_external" | "tarve_last_error" | "tarve_system_appearance" | "tarve_contrast", (buffer: Uint8Array, length: number) => number> & {
   tarve_abi_version(): number; tarve_join(): number; tarve_allow_foreground(pid: number): number;
   tarve_bytes_put(bytes: Uint8Array, length: number): number; tarve_bytes_take(handle: number, out: Uint8Array, capacity: number): number; tarve_bytes_release(handle: number): number;
 } & CanvasBitmapSymbols;
@@ -118,6 +119,8 @@ export function remoteLibrary(fd: number, io: RemoteIo = runtimeHost().blockingF
     tarve_poll_events: fill(OP.poll),
     tarve_event_pipe_name: fill(OP.pipeName),
     tarve_last_error: fill(OP.lastError),
+    tarve_system_appearance: fill(OP.systemAppearance),
+    tarve_contrast: fill(OP.contrast),
     tarve_open_external: (buffer, length) => call(OP.openExternal, buffer.subarray(0, length)),
     tarve_join: () => call(OP.join),
     // Android has no foreground lock to hand over.

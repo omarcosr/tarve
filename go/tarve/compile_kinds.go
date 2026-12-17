@@ -34,7 +34,8 @@ func matchParentTextAlign(parent, direction any) any {
 }
 
 var controlFont = []string{"fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "textTransform"}
-var variantKeys = append([]string{"first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark", "rtl", "ltr"}, logicalKeys...)
+var variantKeys = append([]string{"first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark", "rtl", "ltr",
+	"contrastMore", "forcedColors", "notForcedColors"}, logicalKeys...)
 
 func set(keys ...string) map[string]bool {
 	m := make(map[string]bool, len(keys))

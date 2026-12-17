@@ -307,6 +307,10 @@ style_schema! {
     BorderStartEndRadius "borderStartEndRadius" Folded Number,
     BorderEndStartRadius "borderEndStartRadius" Folded Number,
     BorderEndEndRadius "borderEndEndRadius" Folded Number,
+    Inactive "inactive" Node State,
+    ContrastMore "contrastMore" Folded Style,
+    ForcedColors "forcedColors" Folded Style,
+    NotForcedColors "notForcedColors" Folded Style,
 }
 
 /// Properties `motionFrom` and AnimatePresence enter/exit values take (numbers).
@@ -347,7 +351,7 @@ pub(crate) const MOTION_EASINGS: &[&str] = &[
 ];
 
 /// The nested state styles native applies (`StyleValueKind::State` keys), in validation order.
-pub(crate) const STATE_STYLE_KEYS: [StyleKey; 7] = [
+pub(crate) const STATE_STYLE_KEYS: [StyleKey; 8] = [
     StyleKey::Hover,
     StyleKey::Active,
     StyleKey::Focus,
@@ -355,6 +359,7 @@ pub(crate) const STATE_STYLE_KEYS: [StyleKey; 7] = [
     StyleKey::Disabled,
     StyleKey::GroupHover,
     StyleKey::FocusWithin,
+    StyleKey::Inactive,
 ];
 
 /// How many style keys there are.

@@ -1,6 +1,6 @@
 import { PROTOCOL_VERSION, type NativeNode, type Renderer, type SceneDocument, type WindowOptions } from "./protocol";
 import { Fragment, _isNativeVNode, type Child, type Component, type VNode } from "./jsx-runtime";
-import { lightTheme, resolveStyleString, resolveThemeStyle, resolveThemeStyleShared, theme, type ThemeDefinition } from "./theme";
+import { chooseTheme, lightTheme, luminance, resolveStyleString, resolveThemeStyle, resolveThemeStyleShared, setRenderedTheme, theme, type ThemeDefinition } from "./theme";
 import { nativeAssetPath } from "#tarve/assets";
 import type { ComponentAdapter } from "./component-adapter";
 import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
@@ -23,7 +23,7 @@ import { DIV_SHORTHANDS, expandIntrinsic, noteCompiledNodes, textContent } from 
 import { compileSceneNode, SCENE_ENTITY_KINDS, SCENE_KINDS } from "./scene";
 import { sameValue } from "./reconciler/diff";
 import { environmentKey, initialViewport, setViewportHook } from "./viewport";
-import { BREAKPOINTS, foldsAt, foldVariants, logicalSide, luminance, type Position, type VariantContext } from "./reconciler/variants";
+import { BREAKPOINTS, foldsAt, foldVariants, logicalSide, type Position, type VariantContext } from "./reconciler/variants";
 
 const isPrimitive = (child: Child): child is string | number => typeof child === "string" || typeof child === "number";
 const isVNodeChild = (child: Child): child is VNode => typeof child === "object" && child !== null && !Array.isArray(child) && !isSignal(child);
@@ -939,7 +939,8 @@ export function compileTree(
     if (compiling > 0) idLog.push(id);
     if (nativeType === "window") {
       if (windowOptions) throw new Error("This bootstrap supports one Window per app.");
-      selectedTheme = p.theme ?? lightTheme;
+      selectedTheme = chooseTheme(p.theme);
+      setRenderedTheme(selectedTheme);
       const width = p.width ?? 1120, height = p.height ?? 820;
       // The default minimum never exceeds the requested size (a small widget stays small).
       windowOptions = { title: p.title ?? "Tarve", width, height,

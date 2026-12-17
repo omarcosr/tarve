@@ -1046,9 +1046,16 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
             WM_EXITSIZEMOVE => with_logical_size(hwnd as u64, |state| state.moving.set(false)),
             WM_SETTINGCHANGE => {
                 SETTINGS_GENERATION.with(|generation| generation.set(generation.get() + 1));
+                // Dark mode and the accent ("ImmersiveColorSet"), high contrast, animation.
+                crate::system_appearance::changed();
                 if wparam as u32 == windows_sys::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA {
                     crate::window_ext::screens_maybe_changed();
                 }
+            }
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_DWMCOLORIZATIONCOLORCHANGED
+            | windows_sys::Win32::UI::WindowsAndMessaging::WM_SYSCOLORCHANGE
+            | windows_sys::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED => {
+                crate::system_appearance::changed()
             }
             windows_sys::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE
             | windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
@@ -1583,6 +1590,9 @@ impl ApplicationHandler<Command> for Host {
             // Every window's `about_to_wait`, which follows, takes the device.
             #[cfg(windows)]
             Command::GpuReady => {}
+            // Every window's `about_to_wait`, which follows, reads the appearance again.
+            #[cfg(target_os = "linux")]
+            Command::SystemAppearanceChanged => {}
             #[cfg(windows)]
             Command::EditMenuTick => {
                 self.main.about_to_wait(event_loop);
@@ -1682,11 +1692,24 @@ impl App {
                 }
             })
         };
+        // The portal tells of appearance changes on its own thread: they wake the loop.
+        #[cfg(target_os = "linux")]
+        if is_main {
+            let proxy = event_proxy.clone();
+            crate::system_appearance::set_wake(Box::new(move || {
+                let _ = proxy.send_event(Command::SystemAppearanceChanged);
+            }));
+        }
         App {
             is_main,
             wanted_flow: std::cell::Cell::new(ControlFlow::Wait),
             exit_requested: false,
             settings_seen: 0,
+            environment_sent: None,
+            // The look may have changed since the app asked for it, before this window existed
+            // (a portal that answered late): the first idle compares.
+            appearance_seen: 0,
+            appearance_sent: None,
             file_drag: FileDrag::default(),
             drag_link: None,
             window_state: None,
@@ -1898,6 +1921,11 @@ struct App {
     exit_requested: bool,
     /// `SETTINGS_GENERATION` this window last looked at.
     settings_seen: u64,
+    /// The environment this window last sent its app (`sync_environment`).
+    environment_sent: Option<crate::environment::Environment>,
+    /// `system_appearance::generation` this window last looked at, and the appearance it last sent.
+    appearance_seen: u64,
+    appearance_sent: Option<crate::system_appearance::Appearance>,
     /// Files dragged in from the system, while over the window.
     file_drag: FileDrag,
     /// Drag and drop with other apps where the window owns it (`system_drag`), once used.
@@ -4229,6 +4257,8 @@ impl ApplicationHandler<Command> for App {
                         }
                         crate::stats::trace("prepared");
                         self.initialize_accessibility(event_loop, window.as_ref());
+                        #[cfg(target_os = "macos")]
+                        crate::system_appearance::window_opened(window.theme());
                         self.sync_environment(true);
                         crate::stats::trace("a11y");
                         #[cfg(target_os = "linux")]
@@ -4246,6 +4276,8 @@ impl ApplicationHandler<Command> for App {
                             // Activates it (or not, for a background window) now that it shows.
                             window.set_visible(true);
                         }
+                        // The first frame draws the activation it shows with; `Focused` may come after it.
+                        self.tree.set_window_focused(window.has_focus());
                         self.keep_window_opacity();
                         crate::stats::trace("visible");
                         if self.is_main && self.document.window.skip_taskbar {
@@ -5201,6 +5233,11 @@ impl ApplicationHandler<Command> for App {
                         }
                         vec![]
                     }
+                    "windowFocus" | "windowBlur" => {
+                        let events = self.tree.script_window_focus(action == "windowFocus");
+                        self.redraw();
+                        events
+                    }
                     _ => vec![],
                 };
                 events.extend(self.run_chosen_edit_action());
@@ -5344,6 +5381,7 @@ impl ApplicationHandler<Command> for App {
         #[cfg(target_os = "windows")]
         self.sync_edit_menu_choice();
         self.sync_transparency_effects();
+        self.sync_system_appearance();
         self.tick_videos(event_loop);
         if motion_due {
             self.advance_live_motion();
@@ -5785,8 +5823,14 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::Focused(true) => {
                 events.push(json_event!({"type":"windowFocus", "focused":true}));
+                self.tree.set_window_focused(true);
                 // The work area may have changed meanwhile (the taskbar moved or resized).
                 self.sync_overlay_area();
+            }
+            WindowEvent::ThemeChanged(_theme) => {
+                #[cfg(target_os = "macos")]
+                crate::system_appearance::theme_changed(_theme);
+                crate::system_appearance::changed();
             }
             WindowEvent::Focused(false) => {
                 self.altgr = false;
@@ -5808,6 +5852,7 @@ impl ApplicationHandler<Command> for App {
                 events.extend(self.tree.cancel_pointer_drag());
                 let blurred = self.tree.blur();
                 events.extend(self.tree.blur_events(blurred));
+                self.tree.set_window_focused(false);
                 accessibility_changed = true;
             }
             _ => {}

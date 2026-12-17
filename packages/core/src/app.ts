@@ -1,7 +1,7 @@
 import type { AppBarEdge, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
 import { readFileSync } from "node:fs";
-import { environmentKey, initialViewport, setEnvironment, trackViewport } from "./viewport";
+import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, setEnvironment, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
 import { applyMediaEvent, quietMediaEvent, type MediaController } from "./media-element";
 import { BunFfiBridge, type NativeBridge } from "./bridge";
 import { NativeBytes, eventBytes } from "./bridge/bytes";
@@ -154,6 +154,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   }
   /** A window opened with openWindow: its opener shows the toasts and takes uncaught errors. */
   const openedWindow = !!(options.bridge && childWindowBridges.has(options.bridge));
+  // The system's look is asked for through this app's bridge, when something first reads it.
+  if (!openedWindow) setSystemAppearanceSource(bridge.systemAppearance ? () => bridge.systemAppearance!() : undefined);
+  /** `appearanceEpoch()` when the committed view compiled: a later one renders it again. */
+  let compiledAppearance = 0;
   let renderScope: object = {};
   /** The store() data this window's renders read: only changes to it render the window again. */
   const storeReads: StoreReads = new WeakMap();
@@ -215,8 +219,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     const compile = () => compileTree(
       (openedWindow ? (view: VNode) => view : withToasts)(drawnMenu ? withMenuBar(currentView(), jsx(AppMenuBar, { id: APP_MENU_BAR_ID, items: drawnMenu, onSelect: (id: string) => onNativeEvent({ type: "menu", id }) })) : currentView()), options.debug, renderer, options.componentAdapters, scope, !options.headless, viewport,
     );
+    const appearance = appearanceEpoch();
     const tracked = trackViewport(size, () => trackStoreReads(storeReads, () => withRenderScope(scope, () => inspector ? inspector.compile(compile) : compile())));
     const tree = tracked.value;
+    compiledAppearance = appearance;
+    // It asked the system for its look for the first time, and that changed what the theme resolves to.
+    if (appearanceEpoch() !== appearance) queueMicrotask(update);
     inspector?.decorate(tree);
     // `viewport()` read the size: the root reports it, and any change re-renders.
     if (tracked.readSize) { tree.usesViewport = true; tree.readsViewportSize = true; tree.document.root.reportSize = true; }
@@ -1208,9 +1216,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (!ended && (event.type === "position" || event.type === "speech")) device[event.type](event);
     if (!ended && event.type === "open") opens.deliver(event, event.initial);
 
-    if (event.type === "environment") {
-      setEnvironment(event);
-      if (!ended && committed?.environment !== undefined && committed.environment !== environmentKey()) update();
+    if (event.type === "environment" || event.type === "systemAppearance") {
+      const changed = event.type === "environment" ? setEnvironment(event) : setSystemAppearance(event);
+      if (changed) emitSystemAppearance(error => reportError(error, { source: "listener", event: "systemAppearance" }));
+      if (!ended && committed && ((committed.environment !== undefined && committed.environment !== environmentKey())
+        || compiledAppearance !== appearanceEpoch())) update();
     }
 
     if (!ended && committed && event.type === "size" && event.id === committed.document.root.id) {
@@ -1830,6 +1840,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   }
   try {
     committed = compileView();
+    // The system's contrast settings, read by native while the view compiled: under more
+    // contrast or a forced palette it compiles again, rather than the window's first
+    // `environment` event correcting its first frame.
+    const contrast = openedWindow ? undefined : bridge.contrast?.();
+    if (contrast && setSystemContrast(contrast)) committed = compileView();
     observed = nativeShadow(committed);
   } catch (error) {
     endLifecycle(renderScope);

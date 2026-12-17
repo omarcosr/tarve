@@ -739,9 +739,8 @@ func (c *compiler) windowOptions(p Props, style S) {
 	if c.window != nil {
 		panic("tarve: this bootstrap supports one Window per app")
 	}
-	if t, ok := p["theme"].(*Theme); ok && t != nil {
-		c.theme = t
-	}
+	c.theme = chooseTheme(p["theme"])
+	setRenderedTheme(c.theme)
 	c.t = sharedFor(c.theme)
 	c.font = c.intern(1, c.font.style)
 	width, height := numOr(p, "width", 1120), numOr(p, "height", 820)

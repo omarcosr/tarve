@@ -196,6 +196,10 @@ export const STYLE_KEYS = [
   "borderStartEndRadius",
   "borderEndStartRadius",
   "borderEndEndRadius",
+  "inactive",
+  "contrastMore",
+  "forcedColors",
+  "notForcedColors",
 ] as const;
 export type StyleKey = (typeof STYLE_KEYS)[number];
 
@@ -290,6 +294,9 @@ export const FOLDED_STYLE_KEYS = [
   "borderStartEndRadius",
   "borderEndStartRadius",
   "borderEndEndRadius",
+  "contrastMore",
+  "forcedColors",
+  "notForcedColors",
 ] as const;
 
 /** Keys only a text run's style carries. */
@@ -494,6 +501,10 @@ export const STYLE_KEY_KINDS = {
   borderStartEndRadius: "number",
   borderEndStartRadius: "number",
   borderEndEndRadius: "number",
+  inactive: "state",
+  contrastMore: "style",
+  forcedColors: "style",
+  notForcedColors: "style",
 } as const;
 
 /** The accepted strings of each enum key. */

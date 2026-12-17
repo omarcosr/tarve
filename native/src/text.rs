@@ -344,6 +344,7 @@ pub struct TextPaintHighlight {
 
 pub struct DiffPaintDecorations<'a> {
     pub selection: Option<(usize, usize)>,
+    pub selection_color: Color,
     pub highlights: &'a [TextPaintHighlight],
 }
 
@@ -1010,7 +1011,8 @@ fn compact(layout: Layout<TextBrush>) -> Layout<TextBrush> {
 
 /// Shapes a short text on a thread of its own, once: the system font collection, the default
 /// UI font and the shaper's tables load there while the window is being created, not in the
-/// first layout (about half of it).
+/// first layout (about half of it). The system's contrast settings, which the first view
+/// compiles against, are read there first (`system_appearance::prewarm`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prewarm() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1021,6 +1023,7 @@ pub(crate) fn prewarm() {
         let _ = std::thread::Builder::new()
             .name("tarve-text-prewarm".into())
             .spawn(|| {
+                crate::system_appearance::prewarm();
                 let Ok(node) = serde_json::from_value::<Node>(serde_json::json!({
                     "id": "prewarm", "kind": "text", "text": "Ag 0123456789", "children": []
                 })) else {
@@ -4143,7 +4146,7 @@ impl TextEngine {
                         target.fill(
                             Fill::NonZero,
                             Affine::scale(scale),
-                            crate::tree::color(node.string("selectionColor", "#dbeafe")),
+                            decorations.selection_color,
                             &Rect::new(
                                 text_x + box_rect.x0,
                                 y + box_rect.y0,

@@ -2149,6 +2149,10 @@ pub enum Command {
     TrayEvent {
         event: serde_json::Value,
     },
+    /// The desktop portal reported an appearance change (`system_appearance`).
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    SystemAppearanceChanged,
     FrameOverlay {
         enabled: bool,
     },

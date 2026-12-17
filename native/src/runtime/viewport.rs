@@ -211,14 +211,18 @@ impl App {
         }
     }
 
-    /// Sends the system environment (text size, motion, pointer) to the app: when the window
-    /// opens (`force`) and whenever it changed since.
+    /// Sends the system environment (text size, motion, pointer, contrast) to the app: when the
+    /// window opens (`force`) and whenever it changed since this window last sent it.
     pub(super) fn sync_environment(&mut self, force: bool) {
-        let previous = crate::environment::Environment::current();
-        let environment = crate::environment::read();
-        if !force && environment == previous {
+        // Before the window opened, its opening sends what is current then.
+        if !force && self.environment_sent.is_none() {
             return;
         }
+        let environment = crate::environment::read();
+        if !force && self.environment_sent == Some(environment) {
+            return;
+        }
+        self.environment_sent = Some(environment);
         if environment.apply() {
             self.tree.text_scale_changed();
             if let Some(window) = &self.window {
@@ -226,5 +230,23 @@ impl App {
             }
         }
         self.emit(vec![environment.event()]);
+    }
+
+    /// The system said its look changed (`system_appearance::changed`): the environment's
+    /// contrast is read again, and, once the app asked for them, the colour scheme and accent.
+    pub(super) fn sync_system_appearance(&mut self) {
+        let generation = crate::system_appearance::generation();
+        if generation == self.appearance_seen {
+            return;
+        }
+        self.appearance_seen = generation;
+        self.sync_environment(false);
+        if crate::system_appearance::watching() {
+            let appearance = crate::system_appearance::read();
+            if self.appearance_sent != Some(appearance) {
+                self.appearance_sent = Some(appearance);
+                self.emit(vec![appearance.event()]);
+            }
+        }
     }
 }

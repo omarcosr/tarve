@@ -1,6 +1,7 @@
 package tarve
 
 import (
+	"encoding/json"
 	"errors"
 	"runtime"
 	"unsafe"
@@ -13,8 +14,8 @@ import (
 type library struct {
 	abi, start, send, wait, lastError, join uintptr
 	bytesPut, bytesRelease                  uintptr
-	// prewarm is optional (0 in older libraries).
-	prewarm uintptr
+	// prewarm, appearance and contrast are optional (0 in older libraries).
+	prewarm, appearance, contrast uintptr
 }
 
 func openLibrary(path string) (*library, error) {
@@ -36,7 +37,41 @@ func openLibrary(path string) (*library, error) {
 		}
 	}
 	l.prewarm, _ = dlsym(handle, "tarve_prewarm")
+	l.appearance, _ = dlsym(handle, "tarve_system_appearance")
+	l.contrast, _ = dlsym(handle, "tarve_contrast")
 	return l, nil
+}
+
+// systemAppearance is tarve_system_appearance's answer (the system's colour scheme, accent colour
+// and contrast); from then on the window sends "systemAppearance" events. Nil without one.
+func (l *library) systemAppearance() map[string]any {
+	return l.askJSON(l.appearance)
+}
+
+// systemContrast is tarve_contrast's answer: the system's contrast settings (highContrast,
+// forcedColors), read on a native thread since tarve_prewarm. Nil while the system asks for
+// neither more contrast nor a palette.
+func (l *library) systemContrast() map[string]any {
+	return l.askJSON(l.contrast)
+}
+
+// askJSON is the JSON object an entry point writes into a buffer; nil when it is absent, fails or
+// writes nothing.
+func (l *library) askJSON(fn uintptr) map[string]any {
+	if fn == 0 {
+		return nil
+	}
+	buf := make([]byte, 1024)
+	n := l.bytesCall(fn, buf)
+	if n < -1 {
+		buf = make([]byte, -n)
+		n = l.bytesCall(fn, buf)
+	}
+	var answer map[string]any
+	if n <= 0 || json.Unmarshal(buf[:n], &answer) != nil {
+		return nil
+	}
+	return answer
 }
 
 func status(r uintptr) int32 { return int32(uint32(r)) }

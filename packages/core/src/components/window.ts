@@ -1,6 +1,6 @@
 import type { DesktopWidget, WindowActivation, WindowBackdrop, WindowBackdropOptions, WindowChrome, WindowLevel, WindowPosition } from "../protocol";
 import type { VNode } from "../jsx-runtime";
-import { theme, type ThemeDefinition } from "../theme";
+import { theme, type ThemeChoice } from "../theme";
 import { container, type ViewProps } from "./layout";
 
 export interface WindowProps extends ViewProps {
@@ -80,7 +80,12 @@ export interface WindowProps extends ViewProps {
    * (see `WindowBackdropOptions`).
    */
   backdrop?: WindowBackdrop | WindowBackdropOptions;
-  theme?: ThemeDefinition;
+  /**
+   * The theme its tokens resolve to. `"system"` takes the built-in light or dark theme as the
+   * system's setting says, switching when it changes; `{ light, dark }` does the same with
+   * two themes of the app's.
+   */
+  theme?: ThemeChoice;
   onCloseRequest?: (event: WindowCloseRequestEvent) => void;
 }
 

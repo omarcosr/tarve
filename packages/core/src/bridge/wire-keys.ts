@@ -198,6 +198,10 @@ export const STYLE_KEYS: readonly (readonly [name: string, values?: readonly str
   ["borderStartEndRadius"],
   ["borderEndStartRadius"],
   ["borderEndEndRadius"],
+  ["inactive"],
+  ["contrastMore"],
+  ["forcedColors"],
+  ["notForcedColors"],
 ];
 
 /** Node fields by wire id (`NODE_PROPS`). */

@@ -56,7 +56,7 @@ describe("viewport", () => {
     expect(read.value).toEqual({ width: 411, height: 860, orientation: "portrait", pointer: "coarse", fontScale: 1.3, reducedMotion: false });
     expect(read.readSize && read.readEnvironment).toBe(true);
     expect(trackViewport({ width: 1, height: 1 }, () => 0).readSize).toBe(false);
-    expect(environmentKey()).toBe("1.3|false|coarse");
+    expect(environmentKey()).toBe("1.3|false|coarse|false||");
   });
 
   test("a memoized subtree that reads viewport() recompiles on any resize", () => {

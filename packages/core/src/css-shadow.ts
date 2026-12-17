@@ -1,4 +1,4 @@
-import type { BoxShadow, ConicGradient, ConicGradientStop, Gradient, GradientCentre, GradientLength, GradientSide, GradientStop, RadialExtent, TextShadow, Transform } from "./protocol";
+import type { BoxShadow, ConicGradient, ConicGradientStop, Gradient, GradientCentre, GradientLength, GradientSide, GradientStop, RadialExtent, SystemColors, TextShadow, Transform } from "./protocol";
 
 /** Every CSS named colour, packed as "name hex …" and expanded once. */
 const NAMED: Record<string, string> = Object.fromEntries(
@@ -6,6 +6,11 @@ const NAMED: Record<string, string> = Object.fromEntries(
     .split(" ")
     .flatMap((word, index, words) => (index % 2 === 0 ? [[word, `#${words[index + 1]}`]] : [])),
 );
+
+/** CSS system colours by lowercase name; the theme resolves them (theme.ts `systemColor`). */
+export const SYSTEM_COLOR_NAMES: ReadonlyMap<string, "accentColor" | "accentColorText" | keyof SystemColors> = new Map(([
+  "accentColor", "accentColorText", "canvas", "canvasText", "highlight", "highlightText", "buttonFace", "buttonText", "grayText", "linkText",
+] as const).map(name => [name.toLowerCase(), name]));
 
 function hex2(value: number): string {
   return Math.round(Math.min(255, Math.max(0, value))).toString(16).padStart(2, "0");
@@ -32,12 +37,13 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
 
 /**
  * CSS colour → "#rrggbbaa". Hex, rgb()/rgba(), hsl()/hsla() and a few names are
- * converted; theme tokens (`var(--…)`) pass through for theme resolution.
+ * converted; theme tokens (`var(--…)`) and system colours (`AccentColor`) pass through for theme resolution.
  */
 export function cssColor(value: string): string {
   const input = value.trim().toLowerCase();
   if (input.startsWith("var(")) return value.trim();
   if (Object.hasOwn(NAMED, input)) return NAMED[input]!;
+  if (SYSTEM_COLOR_NAMES.has(input)) return value.trim();
   if (/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/.test(input)) {
     const digits = input.slice(1);
     return digits.length <= 4 ? `#${[...digits].map(d => d + d).join("")}` : input;

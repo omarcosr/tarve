@@ -1,5 +1,5 @@
-import { extendTailwind, LogicalCascade, viewport } from "@tarve/core";
-import { camelCase, parseDeclarations, styleDependencies, windowInstance, type TElement } from "./dom";
+import { extendTailwind, LogicalCascade, onSystemAppearanceChange, systemAppearance, viewport, type SystemAppearance } from "@tarve/core";
+import { camelCase, documentInstance, parseDeclarations, restyleAll, styleDependencies, windowInstance, type TElement } from "./dom";
 import { ancestorState, parseSelectorList, ruleState, selectorMatches, usesHas, type PseudoElement, type Selector } from "./selectors";
 
 /**
@@ -732,9 +732,12 @@ function splitSelectors(prelude: string): string[] {
   return out.filter(Boolean);
 }
 
-type MediaTest = { min?: number; max?: number; dark?: boolean; orientation?: "portrait" | "landscape"; minHeight?: number; maxHeight?: number; reducedMotion?: boolean; displayMode?: "fullscreen" | "standalone" | "minimal-ui" | "browser" };
+type MediaTest = {
+  min?: number; max?: number; dark?: boolean; orientation?: "portrait" | "landscape"; minHeight?: number; maxHeight?: number; reducedMotion?: boolean;
+  displayMode?: "fullscreen" | "standalone" | "minimal-ui" | "browser"; moreContrast?: boolean; forcedColors?: boolean;
+};
 
-/** Width/height/orientation/color-scheme media queries; undefined for anything else. */
+/** Width/height/orientation/color-scheme/contrast media queries; undefined for anything else. */
 function parseMedia(condition: string): MediaTest | undefined {
   const test: MediaTest = {};
   for (const part of condition.replace(/^(only\s+)?(screen|all)\s*(and\s*)?/i, "").split(/\s+and\s+/i)) {
@@ -752,6 +755,8 @@ function parseMedia(condition: string): MediaTest | undefined {
     else if (name === "prefers-reduced-motion" && (value === "reduce" || value === "no-preference")) test.reducedMotion = value === "reduce";
     // A Tarve window is an installed app: `standalone`, or `fullscreen` while it fills the screen.
     else if (name === "display-mode" && /^(fullscreen|standalone|minimal-ui|browser)$/.test(value!)) test.displayMode = value as MediaTest["displayMode"];
+    else if (name === "prefers-contrast" && (value === "more" || value === "no-preference")) test.moreContrast = value === "more";
+    else if (name === "forced-colors" && (value === "active" || value === "none")) test.forcedColors = value === "active";
     else return undefined;
   }
   return test;
@@ -764,10 +769,23 @@ function mediaMatches(test: MediaTest): boolean {
   if (test.minHeight !== undefined && height < test.minHeight) return false;
   if (test.maxHeight !== undefined && height > test.maxHeight) return false;
   if (test.orientation && (test.orientation === "portrait") !== (height >= width)) return false;
-  if (test.dark !== undefined && test.dark !== windowInstance._dark) return false;
+  if (test.dark !== undefined && test.dark !== (appearance().colorScheme === "dark")) return false;
   if (test.reducedMotion !== undefined && test.reducedMotion !== viewport().reducedMotion) return false;
   if (test.displayMode !== undefined && test.displayMode !== (windowInstance._fullscreen ? "fullscreen" : "standalone")) return false;
+  if (test.moreContrast !== undefined && test.moreContrast !== appearance().highContrast) return false;
+  if (test.forcedColors !== undefined && test.forcedColors !== (appearance().forcedColors !== undefined)) return false;
   return true;
+}
+
+let followingAppearance = false;
+
+/** The system's look, for `prefers-color-scheme`, `prefers-contrast` and `forced-colors`: from the first read on, its changes restyle the app. */
+function appearance(): SystemAppearance {
+  if (!followingAppearance) {
+    followingAppearance = true;
+    onSystemAppearanceChange(() => restyleAll(documentInstance));
+  }
+  return systemAppearance();
 }
 
 interface Entry {
@@ -872,7 +890,7 @@ export function registerCss(rules: readonly CssRule[]): void {
       if (variables.length || rule.declarations.some(([, value]) => value.includes("var("))) customProperties = true;
       if (rule.declarations.some(([, value]) => /\d[dsl]?(vw|vh|vmin|vmax)\b/.test(value))) viewportUnits = true;
       if (media) for (const value of [media.min, media.max, media.minHeight, media.maxHeight]) if (value !== undefined) mediaThresholds.add(value);
-      if (media?.dark !== undefined) colorScheme = true;
+      if (media?.dark !== undefined || media?.moreContrast !== undefined || media?.forcedColors !== undefined) colorScheme = true;
       if (media?.displayMode !== undefined) displayModeRules = true;
       // Restyle what a change can affect: descendants for ancestor selectors and
       // inherited custom properties, siblings for `+`, `~` and :nth-child().
@@ -949,7 +967,7 @@ export function resizeRestyles(before: { width: number; height: number }, after:
   return false;
 }
 
-/** Whether a `prefers-color-scheme` rule exists (a theme change restyles the app). */
+/** Whether a `prefers-color-scheme`, `prefers-contrast` or `forced-colors` rule exists (a change of the system's look restyles the app). */
 export function usesColorScheme(): boolean {
   return colorScheme;
 }

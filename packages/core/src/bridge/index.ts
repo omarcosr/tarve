@@ -7,6 +7,7 @@ import { NativeEventReader } from "./events";
 import { NodeSetsCommand } from "../app/node-sets";
 import { setRawBytePayloads, type ByteHandles } from "./bytes";
 import { encodingFor, libraryCanvasEngine, type CanvasEngine } from "../canvas-engine";
+import type { SystemAppearanceAnswer, SystemContrast } from "../viewport";
 
 export interface NativeBridge {
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void;
@@ -24,6 +25,19 @@ export interface NativeBridge {
    * reports what fails.
    */
   prewarm?(renderer: "auto" | "gpu" | "cpu"): void;
+  /**
+   * Asks the system for its look (colour scheme, accent colour, contrast), synchronously, before
+   * or after `start`; from then on native sends `systemAppearance` events when it changes.
+   * Optional: without it the app sees a light system with no accent.
+   */
+  systemAppearance?(): SystemAppearanceAnswer | undefined;
+  /**
+   * The system's contrast settings, synchronously, after `prewarm` and the first view's compile
+   * (they are read meanwhile): undefined while the system asks for neither more contrast nor a
+   * palette. A forced palette compiles the first view again before the window opens. Optional:
+   * without it the window's `environment` event brings them.
+   */
+  contrast?(): SystemContrast | undefined;
 }
 
 export interface BunFfiBridgeOptions {
@@ -344,6 +358,36 @@ export class BunFfiBridge implements NativeBridge {
     }
     this.prewarmed = { library, path };
     library.symbols.tarve_prewarm?.(renderer === "gpu" ? 1 : renderer === "cpu" ? 2 : 0);
+  }
+
+  systemAppearance(): SystemAppearanceAnswer | undefined {
+    return this.askJson("systemAppearance", "tarve_system_appearance") as SystemAppearanceAnswer | undefined;
+  }
+
+  contrast(): SystemContrast | undefined {
+    // Every app asks once before its first view; the usual answer, nothing, takes one call and no
+    // askJson (half the cost of a first call through it).
+    const ask = (this.library ?? this.prewarmed?.library)?.symbols.tarve_contrast;
+    if (!ask || ask(this.sendBuffer, this.sendBuffer.length) === 0) return undefined;
+    return this.askJson("contrast", "tarve_contrast") as SystemContrast | undefined;
+  }
+
+  /**
+   * The JSON answer of an entry point of the loaded library; undefined before it loaded, in one
+   * without it, or when it answers nothing.
+   */
+  private askJson(what: string, symbol: "tarve_system_appearance" | "tarve_contrast"): unknown {
+    const library = this.library ?? this.prewarmed?.library;
+    const ask = library?.symbols[symbol];
+    if (!library || !ask) return undefined;
+    let buffer = this.sendBuffer;
+    let length = ask(buffer, buffer.length);
+    if (length < -1) {
+      buffer = new Uint8Array(-length);
+      length = ask(buffer, buffer.length);
+    }
+    if (length < 0) throw new Error(`${what}: ${nativeLibraryError(library).message}`);
+    return length === 0 ? undefined : JSON.parse(this.decoder.decode(buffer.subarray(0, length)));
   }
 
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {

@@ -10355,3 +10355,113 @@ fn editing_chords_stay_with_a_focused_text_field() {
         ctrl | ModifiersState::ALT
     ));
 }
+
+#[test]
+fn an_inactive_window_restyles_and_greys_its_default_selection_without_a_layout() {
+    let fills = |tree: &mut Tree| {
+        let mut recorder = PaintRecorder::default();
+        tree.paint(1.0, &mut recorder);
+        recorder
+            .fills
+            .iter()
+            .map(|(colour, _)| colour.to_rgba8().to_u8_array())
+            .collect::<Vec<_>>()
+    };
+    let window = |window_style: serde_json::Value, text_style: serde_json::Value| {
+        let badge = node(
+            "badge",
+            "view",
+            json!({"width": 40, "height": 20, "background": "#00ff00", "inactive": {"background": "#808080"}}),
+            vec![],
+        );
+        let mut style = json!({"width": 200, "fontSize": 14, "userSelect": "text"});
+        style
+            .as_object_mut()
+            .unwrap()
+            .extend(text_style.as_object().unwrap().clone());
+        let mut text = node("text", "text", style, vec![]);
+        text.text = "Selectable words".into();
+        let mut tree = Tree::new(node("root", "window", window_style, vec![badge, text]));
+        tree.compute(300.0, 120.0).unwrap();
+        tree.scene(1.0);
+        let rect = tree.entries["text"].rect;
+        tree.pointer_move(rect.x0 + 1.0, rect.y0 + 6.0);
+        tree.pointer_down();
+        tree.pointer_move(rect.x1 - 1.0, rect.y0 + 6.0);
+        tree.pointer_up();
+        assert_eq!(tree.selected_text().as_deref(), Some("Selectable words"));
+        tree
+    };
+    let mut tree = window(json!({}), json!({}));
+    let active = fills(&mut tree);
+    assert!(active.contains(&[0, 255, 0, 255]));
+    assert!(
+        active.contains(&[0xdb, 0xea, 0xfe, 255]),
+        "the default selection"
+    );
+    let layouts = tree.layouts;
+    tree.set_window_focused(false);
+    let inactive = fills(&mut tree);
+    assert!(
+        inactive.contains(&[128, 128, 128, 255]),
+        "the inactive style"
+    );
+    // #dbeafe's grey of the same relative luminance (0.8106): its lightness, without its colour.
+    assert!(inactive.contains(&[0xe8, 0xe8, 0xe8, 255]), "{inactive:?}");
+    assert!(!inactive.contains(&[0xdb, 0xea, 0xfe, 255]));
+    assert_eq!(tree.layouts, layouts, "a focus change only repaints");
+    tree.set_window_focused(true);
+    let again = fills(&mut tree);
+    assert!(again.contains(&[0, 255, 0, 255]) && again.contains(&[0xdb, 0xea, 0xfe, 255]));
+
+    // The window's inactive selection colour takes the grey's place.
+    let mut themed = window(
+        json!({"inactive": {"selectionColor": "#aabbcc"}}),
+        json!({}),
+    );
+    themed.set_window_focused(false);
+    assert!(fills(&mut themed).contains(&[0xaa, 0xbb, 0xcc, 255]));
+
+    // An authored selection colour stays as authored, the window's inactive colour or not…
+    let mut authored = window(
+        json!({"inactive": {"selectionColor": "#aabbcc"}}),
+        json!({"selectionColor": "#3366ff"}),
+    );
+    authored.set_window_focused(false);
+    let kept = fills(&mut authored);
+    assert!(kept.contains(&[0x33, 0x66, 0xff, 255]), "{kept:?}");
+    assert!(!kept.contains(&[0xaa, 0xbb, 0xcc, 255]));
+    // …unless its own inactive colour says otherwise.
+    let mut own = window(
+        json!({}),
+        json!({"selectionColor": "#3366ff", "inactive": {"selectionColor": "#ff9900"}}),
+    );
+    own.set_window_focused(false);
+    assert!(fills(&mut own).contains(&[0xff, 0x99, 0x00, 255]));
+}
+
+#[test]
+fn a_scripted_window_blur_reports_focus_and_applies_inactive_styles() {
+    let mut tree = Tree::new(root(vec![node(
+        "badge",
+        "view",
+        json!({"width": 40, "height": 20, "background": "#00ff00", "inactive": {"background": "#808080"}}),
+        vec![],
+    )]));
+    tree.compute(200.0, 100.0).unwrap();
+    let events = tree.script_window_focus(false);
+    assert_eq!(events[0]["type"], "windowFocus");
+    assert_eq!(events[0]["focused"], false);
+    assert!(
+        tree.script_window_focus(false).is_empty(),
+        "already inactive"
+    );
+    let mut recorder = PaintRecorder::default();
+    tree.paint(1.0, &mut recorder);
+    assert!(
+        recorder
+            .fills
+            .iter()
+            .any(|(colour, _)| *colour == vello::peniko::Color::from_rgb8(128, 128, 128))
+    );
+}

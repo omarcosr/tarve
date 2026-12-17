@@ -1,4 +1,4 @@
-import { Window, systemDragInput, type AppOptions, type DragDataInput, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type SystemDragOptions, type ThemeDefinition, type TouchSelectionSnapshot, type VNode } from "@tarve/core";
+import { Window, systemDragInput, type AppOptions, type DragDataInput, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type SystemDragOptions, type ThemeChoice, type TouchSelectionSnapshot, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
 import {
   createHeadlessApp,
@@ -9,6 +9,7 @@ import {
   type HeadlessRuntimeOptions,
   type ImageSnapshotOptions,
   type SceneNode,
+  type SimulatedSystemAppearance,
 } from "@tarve/headless";
 import { TestElement, type ElementHost } from "./element";
 import { bindQueries, type Queries, type WaitForOptions } from "./queries";
@@ -22,7 +23,7 @@ type NodeBox = Awaited<ReturnType<HeadlessApp["inspect"]>>["nodes"][number];
 
 export interface RenderOptions extends Omit<AppOptions, "bridge" | "debug" | "headless">, HeadlessBridgeOptions, HeadlessRuntimeOptions {
   /** Theme of the Window wrapped around a view that is not a Window. */
-  theme?: ThemeDefinition;
+  theme?: ThemeChoice;
 }
 
 /** Where an event goes: an element, or a node id in the render. */
@@ -108,6 +109,10 @@ export interface FireEvent {
   touchDrag(from: Target | Point, to: Point, options?: TouchDragOptions): Promise<void>;
   /** Delivers a native event to the app as the native tree would (`{ type: "change", id, value }`…). */
   native(event: NativeEvent): Promise<void>;
+  /** The window becomes (`true`) or stops being (`false`) the active one, as when the user switches apps: `inactive` styles apply while it is not. */
+  windowFocus(focused: boolean): Promise<void>;
+  /** The system changes its look (light or dark, accent colour, contrast), with the events a window gets from the system. */
+  systemAppearance(change: SimulatedSystemAppearance): Promise<void>;
 }
 
 export interface RenderResult extends Queries {
@@ -419,6 +424,14 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
       bridge.emit(event);
       await settle();
     },
+    async windowFocus(focused) {
+      bridge.setWindowFocused(focused);
+      await settle();
+    },
+    async systemAppearance(change) {
+      bridge.setSystemAppearance(change);
+      await settle();
+    },
   };
 
   const queries = bindQueries({ elements, debug, waitFor });
@@ -497,6 +510,8 @@ export const fireEvent: FireEvent = {
   longPress: (target) => ownerOfPlace(target).fireEvent.longPress(target),
   touchDrag: (from, to, options) => ownerOfPlace(from).fireEvent.touchDrag(from, to, options),
   native: (event) => latest().fireEvent.native(event),
+  windowFocus: (focused) => latest().fireEvent.windowFocus(focused),
+  systemAppearance: (change) => latest().fireEvent.systemAppearance(change),
 };
 
 /** The render input at `place` goes to: a point is the latest render's. */

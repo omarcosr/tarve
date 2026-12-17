@@ -377,7 +377,9 @@ func TextArea(p Props) *VNode {
 	if p["wrap"] == "off" {
 		base["whiteSpace"] = "pre"
 	}
-	q["style"] = merge(base, styleOf(p))
+	style := styleOf(p)
+	inactiveSelection(base, style)
+	q["style"] = merge(base, style)
 	return nativeJsx("textarea", q)
 }
 

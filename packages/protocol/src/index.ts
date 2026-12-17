@@ -321,6 +321,14 @@ export interface Style extends StateStyle {
   /** Applied while this box or a descendant has focus (CSS `:focus-within`). */
   focusWithin?: StateStyle;
   /**
+   * Applied while the window is not the active one (Tailwind `inactive:`). Native switches it on
+   * focus changes without a layout. `inactive.selectionColor` colours selections then. Without
+   * it an authored `selectionColor` stays, as in Chrome, and the default selection colour turns
+   * to the window's `inactive.selectionColor`, else to the grey of its relative luminance, as
+   * the systems draw it.
+   */
+  inactive?: StateStyle;
+  /**
    * Position among the parent's element children: `first`, `last`, `odd`, `even` (1-based, as CSS
    * `:nth-child`). Folded by the reconciler; the native tree never sees these keys.
    */
@@ -341,6 +349,12 @@ export interface Style extends StateStyle {
    * like Tailwind's `dark:`. The reconciler folds them in; the native tree never sees the key.
    */
   dark?: Omit<Style, "dark">;
+  /** The system asks for more contrast (CSS `prefers-contrast: more`, Tailwind `contrast-more:`); folded by the reconciler. */
+  contrastMore?: Omit<Style, "dark">;
+  /** The system forces its own palette (Windows high contrast themes: CSS `forced-colors: active`, Tailwind `forced-colors:`); folded by the reconciler. */
+  forcedColors?: Omit<Style, "dark">;
+  /** No palette is forced (CSS `not (forced-colors: active)`, Tailwind `not-forced-colors:`); folded by the reconciler. */
+  notForcedColors?: Omit<Style, "dark">;
   /**
    * `none` lets the pointer fall through this box, as CSS `pointer-events: none`. It inherits:
    * children without their own value fall through too, a child with `auto` takes the pointer again.
@@ -844,10 +858,26 @@ export type NativeCommand =
    * `key` `ContextMenu` is the Menu key (Shift+F10). `menu` chooses the item `text` (an `EditMenuAction`) of the open edit menu, as a click on it would.
    * `dragOver`/`drop`/`dragLeave`: a drag from another app carrying `data` at `x`, `y`, whose source allows `effects` (all when absent).
    * `pointerType` (`mouse` by default, `touch`, `pen`): what moves and presses, as a finger's or a pen's input reaches the tree after the touch gestures (a tap is a move, a `down` and an `up`); `longPress` on a touch `down`: the finger was held still first (on text it selects the word).
+   * `windowFocus`/`windowBlur`: the window becomes or stops being the active one, as when the system activates another (`windowFocus` events, `inactive` styles).
    */
-  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key" | "menu" | "dragOver" | "drop" | "dragLeave"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number; data?: NativeDragData; effects?: Exclude<DropEffect, "none">[]; pointerType?: "mouse" | "touch" | "pen"; longPress?: boolean }
+  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key" | "menu" | "dragOver" | "drop" | "dragLeave" | "windowFocus" | "windowBlur"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number; data?: NativeDragData; effects?: Exclude<DropEffect, "none">[]; pointerType?: "mouse" | "touch" | "pen"; longPress?: boolean }
   /** Drags `id`'s data out to other apps while the press that started it is held; the picture under the pointer is `dragImage`, else `id` as it shows. Answered by `dragOut`. */
   | { type: "startDrag"; requestId: string; id: string; data: NativeDragData; dragImage?: NativeImageSource; effects?: Exclude<DropEffect, "none">[] };
+/**
+ * The colours a system forcing its palette asks for (Windows high contrast themes), by their CSS
+ * system colour names: `canvas` (Window), `canvasText` (WindowText), `highlight`/`highlightText`
+ * (selected items), `buttonFace`/`buttonText`, `grayText` (disabled) and `linkText` (HotTrack).
+ */
+export interface SystemColors {
+  canvas: string; canvasText: string; highlight: string; highlightText: string;
+  buttonFace: string; buttonText: string; grayText: string; linkText: string;
+}
+/** The OS colour scheme and accent colour (`systemAppearance` event, `tarve_system_appearance`). */
+export interface NativeSystemAppearance {
+  colorScheme: "light" | "dark";
+  /** `#rrggbb`; absent where the system has none. */
+  accentColor?: string;
+}
 /** An item of the built-in edit menu of text fields and selectable text. */
 export type EditMenuAction = "undo" | "redo" | "cut" | "copy" | "paste" | "delete" | "selectAll";
 /** The open built-in edit menu (drawn by the tree; Windows shows its own popup menu for real input instead): its box and items in window coordinates. */
@@ -1023,8 +1053,15 @@ type NativeEventBody =
    */
   | NativeSurfaceEvent
   | NativeSceneEvent
-  /** The system text size, motion preference and pointer: when the window opens and when they change. */
-  | { type: "environment"; fontScale: number; reducedMotion: boolean; pointer: "coarse" | "fine" }
+  /**
+   * The system text size, motion preference, pointer and contrast: when the window opens and when
+   * they change. `highContrast`: the system asks for more contrast; `forcedColors`: the palette a
+   * Windows high contrast theme forces, while one is on. On Linux `highContrast` comes from the XDG
+   * desktop portal, followed only once the app asked for the system's look (`tarve_system_appearance`).
+   */
+  | { type: "environment"; fontScale: number; reducedMotion: boolean; pointer: "coarse" | "fine"; highContrast?: boolean; forcedColors?: SystemColors }
+  /** The OS colour scheme or accent colour changed, once the app asked for them (`tarve_system_appearance`). */
+  | ({ type: "systemAppearance" } & NativeSystemAppearance)
   | { type: "pointerMove"; id: string; x: number; y: number }
   | { type: "pointerLeave"; id: string }
   | { type: "virtualListScrollToItem"; id: string; index: number; offset: number; smooth?: boolean }

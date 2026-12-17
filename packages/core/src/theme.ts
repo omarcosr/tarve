@@ -1,5 +1,6 @@
-import type { BackdropFilterFunction, BoxShadow, FilterFunction, FilterObject, Gradient, StateStyle, Style, StyleAnimation, SyntaxTheme } from "./protocol";
-import { cssColor, GRADIENT, normalizeGradient, parseBoxShadow, parseGradient, parseTextShadow, parseTransform } from "./css-shadow";
+import type { BackdropFilterFunction, BoxShadow, FilterFunction, FilterObject, Gradient, StateStyle, Style, StyleAnimation, SyntaxTheme, SystemColors } from "./protocol";
+import { cssColor, GRADIENT, normalizeGradient, parseBoxShadow, parseGradient, parseTextShadow, parseTransform, SYSTEM_COLOR_NAMES } from "./css-shadow";
+import { appearanceEpoch, currentContrast, readSystemColors, systemAppearance, type ColorScheme } from "./viewport";
 
 export interface ThemeColors {
   background: string;
@@ -42,12 +43,24 @@ export interface ThemeColors {
   disabledForeground: string;
   placeholder: string;
   selection: string;
+  /**
+   * The built-in fields' selection while the window is not the active one. Without it, `selection`'s
+   * grey (of the same relative luminance), as the systems draw it.
+   */
+  selectionInactive?: string;
   scrollbar: string;
   overlay: string;
   imagePlaceholder: string;
   sliderThumb: string;
   windowCloseHover: string;
   windowCloseActive: string;
+  /**
+   * The accent colour, and text on it. The built-in themes take the system's (`AccentColor`,
+   * `AccentColorText`, as CSS names them), which follows its changes; `ACCENT_FALLBACK` where the
+   * system has none. A theme may set its own.
+   */
+  accent: string;
+  accentForeground: string;
 }
 
 export interface ThemeDefinition {
@@ -118,12 +131,15 @@ export const lightTheme: ThemeDefinition = {
     disabledForeground: "#a1a1aa",
     placeholder: "#a1a1aa",
     selection: "#dbeafe",
+    selectionInactive: "#e8e8e8",
     scrollbar: "#d4d4d8",
     overlay: "#00000066",
     imagePlaceholder: "#f4f4f5",
     sliderThumb: "#ffffff",
     windowCloseHover: "#e81123",
     windowCloseActive: "#c50f1f",
+    accent: "AccentColor",
+    accentForeground: "AccentColorText",
   },
 };
 
@@ -173,18 +189,24 @@ export const darkTheme: ThemeDefinition = {
     disabledForeground: "#71717a",
     placeholder: "#71717a",
     selection: "#1e3a5f",
+    selectionInactive: "#393939",
     scrollbar: "#52525b",
     overlay: "#00000099",
     imagePlaceholder: "#18181b",
     sliderThumb: "#fafafa",
     windowCloseHover: "#e81123",
     windowCloseActive: "#c50f1f",
+    accent: "AccentColor",
+    accentForeground: "AccentColorText",
   },
 };
 
 export function createTheme(overrides: ThemeOverrides = {}, base: ThemeDefinition = lightTheme): ThemeDefinition {
+  const colors = { ...base.colors, ...overrides.colors };
+  // A new selection without its own inactive colour turns its own grey, not the base selection's.
+  if (overrides.colors?.selection !== undefined && overrides.colors.selectionInactive === undefined) delete colors.selectionInactive;
   return {
-    colors: { ...base.colors, ...overrides.colors },
+    colors,
     syntax: { ...base.syntax, ...overrides.syntax },
     focusOutline: { ...defaultFocusOutline, ...base.focusOutline, ...overrides.focusOutline },
   };
@@ -196,6 +218,129 @@ export const Theme = {
     return createTheme(overrides, base);
   },
 } as const;
+
+/** A light and a dark theme, for the system's setting to choose between. */
+export interface SystemThemes { light: ThemeDefinition; dark: ThemeDefinition }
+
+/**
+ * A window's `theme`: a theme, `"system"` (the built-in light and dark themes, following the
+ * system's light or dark setting live) or a light and dark pair following it the same way.
+ */
+export type ThemeChoice = ThemeDefinition | "system" | SystemThemes;
+
+/** The theme `choice` stands for now. A choice that follows the system reads its setting (`systemAppearance`). */
+export function chooseTheme(choice: ThemeChoice | undefined): ThemeDefinition {
+  let chosen: ThemeDefinition;
+  if (choice === undefined) chosen = lightTheme;
+  else if (choice === "system") chosen = systemAppearance().colorScheme === "dark" ? darkTheme : lightTheme;
+  else if (typeof choice === "object" && choice !== null && "colors" in choice) chosen = choice;
+  else if (typeof choice === "object" && choice !== null && choice.light?.colors && choice.dark?.colors) {
+    chosen = systemAppearance().colorScheme === "dark" ? choice.dark : choice.light;
+  } else throw new TypeError(`Window theme must be a theme, "system" or { light, dark } themes`);
+  return systemColored(contrasted(chosen));
+}
+
+const contrastedThemes = new WeakMap<ThemeDefinition, { key: string; theme: ThemeDefinition }>();
+
+/**
+ * `selected` under the system's contrast settings, so that focus rings and borders stay visible:
+ * with more contrast asked for, rings take the text colour and borders the muted text colour; with
+ * a forced palette (a Windows high contrast theme), the theme's colours take the palette's, as a
+ * browser's built-in styles do. Unchanged otherwise. On Linux more contrast is known only once the
+ * app uses the system's look (viewport.ts).
+ */
+function contrasted(selected: ThemeDefinition): ThemeDefinition {
+  const { highContrast, forcedColors: forced } = currentContrast();
+  if (!highContrast && !forced) return selected;
+  const key = forced ? Object.values(forced).join(",") : "more";
+  const known = contrastedThemes.get(selected);
+  if (known?.key === key) return known.theme;
+  const { colors } = selected;
+  const adapted: Partial<ThemeColors> = forced ? {
+    background: forced.canvas, card: forced.canvas, muted: forced.canvas, imagePlaceholder: forced.canvas, disabled: forced.canvas,
+    input: forced.buttonFace, secondary: forced.buttonFace, secondaryHover: forced.buttonFace, secondaryActive: forced.buttonFace, sliderThumb: forced.buttonFace,
+    foreground: forced.canvasText, mutedForeground: forced.canvasText, secondaryForeground: forced.buttonText, destructiveText: forced.canvasText,
+    border: forced.canvasText, scrollbar: forced.canvasText, ring: forced.highlight, ringSoft: forced.highlight, selection: forced.highlight, selectionInactive: forced.highlight,
+    primary: forced.highlight, primaryHover: forced.highlight, primaryActive: forced.highlight, primaryForeground: forced.highlightText,
+    destructive: forced.highlight, destructiveHover: forced.highlight, destructiveActive: forced.highlight, destructiveForeground: forced.highlightText,
+    accent: forced.highlight, accentForeground: forced.highlightText, disabledForeground: forced.grayText, placeholder: forced.grayText,
+  } : { ring: colors.foreground, ringSoft: colors.foreground, border: colors.mutedForeground };
+  const theme: ThemeDefinition = { ...selected, colors: { ...colors, ...adapted } };
+  contrastedThemes.set(selected, { key, theme });
+  return theme;
+}
+
+const systemColoredThemes = new WeakMap<ThemeDefinition, { epoch: number; theme: ThemeDefinition }>();
+
+/**
+ * `selected`, as a new object each time the system colours it resolved (`AccentColor`, `Canvas`…)
+ * may have changed (`appearanceEpoch`): resolved styles are cached per theme object, and memoized
+ * views per theme.
+ */
+function systemColored(selected: ThemeDefinition): ThemeDefinition {
+  const epoch = appearanceEpoch();
+  if (epoch === 0) return selected;
+  let entry = systemColoredThemes.get(selected);
+  if (entry?.epoch !== epoch) systemColoredThemes.set(selected, entry = { epoch, theme: { ...selected } });
+  return entry.theme;
+}
+
+/** Relative luminance (0–1) of `#rgb`/`#rrggbb`, or null for other colors. */
+export function luminance(color: string): number | null {
+  const hex = color.trim().replace(/^#/, "");
+  const full = hex.length === 3 || hex.length === 4 ? [...hex.slice(0, 3)].map(c => c + c).join("") : hex.slice(0, 6);
+  if (!/^[0-9a-f]{6}$/i.test(full)) return null;
+  const [r, g, b] = [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16) / 255);
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
+/**
+ * Whether `selected` is a dark theme (its background is dark): what `dark` styles, CSS system
+ * colours and `colorScheme()` follow, the one answer to "is this UI dark".
+ */
+export function themeColorScheme(selected: ThemeDefinition): ColorScheme {
+  const themed = luminance(selected.colors.background);
+  return themed !== null && themed < 0.5 ? "dark" : "light";
+}
+
+let renderedTheme: ThemeDefinition = lightTheme;
+
+/** Notes the theme the window renders with now (the reconciler, as it compiles the window). */
+export function setRenderedTheme(selected: ThemeDefinition): void {
+  renderedTheme = selected;
+}
+
+/**
+ * The colour scheme the UI renders in: its window theme's (`themeColorScheme`). With the
+ * `"system"` theme it is the system's setting, and changes with it.
+ */
+export function colorScheme(): ColorScheme {
+  return themeColorScheme(renderedTheme);
+}
+
+/** The accent colour where the system has none (Windows' default accent). */
+export const ACCENT_FALLBACK = "#0078d4";
+
+/** CSS system colours while no palette is forced, for a light and a dark theme (Chromium's). */
+const UNFORCED_COLORS: Record<ColorScheme, SystemColors> = {
+  light: { canvas: "#ffffff", canvasText: "#000000", highlight: "#0078d4", highlightText: "#ffffff", buttonFace: "#efefef", buttonText: "#000000", grayText: "#6d6d6d", linkText: "#0000ee" },
+  dark: { canvas: "#121212", canvasText: "#ffffff", highlight: "#0078d4", highlightText: "#ffffff", buttonFace: "#6b6b6b", buttonText: "#ffffff", grayText: "#a8a8a8", linkText: "#9e9eff" },
+};
+
+/** A CSS system colour name (`AccentColor`, `Canvas`…) as the colour the system gives it; anything else unchanged. */
+function systemColor(value: string, selected: ThemeDefinition): string {
+  // Hex colours and theme tokens, nearly every value, start with `#` or `v`.
+  const first = value.charCodeAt(0);
+  if (first === 35 || first === 118) return value;
+  const name = SYSTEM_COLOR_NAMES.get(value.toLowerCase());
+  if (name === undefined) return value;
+  const { accentColor, forcedColors } = readSystemColors();
+  const accent = accentColor ?? ACCENT_FALLBACK;
+  if (name === "accentColor") return accent;
+  if (name === "accentColorText") return (luminance(accent) ?? 0) > 0.5 ? "#000000" : "#ffffff";
+  return (forcedColors ?? UNFORCED_COLORS[themeColorScheme(selected)])[name];
+}
+
 
 const names = Object.keys(lightTheme.colors) as (keyof ThemeColors)[];
 const cssName = (name: string) => name.replace(/[A-Z]/g, value => `-${value.toLowerCase()}`);
@@ -214,13 +359,39 @@ export const theme = {
 const TOKEN_ALPHA = /^(var\(--[\w-]+\))\/(\d{1,3})$/;
 
 export function resolveThemeColor(value: string, selected: ThemeDefinition): string {
+  return resolveThemeToken(value, selected) ?? systemColor(value, selected);
+}
+
+/** `selected`'s colour `key`. A theme without `selectionInactive` (one written before it) takes its selection's grey. */
+function themeColor(selected: ThemeDefinition, key: keyof ThemeColors): string {
+  const color = selected.colors[key];
+  if (color !== undefined || key !== "selectionInactive") return color!;
+  // A token resolves to its colour as the theme writes it: `rgb()`, a name, upper case hex.
+  return luminanceGrey(cssColor(resolveThemeColor(cssColor(selected.colors.selection), selected)));
+}
+
+/** The grey of `color`'s relative luminance, its alpha kept: text keeps its contrast on it. `color` itself when it is no hex colour. */
+function luminanceGrey(color: string): string {
+  if (!/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(color)) return color;
+  const linear = (at: number) => {
+    const channel = parseInt(color.slice(at, at + 2), 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5);
+  const encoded = luminance <= 0.0031308 ? 12.92 * luminance : 1.055 * luminance ** (1 / 2.4) - 0.055;
+  const grey = Math.round(encoded * 255).toString(16).padStart(2, "0");
+  return `#${grey}${grey}${grey}${color.slice(7)}`;
+}
+
+/** A theme token (`var(--primary)`, `var(--primary)/50`) as the theme's colour; undefined for any other value. */
+function resolveThemeToken(value: string, selected: ThemeDefinition): string | undefined {
   const key = keyByRef.get(value);
-  if (key) return selected.colors[key];
+  if (key) return systemColor(themeColor(selected, key), selected);
   const alpha = TOKEN_ALPHA.exec(value);
-  if (!alpha) return value;
+  if (!alpha) return undefined;
   const base = keyByRef.get(alpha[1]!);
   if (!base) return value;
-  const color = cssColor(selected.colors[base]);
+  const color = cssColor(systemColor(themeColor(selected, base), selected));
   const percent = Math.max(0, Math.min(100, Number(alpha[2])));
   const channel = Math.round((percent / 100) * 255).toString(16).padStart(2, "0");
   return /^#[0-9a-f]{6}$/i.test(color) ? `${color}${channel}` : /^#[0-9a-f]{8}$/i.test(color) ? `${color.slice(0, 7)}${channel}` : color;
@@ -299,14 +470,17 @@ export function resolveStyleString(key: string, value: string, selected: ThemeDe
       // The runtime takes the nearest ancestor's foreground, as CSS currentColor.
       : key === "foreground" && /^\s*currentcolor\s*$/i.test(value)
         ? "currentColor"
-        : resolveThemeColor(COLOR_KEY.test(key) ? cssColor(value) : value, selected);
+        : COLOR_KEY.test(key)
+          ? resolveThemeColor(cssColor(value), selected)
+          // Not a colour key: Canvas may name a font, only a token is a colour here.
+          : resolveThemeToken(value, selected) ?? value;
     values.set(value, resolved);
   }
   return resolved;
 }
 
 // Every state style resolves like the base one (theme tokens, CSS shadows, gradients).
-export const STATE_KEYS = ["hover", "focus", "focusVisible", "active", "disabled", "focusWithin", "groupHover"] as const;
+export const STATE_KEYS = ["hover", "focus", "focusVisible", "active", "disabled", "focusWithin", "groupHover", "inactive"] as const;
 
 const resolvedStyles = new WeakMap<ThemeDefinition, Map<string, Style>>();
 let resolvedStyleCount = 0;

@@ -998,6 +998,8 @@ pub(crate) struct VisualState {
     group_hovered: bool,
     /// The focused node is this one or a descendant (CSS `:focus-within`).
     pub(crate) focus_within: bool,
+    /// The window is not the active one (`inactive` styles, inactive selections).
+    inactive: bool,
 }
 
 /// A press on a `draggable` node. It stays pending until the pointer travels
@@ -1160,6 +1162,16 @@ fn visual_value<'a>(node: &'a Node, key: &str, state: VisualState) -> &'a Value 
         value = candidate;
     }
 
+    if state.inactive
+        && let Some(candidate) = node
+            .style
+            .get_key(crate::protocol::StyleKey::Inactive)
+            .and_then(|style| style.get(key))
+        && !candidate.is_null()
+    {
+        value = candidate;
+    }
+
     if state.hovered
         && !state.disabled
         && let Some(candidate) = node.style.get("hover").and_then(|style| style.get(key))
@@ -1230,6 +1242,60 @@ fn visual_string<'a>(node: &'a Node, key: &str, fallback: &'a str, state: Visual
     visual_value(node, key, state).as_str().unwrap_or(fallback)
 }
 
+/// The selection colour of a node that sets none.
+const DEFAULT_SELECTION: &str = "#dbeafe";
+
+/// A selection's colour. An authored `selectionColor` stays as it is in an inactive window unless
+/// the node's `inactive.selectionColor` says otherwise, as in Chrome; the default one turns to
+/// `window`'s (the root's) `inactive.selectionColor`, else to its grey, as systems draw it.
+fn selection_color(node: &Node, state: VisualState, window: Option<&Node>) -> Color {
+    if let Some(authored) = visual_value(node, "selectionColor", state).as_str() {
+        return color(authored);
+    }
+    if !state.inactive {
+        return color(DEFAULT_SELECTION);
+    }
+    window
+        .and_then(|window| window.style.get_key(crate::protocol::StyleKey::Inactive))
+        .and_then(|style| style.get("selectionColor"))
+        .and_then(Value::as_str)
+        .map_or_else(|| inactive_selection(color(DEFAULT_SELECTION)), color)
+}
+
+/// `active` as the grey of the same relative luminance: text keeps its contrast on it.
+fn inactive_selection(active: Color) -> Color {
+    let [r, g, b, a] = active.to_rgba8().to_u8_array();
+    let linear = |channel: u8| {
+        let c = f32::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    let encoded = if luminance <= 0.003_130_8 {
+        12.92 * luminance
+    } else {
+        1.055 * luminance.powf(1.0 / 2.4) - 0.055
+    };
+    let grey = (encoded * 255.0).round() as u8;
+    Color::from_rgba8(grey, grey, grey, a)
+}
+
+#[cfg(test)]
+#[test]
+fn an_inactive_selection_keeps_its_relative_luminance() {
+    // Red's relative luminance, 0.2126, is #7f7f7f's: black text keeps its 5.25:1 contrast.
+    let red = inactive_selection(Color::from_rgb8(255, 0, 0));
+    assert_eq!(red.to_rgba8().to_u8_array(), [0x7f, 0x7f, 0x7f, 255]);
+    let translucent = inactive_selection(Color::from_rgba8(0, 0, 255, 128));
+    assert_eq!(
+        translucent.to_rgba8().to_u8_array(),
+        [0x4c, 0x4c, 0x4c, 128]
+    );
+}
+
 fn visual_number(node: &Node, key: &str, fallback: f32, state: VisualState) -> f32 {
     visual_value(node, key, state)
         .as_f64()
@@ -1251,6 +1317,12 @@ fn visual_state_overrides(node: &Node, key: &str, state: VisualState) -> bool {
             && node
                 .style
                 .get("groupHover")
+                .and_then(|style| style.get(key))
+                .is_some_and(|value| !value.is_null()))
+        || (state.inactive
+            && node
+                .style
+                .get_key(crate::protocol::StyleKey::Inactive)
                 .and_then(|style| style.get(key))
                 .is_some_and(|value| !value.is_null()))
         || (state.focus_within
@@ -2237,6 +2309,8 @@ pub struct Tree {
     hover_styled: Vec<String>,
     /// Nodes with a `groupHover` style under a hovered ancestor marked `group`.
     group_hovered: Vec<String>,
+    /// The window is the active one; `inactive` styles apply while it is not.
+    window_focused: bool,
     /// Ids holding hover/active/focus at the last state-transition sync.
     visual_snapshot_ids: Vec<String>,
     /// Extra ids to re-check at the next sync (e.g. `disabled` changed).
@@ -2596,6 +2670,9 @@ impl NodeFlags {
     const DATA_DROP: u32 = 1 << 22;
     /// Its moves between layouts animate (`layout`): `positions` notes them.
     const LAYOUT: u32 = 1 << 23;
+    /// An `inactive` style that changes the box's own paint (a selection colour alone shows
+    /// only under a selection, which repaints when the window's focus changes).
+    const INACTIVE: u32 = 1 << 24;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
@@ -2656,6 +2733,13 @@ impl NodeFlags {
             (node.report_focus_within, Self::FOCUS_WITHIN),
             (node.extra().data_drop_target, Self::DATA_DROP),
             (node.extra().layout, Self::LAYOUT),
+            (
+                node.style
+                    .get_key(StyleKey::Inactive)
+                    .and_then(Value::as_object)
+                    .is_some_and(|style| style.keys().any(|key| key != "selectionColor")),
+                Self::INACTIVE,
+            ),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2701,6 +2785,7 @@ pub(crate) struct NodeIndex {
     focus_reporters: HashSet<String>,
     /// Nodes taking drags from other apps (`dataDropTarget`).
     data_drop_targets: HashSet<String>,
+    inactive_styled: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
 }
@@ -2741,6 +2826,7 @@ impl Tree {
             (NodeFlags::INERT, &mut index.inert),
             (NodeFlags::FOCUS_WITHIN, &mut index.focus_reporters),
             (NodeFlags::DATA_DROP, &mut index.data_drop_targets),
+            (NodeFlags::INACTIVE, &mut index.inactive_styled),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -2775,7 +2861,8 @@ impl Tree {
             | NodeFlags::INERT
             | NodeFlags::FOCUS_WITHIN
             | NodeFlags::DATA_DROP
-            | NodeFlags::LAYOUT;
+            | NodeFlags::LAYOUT
+            | NodeFlags::INACTIVE;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -2974,6 +3061,7 @@ impl Tree {
                     index.press_reporters.clone(),
                     index.double_clickers.clone(),
                     index.wheel_reporters.clone(),
+                    index.inactive_styled.clone(),
                 ],
                 index
                     .z_index
@@ -3156,6 +3244,7 @@ impl Tree {
             hovered: None,
             hover_styled: Vec::new(),
             group_hovered: Vec::new(),
+            window_focused: true,
             visual_snapshot_ids: Vec::new(),
             state_candidates: Vec::new(),
             dimmed: HashSet::default(),
@@ -4101,6 +4190,7 @@ impl Tree {
         let last_state = previous.as_ref().map_or_else(
             || VisualState {
                 disabled: node.disabled,
+                inactive: !self.window_focused,
                 ..VisualState::default()
             },
             |entry| entry.last_state,
@@ -7002,6 +7092,7 @@ impl Tree {
         {
             return VisualState {
                 disabled: node.disabled || self.in_dimmed(node.key),
+                inactive: !self.window_focused,
                 ..VisualState::default()
             };
         }
@@ -7048,7 +7139,60 @@ impl Tree {
                 || delegate_focused)
                 && self.focus_visible,
             disabled: node.disabled || self.in_dimmed(node.key),
+            inactive: !self.window_focused,
         }
+    }
+
+    /// A selection's colour in `node` (`selection_color`), with the root's inactive colour.
+    fn selection_paint(&self, node: &Node, state: VisualState) -> Color {
+        selection_color(
+            node,
+            state,
+            self.entries.get(&self.root).map(|entry| &*entry.node),
+        )
+    }
+
+    /// The window became or stopped being the active one: what `inactive` styles and shows a
+    /// selection repaints, without a layout.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        if self.window_focused == focused {
+            return;
+        }
+        self.window_focused = focused;
+        let styled: Vec<String> = self.index.inactive_styled.iter().cloned().collect();
+        // A `transition` animates the change, as any state change (`sync_state_transitions`).
+        self.state_candidates.extend(styled.iter().cloned());
+        let selection_shown = self.static_selection.is_some()
+            || (self.focused.is_some() && self.selection_anchor.is_some_and(|a| a != self.caret))
+            || self.ime.is_some();
+        if selection_shown {
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        } else if !styled.is_empty() {
+            self.invalidate_hover_paint(&[], &styled);
+        }
+    }
+
+    /// A window focus change made by a script (headless, `debug` input) rather than the OS:
+    /// what the runtime does with the tree on `Focused`, and the events the app then gets.
+    pub fn script_window_focus(&mut self, focused: bool) -> Vec<Event> {
+        if self.window_focused == focused {
+            return vec![];
+        }
+        let mut events = vec![json_event!({"type":"windowFocus", "focused":focused})];
+        if !focused {
+            events.extend(
+                self.outside_dismissal_on_deactivate()
+                    .into_iter()
+                    .map(Event::from),
+            );
+            events.extend(self.cancel_pointer_drag());
+            if let Some(blurred) = self.blur() {
+                events.push(json_event!({"type":"blur", "id":blurred}));
+            }
+        }
+        self.set_window_focused(focused);
+        events
     }
 
     fn text_decoration_for(&self, id: &str) -> String {
@@ -8502,7 +8646,7 @@ impl Tree {
                     target.fill(
                         Fill::NonZero,
                         transform,
-                        color(visual_string(&node, "selectionColor", "#dbeafe", state)),
+                        self.selection_paint(&node, state),
                         &BoxRect::new(
                             x + selection.x0,
                             y + selection.y0,
@@ -8525,7 +8669,7 @@ impl Tree {
                     target.fill(
                         Fill::NonZero,
                         transform,
-                        color(visual_string(&node, "selectionColor", "#dbeafe", state)),
+                        self.selection_paint(&node, state),
                         &BoxRect::new(
                             x + selection.x0,
                             y + selection.y0,
@@ -8550,7 +8694,7 @@ impl Tree {
                         target.fill(
                             Fill::NonZero,
                             transform,
-                            color(visual_string(&node, "selectionColor", "#dbeafe", state)),
+                            self.selection_paint(&node, state),
                             &BoxRect::new(
                                 x + selection.x0,
                                 y + selection.y0,
@@ -9026,6 +9170,7 @@ impl Tree {
                 color(visual_string(&node, "foreground", "#18181b", state)),
                 DiffPaintDecorations {
                     selection: self.static_selection_range_for(id),
+                    selection_color: self.selection_paint(&node, state),
                     highlights: self
                         .highlight_ranges
                         .get(id)

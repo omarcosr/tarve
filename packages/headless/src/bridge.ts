@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
-import type { NativeBridge, RgbaImage } from "@tarve/core";
+import type { NativeBridge, RgbaImage, SystemColors } from "@tarve/core";
 import { encodePng } from "./png";
 import { canvasEngineSlot, headlessRuntime, type WebTreeHandle } from "./runtime";
 import { SceneTreeMirror, type SceneNode } from "./tree";
@@ -8,6 +8,19 @@ import { SceneTreeMirror, type SceneNode } from "./tree";
 type SceneDocument = Parameters<NativeBridge["start"]>[0];
 type NativeEvent = Parameters<Parameters<NativeBridge["start"]>[1]>[0];
 type NativeCommand = Parameters<NativeBridge["send"]>[0];
+type SystemAppearanceAnswer = NonNullable<ReturnType<NonNullable<NativeBridge["systemAppearance"]>>>;
+
+/** The system's look a headless app sees (`systemAppearance()`), as `setSystemAppearance` changes it. */
+export interface SimulatedSystemAppearance {
+  /** The system's light or dark setting. Default `light`. */
+  colorScheme?: "light" | "dark";
+  /** The accent colour (`#rrggbb`); `null` for a system with none (the default). */
+  accentColor?: string | null;
+  /** More contrast asked for. Default false. */
+  highContrast?: boolean;
+  /** The palette a forced-colours mode imposes (a Windows high contrast theme); `null` for none (the default). */
+  forcedColors?: SystemColors | null;
+}
 
 export interface HeadlessBridgeOptions {
   /** Logical size of the render target. Defaults to the Window's width and height. */
@@ -23,6 +36,8 @@ export interface HeadlessBridgeOptions {
   clock?: "manual" | "realtime";
   /** Directory relative `Image` paths (and web-style `/…` paths) are read from. Default `process.cwd()`. */
   assetRoot?: string;
+  /** The system's look when the app starts; `setSystemAppearance` changes it. Default: light, no accent, no contrast setting. */
+  systemAppearance?: SimulatedSystemAppearance;
 }
 
 const MEDIA: Record<string, string> = {
@@ -58,8 +73,55 @@ export class HeadlessBridge implements NativeBridge {
 
   /** The scene tree the app sent, kept in step with every command (see `scene`). */
   private readonly mirror = new SceneTreeMirror();
+  /** The simulated system look, and whether the app asked for it (it gets `systemAppearance` events from then on, as from a window). */
+  private appearance: Required<SimulatedSystemAppearance> = { colorScheme: "light", accentColor: null, highContrast: false, forcedColors: null };
+  private appearanceAsked = false;
 
-  constructor(private readonly options: HeadlessBridgeOptions = {}) {}
+  constructor(private readonly options: HeadlessBridgeOptions = {}) {
+    if (options.systemAppearance) this.appearance = { ...this.appearance, ...options.systemAppearance };
+  }
+
+  /** The simulated system look, as `tarve_system_appearance` answers a window's app. */
+  systemAppearance(): SystemAppearanceAnswer {
+    this.appearanceAsked = true;
+    const { colorScheme, accentColor, highContrast, forcedColors } = this.appearance;
+    return { colorScheme, ...(accentColor ? { accentColor } : {}), highContrast, ...(forcedColors ? { forcedColors } : {}) };
+  }
+
+  /**
+   * Simulates the system changing its look, with the events a window gets from the system: a
+   * `systemAppearance` event for the colour scheme and accent colour (once the app asked for
+   * them), an `environment` event for the contrast settings.
+   */
+  setSystemAppearance(change: SimulatedSystemAppearance): void {
+    const before = this.appearance;
+    this.appearance = { ...before, ...change };
+    if (!this.onEvent || this.closed) return;
+    const { colorScheme, accentColor } = this.appearance;
+    if (this.appearanceAsked && (colorScheme !== before.colorScheme || accentColor !== before.accentColor)) {
+      this.emit({ type: "systemAppearance", colorScheme, ...(accentColor ? { accentColor } : {}) });
+    }
+    if (this.appearance.highContrast !== before.highContrast || JSON.stringify(this.appearance.forcedColors) !== JSON.stringify(before.forcedColors)) {
+      this.emit(this.environment());
+    }
+  }
+
+  /** Simulates the window becoming (or no longer being) the active one, as the system tells a window. */
+  setWindowFocused(focused: boolean): void {
+    this.send({ type: "input", action: focused ? "windowFocus" : "windowBlur" });
+  }
+
+  /** The simulated contrast settings, as `tarve_contrast` answers before the window opens (its first view compiles against them): undefined while neither is on. */
+  contrast(): { highContrast: boolean; forcedColors?: SystemColors } | undefined {
+    const { highContrast, forcedColors } = this.appearance;
+    return highContrast || forcedColors ? { highContrast, ...(forcedColors ? { forcedColors } : {}) } : undefined;
+  }
+
+  /** The `environment` event a window sends as it opens and when the simulated contrast settings change. */
+  private environment(): Extract<NativeEvent, { type: "environment" }> {
+    const { highContrast, forcedColors } = this.appearance;
+    return { type: "environment", fontScale: 1, reducedMotion: false, pointer: "fine", highContrast, ...(forcedColors ? { forcedColors } : {}) };
+  }
 
   /**
    * The compiled scene tree as the app last sent it (`compileTree`'s document root with every
@@ -101,6 +163,10 @@ export class HeadlessBridge implements NativeBridge {
     );
     queueMicrotask(() => {
       this.flush();
+      // A window reports the system's environment as it opens, and that it is the active one
+      // (the tree starts so: `setWindowFocused` changes it).
+      this.onEvent?.(this.environment());
+      this.onEvent?.({ type: "windowFocus", focused: true });
       this.onEvent?.({ type: "ready" });
     });
   }

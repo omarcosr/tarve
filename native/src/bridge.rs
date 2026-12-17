@@ -708,6 +708,7 @@ use pin::pin_library;
 pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
     pin_library();
     crate::stats::mark_started();
+    crate::system_appearance::document_started();
     crate::text::prewarm();
     guard(|| {
         let bytes = unsafe { input_bytes(ptr, len)? };

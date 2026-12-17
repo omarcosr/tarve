@@ -10,6 +10,14 @@ extern "C" {
 uint32_t tarve_abi_version(void);
 /* Optional: start GPU device creation before the document is ready. 0 auto, 1 gpu, 2 cpu. */
 int32_t tarve_prewarm(uint32_t renderer);
+/* The OS colour scheme, accent colour and contrast settings as UTF-8 JSON; from then on windows
+   send `systemAppearance` events when the scheme or accent changes.
+   Positive = bytes copied; < -1 = required capacity; -1 = error. */
+int32_t tarve_system_appearance(uint8_t *buffer, uint32_t capacity);
+/* The contrast settings, for the first view before the window opens: UTF-8 JSON
+   {"highContrast":bool,"forcedColors"?:{...}} while more contrast is asked for or a palette is
+   forced, 0 bytes while neither is. Call after tarve_prewarm. Same returns. */
+int32_t tarve_contrast(uint8_t *buffer, uint32_t capacity);
 /* UTF-8 JSON document/command, explicit byte length, no NUL terminator. 0 = success. */
 int32_t tarve_start(const uint8_t *json, uint32_t length);
 int32_t tarve_send(const uint8_t *json, uint32_t length);

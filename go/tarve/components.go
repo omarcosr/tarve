@@ -152,23 +152,28 @@ func canonicalizeIntrinsicStyle(style S) S {
 	for _, k := range []string{"borderRadius", "alignItems", "justifyContent", "objectFit", "flexDirection", "backgroundColor", "color"} {
 		delete(out, k)
 	}
-	for _, k := range stateKeys {
+	for _, k := range intrinsicStates {
 		if c := canonicalizeState(style[k]); c != nil {
 			out[k] = c
 		}
 	}
-	if d, ok := asMap(style["dark"]); ok {
-		out["dark"] = canonicalizeIntrinsicStyle(d)
+	for _, k := range []string{"dark", "contrastMore", "forcedColors", "notForcedColors"} {
+		if d, ok := asMap(style[k]); ok {
+			out[k] = canonicalizeIntrinsicStyle(d)
+		}
 	}
 	return out
 }
 
+// intrinsicStates are the state styles an HTML element's style may give in CSS terms.
+var intrinsicStates = append(append([]string{}, stateKeys...), "inactive")
+
 func hasAliases(style S) bool {
 	for k, v := range style {
 		switch k {
-		case "flexDirection", "backgroundColor", "color", "borderRadius", "alignItems", "justifyContent", "objectFit", "dark":
+		case "flexDirection", "backgroundColor", "color", "borderRadius", "alignItems", "justifyContent", "objectFit", "dark", "contrastMore", "forcedColors", "notForcedColors":
 			return true
-		case "hover", "focus", "focusVisible", "active", "disabled":
+		case "hover", "focus", "focusVisible", "active", "disabled", "inactive":
 			if m, ok := asMap(v); ok && (m["backgroundColor"] != nil || m["color"] != nil) {
 				return true
 			}
@@ -552,8 +557,18 @@ func Input(p Props) *VNode {
 	if style["width"] == nil && style["flex"] == nil && style["grow"] == nil && style["basis"] == nil {
 		base["minWidth"] = 120
 	}
+	inactiveSelection(base, style)
 	rest["style"] = merge(base, style)
 	return nativeJsx("input", rest)
+}
+
+// inactiveSelection turns a field's theme selection SelectionInactive while the window is not the
+// active one, as a field's default selection does on every system (as @tarve/core); a selection
+// colour of the caller's stays.
+func inactiveSelection(base, style S) {
+	if style["selectionColor"] == nil {
+		base["inactive"] = S{"selectionColor": T.SelectionInactive}
+	}
 }
 
 // Slider props: value, min (0), max (100), step (1), label, orientation, disabled, onValueChange(float64), style.

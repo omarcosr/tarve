@@ -1,7 +1,7 @@
 // Style variants the reconciler folds before the native tree sees the style.
-import { STATE_KEYS, type ThemeDefinition } from "../theme";
+import { STATE_KEYS, themeColorScheme, type ThemeDefinition } from "../theme";
 import { Style } from "../style";
-import { readEnvironment } from "../viewport";
+import { readContrast, readEnvironment } from "../viewport";
 
 /**
  * A variant's `padding: { top: 0 }` overrides one side of the base's padding, as `first:pt-0`
@@ -187,9 +187,11 @@ export class LogicalCascade {
  * width (ascending, so a wider breakpoint wins), `portrait`/`landscape` by the window's
  * shape, `pointerCoarse`/`pointerFine` and `motionReduce`/`motionSafe` by the system
  * (see viewport.ts), `rtl`/`ltr` by the node's direction, then `dark` by theme, whose own
- * variants fold the same way. Logical properties go to their physical sides last.
+ * variants fold the same way, then `contrastMore` and `forcedColors`/`notForcedColors` by the
+ * system's contrast settings, over everything else. Logical properties go to their physical
+ * sides last.
  */
-const VARIANT_KEYS = new Set(["first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark", "rtl", "ltr", ...Object.keys(LOGICAL)]);
+const VARIANT_KEYS = new Set(["first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark", "rtl", "ltr", "contrastMore", "forcedColors", "notForcedColors", ...Object.keys(LOGICAL)]);
 
 /** `50vh`, `100vw`, `10vmin`, `10vmax` (and the `dvh`/`svh`/`lvh` forms): CSS viewport units. */
 const VIEWPORT_UNIT = /^(-?\d*\.?\d+)(d|s|l)?(vh|vw|vmin|vmax)$/;
@@ -253,7 +255,7 @@ function foldStyleVariants(style: Record<string, unknown>, selected: ThemeDefini
   let variant = false;
   for (const key in style) if (VARIANT_KEYS.has(key) || stateLogical(key, style[key])) { variant = true; break; }
   if (!variant) return style;
-  const { first, last, odd, even, sm, md, lg, xl, "2xl": xxl, portrait, landscape, pointerCoarse, pointerFine, motionReduce, motionSafe, dark, rtl, ltr, ...base } = style;
+  const { first, last, odd, even, sm, md, lg, xl, "2xl": xxl, portrait, landscape, pointerCoarse, pointerFine, motionReduce, motionSafe, dark, rtl, ltr, contrastMore, forcedColors, notForcedColors, ...base } = style;
   let out = base as Style;
   const merge = (variant: unknown) => {
     if (!variant || typeof variant !== "object") return;
@@ -292,18 +294,14 @@ function foldStyleVariants(style: Record<string, unknown>, selected: ThemeDefini
     out = rest;
     merge(rightToLeft ? nestedRtl : nestedLtr);
   }
-  if (dark && typeof dark === "object") {
-    const themed = luminance(selected.colors.background);
-    if (themed !== null && themed < 0.5) out = foldStyleVariants(Style.merge(out, dark as Style) as Record<string, unknown>, selected, context) as Style;
+  if (dark && typeof dark === "object" && themeColorScheme(selected) === "dark") {
+    out = foldStyleVariants(Style.merge(out, dark as Style) as Record<string, unknown>, selected, context) as Style;
+  }
+  if (contrastMore !== undefined || forcedColors !== undefined || notForcedColors !== undefined) {
+    context.usedViewport();
+    const system = readContrast();
+    if (system.highContrast) merge(contrastMore);
+    merge(system.forcedColors ? forcedColors : notForcedColors);
   }
   return resolveLogical(out as Record<string, unknown>, rightToLeft);
-}
-
-/** Relative luminance (0–1) of `#rgb`/`#rrggbb`, or null for other colors. */
-export function luminance(color: string): number | null {
-  const hex = color.trim().replace(/^#/, "");
-  const full = hex.length === 3 || hex.length === 4 ? [...hex.slice(0, 3)].map(c => c + c).join("") : hex.slice(0, 6);
-  if (!/^[0-9a-f]{6}$/i.test(full)) return null;
-  const [r, g, b] = [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16) / 255);
-  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
 }

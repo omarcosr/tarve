@@ -11,7 +11,7 @@ function canonicalizeStateStyle(style: IntrinsicStateStyle | undefined): StateSt
   return result as StateStyle;
 }
 
-const STATES = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin"] as const;
+const STATES = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin", "inactive"] as const;
 const edge = (value: unknown) => value === "flex-start" ? "start" : value === "flex-end" ? "end"
   : value === "space-between" ? "between" : value === "space-around" ? "around" : value === "space-evenly" ? "evenly" : value;
 
@@ -42,5 +42,8 @@ export function canonicalizeIntrinsicStyle(style: IntrinsicStyle | undefined): S
     }
   }
   if (style?.dark) result.dark = canonicalizeIntrinsicStyle(style.dark as IntrinsicStyle);
+  if (style?.contrastMore) result.contrastMore = canonicalizeIntrinsicStyle(style.contrastMore);
+  if (style?.forcedColors) result.forcedColors = canonicalizeIntrinsicStyle(style.forcedColors);
+  if (style?.notForcedColors) result.notForcedColors = canonicalizeIntrinsicStyle(style.notForcedColors);
   return result as Style;
 }

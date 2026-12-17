@@ -165,7 +165,9 @@ type App struct {
 
 	committed, observed *CompiledTree
 	viewport            *Size
-	carried             map[*NNode]*NNode
+	// compiledAppearance is appearanceEpoch() when the committed view compiled: a later one renders it again.
+	compiledAppearance int64
+	carried            map[*NNode]*NNode
 	// edited are the ids where observed differs from committed (typed values, carried inputs).
 	edited      map[string]bool
 	loadedMedia map[string]*MediaRequest
@@ -253,20 +255,44 @@ func rendererFor(o Options) string {
 	return "auto"
 }
 
-// lazyBridge is a libBridge whose library arrives from the loading goroutine at start.
+// lazyBridge is a libBridge whose library arrives from the loading goroutine at start (or when
+// the first view asks the system for its look).
 type lazyBridge[T any] struct {
 	arrive chan T
 	take   func(T) (*library, error)
+	once   sync.Once
+	err    error
 	libBridge
 }
 
+func (b *lazyBridge[T]) load() error {
+	b.once.Do(func() { b.lib, b.err = b.take(<-b.arrive) })
+	return b.err
+}
+
 func (b *lazyBridge[T]) start(doc, windowIcon []byte) error {
-	lib, err := b.take(<-b.arrive)
-	if err != nil {
+	if err := b.load(); err != nil {
 		return err
 	}
-	b.lib = lib
 	return b.libBridge.start(doc, windowIcon)
+}
+
+// systemAppearance asks the system for its look (tarve_system_appearance); nil when the library
+// did not load or has no answer.
+func (b *lazyBridge[T]) systemAppearance() map[string]any {
+	if b.load() != nil {
+		return nil
+	}
+	return b.lib.systemAppearance()
+}
+
+// systemContrast is the system's contrast settings (tarve_contrast); nil when the library did not
+// load or the system asks for neither more contrast nor a palette.
+func (b *lazyBridge[T]) systemContrast() map[string]any {
+	if b.load() != nil {
+		return nil
+	}
+	return b.lib.systemContrast()
 }
 
 func newApp(view func() Child, options Options, bridge nativeBridge) *App {
@@ -278,12 +304,28 @@ func newApp(view func() Child, options Options, bridge nativeBridge) *App {
 
 func startApp(view func() Child, options Options, bridge nativeBridge) (*App, error) {
 	a := newApp(view, options, bridge)
+	// The system's look is asked for through this app's library, when something first reads it.
+	if asker, ok := bridge.(interface{ systemAppearance() map[string]any }); ok {
+		setSystemAppearanceSource(asker.systemAppearance)
+	} else {
+		setSystemAppearanceSource(nil)
+	}
 	tree, err := a.compileView()
 	if err != nil {
 		a.endLifecycle()
 		return nil, err
 	}
 	trace("compiled")
+	// The library loads, and reads the system's contrast settings, while the first view compiles:
+	// under more contrast or a forced palette the view compiles again, rather than the window's
+	// first "environment" event correcting its first frame.
+	if asker, ok := bridge.(interface{ systemContrast() map[string]any }); ok {
+		if contrast := asker.systemContrast(); contrast != nil && setSystemContrast(contrast) {
+			if tree, err = a.compileView(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	a.committed, a.observed = tree, tree
 	doc := a.encodeDocument(tree)
 	trace("encoded")
@@ -309,7 +351,13 @@ func (a *App) compileView() (tree *CompiledTree, err error) {
 		}
 	}()
 	activeApp = a
+	appearance := appearanceEpoch()
 	tree = compileTree(a.view, a.options.Debug, a.renderer(), a.scope, !a.options.Headless, a.viewport, a.committed)
+	a.compiledAppearance = appearance
+	// It asked the system for its look for the first time, and that changed what the theme resolves to.
+	if appearanceEpoch() != appearance {
+		a.Update()
+	}
 	if a.options.CloseBehavior == "hide" {
 		tree.Root.set("closeIntercept", true)
 	}

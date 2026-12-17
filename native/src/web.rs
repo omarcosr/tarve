@@ -395,6 +395,10 @@ impl WebTree {
                         }
                         vec![]
                     }
+                    "windowFocus" | "windowBlur" => {
+                        self.painted = false;
+                        self.tree.script_window_focus(action == "windowFocus")
+                    }
                     _ => vec![],
                 };
                 self.tree.set_pointer_device(PointerDevice::MOUSE);

@@ -6009,11 +6009,13 @@ dependencies = [
  "accesskit_winit",
  "arboard",
  "ash",
+ "async-io",
  "base64 0.22.1",
  "bevy",
  "bytemuck",
  "comrak",
  "diffy",
+ "futures-lite",
  "gif",
  "image",
  "image-webp",
@@ -6030,6 +6032,7 @@ dependencies = [
  "ndk-context",
  "notify-rust",
  "objc2 0.5.2",
+ "objc2 0.6.5",
  "parley",
  "png",
  "pollster",
@@ -6070,6 +6073,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

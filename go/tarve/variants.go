@@ -292,7 +292,8 @@ func foldStyleVariants(style S, t *Theme, ctx variantContext) S {
 	out := S{}
 	for k, v := range style {
 		switch k {
-		case "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark", "rtl", "ltr":
+		case "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark", "rtl", "ltr",
+			"contrastMore", "forcedColors", "notForcedColors":
 		default:
 			out[k] = v
 		}
@@ -395,9 +396,20 @@ func foldStyleVariants(style S, t *Theme, ctx variantContext) S {
 			apply(nestedLtr)
 		}
 	}
-	if dark, ok := asMap(style["dark"]); ok {
-		if l := luminance(t.Colors["background"]); l >= 0 && l < 0.5 {
-			out = foldStyleVariants(mergeStyle(out, dark), t, ctx)
+	if dark, ok := asMap(style["dark"]); ok && ThemeColorScheme(t) == "dark" {
+		out = foldStyleVariants(mergeStyle(out, dark), t, ctx)
+	}
+	// The system's contrast settings fold last, over everything else.
+	if style["contrastMore"] != nil || style["forcedColors"] != nil || style["notForcedColors"] != nil {
+		used()
+		system := readContrast()
+		if system.highContrast {
+			apply(style["contrastMore"])
+		}
+		if system.forcedColors != nil {
+			apply(style["forcedColors"])
+		} else {
+			apply(style["notForcedColors"])
 		}
 	}
 	return resolveLogical(out, rtl)

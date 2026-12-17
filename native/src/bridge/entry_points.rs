@@ -31,6 +31,34 @@ pub extern "C" fn tarve_prewarm(renderer: u32) -> i32 {
     0
 }
 
+/// The system's colour scheme, accent colour and contrast settings as JSON into `out`:
+/// `{"colorScheme":"light"|"dark","accentColor"?:"#rrggbb","highContrast":bool,"forcedColors"?:{…}}`.
+/// Returns its length, below -1 the capacity it needs, or -1 with tarve_last_error set. Read when
+/// called (nothing is read before an app asks); from then on windows send `systemAppearance` events
+/// when the scheme or accent changes. On Linux the first call starts following the XDG desktop
+/// portal; before tarve_start it waits for the portal's first answer if one runs on the bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_system_appearance(out: *mut u8, capacity: u32) -> i32 {
+    guard(|| {
+        let json = crate::system_appearance::query().to_string();
+        unsafe { output(json.as_bytes(), out, capacity) }
+    })
+}
+
+/// The system's contrast settings, for the app's first view to compile against before the window
+/// opens: while the system asks for more contrast or forces a palette,
+/// `{"highContrast":bool,"forcedColors"?:{…}}` as JSON into `out`; nothing (0) while it asks for
+/// neither. Returns its length, below -1 the capacity it needs, or -1 with tarve_last_error set.
+/// Called after tarve_prewarm, which on Windows reads them on a thread of its own. On Linux they
+/// are known only once the app asked for the system's look (tarve_system_appearance).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_contrast(out: *mut u8, capacity: u32) -> i32 {
+    guard(|| {
+        let json = crate::system_appearance::startup_contrast().unwrap_or_default();
+        unsafe { output(json.as_bytes(), out, capacity) }
+    })
+}
+
 /// The `len` bytes at `ptr`, borrowed for one call (an empty input may be a null pointer).
 unsafe fn input<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], String> {
     if len == 0 {

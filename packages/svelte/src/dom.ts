@@ -4,6 +4,7 @@
  * view rebuilds only the dirty path and reuses every other compiled subtree.
  */
 
+import { onSystemAppearanceChange, systemAppearance } from "@tarve/core";
 import { matchesList, parseSelectorList, selectorMatches } from "./selectors";
 import { keyframesOf, interpolateFrames, easing } from "./dom-animation";
 
@@ -1268,6 +1269,53 @@ export class TStorage {
   clear(): void { this._items.clear(); }
 }
 
+/**
+ * `matchMedia`'s answer. While it has `change` listeners it follows resizes and, for an appearance
+ * query, the system's look, and tells them when the query flips, as a MediaQueryList does; once
+ * the last one goes, it stops following.
+ */
+export class TMediaQueryList extends TEventTarget {
+  readonly media: string;
+  onchange: unknown = null;
+  private readonly test: () => boolean;
+  private readonly window: TEventTarget;
+  private readonly appearance: boolean;
+  private last = false;
+  private unfollow?: () => void;
+  constructor(media: string, test: () => boolean, window: TEventTarget, appearance: boolean) {
+    super();
+    this.media = media;
+    this.test = test;
+    this.window = window;
+    this.appearance = appearance;
+  }
+  get matches(): boolean { return this.unfollow ? this.last : this.test(); }
+  addListener(fn: (event: unknown) => void): void { this.addEventListener("change", fn); }
+  removeListener(fn: (event: unknown) => void): void { this.removeEventListener("change", fn); }
+  override _interestChanged(): void {
+    const listened = this._listeners?.has("change") === true;
+    if (listened === (this.unfollow !== undefined)) return;
+    if (!listened) {
+      this.unfollow!();
+      this.unfollow = undefined;
+      return;
+    }
+    this.last = this.test();
+    const recheck = () => {
+      const matches = this.test();
+      if (matches === this.last) return;
+      this.last = matches;
+      this.dispatchEvent(new TEvent("change", { matches, media: this.media }));
+    };
+    this.window.addEventListener("resize", recheck);
+    const stopAppearance = this.appearance ? onSystemAppearanceChange(recheck) : undefined;
+    this.unfollow = () => {
+      this.window.removeEventListener("resize", recheck);
+      stopAppearance?.();
+    };
+  }
+}
+
 export class TWindow extends TEventTarget {
   getSelection(): unknown { return documentInstance.getSelection(); }
   // In a browser `window` is the global object: `window.setTimeout(…)` and friends work on it too.
@@ -1285,8 +1333,6 @@ export class TWindow extends TEventTarget {
   get location() { return locationInstance; }
   innerWidth = 1120;
   innerHeight = 820;
-  /** `prefers-color-scheme: dark`. */
-  _dark = false;
   /** The window fills the screen (`@media (display-mode: fullscreen)`). */
   _fullscreen = false;
   devicePixelRatio = 1;
@@ -1313,7 +1359,7 @@ export class TWindow extends TEventTarget {
       get: (target, key) => typeof key === "string" && !(key in target) ? read(kebab(key)) : target[key],
     });
   }
-  matchMedia(query: string) {
+  matchMedia(query: string): TMediaQueryList {
     const test = () => {
       const window = this;
       return query.split(/\s+and\s+/i).every(part => {
@@ -1325,27 +1371,17 @@ export class TWindow extends TEventTarget {
           case "max-width": return window.innerWidth <= value;
           case "min-height": return window.innerHeight >= value;
           case "max-height": return window.innerHeight <= value;
-          case "prefers-color-scheme": return (feature[2] === "dark") === window._dark;
+          case "prefers-color-scheme": return (feature[2] === "dark") === (systemAppearance().colorScheme === "dark");
           case "prefers-reduced-motion": return feature[2] === "no-preference";
+          // As css.ts: no other value matches (`less` and `custom` never apply here; a browser rejects the rest).
+          case "prefers-contrast": return (feature[2] === "more" || feature[2] === "no-preference") && (feature[2] === "more") === systemAppearance().highContrast;
+          case "forced-colors": return (feature[2] === "active" || feature[2] === "none") && (feature[2] === "active") === (systemAppearance().forcedColors !== undefined);
           case "orientation": return (feature[2] === "portrait") === (window.innerHeight >= window.innerWidth);
           default: return false;
         }
       });
     };
-    const list = new TEventTarget() as TEventTarget & { matches: boolean; media: string; onchange: unknown; addListener(fn: (event: unknown) => void): void; removeListener(fn: (event: unknown) => void): void };
-    list.matches = test();
-    list.media = query;
-    list.onchange = null;
-    list.addListener = fn => list.addEventListener("change", fn);
-    list.removeListener = fn => list.removeEventListener("change", fn);
-    // A resize may flip the query: tell its listeners, as a MediaQueryList does.
-    this.addEventListener("resize", () => {
-      const matches = test();
-      if (matches === list.matches) return;
-      list.matches = matches;
-      list.dispatchEvent(new TEvent("change", { matches, media: query }));
-    });
-    return list;
+    return new TMediaQueryList(query, test, this, /prefers-color-scheme|prefers-contrast|forced-colors/.test(query));
   }
   scrollTo(): void {}
 }

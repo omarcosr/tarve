@@ -1,7 +1,8 @@
-//! What the system asks of the UI: the text size (Android's font scale) and whether to animate.
-//! Process-wide like the settings they mirror. The runtime reads them when its window opens
-//! and when the app comes back to the foreground, and sends them to the app as an
-//! `environment` event; `TARVE_FONT_SCALE` and `TARVE_REDUCED_MOTION` override them.
+//! What the system asks of the UI: the text size (Android's font scale), whether to animate and
+//! how much contrast. Process-wide like the settings they mirror. The runtime reads them when its
+//! window opens and when the system says they may have changed, and sends them to the app as an
+//! `environment` event; `TARVE_FONT_SCALE`, `TARVE_REDUCED_MOTION` and `TARVE_HIGH_CONTRAST`
+//! override them.
 
 use crate::protocol::Node;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -100,24 +101,22 @@ pub(crate) struct Environment {
     pub(crate) reduced_motion: bool,
     /// A finger, not a mouse: the app may grow its targets (CSS `pointer: coarse`).
     pub(crate) coarse_pointer: bool,
+    /// More contrast asked for, a forced palette (`system_appearance::contrast`).
+    pub(crate) contrast: crate::system_appearance::Contrast,
 }
 
 impl Environment {
-    pub(crate) fn current() -> Self {
-        Self {
-            text_scale: text_scale(),
-            reduced_motion: reduced_motion(),
-            coarse_pointer: cfg!(target_os = "android"),
-        }
-    }
-
     pub(crate) fn event(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut event = serde_json::json!({
             "type": "environment",
             "fontScale": self.text_scale,
             "reducedMotion": self.reduced_motion,
             "pointer": if self.coarse_pointer { "coarse" } else { "fine" },
-        })
+        });
+        if let Some(fields) = event.as_object_mut() {
+            self.contrast.write(fields);
+        }
+        event
     }
 
     /// Applies `self` process-wide; true when the text scale changed.
@@ -148,6 +147,7 @@ pub(crate) fn read() -> Environment {
         },
         reduced_motion,
         coarse_pointer: cfg!(target_os = "android"),
+        contrast: crate::system_appearance::contrast(),
     }
 }
 
@@ -229,11 +229,17 @@ mod tests {
             text_scale: 1.3,
             reduced_motion: true,
             coarse_pointer: true,
+            contrast: crate::system_appearance::Contrast {
+                high: true,
+                forced: None,
+            },
         }
         .event();
         assert_eq!(event["type"], "environment");
         assert_eq!(event["pointer"], "coarse");
         assert_eq!(event["reducedMotion"], true);
+        assert_eq!(event["highContrast"], true);
+        assert!(event.get("forcedColors").is_none());
         assert!((event["fontScale"].as_f64().unwrap() - 1.3).abs() < 1e-6);
     }
 }

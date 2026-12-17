@@ -11,7 +11,7 @@ import {
   type PixelComparison,
   type PixelComparisonOptions,
   type RgbaImage,
-  type ThemeDefinition,
+  type ThemeChoice,
   type VNode,
 } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
@@ -19,7 +19,7 @@ import { HeadlessBridge, type HeadlessBridgeOptions } from "./bridge";
 import { encodePng } from "./png";
 import { loadHeadlessRuntime, type HeadlessRuntimeOptions } from "./runtime";
 
-export { HeadlessBridge, type HeadlessBridgeOptions } from "./bridge";
+export { HeadlessBridge, type HeadlessBridgeOptions, type SimulatedSystemAppearance } from "./bridge";
 export { SceneTreeMirror, type SceneNode } from "./tree";
 export { encodePng } from "./png";
 export {
@@ -46,9 +46,9 @@ export interface HeadlessApp extends AppHandle {
  * any CI. Input, `inspect`, `advanceMotion` and `capture` behave as in a debug window.
  */
 export async function createHeadlessApp(view: () => VNode, options: HeadlessAppOptions = {}): Promise<HeadlessApp> {
-  const { width, height, scale, clock, assetRoot, fonts, ...appOptions } = options;
+  const { width, height, scale, clock, assetRoot, systemAppearance, fonts, ...appOptions } = options;
   await loadHeadlessRuntime({ fonts });
-  const bridge = new HeadlessBridge({ width, height, scale, clock, assetRoot });
+  const bridge = new HeadlessBridge({ width, height, scale, clock, assetRoot, systemAppearance });
   const app = createApp(view, { ...appOptions, debug: true, bridge });
   await app.ready;
   await bridge.settle();
@@ -67,7 +67,7 @@ export async function createHeadlessTestRenderer(view: () => VNode, options: Hea
 
 export interface RenderOptions extends HeadlessBridgeOptions, HeadlessRuntimeOptions {
   /** Theme of the Window wrapped around a view that is not a Window already. */
-  theme?: ThemeDefinition;
+  theme?: ThemeChoice;
 }
 
 function windowed(view: VNode | (() => VNode), options: RenderOptions): () => VNode {

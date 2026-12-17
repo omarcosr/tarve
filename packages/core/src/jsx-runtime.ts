@@ -256,9 +256,15 @@ export type IntrinsicStateStyle = StateStyle & {
   backgroundColor?: string;
   color?: string;
 };
-export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "active" | "disabled" | "overflow" | "dark"> & {
+export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "active" | "disabled" | "inactive" | "overflow" | "dark" | "contrastMore" | "forcedColors" | "notForcedColors"> & {
   /** Overrides under a dark window theme (Tailwind's `dark:`). */
   dark?: Omit<IntrinsicStyle, "dark">;
+  /** Overrides while the system asks for more contrast (CSS `prefers-contrast: more`, Tailwind's `contrast-more:`). */
+  contrastMore?: Omit<IntrinsicStyle, "dark">;
+  /** Overrides while the system forces its palette (CSS `forced-colors: active`, Tailwind's `forced-colors:`). */
+  forcedColors?: Omit<IntrinsicStyle, "dark">;
+  /** Overrides while the system forces no palette (CSS `not (forced-colors: active)`, Tailwind's `not-forced-colors:`). */
+  notForcedColors?: Omit<IntrinsicStyle, "dark">;
   /** CSS `overflow`; on a `<div>`, `auto` or `scroll` makes it a scroll container. */
   overflow?: Style["overflow"] | "auto" | "scroll";
   overflowX?: Style["overflow"] | "auto" | "scroll";
@@ -281,6 +287,8 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   focusVisible?: IntrinsicStateStyle;
   active?: IntrinsicStateStyle;
   disabled?: IntrinsicStateStyle;
+  /** While the window is not the active one (Tailwind's `inactive:`). */
+  inactive?: IntrinsicStateStyle;
 };
 export type DivStyle = IntrinsicStyle;
 /** Attributes every HTML element takes. */

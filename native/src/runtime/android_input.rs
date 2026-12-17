@@ -13,10 +13,18 @@ impl App {
         let event = crate::android::keys::adapt(event, &mut self.modifiers);
         if let WindowEvent::Focused(focused) = &event {
             crate::android::media::set_foreground(*focused);
-            // Back from Settings: the font size or "remove animations" may have changed.
+            // Back from Settings or the quick settings shade: "remove animations", high contrast
+            // text or the wallpaper colours, which are settings and not the configuration, may
+            // have changed.
             if *focused {
-                self.sync_environment(false);
+                crate::system_appearance::changed();
             }
+        }
+        // winit's Android backend reports every `onConfigurationChanged` as a scale factor change
+        // (it compares the scale with itself): the night mode (`uiMode`, a `configChanges` entry
+        // the activity handles) or the font scale may have changed.
+        if let WindowEvent::ScaleFactorChanged { .. } = &event {
+            crate::system_appearance::changed();
         }
         let event = self.touch_input(event_loop, window_id, event)?;
         // Back asks to close, as the desktop close button does (`onCloseRequest` may keep it).

@@ -26,12 +26,18 @@ const encoder = new globals.TextEncoder() as TextEncoder;
 let pendingEvents: Uint8Array | undefined;
 // pointerFunction's entry points (plugins/pointer.ts) are plain C calls: the runtime's own exports,
 // bound once through the host's FFI.
-type OwnFfi = { tarve_ffi_check(frame: Uint8Array): number; tarve_ffi_call(frame: Uint8Array, ...buffers: ArrayBufferView[]): number };
+type OwnFfi = {
+  tarve_ffi_check(frame: Uint8Array): number; tarve_ffi_call(frame: Uint8Array, ...buffers: ArrayBufferView[]): number;
+  tarve_system_appearance(buffer: Uint8Array, capacity: number): number;
+  tarve_contrast(buffer: Uint8Array, capacity: number): number;
+};
 let ownFfi: OwnFfi | undefined;
 function own(): OwnFfi {
   ownFfi ??= host.dlopen(globals.__tarveNativePath, {
     tarve_ffi_check: { args: ["buffer"], returns: "i32" },
     tarve_ffi_call: { args: ["buffer", "buffer", "buffer", "buffer", "buffer"], returns: "i32" },
+    tarve_system_appearance: { args: ["buffer", "u32"], returns: "i32" },
+    tarve_contrast: { args: ["buffer", "u32"], returns: "i32" },
   }).symbols as unknown as OwnFfi;
   return ownFfi;
 }
@@ -68,6 +74,8 @@ const symbols = {
   tarve_allow_foreground: () => 0,
   tarve_ffi_check: (frame: Uint8Array) => own().tarve_ffi_check(frame),
   tarve_ffi_call: (frame: Uint8Array, ...buffers: ArrayBufferView[]) => own().tarve_ffi_call(frame, ...buffers),
+  tarve_system_appearance: (buffer: Uint8Array, capacity: number) => own().tarve_system_appearance(buffer, capacity),
+  tarve_contrast: (buffer: Uint8Array, capacity: number) => own().tarve_contrast(buffer, capacity),
 };
 globals.__tarveTxikiFfi = androidFfi(host, globals.__tarveNativePath, symbols);
 // The loop calls this when the runtime queues events: the bridge's wake socket fires.

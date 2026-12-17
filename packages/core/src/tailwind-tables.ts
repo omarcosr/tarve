@@ -56,9 +56,9 @@ export const CURSORS = new Set(["auto", "none", "default", "pointer", "text", "v
 export const BORDER_STYLES = new Set(["solid", "dashed", "dotted", "double", "none", "hidden"]);
 export const OVERFLOWS = new Set(["visible", "hidden", "clip", "auto", "scroll"]);
 export const WHITESPACE = new Set(["normal", "nowrap", "pre", "pre-wrap", "pre-line"]);
-export const STATE_VARIANTS: Record<string, "hover" | "focus" | "focusVisible" | "active" | "disabled" | "groupHover" | "focusWithin"> = {
+export const STATE_VARIANTS: Record<string, "hover" | "focus" | "focusVisible" | "active" | "disabled" | "groupHover" | "focusWithin" | "inactive"> = {
   hover: "hover", focus: "focus", "focus-visible": "focusVisible", active: "active", disabled: "disabled",
-  "group-hover": "groupHover", "focus-within": "focusWithin",
+  "group-hover": "groupHover", "focus-within": "focusWithin", inactive: "inactive",
 };
 /** Variants the reconciler folds (theme, position among siblings, window size, system): each nests a full style, under its Style key. */
-export const WRAPPER_VARIANTS: Record<string, string> = { dark: "dark", rtl: "rtl", ltr: "ltr", first: "first", last: "last", odd: "odd", even: "even", sm: "sm", md: "md", lg: "lg", xl: "xl", "2xl": "2xl", portrait: "portrait", landscape: "landscape", "pointer-coarse": "pointerCoarse", "pointer-fine": "pointerFine", "motion-reduce": "motionReduce", "motion-safe": "motionSafe" };
+export const WRAPPER_VARIANTS: Record<string, string> = { dark: "dark", rtl: "rtl", ltr: "ltr", first: "first", last: "last", odd: "odd", even: "even", sm: "sm", md: "md", lg: "lg", xl: "xl", "2xl": "2xl", portrait: "portrait", landscape: "landscape", "pointer-coarse": "pointerCoarse", "pointer-fine": "pointerFine", "motion-reduce": "motionReduce", "motion-safe": "motionSafe", "contrast-more": "contrastMore", "forced-colors": "forcedColors", "not-forced-colors": "notForcedColors" };
