@@ -88,6 +88,7 @@ export const SCENARIOS: Scenario[] = [
   bun("css-layout", "scripts/css-layout-parity.ts", ["layout", "parity"], { ...ex, args: ["check"], script: "test:css-layout" }),
   bun("canvas", "scripts/canvas-parity.ts", ["canvas", "parity"], { ...ex, args: ["check"], script: "test:canvas" }),
   bun("remote-image", "scripts/smoke-remote-image.tsx", ["image", "network"], { script: "smoke:remote-image" }),
+  bun("animated-image", "scripts/smoke-animated-image.tsx", ["image", "render", "motion"], { script: "smoke:animated-image" }),
   // Glass
   bun("glass", "scripts/smoke-glass.tsx", ["glass", "render"], { script: "smoke:glass" }),
   bun("glass-reuse", "scripts/smoke-glass-reuse.tsx", ["glass", "render"], { script: "smoke:glass-reuse" }),

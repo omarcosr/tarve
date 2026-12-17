@@ -77,14 +77,15 @@ const DEFAULT_REPLY_TIMEOUT_MS: u32 = 50;
 /// Messages dispatched before the stop event and the watches are looked at again.
 const PUMP_BATCH: usize = 256;
 
-const WINEVENT_OUTOFCONTEXT: u32 = 0;
+pub(crate) const WINEVENT_OUTOFCONTEXT: u32 = 0;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
-type WinEventProc = unsafe extern "system" fn(*mut c_void, u32, HWND, i32, i32, u32, u32);
+pub(crate) type WinEventProc =
+    unsafe extern "system" fn(*mut c_void, u32, HWND, i32, i32, u32, u32);
 // Win32_UI_Accessibility is not among windows-sys's enabled features; these two are all it needs.
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn SetWinEventHook(
+    pub(crate) fn SetWinEventHook(
         min: u32,
         max: u32,
         module: *mut c_void,
@@ -93,7 +94,7 @@ unsafe extern "system" {
         thread: u32,
         flags: u32,
     ) -> *mut c_void;
-    fn UnhookWinEvent(hook: *mut c_void) -> i32;
+    pub(crate) fn UnhookWinEvent(hook: *mut c_void) -> i32;
 }
 
 #[derive(Deserialize, Clone)]

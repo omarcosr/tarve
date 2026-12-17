@@ -3,6 +3,7 @@ use super::*;
 use crate::tree::{DecodeTarget, big_probe, decode_remote_sized};
 use std::sync::atomic::Ordering;
 
+mod animated;
 mod orientation;
 mod remote;
 mod sizes;

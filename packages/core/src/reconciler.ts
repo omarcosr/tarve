@@ -94,7 +94,7 @@ const COPIED_PROPS = [
   "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "followTail", "maxLength", "virtualList", "disabled", "modal",
   "portal", "dismissOnOutside", "focusable", "dragRegion", "draggable", "dropTarget", "fileDropTarget", "windowAction", "inert", "disableAutoDimming",
   "inputMode", "enterKeyHint", "autoCapitalize", "autoCorrect", "spellCheck",
-  "dataDropTarget", "dropEffect",
+  "dataDropTarget", "dropEffect", "paused",
 ] as const;
 /** Handlers and the node flag each turns on (unless the flag is a prop given): native sends those events only to nodes with it. */
 const HANDLER_FLAGS = [

@@ -9,7 +9,7 @@ const HTTP_IMAGE_CACHE_BYTES = 64 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION = 16_384;
 
 export interface ImageBytesSource {
-  /** Encoded PNG, JPEG, WebP or SVG bytes. */
+  /** Encoded PNG, JPEG, WebP, GIF or SVG bytes. */
   bytes: Uint8Array;
   mediaType?: string;
   /** Stable key can reduce GPU cache churn when pixels are updated in place. */
@@ -38,6 +38,12 @@ export interface ImageProps extends BaseProps {
   height?: number;
   /** CSS `object-fit`. */
   fit?: "cover" | "contain" | "fill";
+  /**
+   * An animated GIF, APNG or WebP plays (with its frame delays and loop count, as in a browser)
+   * while it is on screen; `paused` holds the frame it shows, and setting it back to `false` plays
+   * on from there. Under the system's reduced-motion setting it shows its first frame.
+   */
+  paused?: boolean;
   /** The source failed to load or decode (HTML `onerror`): a missing file, a bad image, an HTTP error. */
   onError?: (event: ImageErrorEvent) => void;
   /** Shown instead of a string `src` once it fails (an `onerror` swap to a placeholder), until `clearImageSourceCache()`. */
@@ -308,7 +314,9 @@ export function clearImageSourceCache(): void {
 }
 
 /**
- * Displays a raster image (PNG, JPEG, WebP, ICO), an SVG, an HTTP(S) URL or in-memory bytes.
+ * Displays a raster image (PNG, JPEG, WebP, GIF, ICO), an SVG, an HTTP(S) URL or in-memory bytes.
+ * Animated GIF, APNG and WebP images play while they are on screen and their window can be seen
+ * (`paused` holds them).
  *
  * On Windows, `src` may also name an executable, library or shortcut (`.exe`, `.dll`, `.lnk`):
  * the image is the file's shell icon as Explorer draws it (a shortcut shows its target's icon),

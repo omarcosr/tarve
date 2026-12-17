@@ -386,7 +386,10 @@ import logo from "./logo.png" with { type: "file" };   // typed by "@tarve/core/
 ```
 
 `Image` also takes data URLs, encoded bytes and raw RGBA (`{ rgba, width, height, cacheKey }`). URLs load
-lazily off the UI thread and show `placeholderBackground` until decoded. Fonts: `createApp(App,
+lazily off the UI thread and show `placeholderBackground` until decoded. Animated GIF, APNG and WebP
+play (frame delays, loop count) while on screen and their window can be seen (not hidden, minimized
+or, on Windows, macOS and X11, covered), resuming where they stopped; `paused` holds the frame shown,
+and reduced motion shows the first animation frame. Fonts: `createApp(App,
 { fontFaces: [fontPath] })`, then use the family in `fontFamily`. `<video>`/`<audio>` play media.
 
 ## Verify your work

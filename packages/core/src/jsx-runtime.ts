@@ -332,6 +332,8 @@ export interface ImgProps extends Omit<BaseProps, "style" | "children"> {
   width?: number;
   height?: number;
   fit?: "cover" | "contain";
+  /** Holds an animated GIF, APNG or WebP on the frame it shows (`Image`'s `paused`). */
+  paused?: boolean;
 }
 export type IntrinsicInputType = "text" | "password" | "email" | "number" | "search" | "tel" | "url" | "checkbox" | "radio" | "range" | "date" | "file" | "color" | "time";
 export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children">, TextEditingProps {

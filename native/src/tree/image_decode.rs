@@ -121,9 +121,12 @@ pub(crate) struct DecodedImage {
     pub(super) image: ImageData,
     /// The image's own size, which layout uses whatever size it was decoded at.
     pub(super) natural: (u32, u32),
-    /// A fetched image decoded below its size keeps its bytes: a sharper copy decodes from them
-    /// instead of fetching it again.
+    /// A fetched image decoded below its size, or an animated one, keeps its bytes: a sharper
+    /// copy, or its frames, decode from them instead of fetching or reading it again.
     pub(super) encoded: Option<Arc<[u8]>>,
+    /// An animated GIF, APNG or WebP: how long `image`, its first frame, shows, in ms
+    /// (`image_frames`).
+    pub(super) animated: Option<f64>,
 }
 
 impl DecodedImage {
@@ -132,6 +135,7 @@ impl DecodedImage {
             natural: (image.width, image.height),
             image,
             encoded: None,
+            animated: None,
         }
     }
 
@@ -155,7 +159,7 @@ impl std::fmt::Debug for DecodedImage {
     }
 }
 
-fn validate_dimensions((width, height): (u32, u32)) -> Result<(), String> {
+pub(super) fn validate_dimensions((width, height): (u32, u32)) -> Result<(), String> {
     if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
         return Err(format!(
             "image dimensions {width}x{height} exceed the supported 1..={MAX_IMAGE_DIMENSION} range"
@@ -298,9 +302,9 @@ pub(crate) mod big_probe {
     }
 }
 
-/// Decodes PNG, JPEG, WebP or ICO bytes at `target`: a JPEG straight at a reduced size where its
-/// DCT allows, a PNG averaged down row by row as it decodes, anything else at its own size and
-/// then shrunk.
+/// Decodes PNG, JPEG, WebP, GIF or ICO bytes at `target`: a JPEG straight at a reduced size where
+/// its DCT allows, a PNG averaged down row by row as it decodes, anything else at its own size and
+/// then shrunk. An animated image gives its first frame.
 pub(crate) fn decode_raster_sized(
     bytes: &[u8],
     target: DecodeTarget,
@@ -309,9 +313,30 @@ pub(crate) fn decode_raster_sized(
     let natural = turned_size(stored, orientation);
     let side = target.side(natural);
     let full_bytes = natural.0 as usize * natural.1 as usize * 4;
+    let animated = super::image_frames::first_frame_ms(bytes);
+    if animated.is_some() {
+        // The first frame as its animation draws it: an APNG's default image may not be a frame.
+        let _turn = big_turn(full_bytes);
+        let frame = super::image_frames::first_frame(bytes)?;
+        let size = turned_size(scaled_size(natural, side), orientation);
+        let image = if size == frame.dimensions() {
+            rgba_image_data(size.0, size.1, frame.into_raw(), false)?
+        } else {
+            shrink(image::DynamicImage::ImageRgba8(frame), size)?
+        };
+        return Ok(DecodedImage {
+            image: turned(image, orientation)?,
+            natural,
+            encoded: None,
+            animated,
+        });
+    }
     if side >= natural.0.max(natural.1) {
         let _turn = big_turn(full_bytes);
-        return decode_raster_oriented(bytes).map(DecodedImage::full);
+        return decode_raster_oriented(bytes).map(|image| DecodedImage {
+            animated,
+            ..DecodedImage::full(image)
+        });
     }
     // Decoded as stored, at the size that shows at `side` once turned.
     let size = turned_size(scaled_size(natural, side), orientation);
@@ -330,6 +355,7 @@ pub(crate) fn decode_raster_sized(
         image: turned(image, orientation)?,
         natural,
         encoded: None,
+        animated,
     })
 }
 
@@ -426,7 +452,9 @@ pub(crate) fn decode_remote_sized(
         return load_untrusted_svg_data(bytes).map(DecodedImage::full);
     }
     let mut decoded = decode_raster_sized(bytes, target)?;
-    if decoded.image.width.max(decoded.image.height) < decoded.natural.0.max(decoded.natural.1) {
+    if decoded.animated.is_some()
+        || decoded.image.width.max(decoded.image.height) < decoded.natural.0.max(decoded.natural.1)
+    {
         decoded.encoded = Some(Arc::from(bytes));
     }
     Ok(decoded)
@@ -543,14 +571,25 @@ pub(super) fn decode_local_here(job: &LocalJob) -> Result<DecodedImage, String> 
     crate::image_loader::urgent(|| crate::image_loader::catch(|| decode_local(job)))
 }
 
+/// An animated image keeps its bytes, which its frames decode from.
 pub(super) fn decode_local(job: &LocalJob) -> Result<DecodedImage, String> {
-    match &job.source {
+    let (decoded, bytes) = match &job.source {
         LocalSource::Path(path) => {
             let bytes = fs::read(path).map_err(|error| error.to_string())?;
-            decode_raster_sized(&bytes, job.target)
+            let decoded = decode_raster_sized(&bytes, job.target)?;
+            let kept = decoded.animated.map(|_| Arc::from(bytes));
+            (decoded, kept)
         }
-        LocalSource::Bytes(bytes) => decode_raster_sized(bytes, job.target),
-    }
+        LocalSource::Bytes(bytes) => {
+            let decoded = decode_raster_sized(bytes, job.target)?;
+            let kept = decoded.animated.map(|_| bytes.clone());
+            (decoded, kept)
+        }
+    };
+    Ok(DecodedImage {
+        encoded: bytes,
+        ..decoded
+    })
 }
 
 pub(super) type LocalLoader = crate::image_loader::Loader<LocalJob, DecodedImage>;

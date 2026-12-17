@@ -57,6 +57,22 @@ describe("dynamic image sources", () => {
     expect(plain.handlers.get("plain")?.onError).toBeFunction();
   });
 
+  test("paused reaches an Image or img node, and playing it again patches the node", () => {
+    const view = (paused: boolean) => (
+      <Window>
+        <Image id="spinner" src="spinner.gif" paused={paused}/>
+        <img id="intrinsic" src="spinner.webp" paused={paused}/>
+      </Window>
+    );
+    const held = compileTree(view(true));
+    expect(held.nodes.get("spinner")?.paused).toBe(true);
+    expect(held.nodes.get("intrinsic")?.paused).toBe(true);
+    const playing = compileTree(view(false));
+    expect(diffTreeMutations(held, playing)!.map(m => m.type === "patch" ? [m.node.id, m.node.paused ?? false] : m.type))
+      .toEqual([["spinner", false], ["intrinsic", false]]);
+    expect(diffTreeMutations(playing, compileTree(view(false)))).toEqual([]);
+  });
+
   test("passes HTTP(S) URLs to the native side, which fetches them once painted", () => {
     const tree = compileTree(<Window><Image id="remote" src="https://example.test/image.png"/></Window>);
     expect(tree.nodes.get("remote")?.src).toBe("https://example.test/image.png");

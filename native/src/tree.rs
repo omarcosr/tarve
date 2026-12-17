@@ -47,8 +47,12 @@ pub(crate) use entries::{Entries, EntryKey, NodeKey};
 mod gestures;
 #[cfg(target_os = "windows")]
 mod icon_frame;
+mod image_animations;
 mod image_cache;
 mod image_decode;
+mod image_frames;
+#[cfg(test)]
+pub(crate) use image_frames::testing as animated_image_files;
 mod image_load;
 mod images;
 #[cfg(target_os = "windows")]
@@ -2073,6 +2077,13 @@ pub struct Tree {
     images_painted_missing: HashSet<String>,
     /// Device size images were last drawn at when larger than decoded (`painted_with_pixels`).
     image_drawn: HashMap<String, image_decode::DecodeTarget>,
+    /// Keys of animated images (GIF, APNG or WebP of two frames or more), from their decodes,
+    /// and how long their first frame shows.
+    animated_images: HashMap<String, f64>,
+    /// The animated images the last paint showed playing or paused, by node id.
+    image_animations: HashMap<String, image_animations::ImageAnimation>,
+    /// The window cannot be seen (covered by others): animated images hold their frame.
+    image_animations_unseen: bool,
     /// The current picture of each `<video>`, by node id (set by the runtime).
     video_frames: HashMap<String, crate::video::VideoFrame>,
     /// Device pixels each `<video>` picture covered in the last paint.
@@ -3016,6 +3027,9 @@ impl Tree {
             image_visible: HashSet::default(),
             images_painted_missing: HashSet::default(),
             image_drawn: HashMap::default(),
+            animated_images: HashMap::default(),
+            image_animations: HashMap::default(),
+            image_animations_unseen: false,
             video_frames: HashMap::default(),
             video_display: HashMap::default(),
             video_painted: HashSet::default(),
@@ -3232,6 +3246,7 @@ impl Tree {
             self.dirty.paint = true;
             self.dirty.full_paint = true;
         }
+        self.advance_image_animations();
     }
     pub fn advance_motion(&mut self, now_ms: f64) {
         if !now_ms.is_finite() {
@@ -3538,15 +3553,21 @@ impl Tree {
             self.display_frame_ms = frame_ms;
         }
     }
-    /// Earliest native clock deadline: motion frames, spinner frames or the next caret blink phase.
+    /// Earliest native clock deadline: motion frames, spinner frames, the next frame of an
+    /// animated image on screen or the next caret blink phase.
     pub fn next_clock_tick_ms(&self) -> Option<f64> {
         let spin = self
             .spins_need_frames()
             .then(|| self.next_frame_on(self.display_frame_ms));
-        [self.next_motion_tick_ms(), self.next_caret_blink_ms(), spin]
-            .into_iter()
-            .flatten()
-            .min_by(f64::total_cmp)
+        [
+            self.next_motion_tick_ms(),
+            self.next_caret_blink_ms(),
+            spin,
+            self.next_image_frame_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(f64::total_cmp)
     }
     fn caret_blink_target(&self) -> Option<&str> {
         let id = self.focused.as_deref()?;
@@ -6508,6 +6529,7 @@ impl Tree {
         self.paint_frame_overlay(scale, root_rect, target);
         self.composed_spins = std::mem::take(&mut self.composed_spins_now);
         self.spins_shown = std::mem::take(&mut self.spins_shown_now);
+        self.keep_shown_animations();
         if !self.spin_images.is_empty() {
             let composed = &self.composed_spins;
             self.spin_images.retain(|id, _| composed.contains(id));
@@ -8350,16 +8372,23 @@ impl Tree {
                 } else {
                     self.painted_with_pixels(&node, key, device);
                 }
+                if !self.animated_images.is_empty() && self.paint_animation(&node, key) {
+                    target.cache_taint();
+                }
             }
-            // Placed by the image's own size: pixels decoded smaller are stretched over it.
+            // Placed by the image's own size: pixels decoded smaller are stretched over it. An
+            // animated image past its first frame shows the frame it is on.
             let cached = image_cache_key(&node).and_then(|key| {
                 let (width, height) = self.images.natural(key)?;
-                Some((
-                    key,
-                    self.images.get(key)?,
-                    f64::from(width),
-                    f64::from(height),
-                ))
+                let (key, image) = match self
+                    .image_animations
+                    .get(&node.id)
+                    .and_then(|animation| animation.frame_for(key))
+                {
+                    Some(frame) => frame,
+                    None => (key, self.images.get(key)?),
+                };
+                Some((key, image, f64::from(width), f64::from(height)))
             });
             // Clip only where the picture can leave its box (cover, rounded
             // corners): an antialiased clip on the image's own antialiased edge

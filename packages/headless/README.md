@@ -65,9 +65,9 @@ Captures are deterministic, so the default tolerance is zero; `threshold` and
 
 ## Time
 
-The default `clock: "manual"` freezes time: transitions, `spin` and the caret only move with
-`app.advanceMotion(ms)`, so a capture taken mid-animation is reproducible. `clock: "realtime"`
-follows `performance.now()` like a window.
+The default `clock: "manual"` freezes time: transitions, `spin`, animated images and the caret only
+move with `app.advanceMotion(ms)`, so a capture taken mid-animation is reproducible.
+`clock: "realtime"` follows `performance.now()` like a window.
 
 ## Options
 

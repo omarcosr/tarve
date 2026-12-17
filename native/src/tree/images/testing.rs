@@ -22,6 +22,14 @@ impl Tree {
             .collect()
     }
 
+    /// Stores a fetched image of `size` whose pixels are transparent, as its fetch and decode
+    /// would, without encoding and decoding a file that large.
+    pub(crate) fn finish_blank_remote_image(&mut self, url: &str, (width, height): (u32, u32)) {
+        let pixels = vec![0; width as usize * height as usize * 4];
+        let image = rgba_image_data(width, height, pixels, false).unwrap();
+        self.finish_remote_image(url.to_string(), Ok(DecodedImage::full(image)));
+    }
+
     /// The size the pixels of `key` were decoded at, and the bytes the cache holds in all.
     pub(crate) fn image_decoded_size(&self, key: &str) -> Option<((u32, u32), usize)> {
         let image = self.images.get(key)?;

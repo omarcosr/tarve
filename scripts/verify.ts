@@ -34,6 +34,7 @@ const allSteps = [
   "smoke:text",
   "smoke:html",
   "smoke:remote-image",
+  "smoke:animated-image",
   ...(process.platform === "win32" ? ["smoke:app-icon"] : []),
   ...(process.platform === "win32" && process.arch === "x64" ? ["smoke:accessibility"] : []),
   "pack",

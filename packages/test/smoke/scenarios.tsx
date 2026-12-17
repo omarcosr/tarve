@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Button, Checkbox, Column, DataGrid, Field, Input, Row, Scroll, Switch, Text, TreeView, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
+import { Button, Checkbox, Column, DataGrid, Field, Image, Input, Row, Scroll, Switch, Text, TreeView, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
 import { renderToRgba } from "@tarve/headless";
 import counterSnapshot from "../__snapshots__/counter.png" with { type: "file" };
 import { fireEvent, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
@@ -265,6 +265,37 @@ export const scenarios: Scenario[] = [
       equal(grid.element("g-row-80"), undefined, "row 80 mounted before typing");
       await grid.fireEvent.type("g-row-0", "e");
       equal((await grid.app.inspect()).focused, "g-row-80", "focus after typing e in the grid");
+    },
+  },
+  {
+    name: "an animated GIF plays its frames on the motion clock and holds one while paused",
+    async run() {
+      // 1x1, red then green for 100 ms each, looping: one LZW code per frame.
+      const ascii = (text: string) => [...text].map((char) => char.charCodeAt(0));
+      const frame = (code: number) => [0x21, 0xf9, 4, 0, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, code, 1, 0];
+      const gif = Uint8Array.from([
+        ...ascii("GIF89a"), 1, 0, 1, 0, 0x80, 0, 0, 255, 0, 0, 0, 255, 0,
+        0x21, 0xff, 11, ...ascii("NETSCAPE2.0"), 3, 1, 0, 0, 0,
+        ...frame(0x44), ...frame(0x4c), 0x3b,
+      ]);
+      let paused = false;
+      const view = await render(() => <Image src={gif} paused={paused} width={40} height={40} />, { width: 40, height: 40 });
+      const shown = () => {
+        const { rgba, width, height } = view.pixels();
+        const at = ((height >> 1) * width + (width >> 1)) * 4;
+        return `${rgba[at]},${rgba[at + 1]},${rgba[at + 2]}`;
+      };
+      equal(shown(), "255,0,0", "first frame");
+      await view.advance(100);
+      equal(shown(), "0,255,0", "second frame after 100 ms");
+      paused = true;
+      await view.rerender();
+      await view.advance(500);
+      equal(shown(), "0,255,0", "paused frame");
+      paused = false;
+      await view.rerender();
+      await view.advance(100);
+      equal(shown(), "255,0,0", "frame after playing again");
     },
   },
   {

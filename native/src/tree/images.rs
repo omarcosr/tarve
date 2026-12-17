@@ -378,7 +378,12 @@ impl Tree {
             // Not deferred: a remote image decoded again from its kept bytes.
             let deferred = self.images.deferred(&key);
             match result {
-                Ok(DecodedImage { image, natural, .. }) => {
+                Ok(DecodedImage {
+                    image,
+                    natural,
+                    encoded,
+                    animated,
+                }) => {
                     let held = self.images.natural(&key);
                     // Another size than the job was made for: of a source replaced since (dropped).
                     // Another size than its header said when the job was: the file changed since
@@ -401,10 +406,17 @@ impl Tree {
                         continue;
                     }
                     self.released_images.remove(&key);
+                    match encoded {
+                        Some(bytes) => self.images.keep(key.clone(), bytes, true),
+                        None if deferred => self.images.drop_kept(&key),
+                        None => {}
+                    }
+                    self.mark_animated(&key, animated);
                     if deferred {
                         self.image_sources.remove(&key);
-                    } else if side >= natural.0.max(natural.1) {
-                        // Whole now: the bytes would give no sharper copy.
+                    } else if side >= natural.0.max(natural.1) && animated.is_none() {
+                        // Whole now: the bytes would give no sharper copy (an animation's frames
+                        // still decode from them).
                         self.images.drop_kept(&key);
                     }
                     if resized {
@@ -469,18 +481,25 @@ impl Tree {
             .collect();
         self.images.retain(|key| used.contains(key));
         let mut freed = 0;
-        for entry in self.images.entries.values_mut() {
+        let mut emptied = Vec::new();
+        for (key, entry) in &mut self.images.entries {
             if entry.deferred
                 && let Some(pixels) = entry.pixels.take()
             {
                 freed += pixels.data.data().len();
+                emptied.push(key.clone());
             }
         }
         self.images.bytes -= freed;
-        // Remote images keep their pixels, and the bytes a sharper copy decodes from; base64
-        // bytes come from their nodes again.
+        // An animated image's bytes come back with its decode.
+        for key in emptied {
+            self.images.drop_kept(&key);
+        }
+        // Remote images keep their pixels, and the bytes a sharper copy or their frames decode
+        // from; base64 bytes come from their nodes again.
         self.image_sources.clear();
         self.image_drawn.clear();
+        self.hold_image_animations();
         let images = &self.images;
         self.released_images.retain(|key| images.get(key).is_some());
         self.image_last_used
@@ -536,6 +555,7 @@ impl Tree {
             image,
             natural,
             encoded,
+            animated,
         } = match result {
             Ok(decoded) => decoded,
             // A sharper copy of an image shown: it stays as it is, tried again once drawn at
@@ -579,9 +599,10 @@ impl Tree {
             return;
         }
         match encoded {
-            Some(bytes) => self.images.keep(url.clone(), bytes),
+            Some(bytes) => self.images.keep(url.clone(), bytes, animated.is_some()),
             None => self.images.drop_kept(&url),
         }
+        self.mark_animated(&url, animated);
         self.released_images.remove(&url);
         self.image_last_used
             .insert(url.clone(), self.image_generation);

@@ -532,6 +532,8 @@ pub struct NodeExtra {
     pub src: String,
     pub image: Option<Box<ImageSource>>,
     pub fit: String,
+    /// An animated image holds the frame it shows instead of playing.
+    pub paused: bool,
     pub svg: String,
     pub canvas: Option<Box<CanvasPayload>>,
     pub value: Option<String>,
@@ -579,6 +581,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     src: String::new(),
     image: None,
     fit: String::new(),
+    paused: false,
     svg: String::new(),
     canvas: None,
     value: None,
@@ -995,6 +998,8 @@ struct NodeJson {
     #[serde(default)]
     pub fit: String,
     #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
     pub native: bool,
     #[serde(default)]
     pub svg: String,
@@ -1126,6 +1131,7 @@ impl From<NodeJson> for Node {
             src: json.src,
             image: json.image,
             fit: json.fit,
+            paused: json.paused,
             svg: json.svg,
             canvas: json.canvas,
             value: json.value,
@@ -1223,6 +1229,8 @@ struct NodeJsonRef<'a> {
     src: &'a str,
     image: &'a Option<Box<ImageSource>>,
     fit: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    paused: bool,
     native: bool,
     svg: &'a str,
     canvas: &'a Option<Box<CanvasPayload>>,
@@ -1307,6 +1315,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             src: &extra.src,
             image: &extra.image,
             fit: &extra.fit,
+            paused: extra.paused,
             native: node.native,
             svg: &extra.svg,
             canvas: &extra.canvas,
@@ -2075,6 +2084,11 @@ pub enum Command {
     #[cfg(windows)]
     #[serde(skip)]
     EditMenuTick,
+    /// Other windows moved, showed, hid or came to the front: whether each window can be seen
+    /// is worked out again (`window_occlusion`).
+    #[cfg(windows)]
+    #[serde(skip)]
+    WindowsMoved,
     #[serde(skip)]
     TrayEvent {
         event: serde_json::Value,

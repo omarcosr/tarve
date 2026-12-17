@@ -1374,9 +1374,51 @@ fn earlier_flow(a: ControlFlow, b: ControlFlow) -> ControlFlow {
 struct Host {
     main: App,
     others: Vec<(String, App)>,
+    /// While a window plays an animated image (Windows): what tells it when it cannot be seen.
+    #[cfg(target_os = "windows")]
+    occlusion: Option<crate::window_occlusion::Watch>,
 }
 
 impl Host {
+    /// Watches whether the windows can be seen while one plays an animated image, and looks
+    /// again at each when other windows moved.
+    #[cfg(target_os = "windows")]
+    fn sync_occlusion(&mut self, event_loop: &ActiveEventLoop, moved: bool) {
+        let wanted = std::iter::once(&self.main)
+            .chain(self.others.iter().map(|(_, app)| app))
+            .any(|app| {
+                // A minimized window already draws nothing: no hook need wake for it.
+                app.window.is_some() && !app.minimized() && app.tree.plays_image_animations()
+            });
+        match (&self.occlusion, wanted) {
+            (None, true) => {
+                self.occlusion = Some(crate::window_occlusion::Watch::start(
+                    self.main.event_proxy.clone(),
+                ));
+            }
+            (Some(_), false) => {
+                self.occlusion = None;
+                for app in std::iter::once(&mut self.main)
+                    .chain(self.others.iter_mut().map(|(_, app)| app))
+                {
+                    app.set_unseen(false, event_loop);
+                }
+                return;
+            }
+            (Some(watch), true) if moved => watch.taken(),
+            _ => return,
+        }
+        for app in std::iter::once(&mut self.main).chain(self.others.iter_mut().map(|(_, app)| app))
+        {
+            let unseen = app
+                .window
+                .as_deref()
+                .and_then(activation::window_key)
+                .is_some_and(|hwnd| crate::window_occlusion::unseen(hwnd as _));
+            app.set_unseen(unseen, event_loop);
+        }
+    }
+
     fn window_mut(&mut self, id: &str) -> Option<&mut App> {
         self.others
             .iter_mut()
@@ -1467,6 +1509,8 @@ impl Host {
             }
             false
         });
+        #[cfg(target_os = "windows")]
+        self.sync_occlusion(event_loop, false);
         let flow = self
             .others
             .iter()
@@ -1546,6 +1590,8 @@ impl ApplicationHandler<Command> for Host {
                     app.about_to_wait(event_loop);
                 }
             }
+            #[cfg(windows)]
+            Command::WindowsMoved => self.sync_occlusion(event_loop, true),
             Command::ToWindow { window, command } => match *command {
                 // The tray, notifications and the media session are the app's, not a window's.
                 command @ (Command::Tray { .. }
@@ -1829,6 +1875,8 @@ pub fn run(
     let mut host = Host {
         main,
         others: Vec::new(),
+        #[cfg(target_os = "windows")]
+        occlusion: None,
     };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let app = host.main;
@@ -2455,6 +2503,26 @@ impl App {
             visible,
         ) {
             self.tree.release_retired_text();
+        }
+    }
+    /// The window is covered or off screen (winit's `Occluded`), or no longer: animated images,
+    /// scene frames and spinners hold still while nobody can see it.
+    fn set_occluded(&mut self, occluded: bool, event_loop: &ActiveEventLoop) {
+        self.occluded = occluded;
+        self.tree.set_image_animations_unseen(occluded);
+        self.sync_spin_pause();
+        if occluded {
+            self.presentation_retry_at = None;
+            self.sync_control_flow(event_loop);
+        } else {
+            self.request_present_now();
+        }
+    }
+    /// As `set_occluded`, from `window_occlusion` (winit sends no `Occluded` on Windows).
+    #[cfg(target_os = "windows")]
+    fn set_unseen(&mut self, unseen: bool, event_loop: &ActiveEventLoop) {
+        if self.occluded != unseen {
+            self.set_occluded(unseen, event_loop);
         }
     }
     /// Spinners DWM turns hold still while nobody can see them: the window minimized or
@@ -5453,17 +5521,7 @@ impl ApplicationHandler<Command> for App {
                 self.sync_display_rate();
                 self.sync_overlay_area();
             }
-            WindowEvent::Occluded(false) => {
-                self.occluded = false;
-                self.sync_spin_pause();
-                self.request_present_now();
-            }
-            WindowEvent::Occluded(true) => {
-                self.occluded = true;
-                self.sync_spin_pause();
-                self.presentation_retry_at = None;
-                self.sync_control_flow(event_loop);
-            }
+            WindowEvent::Occluded(occluded) => self.set_occluded(occluded, event_loop),
             WindowEvent::RedrawRequested => {
                 // A frame asked for before a click's release or a key (the press's) waits with
                 // the rest for the app's answer: drawn now, it would show the input without the

@@ -41,7 +41,8 @@ var fixtures = map[string]func() Child{
 		return Window(Props{"title": "html", "width": 800, "height": 600},
 			E("h1", nil, "Title"), E("h3", Props{"style": S{"color": "#333333"}}, "Sub"), E("p", nil, "Paragraph text"),
 			E("span", nil, "a span"), E("strong", nil, "loose strong"),
-			E("img", Props{"src": "https://example.com/a.png", "style": S{"width": 40, "height": 40, "objectFit": "contain"}}))
+			E("img", Props{"src": "https://example.com/a.png", "style": S{"width": 40, "height": 40, "objectFit": "contain"}}),
+			E("img", Props{"src": "https://example.com/spinner.gif", "paused": true, "style": S{"width": 24, "height": 24}}))
 	},
 	"filters": func() Child {
 		return Window(Props{"title": "filters", "width": 800, "height": 600},

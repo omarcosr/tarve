@@ -427,6 +427,8 @@ export interface NativeNode {
   wordDiff?: boolean; collapsedPaths?: string[]; maxLines?: number;
   highlight?: TextHighlight;
   src?: string; image?: NativeImageSource; fit?: "cover" | "contain"; disabled?: boolean;
+  /** An animated `image` (GIF, APNG, WebP) holds the frame it shows instead of playing. */
+  paused?: boolean;
   /** `<surface>`: a native view the producer draws into (an X11 child window) instead of frames the UI composes. */
   native?: boolean;
   /** `scene` and its entities (`SceneNodeKind`): the scene's settings or the entity's transform and content. */

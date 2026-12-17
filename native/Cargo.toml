@@ -49,7 +49,11 @@ serde = { version = "1", features = ["derive"] }
 # Glyph rasterization: D3D11 atlas and blurred text shadows on every platform.
 swash = { version = "=0.2.10", default-features = false, features = ["std", "render"] }
 serde_json = "1"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "ico", "gif"] }
+# Animated GIF and WebP frames (src/tree/image_frames.rs): the decoders image's own frame
+# iterators wrap, for their loop counts and a decoder the tree keeps between frames.
+gif = "0.14"
+image-webp = "0.2.4"
 # The decoder behind image's PNG support: thumbnails averaged from PNG rows as they decode
 # (src/tree/image_decode/png_rows.rs) must read every file as image's full decode does, so both
 # use one png (deny.toml rejects a second version).

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, type RgbaImage, type TextSelectionRange } from "@tarve/core";
+import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Text, View, Window, createImageBitmap, darkTheme, memo, readPngRgba, signal, store, type RgbaImage, type TextSelectionRange } from "@tarve/core";
 import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
@@ -912,6 +912,40 @@ describe("@tarve/headless", () => {
     try {
       expect(errors).toEqual([]);
       expect(inkWithin(app.pixels(), 0, 0, 200, 120)).toBeGreaterThan(1000);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("an animated GIF plays its frames on the motion clock, and paused holds one", async () => {
+    // 1x1, red then green for 100 ms each, looping: one LZW code per frame.
+    const frame = (code: number) => [0x21, 0xf9, 4, 0, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, code, 1, 0];
+    const gif = Uint8Array.from([
+      ...Buffer.from("GIF89a"), 1, 0, 1, 0, 0x80, 0, 0, 255, 0, 0, 0, 255, 0,
+      0x21, 0xff, 11, ...Buffer.from("NETSCAPE2.0"), 3, 1, 0, 0, 0,
+      ...frame(0x44), ...frame(0x4c), 0x3b,
+    ]);
+    const state = store({ paused: false });
+    const app = await createHeadlessApp(() => (
+      <Window width={40} height={40}>
+        <Image src={gif} paused={state.paused} width={40} height={40} />
+      </Window>
+    ));
+    const shown = () => pixel(app.pixels(), 20, 20);
+    try {
+      expect(shown()).toEqual([255, 0, 0]);
+      await app.advanceMotion(100);
+      expect(shown()).toEqual([0, 255, 0]);
+      await app.advanceMotion(100);
+      expect(shown()).toEqual([255, 0, 0]);
+      state.paused = true;
+      await app.settle();
+      await app.advanceMotion(500);
+      expect(shown()).toEqual([255, 0, 0]);
+      state.paused = false;
+      await app.settle();
+      await app.advanceMotion(100);
+      expect(shown()).toEqual([0, 255, 0]);
     } finally {
       app.close();
     }

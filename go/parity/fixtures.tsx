@@ -36,6 +36,7 @@ export const fixtures: Record<string, () => unknown> = {
       <span>a span</span>
       <strong>loose strong</strong>
       <img src="https://example.com/a.png" style={{ width: 40, height: 40, objectFit: "contain" }} />
+      <img src="https://example.com/spinner.gif" paused style={{ width: 24, height: 24 }} />
     </Window>
   ),
   glass: () => (

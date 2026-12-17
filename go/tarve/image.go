@@ -12,7 +12,8 @@ var failedImages sync.Map
 func ClearFailedImages() { failedImages.Clear() }
 
 // Image props: src, width, height, fit, style, onError(src, message string) when the source
-// fails to load, and fallbackSrc shown instead once a string src failed.
+// fails to load, and fallbackSrc shown instead once a string src failed. An animated GIF, APNG
+// or WebP plays while it is on screen; paused: true holds the frame it shows.
 func Image(p Props) *VNode {
 	rest := Props{}
 	for k, v := range p {

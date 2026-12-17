@@ -84,6 +84,8 @@ mod paint;
 #[cfg(target_os = "windows")]
 mod profiler;
 mod protocol;
+#[cfg(target_os = "windows")]
+mod window_occlusion;
 // Public for examples/qjs_host.rs, which times it.
 #[cfg(any(target_os = "android", feature = "qjs-prototype"))]
 pub mod qjs_sets;
@@ -135,6 +137,22 @@ mod x11_state;
 mod xsettings;
 use tarve_zlib as zlib;
 
+/// Bytes each thread asked the allocator for, in tests: what a test's own code allocates,
+/// whatever the tests running beside it do.
+#[cfg(test)]
+pub(crate) mod allocated {
+    thread_local! {
+        static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    pub(crate) fn add(bytes: usize) {
+        let _ = ALLOCATED.try_with(|allocated| allocated.set(allocated.get() + bytes));
+    }
+    /// What this thread has asked for so far.
+    pub(crate) fn so_far() -> usize {
+        ALLOCATED.with(std::cell::Cell::get)
+    }
+}
+
 #[cfg(all(test, not(feature = "mimalloc")))]
 pub(crate) mod counting_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -147,6 +165,7 @@ pub(crate) mod counting_alloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let live = LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
             PEAK.fetch_max(live + layout.size() as isize, Ordering::Relaxed);
+            crate::allocated::add(layout.size());
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -158,6 +177,7 @@ pub(crate) mod counting_alloc {
             // A move holds both blocks for a moment.
             let live = LIVE.fetch_add(grown, Ordering::Relaxed);
             PEAK.fetch_max(live + size as isize, Ordering::Relaxed);
+            crate::allocated::add(grown.max(0) as usize);
             unsafe { System.realloc(ptr, layout, size) }
         }
     }
@@ -260,6 +280,8 @@ pub(crate) mod alloc_trace {
     pub struct Traced;
     unsafe impl GlobalAlloc for Traced {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            #[cfg(test)]
+            crate::allocated::add(layout.size());
             let limit = threshold();
             if limit != 0 {
                 LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
@@ -270,6 +292,8 @@ pub(crate) mod alloc_trace {
             unsafe { mimalloc::MiMalloc.alloc(layout) }
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            #[cfg(test)]
+            crate::allocated::add(layout.size());
             let limit = threshold();
             if limit != 0 {
                 LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
@@ -286,6 +310,8 @@ pub(crate) mod alloc_trace {
             unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            #[cfg(test)]
+            crate::allocated::add(size.saturating_sub(layout.size()));
             let limit = threshold();
             if limit != 0 {
                 LIVE.fetch_add(size as isize - layout.size() as isize, Ordering::Relaxed);

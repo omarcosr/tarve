@@ -27,10 +27,17 @@ pub(super) struct ImageCache {
     pub(super) bytes: usize,
     /// A fetched image decoded below its size keeps its bytes, for a sharper copy without a new
     /// request (with the order kept in, oldest first to go). They count against
-    /// `MAX_IMAGE_CACHE_BYTES` with the pixels and go first when the cap is reached.
-    kept: HashMap<String, (Arc<[u8]>, u64)>,
+    /// `MAX_IMAGE_CACHE_BYTES` with the pixels and go first when the cap is reached, except an
+    /// animated image's, which its frames decode from (one copy for all the nodes showing it).
+    kept: HashMap<String, Kept>,
     kept_bytes: usize,
     kept_order: u64,
+}
+
+struct Kept {
+    bytes: Arc<[u8]>,
+    order: u64,
+    animated: bool,
 }
 
 fn pixel_bytes(image: Option<&ImageData>) -> usize {
@@ -105,39 +112,48 @@ impl ImageCache {
         });
         let entries = &self.entries;
         let kept_bytes = &mut self.kept_bytes;
-        self.kept.retain(|key, (bytes, _)| {
-            let kept = entries.contains_key(key);
-            if !kept {
-                *kept_bytes -= bytes.len();
+        self.kept.retain(|key, kept| {
+            let keep = entries.contains_key(key);
+            if !keep {
+                *kept_bytes -= kept.bytes.len();
             }
-            kept
+            keep
         });
     }
 
-    /// The bytes a sharper copy of a fetched image decodes from.
+    /// The bytes a sharper copy of a fetched image, or an animated image's frames, decode from.
     pub(super) fn kept(&self, key: &str) -> Option<Arc<[u8]>> {
-        self.kept.get(key).map(|(bytes, _)| bytes.clone())
+        self.kept.get(key).map(|kept| kept.bytes.clone())
     }
     pub(super) fn kept_len(&self, key: &str) -> usize {
-        self.kept.get(key).map_or(0, |(bytes, _)| bytes.len())
+        self.kept.get(key).map_or(0, |kept| kept.bytes.len())
     }
-    /// Keeps `bytes` for `key` if they fit under the cap with older ones given up.
-    pub(super) fn keep(&mut self, key: String, bytes: Arc<[u8]>) {
+    /// Keeps `bytes` for `key` if they fit under the cap with older ones given up; an animated
+    /// image's stay until its image goes.
+    pub(super) fn keep(&mut self, key: String, bytes: Arc<[u8]>, animated: bool) {
         self.drop_kept(&key);
         if !self.make_room(self.bytes + bytes.len(), &key) {
             return;
         }
         self.kept_order += 1;
         self.kept_bytes += bytes.len();
-        self.kept.insert(key, (bytes, self.kept_order));
+        self.kept.insert(
+            key,
+            Kept {
+                bytes,
+                order: self.kept_order,
+                animated,
+            },
+        );
     }
     pub(super) fn drop_kept(&mut self, key: &str) {
-        if let Some((bytes, _)) = self.kept.remove(key) {
-            self.kept_bytes -= bytes.len();
+        if let Some(kept) = self.kept.remove(key) {
+            self.kept_bytes -= kept.bytes.len();
         }
     }
-    /// Gives up kept bytes, oldest first and `key`'s last, until `held` bytes of pixels and the
-    /// rest kept fit under `MAX_IMAGE_CACHE_BYTES`. False when they cannot.
+    /// Gives up kept bytes but an animated image's, oldest first and `key`'s last, until `held`
+    /// bytes of pixels and the rest kept fit under `MAX_IMAGE_CACHE_BYTES`. False when they
+    /// cannot.
     fn make_room(&mut self, held: usize, key: &str) -> bool {
         if held + self.kept_bytes <= MAX_IMAGE_CACHE_BYTES {
             return true;
@@ -148,7 +164,8 @@ impl ImageCache {
         let mut order: Vec<(bool, u64, String)> = self
             .kept
             .iter()
-            .map(|(other, (_, age))| (other == key, *age, other.clone()))
+            .filter(|(_, kept)| !kept.animated)
+            .map(|(other, kept)| (other == key, kept.order, other.clone()))
             .collect();
         order.sort_unstable();
         for (_, _, other) in order {
@@ -220,6 +237,8 @@ impl Tree {
         let images = &self.images;
         self.image_sources.retain(|key, _| images.contains_key(key));
         self.released_images.retain(|key| images.contains_key(key));
+        self.animated_images
+            .retain(|key, _| images.contains_key(key));
         self.image_last_used
             .retain(|key, _| images.contains_key(key));
         // Drawn sizes are of images shown; one shown again asks again (a failed sharper fetch too).
