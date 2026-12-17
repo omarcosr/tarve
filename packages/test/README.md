@@ -68,6 +68,9 @@ Every call waits until the app has handled it and re-rendered.
 | `fireEvent.hover(el)` | Moves the pointer over it |
 | `fireEvent.contextMenu(el, { via? })` | A secondary click at the element's centre (`via: "keyboard"`: the Menu key with it focused): `onContextMenu` runs, and a text field or selectable text opens its edit menu unless that called `preventDefault()` |
 | `fireEvent.chooseMenuItem(action)` | Chooses `undo`, `redo`, `cut`, `copy`, `paste`, `delete` or `selectAll` in the open edit menu, as a click on it does; throws when it is disabled. `view.editMenu()` reads the open menu (items, enabled, where), or null |
+| `fireEvent.dragOver(el, data, { offset?, effects? })` | A drag from another app carrying `data` (`{ text, urls, paths, image }`) moves over the element's centre (or `offset` from its top-left): data drop targets get `onDataDragEnter`/`onDataDragOver`, file drop targets their file events; a scroll area whose edge it rests at scrolls as `advance` moves the clock |
+| `fireEvent.drop(el, data, { offset?, effects? })` | Drops it there: `onDataDrop` (unless the target's `dropEffect` is `none`), and `onFileDrop` for `paths` |
+| `fireEvent.dragLeave(el)` | The drag leaves the window (`el` names the render) |
 | `fireEvent.native(event)` | Any native event (`{ type: "change", id, value }`…), dispatched like the native tree's |
 
 `fireEvent` works with elements of any open render; `view.fireEvent` also takes node ids.

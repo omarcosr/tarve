@@ -1,4 +1,5 @@
-import type { AppBarEdge, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering } from "../protocol";
+import type { ImageSource } from "../components/image";
+import type { AppBarEdge, DropEffect, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering } from "../protocol";
 import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
@@ -33,6 +34,31 @@ export type AppErrorSource =
 export interface AppClipboard {
   readText(): Promise<string | undefined>;
   writeText(text: string): Promise<void>;
+}
+
+/** What `app.startDrag` drags out to other apps: any of text, URLs, file paths and an image. */
+export interface DragOutData {
+  text?: string;
+  urls?: string[];
+  /** Absolute paths of files the target copies, moves or links. */
+  paths?: string[];
+  /** Image bytes (PNG, JPEG, WebP…) or `{ width, height, rgba }`, offered as PNG and a bitmap. */
+  image?: Exclude<ImageSource, string>;
+}
+
+export interface DragOutOptions {
+  /** The picture under the pointer; by default the element as it shows. */
+  dragImage?: Exclude<ImageSource, string>;
+  /** What the target may do with the data; all three by default. */
+  effects?: readonly Exclude<DropEffect, "none">[];
+}
+
+/** How a drag out ended: the effect the target took (`none`: dropped nowhere, refused, cancelled, or the press had ended). */
+export interface DragOutResult {
+  effect: DropEffect;
+  /** False where the platform has no drag out (Linux, the browser and headless builds). */
+  supported: boolean;
+  error?: string;
 }
 
 export interface AppErrorEvent {
@@ -371,6 +397,14 @@ export interface AppHandle {
   screens(): Promise<{ screens: ScreenInfo[]; cursor: { x: number; y: number } | null }>;
   /** The monitor the window is on (most of it), as `screens()` lists it; `undefined` where unknown (Wayland, no window yet). */
   screen(): Promise<ScreenInfo | undefined>;
+  /**
+   * Drags `data` out of element `id` to other apps (Explorer, Finder, a browser, an editor) as a
+   * system drag, while the primary button that pressed is held: call it from `onDragStart` (that
+   * in-app drag then ends, cancelled) or a pointer handler. Resolves once the drag ends, with the
+   * effect the target took: on `move`, remove what was moved. Windows and macOS; elsewhere it
+   * resolves `{ effect: "none", supported: false }`.
+   */
+  startDrag(id: string, data: DragOutData, options?: DragOutOptions): Promise<DragOutResult>;
   /**
    * Called with every monitor when they change (Windows): one added or removed, a resolution or
    * scale change, or a work area moved by the taskbar or an AppBar. Event-driven, once for each

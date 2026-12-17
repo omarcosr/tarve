@@ -207,6 +207,8 @@ node_props! {
     "autoCorrect" => hints auto_correct,
     "spellCheck" => hints spell_check,
     "reportSelection" => hints report_selection,
+    "dataDropTarget" => extra data_drop_target,
+    "dropEffect" => extra drop_effect,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

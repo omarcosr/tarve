@@ -1,5 +1,5 @@
 import type { NativeEvent, NativePointerDetail } from "../protocol";
-import type { ElementContextMenuEvent, ElementPointerEvent, ElementWheelEvent, PastePayload } from "../jsx-runtime";
+import type { DataDropEvent, ElementContextMenuEvent, ElementPointerEvent, ElementWheelEvent, PastePayload } from "../jsx-runtime";
 import type { Handlers } from "../reconciler";
 import { surfaceEvent } from "../surface";
 import { eventBytes } from "../bridge/bytes";
@@ -27,6 +27,17 @@ function pointerEvent(event: Partial<NativePointerDetail>): ElementPointerEvent 
     button: event.button ?? 0, clickCount, detail: clickCount, pointerType: event.pointerType ?? "",
     pressure: event.pressure ?? 0, tiltX: event.tiltX ?? 0, tiltY: event.tiltY ?? 0, twist: event.twist ?? 0,
     ctrlKey: event.ctrlKey ?? false, altKey: event.altKey ?? false, shiftKey: event.shiftKey ?? false, metaKey: event.metaKey ?? false,
+  };
+}
+
+/** A drop from another app as `onDataDrop` gets it: only what it carries. */
+function dataDropEvent(event: Extract<NativeEvent, { type: "dataDrop" }>): DataDropEvent {
+  return {
+    x: event.x, y: event.y, effect: event.effect,
+    ...(event.text !== undefined ? { text: event.text } : {}),
+    ...(event.urls ? { urls: [...event.urls] } : {}),
+    ...(event.paths ? { paths: [...event.paths] } : {}),
+    ...(event.image ? { image: { width: event.image.width, height: event.image.height, rgba: eventBytes(event.image.rgba) } } : {}),
   };
 }
 
@@ -181,6 +192,10 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "fileDragEnter": run("fileDragEnter", handlers?.onFileDragEnter as never, [...event.paths]); break;
       case "fileDragLeave": run("fileDragLeave", handlers?.onFileDragLeave); break;
       case "fileDrop": run("fileDrop", handlers?.onFileDrop as never, { paths: [...event.paths], x: event.x, y: event.y }); break;
+      case "dataDragEnter": run("dataDragEnter", handlers?.onDataDragEnter as never, { x: event.x, y: event.y, types: [...event.types], effects: [...event.effects] }); break;
+      case "dataDragOver": run("dataDragOver", handlers?.onDataDragOver as never, { x: event.x, y: event.y }); break;
+      case "dataDragLeave": run("dataDragLeave", handlers?.onDataDragLeave); break;
+      case "dataDrop": if (handlers?.onDataDrop) run("dataDrop", handlers.onDataDrop as never, dataDropEvent(event)); break;
       case "hover":
         if (event.index === undefined) run("hover", handlers?.onHover as never, event.entered);
         else run("hover", handlers?.onHover as never, event.entered, event.index);

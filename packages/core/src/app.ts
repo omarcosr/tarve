@@ -76,7 +76,8 @@ export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
-import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions } from "./app/types";
+import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult } from "./app/types";
+import { nativeDragData, imageOnly } from "./app/drag-data";
 const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", "listener", "hotkey", "process"]);
 // <input type="file"> and <audio controls> reach the app that is rendering or
 // handling an event through this slot, as DOM elements reach their document.
@@ -1444,6 +1445,21 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const event = await requests.request({ type: "screens", requestId: crypto.randomUUID() });
       if (event.type !== "screens") throw reportError(new Error("Unexpected native response"), { source: "request", event: "screens" });
       return typeof event.windowScreen === "number" ? event.screens[event.windowScreen] : undefined;
+    },
+    async startDrag(id: string, data: DragOutData, dragOptions: DragOutOptions = {}): Promise<DragOutResult> {
+      if (typeof id !== "string" || !id) throw new TypeError("startDrag needs an element id");
+      const native = nativeDragData(data);
+      if (!native.text && !native.urls?.length && !native.paths?.length && !native.image) throw new TypeError("startDrag needs text, urls, paths or an image");
+      const dragImage = dragOptions.dragImage === undefined ? undefined : imageOnly(dragOptions.dragImage, "dragImage");
+      const effects = dragOptions.effects === undefined ? undefined : [...dragOptions.effects];
+      if (effects?.some(effect => effect !== "copy" && effect !== "move" && effect !== "link")) throw new TypeError("startDrag effects are copy, move and link");
+      // The drag lasts as long as the user holds the button: no timeout.
+      const event = await requests.request({
+        type: "startDrag", requestId: crypto.randomUUID(), id, data: native,
+        ...(dragImage ? { dragImage } : {}), ...(effects ? { effects } : {}),
+      }, null);
+      if (event.type !== "dragOut") throw reportError(new Error("Unexpected native drag response"), { source: "request", event: "startDrag" });
+      return { effect: event.effect, supported: event.supported, ...(event.error ? { error: event.error } : {}) };
     },
     onScreensChange(listener: (screens: ScreenInfo[]) => void): () => void {
       screensListeners.add(listener);

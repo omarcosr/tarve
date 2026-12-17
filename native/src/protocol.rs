@@ -545,6 +545,11 @@ pub struct NodeExtra {
     pub roving_group: String,
     pub window_action: String,
     pub motion_from: Value,
+    /// Takes text, URLs, files and images dragged in from other apps (`dataDrag*` events).
+    pub data_drop_target: bool,
+    /// What a drop on this data drop target does: `copy` (by default), `move`, `link` or `none`
+    /// (refused: the system shows no-drop and nothing is dropped).
+    pub drop_effect: Option<DropEffect>,
     /// A `<scene>`'s settings and its entities' (camera, light, mesh, …) properties.
     pub scene3d: Value,
     /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
@@ -580,6 +585,8 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     roving_group: String::new(),
     window_action: String::new(),
     motion_from: Value::Null,
+    data_drop_target: false,
+    drop_effect: None,
     scene3d: Value::Null,
     unknown: [None, None, None],
 };
@@ -1055,6 +1062,10 @@ struct NodeJson {
     #[serde(default)]
     pub motion_from: Value,
     #[serde(default)]
+    pub data_drop_target: bool,
+    #[serde(default)]
+    pub drop_effect: Option<DropEffect>,
+    #[serde(default)]
     pub scene3d: Value,
     #[serde(default)]
     pub keep_focus: bool,
@@ -1125,6 +1136,8 @@ impl From<NodeJson> for Node {
             roving_group: json.roving_group,
             window_action: json.window_action,
             motion_from: json.motion_from,
+            data_drop_target: json.data_drop_target,
+            drop_effect: json.drop_effect,
             scene3d: json.scene3d,
             unknown: [
                 unknown(kind != NodeKind::Unknown, json.kind),
@@ -1244,6 +1257,10 @@ struct NodeJsonRef<'a> {
     pointer_handlers: u8,
     window_action: &'a str,
     motion_from: &'a Value,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    data_drop_target: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drop_effect: Option<DropEffect>,
     #[serde(skip_serializing_if = "Value::is_null")]
     scene3d: &'a Value,
     keep_focus: bool,
@@ -1317,6 +1334,8 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             pointer_handlers: node.pointer_handlers,
             window_action: &extra.window_action,
             motion_from: &extra.motion_from,
+            data_drop_target: extra.data_drop_target,
+            drop_effect: extra.drop_effect,
             scene3d: &extra.scene3d,
             keep_focus: node.keep_focus,
             focus_target: node.focus_target,
@@ -1843,6 +1862,29 @@ impl Command {
     }
 }
 
+/// What a drop does, as the system's drag and drop names it (a data drop target's `dropEffect`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DropEffect {
+    None,
+    Copy,
+    Move,
+    Link,
+}
+
+/// What a drag between apps carries: text, URLs, file paths and an image.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DragData {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub image: Option<Box<ImageSource>>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Command {
@@ -2150,6 +2192,24 @@ pub enum Command {
         seq: u64,
         prevented: bool,
     },
+    /// Drags `id`'s data out to other apps (an OS drag) while the primary button is held; its
+    /// drag image is `dragImage`, else `id` as it shows. Answered by `dragOut` once it ends.
+    StartDrag {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        id: String,
+        #[serde(default)]
+        data: DragData,
+        #[serde(default, rename = "dragImage")]
+        drag_image: Option<Box<ImageSource>>,
+        /// The effects other apps may take (`copy`, `move`, `link`); all when empty.
+        #[serde(default)]
+        effects: Vec<String>,
+    },
+    /// A drag from another app or out of this one has news for the windows.
+    #[serde(skip)]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    DragWake,
     Input {
         action: String,
         x: Option<f64>,
@@ -2168,6 +2228,12 @@ pub enum Command {
         /// place like a real press.
         #[serde(rename = "clickCount")]
         click_count: Option<u32>,
+        /// `dragOver`/`drop`: what a simulated drag from another app carries.
+        #[serde(default)]
+        data: Option<Box<DragData>>,
+        /// `dragOver`/`drop`: the effects its source allows; all when absent.
+        #[serde(default)]
+        effects: Vec<String>,
     },
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
     #[serde(skip)]

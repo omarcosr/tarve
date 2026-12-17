@@ -94,9 +94,13 @@ const COPIED_PROPS = [
   "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "followTail", "maxLength", "virtualList", "disabled", "modal",
   "portal", "dismissOnOutside", "focusable", "dragRegion", "draggable", "dropTarget", "fileDropTarget", "windowAction", "inert", "disableAutoDimming",
   "inputMode", "enterKeyHint", "autoCapitalize", "autoCorrect", "spellCheck",
+  "dataDropTarget", "dropEffect",
 ] as const;
-/** Handlers and the node flag each turns on: native sends those events only to nodes with it. */
-const HANDLER_FLAGS = [["onFocusEnter", "reportFocusWithin"], ["onFocusLeave", "reportFocusWithin"]] as const;
+/** Handlers and the node flag each turns on (unless the flag is a prop given): native sends those events only to nodes with it. */
+const HANDLER_FLAGS = [
+  ["onFocusEnter", "reportFocusWithin"], ["onFocusLeave", "reportFocusWithin"],
+  ["onDataDragEnter", "dataDropTarget"], ["onDataDragOver", "dataDropTarget"], ["onDataDragLeave", "dataDropTarget"], ["onDataDrop", "dataDropTarget"],
+] as const;
 
 /**
  * The node key each prop above writes. Written by key, not `node.name = …`: JavaScriptCore gives
@@ -1065,7 +1069,7 @@ export function compileTree(
       if (target === undefined) continue;
       const value = p[key];
       if (target === key) { if (value !== undefined) optional[key] = value; }
-      else if (value) optional[target] = true;
+      else if (value && p[target] === undefined) optional[target] = true;
     }
     if (p.submitOnEnter !== undefined) node.submitOnEnter = p.submitOnEnter === true;
     if (p.readOnly !== undefined) node.readOnly = p.readOnly === true;

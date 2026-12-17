@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Button, Checkbox, Column, Field, Input, Row, Switch, Text, Window, darkTheme, type RgbaImage } from "@tarve/core";
+import { Button, Checkbox, Column, Field, Input, Row, Scroll, Switch, Text, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
 import { renderToRgba } from "@tarve/headless";
 import counterSnapshot from "../__snapshots__/counter.png" with { type: "file" };
 import { fireEvent, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
@@ -202,6 +202,34 @@ export const scenarios: Scenario[] = [
       equal(value, "hello world", "value after Undo");
       await fireEvent.contextMenu("own");
       equal(await view.editMenu(), null, "menu after onContextMenu's preventDefault");
+    },
+  },
+  {
+    name: "a drag from another app drops its data and auto-scrolls a list on the clock",
+    async run() {
+      let dropped = "";
+      let image = "";
+      let offset = 0;
+      const view = await render(() => (
+        <Column>
+          <View id="zone" style={{ width: 200, height: 60 }}
+            onDataDrop={(event) => { dropped = event.text ?? ""; image = event.image ? `${event.image.width}x${event.image.height}:${[...event.image.rgba].join(",")}` : ""; }} />
+          <Scroll id="list" style={{ height: 100 }} onScroll={(value) => (offset = value)}>
+            {Array.from({ length: 30 }, (_, i) => <Text>Row {String(i)}</Text>)}
+          </Scroll>
+        </Column>
+      ));
+      await fireEvent.drop("zone", { text: "hello", image: { width: 1, height: 1, rgba: new Uint8Array([10, 20, 30, 255]) } });
+      equal(dropped, "hello", "dropped text");
+      equal(image, "1x1:10,20,30,255", "dropped image pixels");
+      const list = await view.box("list");
+      await fireEvent.dragOver("list", { text: "x" }, { offset: { x: 20, y: list!.height - 4 } });
+      await view.advance(200);
+      if (!(offset > 0)) throw new Error(`the list did not scroll at its edge (offset ${offset})`);
+      await fireEvent.dragLeave("list");
+      const stopped = offset;
+      await view.advance(200);
+      equal(offset, stopped, "offset after the drag left");
     },
   },
   {

@@ -6008,6 +6008,7 @@ dependencies = [
  "ndk",
  "ndk-context",
  "notify-rust",
+ "objc2 0.5.2",
  "parley",
  "png",
  "pollster",

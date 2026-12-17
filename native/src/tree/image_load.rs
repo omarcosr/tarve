@@ -5,40 +5,44 @@ use super::*;
 
 pub(super) fn load_image_data(node: &Node) -> Result<ImageData, String> {
     if let Some(source) = node.extra().image.as_deref() {
-        return match source {
-            ImageSource::Encoded {
-                data, media_type, ..
-            } => {
-                let bytes = encoded_bytes(data)?;
-                if media_type.eq_ignore_ascii_case("image/svg+xml") || looks_like_svg(&bytes) {
-                    load_svg_data(&bytes, None)
-                } else {
-                    decode_raster_oriented(&bytes)
-                }
-            }
-            ImageSource::Rgba {
-                data,
-                width,
-                height,
-                premultiplied,
-                ..
-            } => {
-                if data
-                    .base64_len()
-                    .is_some_and(|len| len > MAX_IMAGE_BASE64_BYTES)
-                {
-                    return Err(format!(
-                        "base64 RGBA data exceeds the {MAX_IMAGE_BASE64_BYTES} byte transport limit"
-                    ));
-                }
-                let bytes = data
-                    .bytes()
-                    .map_err(|error| format!("invalid base64 RGBA data: {error}"))?;
-                rgba_image_data(*width, *height, bytes, *premultiplied)
-            }
-        };
+        return image_source_data(source);
     }
     load_image_path(&node.extra().src)
+}
+
+pub(super) fn image_source_data(source: &ImageSource) -> Result<ImageData, String> {
+    match source {
+        ImageSource::Encoded {
+            data, media_type, ..
+        } => {
+            let bytes = encoded_bytes(data)?;
+            if media_type.eq_ignore_ascii_case("image/svg+xml") || looks_like_svg(&bytes) {
+                load_svg_data(&bytes, None)
+            } else {
+                decode_raster_oriented(&bytes)
+            }
+        }
+        ImageSource::Rgba {
+            data,
+            width,
+            height,
+            premultiplied,
+            ..
+        } => {
+            if data
+                .base64_len()
+                .is_some_and(|len| len > MAX_IMAGE_BASE64_BYTES)
+            {
+                return Err(format!(
+                    "base64 RGBA data exceeds the {MAX_IMAGE_BASE64_BYTES} byte transport limit"
+                ));
+            }
+            let bytes = data
+                .bytes()
+                .map_err(|error| format!("invalid base64 RGBA data: {error}"))?;
+            rgba_image_data(*width, *height, bytes, *premultiplied)
+        }
+    }
 }
 
 pub(super) fn load_image_path(path: &str) -> Result<ImageData, String> {

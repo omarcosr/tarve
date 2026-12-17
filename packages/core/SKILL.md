@@ -238,7 +238,12 @@ let tab = "general", dark = false, size = "m", open = false;
   built-in menu shut, to show your own (`ContextMenu` does) or none.
 - Pointer: `onClick(event)` (Button, Pressable, intrinsics), `onHover`, `onContextMenu(event)`, `onLongPress`,
   `onPointerMove({ x, y })`, `onPointerLeave`; drag and drop with `draggable onDragStart onDragMove onDragEnd`
-  and `onDrop`; files from the OS with `onFileDrop({ paths })`.
+  and `onDrop`; files from the OS with `onFileDrop({ paths })`; text, URLs, files and images from other apps with
+  `onDataDragEnter({ types, effects }) onDataDragOver onDataDragLeave onDataDrop({ text, urls, paths, image, effect })`
+  and `dropEffect` (`copy`/`move`/`link`/`none` refuses); the topmost element under the pointer decides the target
+  (nothing behind a non-target overlay or an open modal takes drops or auto-scrolls); drag out to other apps with
+  `await app.startDrag(id, { text, urls, paths, image }, { dragImage, effects })` from `onDragStart` → `{ effect }`
+  (Windows, macOS). Any drag near a scroll area's edge auto-scrolls it. Tests: `fireEvent.dragOver/drop/dragLeave`.
 - Press details on any element: `onPointerDown`, `onPointerUp`, `onPointerCancel`, `onDoubleClick` and `onClick` get
   `{ x, y, windowX, windowY, button, clickCount, detail, pointerType, pressure, tiltX, tiltY, twist, ctrlKey,
   altKey, shiftKey, metaKey }` (`clickCount` counts presses within the system double-click time and distance; 0

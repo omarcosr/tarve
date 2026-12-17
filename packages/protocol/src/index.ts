@@ -430,6 +430,10 @@ export interface NativeNode {
   dropTarget?: boolean;
   /** Takes files dragged in from the system (`onFileDrop`). */
   fileDropTarget?: boolean;
+  /** Takes text, URLs, files and images dragged in from other apps (`dataDrag*` events). */
+  dataDropTarget?: boolean;
+  /** What a drop on this data drop target does (`copy` by default); `none` refuses it. */
+  dropEffect?: DropEffect;
   /** Native sends a `size` event with the content-box size on first layout and on every change. */
   reportSize?: boolean;
   /** Emit `longPress` when a press is held still for 500 ms; that press's release does not click. */
@@ -472,6 +476,17 @@ export type AutoCapitalize = "off" | "none" | "on" | "sentences" | "words" | "ch
 export type SelectionDirection = "forward" | "backward" | "none";
 /** DOM `setRangeText`'s `selectMode`. */
 export type SelectMode = "select" | "start" | "end" | "preserve";
+/** What a drop does, as the system's drag and drop names it. */
+export type DropEffect = "copy" | "move" | "link" | "none";
+/** What a drag between apps carries before it is dropped. */
+export type DragDataType = "text" | "urls" | "files" | "image";
+/** What a drag between apps carries: text, URLs, file paths and an image. */
+export interface NativeDragData {
+  text?: string;
+  urls?: string[];
+  paths?: string[];
+  image?: NativeImageSource;
+}
 /**
  * What moved a scroll container: input (wheel, scrollbar, keyboard, assistive
  * technology), the app (scrollToItem, including each step of a smooth one), or
@@ -725,8 +740,11 @@ export type NativeCommand =
   /**
    * `button`: the button `down`/`up` press (DOM `button`, 0 by default); a secondary `down` asks for a context menu, as a real one does. `clickCount`: a `down`'s place in its run of clicks as the script means it (1 starts a run); without it the press counts by time and place like a real one.
    * `key` `ContextMenu` is the Menu key (Shift+F10). `menu` chooses the item `text` (an `EditMenuAction`) of the open edit menu, as a click on it would.
+   * `dragOver`/`drop`/`dragLeave`: a drag from another app carrying `data` at `x`, `y`, whose source allows `effects` (all when absent).
    */
-  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key" | "menu"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number };
+  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key" | "menu" | "dragOver" | "drop" | "dragLeave"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number; data?: NativeDragData; effects?: Exclude<DropEffect, "none">[] }
+  /** Drags `id`'s data out to other apps while the press that started it is held; the picture under the pointer is `dragImage`, else `id` as it shows. Answered by `dragOut`. */
+  | { type: "startDrag"; requestId: string; id: string; data: NativeDragData; dragImage?: NativeImageSource; effects?: Exclude<DropEffect, "none">[] };
 /** An item of the built-in edit menu of text fields and selectable text. */
 export type EditMenuAction = "undo" | "redo" | "cut" | "copy" | "paste" | "delete" | "selectAll";
 /** The open built-in edit menu (drawn by the tree; Windows shows its own popup menu for real input instead): its box and items in window coordinates. */
@@ -917,6 +935,15 @@ type NativeEventBody =
   | { type: "fileDrop"; id: string; paths: string[]; x: number; y: number }
   /** Files dropped from the system outside every file drop target. */
   | { type: "fileDrop"; paths: string[]; x: number; y: number }
+  /** A drag from another app entered the data drop target `id`: what it carries and the effects its source allows. */
+  | { type: "dataDragEnter"; id: string; x: number; y: number; types: DragDataType[]; effects: Exclude<DropEffect, "none">[] }
+  /** It moved over the target (or the target moved under it). */
+  | { type: "dataDragOver"; id: string; x: number; y: number }
+  | { type: "dataDragLeave"; id: string }
+  /** Dropped on the target, which took it with `effect`; `image` is straight RGBA. */
+  | { type: "dataDrop"; id: string; x: number; y: number; effect: Exclude<DropEffect, "none">; text?: string; urls?: string[]; paths?: string[]; image?: { width: number; height: number; rgba: NativeEventBytes } }
+  /** A drag out (`startDrag`) ended: the effect the target took (`none`: dropped nowhere, refused or cancelled). */
+  | { type: "dragOut"; requestId: string; effect: DropEffect; supported: boolean; error?: string }
   | { type: "key"; id: string; key: string }
   /** A focused `reportSelection` field's selection or caret moved (UTF-16 offsets). */
   | { type: "selectionChange"; id: string; start: number; end: number; direction: SelectionDirection }

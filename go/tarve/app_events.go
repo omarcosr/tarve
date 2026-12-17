@@ -186,6 +186,8 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			}
 			run(kind, func() { f(e) })
 		}
+	case "fileDragEnter", "fileDragLeave", "fileDrop", "dataDragEnter", "dataDragOver", "dataDragLeave", "dataDrop":
+		dragEvent(kind, ev, h, run)
 	case "imageError":
 		if f, ok := h("onError").(func(src, message string)); ok {
 			run(kind, func() { f(str("src"), str("message")) })

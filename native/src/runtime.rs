@@ -158,6 +158,7 @@ mod pointer;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod primary_selection;
 mod remote_image;
+mod system_drag;
 mod system_requests;
 mod viewport;
 use os_window::{
@@ -1323,17 +1324,13 @@ pub(crate) mod background_poll {
     }
 }
 
-/// Files dragged in from the system: winit reports each file once on entry
-/// (`HoveredFile`) and on drop (`DroppedFile`), but not the pointer in between,
-/// so the target under it is polled while the drag lasts.
+/// Files dragged in from the system as winit reports them: each file once on entry
+/// (`HoveredFile`) and on drop (`DroppedFile`), but not the pointer in between, so the
+/// targets under it are polled while the drag lasts (`Tree::system_drag_over`).
 #[derive(Default)]
 struct FileDrag {
     hovered: Vec<String>,
     dropped: Vec<String>,
-    /// The file drop target the pointer is over, as last reported.
-    over: Option<String>,
-    /// `fileDragEnter` is yet to be reported for `hovered`.
-    entering: bool,
 }
 
 impl FileDrag {
@@ -1562,6 +1559,11 @@ impl ApplicationHandler<Command> for Host {
             }
             command => self.main.user_event(event_loop, command),
         }
+        // A drag out runs the system's own message loop, in which winit's never comes to
+        // wait: the windows look at their deadlines (motion, frames) here instead.
+        if system_drag::in_modal_loop() {
+            self.about_to_wait(event_loop);
+        }
         self.settle(event_loop);
         profile_phase("event", false);
     }
@@ -1627,6 +1629,7 @@ impl App {
             exit_requested: false,
             settings_seen: 0,
             file_drag: FileDrag::default(),
+            drag_link: None,
             window_state: None,
             restored_bounds: None,
             #[cfg(target_os = "windows")]
@@ -1836,6 +1839,8 @@ struct App {
     settings_seen: u64,
     /// Files dragged in from the system, while over the window.
     file_drag: FileDrag,
+    /// Drag and drop with other apps where the window owns it (`system_drag`), once used.
+    drag_link: Option<Box<system_drag::DragLink>>,
     /// The last `windowState` reported (`reportWindowState`), and the restored
     /// bounds a maximized window goes back to.
     window_state: Option<serde_json::Value>,
@@ -3310,45 +3315,32 @@ impl App {
             })
             .unwrap_or(self.tree.mouse)
     }
-    /// Reports files dragged in from the system: `fileDragEnter`/`fileDragLeave` on
-    /// the file drop target under the pointer as it changes, then one `fileDrop`
-    /// with every file (`id` null when no target is under the pointer).
+    /// Reports files winit says are dragged in from the system: `fileDragEnter`/`fileDragLeave`
+    /// on the file drop target under the pointer as it changes (and the `dataDrag*` events on a
+    /// data drop target), then one `fileDrop` with every file (`id` null when no target is
+    /// under the pointer).
     fn sync_file_drag(&mut self) {
         if !self.file_drag.active() {
             return;
         }
         let point = self.pointer_point();
-        let target = self.tree.file_drop_target_at(point);
-        let drag = &mut self.file_drag;
-        let mut events = Vec::new();
-        if !drag.dropped.is_empty() {
-            if let Some(over) = drag
-                .over
-                .take()
-                .filter(|over| Some(over) != target.as_ref())
-            {
-                events.push(json!({"type": "fileDragLeave", "id": over}));
-            }
-            let paths = std::mem::take(&mut drag.dropped);
-            let mut drop = json!({"type": "fileDrop", "paths": paths, "x": point.0, "y": point.1});
-            if let Some(id) = target {
-                drop["id"] = json!(id);
-            }
-            events.push(drop);
-            *drag = FileDrag::default();
-        } else if drag.entering || drag.over != target {
-            if let Some(over) = drag.over.take() {
-                events.push(json!({"type": "fileDragLeave", "id": over}));
-            }
-            if let Some(id) = &target {
-                events.push(json!({"type": "fileDragEnter", "id": id, "paths": drag.hovered}));
-            }
-            drag.over = target;
-            drag.entering = false;
-        }
-        for event in events {
-            self.events.push(event);
-        }
+        let copy = crate::tree::system_drag::DropEffect::Copy.bit();
+        let events = if self.file_drag.dropped.is_empty() {
+            let kinds = crate::tree::system_drag::DragKinds {
+                files: true,
+                ..Default::default()
+            };
+            self.tree
+                .system_drag_over(point, kinds, copy, &self.file_drag.hovered)
+        } else {
+            let data = crate::protocol::DragData {
+                paths: std::mem::take(&mut self.file_drag.dropped),
+                ..Default::default()
+            };
+            self.file_drag = FileDrag::default();
+            self.tree.system_drop(point, &data, copy, None).0
+        };
+        self.emit(events);
     }
     /// Follows Windows "Transparency effects" while the window is see-through: reported for a
     /// material backdrop (`transparencyEffects` event), and given to the renderer, whose
@@ -4590,6 +4582,14 @@ impl ApplicationHandler<Command> for App {
                 self.tick_videos(event_loop);
                 self.sync_control_flow(event_loop);
             }
+            Command::DragWake => self.sync_system_drag(),
+            Command::StartDrag {
+                request_id,
+                id,
+                data,
+                drag_image,
+                effects,
+            } => self.start_system_drag(request_id, &id, data, drag_image, &effects),
             Command::Surface {
                 id,
                 action,
@@ -5021,7 +5021,23 @@ impl ApplicationHandler<Command> for App {
                 text,
                 button,
                 click_count,
+                data,
+                effects,
             } if self.document.window.debug => {
+                if matches!(action.as_str(), "dragOver" | "drop" | "dragLeave") {
+                    let point = (x.unwrap_or(0.0), y.unwrap_or(0.0));
+                    let events = self.tree.scripted_system_drag(
+                        &action,
+                        point,
+                        data.as_deref(),
+                        &effects,
+                        |rgba| self.events.bytes_value(rgba),
+                    );
+                    match events {
+                        Ok(events) => self.emit(events),
+                        Err(message) => self.events.push(error(message)),
+                    }
+                }
                 // A scripted press is a real one: DOM pointerdown/pointerup reach the app too.
                 if self.document.pointer_events && matches!(action.as_str(), "down" | "up") {
                     let phase = if action == "down" { "down" } else { "up" };
@@ -5203,6 +5219,7 @@ impl ApplicationHandler<Command> for App {
         let media_events = self.media.tick(now);
         self.emit(media_events);
         self.sync_file_drag();
+        self.sync_system_drag();
         self.sync_menu_selections();
         #[cfg(target_os = "windows")]
         self.sync_edit_menu_choice();
@@ -5343,9 +5360,6 @@ impl ApplicationHandler<Command> for App {
                 self.sync_overlay_area();
             }
             WindowEvent::HoveredFile(path) => {
-                if self.file_drag.hovered.is_empty() {
-                    self.file_drag.entering = true;
-                }
                 self.file_drag
                     .hovered
                     .push(path.to_string_lossy().into_owned());
@@ -5356,10 +5370,8 @@ impl ApplicationHandler<Command> for App {
                     .push(path.to_string_lossy().into_owned());
             }
             WindowEvent::HoveredFileCancelled => {
-                if let Some(over) = self.file_drag.over.take() {
-                    self.events
-                        .push(json!({"type": "fileDragLeave", "id": over}));
-                }
+                let events = self.tree.system_drag_leave();
+                self.emit(events);
                 self.file_drag = FileDrag::default();
             }
             WindowEvent::Resized(size) => {

@@ -1,4 +1,4 @@
-import { Window, type AppOptions, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type ThemeDefinition, type VNode } from "@tarve/core";
+import { Window, systemDragInput, type AppOptions, type DragDataInput, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type SystemDragOptions, type ThemeDefinition, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
 import {
   createHeadlessApp,
@@ -78,6 +78,17 @@ export interface FireEvent {
   contextMenu(target: Target, options?: ContextMenuOptions): Promise<void>;
   /** Chooses an item of the open edit menu, as a click on it does; throws when none is open or the item is disabled. */
   chooseMenuItem(action: EditMenuAction): Promise<void>;
+  /**
+   * A drag from another app carrying `data` (text, urls, paths, image) moves over the element's
+   * centre, as the system would report it: data drop targets see `onDataDragEnter`/`onDataDragOver`,
+   * file drop targets the file drag events, and a scroll area whose edge it rests at scrolls as
+   * `advance` moves the clock.
+   */
+  dragOver(target: Target, data: DragDataInput, options?: SystemDragOptions): Promise<void>;
+  /** Drops `data` from another app on the element's centre. */
+  drop(target: Target, data: DragDataInput, options?: SystemDragOptions): Promise<void>;
+  /** The drag from another app leaves the window (`target` names the render). */
+  dragLeave(target: Target): Promise<void>;
   /** Delivers a native event to the app as the native tree would (`{ type: "change", id, value }`…). */
   native(event: NativeEvent): Promise<void>;
 }
@@ -239,6 +250,12 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
     return { x: found.x + found.width / 2, y: found.y + found.height / 2 };
   };
   const input = (command: Parameters<HeadlessApp["debug"]>[0]) => app.debug(command);
+  const dragPoint = async (target: Target, dragOptions: SystemDragOptions) => {
+    const found = await box(target);
+    if (!found || found.width <= 0 || found.height <= 0) throw new Error(`${resolve(target)} is not laid out: nothing to drag over`);
+    const { offset } = dragOptions;
+    return offset ? { x: found.x + offset.x, y: found.y + offset.y } : { x: found.x + found.width / 2, y: found.y + found.height / 2 };
+  };
   const typeText = (text: string) => {
     let last = 0;
     for (const match of text.matchAll(KEY_TOKEN)) {
@@ -332,6 +349,21 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
       input({ type: "input", action: "menu", text: action });
       await settle();
     },
+    async dragOver(target, data, dragOptions = {}) {
+      const point = await dragPoint(target, dragOptions);
+      input(systemDragInput("dragOver", point, data, dragOptions.effects));
+      await settle();
+    },
+    async drop(target, data, dragOptions = {}) {
+      const point = await dragPoint(target, dragOptions);
+      input(systemDragInput("drop", point, data, dragOptions.effects));
+      await settle();
+    },
+    async dragLeave(target) {
+      resolve(target);
+      input(systemDragInput("dragLeave", { x: 0, y: 0 }));
+      await settle();
+    },
     async native(event) {
       bridge.emit(event);
       await settle();
@@ -406,6 +438,9 @@ export const fireEvent: FireEvent = {
   scroll: (target, options) => ownerOf(target).fireEvent.scroll(target, options),
   contextMenu: (target, options) => ownerOf(target).fireEvent.contextMenu(target, options),
   chooseMenuItem: (action) => latest().fireEvent.chooseMenuItem(action),
+  dragOver: (target, data, options) => ownerOf(target).fireEvent.dragOver(target, data, options),
+  drop: (target, data, options) => ownerOf(target).fireEvent.drop(target, data, options),
+  dragLeave: (target) => ownerOf(target).fireEvent.dragLeave(target),
   native: (event) => latest().fireEvent.native(event),
 };
 

@@ -80,6 +80,7 @@ mod rich_async;
 #[cfg(test)]
 pub(crate) use rich_async::RICH_SYNC_BYTES;
 mod slider;
+pub(crate) mod system_drag;
 mod text_api;
 mod touch_target;
 mod wheel;
@@ -2213,6 +2214,10 @@ pub struct Tree {
     pressed_diff_row: Option<(String, usize)>,
     scroll_drag: Option<ScrollDrag>,
     pointer_drag: Option<PointerDrag>,
+    /// A drag from another app (or out of this one) over the window.
+    system_drag: Option<system_drag::SystemDrag>,
+    /// The clock time a drag at a scroll area's edge last scrolled it (`advance_auto_scroll`).
+    auto_scroll_at: Option<f64>,
     /// A splitter's press: the pointer along its axis and its value then (`splitter_from_pointer`).
     splitter_grab: Option<(f64, f64)>,
     /// A node a tap left `:active` while it is shown (`linger_active`).
@@ -2484,6 +2489,7 @@ impl NodeFlags {
     const DIMS: u32 = 1 << 19;
     const INERT: u32 = 1 << 20;
     const FOCUS_WITHIN: u32 = 1 << 21;
+    const DATA_DROP: u32 = 1 << 22;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
@@ -2542,6 +2548,7 @@ impl NodeFlags {
             ),
             (node.inert, Self::INERT),
             (node.report_focus_within, Self::FOCUS_WITHIN),
+            (node.extra().data_drop_target, Self::DATA_DROP),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2585,6 +2592,8 @@ pub(crate) struct NodeIndex {
     dims: HashSet<String>,
     inert: HashSet<String>,
     focus_reporters: HashSet<String>,
+    /// Nodes taking drags from other apps (`dataDropTarget`).
+    data_drop_targets: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
 }
@@ -2624,6 +2633,7 @@ impl Tree {
             (NodeFlags::DIMS, &mut index.dims),
             (NodeFlags::INERT, &mut index.inert),
             (NodeFlags::FOCUS_WITHIN, &mut index.focus_reporters),
+            (NodeFlags::DATA_DROP, &mut index.data_drop_targets),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -2656,7 +2666,8 @@ impl Tree {
             | NodeFlags::REPORT_WHEEL
             | NodeFlags::DIMS
             | NodeFlags::INERT
-            | NodeFlags::FOCUS_WITHIN;
+            | NodeFlags::FOCUS_WITHIN
+            | NodeFlags::DATA_DROP;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -3050,6 +3061,8 @@ impl Tree {
             pressed_diff_row: None,
             scroll_drag: None,
             pointer_drag: None,
+            system_drag: None,
+            auto_scroll_at: None,
             splitter_grab: None,
             active_linger: None,
             drag_threshold: DRAG_THRESHOLD,
@@ -3232,6 +3245,7 @@ impl Tree {
         }
         self.advance_scroll_animations();
         self.advance_overscroll();
+        self.advance_auto_scroll();
         let events = self.hover_scrolled_content();
         self.pending_motion_events.extend(events);
     }
@@ -3403,6 +3417,7 @@ impl Tree {
             .sum::<usize>()
             + self.scroll_animations.len()
             + usize::from(self.overscroll_animating())
+            + usize::from(self.auto_scrolling())
     }
     pub fn next_motion_tick_ms(&self) -> Option<f64> {
         self.animating
@@ -3417,8 +3432,10 @@ impl Tree {
                 }
             })
             .chain(
-                (!self.scroll_animations.is_empty() || self.overscroll_animating())
-                    .then(|| self.next_frame_ms()),
+                (!self.scroll_animations.is_empty()
+                    || self.overscroll_animating()
+                    || self.auto_scrolling())
+                .then(|| self.next_frame_ms()),
             )
             .min_by(f64::total_cmp)
     }
@@ -8608,6 +8625,12 @@ impl Tree {
     /// contains the pointer: an ancestor is on the path also when only an overflowing descendant
     /// is under it. The path starts at the root, or at the portal root whose layer was hit.
     fn hover_path_marked(&self) -> Vec<(String, bool)> {
+        self.hit_path_at(self.mouse, None)
+    }
+
+    /// [`Self::hover_path_marked`] at `point`, seeing through the subtree `skip` (an element
+    /// being dragged, as a browser's drag image is not hit).
+    fn hit_path_at(&self, point: (f64, f64), skip: Option<NodeKey>) -> Vec<(String, bool)> {
         if !self.entries.contains_key(&self.root) {
             return Vec::new();
         }
@@ -8622,13 +8645,14 @@ impl Tree {
                 portal,
                 self.ancestor_scroll_offset(portal),
                 self.portal_clip(portal, root_rect),
-                self.mouse.into(),
+                point.into(),
                 layer.muted,
+                skip,
             ) {
                 return path;
             }
         }
-        self.hover_path_in(&self.root, Vec2::ZERO, root_rect, self.mouse.into(), false)
+        self.hover_path_in(&self.root, Vec2::ZERO, root_rect, point.into(), false, skip)
             .unwrap_or_default()
     }
 
@@ -8639,6 +8663,7 @@ impl Tree {
         clip: BoxRect,
         mouse: vello::kurbo::Point,
         muted: bool,
+        skip: Option<NodeKey>,
     ) -> Option<Vec<(String, bool)>> {
         let entry = self.entries.get(id)?;
         let (mouse, clip) = match self.node_transform(id, offset) {
@@ -8649,6 +8674,7 @@ impl Tree {
             None => (mouse, clip),
         };
         if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(mouse)
+            || skip == Some(entry.node.key)
             || entry.node.inert
             || entry.node.string("display", "flex") == "none"
             || entry.node.kind.is_scene_entity()
@@ -8675,6 +8701,7 @@ impl Tree {
                 clip,
                 mouse,
                 muted,
+                skip,
             ) {
                 path.insert(0, (id.to_string(), rect.contains(mouse)));
                 return Some(path);
@@ -9801,96 +9828,27 @@ impl Tree {
         }
         true
     }
-    /// The innermost visible drop target under the pointer. Targets inside the
-    /// dragged node, clipped by a scroll ancestor, or hidden behind an open modal
-    /// layer are skipped; nested targets resolve to the smallest one.
+    /// The drop target under the pointer for a drag of `source`, which is not its own target.
     fn drop_target_at_pointer(&self, source: &str) -> Option<String> {
-        self.innermost_target_at(self.mouse, |id| self.drop_target_enabled(id, source))
+        self.drop_target_at(self.mouse, self.entries.key(source), |id| {
+            self.drop_target_enabled(id, source)
+        })
     }
-    /// Whether `id` takes system file drops: a file drop target, enabled and shown.
-    fn file_drop_target_enabled(&self, id: &str) -> bool {
-        if !self
-            .entries
-            .get(id)
-            .is_some_and(|entry| entry.node.file_drop_target)
-        {
-            return false;
-        }
-        let mut current = Some(id);
-        while let Some(current_id) = current {
-            let Some(entry) = self.entries.get(current_id) else {
-                return false;
-            };
-            if entry.node.disabled
-                || entry.node.inert
-                || entry.node.string("display", "flex") == "none"
-            {
-                return false;
-            }
-            current = self.entries.parent_of(entry);
-        }
-        true
-    }
-    /// The innermost file drop target at a point (logical px), as for pointer drops.
-    pub(crate) fn file_drop_target_at(&self, point: (f64, f64)) -> Option<String> {
-        self.innermost_target_at(point, |id| self.file_drop_target_enabled(id))
-    }
-    fn innermost_target_at(
+    /// The drop target a drag at `point` is over, as browsers find it: the innermost node
+    /// `accepts` among the topmost element there and those holding it in its layer (`skip`'s
+    /// subtree seen through). None when that element is no target's, or behind the open modal.
+    fn drop_target_at(
         &self,
-        (x, y): (f64, f64),
+        point: (f64, f64),
+        skip: Option<NodeKey>,
         accepts: impl Fn(&str) -> bool,
     ) -> Option<String> {
-        let inside = |rect: &BoxRect| x >= rect.x0 && x < rect.x1 && y >= rect.y0 && y < rect.y1;
-        let modal = self
-            .portal_order
-            .iter()
+        let modal = self.active_modal();
+        self.hit_path_at(point, skip)
+            .into_iter()
             .rev()
-            .find(|id| {
-                self.entries.get(*id).is_some_and(|entry| entry.node.modal) && !self.blocked(id)
-            })
-            .cloned();
-        let mut best: Option<(f64, &String)> = None;
-        for id in self.entries.keys() {
-            if !accepts(id) {
-                continue;
-            }
-            let Some(rect) = self.visible_rect(id) else {
-                continue;
-            };
-            if !inside(&rect) {
-                continue;
-            }
-            let mut visible = true;
-            let mut within_modal = modal.is_none();
-            let mut current = Some(id.as_str());
-            while let Some(current_id) = current {
-                if modal.as_deref() == Some(current_id) {
-                    within_modal = true;
-                }
-                let Some(ancestor) = self.entries.get(current_id) else {
-                    visible = false;
-                    break;
-                };
-                if current_id != id
-                    && ancestor.node.kind == "scroll"
-                    && !self
-                        .visible_rect(current_id)
-                        .is_some_and(|clip| inside(&clip))
-                {
-                    visible = false;
-                    break;
-                }
-                current = self.entries.parent_of(ancestor);
-            }
-            if !visible || !within_modal {
-                continue;
-            }
-            let area = rect.width() * rect.height();
-            if best.is_none_or(|(smallest, _)| area < smallest) {
-                best = Some((area, id));
-            }
-        }
-        best.map(|(_, id)| id.clone())
+            .map(|(id, _)| id)
+            .find(|id| accepts(id) && modal.is_none_or(|modal| self.is_descendant_of(id, modal)))
     }
     /// How far (logical px) a press may travel and still click rather than drag.
     #[cfg(any(target_os = "windows", test))]
@@ -9978,11 +9936,13 @@ impl Tree {
             let grab = drag.grab;
             return self.drag_scrollbar(&id, axis, grab);
         }
+        self.arm_auto_scroll();
         self.hover_after_scroll = false;
         let (mut events, path) = self.hover_at_pointer_path();
         events.extend(self.report_pointer_on(path));
         if let Some(drag_events) = self.pointer_drag_move() {
             events.extend(drag_events);
+            self.arm_auto_scroll();
             return events;
         }
         if let Some(id) = self
@@ -10062,8 +10022,9 @@ impl Tree {
         self.pointer_capture.as_deref()
     }
     pub fn pointer_leave(&mut self) -> Vec<Event> {
-        if self.pointer_capture.is_some() {
-            // A captured drag keeps going outside the window, as browsers do.
+        if self.pointer_capture.is_some() || self.press_dragging() {
+            // A captured drag, or one its held press makes, keeps going outside the window
+            // (where it auto-scrolls), as browsers do.
             return vec![];
         }
         let mut events = vec![];

@@ -237,4 +237,6 @@ export const NODE_PROPS: readonly string[] = [
   "autoCorrect",
   "spellCheck",
   "reportSelection",
+  "dataDropTarget",
+  "dropEffect",
 ];

@@ -1,5 +1,6 @@
-import type { Control, NodeSnapshot, Renderer, Snapshot } from "./protocol";
+import type { Control, DropEffect, NodeSnapshot, Renderer, Snapshot } from "./protocol";
 import { createApp, type AppHandle, type AppOptions } from "./app";
+import { systemDragInput, type DragDataInput } from "./app/drag-data";
 import type { VNode } from "./jsx-runtime";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
@@ -27,6 +28,13 @@ export interface WheelOptions {
   delta?: number;
   deltaX?: number;
   deltaY?: number;
+}
+
+export interface SystemDragOptions {
+  /** From the node's top-left corner; its centre by default. */
+  offset?: Point;
+  /** What the drag's source allows; all three by default. */
+  effects?: readonly Exclude<DropEffect, "none">[];
 }
 
 export interface TestRendererOptions extends Omit<AppOptions, "debug"> {
@@ -166,6 +174,26 @@ export class Locator {
     this.renderer.app.debug({ type: "input", action: "wheel", ...wheel });
   }
 
+  /**
+   * A drag from another app carrying `data` moves over the node (its centre, or `offset` from
+   * its top-left corner), as the system would report it: the targets under it see
+   * `onDataDragEnter`/`onDataDragOver` (and the file drop events for `paths`), and a scroll area
+   * whose edge it rests at scrolls as `advanceMotion` moves the clock.
+   */
+  async dragOver(data: DragDataInput, options: SystemDragOptions = {}): Promise<void> {
+    this.renderer.app.debug(systemDragInput("dragOver", await this.point(options.offset), data, options.effects));
+  }
+
+  /** Drops `data` from another app on the node (its centre, or `offset` from its top-left corner). */
+  async drop(data: DragDataInput, options: SystemDragOptions = {}): Promise<void> {
+    this.renderer.app.debug(systemDragInput("drop", await this.point(options.offset), data, options.effects));
+  }
+
+  private async point(offset?: Point): Promise<Point> {
+    const node = await this.node();
+    return offset ? { x: node.x + offset.x, y: node.y + offset.y } : center(node);
+  }
+
   async dragTo(target: Locator | Point): Promise<void> {
     const from = center(await this.node());
     const to = target instanceof Locator ? center(await target.node()) : target;
@@ -202,6 +230,11 @@ export class TestRenderer {
   /** Advance the deterministic native motion clock without sleeping. */
   advanceMotion(milliseconds: number): Promise<void> {
     return this.app.advanceMotion(milliseconds);
+  }
+
+  /** The drag from another app (`Locator.dragOver`) leaves the window. */
+  dragLeave(): void {
+    this.app.debug(systemDragInput("dragLeave", { x: 0, y: 0 }));
   }
 
   close(): void {

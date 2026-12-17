@@ -415,8 +415,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		rovingTrue, notFocusable, focusableTrue    bool
 		keys                                       bool
 		drop, fileDrop, size, pointer, closeHandle bool
-		selection, focusWithin                     bool
+		selection, focusWithin, dataDrop           bool
 		hasDropTarget, hasFileDropTarget           bool
+		hasDataDropTarget                          bool
 		pointerHandlers                            int
 		uaMargin                                   float64
 	)
@@ -458,6 +459,11 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		case "fileDropTarget":
 			hasFileDropTarget = true
 			setField(k, v)
+		case "dataDropTarget":
+			hasDataDropTarget = true
+			setField(k, v)
+		case "dropEffect":
+			setField(k, v)
 		case "submitOnEnter", "readOnly", "followTail":
 			setField(k, v == true)
 		case "uaMargin":
@@ -473,6 +479,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					drop = true
 				case "onFileDrop", "onFileDragEnter", "onFileDragLeave":
 					fileDrop = true
+				case "onDataDrop", "onDataDragEnter", "onDataDragOver", "onDataDragLeave":
+					dataDrop = true
 				case "onSize":
 					size = true
 				case "onPointerMove", "onPointerLeave":
@@ -615,6 +623,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	if fileDrop && !hasFileDropTarget {
 		node.set("fileDropTarget", true)
+	}
+	if dataDrop && !hasDataDropTarget {
+		node.set("dataDropTarget", true)
 	}
 	if size {
 		node.set("reportSize", true)

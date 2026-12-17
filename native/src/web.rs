@@ -288,6 +288,13 @@ impl WebTree {
             Command::FrameOverlay { enabled } => {
                 self.tree.set_frame_overlay(enabled);
             }
+            // No system to drag out to: answered at once.
+            Command::StartDrag { request_id, .. } => {
+                self.events.push(json_event!({
+                    "type":"dragOut", "requestId":request_id, "effect":"none", "supported":false,
+                    "error":"dragging out to other apps needs a desktop window"
+                }));
+            }
             Command::Resize { width, height } => {
                 self.resize(width as f32, height as f32, self.scale)
             }
@@ -323,9 +330,25 @@ impl WebTree {
                 text,
                 button,
                 click_count,
+                data,
+                effects,
             } => {
                 if let Some(count) = click_count.filter(|_| action == "down") {
                     self.tree.script_click_count(count);
+                }
+                if matches!(action.as_str(), "dragOver" | "drop" | "dragLeave") {
+                    let point = (x.unwrap_or(0.0), y.unwrap_or(0.0));
+                    match self.tree.scripted_system_drag(
+                        &action,
+                        point,
+                        data.as_deref(),
+                        &effects,
+                        |rgba| crate::byte_handles::event_value(rgba, false),
+                    ) {
+                        Ok(events) => self.events.extend(events),
+                        Err(message) => self.events.push(crate::protocol::error(message).into()),
+                    }
+                    return Ok(());
                 }
                 let events = match action.as_str() {
                     "move" => self.tree.pointer_move(x.unwrap_or(0.0), y.unwrap_or(0.0)),

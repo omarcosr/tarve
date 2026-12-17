@@ -1,4 +1,4 @@
-import type { Control, MotionProperty, MotionValues, StateStyle, Style, SvgNode, TextHighlight } from "./protocol";
+import type { Control, DragDataType, DropEffect, MotionProperty, MotionValues, StateStyle, Style, SvgNode, TextHighlight } from "./protocol";
 import type { ImageSource } from "./components/image";
 import type { TextEditingProps } from "./components/input";
 import { styleWithClassName } from "./tailwind";
@@ -104,6 +104,35 @@ export interface FileDropTargetProps {
   onFileDragEnter?: (paths: string[]) => void;
   onFileDragLeave?: () => void;
   onFileDrop?: (event: FileDropEvent) => void;
+}
+/** A drag from another app entered a data drop target: what it carries and what its source allows. */
+export interface DataDragEnterEvent extends DragPosition { types: DragDataType[]; effects: Exclude<DropEffect, "none">[] }
+/** An image dropped from another app: straight (not premultiplied) RGBA rows. */
+export interface DroppedImage { width: number; height: number; rgba: Uint8Array }
+/** What another app dropped on a data drop target, where (window px), and the effect it took. */
+export interface DataDropEvent extends DragPosition {
+  effect: Exclude<DropEffect, "none">;
+  text?: string;
+  urls?: string[];
+  paths?: string[];
+  image?: DroppedImage;
+}
+/**
+ * Makes a node take what other apps drag in (and this app's own drags out): text, URLs, files
+ * and images. Any of the handlers implies `dataDropTarget`; the innermost target holding the
+ * topmost element under the pointer gets them (none behind an overlay or an open modal).
+ * `dropEffect` is what a drop does (`copy` by default): the system shows it
+ * on the cursor, and `none` refuses the drop. Change it from `onDataDragEnter` to accept only some
+ * `types`.
+ */
+export interface DataDropTargetProps {
+  dataDropTarget?: boolean;
+  dropEffect?: DropEffect;
+  onDataDragEnter?: (event: DataDragEnterEvent) => void;
+  onDataDragOver?: (position: DragPosition) => void;
+  /** The drag left, was cancelled, or was dropped here and refused. */
+  onDataDragLeave?: () => void;
+  onDataDrop?: (event: DataDropEvent) => void;
 }
 /** Pointer drag on an interactive node. A press only becomes a drag after the
  * pointer travels 4px, so the node keeps its click; Escape or window blur cancels. */
@@ -238,7 +267,7 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   disabled?: IntrinsicStateStyle;
 };
 export type DivStyle = IntrinsicStyle;
-export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps, ContainerInteractivityProps {
+export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps, DataDropTargetProps, ContainerInteractivityProps {
   style?: IntrinsicStyle;
   children?: BindableChild;
   gap?: number;

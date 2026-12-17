@@ -272,6 +272,41 @@ describe("@tarve/test", () => {
     expect(offset).toBeGreaterThan(0);
   });
 
+  test("a drag from another app reaches the data drop target, drops its data and scrolls a list at its edge on the clock", async () => {
+    const log: unknown[] = [];
+    let offset = 0;
+    let effect: "copy" | "none" = "copy";
+    const view = await render(() => (
+      <Column>
+        <View id="zone" dropEffect={effect} style={{ width: 200, height: 60 }}
+          onDataDragEnter={event => { log.push(["enter", event.types]); if (!event.types.includes("text")) effect = "none"; }}
+          onDataDragLeave={() => log.push(["leave"])}
+          onDataDrop={event => log.push(["drop", event.text, event.urls, event.effect])} />
+        <Scroll id="list" style={{ height: 100 }} onScroll={(value) => (offset = value)}>
+          {Array.from({ length: 30 }, (_, i) => <Text>Row {String(i)}</Text>)}
+        </Scroll>
+      </Column>
+    ));
+    await fireEvent.dragOver("zone", { text: "hello", urls: ["https://a.test/"] });
+    await fireEvent.drop("zone", { text: "hello", urls: ["https://a.test/"] });
+    expect(log).toEqual([["enter", ["text", "urls"]], ["drop", "hello", ["https://a.test/"], "copy"]]);
+
+    log.length = 0;
+    await fireEvent.dragOver("zone", { paths: ["C:/a.png"] });
+    await fireEvent.drop("zone", { paths: ["C:/a.png"] });
+    expect(log).toEqual([["enter", ["files"]], ["leave"]]);
+
+    const list = (await view.box("list"))!;
+    await fireEvent.dragOver("list", { text: "x" }, { offset: { x: 20, y: list.height - 4 } });
+    expect(offset).toBe(0);
+    await view.advance(200);
+    expect(offset).toBeGreaterThan(0);
+    await fireEvent.dragLeave("list");
+    const stopped = offset;
+    await view.advance(200);
+    expect(offset).toBe(stopped);
+  });
+
   test("keys scroll a focused Scroll and VirtualList; a focused button keeps Enter and Space", async () => {
     let pressed = 0;
     let offset = 0;

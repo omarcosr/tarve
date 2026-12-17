@@ -30,6 +30,7 @@ Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to 
 | Pointer: double click selects a word, triple click a paragraph; dragging on extends by them | `select_field_unit`, `extend_field_unit` (`tree/multi_click.rs`) | `tests/pointer_input.rs` | partly (`select_word_at_point`, `select_hard_line_at_point`; no extension by unit) |
 | `userSelect` none/text/all | `user_select_mode` | 5 `user_select_*` tests | no — app policy |
 | Textarea scrolling to keep the caret visible | `ensure_focused_textarea_caret_visible` | textarea tests | no |
+| Selection drag past a scroll area's edge (out of the window too) auto-scrolls it, the selection following | `advance_auto_scroll` (`tree/system_drag.rs`) | `a_text_selection_dragged_past_its_text_area_scrolls_it_and_selects_on`, `a_selection_dragged_past_the_windows_top_left_corner_scrolls_up` | no |
 | Caret blink that goes idle | `caret_*`, `touch_caret` | `caret_blinks_…` | no |
 | OTP slots | `select_otp_slot_from_pointer` | 4 OTP tests | no |
 | Accessibility text selection | `accessibility_*` | a11y smoke (Windows) | yes (`select_from_accesskit`, `accessibility`) |
