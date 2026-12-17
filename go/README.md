@@ -53,6 +53,22 @@ as in TypeScript; a container's `onTypeAhead` takes `func(TypeAheadEvent)` for y
 Handlers, renders and `Post`ed functions run on the goroutine in `app.Run()`; network work runs in
 goroutines that `app.Post` their results back.
 
+Components with an instance, refs and error boundaries follow @tarve/core: `NewComponent(setup)`
+runs `setup(props)` once per instance (keyed items by key) and the `Component` it returns on every
+render; in setup, `OnMount(func() func())`, `OnCleanup`, `Effect` and `Expose(props["ref"], handle)`
+register with the instance (mounted children first after the render that shows it, cleaned up
+children first when removed or replaced and when the app closes). A `"ref"` prop takes a
+`*Ref[*Element]` (`NewRef[*Element]()`) or a `func(*Element)`; the `*Element` (`Focus`, `Blur`,
+`Measure`, `ScrollIntoView`, `ScrollTo`, `ScrollToItem`, `Media`) is set once the node is on screen and
+cleared once it is gone. A render passing another func is another ref, as in React (the old one gets
+nil, the new one the element): make the callback once, in setup or outside the view, not in it.
+`ErrorBoundary(Props{"fallback": func(err error, reset func()) Child{…}}, kids…)` recovers a panic of
+its children's render, setup, effects, `OnMount` or ref callbacks and shows the fallback (its own
+instances; the failing subtree's later panics are absorbed and it mounts no more); handler panics
+still go to `OnError`. `NewSignal`, `NewComputed`, `Effect` and `Batch` are the
+signals of @tarve/core for the app's own logic: a Go view is not bound to them node by node, it
+renders again on `Update`.
+
 While `app.Run()` runs, Ctrl+C and SIGTERM (on Windows Ctrl+C, Ctrl+Break and the console's close)
 close the window as `app.Close()` does: `Run` returns nil and the program ends when `main` returns.
 A second signal exits at once with 128 + its number (130 for Ctrl+C or, on Windows, Ctrl+Break);

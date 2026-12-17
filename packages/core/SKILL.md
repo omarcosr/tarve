@@ -14,7 +14,8 @@ ships no macOS runtime; `--target darwin-*` needs one built from a source checko
 
 What this means for you:
 - No `useState`, `useEffect`, `useRef`, context or hooks of any kind. Components are plain functions
-  that run again on every render. State lives in module variables, `store()` or signals.
+  that run again on every render. State lives in module variables, `store()` or signals; a component
+  that needs its own state or cleanup is made with `component(setup)` (see below).
 - No HTML/CSS files, no `document`, no `window`. Styling is a typed `style` object (or Tailwind
   classes compiled at the call site). React component libraries do not work.
 - Everything below is exported from `@tarve/core` unless another package is named.
@@ -89,6 +90,25 @@ await app.closed;
   inside a component does not subscribe.
 - `memo(Component)` reuses a subtree while its props are shallow-equal; it must render only from
   props (module state read inside a memo shows stale values).
+- `computed(() => …)` derives a value from signals (lazy, cached until one it read changes, bindable
+  like a signal); `effect(() => …)` runs again when a signal it read changes (glitch-free, once per
+  `batch`) and returns its dispose; a function it returns, or `onCleanup`, runs before each rerun.
+  An effect that writes a signal it read runs again right after (until it holds still, at most 100
+  runs); effects made inside a computed end when it computes again.
+- `component(props => { …setup…; return props => <View/> })` gives a component an instance, made
+  where it first renders (keyed list items by key): setup runs once (signals, effects, `onMount`,
+  `onCleanup`), the returned render on every render. Instances mount children first after the
+  render that shows them is on screen, and clean up children first when removed or replaced, and
+  when the window closes; effects made in setup end with them. Not hooks: no call-order rules.
+- `ref={createRef()}` (or `ref={handle => …}`) on any element hands over its node once mounted
+  (`focus`, `blur`, `measure`, `scrollIntoView`, `scrollTo`, `media()`…) and null once removed. A
+  render passing another callback re-attaches (old one gets null, new one the handle, as in React):
+  make callback refs once in setup or outside the render, not inline. A component forwards
+  `props.ref` to an element or hands its own handle with `expose(props.ref, handle)`.
+- `<ErrorBoundary fallback={(error, reset) => …}>` shows the fallback for children that throw while
+  rendering, or whose effects, `onMount` or ref callbacks throw later; the failing subtree's later
+  errors are absorbed and it mounts no more, the rest of the app keeps running and `reset()` renders
+  the children again. Errors in event handlers are not caught (they reach `onError`).
 
 ```tsx
 import { Button, Checkbox, Column, Empty, Input, Row, Text, Window, createApp, signal, store } from "@tarve/core";
@@ -467,7 +487,9 @@ typing, logs, metrics, reload). Config: `{ "mcpServers": { "tarve": { "command":
 ## Pitfalls
 
 - No hooks and no React: do not import `react`, do not write `useState`. Module variables, `store()`,
-  `signal()` and `app.update()` are the whole state model.
+  `signal()`/`computed()`/`effect()`, `component(setup)` and `app.update()` are the whole state model.
+  Create effects in a component's setup (or at module level), never in a render: one made in a
+  render is made again by every render.
 - State changed after an `await` or in a timer does not show until `app.update()` (or use `store()`).
 - One `<Window>` root per view; node `id`s must be unique (a duplicate throws). `Select`, `Tooltip`,
   `DropdownMenu`, `AnimatePresence` and variable-height `VirtualList` require an `id`.

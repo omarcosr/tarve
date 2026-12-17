@@ -5,6 +5,7 @@ import (
 	"math"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -51,6 +52,8 @@ type CompiledTree struct {
 	Nodes    map[string]*NNode
 	Media    map[string]*MediaRequest
 	ownNodes bool
+	// refs are the nodes' "ref" props, in tree order.
+	refs []refEntry
 }
 
 type memoEntry struct {
@@ -69,13 +72,19 @@ type memoEntry struct {
 	// breakpoint is the breakpoint, orientation and environment the subtree was styled for
 	// (viewportKey); "" when it reads none.
 	breakpoint string
+	// owners are the component instances in the subtree, in tree order (a reuse renders them
+	// again), hung from ownerParent; refs: a node in it has a "ref".
+	owners      []*componentOwner
+	ownerParent *owner
+	refs        bool
 }
 
-// renderScope holds what outlives one render: memoized subtrees and component state.
+// renderScope holds what outlives one render: memoized subtrees, component state and instances.
 type renderScope struct {
-	memos map[string]*memoEntry
-	state map[string]any
-	epoch int
+	memos  map[string]*memoEntry
+	state  map[string]any
+	owners *ownerRegistry
+	epoch  int
 	// lastNodes and lastHandlers size the next render's maps.
 	lastNodes, lastHandlers int
 }
@@ -132,6 +141,9 @@ type compiler struct {
 	// prev are the last render's nodes: an equal node is reused, so the diff skips it by pointer.
 	prev  map[string]*NNode
 	fresh []*NNode
+	// owners are the scope's component instances, once one renders; anyRefs: a node has a "ref".
+	owners  *ownerRegistry
+	anyRefs bool
 }
 
 func compileTree(view func() Child, debug bool, renderer string, scope *renderScope, visible bool, viewport *Size, prev *CompiledTree) *CompiledTree {
@@ -149,6 +161,9 @@ func compileTree(view func() Child, debug bool, renderer string, scope *renderSc
 	c.font = c.intern(1, S{})
 	if prev != nil {
 		c.prev = prev.Nodes
+	}
+	if c.owners = scope.owners; c.owners != nil {
+		c.owners.begin()
 	}
 	reads := c.startViewport(viewport)
 	roots := c.visit(view(), "root", "", nil)
@@ -207,7 +222,16 @@ func compileTree(view func() Child, debug bool, renderer string, scope *renderSc
 		root.set("reportSize", true)
 	}
 	doc := S{"version": ProtocolVersion, "renderer": renderer, "window": c.window, "root": root}
-	return &CompiledTree{Document: doc, Root: root, Window: c.window, Handlers: c.handlers, HandlerOrder: c.order, Nodes: c.nodes, Media: c.media, UsesViewport: c.usesViewport, ReadsViewportSize: readsSize, Environment: environment, fresh: c.fresh, base: prev}
+	var refs []refEntry
+	if c.anyRefs {
+		for _, id := range c.order {
+			if h := c.handlers[id]; h["ref"] != nil {
+				o, _ := h["refOwner"].(*owner)
+				refs = append(refs, refEntry{id, h["ref"], o})
+			}
+		}
+	}
+	return &CompiledTree{Document: doc, Root: root, Window: c.window, Handlers: c.handlers, HandlerOrder: c.order, Nodes: c.nodes, Media: c.media, UsesViewport: c.usesViewport, ReadsViewportSize: readsSize, Environment: environment, fresh: c.fresh, base: prev, refs: refs}
 }
 
 func (c *compiler) claim(id string) {
@@ -239,7 +263,8 @@ func isPrimitive(v Child) bool {
 func (c *compiler) visitMemo(m *Memo, props Props, path, group string) []*NNode {
 	c.seeMemo(path)
 	if prev := c.scope.memos[path]; prev != nil && prev.memo == m && prev.group == group && prev.theme == c.theme &&
-		prev.font == c.font && (prev.breakpoint == "" || prev.breakpoint == c.viewportKey(strings.Contains(prev.breakpoint, "x"))) && m.Equal(prev.props, props) {
+		prev.font == c.font && (prev.breakpoint == "" || prev.breakpoint == c.viewportKey(strings.Contains(prev.breakpoint, "x"))) && m.Equal(prev.props, props) &&
+		(prev.owners == nil || ownersAlive(prev.owners)) {
 		if prev.breakpoint != "" {
 			c.usesViewport = true
 		}
@@ -261,11 +286,21 @@ func (c *compiler) visitMemo(m *Memo, props Props, path, group string) []*NNode 
 		for _, p := range prev.nested {
 			c.seeMemo(p)
 		}
+		if prev.owners != nil {
+			prev.ownerParent = c.ownerRegistry().reuse(prev.owners, prev.ownerParent)
+		}
+		if prev.refs {
+			c.anyRefs = true
+		}
 		prev.props = props
 		return prev.result
 	}
 	seenBefore := len(c.memoSeenLog)
 	mark := len(c.idLog)
+	ownersBefore := 0
+	if c.owners != nil {
+		ownersBefore = len(c.owners.log)
+	}
 	window := c.window
 	font, theme := c.font, c.theme
 	outerViewport := c.usesViewport
@@ -299,10 +334,17 @@ func (c *compiler) visitMemo(m *Memo, props Props, path, group string) []*NNode 
 		}
 		if h := c.handlers[id]; h != nil {
 			e.handlers[id] = h
+			if c.anyRefs && h["ref"] != nil {
+				e.refs = true
+			}
 		}
 		if r := c.media[id]; r != nil {
 			e.media[id] = r
 		}
+	}
+	if c.owners != nil && len(c.owners.log) > ownersBefore {
+		e.owners = slices.Clone(c.owners.log[ownersBefore:])
+		e.ownerParent = c.owners.currentOwner()
 	}
 	e.nested = append([]string(nil), c.memoSeenLog[seenBefore:]...)
 	c.scope.memos[path] = e
@@ -369,6 +411,10 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	switch t := child.Type.(type) {
 	case *Memo:
 		return append(out, c.visitMemo(t, child.Props, path, group)...)
+	case *ComponentType:
+		return c.visitOwned(t, child.Props, path, group, out)
+	case *boundaryType:
+		return c.visitBoundary(child.Props, path, group, out)
 	case Component:
 		return c.visit(t(child.Props), path, group, out)
 	case func(Props) Child:
@@ -468,6 +514,17 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 			setField(k, v == true)
 		case "uaMargin":
 			uaMargin, _ = num(v)
+		case "ref":
+			// It travels with the handlers: memo entries keep and restore it with them, and the
+			// instance it renders in, whose boundary catches what its callback panics with.
+			if handlers == nil {
+				handlers = make(Handlers, 2)
+			}
+			handlers[k] = v
+			if c.owners != nil && c.owners.current != nil {
+				handlers["refOwner"] = &c.owners.current.owner
+			}
+			c.anyRefs = true
 		default:
 			if len(k) > 2 && k[0] == 'o' && k[1] == 'n' && handlerProps[k] {
 				if handlers == nil {

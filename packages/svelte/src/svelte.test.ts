@@ -616,6 +616,28 @@ describe("@tarve/svelte", () => {
     await settle();
     expect(bridge.commands.at(-1)).toEqual({ type: "scrollTo", id: "pane", x: 0, y: 15 });
   });
+  test("scrollIntoView scrolls the native scroll area around the element until it shows", async () => {
+    const bridge = new SyncBridge();
+    const mounted = mount<Record<string, any>, Record<string, never>>(Visible as any, { bridge, window: { title: "Svelte", width: 400, height: 300 } });
+    cleanup = mounted.unmount;
+    await mounted.app.ready;
+    await settle();
+    Object.assign(bridge.boxes, {
+      pane: { width: 200, height: 100, x: 0, y: 0, borderWidth: 200, borderHeight: 100, scrollX: 0, scrollY: 0, scrollMaxX: 0, scrollMaxY: 60 },
+      a: { width: 200, height: 80, x: 0, y: 0, borderWidth: 200, borderHeight: 80 },
+      b: { width: 200, height: 80, x: 0, y: 80, borderWidth: 200, borderHeight: 80 },
+    });
+    bridge.commands = [];
+    mounted.target.querySelector("#a")!.scrollIntoView({ block: "nearest" });
+    expect(bridge.commands.filter(command => command.type === "scrollTo")).toEqual([]);
+    // b's top at the pane's top is past the pane's reach: it stops at the end.
+    mounted.target.querySelector("#b")!.scrollIntoView();
+    mounted.target.querySelector("#b")!.scrollIntoView({ block: "end", behavior: "smooth" });
+    expect(bridge.commands.filter(command => command.type === "scrollTo")).toEqual([
+      { type: "scrollTo", id: "pane", y: 60 },
+      { type: "scrollTo", id: "pane", y: 60, smooth: true },
+    ]);
+  });
   test("layout reads are synchronous: onMount and right after a change", async () => {
     const bridge = new SyncBridge();
     bridge.boxes.measured = { width: 200, height: 20, x: 0, y: 0, borderWidth: 200, borderHeight: 20 };

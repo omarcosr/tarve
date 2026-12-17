@@ -7,7 +7,7 @@ import { BunFfiBridge, type NativeBridge } from "./bridge";
 import { NativeBytes, eventBytes } from "./bridge/bytes";
 import { boundControlValue, boundLabel, boundText, compileTree, resolveBoundStyle, type CompiledTree, type NodeBinding, invalidateMemos } from "./reconciler";
 import { layoutInline, layoutPlain, type BoundInline } from "./inline-text";
-import type { Signal } from "./signal";
+import type { Owner, Signal } from "./signal";
 import { NodeSetsCommand } from "./app/node-sets";
 import { collectInBackground, noteFlushedValues, noteUpdate } from "./app/gc-pacer";
 import { resolveStyleString } from "./theme";
@@ -27,6 +27,9 @@ import { onToastsChange, withToasts } from "./toast";
 import { onStoreChange, trackStoreReads, type StoreReads } from "./store";
 import { AppMenuBar, menuBarState } from "./menu-bar";
 import { takeFocusRequest, withRenderScope } from "./render-scope";
+import { abandonOwners, commitOwners, disposeOwners, ownerFailed, type LifecycleHost } from "./lifecycle";
+import { alignDelta, attachRef, detachRef, elementHandle, type ElementHandle, type ElementHost, type ScrollIntoViewOptions } from "./refs";
+import type { Handlers } from "./reconciler/handlers";
 export type { MenuBarItem, MenuBarOptions } from "./app/menu-bar";
 
 const APP_MENU_BAR_ID = "tarve-menubar";
@@ -78,7 +81,7 @@ import type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
 import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult } from "./app/types";
 import { nativeDragData, imageOnly } from "./app/drag-data";
-const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", "listener", "hotkey", "process"]);
+const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", "listener", "hotkey", "lifecycle", "process"]);
 // <input type="file"> and <audio controls> reach the app that is rendering or
 // handling an event through this slot, as DOM elements reach their document.
 const ACTIVE_APP_KEY = Symbol.for("tarve.activeApp");
@@ -89,6 +92,22 @@ const MAX_OFFSET = 0x7fff_ffff;
 function focusEscape(tree: CompiledTree, id: string): boolean {
   const node = tree.nodes.get(id);
   return node !== undefined && (node.kind === "input" || node.kind === "textarea" || node.focusTarget === true);
+}
+
+/** The ids of the `scroll` nodes around node `id`, innermost first; undefined when `root` does not hold it. */
+function scrollAreasAround(root: NativeNode, id: string): string[] | undefined {
+  const above: NativeNode[] = [];
+  const find = (node: NativeNode): boolean => {
+    if (node.id === id) return true;
+    above.push(node);
+    for (const child of node.children) if (find(child)) return true;
+    above.pop();
+    return false;
+  };
+  if (!find(root)) return undefined;
+  const areas: string[] = [];
+  for (let index = above.length - 1; index >= 0; index--) if (above[index]!.kind === "scroll") areas.push(above[index]!.id);
+  return areas;
 }
 
 function envFlag(name: string): boolean {
@@ -473,6 +492,106 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     queueMicrotask(() => { if (queued) renderQueued(); });
   }
 
+  /** The handlers holding the `ref` each node holds now, and the handle it was given (one per node while it keeps a ref). */
+  const attachedRefs = new Map<string, Handlers>();
+  const elementHandles = new Map<string, ElementHandle>();
+  const lifecycleHost: LifecycleHost = {
+    update: () => update(),
+    report: (error, event) => { reportError(error, { source: "lifecycle", event }); },
+  };
+  const reportRefError = (error: unknown) => { reportError(error, { source: "lifecycle", event: "ref" }); };
+  /** A ref callback threw: the boundary around the instance its node renders in catches it, else the app's `onError`. */
+  function refFailed(error: unknown, owner: Owner | undefined): void {
+    ownerFailed(owner, error, reportRefError);
+  }
+  /**
+   * A render of the app's view is on screen (`refs` its nodes' refs): refs of nodes gone (or given
+   * another ref: another object, or another function, as in React) are cleared, removed instances
+   * clean up, the new refs are set, and new instances mount (lifecycle.ts). The dev error overlay
+   * stands in for the view without removing it: its renders change nothing here.
+   */
+  function commitLifecycle(refs: Map<string, Handlers> | undefined): void {
+    if (overlayCompiled) return;
+    let attach: [string, Handlers][] | undefined;
+    if (attachedRefs.size !== 0 || refs !== undefined) {
+      for (const [id, held] of attachedRefs) {
+        const next = refs?.get(id);
+        if (next !== undefined && next.ref === held.ref) {
+          attachedRefs.set(id, next);
+          continue;
+        }
+        attachedRefs.delete(id);
+        const handle = elementHandles.get(id)!;
+        if (next === undefined) elementHandles.delete(id);
+        try { detachRef(held.ref!, handle); } catch (error) { refFailed(error, held.refOwner); }
+      }
+      if (refs) for (const [id, next] of refs) if (!attachedRefs.has(id)) (attach ??= []).push([id, next]);
+    }
+    commitOwners(renderScope, lifecycleHost, attach && (() => {
+      for (const [id, next] of attach!) {
+        let handle = elementHandles.get(id);
+        if (!handle) elementHandles.set(id, handle = elementHandle(id, elementHost));
+        attachedRefs.set(id, next);
+        try { attachRef(next.ref!, handle); } catch (error) { refFailed(error, next.refOwner); }
+      }
+    }));
+  }
+  /** The view of `scope` is gone (the app closed or remounted): every ref is cleared, every instance removed. */
+  function endLifecycle(scope: object): void {
+    for (const [id, held] of attachedRefs) {
+      try { detachRef(held.ref!, elementHandles.get(id)!); } catch (error) { reportRefError(error); }
+    }
+    attachedRefs.clear();
+    elementHandles.clear();
+    try {
+      disposeOwners(scope);
+    } catch (error) {
+      reportError(error, { source: "lifecycle", event: "dispose" });
+    }
+  }
+  /** A render that did not reach the screen: the instances it made go. */
+  function abandonLifecycle(): void {
+    try {
+      abandonOwners(renderScope);
+    } catch (error) {
+      reportError(error, { source: "lifecycle", event: "abandon" });
+    }
+  }
+  /** Each scroll area around node `id`, innermost first, scrolls as far as it takes to show it. */
+  function scrollIntoView(id: string, options: ScrollIntoViewOptions = {}): void {
+    if (ended || closing) return;
+    if (queued) renderQueued();
+    const root = committed?.document.root;
+    const areas = root && scrollAreasAround(root, id);
+    if (!areas?.length) return;
+    const boxes = app.layout([id, ...areas]);
+    const box = boxes?.[id];
+    if (!box) return;
+    const block = options.block ?? "start", inline = options.inline ?? "nearest";
+    // Layout boxes are where nodes sit unscrolled: on screen, each sits back by its scroll areas' offsets.
+    let scrolledX = 0, scrolledY = 0;
+    for (const area of areas) {
+      scrolledX += boxes![area]?.scrollX ?? 0;
+      scrolledY += boxes![area]?.scrollY ?? 0;
+    }
+    let x = box.x - scrolledX, y = box.y - scrolledY;
+    for (const area of areas) {
+      const view = boxes![area];
+      if (!view) continue;
+      const scrollX = view.scrollX ?? 0, scrollY = view.scrollY ?? 0;
+      // An area's own offsets move what it holds, not the area.
+      scrolledX -= scrollX;
+      scrolledY -= scrollY;
+      const viewX = view.x - scrolledX, viewY = view.y - scrolledY;
+      const nextX = view.scrollMaxX ? Math.min(Math.max(scrollX + alignDelta(x, x + box.borderWidth, viewX, viewX + view.borderWidth, inline), 0), view.scrollMaxX) : scrollX;
+      const nextY = view.scrollMaxY ? Math.min(Math.max(scrollY + alignDelta(y, y + box.borderHeight, viewY, viewY + view.borderHeight, block), 0), view.scrollMaxY) : scrollY;
+      if (nextX === scrollX && nextY === scrollY) continue;
+      app.scrollTo(area, { ...(nextX !== scrollX ? { x: nextX } : {}), ...(nextY !== scrollY ? { y: nextY } : {}), ...(options.smooth ? { smooth: true } : {}) });
+      x -= nextX - scrollX;
+      y -= nextY - scrollY;
+    }
+  }
+
   /** A node a signal sets, with a lookup cached until its compiled node map changes. */
   type BoundTarget = {
     id: string;
@@ -720,6 +839,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         throw new Error("Adding or removing TitleBar after the native window has been created is not supported. Recreate the Window instead.");
       }
     } catch (error) {
+      abandonLifecycle();
       reportError(error, { source: "render", event: "update" });
       restoreCommitted();
       return;
@@ -735,6 +855,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         return [texts as unknown as NativeCommand | undefined, command].filter((item): item is NativeCommand => item !== undefined);
       });
     } catch (error) {
+      abandonLifecycle();
       reportError(error, { source: "render", event: "diff" });
       restoreCommitted();
       return;
@@ -745,6 +866,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const current = observed;
       nextObserved = jsStats.shadow.time(() => nativeShadow(next, current));
     } catch (error) {
+      abandonLifecycle();
       reportError(error, { source: "render", event: "shadow" });
       restoreCommitted();
       return;
@@ -752,6 +874,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
     for (const command of commands) {
       if (!jsStats.send.time(() => sendInternal(command, { source: "bridge", event: command.type }))) {
+        abandonLifecycle();
         restoreCommitted();
         return;
       }
@@ -767,6 +890,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     syncBindings(next);
     syncMedia(requestedFocus);
     jsStats.update.push(performance.now() - updateStarted);
+    commitLifecycle(next.refs);
     noteUpdate();
   }
 
@@ -818,6 +942,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       settleReadyFailure(closeError);
     }
     requests.rejectAll(closeError);
+    endLifecycle(renderScope);
     settleClosed();
     // Keep native teardown outside the event-dispatch stack. This also preserves deterministic
     // ordering if the close event was drained together with other queued native events.
@@ -1361,6 +1486,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (!Number.isFinite(offset)) throw new RangeError("scrollToItem offset must be finite");
       if (!ended) sendAfterRender({ type: "scrollToItem", id, index, ...(offset !== 0 ? { offset } : {}), ...(options.smooth ? { smooth: true } : {}) });
     },
+    scrollIntoView,
     scrollTo(id: string, position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void {
       if (!id) throw new TypeError("scrollTo requires a scroll area id");
       // JSON has no Infinity: the bottom is the largest finite offset, which native clamps. Sideways,
@@ -1639,7 +1765,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     remount(nextView: () => VNode): void {
       if (ended || closing) return;
       currentView = nextView;
+      const previousScope = renderScope;
       renderScope = {};
+      endLifecycle(previousScope);
       devError = undefined;
       devOverlayBroken = false;
       update();
@@ -1663,6 +1791,21 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       runningFrameCallbacks?.delete(handle);
       if (frameCallbacks.delete(handle) && !runningFrameCallbacks) syncFrameCallbacks();
     },
+  };
+
+  const elementHost: ElementHost = {
+    focus: (id, focusOptions) => app.focus(id, focusOptions),
+    blur: id => app.blur(id),
+    scrollIntoView: (id, scrollOptions) => app.scrollIntoView(id, scrollOptions),
+    scrollTo: (id, position) => app.scrollTo(id, position),
+    scrollToItem: (id, index, offset, scrollOptions) => app.scrollToItem(id, index, offset, scrollOptions),
+    layout: ids => app.layout(ids),
+    layoutAsync: ids => app.layoutAsync(ids),
+    textSelection: () => app.textSelection(),
+    capturePointer: id => app.capturePointer(id),
+    media: id => app.media(id),
+    canvas: id => app.canvas(id),
+    surface: id => app.surface(id),
   };
 
   if (wantsInspector) {
@@ -1689,6 +1832,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     committed = compileView();
     observed = nativeShadow(committed);
   } catch (error) {
+    endLifecycle(renderScope);
     const startupError = reportError(error, { source: "render", event: "startup" });
     terminalError = startupError;
     ended = true;
@@ -1713,6 +1857,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     syncBindings(committed);
     noteUpdate();
   } catch (error) {
+    endLifecycle(renderScope);
     const startupError = reportError(error, { source: "bridge", event: "start" });
     terminalError = startupError;
     ended = true;
@@ -1722,6 +1867,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     resolveJoined();
   }
 
+  if (!ended) commitLifecycle(committed.refs);
   if (!ended && !openedWindow) quitOnSignal(app, appFinished(app));
   if (controlAddress && !ended) attachControl(controlAddress, { app, root: () => committed?.document.root });
   if (automation && !ended) void runAutomation(app, automation);

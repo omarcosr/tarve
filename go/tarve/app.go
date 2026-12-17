@@ -202,6 +202,12 @@ type App struct {
 
 	ready, closed chan struct{}
 	readyOnce     sync.Once
+
+	// refList are the "ref" props of the committed tree, in tree order; attachedRefs the ref each
+	// node holds, and elements the Element it was given (one per node while it keeps a ref).
+	refList      []refEntry
+	attachedRefs map[string]any
+	elements     map[string]*Element
 }
 
 // CreateApp compiles the first view, opens the native window and starts the event pump.
@@ -274,6 +280,7 @@ func startApp(view func() Child, options Options, bridge nativeBridge) (*App, er
 	a := newApp(view, options, bridge)
 	tree, err := a.compileView()
 	if err != nil {
+		a.endLifecycle()
 		return nil, err
 	}
 	trace("compiled")
@@ -283,11 +290,13 @@ func startApp(view func() Child, options Options, bridge nativeBridge) (*App, er
 	err = bridge.start(doc, a.windowIcon)
 	a.windowIcon = nil
 	if err != nil {
+		a.endLifecycle()
 		return nil, err
 	}
 	trace("started")
 	go a.pump()
 	a.syncMedia()
+	a.commitLifecycle(tree.refs)
 	return a, nil
 }
 
@@ -668,11 +677,13 @@ func (a *App) renderQueued() {
 	t1 := time.Now()
 	t.Render = t1.Sub(t0)
 	if err != nil {
+		a.abandonLifecycle()
 		a.reportError("render", err)
 		a.restoreCommitted()
 		return
 	}
 	if a.committed.Window["decorations"] != next.Window["decorations"] {
+		a.abandonLifecycle()
 		a.reportError("render", errors.New("adding or removing TitleBar after the native window has been created is not supported"))
 		a.restoreCommitted()
 		return
@@ -685,6 +696,7 @@ func (a *App) renderQueued() {
 	t.Diff = t2.Sub(t1)
 	if command != nil {
 		if err := a.bridge.send(command); err != nil {
+			a.abandonLifecycle()
 			a.reportError("bridge", err)
 			a.restoreCommitted()
 			return
@@ -736,6 +748,7 @@ func (a *App) renderQueued() {
 	if len(a.Timings) > 600 {
 		a.Timings = a.Timings[len(a.Timings)-600:]
 	}
+	a.commitLifecycle(next.refs)
 }
 
 var schemeURL = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]+://`)
@@ -770,6 +783,7 @@ func (a *App) finishClosed() {
 		delete(a.pending, id)
 	}
 	a.reqMu.Unlock()
+	a.endLifecycle()
 	close(a.closed)
 }
 

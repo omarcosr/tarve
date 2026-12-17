@@ -2,6 +2,7 @@ package tarve
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -177,7 +178,20 @@ var fixtures = map[string]func() Child{
 				"opacity":   S{"duration": 200, "easing": "steps(4, jump-end)"},
 				"transform": S{"easing": S{"type": "spring", "duration": 400, "bounce": 0.2}}}}})))
 	},
+	"components": func() Child {
+		return Window(Props{"title": "components", "width": 800, "height": 600},
+			E(fixtureLabeled, Props{"label": "first"}),
+			ErrorBoundary(Props{"fallback": func(err error, _ func()) Child { return Text(nil, "failed: ", err.Error()) }},
+				Text(nil, "before"), E(fixtureThrower, nil)),
+			ErrorBoundary(Props{"fallback": Text(nil, "unused")}, Text(Props{"ref": NewRef[*Element]()}, "kept")))
+	},
 }
+
+var fixtureLabeled = NewComponent(func(props Props) Component {
+	return func(Props) Child { return Text(nil, props["label"]) }
+})
+
+func fixtureThrower(Props) Child { panic(errors.New("boom")) }
 
 func diffJSON(path string, a, b any, out *[]string) {
 	if len(*out) > 20 {
@@ -228,7 +242,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

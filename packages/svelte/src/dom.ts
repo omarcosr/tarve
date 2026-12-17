@@ -924,7 +924,11 @@ export class TElement extends TNode {
     const options = typeof first === "object" && first ? first : { left: Number(first ?? 0), top: Number(second ?? 0) };
     this.scrollTo({ left: this._scrollLeft + Number(options.left ?? 0), top: this._scrollTop + Number(options.top ?? 0), behavior: options.behavior });
   }
-  scrollIntoView(): void {}
+  /** DOM scrollIntoView(alignToTop) or scrollIntoView({ block, inline, behavior }): the scroll areas around it scroll until it shows. */
+  scrollIntoView(arg?: boolean | { block?: ScrollAlignment; inline?: ScrollAlignment; behavior?: string }): void {
+    const options = typeof arg === "object" && arg !== null ? arg : { block: arg === false ? "end" as const : "start" as const };
+    scrollIntoViewHook?.(this, { block: options.block ?? "start", inline: options.inline ?? "nearest", smooth: options.behavior === "smooth" });
+  }
   querySelector(selector: string): TElement | null { return query(this, selector, true)[0] ?? null; }
   querySelectorAll(selector: string): TElement[] { return query(this, selector, false); }
   closest(selector: string): TElement | null {
@@ -1423,6 +1427,10 @@ let pointerCaptureHook: ((element: TElement | null) => void) | undefined;
 let scrollHook: ((element: TElement, left: number | undefined, top: number | undefined, smooth: boolean) => void) | undefined;
 /** Element scrollTo, scrollTop = … reach native; the mount sets this. */
 export function setScrollHook(hook: typeof scrollHook): void { scrollHook = hook; }
+type ScrollAlignment = "start" | "center" | "end" | "nearest";
+let scrollIntoViewHook: ((element: TElement, options: { block: ScrollAlignment; inline: ScrollAlignment; smooth: boolean }) => void) | undefined;
+/** Element scrollIntoView reaches the app (`app.scrollIntoView`); the mount sets this. */
+export function setScrollIntoViewHook(hook: typeof scrollIntoViewHook): void { scrollIntoViewHook = hook; }
 /** Native pointer capture follows `setPointerCapture`; the mount sets this. */
 export function setPointerCaptureHook(hook: ((element: TElement | null) => void) | undefined): void { pointerCaptureHook = hook; }
 /** The element holding pointer capture: pointer events go to it. */

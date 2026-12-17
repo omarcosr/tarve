@@ -3,6 +3,7 @@ import type { ImageSource } from "./components/image";
 import type { TextEditingProps } from "./components/input";
 import { styleWithClassName } from "./tailwind";
 import type { Signal } from "./signal";
+import type { RefProp } from "./refs";
 
 export type Child = VNode | string | number | boolean | null | undefined | Child[];
 /** A child that may be a signal: text bound to it (`<Text>{count}</Text>`), updated without a render. */
@@ -145,6 +146,8 @@ export interface DraggableProps {
 export interface BaseProps {
   id?: string;
   key?: string | number;
+  /** Receives a handle to the native node once it is mounted (focus, measure, scrollIntoView…), and null once it is removed. */
+  ref?: RefProp;
   children?: Child;
   style?: Style;
   /** Tailwind utility classes, compiled to `style` at the call site; an explicit `style` wins. */

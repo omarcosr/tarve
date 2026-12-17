@@ -6,7 +6,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Button, Checkbox, Column, DataGrid, Field, Image, Input, Row, Scroll, Svg, Switch, Text, TreeView, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
+import {
+  Button, Checkbox, Column, DataGrid, ErrorBoundary, Field, Image, Input, Row, Scroll, Svg, Switch, Text, TreeView, View, Window, component, computed, createRef, darkTheme, effect,
+  onCleanup, onMount, signal, type Child, type RgbaImage,
+} from "@tarve/core";
 import { renderToRgba } from "@tarve/headless";
 import counterSnapshot from "../__snapshots__/counter.png" with { type: "file" };
 import { fireEvent, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
@@ -350,6 +353,95 @@ export const scenarios: Scenario[] = [
       if (right <= 50) throw new Error(`the monospace text's ink ends at x = ${right}`);
       equal(at(20, 60), "0,0,255", "the dark scheme's fill");
       equal(at(60, 60), "0,200,0", "currentColor");
+    },
+  },
+  {
+    name: "components: refs, lifecycle order, computed and effect, and an error boundary",
+    async run() {
+      const log: string[] = [];
+      const field = createRef();
+      const row = createRef();
+      const count = signal(1);
+      const doubled = computed(() => count.value * 2);
+      let showPanel = true;
+      let broken = false;
+      let reset: (() => void) | undefined;
+      const Panel = component((props: { name: string; children?: Child }) => {
+        log.push(`setup ${props.name}`);
+        onMount(() => {
+          log.push(`mount ${props.name}`);
+          return () => log.push(`unmount ${props.name}`);
+        });
+        onCleanup(() => log.push(`cleanup ${props.name}`));
+        return current => <Column>{current.children}</Column>;
+      });
+      const Counter = component(() => {
+        effect(() => {
+          const seen = doubled.value;
+          log.push(`effect ${seen}`);
+          return () => log.push(`effect cleanup ${seen}`);
+        });
+        return () => <Text id="doubled">{doubled}</Text>;
+      });
+      function Bomb() {
+        if (broken) throw new Error("boom");
+        return <Text id="armed">armed</Text>;
+      }
+      const rows = Array.from({ length: 10 }, (_, index) => (
+        <Text key={index} id={`row-${index}`} ref={index === 5 ? row : undefined} style={{ height: 20 }}>Row {index}</Text>
+      ));
+      const view = await render(() => (
+        <Column gap={8} padding={16}>
+          <Input id="field" ref={field} />
+          {showPanel ? <Panel name="outer"><Panel name="inner"><Counter /></Panel></Panel> : <Counter />}
+          <ErrorBoundary fallback={(error, retry) => { reset = retry; return <Text id="fallback">Failed: {(error as Error).message}</Text>; }}>
+            <Bomb />
+          </ErrorBoundary>
+          <Text id="after">still here</Text>
+          <Scroll id="list" style={{ height: 60 }}><Column>{rows}</Column></Scroll>
+        </Column>
+      ), { width: 320, height: 400 });
+      equal(log.join(","), "setup outer,setup inner,effect 2,mount inner,mount outer", "setup and mount order");
+      equal(field.current?.id, "field", "object ref");
+      if (!((field.current?.measure()?.width ?? 0) > 0)) throw new Error("a ref's measure() has no laid-out width");
+
+      log.length = 0;
+      count.value = 3;
+      await view.settle();
+      equal(view.getByTestId("doubled").text, "6", "bound computed");
+      equal(log.join(","), "effect cleanup 2,effect 6", "effect rerun");
+
+      const listTop = (await view.box("list"))!.y;
+      const rowTop = (await view.box("row-5"))!.y;
+      row.current!.scrollIntoView();
+      await view.settle();
+      equal((await view.box("list"))?.scroll, rowTop - listTop, "scrollIntoView offset");
+
+      broken = true;
+      await view.rerender();
+      equal(view.getByTestId("fallback").text, "Failed: boom", "boundary fallback");
+      equal(view.queryByText("armed"), null, "the failed subtree");
+      equal(view.getByTestId("after").text, "still here", "the rest of the app");
+      broken = false;
+      reset!();
+      await view.rerender();
+      equal(view.getByTestId("armed").text, "armed", "children after reset");
+      equal(view.queryByText("Failed: boom"), null, "fallback after reset");
+
+      log.length = 0;
+      showPanel = false;
+      await view.rerender();
+      // The new instance sets up while the view renders; the replaced ones clean up, children first, once it is on screen.
+      equal(log.join(","), "effect 6,effect cleanup 6,unmount inner,cleanup inner,unmount outer,cleanup outer", "replace cleans up children first");
+      const handle = field.current;
+      await view.rerender();
+      equal(field.current, handle, "a ref keeps its handle across renders");
+
+      log.length = 0;
+      view.unmount();
+      await view.app.closed;
+      equal(field.current, null, "ref cleared on close");
+      equal(log.join(","), "effect cleanup 6", "cleanups on close");
     },
   },
   {

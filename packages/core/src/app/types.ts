@@ -17,6 +17,7 @@ import { type OpenFilesListener, type OpenUrlListener } from "./open-requests";
 import { type KeepAlive, type KeepAliveOptions, type SecureStore, type AuthenticateOptions, type AuthenticateResult, type PositionOptions, type PositionResult, type ShareOptions, type ShareResult, type SpeechOptions, type SpeechSession } from "./device";
 import type { FileTypeAssociation } from "../associations";
 import type { AppPerformance } from "./performance";
+import type { ScrollIntoViewOptions } from "../refs";
 
 export type AppErrorSource =
   | "render"
@@ -28,6 +29,8 @@ export type AppErrorSource =
   | "request"
   | "file-dialog"
   | "plugin"
+  /** A component's effect, `onMount` or cleanup, or a `ref` callback, that no ErrorBoundary caught. */
+  | "lifecycle"
   /** An error nothing caught: process "uncaughtException" (event) or "unhandledRejection". */
   | "process";
 
@@ -343,6 +346,12 @@ export interface AppHandle {
    * leftwards and `"end"` is the left end (as `onScrollPosition` reports them).
    */
   scrollTo(id: string, position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void;
+  /**
+   * Scrolls each `<Scroll>` around node `id`, innermost first, until it shows (DOM
+   * `scrollIntoView`; a `ref`'s `scrollIntoView`). It reads the layout synchronously: a bridge
+   * that cannot answer scrolls nothing.
+   */
+  scrollIntoView(id: string, options?: ScrollIntoViewOptions): void;
   /**
    * Runs `handler` on `shortcut` while a window of this app has focus (not a system-wide hotkey); returns the unregister.
    * The key then does nothing else (a `Space` hotkey does not scroll or click), as `preventDefault` on a browser's keydown.

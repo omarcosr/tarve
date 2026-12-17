@@ -1,8 +1,13 @@
 // Views exercising what the examples do not: variants, inline runs, HTML elements, glass, audio
 // controls. go/tarve/fixtures_test.go builds the same views in Go.
-import { Accordion, Badge, Button, Card, Checkbox, Code, Column, darkTheme, Diff, Glass, Input, Link, Markdown, Pressable, Progress, RadioGroup, Row, Separator, Svg, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
+import { Accordion, Badge, Button, Card, Checkbox, Code, Column, component, createRef, darkTheme, Diff, ErrorBoundary, Glass, Input, Link, Markdown, Pressable, Progress, RadioGroup, Row, Separator, Svg, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
 
 const dark = Theme.create(darkTheme, { colors: { primary: "#ff0033" } });
+
+const Labeled = component((props: { label: string }) => () => <Text>{props.label}</Text>);
+function Thrower(): never {
+  throw new Error("boom");
+}
 
 export const fixtures: Record<string, () => unknown> = {
   variants: () => (
@@ -166,6 +171,16 @@ export const fixtures: Record<string, () => unknown> = {
         ))}
         <View id="eased" style={{ transition: { width: { duration: 300, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" }, opacity: { duration: 200, easing: "steps(4, jump-end)" }, transform: { easing: { type: "spring", duration: 400, bounce: 0.2 } } } }} />
       </Column>
+    </Window>
+  ),
+  components: () => (
+    <Window title="components" width={800} height={600}>
+      <Labeled label="first" />
+      <ErrorBoundary fallback={error => <Text>failed: {(error as Error).message}</Text>}>
+        <Text>before</Text>
+        <Thrower />
+      </ErrorBoundary>
+      <ErrorBoundary fallback={<Text>unused</Text>}><Text ref={createRef()}>kept</Text></ErrorBoundary>
     </Window>
   ),
 };

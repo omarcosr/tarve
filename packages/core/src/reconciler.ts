@@ -9,7 +9,11 @@ import { serializeImageSource } from "./components/image";
 import { parseTransform } from "./css-shadow";
 import { currentRenderScope, renderingComponent, requestFocus, withRenderScope } from "./render-scope";
 import { comparedImpure, MEMO, noteSharedAt, noteSwapped, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type CompareContext, type MemoInfo } from "./memo";
-import { isSignal, type Signal } from "./signal";
+import { isSignal, untrack, type Signal } from "./signal";
+import {
+  beginOwners, caughtWhileRendering, currentOwnerOf, enterOwner, exitOwner, markOwners, ownersAlive, ownersOf, ownersSince, reuseOwners, rollbackOwners,
+  type ComponentOwner, type ErrorBoundaryProps, type OwnerInfo, type OwnerRegistry,
+} from "./lifecycle";
 import { openExternal } from "./bridge";
 import { compileInline, type InlineContext, type InlineLabel } from "./inline-text";
 import type { MediaRequest } from "./media-element";
@@ -88,6 +92,8 @@ export interface CompiledTree {
   environment?: string;
   /** Ids of controls rendered with `autoFocus`: the app focuses each once, when it first appears. */
   autoFocus?: string[];
+  /** The handlers of each node that has a `ref` (it, and the instance it renders in). */
+  refs?: Map<string, Handlers>;
 }
 const kinds = new Set(["window", "titlebar", "view", "row", "column", "text", "markdown", "code", "diff", "button", "image", "svg", "scroll", "input", "textarea", "pressable", "slider", "splitter", "video", "surface", "canvas"]);
 for (const kind of SCENE_KINDS) kinds.add(kind);
@@ -122,6 +128,12 @@ const HANDLER_FLAGS = [
  * prop few nodes carry would make them all bigger.
  */
 const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS]);
+/** Deletes the entries of `map` past its first `size` (the ones set since it had that many). */
+function trimMap(map: Map<string, unknown>, size: number): void {
+  if (map.size <= size) return;
+  let index = 0;
+  for (const key of map.keys()) if (index++ >= size) map.delete(key);
+}
 /** The memo entry lists of `ids` registered in `map`, or one shared empty list. */
 function claimedEntries<T>(map: Map<string, T>, ids: readonly string[]): [string, T][] {
   if (map.size === 0) return EMPTY_ENTRIES as [string, T][];
@@ -156,7 +168,7 @@ export function compileTree(
   const ids = new Set<string>();
   /** Every id in the order it was claimed: memo entries slice their own span. */
   const idLog: string[] = [];
-  /** Memo entries compiling around the current node: the ones that read idLog. */
+  /** Memo entries and error boundaries compiling around the current node: the ones that read idLog. */
   let compiling = 0;
   const nodes = new Map<string, NativeNode>();
   /** Input and text area ids (nativeShadow carries their typed values) and how many title bars. */
@@ -176,6 +188,10 @@ export function compileTree(
   let inScene = false;
   const media = new Map<string, MediaRequest>();
   const autoFocus: string[] = [];
+  /** The component instances of the scope (lifecycle.ts), once one renders. */
+  let owners: OwnerRegistry | undefined;
+  /** A node of this compile has a `ref` (in its handlers): the tree lists them. */
+  let anyRefs = false;
   let memoStore: Map<string, MemoEntry> | undefined;
   if (renderScope) {
     memoStore = memoStores.get(renderScope);
@@ -261,6 +277,10 @@ export function compileTree(
     entry.bindings = claimedEntries(bindings, own);
     entry.controls = claimedEntries(labelControls, own);
     if (ownTitleBars) entry.titleBars = ownTitleBars;
+    if (anyRefs) {
+      const claimed = entry.handlers;
+      for (let index = 0; index < claimed.length; index++) if (claimed[index]![1].ref !== undefined) { entry.refs = true; break; }
+    }
   }
 
   /**
@@ -382,7 +402,7 @@ export function compileTree(
     // An automatic memo whose item changed only some texts: the same nodes, those texts patched.
     const autoProps = info === (AUTO_MEMO as MemoInfo<object>) ? props as { vnode: VNode; owners?: (VNode | undefined)[]; patch?: TextPatch; handlers?: [string, Handlers][] } : undefined;
     const patched = sameContext && autoProps?.patch && previous!.texts ? patchTexts(previous!, autoProps.patch) : undefined;
-    if (previous && (patched || (sameContext && info.equal(previous.props, props)))) {
+    if (previous && (patched || (sameContext && info.equal(previous.props, props))) && (previous.owners === undefined || ownersAlive(previous.owners))) {
       if (patched) previous.result = patched;
       else if (autoProps?.owners && previous.texts) previous.texts.owners = autoProps.owners as VNode[];
       // It still depends on the width: the root must keep reporting resizes.
@@ -416,6 +436,9 @@ export function compileTree(
       restore(media, previous.media);
       restore(bindings, previous.bindings);
       restore(labelControls, previous.controls);
+      const reusedOwners = previous.owners;
+      if (reusedOwners !== undefined) previous.ownerParent = reuseOwners(owners ??= ownersOf(currentRenderScope()), reusedOwners, previous.ownerParent!);
+      if (previous.refs) anyRefs = true;
       // Memoized components nested in a reused subtree stay cached too.
       keepEntry(previous);
       const nested = previous.nested;
@@ -434,6 +457,7 @@ export function compileTree(
       return previous.result;
     }
     const seenBefore = memoOrder.length;
+    const ownersBefore = owners !== undefined ? owners.log.length : 0;
     const logBefore = idLog.length, labelsBefore = labelAssociations.size, labelableBefore = labelableTargets.size;
     const windowBefore = windowOptions, focusBefore = autoFocus.length;
     const font = inheritedFont;
@@ -503,6 +527,11 @@ export function compileTree(
       if (readPosition && position) entry.position = position.index + "/" + position.count;
       if (autoFocus.length > focusBefore) entry.autoFocus = autoFocus.slice(focusBefore);
       if (autoProps && slotOwners.length > slotStart) entry.texts = { owners: slotOwners.slice(slotStart), nodes: slotNodes.slice(slotStart) };
+      const made = ownersSince(owners, ownersBefore);
+      if (made !== undefined) {
+        entry.owners = made;
+        entry.ownerParent = currentOwnerOf(owners!);
+      }
       store.set(path, entry);
       keepEntry(entry);
     } else {
@@ -663,10 +692,85 @@ export function compileTree(
     }
     return initialFontValues;
   };
+  /** What an ErrorBoundary's children may register before they throw: `rollback` returns the compile to it. */
+  function compileMark() {
+    return {
+      log: idLog.length, fields: fields.length, autoFocus: autoFocus.length, titleBars, window: windowOptions, theme: selectedTheme,
+      memos: memoOrder.length, slots: slotOwners.length, labelables: labelableTargets.size, activations: labelActivations.size, labels: labelAssociations.size,
+      labelLengths: labelAssociations.size > 0 ? Array.from(labelAssociations.values(), list => list.length) : undefined,
+    };
+  }
+  /** Forgets what compiling the children since `mark` registered: their ids, nodes, handlers, bindings and media. */
+  function rollback(mark: ReturnType<typeof compileMark>): void {
+    for (let index = mark.log; index < idLog.length; index++) {
+      const id = idLog[index]!;
+      ids.delete(id);
+      nodes.delete(id);
+      handlers.delete(id);
+      bindings.delete(id);
+      media.delete(id);
+      labelControls.delete(id);
+    }
+    idLog.length = mark.log;
+    fields.length = mark.fields;
+    autoFocus.length = mark.autoFocus;
+    titleBars = mark.titleBars;
+    windowOptions = mark.window;
+    selectedTheme = mark.theme;
+    memoOrder.length = mark.memos;
+    slotOwners.length = mark.slots;
+    slotNodes.length = mark.slots;
+    trimMap(labelableTargets, mark.labelables);
+    trimMap(labelActivations, mark.activations);
+    trimMap(labelAssociations, mark.labels);
+    if (mark.labelLengths) {
+      let index = 0;
+      for (const list of labelAssociations.values()) list.length = mark.labelLengths[index++]!;
+    }
+  }
+  /** A component with an instance (lifecycle.ts): its subtree compiles with the instance current. */
+  function visitOwned(child: VNode, info: OwnerInfo, path: string, group: string | undefined): NativeNode[] {
+    const registry = owners ??= ownersOf(currentRenderScope());
+    const instance = enterOwner(registry, child.type as Function, info, path, child.props);
+    try {
+      if (info.boundary) return visitBoundary(registry, instance, path, group);
+      renderingComponent.path = path;
+      return visit(instance.render!(child.props), path, group);
+    } finally {
+      exitOwner(registry, instance);
+    }
+  }
+  /**
+   * An ErrorBoundary: its children, or its fallback once they threw (what they registered undone).
+   * The fallback has a place of its own: its instances and nodes are never the children's.
+   */
+  function visitBoundary(registry: OwnerRegistry, instance: ComponentOwner, path: string, group: string | undefined): NativeNode[] {
+    const props = instance.props as ErrorBoundaryProps;
+    if (instance.failure === undefined) {
+      const mark = compileMark(), ownersMark = markOwners(registry);
+      // The id log is read by boundaries too: it lists what the children registered.
+      compiling++;
+      try {
+        return visit(props.children, path, group);
+      } catch (error) {
+        rollback(mark);
+        rollbackOwners(registry, ownersMark);
+        caughtWhileRendering(registry, instance, error);
+      } finally {
+        compiling--;
+      }
+    }
+    const fallback = props.fallback;
+    instance.fallbackOf = instance.failure;
+    return visit(typeof fallback === "function" ? fallback(instance.failure!.error, instance.reset) : fallback, path + "/fallback", group);
+  }
   function visitComponent(child: VNode, path: string, group: string | undefined, position: Position | undefined): NativeNode[] {
     const type = child.type as Component;
     const info = (type as unknown as Record<symbol, MemoInfo<object> | undefined>)[MEMO];
-    if (info && memoStore) return visitMemo(memoStore, info, child.props as object, path, group, position);
+    if (info !== undefined) {
+      if (info.owner !== undefined) return visitOwned(child, info.owner, path, group);
+      if (memoStore) return visitMemo(memoStore, info, child.props as object, path, group, position);
+    }
     renderingComponent.path = path;
     renderingComponent.direction = inheritedFont.textDirection;
     if (collecting === 0 || (type as unknown as Record<symbol, unknown>)[TEXT_SLOT] !== true) {
@@ -882,7 +986,14 @@ export function compileTree(
         }
       : p.onHover;
     const nodeHandlers = handlersOf(p, hoverHandler);
-    if (nodeHandlers) handlers.set(id, nodeHandlers);
+    if (nodeHandlers) {
+      handlers.set(id, nodeHandlers);
+      if (nodeHandlers.ref !== undefined) {
+        anyRefs = true;
+        // What its callback throws goes to the boundary around the instance it renders in.
+        if (owners?.current !== undefined) nodeHandlers.refOwner = owners.current;
+      }
+    }
     const control = p.control ? { ...p.control } : undefined;
     const childGroup = control?.role === "radiogroup" || control?.role === "tablist" || control?.role === "navigation" || control?.role === "togglegroup"
       || control?.role === "tree" || control?.role === "grid" ? id : group;
@@ -1132,7 +1243,12 @@ export function compileTree(
     }
     return out;
   }
-  const roots = withRenderScope(renderScope, () => { noteCompiledNodes(nodes); return visit(element, "root"); });
+  // A render (`app.flush()` inside an effect) never makes what it reads a dependency of an effect.
+  const roots = untrack(() => withRenderScope(renderScope, () => {
+    noteCompiledNodes(nodes);
+    owners = beginOwners(currentRenderScope());
+    return visit(element, "root");
+  }));
   if (memoStore) retireMemos(renderScope!, memoStore, epoch, memoOrder.length);
   if (unstored && renderScope) {
     // Kept only while their items are rendered.
@@ -1179,5 +1295,7 @@ export function compileTree(
   // The root reports its size so the app can re-render when the window crosses a breakpoint.
   if (usesViewport) roots[0].reportSize = true;
   setViewportHook(outerViewportHook);
-  return { document: { version: PROTOCOL_VERSION, renderer, window: windowOptions, root: roots[0] }, handlers, nodes, fields, media, usesViewport, ...bindings.size ? { bindings } : {}, ...autoFocus.length ? { autoFocus } : {} };
+  let refs: Map<string, Handlers> | undefined;
+  if (anyRefs) for (const [id, nodeHandlers] of handlers) if (nodeHandlers.ref !== undefined) (refs ??= new Map()).set(id, nodeHandlers);
+  return { document: { version: PROTOCOL_VERSION, renderer, window: windowOptions, root: roots[0] }, handlers, nodes, fields, media, usesViewport, ...bindings.size ? { bindings } : {}, ...autoFocus.length ? { autoFocus } : {}, ...refs ? { refs } : {} };
 }

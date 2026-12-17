@@ -25,10 +25,14 @@ func NewTestRenderer(view func() Child) *TestRenderer {
 	return &TestRenderer{view: view, scope: newRenderScope()}
 }
 
-// Render compiles the view and returns the document JSON.
+// Render compiles the view and returns the document JSON. Its component instances mount and clean
+// up as an app's do (with no app, an error no ErrorBoundary catches panics here; refs are not set).
 func (r *TestRenderer) Render() []byte {
 	r.tree = compileTree(r.view, false, "auto", r.scope, true, r.Viewport, r.tree)
 	r.tree.base, r.tree.fresh = nil, nil
+	if owners := r.scope.owners; owners != nil {
+		owners.commit(nil, nil)
+	}
 	a := &App{}
 	return append([]byte(nil), a.encodeDocument(r.tree)...)
 }

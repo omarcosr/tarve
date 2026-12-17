@@ -64,7 +64,7 @@ export class ComponentTracer {
     for (let n = 2; this.current.has(key); n++) key = `${path}|${name}#${n}`;
     const info = (type as unknown as Record<symbol, MemoInfo<object> | undefined>)[MEMO];
     const frame: Traced = {
-      key, name, path, props, memo: info !== undefined,
+      key, name, path, props, memo: info !== undefined && info.owner === undefined,
       rendered: true, roots: [], children: [],
       ...info?.template ? { template: true } : {},
     };

@@ -8,6 +8,8 @@ export interface MemoInfo<P> {
   equal: (previous: P, next: P) => boolean;
   /** A compiled JSX template (jsx-compile.ts): it renders one element, which keeps its list position. */
   template?: boolean;
+  /** Not a memo: a component with an instance (lifecycle.ts), which the reconciler compiles around its subtree. */
+  owner?: import("./lifecycle").OwnerInfo;
 }
 
 /**

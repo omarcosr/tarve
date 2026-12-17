@@ -7,6 +7,8 @@ import type { MediaRequest } from "../media-element";
 import type { FormContext, LabelActivation } from "../html-elements";
 import type { Handlers } from "./handlers";
 import type { NodeBinding } from "./bindings";
+import type { ComponentOwner } from "../lifecycle";
+import type { Owner } from "../signal";
 
 /** One memoized subtree: what produced it and everything compiling it registered. */
 export interface MemoEntry {
@@ -44,6 +46,12 @@ export interface MemoEntry {
   position?: string;
   /** Plain texts in the subtree (automatic memos only): what an item whose texts alone changed patches. */
   texts?: TextSlots;
+  /** The component instances in the subtree, in tree order, when any: a reuse renders them again. */
+  owners?: ComponentOwner[];
+  /** The instance its top instances hang from (`reuseOwners`). */
+  ownerParent?: Owner;
+  /** A node in it has a `ref` (in its handlers). */
+  refs?: true;
 }
 
 /** The plain text nodes of a compiled item and the VNodes whose children they show. */
@@ -123,7 +131,8 @@ const memoPeaks = new WeakMap<object, number>();
  * store, retired, so a subtree that comes back (a cleared search, a filter or page switched back)
  * is compared against it instead of compiled again; the least recently kept go first once more
  * are retired than the scope ever kept at once. An entry with signal bindings or media is dropped:
- * native and signal flushes update only the mounted nodes, so its nodes may be stale.
+ * native and signal flushes update only the mounted nodes, so its nodes may be stale. So is one
+ * with component instances: they are removed with the subtree, and come back new.
  */
 export function retireMemos(scope: object, store: Map<string, MemoEntry>, epoch: number, kept: number): void {
   const peak = Math.max(memoPeaks.get(scope) ?? 0, kept);
@@ -131,7 +140,7 @@ export function retireMemos(scope: object, store: Map<string, MemoEntry>, epoch:
   let retired = 0;
   store.forEach((entry, path) => {
     if (entry.seen === epoch) return;
-    if (entry.bindings.length > 0 || entry.media.length > 0) store.delete(path);
+    if (entry.bindings.length > 0 || entry.media.length > 0 || entry.owners !== undefined) store.delete(path);
     else retired++;
   });
   if (retired <= peak) return;
@@ -190,6 +199,15 @@ export function setComponentTrace(trace: ComponentTrace | undefined): ComponentT
   const previous = componentTrace;
   componentTrace = trace;
   return previous;
+}
+
+/** Forgets every memoized subtree holding component instance `owner`: an ErrorBoundary that caught or was reset renders again. */
+export function invalidateOwnerMemos(renderScope: object, owner: ComponentOwner): void {
+  const store = memoStores.get(renderScope);
+  if (!store) return;
+  store.forEach((entry, path) => {
+    if (entry.owners?.includes(owner)) store.delete(path);
+  });
 }
 
 /**

@@ -116,7 +116,7 @@ func ShallowEqual(a, b Props) bool {
 }
 
 // same is Object.is for Go values: primitives by value, references (slices, maps,
-// pointers, funcs) by identity.
+// pointers, funcs) by identity, structs and arrays part by part.
 func same(a, b any) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -128,16 +128,75 @@ func same(a, b any) bool {
 	switch ra.Kind() {
 	case reflect.Slice:
 		return ra.Len() == rb.Len() && (ra.Len() == 0 || ra.Pointer() == rb.Pointer())
-	case reflect.Map, reflect.Pointer, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+	case reflect.Func:
+		return funcValue(a) == funcValue(b)
+	case reflect.Map, reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
 		return ra.Pointer() == rb.Pointer()
 	case reflect.Float32, reflect.Float64:
 		x, y := ra.Float(), rb.Float()
 		return x == y || (math.IsNaN(x) && math.IsNaN(y))
 	}
-	if ra.Type().Comparable() {
-		return a == b
+	if k := ra.Kind(); (k == reflect.Struct || k == reflect.Array) && (!ra.Comparable() || !rb.Comparable()) {
+		if equal, ok := sameParts(ra, rb); ok {
+			return equal
+		}
+		equal, _ := sameParts(addressable(ra), addressable(rb))
+		return equal
 	}
-	return false
+	return a == b
+}
+
+// addressable is a copy of v whose parts have addresses.
+func addressable(v reflect.Value) reflect.Value {
+	c := reflect.New(v.Type()).Elem()
+	c.Set(v)
+	return c
+}
+
+// sameParts compares a struct's fields or an array's elements, where == panics on a part of an
+// uncomparable type (a slice or func), held directly or in an interface: such a part as same
+// compares it, the others as == does. ok is false when a func or interface part is in an
+// unexported field without an address to read it at: compare addressable copies then.
+func sameParts(ra, rb reflect.Value) (equal, ok bool) {
+	count := ra.Len
+	part := ra.Index
+	other := rb.Index
+	if ra.Kind() == reflect.Struct {
+		count, part, other = ra.NumField, ra.Field, rb.Field
+	}
+	for i := range count() {
+		x, y := part(i), other(i)
+		switch {
+		case x.Kind() == reflect.Interface || x.Kind() == reflect.Func:
+			if !x.CanInterface() {
+				if !x.CanAddr() {
+					return false, false
+				}
+				x, y = exported(x), exported(y)
+			}
+			equal = same(x.Interface(), y.Interface())
+		case x.Kind() == reflect.Slice:
+			equal = x.Len() == y.Len() && (x.Len() == 0 || x.Pointer() == y.Pointer())
+		case x.Kind() == reflect.Map:
+			equal = x.Pointer() == y.Pointer()
+		case x.Comparable() && y.Comparable():
+			equal = x.Equal(y)
+		default:
+			if equal, ok = sameParts(x, y); !ok {
+				return false, false
+			}
+		}
+		if !equal {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+// exported is addressable v read through its address: usable as an interface even in an unexported
+// field.
+func exported(v reflect.Value) reflect.Value {
+	return reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
 }
 
 // num reads a JS number from any Go numeric value.
