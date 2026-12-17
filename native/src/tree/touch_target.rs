@@ -31,6 +31,10 @@ impl Tree {
         allow(dead_code)
     )]
     pub(crate) fn touch_target(&mut self, x: f64, y: f64, reach: f64) -> (f64, f64) {
+        // A touch selection handle or its toolbar is pressed where the finger is.
+        if self.touch_select.is_some() && self.touch_ui_at((x, y)) {
+            return (x, y);
+        }
         let saved = self.mouse;
         self.mouse = (x, y);
         let mut target = (x, y);

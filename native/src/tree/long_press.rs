@@ -85,6 +85,8 @@ impl Tree {
         if self.static_selected_text().is_none() {
             self.static_selection = None;
         }
+        self.cancel_touch_press();
+        self.press.long_touch = false;
         self.pressed_link = None;
         self.pressed_diff_row = None;
         self.pointer_capture = None;

@@ -91,14 +91,20 @@ impl App {
         self.emit(events);
     }
     /// The next input deadline: the click/key hold (while ahead), the long-press clock, the
-    /// end of a tap's pressed look or a wheel turn's wait for the app.
+    /// end of a tap's pressed look, a wheel turn's wait for the app or a still finger's long
+    /// press.
     pub(super) fn input_deadline(&self, now: Instant) -> Option<Instant> {
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        let finger = crate::touch::long_press_at();
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
+        let finger = None;
         self.input_hold
             .filter(|deadline| *deadline > now)
             .into_iter()
             .chain(self.long_press_at)
             .chain(self.active_linger_at)
             .chain(self.tree.wheel_deadline())
+            .chain(finger)
             .min()
     }
     /// Expired input deadlines: an elapsed hold redraws; a press held long enough long-presses;

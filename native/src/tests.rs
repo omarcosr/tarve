@@ -51,6 +51,7 @@ mod text_editing_api;
 mod text_geometry;
 mod text_style;
 mod titlebar_index;
+mod touch_select;
 mod window_options;
 
 #[test]

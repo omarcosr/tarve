@@ -242,6 +242,11 @@ let tab = "general", dark = false, size = "m", open = false;
   keyboard on any focused element, at a field's caret or the element's centre, or with nothing focused on the
   selected text, under the selection's end): `preventDefault()` keeps the
   built-in menu shut, to show your own (`ContextMenu` does) or none.
+- Touch selection (built in, nothing to wire): a finger's long press on a word of an `Input`, `TextArea` or
+  selectable text selects it (Android haptic), a tap places the caret; draggable start/end (or caret) handles and
+  a floating toolbar with the edit menu's Cut, Copy, Paste and Select All follow the selection. They hide while
+  dragging or scrolling and go on blur, typing or a mouse. Test with `fireEvent.tap/longPress/touchDrag` and
+  `view.touchSelection()`.
 - Pointer: `onClick(event)` (Button, Pressable, intrinsics), `onHover`, `onContextMenu(event)`, `onLongPress`,
   `onPointerMove({ x, y })`, `onPointerLeave`; drag and drop with `draggable onDragStart onDragMove onDragEnd`
   and `onDrop`; files from the OS with `onFileDrop({ paths })`; text, URLs, files and images from other apps with

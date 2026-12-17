@@ -786,8 +786,9 @@ export type NativeCommand =
    * `button`: the button `down`/`up` press (DOM `button`, 0 by default); a secondary `down` asks for a context menu, as a real one does. `clickCount`: a `down`'s place in its run of clicks as the script means it (1 starts a run); without it the press counts by time and place like a real one.
    * `key` `ContextMenu` is the Menu key (Shift+F10). `menu` chooses the item `text` (an `EditMenuAction`) of the open edit menu, as a click on it would.
    * `dragOver`/`drop`/`dragLeave`: a drag from another app carrying `data` at `x`, `y`, whose source allows `effects` (all when absent).
+   * `pointerType` (`mouse` by default, `touch`, `pen`): what moves and presses, as a finger's or a pen's input reaches the tree after the touch gestures (a tap is a move, a `down` and an `up`); `longPress` on a touch `down`: the finger was held still first (on text it selects the word).
    */
-  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key" | "menu" | "dragOver" | "drop" | "dragLeave"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number; data?: NativeDragData; effects?: Exclude<DropEffect, "none">[] }
+  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "text" | "key" | "menu" | "dragOver" | "drop" | "dragLeave"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number; data?: NativeDragData; effects?: Exclude<DropEffect, "none">[]; pointerType?: "mouse" | "touch" | "pen"; longPress?: boolean }
   /** Drags `id`'s data out to other apps while the press that started it is held; the picture under the pointer is `dragImage`, else `id` as it shows. Answered by `dragOut`. */
   | { type: "startDrag"; requestId: string; id: string; data: NativeDragData; dragImage?: NativeImageSource; effects?: Exclude<DropEffect, "none">[] };
 /** An item of the built-in edit menu of text fields and selectable text. */
@@ -798,6 +799,17 @@ export interface EditMenuSnapshot {
   target: string;
   x: number; y: number; width: number; height: number;
   items: { action: EditMenuAction; label: string; enabled: boolean; highlighted: boolean; x: number; y: number; width: number; height: number }[];
+}
+/**
+ * The handles and floating toolbar of text a finger pressed (a field or selectable text), in window coordinates: a handle
+ * at each end of a selection (`start`, `end`) or one under a lone caret (`caret`), as far as they show, and the toolbar
+ * with the edit menu's items that can run (null while hidden: a finger drags or scrolls, or it was not asked for).
+ */
+export interface TouchSelectionSnapshot {
+  /** The text field, or the selectable text the selection ends in. */
+  target: string;
+  handles: { handle: "start" | "end" | "caret"; x: number; y: number; width: number; height: number }[];
+  toolbar: { x: number; y: number; width: number; height: number; items: { action: EditMenuAction; label: string; x: number; y: number; width: number; height: number }[] } | null;
 }
 /** A node's laid-out box, like its `size` event: the content size, and the border box in the window. */
 export interface LayoutBox {
@@ -828,6 +840,8 @@ export interface Snapshot {
   width: number; height: number; scale: number;
   /** The open built-in edit menu, or null. */
   editMenu?: EditMenuSnapshot | null;
+  /** The selection handles and toolbar of text a finger pressed, or null. */
+  touchSelection?: TouchSelectionSnapshot | null;
 }
 /** Milliseconds of one phase over its recent samples (the last 600 frames or updates). */
 export interface PhaseSummary { count: number; p50: number; p95: number; p99: number; max: number }

@@ -35,6 +35,7 @@ Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to 
 | OTP slots | `select_otp_slot_from_pointer` | 4 OTP tests | no |
 | Accessibility text selection | `accessibility_*` | a11y smoke (Windows) | yes (`select_from_accesskit`, `accessibility`) |
 | Edit menu (secondary click, Menu key, Shift+F10): Undo, Redo, Cut, Copy, Paste, Delete, Select All enabled by state, each running its shortcut's code; `onContextMenu` `preventDefault()` keeps it shut | `tree/edit_menu.rs` (`edit_action`, `clipboard_edit`, drawn menu), `runtime/edit_menu.rs` (Windows popup menu) | `tests/edit_menu.rs`, `packages/test` render test, Go `TestContextMenuEvents…` | no |
+| Touch selection: a long press selects a word (haptic on Android), a tap places the caret; start/end or caret handles drag the selection (auto-scrolling the field past its edge); a floating toolbar runs the edit menu's Cut, Copy, Paste, Select All; hidden while dragging or scrolling, gone on blur, typing or a mouse | `tree/touch_select.rs`, `touch.rs` (`long_press_due`), `runtime/touch_input.rs` | `tests/touch_select.rs`, `packages/test` render test, `scripts/renderer-parity.tsx` | no |
 | Parked editors in virtual lists keep value/caret | virtual list | `…parked_editor_retains_…` | no |
 
 ## What this means for the migration

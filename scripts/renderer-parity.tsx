@@ -1,7 +1,7 @@
 // The CPU renderer and the GPU ones (D3D11 and Vello on Windows, Vello elsewhere) must draw the
 // same scene alike: one window per renderer captures it and the frames are compared pixel by
 // pixel. Edges and glyph anti-aliasing may differ a little; shapes, colors, shadows, backdrop
-// blur and text placement may not.
+// blur, text placement and the touch selection's handles and toolbar may not.
 //   bun run test:renderer-parity          # KEEP=1 keeps work/renderer-parity-*.png
 //   PARITY_WGPU_BACKEND=vulkan            # Vello's backend on Windows (default dx12)
 //   TARVE_SMOKE_FORCED_WGPU=0             # leaves Vello out on Windows (it needs a real GPU adapter)
@@ -107,6 +107,7 @@ function Scene() {
     <Window title="Renderer parity" width={WIDTH} height={780} resizable={false} style={{ background: "#f4f4f5" }}>
       <Row padding={16} gap={16} align="start">
       <Column gap={12}>
+        <Text id="touch-words" style={{ fontSize: 14, foreground: "#111827", userSelect: "text" }}>Touch selection handles and toolbar</Text>
         <Row gap={12}>
           <View style={{ width: 80, height: 56, background: "#2563eb" }} />
           <View style={{ width: 80, height: 56, radius: 14, background: "#16a34a" }} />
@@ -163,6 +164,14 @@ async function capture(renderer: Renderer, path: string): Promise<void> {
   try {
     await app.ready;
     let previous = await app.inspect();
+    // A finger's long press on a word: the touch selection's handles and floating toolbar.
+    const words = previous.nodes.find(node => node.id === "touch-words");
+    if (!words) throw new Error("no node touch-words");
+    app.debug({ type: "input", action: "move", pointerType: "touch", x: words.x + 4, y: words.y + words.height / 2 });
+    app.debug({ type: "input", action: "down", pointerType: "touch", clickCount: 1, longPress: true });
+    app.debug({ type: "input", action: "up", pointerType: "touch" });
+    const touch = (await app.inspect()).touchSelection;
+    if (!touch?.toolbar || touch.handles.length !== 2) throw new Error(`the long press shows no handles and toolbar: ${JSON.stringify(touch)}`);
     for (let stable = 0; stable < 3;) {
       await sleep(50);
       const current = await app.inspect();

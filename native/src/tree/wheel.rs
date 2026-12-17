@@ -37,7 +37,11 @@ impl Tree {
         not(any(target_os = "android", target_os = "windows")),
         allow(dead_code)
     )]
-    pub(crate) fn drag_axes_at_pointer(&self) -> (bool, bool) {
+    pub(crate) fn drag_axes_at_pointer(&mut self) -> (bool, bool) {
+        // A touch selection handle drags every way.
+        if self.touch_select.is_some() && self.touch_handle_at_pointer() {
+            return (true, true);
+        }
         let mut id = self.hit_root(false);
         // The TitleBar itself, as the press that moves the window (`App::titlebar_pressed`): a
         // control inside it (a strip of tabs) still scrolls, and so does a list in its open
@@ -250,6 +254,7 @@ impl Tree {
         if ended {
             self.end_wheel_gesture();
         }
+        self.touch_scrolled(ended);
         events
     }
 

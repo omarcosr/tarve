@@ -2261,6 +2261,14 @@ pub enum Command {
         /// `dragOver`/`drop`: the effects its source allows; all when absent.
         #[serde(default)]
         effects: Vec<String>,
+        /// `move`/`down`/`up`: what the pointer is (DOM `pointerType`: `mouse` when absent,
+        /// `touch` or `pen`).
+        #[serde(rename = "pointerType")]
+        pointer_type: Option<String>,
+        /// `down` of a `touch`: the finger was held still for a long press first (on text it
+        /// selects the word under it).
+        #[serde(rename = "longPress", default)]
+        long_press: bool,
     },
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
     #[serde(skip)]

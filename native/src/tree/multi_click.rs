@@ -1,6 +1,7 @@
 //! Multi-click text selection: in an Input, a TextArea and selectable static text, a double
 //! click selects the word under the pointer and a triple click its paragraph; a drag after
-//! either extends the selection by whole words or paragraphs, as browsers do.
+//! either extends the selection by whole words or paragraphs, as browsers do. A finger's long
+//! press selects as a double click.
 use super::press::SelectUnit;
 use super::*;
 use crate::protocol::InputType;
@@ -67,11 +68,21 @@ fn extended(
 }
 
 impl Tree {
+    /// The presses a unit selection counts: a finger's long press selects a word, as a
+    /// double click does.
+    fn unit_clicks(&self) -> u32 {
+        if self.press.long_touch {
+            2
+        } else {
+            self.click_count()
+        }
+    }
+
     /// The second press in a row in text field `id` selects the word with the character
     /// under the pointer in it (`under`), a third or later its paragraph; in a password field
     /// the whole value, whose words do not show.
     pub(super) fn select_field_unit(&mut self, id: &str, under: Option<usize>) {
-        let clicks = self.click_count();
+        let clicks = self.unit_clicks();
         if clicks < 2 {
             return;
         }
@@ -112,7 +123,7 @@ impl Tree {
     /// The second press in a row on selectable static text `id` (`userSelect: text`) selects
     /// the word with the character under the pointer in it, a third or later its paragraph.
     pub(super) fn select_static_unit(&mut self, id: &str) {
-        let clicks = self.click_count();
+        let clicks = self.unit_clicks();
         if clicks < 2 || self.user_select_mode(id) != UserSelectMode::Text {
             return;
         }

@@ -14,8 +14,6 @@ pub enum PointerKind {
     #[default]
     Mouse,
     Touch,
-    // Only Windows reports a pen yet (runtime/touch_input.rs).
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     Pen,
 }
 
@@ -49,6 +47,19 @@ impl PointerDevice {
         tilt_y: 0.0,
         twist: 0.0,
     };
+
+    /// A pointer of DOM `pointerType` `name` (a script's input): a mouse unless `touch` or `pen`.
+    pub fn of_type(name: Option<&str>) -> Self {
+        let kind = match name {
+            Some("touch") => PointerKind::Touch,
+            Some("pen") => PointerKind::Pen,
+            _ => PointerKind::Mouse,
+        };
+        Self {
+            kind,
+            ..Self::MOUSE
+        }
+    }
 }
 
 impl Default for PointerDevice {
@@ -173,13 +184,19 @@ pub(crate) struct PressState {
     wheels: VecDeque<HeldWheel>,
     wheel_seq: u64,
     pub(super) unit: Option<SelectUnit>,
+    /// The press in progress is a finger's long press (`touch_long_press`).
+    pub(super) long_touch: bool,
 }
 
 impl Tree {
     /// The pointer's kind, pressure and tilt for the presses that follow.
-    #[cfg(any(target_os = "android", target_os = "windows", test))]
     pub fn set_pointer_device(&mut self, device: PointerDevice) {
         self.press.device = device;
+    }
+
+    /// The pointer pressing and moving now is a finger.
+    pub(super) fn pointer_is_touch(&self) -> bool {
+        self.press.device.kind == PointerKind::Touch
     }
 
     /// The modifier keys held, which the element pointer events carry.
@@ -408,6 +425,7 @@ impl Tree {
         {
             return vec![];
         }
+        self.pointer_dismisses_touch_select();
         if pressed {
             let target = self.hit_root(false);
             self.report_press_down(button, target)

@@ -1,4 +1,4 @@
-import { Window, systemDragInput, type AppOptions, type DragDataInput, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type SystemDragOptions, type ThemeDefinition, type VNode } from "@tarve/core";
+import { Window, systemDragInput, type AppOptions, type DragDataInput, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type SystemDragOptions, type ThemeDefinition, type TouchSelectionSnapshot, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
 import {
   createHeadlessApp,
@@ -27,6 +27,14 @@ export interface RenderOptions extends Omit<AppOptions, "bridge" | "debug" | "he
 
 /** Where an event goes: an element, or a node id in the render. */
 export type Target = TestElement | string;
+
+/** A point in window coordinates (a touch selection handle's or toolbar item's, from `touchSelection()`). */
+export interface Point { x: number; y: number }
+
+export interface TouchDragOptions {
+  /** The finger is held still for a long press before it moves (on text: selects the word, then extends by words). */
+  longPress?: boolean;
+}
 
 export interface ClickOptions {
   /**
@@ -89,6 +97,15 @@ export interface FireEvent {
   drop(target: Target, data: DragDataInput, options?: SystemDragOptions): Promise<void>;
   /** The drag from another app leaves the window (`target` names the render). */
   dragLeave(target: Target): Promise<void>;
+  /**
+   * A finger's tap at the element's centre or at a point: a click, and on a text field the caret with its touch
+   * handle (`touchSelection()`). A tap on a handle shows or hides the toolbar; on a toolbar item, runs it.
+   */
+  tap(target: Target | Point): Promise<void>;
+  /** A finger held still on the element's centre or a point, then lifted: on text it selects the word, with handles and the toolbar. */
+  longPress(target: Target | Point): Promise<void>;
+  /** A finger pressed at `from` and moved to `to` before it lifts: a touch selection handle drags its end of the selection. */
+  touchDrag(from: Target | Point, to: Point, options?: TouchDragOptions): Promise<void>;
   /** Delivers a native event to the app as the native tree would (`{ type: "change", id, value }`…). */
   native(event: NativeEvent): Promise<void>;
 }
@@ -116,6 +133,8 @@ export interface RenderResult extends Queries {
   box(target: Target): Promise<NodeBox | undefined>;
   /** The open built-in edit menu (its items, whether each is enabled, where it is), or null. */
   editMenu(): Promise<EditMenuSnapshot | null>;
+  /** The selection handles and floating toolbar of text a finger pressed, or null. */
+  touchSelection(): Promise<TouchSelectionSnapshot | null>;
   /** The current frame as PNG bytes. */
   snapshot(): Uint8Array;
   /** The current frame as RGBA pixels. */
@@ -244,10 +263,17 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
     return (await app.inspect()).nodes.find((node) => node.id === id);
   };
   const editMenu = async () => (await app.inspect()).editMenu ?? null;
+  const touchSelection = async () => (await app.inspect()).touchSelection ?? null;
   const centre = async (target: Target) => {
     const found = await box(target);
     if (!found || found.width <= 0 || found.height <= 0) return undefined;
     return { x: found.x + found.width / 2, y: found.y + found.height / 2 };
+  };
+  const touchPoint = async (target: Target | Point, what: string): Promise<Point> => {
+    if (typeof target === "object" && !(target instanceof TestElement)) return target;
+    const point = await centre(target);
+    if (!point) throw new Error(`${resolve(target)} is not laid out: nothing to ${what}`);
+    return point;
   };
   const input = (command: Parameters<HeadlessApp["debug"]>[0]) => app.debug(command);
   const dragPoint = async (target: Target, dragOptions: SystemDragOptions) => {
@@ -364,6 +390,29 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
       input(systemDragInput("dragLeave", { x: 0, y: 0 }));
       await settle();
     },
+    async tap(target) {
+      const point = await touchPoint(target, "tap");
+      input({ type: "input", action: "move", pointerType: "touch", ...point });
+      // A tap of its own: one right after another is no double tap.
+      input({ type: "input", action: "down", pointerType: "touch", clickCount: 1 });
+      input({ type: "input", action: "up", pointerType: "touch" });
+      await settle();
+    },
+    async longPress(target) {
+      const point = await touchPoint(target, "long-press");
+      input({ type: "input", action: "move", pointerType: "touch", ...point });
+      input({ type: "input", action: "down", pointerType: "touch", clickCount: 1, longPress: true });
+      input({ type: "input", action: "up", pointerType: "touch" });
+      await settle();
+    },
+    async touchDrag(from, to, dragOptions = {}) {
+      const start = await touchPoint(from, "drag");
+      input({ type: "input", action: "move", pointerType: "touch", ...start });
+      input({ type: "input", action: "down", pointerType: "touch", clickCount: 1, ...(dragOptions.longPress ? { longPress: true } : {}) });
+      input({ type: "input", action: "move", pointerType: "touch", x: to.x, y: to.y });
+      input({ type: "input", action: "up", pointerType: "touch" });
+      await settle();
+    },
     async native(event) {
       bridge.emit(event);
       await settle();
@@ -401,6 +450,7 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
     settle,
     box,
     editMenu,
+    touchSelection,
     snapshot: () => app.png(),
     pixels: () => app.pixels(),
     async advance(milliseconds) {
@@ -441,8 +491,16 @@ export const fireEvent: FireEvent = {
   dragOver: (target, data, options) => ownerOf(target).fireEvent.dragOver(target, data, options),
   drop: (target, data, options) => ownerOf(target).fireEvent.drop(target, data, options),
   dragLeave: (target) => ownerOf(target).fireEvent.dragLeave(target),
+  tap: (target) => ownerOfPlace(target).fireEvent.tap(target),
+  longPress: (target) => ownerOfPlace(target).fireEvent.longPress(target),
+  touchDrag: (from, to, options) => ownerOfPlace(from).fireEvent.touchDrag(from, to, options),
   native: (event) => latest().fireEvent.native(event),
 };
+
+/** The render input at `place` goes to: a point is the latest render's. */
+function ownerOfPlace(place: Target | Point): RenderResult {
+  return typeof place === "object" && !(place instanceof TestElement) ? latest() : ownerOf(place);
+}
 
 function latest(): RenderResult {
   const last = [...mounted].at(-1);

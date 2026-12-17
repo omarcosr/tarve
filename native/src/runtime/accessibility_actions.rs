@@ -19,6 +19,18 @@ pub(super) fn accessibility_scroll_alignment(
 
 impl App {
     pub(super) fn handle_accessibility_action(&mut self, request: ActionRequest) -> Vec<Event> {
+        if let Some(action) = self
+            .accessibility
+            .as_ref()
+            .and_then(|accessibility| accessibility.toolbar_action(request.target_node))
+        {
+            if request.action != Action::Click {
+                return vec![];
+            }
+            let mut events = self.tree.choose_touch_toolbar_item(action);
+            events.extend(self.run_chosen_edit_action());
+            return events;
+        }
         let text_run_start = self
             .accessibility
             .as_ref()

@@ -299,6 +299,33 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "touch: a long press selects a word with handles and a toolbar; a tap leaves a caret handle",
+    async run() {
+      let value = "hello world";
+      const view = await render(() => (
+        <Column gap={8} padding={16}>
+          <Input id="field" style={{ width: 300 }} value={value} onChange={(next) => (value = next)} />
+        </Column>
+      ));
+      const field = await view.box("field");
+      if (!field) throw new Error("no box for field");
+      const hello = { x: field.x + 14, y: field.y + field.height / 2 };
+      await fireEvent.longPress(hello);
+      const touch = await view.touchSelection();
+      equal(touch?.target, "field", "touch selection target");
+      equal(touch?.handles.map((handle) => handle.handle).join(","), "start,end", "handles after a long press");
+      equal(touch?.toolbar?.items.map((item) => item.action).join(","), "cut,copy,selectAll", "toolbar items");
+      const all = touch!.toolbar!.items.find((item) => item.action === "selectAll")!;
+      await fireEvent.tap({ x: all.x + all.width / 2, y: all.y + all.height / 2 });
+      equal((await view.touchSelection())?.toolbar?.items.map((item) => item.action).join(","), "cut,copy", "toolbar items over everything");
+      await fireEvent.type("field", "!");
+      equal(value, "!", "value typed over Select All");
+      equal(await view.touchSelection(), null, "touch selection after typing");
+      await fireEvent.tap(hello);
+      equal((await view.touchSelection())?.handles.map((handle) => handle.handle).join(","), "caret", "handle after a tap");
+    },
+  },
+  {
     name: "snapshot: PNG bytes, and the frame matches the stored image",
     async run() {
       const state = { count: 3 };

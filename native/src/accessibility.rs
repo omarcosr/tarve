@@ -1,7 +1,7 @@
 use crate::accessibility_adapter::Adapter;
 use crate::{
     protocol::{Command, Control, Node as TarveNode, NodeKey},
-    tree::Tree,
+    tree::{EditAction, Tree},
 };
 use accesskit::{
     Action, Affine, Invalid, Live, Node as AccessNode, NodeId, Orientation, Rect, Role,
@@ -38,6 +38,8 @@ struct AccessibilityTree {
     sent: HashMap<NodeId, u64>,
     /// An assistive technology client reads the tree.
     active: bool,
+    /// The id of each touch toolbar button built so far (`Tree::touch_toolbar_buttons`).
+    toolbar_ids: Vec<(EditAction, NodeId)>,
 }
 
 /// What a node of the document takes from its ancestors, found in one pass down its order.
@@ -148,6 +150,23 @@ impl AccessibilityTree {
 
     fn resolve(&self, id: NodeId) -> Option<&str> {
         self.reverse.get(&id).map(String::as_str)
+    }
+
+    fn toolbar_id(&mut self, action: EditAction) -> NodeId {
+        if let Some(&(_, id)) = self.toolbar_ids.iter().find(|(built, _)| *built == action) {
+            return id;
+        }
+        let id = self.next_id();
+        self.toolbar_ids.push((action, id));
+        id
+    }
+
+    /// The touch toolbar item a node stands for, if it is one of its buttons.
+    fn toolbar_action(&self, id: NodeId) -> Option<EditAction> {
+        self.toolbar_ids
+            .iter()
+            .find(|(_, built)| *built == id)
+            .map(|(action, _)| *action)
     }
 
     fn role(node: &TarveNode) -> Role {
@@ -897,6 +916,33 @@ impl AccessibilityTree {
             nodes.push((id, node));
         }
 
+        // The touch toolbar's buttons are the window's last children: no focus, a click each.
+        let toolbar: Vec<NodeId> = tree
+            .touch_toolbar_buttons()
+            .into_iter()
+            .map(|(action, label, rect)| {
+                let id = self.toolbar_id(action);
+                let mut node = AccessNode::new(Role::Button);
+                node.set_label(label);
+                node.set_bounds(Rect {
+                    x0: rect.x0,
+                    y0: rect.y0,
+                    x1: rect.x1,
+                    y1: rect.y1,
+                });
+                node.add_action(Action::Click);
+                nodes.push((id, node));
+                id
+            })
+            .collect();
+        if !toolbar.is_empty()
+            && let Some((_, window)) = nodes.iter_mut().find(|(id, _)| *id == root_id)
+        {
+            for id in toolbar {
+                window.push_child(id);
+            }
+        }
+
         // Every node of the order and every text run is listed: any other went.
         if self.reverse.len() != order.len() + runs_built {
             let built: HashSet<NodeId> = inherited
@@ -1009,6 +1055,10 @@ impl AccessibilityBridge {
 
     pub(crate) fn resolve(&self, id: NodeId) -> Option<&str> {
         self.tree.resolve(id)
+    }
+
+    pub(crate) fn toolbar_action(&self, id: NodeId) -> Option<EditAction> {
+        self.tree.toolbar_action(id)
     }
 
     pub(crate) fn resolve_text_position(&self, position: TextPosition) -> Option<(String, usize)> {
@@ -1770,5 +1820,66 @@ mod tests {
         let events = tree.accessibility_set_numeric_value("volume", 8.0);
         assert_eq!(events[0]["type"], "valueChange");
         assert_eq!(events[0]["value"], 8.0);
+    }
+
+    #[test]
+    fn the_touch_toolbars_buttons_reach_assistive_technology_and_its_handles_do_not() {
+        let root = node(json!({"id":"root","kind":"window","children":[
+            {"id":"field","kind":"input","value":"hello world",
+                "style":{"width":240,"height":40,"fontSize":14,"userSelect":"text"},"children":[]}
+        ]}));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 480.0).unwrap();
+        let _ = tree.focus("field");
+        let before = AccessibilityTree::default()
+            .build(&mut tree, "Window", 1.0)
+            .nodes
+            .len();
+        let field = tree.entries["field"].rect;
+        tree.set_pointer_device(crate::tree::PointerDevice::of_type(Some("touch")));
+        tree.pointer_move(field.x0 + 4.0, field.center().y);
+        tree.touch_long_press();
+        tree.pointer_down();
+        tree.pointer_up();
+        assert_eq!(tree.selected_text().as_deref(), Some("hello"));
+
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Window", 1.0);
+        let window = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == builder.ids["root"])
+            .map(|(_, node)| node.clone())
+            .unwrap();
+        let buttons: Vec<(EditAction, AccessNode)> = update
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| Some((builder.toolbar_action(*id)?, node.clone())))
+            .collect();
+        let actions: Vec<EditAction> = buttons.iter().map(|(action, _)| *action).collect();
+        assert_eq!(
+            actions,
+            [EditAction::Cut, EditAction::Copy, EditAction::SelectAll]
+        );
+        for (action, button) in &buttons {
+            assert_eq!(button.role(), Role::Button);
+            assert_eq!(button.label(), Some(action.shown_label().as_str()));
+            assert!(button.supports_action(Action::Click));
+            assert!(!button.supports_action(Action::Focus), "no focus");
+            assert!(button.bounds().is_some());
+        }
+        let ids: Vec<NodeId> = builder.toolbar_ids.iter().map(|(_, id)| *id).collect();
+        assert!(ids.iter().all(|id| window.children().contains(id)));
+        assert_eq!(
+            update.nodes.len(),
+            before + buttons.len(),
+            "the handles are no nodes"
+        );
+
+        // Their click runs the item.
+        let copy = ids[1];
+        let action = builder.toolbar_action(copy).unwrap();
+        tree.choose_touch_toolbar_item(action);
+        assert_eq!(tree.take_edit_action(), Some(EditAction::Copy));
     }
 }

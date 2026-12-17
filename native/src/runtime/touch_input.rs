@@ -107,6 +107,7 @@ impl App {
             self.tree.set_momentum(false);
             if self.tree.take_momentum_hit_end() {
                 crate::touch::stop_fling();
+                self.tree.touch_scroll_ended();
             }
             if let Some(window) = &self.window {
                 request_frame(window);
@@ -138,20 +139,52 @@ impl App {
                 self.touch_window_drag = None;
                 self.end_lost_press();
             }
-            self.touch_dispatch = true;
-            for event in synthesized {
-                self.place_scroll_pointer(&event);
-                let released = self.track_touch_press(&event);
-                self.window_event(event_loop, window_id, event);
-                if let Some(active) = released {
-                    self.linger_touch_active(active);
-                }
-            }
-            self.touch_dispatch = false;
-            self.tree.set_pointer_device(PointerDevice::MOUSE);
+            self.dispatch_touch(event_loop, window_id, synthesized);
             return None;
         }
         Some(event)
+    }
+
+    /// Handles the mouse events a finger stands for as its own; a long press's tells the tree
+    /// (`Tree::touch_long_press`), and one that pressed text plays the long-press haptic.
+    fn dispatch_touch(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        synthesized: Vec<WindowEvent>,
+    ) {
+        self.tree.set_pointer_device(self.touch_device);
+        if crate::touch::take_long_press() {
+            self.tree.touch_long_press();
+        }
+        self.touch_dispatch = true;
+        for event in synthesized {
+            self.place_scroll_pointer(&event);
+            let released = self.track_touch_press(&event);
+            self.window_event(event_loop, window_id, event);
+            if let Some(active) = released {
+                self.linger_touch_active(active);
+            }
+        }
+        self.touch_dispatch = false;
+        self.tree.set_pointer_device(PointerDevice::MOUSE);
+        if self.tree.take_touch_haptic() {
+            #[cfg(target_os = "android")]
+            crate::android::long_press_haptic();
+        }
+    }
+
+    /// A finger held still for a long press presses now, though it sent no move since
+    /// (`crate::touch::long_press_due`).
+    pub(super) fn touch_long_press_due(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        let pressed = crate::touch::long_press_due(now);
+        if pressed.is_empty() {
+            return;
+        }
+        let Some(window_id) = self.window.as_ref().map(|window| window.id()) else {
+            return;
+        };
+        self.dispatch_touch(event_loop, window_id, pressed);
     }
 
     /// A finger pressed a TitleBar: it moves the window itself, as winit's drag follows the

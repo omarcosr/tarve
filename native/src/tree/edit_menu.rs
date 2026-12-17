@@ -262,7 +262,7 @@ impl Tree {
 
     /// The text field or selectable text `target` can still have a menu: there, enabled, and
     /// (a field) focused.
-    fn menu_target_valid(&self, target: &str, field: bool) -> bool {
+    pub(super) fn menu_target_valid(&self, target: &str, field: bool) -> bool {
         let Some(entry) = self.entries.get(target) else {
             return false;
         };
@@ -287,7 +287,7 @@ impl Tree {
     }
 
     /// Each item of the menu of `target`, enabled when its shortcut would do something now.
-    fn edit_menu_items(&self, target: &str, field: bool) -> Vec<EditMenuItem> {
+    pub(super) fn edit_menu_items(&self, target: &str, field: bool) -> Vec<EditMenuItem> {
         if !field {
             let copy = self.static_selected_text().is_some();
             let select_all = self.focused.is_none() && self.static_select_all_target().is_some();
@@ -496,7 +496,11 @@ impl Tree {
 
     /// Below the caret at `index` of static text `id`, in root coordinates, and the caret's
     /// top; the text's top-left corner where it is no plain text.
-    fn static_focus_point(&mut self, id: &str, index: usize) -> Option<((f64, f64), f64)> {
+    pub(super) fn static_focus_point(
+        &mut self,
+        id: &str,
+        index: usize,
+    ) -> Option<((f64, f64), f64)> {
         let rect = self.visible_rect(id)?;
         let node = self.entries[id].node.clone();
         let pad = node.insets("padding");
@@ -591,6 +595,12 @@ impl Tree {
     /// for Cut, Copy and Paste).
     pub fn take_edit_action(&mut self) -> Option<EditAction> {
         self.edit_menu.as_mut()?.chosen.take()
+    }
+
+    /// `action` waits for the host to run it, as an item chosen in the menu does (the touch
+    /// toolbar's).
+    pub(super) fn queue_edit_action(&mut self, action: EditAction) {
+        self.edit_state().chosen = Some(action);
     }
 
     /// Closes the open menu; false when none was open.

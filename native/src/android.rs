@@ -391,6 +391,28 @@ pub(crate) fn with_env<T>(
     result.map_err(|e| e.to_string())
 }
 
+/// The haptic feedback Android's text fields play when a long press selects text
+/// (`HapticFeedbackConstants.LONG_PRESS` on the activity's window), as the user's settings allow.
+pub(crate) fn long_press_haptic() {
+    let _ = with_env(|env, activity| {
+        let window = env
+            .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        if window.is_null() {
+            return Ok(());
+        }
+        let view = env
+            .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+            .l()?;
+        if view.is_null() {
+            return Ok(());
+        }
+        // HapticFeedbackConstants.LONG_PRESS
+        env.call_method(&view, "performHapticFeedback", "(I)Z", &[JValue::Int(0)])?;
+        Ok(())
+    });
+}
+
 fn clipboard_manager<'local>(
     env: &mut JNIEnv<'local>,
     activity: &JObject,

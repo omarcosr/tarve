@@ -2019,7 +2019,8 @@ struct App {
     pending_wheel: Option<(f64, f64)>,
     /// The pointer's latest move not yet applied (`flush_pointer_move`): a mouse reports moves
     /// faster than frames come, and each costs hit tests over the tree and events to the app.
-    pending_move: Option<winit::dpi::PhysicalPosition<f64>>,
+    /// With it, whether a finger made it.
+    pending_move: Option<(winit::dpi::PhysicalPosition<f64>, bool)>,
     /// The window is covered or off screen (`Occluded`): spinner layers hold still.
     occluded: bool,
     /// The displays' generation the refresh rate was last read at (`screens::display_generation`).
@@ -2588,13 +2589,27 @@ impl App {
     }
     /// Applies the pointer's latest move since the last frame or other input.
     fn flush_pointer_move(&mut self) {
-        let Some(position) = self.pending_move.take() else {
+        let Some((position, touch)) = self.pending_move.take() else {
             return;
         };
         let Some(scale) = self.window.as_ref().map(|window| window.scale_factor()) else {
             return;
         };
+        // A finger's move applied once its touch was handled is still the finger's.
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        let lent = touch && !self.touch_dispatch;
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        if lent {
+            self.tree.set_pointer_device(self.touch_device);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
+        let _ = touch;
         let mut events = self.tree_pointer_move(position.x / scale, position.y / scale);
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        if lent {
+            self.tree
+                .set_pointer_device(crate::tree::PointerDevice::MOUSE);
+        }
         let dragged = events
             .iter()
             .any(|event| matches!(event.kind(), "valueChange" | "scroll"));
@@ -4969,8 +4984,9 @@ impl ApplicationHandler<Command> for App {
                         .filter(|time| time.elapsed() <= Duration::from_secs(1))
                         .count();
                     let edit_menu = self.tree.edit_menu_snapshot();
+                    let touch_selection = self.tree.touch_selection_snapshot();
                     self.events.push(json!({"type":"inspect", "requestId":request_id, "snapshot": {
-                        "editMenu": edit_menu,
+                        "editMenu": edit_menu, "touchSelection": touch_selection,
                         "frames": frames, "fps": fps, "layouts":self.tree.layouts, "shapes":self.tree.text.shapes, "paints":self.tree.paints,
                         "hovered":self.tree.hovered, "focused":self.tree.focused, "nodes":self.tree.snapshots(), "width":size.width, "height":size.height, "scale":window.scale_factor(),
                         "layoutNodes":self.tree.layout_node_count(), "layoutNodesCreated":self.tree.layout_nodes_created, "measureCalls":self.tree.measure_calls, "paintedNodes":self.tree.painted_nodes,
@@ -5103,7 +5119,16 @@ impl ApplicationHandler<Command> for App {
                 click_count,
                 data,
                 effects,
+                pointer_type,
+                long_press,
             } if self.document.window.debug => {
+                self.tree
+                    .set_pointer_device(crate::tree::PointerDevice::of_type(
+                        pointer_type.as_deref(),
+                    ));
+                if long_press && action == "down" {
+                    self.tree.touch_long_press();
+                }
                 if matches!(action.as_str(), "dragOver" | "drop" | "dragLeave") {
                     let point = (x.unwrap_or(0.0), y.unwrap_or(0.0));
                     let events = self.tree.scripted_system_drag(
@@ -5174,6 +5199,10 @@ impl ApplicationHandler<Command> for App {
                 };
                 events.extend(self.run_chosen_edit_action());
                 self.sync_long_press(action == "down" && button == 0);
+                self.tree
+                    .set_pointer_device(crate::tree::PointerDevice::MOUSE);
+                // A script's long press plays no haptic feedback.
+                self.tree.take_touch_haptic();
                 self.emit(events);
                 accessibility_changed = true;
             }
@@ -5295,6 +5324,8 @@ impl ApplicationHandler<Command> for App {
         if scene_due {
             self.scene_frame_at = None;
         }
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        self.touch_long_press_due(event_loop, now);
         self.tick_input_deadlines(now);
         if self.end_press_if_capture_lost() {
             self.redraw();
@@ -5550,7 +5581,7 @@ impl ApplicationHandler<Command> for App {
                     self.move_window_by_touch(position);
                 }
                 // Applied once before the next frame or other input (`flush_pointer_move`).
-                self.pending_move = Some(position);
+                self.pending_move = Some((position, self.touch_dispatch));
                 return;
             }
             WindowEvent::CursorLeft { .. } => {

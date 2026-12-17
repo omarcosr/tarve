@@ -7,7 +7,7 @@ use crate::{
     paint::{CpuCachedImage, CpuPaintTarget},
     protocol::{Command, Document},
     text::web_fonts,
-    tree::{EditAction, Tree, color, image_bitmaps, offscreen},
+    tree::{EditAction, PointerDevice, Tree, color, image_bitmaps, offscreen},
 };
 use parley::fontique::GenericFamily;
 use std::collections::HashMap;
@@ -310,8 +310,9 @@ impl WebTree {
                 self.events.extend(layout_events);
                 self.trim_frame_times();
                 let edit_menu = self.tree.edit_menu_snapshot();
+                let touch_selection = self.tree.touch_selection_snapshot();
                 self.events.push(json_event!({"type":"inspect", "requestId":request_id, "snapshot": {
-                    "editMenu":edit_menu,
+                    "editMenu":edit_menu, "touchSelection":touch_selection,
                     "frames":self.frames, "fps":self.frame_times.len(), "layouts":self.tree.layouts, "shapes":self.tree.text.shapes,
                     "paints":self.tree.paints, "hovered":self.tree.hovered, "focused":self.tree.focused,
                     "nodes":self.tree.snapshots(), "width":self.width, "height":self.height, "scale":self.scale,
@@ -332,7 +333,11 @@ impl WebTree {
                 click_count,
                 data,
                 effects,
+                pointer_type,
+                long_press,
             } => {
+                self.tree
+                    .set_pointer_device(PointerDevice::of_type(pointer_type.as_deref()));
                 if let Some(count) = click_count.filter(|_| action == "down") {
                     self.tree.script_click_count(count);
                 }
@@ -349,6 +354,9 @@ impl WebTree {
                         Err(message) => self.events.push(crate::protocol::error(message).into()),
                     }
                     return Ok(());
+                }
+                if long_press && action == "down" {
+                    self.tree.touch_long_press();
                 }
                 let events = match action.as_str() {
                     "move" => self.tree.pointer_move(x.unwrap_or(0.0), y.unwrap_or(0.0)),
@@ -375,6 +383,8 @@ impl WebTree {
                     }
                     _ => vec![],
                 };
+                self.tree.set_pointer_device(PointerDevice::MOUSE);
+                self.tree.take_touch_haptic();
                 self.events.extend(events);
                 self.run_chosen_edit_action();
             }

@@ -78,15 +78,16 @@ mod paint_values;
 mod pointer_target;
 mod popup;
 mod press;
-pub use press::{DOUBLE_TAP_SLOP, DoubleClick, WheelKind, WheelTurn};
 #[cfg(any(target_os = "android", target_os = "windows", test))]
-pub use press::{PointerDevice, PointerKind};
+pub use press::PointerKind;
+pub use press::{DOUBLE_TAP_SLOP, DoubleClick, PointerDevice, WheelKind, WheelTurn};
 mod rich_async;
 #[cfg(test)]
 pub(crate) use rich_async::RICH_SYNC_BYTES;
 mod slider;
 pub(crate) mod system_drag;
 mod text_api;
+mod touch_select;
 mod touch_target;
 mod wheel;
 use css_layout::{LayoutStyles, layout_style, shared_layout_style};
@@ -2159,6 +2160,8 @@ pub struct Tree {
     edit_history: HashMap<String, EditHistory>,
     /// The edit menu of text fields and selectable text, from the first one asked for on.
     edit_menu: Option<Box<edit_menu::EditMenuState>>,
+    /// The handles and toolbar of text a finger pressed (`touch_select`).
+    touch_select: Option<Box<touch_select::TouchSelect>>,
     /// Whether the clipboard holds text (the edit menu's Paste), as the host reads it.
     clipboard_has_text: fn() -> bool,
     frame_overlay: Option<VecDeque<f32>>,
@@ -3072,6 +3075,7 @@ impl Tree {
             caret_activity_ms: 0.0,
             edit_history: HashMap::default(),
             edit_menu: None,
+            touch_select: None,
             clipboard_has_text: || false,
             frame_overlay: None,
             virtual_focus: None,
@@ -3253,6 +3257,9 @@ impl Tree {
             return;
         }
         self.advance_clock(now_ms);
+        if self.touch_autoscrolling() {
+            self.touch_autoscroll();
+        }
         self.sync_state_transitions();
         let mut completed = Vec::new();
         let ids: Vec<String> = self.animating.iter().cloned().collect();
@@ -3500,7 +3507,8 @@ impl Tree {
             .chain(
                 (!self.scroll_animations.is_empty()
                     || self.overscroll_animating()
-                    || self.auto_scrolling())
+                    || self.auto_scrolling()
+                    || self.touch_autoscrolling())
                 .then(|| self.next_frame_ms()),
             )
             .min_by(f64::total_cmp)
@@ -6522,6 +6530,9 @@ impl Tree {
                 target.end_beyond_root();
             }
             self.paint_changed_depth -= usize::from(changed_above);
+        }
+        if self.touch_select.is_some() {
+            self.paint_touch_select(scale, target);
         }
         if self.edit_menu.is_some() {
             self.paint_edit_menu(scale, target);
@@ -9657,14 +9668,14 @@ impl Tree {
             .as_deref()
             .is_some_and(|id| self.interactive(id));
         let keep_static_selection = self.static_selection.as_ref().is_none_or(|selection| {
-            self.entries.contains_key(&selection.anchor_id)
-                && self.entries.contains_key(&selection.focus_id)
-                && selection
-                    .atomic_root
-                    .as_ref()
-                    .is_none_or(|root| self.entries.contains_key(root))
-                && self.user_select_mode(&selection.anchor_id) != UserSelectMode::None
-                && self.user_select_mode(&selection.focus_id) != UserSelectMode::None
+            let selectable = |id: &str| {
+                self.entries.contains_key(id) && self.user_select_mode(id) != UserSelectMode::None
+            };
+            match &selection.atomic_root {
+                // A `userSelect: all` subtree is the whole selection, whatever the ends.
+                Some(root) => selectable(root),
+                None => selectable(&selection.anchor_id) && selectable(&selection.focus_id),
+            }
         });
         let changed = (!keep_hovered && self.hovered.is_some())
             || (!keep_focused && self.focused.is_some())
@@ -9740,6 +9751,7 @@ impl Tree {
             self.static_selection = None;
             self.static_text_dragging = false;
         }
+        self.repoint_atomic_selection();
         if self
             .scroll_drag
             .as_ref()
@@ -9754,6 +9766,7 @@ impl Tree {
         self.sync_virtual_focus();
         self.sync_focus_within();
         self.prune_edit_menu();
+        self.prune_touch_select();
     }
 
     /// The last modal in document order that takes input: one disabled or inert, or held by
@@ -9967,6 +9980,49 @@ impl Tree {
             }
         }
     }
+    /// A kept `userSelect: all` selection whose end text went or can no longer be selected ends
+    /// on its block's first and last selectable texts instead, as what reads its ends expects
+    /// (the Menu key, inspect); it goes with the last of them.
+    fn repoint_atomic_selection(&mut self) {
+        let Some(selection) = self.static_selection.as_ref() else {
+            return;
+        };
+        let Some(root) = selection.atomic_root.as_deref() else {
+            return;
+        };
+        let selectable = |id: &str| {
+            self.entries.get(id).is_some_and(|entry| {
+                matches!(
+                    entry.node.kind.as_str(),
+                    "text" | "markdown" | "code" | "diff"
+                )
+            }) && self.user_select_mode(id) != UserSelectMode::None
+        };
+        if selectable(&selection.anchor_id) && selectable(&selection.focus_id) {
+            return;
+        }
+        let mut texts = self
+            .order()
+            .iter()
+            .map(|&key| self.entries.id(key))
+            .filter(|id| (*id == root || self.is_descendant_of(id, root)) && selectable(id));
+        let first = texts.next().map(str::to_string);
+        let last = texts.last().map(str::to_string).or_else(|| first.clone());
+        match (first, last) {
+            (Some(first), Some(last)) => {
+                let focus = self.entries[last.as_str()].node.text.len();
+                let selection = self.static_selection.as_mut().expect("checked above");
+                selection.anchor_id = first;
+                selection.anchor = 0;
+                selection.focus_id = last;
+                selection.focus = focus;
+            }
+            _ => {
+                self.static_selection = None;
+                self.static_text_dragging = false;
+            }
+        }
+    }
     fn update_static_text_selection_from_pointer(&mut self) {
         if !self.static_text_dragging {
             return;
@@ -10110,6 +10166,10 @@ impl Tree {
         if self.edit_menu_pointer_move(x, y) {
             return vec![];
         }
+        self.pointer_dismisses_touch_select();
+        if self.touch_handle_move(x, y) {
+            return vec![];
+        }
         // A mouse or touchpad moved: the next wheel event picks its area afresh.
         if self.mouse != (x, y) {
             self.wheel_latch = None;
@@ -10244,6 +10304,7 @@ impl Tree {
     }
     pub fn blur(&mut self) -> Option<String> {
         self.close_edit_menu();
+        self.dismiss_touch_select();
         self.vertical_goal = None;
         self.scroll_drag = None;
         self.text_dragging = false;
@@ -10281,6 +10342,7 @@ impl Tree {
         let ended = self.ime_finish();
         self.ime_ended.extend(ended);
         let blurred = self.focused.take();
+        self.prune_touch_select();
         self.last_focused.clone_from(&blurred);
         self.focus_visible = false;
         self.caret = 0;
@@ -10361,6 +10423,11 @@ impl Tree {
     /// that take it, then what the press does.
     pub fn pointer_down(&mut self) -> Vec<Event> {
         if self.edit_menu_press(0) {
+            self.press.long_touch = false;
+            return vec![];
+        }
+        self.pointer_dismisses_touch_select();
+        if self.touch_select_press() {
             return vec![];
         }
         self.press.unit = None;
@@ -10368,6 +10435,9 @@ impl Tree {
         let target = self.hit_root(false);
         let mut events = self.report_press_down(0, target.clone());
         events.extend(self.press_primary(target));
+        if self.pointer_is_touch() {
+            self.touch_pressed();
+        }
         events
     }
     /// The primary press on `target`, the node under the pointer (`hit_root`).
@@ -10431,11 +10501,18 @@ impl Tree {
             .as_deref()
             .is_some_and(|id| matches!(self.entries[id].node.kind.as_str(), "input" | "textarea"));
         if let Some(id) = self.hovered.clone().filter(|_| hovered_field) {
+            let focusing = self.focused.as_deref() != Some(id.as_str());
             let blurred = self.focus_with_visibility(&id, false);
             events.extend(self.blur_events(blurred));
             {
                 if self.ime_target() == Some(id.as_str()) {
                     self.ime_cancel();
+                }
+                // Focus put the caret at the end, which an overflowing Input would scroll to
+                // before the press hits it: the press lands on the text as it showed, from its
+                // start.
+                if focusing && self.focused.as_deref() == Some(id.as_str()) {
+                    self.caret = 0;
                 }
                 let under = self.place_text_caret_from_pointer(&id);
                 if self.select_otp_slot_from_pointer(&id) {
@@ -10527,7 +10604,12 @@ impl Tree {
     /// does (a click, a drop), then `doubleClick` when it ended a second press in a row.
     pub fn pointer_up(&mut self) -> Vec<Event> {
         if self.edit_menu_release(0) {
+            self.press.long_touch = false;
             return vec![];
+        }
+        if let Some(events) = self.touch_select_release() {
+            self.press.long_touch = false;
+            return events;
         }
         let mut events = self.report_press_up(0);
         let dragged = self.pointer_drag.as_ref().is_some_and(|drag| drag.active);
@@ -10535,6 +10617,10 @@ impl Tree {
         events.extend(self.release_primary());
         events.extend(self.report_double_click(!dragged && !long_pressed));
         self.press.unit = None;
+        if self.pointer_is_touch() {
+            self.touch_released();
+        }
+        self.press.long_touch = false;
         events
     }
     fn release_primary(&mut self) -> Vec<Event> {
@@ -10594,8 +10680,9 @@ impl Tree {
                 .is_some_and(|entry| entry.node.kind == "text")
         {
             self.pressed_link = None;
-            // A run clicks unless a drag selected text: a double click's word still clicks it.
-            if (!has_selection || self.selection_is_click_unit())
+            // A run clicks unless a drag or a finger's long press selected text: a double
+            // click's word still clicks it.
+            if (!has_selection || (self.selection_is_click_unit() && !self.press.long_touch))
                 && self.text_run_at_pointer().as_ref().map(|(_, r)| r) == Some(&run)
             {
                 out.push(self.click_event(&run, &id));
@@ -10964,19 +11051,30 @@ impl Tree {
 
     pub(crate) fn ime_cursor_area(&mut self) -> Option<BoxRect> {
         let id = self.focused.clone()?;
-        let entry = self.entries.get(&id)?;
+        let (caret, content) = self.field_caret_box(&id, None)?;
+        let x = caret.x0.clamp(content.x0, content.x1);
+        Some(BoxRect::new(x, caret.y0, x + caret.width(), caret.y1))
+    }
+
+    /// The caret of text field `id` at byte `index` (None: where its edit shows it, an IME's
+    /// included), in root coordinates and wherever it falls, and the field's content box there.
+    fn field_caret_box(&mut self, id: &str, index: Option<usize>) -> Option<(BoxRect, BoxRect)> {
+        let entry = self.entries.get(id)?;
         if !matches!(entry.node.kind.as_str(), "input" | "textarea") {
             return None;
         }
-        let visible = self.visible_rect(&id)?;
+        let visible = self.visible_rect(id)?;
         let pad = entry.node.insets("padding");
         let border = entry.node.insets("borderWidth");
         let scroll = entry.scroll;
         let multiline = entry.node.kind == "textarea";
         let available_width =
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
-        let field_scroll = self.input_scroll_x(&id);
-        let layout = self.prepare_edit_layout(&id)?;
+        let field_scroll = self.input_scroll_x(id);
+        let mut layout = self.prepare_edit_layout(id)?;
+        if let Some(index) = index {
+            layout.caret = floor_boundary(&layout.value, index.min(layout.value.len()));
+        }
         let (_, text_height) = self
             .text
             .measure(layout.node.key, multiline.then_some(available_width));
@@ -10991,11 +11089,17 @@ impl Tree {
             visible.y0 + (visible.height() - text_height as f64) / 2.0
         };
         let content_right = visible.x1 - pad[1] as f64 - border[1] as f64;
-        let x = (origin_x + cursor.x0).clamp(content_left, content_right.max(content_left));
+        let x = origin_x + cursor.x0;
         let y = origin_y + cursor.y0;
         let width = (cursor.x1 - cursor.x0).max(1.0);
         let height = (cursor.y1 - cursor.y0).max(1.0);
-        Some(BoxRect::new(x, y, x + width, y + height))
+        let content = BoxRect::new(
+            content_left,
+            visible.y0 + f64::from(pad[0] + border[0]),
+            content_right.max(content_left),
+            visible.y1 - f64::from(pad[2] + border[2]),
+        );
+        Some((BoxRect::new(x, y, x + width, y + height), content))
     }
 
     /// The caret of an edited field in its text layout's coordinates. An empty field shows its
@@ -11186,6 +11290,7 @@ impl Tree {
             return;
         }
 
+        self.dismiss_touch_select();
         let value = self.entries[target]
             .node
             .extra()
@@ -11427,6 +11532,7 @@ impl Tree {
         if self.edit_menu_key(key) {
             return vec![];
         }
+        self.dismiss_touch_select();
         if key == "ContextMenu" {
             return self.keyboard_context();
         }
@@ -11990,6 +12096,7 @@ impl Tree {
         }
         match self.focused.clone() {
             Some(id) if !self.text_field_focused() => {
+                self.dismiss_touch_select();
                 self.vertical_goal = None;
                 self.ime_cancel();
                 self.type_ahead(&id, text)
@@ -12006,6 +12113,7 @@ impl Tree {
     }
     /// `text` into the focused text field, typed or pasted; nothing when no field has focus.
     pub fn insert_text(&mut self, text: &str) -> Vec<Event> {
+        self.dismiss_touch_select();
         self.vertical_goal = None;
         self.ime_cancel();
         let Some(id) = self.focused.clone() else {
@@ -13075,6 +13183,28 @@ impl Tree {
         self.dirty.full_paint = true;
         self.touch_caret();
         Some(under)
+    }
+
+    /// The caret index of text field `id` nearest `point` (root coordinates), past its edges
+    /// too: a dragged touch handle reaches text scrolled out of view.
+    fn field_index_at(&mut self, id: &str, point: (f64, f64)) -> Option<usize> {
+        let field_scroll = self.input_scroll_x(id);
+        let entry = &self.entries[id];
+        let pad = entry.node.insets("padding");
+        let border = entry.node.insets("borderWidth");
+        let rect = self.visible_rect(id).unwrap_or(entry.rect);
+        let width =
+            (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
+        let x = (point.0 - rect.x0 - pad[3] as f64 - border[3] as f64 + field_scroll) as f32;
+        let y = if entry.node.kind == "textarea" {
+            (point.1 - rect.y0 - pad[0] as f64 - border[0] as f64 + entry.scroll).max(0.0) as f32
+        } else {
+            0.0
+        };
+        let value = entry.node.extra().value.as_deref().unwrap_or("");
+        let wrap_width = field_wrap_width(&entry.node, width);
+        let (index, _) = self.text.hit_at(self.key_of(id), x, y, wrap_width)?;
+        Some(input_actual_index(&entry.node, value, index))
     }
 
     fn textarea_metrics(&self, id: &str) -> Option<(f32, f64, String)> {

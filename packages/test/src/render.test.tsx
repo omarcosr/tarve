@@ -499,6 +499,56 @@ describe("@tarve/test", () => {
     expect(offset).toBeGreaterThan(0);
   });
 
+  test("touch: a long press selects a word with handles and a toolbar; typing or a mouse ends them", async () => {
+    let value = "hello world";
+    const view = await render(() => (
+      <Column padding={20} gap={8}>
+        <Input id="field" style={{ width: 300 }} value={value} onChange={(next) => (value = next)} />
+        <Text id="words" style={{ userSelect: "text" }}>Selectable words</Text>
+      </Column>
+    ));
+    const field = (await view.box("field"))!;
+    const hello = { x: field.x + 14, y: field.y + field.height / 2 };
+    const middle = (item: { x: number; y: number; width: number; height: number }) => ({ x: item.x + item.width / 2, y: item.y + item.height / 2 });
+
+    await fireEvent.longPress(hello);
+    let touch = await view.touchSelection();
+    expect(touch?.target).toBe("field");
+    expect(touch?.handles.map((handle) => handle.handle)).toEqual(["start", "end"]);
+    // The browser build has no clipboard text: no Paste.
+    expect(touch?.toolbar?.items.map((item) => item.action)).toEqual(["cut", "copy", "selectAll"]);
+
+    // Select All on the toolbar: everything, its handles, and the toolbar without Select All.
+    await fireEvent.tap(middle(touch!.toolbar!.items.find((item) => item.action === "selectAll")!));
+    touch = await view.touchSelection();
+    expect(touch?.handles.map((handle) => handle.handle)).toEqual(["start", "end"]);
+    expect(touch?.toolbar?.items.map((item) => item.action)).toEqual(["cut", "copy"]);
+    await fireEvent.type("field", "!");
+    expect(value).toBe("!");
+    expect(await view.touchSelection()).toBeNull();
+
+    // A tap leaves the caret with one handle; dragging it moves the caret.
+    await fireEvent.tap(hello);
+    touch = await view.touchSelection();
+    expect(touch?.handles.map((handle) => handle.handle)).toEqual(["caret"]);
+    expect(touch?.toolbar).toBeNull();
+    await fireEvent.type("field", "hello world", { clear: true });
+    await fireEvent.tap(hello);
+    const caret = middle((await view.touchSelection())!.handles[0]!);
+    await fireEvent.touchDrag(caret, { x: field.x + field.width - 4, y: caret.y });
+    await fireEvent.type("field", "?");
+    expect(value).toBe("hello world?");
+
+    // Selectable text: Copy and Select All; a mouse ends it.
+    const words = (await view.box("words"))!;
+    await fireEvent.longPress({ x: words.x + 4, y: words.y + words.height / 2 });
+    touch = await view.touchSelection();
+    expect(touch?.target).toBe("words");
+    expect(touch?.toolbar?.items.map((item) => item.action)).toEqual(["copy", "selectAll"]);
+    await fireEvent.hover("field");
+    expect(await view.touchSelection()).toBeNull();
+  });
+
   test("a text field's edit menu opens from a secondary click or the Menu key and its items edit as their shortcuts do", async () => {
     let value = "hello world";
     const asked: string[] = [];

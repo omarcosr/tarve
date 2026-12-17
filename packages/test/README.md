@@ -71,6 +71,9 @@ Every call waits until the app has handled it and re-rendered.
 | `fireEvent.dragOver(el, data, { offset?, effects? })` | A drag from another app carrying `data` (`{ text, urls, paths, image }`) moves over the element's centre (or `offset` from its top-left): data drop targets get `onDataDragEnter`/`onDataDragOver`, file drop targets their file events; a scroll area whose edge it rests at scrolls as `advance` moves the clock |
 | `fireEvent.drop(el, data, { offset?, effects? })` | Drops it there: `onDataDrop` (unless the target's `dropEffect` is `none`), and `onFileDrop` for `paths` |
 | `fireEvent.dragLeave(el)` | The drag leaves the window (`el` names the render) |
+| `fireEvent.tap(el \| { x, y })` | A finger's tap at the element's centre or a window point: a click; in a text field the caret with its touch handle. On a handle it shows or hides the toolbar, on a toolbar item it runs it |
+| `fireEvent.longPress(el \| { x, y })` | A finger held still, then lifted: on text it selects the word, with handles and the floating toolbar |
+| `fireEvent.touchDrag(from, { x, y }, { longPress? })` | A finger pressed at `from` (an element's centre or a point) moved to the point before lifting: drags a selection handle; `longPress` holds first (selects a word, then extends by words). `view.touchSelection()` reads the handles and toolbar (items, where), or null |
 | `fireEvent.native(event)` | Any native event (`{ type: "change", id, value }`…), dispatched like the native tree's |
 
 `fireEvent` works with elements of any open render; `view.fireEvent` also takes node ids.
@@ -140,7 +143,7 @@ runs the scenarios in `smoke/scenarios.tsx` on all three runtimes (`node --test`
 ## Limits
 
 - No window: dialogs, clipboard, tray, notifications and the OS accessibility tree are desktop-only
-  (the edit menu's Cut, Copy and Paste do nothing, and Paste is never enabled).
+  (the edit menu's and the touch toolbar's Cut, Copy and Paste do nothing, and Paste is never offered).
   Roles come from Tarve's `control` metadata, not from a platform accessibility API.
 - Queries see the whole compiled tree, including nodes scrolled out of view or clipped; use
   `box(el)` to check what is laid out. Pointer events need the element laid out with a size.

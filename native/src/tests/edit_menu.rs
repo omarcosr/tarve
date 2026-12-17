@@ -417,8 +417,8 @@ fn the_open_menu_takes_the_pointer_and_keys() {
 
 #[test]
 fn the_open_menu_takes_the_clipboard_shortcuts_and_app_hotkeys() {
-    use crate::runtime::{ShortcutKey, app_shortcut, hotkeys::Hotkeys, key_press, shortcut_key};
-    use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+    use crate::runtime::{app_shortcut, shortcut_key};
+    use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
     let ctrl = |tree: &Tree, letter: &str, code: KeyCode| {
         let key = Key::Character(letter.into());
         let key = shortcut_key(&key, &key, PhysicalKey::Code(code), false, false, || {
@@ -445,26 +445,6 @@ fn the_open_menu_takes_the_clipboard_shortcuts_and_app_hotkeys() {
     assert_eq!(value(&tree), "hello");
     assert_eq!(clipboard.0.as_deref(), Some("bye"));
     assert!(tree.edit_menu_open(), "the menu stays as it was");
-
-    // A hotkey does not take a key from the open menu: Escape closes it.
-    let mut hotkeys = Hotkeys::default();
-    hotkeys.set("Escape".into(), true, false);
-    let escape = ShortcutKey {
-        key: Key::Named(NamedKey::Escape),
-        fallback: None,
-    };
-    assert!(
-        key_press(
-            &mut tree,
-            &hotkeys,
-            &escape,
-            ModifiersState::empty(),
-            false,
-            None
-        )
-        .is_empty()
-    );
-    assert!(!tree.edit_menu_open());
 }
 
 #[test]

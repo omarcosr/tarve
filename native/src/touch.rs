@@ -1,7 +1,7 @@
 //! Touch as a mouse (Android, and a Windows touch screen or pen), with Android's gestures: a tap clicks; a finger that moves past the touch
 //! slop scrolls along the axis it started on (or, moving along the axis a slider, a splitter or
 //! a `draggable` under it drags along, drags it); a finger held still for a long press presses
-//! and drags (text selection); a swipe
+//! and drags (on text it selects the word under it, `Tree::touch_long_press`); a swipe
 //! keeps scrolling after the finger lifts with Android's fling curve.
 //!
 //! Scrolling follows the finger's position and the fling follows the clock, whatever the frame
@@ -37,6 +37,7 @@ enum Mode {
 
 struct Gesture {
     id: u64,
+    device: DeviceId,
     start: PhysicalPosition<f64>,
     last: PhysicalPosition<f64>,
     began: Instant,
@@ -53,6 +54,8 @@ struct Gesture {
     /// The second finger of a pinch, and the fingers' distance at the last pinch event.
     second: Option<(u64, PhysicalPosition<f64>)>,
     spread: f64,
+    /// The press the last events began is a long press (`take_long_press`).
+    long: bool,
 }
 
 fn pinch(device_id: DeviceId, delta: f64, phase: TouchPhase) -> WindowEvent {
@@ -220,6 +223,43 @@ pub(crate) fn flinging() -> bool {
     FLING.lock().unwrap_or_else(|p| p.into_inner()).is_some()
 }
 
+/// When the finger down now long-presses if it stays still, as Android's long press does
+/// without waiting for a move.
+pub(crate) fn long_press_at() -> Option<Instant> {
+    GESTURE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .filter(|g| g.mode == Mode::Pending)
+        .map(|g| g.began + LONG_PRESS)
+}
+
+/// The finger held still to `now` past LONG_PRESS: it presses where it went down, as a move
+/// after then would.
+pub(crate) fn long_press_due(now: Instant) -> Vec<WindowEvent> {
+    let mut gesture = GESTURE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gesture
+        .as_mut()
+        .filter(|g| g.mode == Mode::Pending && now >= g.began + LONG_PRESS)
+    else {
+        return vec![];
+    };
+    g.mode = Mode::Pressed;
+    g.long = true;
+    let (device, start) = (g.device, g.start);
+    drop(gesture);
+    vec![moved(device, start), button(device, ElementState::Pressed)]
+}
+
+/// Whether the events `translate` or `long_press_due` gave last began a long press (once).
+pub(crate) fn take_long_press() -> bool {
+    GESTURE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+        .is_some_and(|g| std::mem::take(&mut g.long))
+}
+
 fn moved(device_id: DeviceId, position: PhysicalPosition<f64>) -> WindowEvent {
     WindowEvent::CursorMoved {
         device_id,
@@ -314,6 +354,7 @@ pub(crate) fn translate(
                 .is_some();
             *gesture = Some(Gesture {
                 id: touch.id,
+                device,
                 start: position,
                 last: position,
                 began: Instant::now(),
@@ -324,6 +365,7 @@ pub(crate) fn translate(
                 finger: position,
                 second: None,
                 spread: 0.0,
+                long: false,
             });
             vec![]
         }
@@ -379,6 +421,7 @@ pub(crate) fn translate(
                 }
                 Mode::Pending if g.began.elapsed() >= LONG_PRESS => {
                     g.mode = Mode::Pressed;
+                    g.long = true;
                     vec![
                         moved(device, g.start),
                         button(device, ElementState::Pressed),
@@ -530,8 +573,56 @@ mod tests {
         }
     }
 
+    /// The tests that drive the one finger `translate` follows take turns.
+    static FINGER: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_finger_held_still_long_presses_where_it_went_down_without_a_move() {
+        let _finger = FINGER.lock().unwrap_or_else(|p| p.into_inner());
+        let still = |_: PhysicalPosition<f64>| (false, false);
+        translate(&touch(TouchPhase::Started, 40.0, 60.0), 1.0, still);
+        let at = long_press_at().expect("a still finger waits for its long press");
+        assert!(long_press_due(at - Duration::from_millis(1)).is_empty());
+        let pressed = long_press_due(at);
+        assert!(
+            matches!(
+                pressed.as_slice(),
+                [
+                    WindowEvent::CursorMoved { position, .. },
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                ] if *position == PhysicalPosition::new(40.0, 60.0)
+            ),
+            "{pressed:?}"
+        );
+        assert!(take_long_press(), "the press is a long one");
+        assert!(!take_long_press(), "said once");
+        assert_eq!(long_press_at(), None, "it pressed already");
+        let lifted = translate(&touch(TouchPhase::Ended, 40.0, 60.0), 1.0, still);
+        assert!(
+            lifted.iter().any(|event| matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    ..
+                }
+            )),
+            "lifting releases the press, no second tap: {lifted:?}"
+        );
+        assert!(!lifted.iter().any(|event| matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+        )));
+    }
+
     #[test]
     fn a_swipe_across_a_horizontal_slider_scrolls_and_one_along_it_drags() {
+        let _finger = FINGER.lock().unwrap_or_else(|p| p.into_inner());
         let horizontal = |_: PhysicalPosition<f64>| (true, false);
         translate(&touch(TouchPhase::Started, 100.0, 100.0), 1.0, horizontal);
         let across = translate(&touch(TouchPhase::Moved, 103.0, 130.0), 1.0, horizontal);
