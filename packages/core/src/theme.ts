@@ -1,4 +1,4 @@
-import type { BoxShadow, Gradient, StateStyle, Style, StyleAnimation, SyntaxTheme } from "./protocol";
+import type { BackdropFilterFunction, BoxShadow, FilterFunction, FilterObject, Gradient, StateStyle, Style, StyleAnimation, SyntaxTheme } from "./protocol";
 import { cssColor, GRADIENT, normalizeGradient, parseBoxShadow, parseGradient, parseTextShadow, parseTransform } from "./css-shadow";
 
 export interface ThemeColors {
@@ -377,22 +377,62 @@ function cssPx(value: string, what: string): number {
   return Number(match[1]) * (match[2] === "rem" || match[2] === "em" ? 16 : 1);
 }
 
-/** `blur(12px) saturate(160%)` → { blur: 12, saturate: 1.6 }. */
-function cssFilterFunctions(value: string, allowed: readonly string[], what: string): Record<string, number> {
-  const out: Record<string, number> = {};
-  const input = value.trim();
-  if (input === "none") return out;
-  let consumed = "";
-  for (const match of input.matchAll(/([a-z-]+)\(([^)]*)\)/g)) {
-    consumed += match[0];
-    const name = match[1]!;
-    if (!allowed.includes(name)) throw new TypeError(`${what} supports ${allowed.map(n => `${n}()`).join(" and ")} only, got ${name}()`);
-    const arg = match[2]!.trim();
-    out[name] = name === "blur" ? cssPx(arg, `${what} blur()`) : arg.endsWith("%") ? Number(arg.slice(0, -1)) / 100 : Number(arg);
-    if (!Number.isFinite(out[name])) throw new TypeError(`Invalid ${what}: ${value}`);
+/** CSS filter colour functions by their style key. */
+const COLOR_FILTERS: Record<string, keyof FilterObject> = {
+  grayscale: "grayscale", sepia: "sepia", saturate: "saturate", "hue-rotate": "hueRotate",
+  invert: "invert", brightness: "brightness", contrast: "contrast", opacity: "opacity",
+};
+const COLOR_FILTER_KEYS = new Set<string>(Object.values(COLOR_FILTERS));
+const ANGLE_DEGREES: Record<string, number> = { deg: 1, rad: 180 / Math.PI, grad: 0.9, turn: 360 };
+
+/** A colour function's amount: a number or a percentage (100% without one); `hue-rotate()` an angle in degrees. */
+function cssFilterAmount(name: string, args: string, what: string): number {
+  const arg = args.trim();
+  if (name === "hue-rotate") {
+    const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i.exec(arg);
+    if (arg === "") return 0;
+    if (!match || (match[2] === undefined && Number(match[1]) !== 0)) throw new TypeError(`${what} hue-rotate() needs an angle, got "${args}"`);
+    return Number(match[1]) * (match[2] ? ANGLE_DEGREES[match[2].toLowerCase()]! : 1);
   }
-  if (consumed.replace(/\s+/g, "") !== input.replace(/\s+/g, "")) throw new TypeError(`Invalid ${what}: ${value}`);
+  if (arg === "") return 1;
+  const match = /^\+?((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%)?$/i.exec(arg);
+  if (!match) throw new TypeError(`${what} ${name}() needs a number or percentage that is not negative, got "${args}"`);
+  return Number(match[1]) / (match[2] ? 100 : 1);
+}
+
+/** CSS `filter` functions in order: `blur(r)`, `drop-shadow(x y [blur] [colour])` and the colour functions. */
+function parseCssFilter(value: string, what: string): FilterFunction[] {
+  if (value.trim() === "none") return [];
+  const out: FilterFunction[] = [];
+  for (const [name, args] of cssCalls(value, what)) {
+    if (name === "blur") out.push({ blur: args === "" ? 0 : cssPx(args, `${what} blur()`) });
+    else if (name === "drop-shadow") {
+      const tokens = splitLayers(args.replace(/\s+(?![^(]*\))/g, ","));
+      const lengths: number[] = [];
+      // Without a colour, CSS casts the shadow in currentcolor.
+      let color = "currentColor";
+      for (const token of tokens) {
+        if (CSS_PX.test(token)) lengths.push(cssPx(token, "drop-shadow()"));
+        else color = /^currentcolor$/i.test(token) ? "currentColor" : token;
+      }
+      if (lengths.length < 2) throw new TypeError(`drop-shadow() needs an x and a y offset, got "${args}"`);
+      out.push({ dropShadow: { x: lengths[0]!, y: lengths[1]!, blur: lengths[2] ?? 0, color } });
+    } else if (COLOR_FILTERS[name]) out.push({ [COLOR_FILTERS[name]]: cssFilterAmount(name, args, what) } as FilterFunction);
+    else throw new TypeError(`${what} supports blur(), drop-shadow() and the colour functions only, got ${name}()`);
+  }
   return out;
+}
+
+/**
+ * The native form of a filter list: `{ blur?, dropShadow? }` where that object says the same
+ * (one function, or a shadow then a blur), else the list itself. A zero blur does nothing.
+ */
+function nativeFilter(list: readonly FilterFunction[]): FilterObject | FilterFunction[] | undefined {
+  const steps = list.filter(step => !("blur" in step) || step.blur);
+  const kinds = steps.map(step => Object.keys(step)[0]).join(" ");
+  if (!kinds) return undefined;
+  if (kinds === "blur" || kinds === "dropShadow" || kinds === "dropShadow blur") return Object.assign({}, ...steps) as FilterObject;
+  return steps;
 }
 
 /** Top-level `name(args)` calls of a CSS function list, parentheses nested in args kept. */
@@ -418,50 +458,48 @@ function cssCalls(value: string, what: string): [string, string][] {
   return calls;
 }
 
-/** CSS `filter`: `blur(r)` and `drop-shadow(x y [blur] [colour])`, e.g. `"drop-shadow(0 2px 6px #0008)"`. */
-function parseCssFilter(value: string): { blur?: number; dropShadow?: { x: number; y: number; blur: number; color: string } } {
-  if (value.trim() === "none") return {};
-  const out: { blur?: number; dropShadow?: { x: number; y: number; blur: number; color: string } } = {};
-  for (const [name, args] of cssCalls(value, "filter")) {
-    if (name === "blur") out.blur = cssPx(args, "filter blur()");
-    else if (name === "drop-shadow") {
-      const tokens = splitLayers(args.replace(/\s+(?![^(]*\))/g, ","));
-      const lengths: number[] = [];
-      let color = "#000000";
-      for (const token of tokens) {
-        if (CSS_PX.test(token)) lengths.push(cssPx(token, "drop-shadow()"));
-        else color = token;
-      }
-      if (lengths.length < 2) throw new TypeError(`drop-shadow() needs an x and a y offset, got "${args}"`);
-      out.dropShadow = { x: lengths[0]!, y: lengths[1]!, blur: lengths[2] ?? 0, color };
-    } else throw new TypeError(`filter supports blur() and drop-shadow() only, got ${name}()`);
-  }
-  return out;
-}
-
 /**
  * CSS conveniences with a native form: `backdropBlur`/`backdropFilter` become a plain
- * glass blur (no lens, no rim), `filter: "blur(…)"` an object, and several backgrounds
- * (`backgroundLayers`, or a comma list of gradients in `background`) a bottom
- * `background` under resolved `backgroundLayers` (first on top, as in CSS).
+ * glass blur (no lens, no rim) with its colour functions, `filter: "blur(…)"` an object or
+ * a list of functions, and several backgrounds (`backgroundLayers`, or a comma list of
+ * gradients in `background`) a bottom `background` under resolved `backgroundLayers` (first
+ * on top, as in CSS).
  */
-function resolveCssLayers(style: StateStyle, selected: ThemeDefinition): void {
+function resolveCssLayers(style: StateStyle, selected: ThemeDefinition, state: boolean): void {
   if (style.backdropBlur !== undefined || style.backdropFilter !== undefined) {
-    const backdrop = typeof style.backdropFilter === "string" ? cssFilterFunctions(style.backdropFilter, ["blur", "saturate"], "backdropFilter") : {};
-    const blur = style.backdropBlur ?? backdrop.blur;
-    if (blur !== undefined || backdrop.saturate !== undefined) {
-      style.glass = { blur: blur ?? 0, ...(backdrop.saturate !== undefined ? { saturate: backdrop.saturate } : {}), ...style.glass };
+    const steps = typeof style.backdropFilter === "string" ? parseCssFilter(style.backdropFilter, "backdropFilter") : [];
+    if (steps.some(step => "dropShadow" in step)) throw new TypeError("backdropFilter supports blur() and the colour functions only, got drop-shadow()");
+    // The blurs before any colour function are the glass's own, one blur whose variance is theirs
+    // added; the rest run after it in order (a later blur composes with it as the runtime does).
+    let lead = 0, variance = 0;
+    for (; lead < steps.length && "blur" in steps[lead]!; lead++) variance += (steps[lead] as { blur: number }).blur ** 2;
+    const rest = steps.slice(lead).filter(step => !("blur" in step) || step.blur) as BackdropFilterFunction[];
+    const blur = style.backdropBlur ?? (lead > 0 ? Math.sqrt(variance) : undefined);
+    // A lone saturate() after the blur keeps the glass's own `saturate`; more functions run as a list.
+    const only = rest.length === 1 && "saturate" in rest[0]! ? rest[0].saturate : undefined;
+    if (blur !== undefined || rest.length) {
+      style.glass = { blur: blur ?? 0, ...(only !== undefined ? { saturate: only } : rest.length ? { filter: rest } : {}), ...style.glass };
     }
     delete style.backdropBlur;
     delete style.backdropFilter;
   }
-  if (typeof style.filter === "string") {
-    const filter = parseCssFilter(style.filter);
-    if (filter.blur || filter.dropShadow) style.filter = filter;
-    else delete style.filter;
-  }
-  if (style.filter && typeof style.filter === "object" && typeof style.filter.dropShadow?.color === "string") {
-    style.filter = { ...style.filter, dropShadow: { ...style.filter.dropShadow, color: resolveThemeColor(cssColor(style.filter.dropShadow.color), selected) } };
+  if (style.filter !== undefined) {
+    const value = style.filter;
+    // An object with colour functions runs its keys in the order they are written.
+    const filter = typeof value === "string" ? nativeFilter(parseCssFilter(value, "filter"))
+      : Array.isArray(value) ? nativeFilter(value)
+      : value && typeof value === "object" && Object.keys(value).some(key => COLOR_FILTER_KEYS.has(key))
+        ? nativeFilter(Object.entries(value).map(([key, amount]) => ({ [key]: amount }) as FilterFunction))
+        : value;
+    const resolve = (step: FilterObject): FilterObject => typeof step.dropShadow?.color === "string"
+      ? { ...step, dropShadow: { ...step.dropShadow, color: /^\s*currentcolor\s*$/i.test(step.dropShadow.color) ? "currentColor" : resolveThemeColor(cssColor(step.dropShadow.color), selected) } }
+      : step;
+    // No function left is `none`: a state keeps it, as it clears the base filter; a base style
+    // drops it, as a filter there costs culling.
+    if (filter === undefined) {
+      if (state) style.filter = [];
+      else delete style.filter;
+    } else style.filter = Array.isArray(filter) ? filter.map(step => resolve(step as FilterObject) as FilterFunction) : filter && typeof filter === "object" ? resolve(filter) : filter;
   }
   // Per-side border colours (CSS border-top-color and kin), each a theme token or CSS colour.
   if (style.borderColors && typeof style.borderColors === "object") {
@@ -492,7 +530,7 @@ function resolveCssLayers(style: StateStyle, selected: ThemeDefinition): void {
 
 function resolveThemeStyleUncached(style: Style, selected: ThemeDefinition): Style {
   const resolved: Style = { ...style };
-  resolveCssLayers(resolved, selected);
+  resolveCssLayers(resolved, selected, false);
   for (const key of Object.keys(resolved) as (keyof Style)[]) {
     const value = resolved[key];
     if (typeof value === "string") (resolved as Record<string, unknown>)[key] = resolveStyleString(key, value, selected);
@@ -503,7 +541,7 @@ function resolveThemeStyleUncached(style: Style, selected: ThemeDefinition): Sty
     const value = style[state];
     if (!value) continue;
     const next = { ...value };
-    resolveCssLayers(next, selected);
+    resolveCssLayers(next, selected, true);
     for (const key of Object.keys(next) as (keyof typeof next)[]) {
       const stateValue = next[key];
       if (typeof stateValue === "string") {

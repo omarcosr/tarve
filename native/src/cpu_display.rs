@@ -427,6 +427,7 @@ fn hash_glass(hasher: &mut DefaultHasher, call: &GlassCall) {
         tint,
         opacity,
         params,
+        colors,
         merge,
         blend,
     } = call;
@@ -437,10 +438,13 @@ fn hash_glass(hasher: &mut DefaultHasher, call: &GlassCall) {
         .chain(tint)
         .chain([opacity])
         .chain(params)
+        .chain(colors.rows.iter().flatten())
+        .chain([&colors.shown])
         .chain([blend])
     {
         value.to_bits().hash(hasher);
     }
+    colors.pre.hash(hasher);
     merge.hash(hasher);
 }
 
@@ -989,9 +993,10 @@ impl PaintTarget for CpuRecorder<'_> {
         if !clips.is_empty() {
             self.glass_clips.push((self.glass.len(), clips));
         }
-        self.glass.push(call);
+        let reach = call.reach();
+        self.glass.push(call.clone());
         // A glass box shows what lies around it: it changes wherever its backdrop can.
-        self.push(DisplayItem::Glass { call }, hasher, call.reach());
+        self.push(DisplayItem::Glass { call }, hasher, reach);
     }
 
     fn draw_glyphs(

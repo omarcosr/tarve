@@ -67,20 +67,55 @@ export interface GlassMaterial {
   merge?: string;
   /** How far apart in px two merged boxes start bridging. Default 0 (touching). */
   blend?: number;
+  /**
+   * CSS `backdrop-filter` functions after `blur`, in order: the colour functions (after `saturate`)
+   * and further blurs, which compose with `blur` into one whose variance is theirs added. With
+   * `blur` 0, the colour functions before the list's first blur run before the blur. Each result
+   * is clamped, as CSS does. `opacity()` shows that share of the filtered backdrop over the
+   * unfiltered one.
+   */
+  filter?: BackdropFilterFunction[];
+}
+/** One CSS `backdrop-filter` function of a glass: a colour function or a blur (its radius in px). */
+export type BackdropFilterFunction = ColorFilterFunction | { blur: number };
+/**
+ * A CSS filter colour function, as Filter Effects defines it (in sRGB, as Chrome applies them).
+ * Amounts are fractions (1 is 100%; grayscale, invert, opacity and sepia stop at 1), `hueRotate`
+ * is in degrees.
+ */
+export type ColorFilterFunction =
+  | { grayscale: number } | { sepia: number } | { saturate: number } | { hueRotate: number }
+  | { invert: number } | { brightness: number } | { contrast: number } | { opacity: number };
+/** CSS `drop-shadow()`: offsets and blur radius in px; without `color` (or `"currentColor"`), the node's current colour. */
+export interface FilterDropShadow { x: number; y: number; blur?: number; color?: string }
+/** One CSS `filter` function: `blur` is the gaussian's standard deviation in px. */
+export type FilterFunction = { blur: number } | { dropShadow: FilterDropShadow } | ColorFilterFunction;
+/** The object form of `filter`: its functions run in the order its keys are written. */
+export interface FilterObject {
+  blur?: number; dropShadow?: FilterDropShadow;
+  grayscale?: number; sepia?: number; saturate?: number; hueRotate?: number;
+  invert?: number; brightness?: number; contrast?: number; opacity?: number;
 }
 export interface StateStyle {
   /** Liquid-glass material behind the box; `background` is its tint. */
   glass?: GlassMaterial;
   /** CSS `backdrop-filter: blur(n)`: what lies behind the box, blurred (a glass without lens or rim). */
   backdropBlur?: number;
-  /** CSS `backdrop-filter` with `blur()` and `saturate()`. */
+  /**
+   * CSS `backdrop-filter`: `blur()` and the colour functions of `filter` (`grayscale()`, `saturate()`,
+   * `opacity()`, …) in the order written (`"brightness(2) blur(8px)"` brightens before blurring).
+   */
   backdropFilter?: string;
   /**
-   * CSS `filter`: `"blur(12px)"`, `"drop-shadow(0 2px 6px #0008)"` or both, or the object form. A solid
-   * childless box blurs as it paints; anything else (children, text, images, an icon's shadow)
-   * is rasterized on the CPU through the filter and drawn as an image.
+   * CSS `filter`: `blur()`, `drop-shadow()`, `grayscale()`, `sepia()`, `saturate()`, `hue-rotate()`,
+   * `invert()`, `brightness()`, `contrast()` and `opacity()` in any order (`"grayscale(1) blur(4px)"`),
+   * the object form or a list of functions. A childless box whose paint the filter changes as it
+   * would a layer's (a solid fill, or draws whose colours no colour function clamps) blurs and
+   * recolours as it paints (`opacity()` fades it as one group, as `opacity` does); anything else
+   * (children, which may overlap, text, images, gradients, a drop shadow) is rasterized on the CPU
+   * through the filter and drawn as an image.
    */
-  filter?: string | { blur?: number; dropShadow?: { x: number; y: number; blur?: number; color: string } };
+  filter?: string | FilterObject | FilterFunction[];
   /**
    * CSS `mask-image` with a gradient (`"linear-gradient(to bottom, black 60%, transparent)"`):
    * the box and its content keep the gradient's alpha and nothing outside the box. The D3D11

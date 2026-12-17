@@ -20,6 +20,7 @@ use base64::Engine as _;
 mod baseline;
 mod child_ranges;
 mod collection;
+mod color_filters;
 mod deferral;
 mod deferred_layout;
 mod edit_menu;

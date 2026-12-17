@@ -4,8 +4,10 @@ pub(super) fn rgba_of(colour: Color) -> [f32; 4] {
     colour.components
 }
 
-/// `style.glass`: `{ blur, saturate?, refraction?, highlight?, magnify?, merge?, blend? }`;
-/// absent or invalid means no glass.
+/// `style.glass`: `{ blur, saturate?, refraction?, highlight?, magnify?, merge?, blend?, filter? }`;
+/// absent or invalid means no glass. `filter` runs after the glass's own blur: its colour
+/// functions and further blurs in order (blurs compose into one, whose variance is theirs added;
+/// without a blur of its own, the colour functions before the list's first blur run before it).
 pub(crate) fn glass_params(value: &Value) -> Option<crate::paint::GlassParams> {
     let object = value.as_object()?;
     let number = |key: &str, fallback: f32| {
@@ -21,6 +23,24 @@ pub(crate) fn glass_params(value: &Value) -> Option<crate::paint::GlassParams> {
         .and_then(Value::as_f64)
         .filter(|blur| blur.is_finite())? as f32;
     let blur = blur.max(0.0);
+    let list = object.get("filter").unwrap_or(&Value::Null);
+    let (mut variance, mut pre, mut blurred) = (f64::from(blur).powi(2), 0, blur > 0.0);
+    for (key, value) in filter_entries(list) {
+        if key == "blur" {
+            if let Some(extra) = value
+                .as_f64()
+                .filter(|extra| extra.is_finite() && *extra > 0.0)
+            {
+                variance += extra * extra;
+                blurred = true;
+            }
+        } else if !blurred && color_function(key, value).is_some() {
+            pre += 1;
+        }
+    }
+    // Without any blur, nothing runs before one.
+    let pre = if variance > 0.0 { pre } else { 0 };
+    let blur = variance.sqrt() as f32;
     Some(crate::paint::GlassParams {
         blur: blur.min(64.0),
         saturate: number("saturate", 1.0).min(4.0),
@@ -38,7 +58,75 @@ pub(crate) fn glass_params(value: &Value) -> Option<crate::paint::GlassParams> {
                 hasher.finish().max(1)
             }),
         blend: number("blend", 0.0).min(128.0),
+        backdrop: crate::paint::BackdropFilter::new(color_functions(list), pre),
     })
+}
+
+/// The one-key objects of a `filter` list (`[{ "grayscale": 1 }, { "blur": 4 }]`), in order.
+fn filter_entries(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_object()?.iter().next())
+        .map(|(key, value)| (key.as_str(), value))
+}
+
+/// A colour function of a `filter` list entry: amounts are not negative (an angle may be).
+fn color_function(key: &str, value: &Value) -> Option<(crate::paint::ColorFunction, f32)> {
+    let function = crate::paint::ColorFunction::named(key)?;
+    let amount = value.as_f64().filter(|amount| {
+        amount.is_finite() && (*amount >= 0.0 || function == crate::paint::ColorFunction::HueRotate)
+    })?;
+    Some((function, amount as f32))
+}
+
+/// The colour functions of a `filter` list, in order.
+pub(crate) fn color_functions(
+    value: &Value,
+) -> impl Iterator<Item = (crate::paint::ColorFunction, f32)> + '_ {
+    filter_entries(value).filter_map(|(key, value)| color_function(key, value))
+}
+
+/// `style.filter` as steps in device pixels (`scale` per CSS px): `{ blur?, dropShadow? }` (the
+/// shadow, then the blur), or a list of one-key functions in CSS order: `blur` (the standard
+/// deviation), `dropShadow` (`{ x, y, blur?, color? }`, blur a radius; without a colour or with
+/// `currentColor`, `current`, as CSS) or a colour function.
+pub(crate) fn filter_steps(
+    value: &Value,
+    scale: f64,
+    current: impl Fn() -> Color,
+) -> Vec<crate::paint::FilterStep> {
+    use crate::paint::FilterStep;
+    let step = |key: &str, value: &Value| match key {
+        "blur" => value
+            .as_f64()
+            .filter(|sigma| sigma.is_finite() && *sigma > 0.0)
+            .map(|sigma| FilterStep::Blur(sigma.min(200.0) * scale)),
+        "dropShadow" => {
+            let shadow = value.as_object()?;
+            let number = |key: &str| shadow.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            Some(FilterStep::DropShadow {
+                offset: Vec2::new(number("x") * scale, number("y") * scale),
+                sigma: number("blur").max(0.0) / 2.0 * scale,
+                color: match shadow.get("color").and_then(Value::as_str) {
+                    Some(colour) if !colour.eq_ignore_ascii_case("currentColor") => color(colour),
+                    _ => current(),
+                },
+            })
+        }
+        _ => color_function(key, value)
+            .map(|(function, amount)| FilterStep::Matrix(function.matrix(amount))),
+    };
+    match value {
+        Value::Object(object) => ["dropShadow", "blur"]
+            .into_iter()
+            .filter_map(|key| step(key, object.get(key)?))
+            .collect(),
+        _ => filter_entries(value)
+            .filter_map(|(key, value)| step(key, value))
+            .collect(),
+    }
 }
 
 pub(super) fn colour_from(values: &[f32]) -> Color {

@@ -286,6 +286,7 @@ fn paint_everything<P: PaintTarget>(target: &mut P) {
         magnify: 0.05,
         merge: 9,
         blend: 4.0,
+        backdrop: Default::default(),
     };
     target.glass(at, Rect::new(0.0, 0.0, 50.0, 20.0), 6.0, red, &glass);
 }

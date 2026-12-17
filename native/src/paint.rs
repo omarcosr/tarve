@@ -386,7 +386,7 @@ pub(crate) fn draw_bold_passes<P: PaintTarget + ?Sized>(
 }
 
 /// Liquid glass: how the pixels already painted under a box show through it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) struct GlassParams {
     /// Gaussian blur radius in CSS px (sigma = blur / 2).
     pub blur: f32,
@@ -403,6 +403,128 @@ pub(crate) struct GlassParams {
     pub merge: u64,
     /// How far apart in CSS px two merged boxes start bridging.
     pub blend: f32,
+    /// CSS `backdrop-filter` colour functions, run on the backdrop around its blur.
+    pub backdrop: BackdropFilter,
+}
+
+/// CSS `backdrop-filter` colour functions in order, each with its amount
+/// (`ColorFunction::matrix`): the first `pre` run before the blur, the rest after it.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub(crate) struct BackdropFilter {
+    functions: Arc<[(ColorFunction, f32)]>,
+    pre: usize,
+}
+
+/// `BackdropFilter` as the glass shaders run it: stages of rows R, G, B (the weights of R, G, B
+/// and a constant, each result clamped), the `pre` stages before the blur first; and the share
+/// of the filtered backdrop shown (`opacity()`).
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct BackdropStages {
+    pub rows: Arc<[[f32; 4]]>,
+    pub pre: usize,
+    pub shown: f32,
+}
+
+impl Default for BackdropStages {
+    fn default() -> Self {
+        Self {
+            rows: Arc::from([]),
+            pre: 0,
+            shown: 1.0,
+        }
+    }
+}
+
+impl BackdropStages {
+    /// Whether the backdrop goes through nothing: the glass shaders' plain variant draws it.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.shown >= 1.0
+    }
+
+    pub(crate) fn before_blur(&self) -> &[[f32; 4]] {
+        &self.rows[..self.pre * 3]
+    }
+
+    pub(crate) fn after_blur(&self) -> &[[f32; 4]] {
+        &self.rows[self.pre * 3..]
+    }
+}
+
+impl BackdropFilter {
+    pub(crate) fn new(
+        functions: impl IntoIterator<Item = (ColorFunction, f32)>,
+        pre: usize,
+    ) -> Self {
+        let functions: Arc<[(ColorFunction, f32)]> = functions.into_iter().collect();
+        let pre = pre.min(functions.len());
+        Self { functions, pre }
+    }
+
+    pub(crate) fn functions(&self) -> &[(ColorFunction, f32)] {
+        &self.functions
+    }
+
+    /// How many of the functions run before the blur.
+    pub(crate) fn pre(&self) -> usize {
+        self.pre
+    }
+
+    /// The stages the shaders run. Functions share a stage while what the stage so far makes
+    /// cannot leave 0..1, so one clamp at its end is the clamp after each of them; the
+    /// functions before the blur and those after it never share one.
+    pub(crate) fn stages(&self) -> BackdropStages {
+        type Affine3 = [[f32; 4]; 3];
+        fn compose(after: &Affine3, before: &Affine3) -> Affine3 {
+            std::array::from_fn(|row| {
+                let mut out = [0.0; 4];
+                for (column, value) in out.iter_mut().enumerate() {
+                    *value = (0..3)
+                        .map(|k| after[row][k] * before[k][column])
+                        .sum::<f32>()
+                        + if column == 3 { after[row][3] } else { 0.0 };
+                }
+                out
+            })
+        }
+        let leaves_range = |stage: &Affine3| {
+            stage.iter().any(|row| {
+                let high = row[3] + row[..3].iter().map(|w| w.max(0.0)).sum::<f32>();
+                let low = row[3] + row[..3].iter().map(|w| w.min(0.0)).sum::<f32>();
+                high > 1.0 + 1e-4 || low < -1e-4
+            })
+        };
+        let mut shown = 1.0;
+        let mut group = |functions: &[(ColorFunction, f32)]| {
+            let mut stages: Vec<Affine3> = Vec::new();
+            for &(function, amount) in functions {
+                if function == ColorFunction::Opacity {
+                    shown *= amount.min(1.0);
+                    continue;
+                }
+                let matrix = function.matrix(amount);
+                let step: Affine3 = std::array::from_fn(|row| {
+                    [
+                        matrix[row][0],
+                        matrix[row][1],
+                        matrix[row][2],
+                        matrix[row][4],
+                    ]
+                });
+                match stages.last_mut() {
+                    Some(last) if !leaves_range(last) => *last = compose(&step, last),
+                    _ => stages.push(step),
+                }
+            }
+            stages
+        };
+        let before = group(&self.functions[..self.pre]);
+        let after = group(&self.functions[self.pre..]);
+        BackdropStages {
+            rows: before.iter().chain(&after).flatten().copied().collect(),
+            pre: before.len(),
+            shown,
+        }
+    }
 }
 
 /// The padding-box corner radii: CSS shrinks each corner by the adjacent border
@@ -524,6 +646,13 @@ pub(crate) trait PaintTarget {
     /// `pop_transform`. Only [`TransformTarget`] implements it.
     fn push_transform(&mut self, _transform: Affine) {}
     fn pop_transform(&mut self) {}
+    /// CSS `filter` colour functions as a per-draw colour transform: every colour painted until
+    /// `pop_color_filter` goes through the colour rows of `matrices`, in order. True when the
+    /// target does it (only [`TransformTarget`]); images and videos keep their pixels.
+    fn push_color_filter(&mut self, _matrices: &[ColorMatrix]) -> bool {
+        false
+    }
+    fn pop_color_filter(&mut self) {}
     /// The node transforms pushed now, combined (what an image is drawn larger or smaller by).
     fn node_transform(&self) -> Affine {
         Affine::IDENTITY
@@ -702,6 +831,9 @@ pub(crate) struct TransformTarget<'a, P: PaintTarget> {
     stack: Vec<Affine>,
     /// Open scroll containers: whether the inner target took each one.
     scrolls: Vec<bool>,
+    /// Open colour filters (`push_color_filter`): each the matrices colours go through there,
+    /// the innermost filter's first.
+    colors: Vec<Vec<ColorMatrix>>,
 }
 
 impl<'a, P: PaintTarget> TransformTarget<'a, P> {
@@ -710,7 +842,14 @@ impl<'a, P: PaintTarget> TransformTarget<'a, P> {
             inner,
             stack: Vec::new(),
             scrolls: Vec::new(),
+            colors: Vec::new(),
         }
+    }
+
+    fn recolor(&self, color: Color) -> Color {
+        self.colors
+            .last()
+            .map_or(color, |matrices| recolor_rgb(matrices, color))
     }
 
     fn map(&self, transform: Affine) -> Affine {
@@ -727,10 +866,19 @@ impl<'a, P: PaintTarget> TransformTarget<'a, P> {
             let value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             value ^ (value >> 31)
         };
-        self.map(Affine::IDENTITY)
+        let key = self
+            .map(Affine::IDENTITY)
             .as_coeffs()
             .iter()
-            .fold(mix(key), |hash, value| mix(hash ^ value.to_bits()))
+            .fold(mix(key), |hash, value| mix(hash ^ value.to_bits()));
+        // What paints under a colour filter is recorded recoloured.
+        self.colors
+            .last()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .fold(key, |hash, value| mix(hash ^ u64::from(value.to_bits())))
     }
 }
 
@@ -753,16 +901,27 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
     }
 
     fn fill<S: Shape>(&mut self, fill: Fill, transform: Affine, color: Color, shape: &S) {
-        self.inner.fill(fill, self.map(transform), color, shape);
+        self.inner
+            .fill(fill, self.map(transform), self.recolor(color), shape);
     }
 
     fn fill_gradient<S: Shape>(&mut self, transform: Affine, gradient: &PaintGradient, shape: &S) {
+        let Some(matrices) = self.colors.last() else {
+            self.inner
+                .fill_gradient(self.map(transform), gradient, shape);
+            return;
+        };
+        let mut recolored = gradient.clone();
+        for stop in &mut recolored.stops {
+            stop.1 = recolor_rgb(matrices, stop.1);
+        }
         self.inner
-            .fill_gradient(self.map(transform), gradient, shape);
+            .fill_gradient(self.map(transform), &recolored, shape);
     }
 
     fn stroke<S: Shape>(&mut self, stroke: &Stroke, transform: Affine, color: Color, shape: &S) {
-        self.inner.stroke(stroke, self.map(transform), color, shape);
+        self.inner
+            .stroke(stroke, self.map(transform), self.recolor(color), shape);
     }
 
     fn fill_ring(
@@ -773,7 +932,7 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
         color: Color,
     ) {
         self.inner
-            .fill_ring(self.map(transform), outer, widths, color);
+            .fill_ring(self.map(transform), outer, widths, self.recolor(color));
     }
 
     fn push_clip<S: Shape>(&mut self, fill: Fill, transform: Affine, shape: &S) {
@@ -803,6 +962,17 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
 
     fn pop_transform(&mut self) {
         self.stack.pop();
+    }
+
+    fn push_color_filter(&mut self, matrices: &[ColorMatrix]) -> bool {
+        let mut chain = matrices.to_vec();
+        chain.extend(self.colors.last().into_iter().flatten());
+        self.colors.push(chain);
+        true
+    }
+
+    fn pop_color_filter(&mut self) {
+        self.colors.pop();
     }
 
     fn node_transform(&self) -> Affine {
@@ -865,7 +1035,7 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
             self.map(transform),
             area,
             rect,
-            color,
+            self.recolor(color),
             radius,
             std_dev,
             invert,
@@ -881,7 +1051,7 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
         radius: f64,
     ) {
         self.inner
-            .sharp_inset_shadow(self.map(transform), area, hole, color, radius);
+            .sharp_inset_shadow(self.map(transform), area, hole, self.recolor(color), radius);
     }
 
     fn outer_box_shadow(
@@ -898,7 +1068,7 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
             self.map(transform),
             area,
             rect,
-            color,
+            self.recolor(color),
             radius,
             std_dev,
             shape,
@@ -942,7 +1112,7 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
         glass: &GlassParams,
     ) {
         self.inner
-            .glass(self.map(transform), rect, radius, tint, glass);
+            .glass(self.map(transform), rect, radius, self.recolor(tint), glass);
     }
 
     fn draw_glyphs(
@@ -959,7 +1129,7 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
             font_size,
             normalized_coords,
             self.map(transform),
-            color,
+            self.recolor(color),
             glyphs,
         );
     }
@@ -983,7 +1153,7 @@ impl<P: PaintTarget> PaintTarget for TransformTarget<'_, P> {
             font_size,
             normalized_coords,
             self.map(transform),
-            color,
+            self.recolor(color),
             glyphs,
             &bold,
         );

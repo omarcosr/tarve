@@ -69,12 +69,9 @@ fn tab_order(tree: &mut Tree) -> Vec<String> {
 fn painted(tree: &mut Tree, id: &str) -> [u8; 4] {
     tree.compute(400.0, 400.0).unwrap();
     let rect = tree.entries[id].rect;
-    let filter = crate::paint::FilterSpec {
-        blur: 0.0,
-        shadow: None,
-    };
-    let pixels =
-        crate::paint::rasterize_filtered(400, 400, filter, |target| tree.paint(1.0, target));
+    let pixels = crate::paint::rasterize_filtered(400, 400, &Default::default(), |target| {
+        tree.paint(1.0, target)
+    });
     let at = ((rect.y0 as usize + 4) * 400 + rect.x0 as usize + 4) * 4;
     [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
 }

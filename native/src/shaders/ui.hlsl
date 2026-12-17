@@ -16,8 +16,22 @@ struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 color : CO
 cbuffer Target : register(b0) { float4 target; };
 Buffer<float4> states : register(t2);
 // Liquid glass: sigma, saturate, refraction, highlight | backdrop width, height, blurred backdrop bound
-// (0 none, 1 full resolution, 2 half), magnify.
+// (0 none, 1 full resolution, 2 half), magnify | backdrop region.
 cbuffer Glass : register(b1) { float4 glassA; float4 glassB; float4 glassRegion; };
+// Glass whose backdrop-filter has colour functions draws with ps_glass_filtered, which reads them
+// here: its stages before the blur, after it, the share of the filtered backdrop shown, and the
+// copy pixels per backdrop sample the stages before the blur run on | then the stages, rows R, G, B
+// each (weights of R, G, B and a constant; paint.rs `BackdropStages`).
+Buffer<float4> glassFilter : register(t3);
+// `c` through `count` stages from row `first`, each clamped.
+float3 glassStages(float3 c, int first, int count) {
+    for (int s = 0; s < count; s++) {
+        int r = first + s * 3;
+        float4 a = glassFilter.Load(r), b = glassFilter.Load(r + 1), d = glassFilter.Load(r + 2);
+        c = saturate(float3(dot(a.xyz, c), dot(b.xyz, c), dot(d.xyz, c)) + float3(a.w, b.w, d.w));
+    }
+    return c;
+}
 // Merged glass: shape count, bridge width | per shape: offset from the first one's
 // centre, half size | corner radius, opacity. Shape 0 is the quad's own box.
 cbuffer GlassShapes : register(b2) { float4 glassShapeInfo; float4 glassShapes[16]; };
@@ -116,6 +130,41 @@ float4 blurPass(float2 p, float2 dir, float sigma) {
     }
     return float4(sum / wsum, 1.0);
 }
+// A bilinear read at `q` (copy pixels) of the backdrop through the `pre` stages, on samples `d`
+// copy pixels apart, one per CSS px, as Vello's backdrop holds (glass.rs `gpu_scale`):
+// each sample the texel under its centre, through the stages before any blend, as they clamp. At a
+// fractional scale a texel straddling a CSS px edge blends both sides (CSS snaps that edge), and a
+// brightening stage would clamp the blend white. Texels stay in [lo, hi].
+float3 stagedSample(float2 q, float d, int2 lo, int2 hi, int pre) {
+    float2 t = q / d - 0.5; float2 b = floor(t); float2 f = t - b;
+    int2 b0 = clamp((int2)floor((b + 0.5) * d), lo, hi); int2 b1 = clamp((int2)floor((b + 1.5) * d), lo, hi);
+    float3 c00 = glassStages(tex0.Load(int3(b0.x, b0.y, 0)).rgb, 1, pre);
+    float3 c10 = glassStages(tex0.Load(int3(b1.x, b0.y, 0)).rgb, 1, pre);
+    float3 c01 = glassStages(tex0.Load(int3(b0.x, b1.y, 0)).rgb, 1, pre);
+    float3 c11 = glassStages(tex0.Load(int3(b1.x, b1.y, 0)).rgb, 1, pre);
+    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+}
+// The horizontal pass of a glass with stages before its blur (`ps_glass_filtered`): `blurPass`
+// with each texel through them first.
+float4 blurPassStaged(float2 p, float sigma) {
+    bool half = glassB.z > 1.5;
+    float2 s = half ? p * 2.0 : p;
+    float2 lo = glassRegion.xy + 0.5; float2 hi = glassRegion.zw - 0.5;
+    int2 tlo = (int2)glassRegion.xy; int2 thi = (int2)glassRegion.zw - 1;
+    int r = (int)min(ceil(sigma*3.0), 96.0);
+    float falloff = -1.0 / (2.0*sigma*sigma);
+    float4 head = glassFilter.Load(0); int pre = (int)head.x; float d = head.w;
+    float3 sum = stagedSample(clamp(s, lo, hi), d, tlo, thi, pre); float wsum = 1.0;
+    for (int k = 1; k <= r; k += 2) {
+        float w0 = exp(k*k*falloff);
+        float w1 = k + 1 <= r ? exp((k+1)*(k+1)*falloff) : 0.0;
+        float w = w0 + w1; float offset = k + w1 / w;
+        sum += (stagedSample(clamp(s + float2(offset, 0), lo, hi), d, tlo, thi, pre)
+            + stagedSample(clamp(s - float2(offset, 0), lo, hi), d, tlo, thi, pre)) * w;
+        wsum += 2.0 * w;
+    }
+    return float4(sum / wsum, 1.0);
+}
 // The copied backdrop at a window pixel; reads stay inside the copied region (the
 // rest of the scratch texture is stale).
 float3 backdropAt(float2 q) {
@@ -145,7 +194,8 @@ float sdGlass(float2 p, float4 box, float4 radii) {
 // backdrop slightly enlarged; over the curved edge the ray bends outward, pulling what
 // lies past the edge into the rim, with a trace of dispersion. The curve also reflects:
 // a Fresnel glow all round, a bright line at the edge and a window-like sheen top-left.
-float4 glassShade(PSIn i) {
+// `filtered`: the backdrop through the stages after the blur, a share of it shown (`glassFilter`).
+float4 glassShade(PSIn i, bool filtered) {
     float2 half_size = i.params.xy; float corner = i.params.z; float opacity = i.params.w;
     float4 box = float4(-half_size, half_size); float4 radii = i.shape;
     float sd = sdGlass(i.uv, box, radii);
@@ -170,7 +220,14 @@ float4 glassShade(PSIn i) {
         c.b = backdropAt(q + bend * (1.0 - 0.05 * curve)).b;
         float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
         c = lerp(luma.xxx, c, glassA.y);
-        col = lerp(c, i.color.rgb, i.color.a); alpha = 1.0;
+        if (filtered) {
+            float4 f = glassFilter.Load(0);
+            c = glassStages(c, 1 + (int)f.x * 3, (int)f.y);
+            // The tint over the backdrop, which shows `shown` of its filtered self over the frame.
+            float ta = i.color.a;
+            alpha = 1.0 - (1.0 - ta) * (1.0 - f.z);
+            col = (i.color.rgb * ta + c * (1.0 - ta) * f.z) / max(alpha, 1e-4);
+        } else { col = lerp(c, i.color.rgb, i.color.a); alpha = 1.0; }
     } else { col = i.color.rgb; alpha = i.color.a; }
     // The light comes from the top left; its reflection off the far side lights the bottom right.
     float2 light = float2(-0.55, -0.83);
@@ -207,7 +264,7 @@ float4 shade(PSIn i) {
     }
     if (i.mode > 9.5) return nv12(i);
     if (i.mode > 8.5) return float4(i.color.rgb, i.color.a*ringCoverage(i));
-    if (i.mode > 7.5) return glassShade(i);
+    if (i.mode > 7.5) return glassShade(i, false);
     if (i.mode > 6.5) return blurPass(i.pos.xy, float2(0,1), glassA.x);
     if (i.mode > 5.5) return blurPass(i.pos.xy, float2(1,0), glassA.x);
     // A solid rounded rectangle (circle, pill): uv is the offset from its centre in pixels;
@@ -243,5 +300,16 @@ float4 ps_main(PSIn i) : SV_TARGET {
     // quad, most of a large shadow's). Mode 0 also draws the stencil clips, whose pixels
     // must count whatever their alpha.
     if (i.mode > 0.5 && c.a <= 0.0) discard;
+    return c;
+}
+// The passes of a glass whose backdrop-filter has colour functions (modes 6 to 8): its own
+// shader, so glass without them pays nothing for them.
+float4 ps_glass_filtered(PSIn i) : SV_TARGET {
+    float4 c;
+    if (i.mode > 7.5) c = glassShade(i, true);
+    else if (i.mode > 6.5) c = blurPass(i.pos.xy, float2(0,1), glassA.x);
+    else c = blurPassStaged(i.pos.xy, glassA.x);
+    c.a *= clipCoverage(i) * maskCoverage(i);
+    if (c.a <= 0.0) discard;
     return c;
 }

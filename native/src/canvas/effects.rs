@@ -13,6 +13,8 @@
 //! amount), drop-shadow (x, y, σ, RGBA). Offsets and blurs are bitmap pixels whatever the
 //! transform, as HTML says.
 use super::*;
+pub(crate) use crate::paint::FilterStep as Filter;
+use crate::paint::{ColorFunction, recolor};
 use vello::kurbo::Vec2;
 
 /// `FILTER` function kinds.
@@ -43,20 +45,6 @@ pub(super) struct Shadow {
     offset: Vec2,
     /// Half the blur, as HTML says, up to `MAX_SHADOW_SIGMA`.
     sigma: f64,
-}
-
-/// A `filter` function.
-pub(super) enum Filter {
-    Blur(f64),
-    /// A colour matrix on straight-alpha channels, each result clamped: rows R, G, B, A,
-    /// columns R, G, B, A and a constant.
-    Matrix([[f32; 5]; 4]),
-    /// The image's alpha, offset and blurred, in a colour under the image.
-    DropShadow {
-        offset: Vec2,
-        sigma: f64,
-        color: Color,
-    },
 }
 
 /// The shadow, filter and compositing a list's ops draw with.
@@ -184,9 +172,20 @@ impl Reader<'_> {
             let kind = self.word()?;
             filters.push(match kind {
                 kind::BLUR => Filter::Blur(self.length()?.min(MAX_FILTER_SIGMA)),
-                kind::HUE_ROTATE => Filter::Matrix(hue_rotate(self.number()?.to_radians() as f32)),
+                kind::HUE_ROTATE => {
+                    Filter::Matrix(ColorFunction::HueRotate.matrix(self.number()? as f32))
+                }
                 kind::BRIGHTNESS..=kind::SEPIA => {
-                    Filter::Matrix(amount(kind, self.length()? as f32))
+                    let function = match kind {
+                        kind::BRIGHTNESS => ColorFunction::Brightness,
+                        kind::CONTRAST => ColorFunction::Contrast,
+                        kind::GRAYSCALE => ColorFunction::Grayscale,
+                        kind::INVERT => ColorFunction::Invert,
+                        kind::OPACITY => ColorFunction::Opacity,
+                        kind::SATURATE => ColorFunction::Saturate,
+                        _ => ColorFunction::Sepia,
+                    };
+                    Filter::Matrix(function.matrix(self.length()? as f32))
                 }
                 kind::DROP_SHADOW => Filter::DropShadow {
                     offset: Vec2::new(self.number()?, self.number()?),
@@ -207,107 +206,6 @@ impl Reader<'_> {
         }
         Ok(value)
     }
-}
-
-const IDENTITY: [[f32; 5]; 4] = [
-    [1.0, 0.0, 0.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0, 0.0, 0.0],
-    [0.0, 0.0, 1.0, 0.0, 0.0],
-    [0.0, 0.0, 0.0, 1.0, 0.0],
-];
-
-/// The colour matrix of a function of an amount, as Filter Effects defines it.
-fn amount(kind: u32, amount: f32) -> [[f32; 5]; 4] {
-    let mut matrix = IDENTITY;
-    let mut colours = |rows: [[f32; 3]; 3], constant: f32| {
-        for (row, values) in matrix.iter_mut().zip(rows) {
-            row[..3].copy_from_slice(&values);
-            row[4] = constant;
-        }
-    };
-    let scale = |value: f32| [[value, 0.0, 0.0], [0.0, value, 0.0], [0.0, 0.0, value]];
-    // Grayscale, invert, opacity and sepia stop at 100%.
-    let full = amount.min(1.0);
-    match kind {
-        kind::BRIGHTNESS => colours(scale(amount), 0.0),
-        kind::CONTRAST => colours(scale(amount), 0.5 - 0.5 * amount),
-        kind::INVERT => colours(scale(1.0 - 2.0 * full), full),
-        kind::GRAYSCALE => {
-            let s = 1.0 - full;
-            colours(
-                [
-                    [
-                        0.2126 + 0.7874 * s,
-                        0.7152 - 0.7152 * s,
-                        0.0722 - 0.0722 * s,
-                    ],
-                    [
-                        0.2126 - 0.2126 * s,
-                        0.7152 + 0.2848 * s,
-                        0.0722 - 0.0722 * s,
-                    ],
-                    [
-                        0.2126 - 0.2126 * s,
-                        0.7152 - 0.7152 * s,
-                        0.0722 + 0.9278 * s,
-                    ],
-                ],
-                0.0,
-            );
-        }
-        kind::SEPIA => {
-            let s = 1.0 - full;
-            colours(
-                [
-                    [0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s],
-                    [0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s],
-                    [0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s],
-                ],
-                0.0,
-            );
-        }
-        kind::SATURATE => {
-            let s = amount;
-            colours(
-                [
-                    [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
-                    [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
-                    [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
-                ],
-                0.0,
-            );
-        }
-        kind::OPACITY => matrix[3][3] = full,
-        _ => {}
-    }
-    matrix
-}
-
-/// `hue-rotate` by `angle` radians.
-fn hue_rotate(angle: f32) -> [[f32; 5]; 4] {
-    let (sin, cos) = angle.sin_cos();
-    let mut matrix = IDENTITY;
-    let rows = [
-        [
-            0.213 + cos * 0.787 - sin * 0.213,
-            0.715 - cos * 0.715 - sin * 0.715,
-            0.072 - cos * 0.072 + sin * 0.928,
-        ],
-        [
-            0.213 - cos * 0.213 + sin * 0.143,
-            0.715 + cos * 0.285 + sin * 0.140,
-            0.072 - cos * 0.072 - sin * 0.283,
-        ],
-        [
-            0.213 - cos * 0.213 - sin * 0.787,
-            0.715 - cos * 0.715 + sin * 0.715,
-            0.072 + cos * 0.928 + sin * 0.072,
-        ],
-    ];
-    for (row, values) in matrix.iter_mut().zip(rows) {
-        row[..3].copy_from_slice(&values);
-    }
-    matrix
 }
 
 /// What a stroke of `path` (bitmap pixels) with the pen `style` under `ctm` covers, or more.
@@ -513,7 +411,7 @@ fn pixmap(channels: &[f32], width: u16, height: u16) -> Pixmap {
 }
 
 /// `drawn` through the filter functions, in order.
-fn filtered(drawn: &Pixmap, filters: &[Filter]) -> Option<Pixmap> {
+pub(crate) fn filtered(drawn: &Pixmap, filters: &[Filter]) -> Option<Pixmap> {
     let (width, height) = (drawn.width(), drawn.height());
     let (w, h) = (usize::from(width), usize::from(height));
     let bytes = drawn.data_as_u8_slice();
@@ -603,22 +501,8 @@ fn recolour(channels: &mut [f32], matrix: &[[f32; 5]; 4]) {
         if alpha <= 0.0 {
             continue;
         }
-        let straight = [
-            pixel[0] / alpha,
-            pixel[1] / alpha,
-            pixel[2] / alpha,
-            alpha,
-            1.0,
-        ];
-        let mut out = [0.0f32; 4];
-        for (value, row) in out.iter_mut().zip(matrix) {
-            *value = row
-                .iter()
-                .zip(straight)
-                .map(|(weight, channel)| weight * channel)
-                .sum::<f32>()
-                .clamp(0.0, 1.0);
-        }
+        let straight = [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha, alpha];
+        let out = recolor(matrix, straight);
         let alpha = out[3];
         *pixel = [out[0] * alpha, out[1] * alpha, out[2] * alpha, alpha];
     }

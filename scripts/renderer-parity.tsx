@@ -57,12 +57,22 @@ const box = (left: number, top: number, style: Style): Style => ({ position: "ab
 
 function BlurPairs() {
   return (
-    <View style={{ position: "relative", width: 448, height: ROW * PAIRS.length }}>
+    <View style={{ position: "relative", width: 448, height: ROW * PAIRS.length + 48 }}>
       {stripes(PAIRS.length)}
+      <View style={{ position: "absolute", left: 0, top: ROW * PAIRS.length, width: 176, height: 48, background: "linear-gradient(#f59e0b, #2563eb)" }} />
+      {/* 2 px stripes under `staged`: a function before the blur clamps each pixel, not the blend of two. */}
+      {Array.from({ length: 30 }, (_, i) =>
+        <View key={`staged-${i}`} style={{ position: "absolute", left: 200 + i * 4, top: ROW * PAIRS.length, width: 2, height: 48, background: "#404040" }} />)}
       {PAIRS.flatMap((pair, row) => [
         <View key={`${pair.name}-left`} id={`${pair.name}-left`} style={box(0, row * ROW, pair.left)} />,
         <View key={`${pair.name}-right`} id={`${pair.name}-right`} style={box(264, row * ROW, pair.right)} />,
       ])}
+      {/* Backdrop colour functions, over a gradient painted before the first glass box like the stripes. */}
+      <View style={{ position: "absolute", left: 12, top: ROW * PAIRS.length + 8, width: 40, height: 32, backdropFilter: "grayscale(1) invert(1) brightness(1.2)" }} />
+      {/* More functions than a few, each clamped; and functions on both sides of the blur. */}
+      <View style={{ position: "absolute", left: 68, top: ROW * PAIRS.length + 8, width: 40, height: 32, backdropFilter: "brightness(2) brightness(2) brightness(2) brightness(2) brightness(0.5) sepia(0.5)" }} />
+      <View style={{ position: "absolute", left: 124, top: ROW * PAIRS.length + 8, width: 40, height: 32, backdropFilter: "brightness(1.6) blur(4px) contrast(1.3)" }} />
+      <View id="staged" style={{ position: "absolute", left: 236, top: ROW * PAIRS.length + 8, width: 40, height: 32, backdropFilter: "brightness(2) blur(8px)" }} />
     </View>
   );
 }
@@ -94,7 +104,7 @@ function GlassCases() {
 
 function Scene() {
   return (
-    <Window title="Renderer parity" width={WIDTH} height={700} resizable={false} style={{ background: "#f4f4f5" }}>
+    <Window title="Renderer parity" width={WIDTH} height={780} resizable={false} style={{ background: "#f4f4f5" }}>
       <Row padding={16} gap={16} align="start">
       <Column gap={12}>
         <Row gap={12}>
@@ -119,6 +129,17 @@ function Scene() {
           ctx.fillStyle = radial;
           ctx.beginPath(); ctx.moveTo(0, 28); ctx.lineTo(172, 28); ctx.fill();
         }} />
+        <Row gap={12}>
+          {/* Colour filters: per draw on a solid box, through a layer with children, a gradient or a backdrop. */}
+          <View style={{ width: 64, height: 48, radius: 8, background: "#dc2626", filter: "hue-rotate(120deg) saturate(2) brightness(0.9)" }} />
+          <View style={{ width: 64, height: 48, radius: 8, background: "linear-gradient(90deg, #7c3aed, #06b6d4)", filter: "sepia(0.7) contrast(1.5)" }} />
+          <View style={{ width: 64, height: 48, background: "#16a34a", filter: "invert(1) opacity(0.6)" }}>
+            <View style={{ width: 32, height: 24, background: "#f59e0b" }} />
+          </View>
+          <View style={{ width: 64, height: 48, background: "#2563eb", filter: "grayscale(1) blur(2px)" }} />
+          {/* A border a colour function clamps where it meets the background: through a layer. */}
+          <View style={{ width: 64, height: 48, radius: 12, background: "#202020", borderWidth: 4, borderColor: "#e0e0e0", filter: "brightness(2)" }} />
+        </Row>
         <Text style={{ fontSize: 22, fontWeight: 700, foreground: "#111827" }}>Tarve renders this twice</Text>
         <Text style={{ fontSize: 14, foreground: "#374151" }}>Regular text, numbers 0123456789 and punctuation: ,.;!?</Text>
         <BlurPairs />
@@ -154,7 +175,7 @@ async function capture(renderer: Renderer, path: string): Promise<void> {
       if (!node) throw new Error(`no node ${id}`);
       return [node.x, node.y, node.width, node.height];
     };
-    const boxes = Object.fromEntries(BOX_IDS.map(id => [id, box(id)]));
+    const boxes = Object.fromEntries([...BOX_IDS, "staged"].map(id => [id, box(id)]));
     // The snapshot names its backend beyond the typed fields.
     const report: Capture = { renderer: (previous as unknown as { renderer: string }).renderer, boxes };
     writeFileSync(path + ".json", JSON.stringify(report));
@@ -200,6 +221,18 @@ function contrast(image: RgbaImage, scale: number, x0: number, x1: number, y: nu
   for (let x = Math.round(x0 * scale); x < Math.round(x1 * scale) - 1; x++) {
     sum += Math.abs(image.rgba[(row + x) * 4 + 1]! - image.rgba[(row + x + 1) * 4 + 1]!);
     count++;
+  }
+  return sum / count;
+}
+
+/** Mean green level of the logical rectangle `x, y, width, height`. */
+function mean(image: RgbaImage, scale: number, x: number, y: number, width: number, height: number): number {
+  let sum = 0, count = 0;
+  for (let row = Math.round(y * scale); row < Math.round((y + height) * scale); row++) {
+    for (let column = Math.round(x * scale); column < Math.round((x + width) * scale); column++) {
+      sum += image.rgba[(row * image.width + column) * 4 + 1]!;
+      count++;
+    }
   }
   return sum / count;
 }
@@ -282,6 +315,13 @@ images.forEach((image, index) => {
     failures.push(`${name}: fused-clipped: the stripes keep ${fusedClipped.first.toFixed(2)} of their contrast under the first box, ${fusedClipped.inside.toFixed(2)} under the second inside the clip and ${fusedClipped.outside.toFixed(2)} past the clip`);
   }
   if (index === 0) return;
+  // Too few pixels for the image-wide ratio to see: the inside of `staged` on its own.
+  const staged = (picture: RgbaImage) => {
+    const [x, y, width, height] = reports[0]!.boxes.staged!;
+    return mean(picture, scale, x + 8, y + 8, width - 16, height - 16);
+  };
+  const stagedGap = Math.abs(staged(image) - staged(images[0]!));
+  if (stagedGap > 6) failures.push(`${name}: the backdrop brightened before its blur averages ${staged(image).toFixed(1)} inside \`staged\`, cpu ${staged(images[0]!).toFixed(1)} (allowed 6 apart)`);
   const result = compareRgbaImages(image, images[0]!, { threshold: THRESHOLD });
   console.log(JSON.stringify({ renderer: name, ...result, threshold: THRESHOLD, maxRatio: MAX_RATIO }));
   if (result.differenceRatio > MAX_RATIO) {

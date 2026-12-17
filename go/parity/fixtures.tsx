@@ -45,6 +45,19 @@ export const fixtures: Record<string, () => unknown> = {
       <Glass variant="clear" appearance="dark" merge="bar" shadow={false}><View style={{ width: 10, height: 10 }} /></Glass>
     </Window>
   ),
+  filters: () => (
+    <Window title="filters" width={800} height={600}>
+      <View id="order" style={{ filter: "sepia(50%) blur(4px) hue-rotate(0.25turn) drop-shadow(1px 2px 3px rgba(255, 0, 0, 0.5)) opacity(.5)" }} />
+      <View id="colours" style={{ filter: "grayscale() invert(1) brightness(120%) contrast(0.8) saturate(2) hue-rotate(-90deg)", hover: { filter: "grayscale(0)" } }} />
+      <View id="legacy" style={{ filter: "drop-shadow(0 2px 6px #00000080) blur(2px)" }} />
+      <View id="none" style={{ filter: "blur(0) " }} />
+      <View id="backdrop" style={{ backdropFilter: "blur(10px) grayscale(1) brightness(80%)" }} />
+      <View id="saturate" style={{ backdropFilter: "saturate(1.5)" }} />
+      <View id="current" style={{ filter: "drop-shadow(1px 2px) drop-shadow(0 1px 2px CurrentColor)", focus: { filter: "drop-shadow(0 0 4px)" } }} />
+      <View id="ordered" style={{ backdropFilter: "brightness(2) blur(8px) sepia(1)", hover: { backdropFilter: "blur(6px) blur(8px) invert(1)" } }} />
+      <View id="beforeBlur" style={{ backdropFilter: "saturate(2) blur(4px)" }} />
+    </Window>
+  ),
   biglist: () => (
     <Window title="big" width={800} height={600}>
       <Column>

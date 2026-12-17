@@ -68,6 +68,7 @@ const STATIC: Record<string, Out> = {
   "outline-none": { outlineStyle: "none" }, "outline-hidden": { outlineStyle: "none" }, "outline-solid": { outlineStyle: "solid" }, "outline-dashed": { outlineStyle: "dashed" }, "outline-dotted": { outlineStyle: "dotted" },
   "line-clamp-none": { lineClamp: undefined },
   "shadow-none": { boxShadow: "none" },
+  "filter-none": { filter: undefined }, "backdrop-filter-none": { glass: undefined },
 };
 
 function arbitrary(value: string): string | undefined {
@@ -249,9 +250,23 @@ const HANDLERS: Record<string, Handler> = {
   },
   blur: (out, value) => {
     const blur = value === "" ? 8 : BLURS[value] ?? px(arbitrary(value) ?? "");
-    if (blur !== undefined) out.filter = blur ? { blur } : undefined;
+    if (blur !== undefined) setFilter(out, "blur", blur || undefined);
   },
-  "backdrop-saturate": (out, value) => { const n = number(value); if (n !== undefined) setGlass(out, { saturate: n / 100 }); },
+  grayscale: (out, value) => setFilter(out, "grayscale", filterAmount(value, 1)),
+  sepia: (out, value) => setFilter(out, "sepia", filterAmount(value, 1)),
+  invert: (out, value) => setFilter(out, "invert", filterAmount(value, 1)),
+  saturate: (out, value) => setFilter(out, "saturate", filterAmount(value)),
+  brightness: (out, value) => setFilter(out, "brightness", filterAmount(value)),
+  contrast: (out, value) => setFilter(out, "contrast", filterAmount(value)),
+  "hue-rotate": (out, value, negative) => setFilter(out, "hueRotate", filterAngle(value, negative)),
+  "backdrop-saturate": (out, value) => setBackdropFilter(out, "saturate", filterAmount(value)),
+  "backdrop-grayscale": (out, value) => setBackdropFilter(out, "grayscale", filterAmount(value, 1)),
+  "backdrop-sepia": (out, value) => setBackdropFilter(out, "sepia", filterAmount(value, 1)),
+  "backdrop-invert": (out, value) => setBackdropFilter(out, "invert", filterAmount(value, 1)),
+  "backdrop-brightness": (out, value) => setBackdropFilter(out, "brightness", filterAmount(value)),
+  "backdrop-contrast": (out, value) => setBackdropFilter(out, "contrast", filterAmount(value)),
+  "backdrop-opacity": (out, value) => setBackdropFilter(out, "opacity", filterAmount(value)),
+  "backdrop-hue-rotate": (out, value, negative) => setBackdropFilter(out, "hueRotate", filterAngle(value, negative)),
   "text-shadow": (out, value) => {
     const named = TEXT_SHADOWS[value];
     if (named !== undefined) { out.textShadow = named; return; }
@@ -505,6 +520,9 @@ function applyUtility(out: Out, utility: string): void {
     // `origin-*` joins the transform instead of replacing it.
     if (fixed.transform) { setTransform(out, fixed.transform as Transform); return; }
     Object.assign(out, fixed);
+    // `filter-none` and `backdrop-filter-none` clear every function, the element's too.
+    if (Object.hasOwn(fixed, "filter")) delete out[FILTER_SET];
+    if (Object.hasOwn(fixed, "glass")) delete out[BACKDROP_SET];
     return;
   }
   for (const prefix of PREFIXES) {
@@ -538,6 +556,7 @@ function compile(classes: string): Out {
     applyUtility(target, utility);
   }
   for (const wrapper of wrappers) finishGradients(wrapper);
+  finishFilters(out);
   return out;
 }
 
@@ -614,6 +633,177 @@ function finishShadow(out: Out): void {
 
 function setGlass(out: Out, patch: { blur?: number; saturate?: number }): void {
   out.glass = { blur: 0, ...(typeof out.glass === "object" && out.glass ? out.glass as object : {}), ...patch };
+  for (const key of Object.keys(patch)) touch(out, BACKDROP_SET, key);
+}
+
+/**
+ * The `filter` and `backdrop-filter` functions a style's classes set or removed. Tailwind
+ * composes both from one variable per function, so a variant (`hover:grayscale`) adds to the
+ * functions the element has (`blur-sm`) instead of replacing them (`finishFilters`).
+ */
+const FILTER_SET = "\0filter";
+const BACKDROP_SET = "\0backdrop";
+function touch(out: Out, set: string, key: string): void {
+  ((out[set] as Set<string> | undefined) ?? (out[set] = new Set<string>()) as Set<string>).add(key);
+}
+
+/** A filter amount class: `-50` is 50%, `-[0.5]` and `-[50%]` as written; the bare class is `fallback`. */
+function filterAmount(value: string, fallback?: number): number | undefined {
+  if (value === "") return fallback;
+  const raw = arbitrary(value);
+  if (raw === undefined) return /^\d+$/.test(value) ? Number(value) / 100 : undefined;
+  const match = /^(\d*\.?\d+)(%)?$/.exec(raw);
+  return match ? Number(match[1]) / (match[2] ? 100 : 1) : undefined;
+}
+
+const ANGLE_UNITS: Record<string, number> = { deg: 1, rad: 180 / Math.PI, grad: 0.9, turn: 360 };
+/** `hue-rotate-15` and `hue-rotate-[0.5turn]` in degrees. */
+function filterAngle(value: string, negative: boolean): number | undefined {
+  const raw = arbitrary(value);
+  const match = raw === undefined ? /^(\d+)()$/.exec(value) : /^(-?\d*\.?\d+)(deg|rad|grad|turn)?$/.exec(raw);
+  if (!match) return undefined;
+  const degrees = Number(match[1]) * (match[2] ? ANGLE_UNITS[match[2]]! : 1);
+  return negative ? -degrees : degrees;
+}
+
+type FilterStep = Record<string, unknown>;
+const stepKey = (step: FilterStep) => Object.keys(step)[0]!;
+/** The order Tailwind's `filter` and `backdrop-filter` list their functions in, whatever order the classes come in. */
+const FILTER_ORDER = ["blur", "brightness", "contrast", "grayscale", "hueRotate", "invert", "saturate", "sepia", "dropShadow"];
+const BACKDROP_ORDER = ["brightness", "contrast", "grayscale", "hueRotate", "invert", "opacity", "saturate", "sepia"];
+const inOrder = (order: string[]) => (a: FilterStep, b: FilterStep) => order.indexOf(stepKey(a)) - order.indexOf(stepKey(b));
+
+/** A style's `filter` as one-function steps. */
+function filterSteps(filter: unknown): FilterStep[] {
+  return Array.isArray(filter) ? filter as FilterStep[]
+    : filter && typeof filter === "object" ? Object.entries(filter).map(([name, value]) => ({ [name]: value })) : [];
+}
+
+/** `filter` steps in Tailwind's order: a lone blur stays `{ blur }`. */
+function filterValue(steps: FilterStep[]): unknown {
+  steps.sort(inOrder(FILTER_ORDER));
+  return steps.length === 0 ? undefined : steps.length === 1 && stepKey(steps[0]!) === "blur" ? steps[0] : steps;
+}
+
+/** Sets (or with `undefined` removes) one `filter` function. */
+function setFilter(out: Out, key: string, amount: number | undefined): void {
+  const steps = filterSteps(out.filter).filter(step => stepKey(step) !== key);
+  if (amount !== undefined) steps.push({ [key]: amount });
+  out.filter = filterValue(steps);
+  touch(out, FILTER_SET, key);
+}
+
+/** A glass's `backdrop-filter` as one-function steps, its blur first. */
+function backdropSteps(glass: unknown): FilterStep[] {
+  if (!glass || typeof glass !== "object") return [];
+  const { blur, saturate, filter } = glass as { blur?: number; saturate?: number; filter?: FilterStep[] };
+  return [...(blur ? [{ blur }] : []), ...(saturate !== undefined ? [{ saturate }] : []), ...(filter ?? [])];
+}
+
+/** The glass of `backdrop-filter` steps in Tailwind's order: a lone saturate is its `saturate`. */
+function glassValue(steps: FilterStep[], base: Out = {}): Out {
+  const glass: Out = { ...base, blur: (steps.find(step => stepKey(step) === "blur")?.blur as number | undefined) ?? 0 };
+  delete glass.saturate;
+  delete glass.filter;
+  const functions = steps.filter(step => stepKey(step) !== "blur").sort(inOrder(BACKDROP_ORDER));
+  if (functions.length === 1 && stepKey(functions[0]!) === "saturate") glass.saturate = functions[0]!.saturate;
+  else if (functions.length) glass.filter = functions;
+  return glass;
+}
+
+/** Sets one `backdrop-filter` colour function of the glass. */
+function setBackdropFilter(out: Out, key: string, amount: number | undefined): void {
+  if (amount === undefined) return;
+  const glass = typeof out.glass === "object" && out.glass ? out.glass as Out : {};
+  const steps = backdropSteps(glass).filter(step => stepKey(step) !== key);
+  steps.push({ [key]: amount });
+  out.glass = glassValue(steps, glass);
+  touch(out, BACKDROP_SET, key);
+}
+
+type FilterLists = { filter: FilterStep[]; backdrop: FilterStep[] };
+
+/** What a class set on one style for its filters, before `finishFilters` combines it. */
+interface FilterTouch { filterSet?: Set<string>; filter?: unknown; hasFilter: boolean; backdropSet?: Set<string>; glass?: unknown; hasGlass: boolean }
+
+function filterTouch(style: Out): FilterTouch | undefined {
+  const touch: FilterTouch = {
+    filterSet: style[FILTER_SET] as Set<string> | undefined, filter: style.filter, hasFilter: Object.hasOwn(style, "filter"),
+    backdropSet: style[BACKDROP_SET] as Set<string> | undefined, glass: style.glass, hasGlass: Object.hasOwn(style, "glass"),
+  };
+  return touch.hasFilter || touch.filterSet || touch.hasGlass || touch.backdropSet ? touch : undefined;
+}
+
+/**
+ * `outer`'s filter classes under `style`'s, as both apply at once (`hover:invert` and
+ * `md:hover:sepia` on a wide window): `style`'s own win per function.
+ */
+function underlay(style: Out, outer: FilterTouch): void {
+  const own = filterTouch(style);
+  if (!own?.hasFilter && !own?.filterSet) {
+    if (outer.hasFilter) style.filter = outer.filter;
+    if (outer.filterSet) style[FILTER_SET] = new Set(outer.filterSet);
+  } else if (own.filterSet && outer.filterSet) {
+    const mine = filterSteps(style.filter);
+    style.filter = [...filterSteps(outer.filter).filter(step => !own.filterSet!.has(stepKey(step))), ...mine];
+    style[FILTER_SET] = new Set([...outer.filterSet, ...own.filterSet]);
+  }
+  if (!own?.hasGlass && !own?.backdropSet) {
+    if (outer.hasGlass) style.glass = outer.glass;
+    if (outer.backdropSet) style[BACKDROP_SET] = new Set(outer.backdropSet);
+  } else if (own.backdropSet && outer.backdropSet) {
+    const glass = (style.glass ?? {}) as Out;
+    const mine = backdropSteps(glass);
+    style.glass = glassValue([...backdropSteps(outer.glass).filter(step => !own.backdropSet!.has(stepKey(step))), ...mine], glass);
+    style[BACKDROP_SET] = new Set([...outer.backdropSet, ...own.backdropSet]);
+  }
+}
+
+/**
+ * Variants add their filter functions to those the element has: each state of `out` (and of
+ * its wrappers, `md:`, `dark:`, which add to what they wrap) takes the functions `inherited`
+ * and `out` set but the ones it sets or removes itself. A wrapper that sets functions also
+ * takes the states `outer` set, composed with its own: the reconciler merges a wrapper's
+ * state over the element's, and a state's filter replaces the whole list.
+ */
+function finishFilters(out: Out, inherited: FilterLists = { filter: [], backdrop: [] }, outer: Partial<Record<string, FilterTouch>> = {}): void {
+  const combine = (style: Out, base: FilterLists) => {
+    const own = { filter: style[FILTER_SET] as Set<string> | undefined, backdrop: style[BACKDROP_SET] as Set<string> | undefined };
+    delete style[FILTER_SET];
+    delete style[BACKDROP_SET];
+    const filter = own.filter
+      ? [...base.filter.filter(step => !own.filter!.has(stepKey(step))), ...filterSteps(style.filter)]
+      : Object.hasOwn(style, "filter") ? filterSteps(style.filter) : base.filter;
+    const backdrop = own.backdrop
+      ? [...base.backdrop.filter(step => !own.backdrop!.has(stepKey(step))), ...backdropSteps(style.glass)]
+      : Object.hasOwn(style, "glass") ? backdropSteps(style.glass) : base.backdrop;
+    // A style its classes leave with no function says so, whatever it inherits here: the wire
+    // drops `undefined`, which would keep functions from the base or a sibling wrapper
+    // (`hover:blur-none`, `md:blur-sm dark:hover:blur-none`).
+    if (own.filter || Object.hasOwn(style, "filter")) {
+      if (!filter.length) style.filter = [];
+      else if (own.filter) style.filter = filterValue([...filter]);
+    }
+    if (own.backdrop || Object.hasOwn(style, "glass")) {
+      if (!backdrop.length) style.glass = {};
+      else if (own.backdrop) style.glass = glassValue([...backdrop], style.glass as Out);
+    }
+    return { filter, backdrop };
+  };
+  const touches: Partial<Record<string, FilterTouch>> = { ...outer };
+  for (const state of Object.values(STATE_VARIANTS)) {
+    const touch = out[state] ? filterTouch(out[state] as Out) : undefined;
+    if (touch) touches[state] = touch;
+  }
+  const setsFunctions = filterTouch(out) !== undefined;
+  for (const state of Object.values(STATE_VARIANTS)) {
+    const from = outer[state];
+    if (!from || !setsFunctions) continue;
+    underlay((out[state] ??= {}) as Out, from);
+  }
+  const effective = combine(out, inherited);
+  for (const state of Object.values(STATE_VARIANTS)) if (out[state]) combine(out[state] as Out, effective);
+  for (const wrapper of new Set(Object.values(WRAPPER_VARIANTS))) if (out[wrapper]) finishFilters(out[wrapper] as Out, effective, touches);
 }
 
 function gradientOf(out: Out): PendingGradient {

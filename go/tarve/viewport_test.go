@@ -67,6 +67,46 @@ func TestCssDropShadowFilter(t *testing.T) {
 	}
 }
 
+func TestCssDropShadowWithoutAColourCastsCurrentColor(t *testing.T) {
+	style := resolveThemeStyle(S{"filter": "drop-shadow(1px 2px)"}, LightTheme)
+	if c := style["filter"].(S)["dropShadow"].(S)["color"]; c != "currentColor" {
+		t.Fatalf("drop-shadow colour %v", c)
+	}
+}
+
+func TestCssBackdropBlurRunsWhereItIsWritten(t *testing.T) {
+	before := resolveThemeStyle(S{"backdropFilter": "brightness(2) blur(8px)"}, LightTheme)["glass"].(S)
+	steps := before["filter"].([]any)
+	if before["blur"] != 0.0 || len(steps) != 2 || steps[0].(S)["brightness"] != 2.0 || steps[1].(S)["blur"] != 8.0 {
+		t.Fatalf("brightness then blur %v", before)
+	}
+	after := resolveThemeStyle(S{"backdropFilter": "blur(8px) brightness(2)"}, LightTheme)["glass"].(S)
+	if after["blur"] != 8.0 || len(after["filter"].([]any)) != 1 {
+		t.Fatalf("blur then brightness %v", after)
+	}
+	if two := resolveThemeStyle(S{"backdropFilter": "blur(6px) blur(8px)"}, LightTheme)["glass"].(S); two["blur"] != 10.0 {
+		t.Fatalf("two blurs %v", two)
+	}
+}
+
+func TestCssColourFiltersKeepTheirOrder(t *testing.T) {
+	style := resolveThemeStyle(S{"filter": "grayscale(50%) blur(3px) hue-rotate(0.5turn)", "backdropFilter": "invert() saturate(2)"}, LightTheme)
+	f := style["filter"].([]any)
+	if len(f) != 3 || f[0].(S)["grayscale"] != 0.5 || f[1].(S)["blur"] != 3.0 || f[2].(S)["hueRotate"] != 180.0 {
+		t.Fatalf("filter %v", f)
+	}
+	backdrop := style["glass"].(S)["filter"].([]any)
+	if len(backdrop) != 2 || backdrop[0].(S)["invert"] != 1.0 || backdrop[1].(S)["saturate"] != 2.0 {
+		t.Fatalf("glass %v", style["glass"])
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("a negative amount compiled")
+		}
+	}()
+	resolveThemeStyle(S{"filter": "contrast(-1)"}, LightTheme)
+}
+
 func TestCssLayersCompileToNativeForms(t *testing.T) {
 	style := resolveThemeStyle(S{"backdropFilter": "blur(20px) saturate(160%)", "filter": "blur(90px)", "backgroundLayers": []any{"#ff000033"}}, LightTheme)
 	glass := style["glass"].(S)

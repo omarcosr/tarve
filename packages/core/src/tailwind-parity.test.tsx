@@ -66,6 +66,10 @@ const CLASSES = [
   "inset-shadow-2xs", "inset-shadow-xs", "inset-shadow-sm", "outline-hidden",
   "opacity-0", "opacity-50", "opacity-100", "ring", "ring-2", "ring-4", "ring-offset-2", "ring-blue-500", "outline", "outline-2", "outline-red-500",
   "text-shadow-2xs", "text-shadow-xs", "backdrop-blur", "backdrop-blur-sm", "backdrop-blur-xl", "backdrop-saturate-150", "animate-spin", "object-cover", "object-contain",
+  // filters
+  "blur-xl", "blur-sm", "grayscale", "grayscale-0", "grayscale-50", "grayscale-[0.25]", "sepia", "sepia-50", "invert", "invert-0", "saturate-150", "saturate-0",
+  "brightness-125", "brightness-[1.75]", "contrast-75", "hue-rotate-90", "-hue-rotate-15", "hue-rotate-[30deg]",
+  "backdrop-grayscale", "backdrop-sepia", "backdrop-invert", "backdrop-brightness-110", "backdrop-contrast-125", "backdrop-hue-rotate-30", "backdrop-opacity-50",
   // transforms and transitions
   "scale-95", "scale-110", "scale-x-50", "-translate-y-1", "translate-x-2",
   "transition", "transition-colors", "duration-300", "duration-75", "delay-150", "ease-linear", "ease-in", "ease-out", "ease-in-out",
@@ -281,6 +285,10 @@ function normalize(prop: string, raw: string): string {
     value = { "cubic-bezier(0.4, 0, 0.2, 1)": "easeInOut", "cubic-bezier(0.4, 0, 1, 1)": "easeIn", "cubic-bezier(0, 0, 0.2, 1)": "easeOut", linear: "linear" }[value] ?? value;
   }
   if (prop === "transition-duration" || prop === "transition-delay") value = value.replace(/ms$/, "");
+  // A filter amount as a number (`grayscale(50%)` is `grayscale(0.5)`).
+  if (/^--tw-(?:backdrop-)?(?:grayscale|sepia|invert|saturate|brightness|contrast|opacity)$/.test(prop)) {
+    value = value.replace(/\((\d*\.?\d+)%\)/, (_, n: string) => `(${Number(n) / 100})`);
+  }
   return value.replace(/\s+/g, " ").replace(/\.(\d*?)0+(?=\D|$)/g, (_, d) => d ? `.${d}` : "").replace(/^(-?)\./, "$10.");
 }
 
@@ -314,7 +322,7 @@ const IGNORED = new Set([
   "-webkit-box-orient", "-webkit-user-select", "--tw-ring-inset", "background-image", "--tw-border-style",
   "--tw-leading", "--tw-font-weight", "--tw-tracking", "--tw-duration", "--tw-ease", "--tw-scale-z", "--tw-outline-style",
   "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "border-inline-style", "border-block-style",
-  "-webkit-backdrop-filter", "backdrop-filter", "--tw-text-shadow-color", "--tw-shadow-color", "--tw-inset-shadow-color",
+  "-webkit-backdrop-filter", "backdrop-filter", "filter", "--tw-text-shadow-color", "--tw-shadow-color", "--tw-inset-shadow-color",
   "clip", "border-width", "clip-path",
 ]);
 
@@ -442,9 +450,23 @@ function toCss(style: Style | StateStyle): Decls {
   if (s.objectFit !== undefined) out["object-fit"] = String(s.objectFit);
   if (s.pointerEvents !== undefined) out["pointer-events"] = s.pointerEvents;
   if (typeof s.spin === "number") out.animation = `spin ${s.spin / 1000}s linear infinite`;
+  // Each filter function is its own `--tw-*` variable, as Tailwind composes `filter` from them.
+  const filterFunctions = (steps: Record<string, unknown>[], prefix: string) => {
+    for (const step of steps) {
+      const [key, amount] = Object.entries(step)[0]!;
+      const name = key.replace(/[A-Z]/g, c => `-${c.toLowerCase()}`);
+      if (key === "blur") out[`${prefix}blur`] = `blur(${amount})`;
+      else if (key === "hueRotate") out[`${prefix}hue-rotate`] = `hue-rotate(${amount}deg)`;
+      else out[`${prefix}${name}`] = `${name}(${amount})`;
+    }
+  };
   if (s.glass && typeof s.glass === "object") {
     if (s.glass.blur) out["--tw-backdrop-blur"] = `blur(${s.glass.blur})`;
-    if (s.glass.saturate !== undefined) out["--tw-backdrop-saturate"] = `saturate(${s.glass.saturate * 100}%)`;
+    if (s.glass.saturate !== undefined) out["--tw-backdrop-saturate"] = `saturate(${s.glass.saturate})`;
+    filterFunctions((s.glass.filter ?? []) as Record<string, unknown>[], "--tw-backdrop-");
+  }
+  if (s.filter && typeof s.filter === "object") {
+    filterFunctions(Array.isArray(s.filter) ? s.filter as Record<string, unknown>[] : Object.entries(s.filter).map(([key, value]) => ({ [key]: value })), "--tw-");
   }
   if (s.outlineStyle !== undefined) out["outline-style"] = s.outlineStyle;
   if (s.transform && typeof s.transform === "object") {
@@ -547,6 +569,23 @@ describe("tw() matches Tailwind CSS 4 class by class", () => {
           expect(stack.includes(got[prop]!) || (got[prop] === "system-ui" && stack.includes("sans-serif"))).toBe(true);
         }
       }
+    }
+  });
+
+  test("a state's filter functions add to the element's, as Tailwind's variables cascade", async () => {
+    const pairs = [
+      ["blur-sm", "hover:grayscale"], ["sepia", "hover:blur-sm"], ["grayscale", "hover:grayscale-0"], ["contrast-125", "focus:hue-rotate-90"],
+      ["backdrop-blur-md", "hover:backdrop-grayscale"], ["backdrop-sepia", "hover:backdrop-blur-sm"], ["backdrop-saturate-150", "active:backdrop-invert"],
+    ];
+    const compiled = await compileTailwind(pairs.flat());
+    const FILTER_VAR = /^--tw-(?:backdrop-)?(?:blur|brightness|contrast|grayscale|hue-rotate|invert|opacity|saturate|sepia)$/;
+    const filterVars = (decls: Decls) => Object.fromEntries(Object.entries(decls).filter(([prop]) => FILTER_VAR.test(prop)));
+    for (const [base, state] of pairs) {
+      const variant = state!.startsWith("focus:") ? "focus" : state!.startsWith("active:") ? "active" : "hover";
+      // The state's rule sets its variable; the element's other variables stay and compose its `filter`.
+      const want = filterVars({ ...expected(compiled.get(base!)!.base!), ...expected(compiled.get(state!)![variant]!) });
+      const got = filterVars(actual(`${base} ${state}`)[variant] ?? {});
+      expect({ classes: `${base} ${state}`, got }).toEqual({ classes: `${base} ${state}`, got: want });
     }
   });
 

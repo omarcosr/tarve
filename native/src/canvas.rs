@@ -2293,6 +2293,7 @@ pub unsafe extern "C" fn tarve_canvas_measure_text(
 
 mod dashes;
 mod effects;
+pub(crate) use effects::filtered;
 mod pattern;
 mod sampling;
 #[cfg(test)]

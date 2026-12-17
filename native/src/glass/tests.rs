@@ -8,6 +8,7 @@ fn call(x: f32, merge: u64) -> GlassCall {
         tint: [1.0, 1.0, 1.0, 0.2],
         opacity: 1.0,
         params: [4.0, 1.5, 10.0, 0.5, 0.05],
+        colors: Default::default(),
         merge,
         blend: 32.0,
     }

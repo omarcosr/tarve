@@ -106,11 +106,9 @@ fn tree_with(list: &List) -> Tree {
 
 /// The tree painted on the CPU at `scale`: premultiplied RGBA rows of `width` device px.
 fn pixels_at(tree: &mut Tree, scale: f64, width: u16, height: u16) -> Vec<u8> {
-    let filter = crate::paint::FilterSpec {
-        blur: 0.0,
-        shadow: None,
-    };
-    crate::paint::rasterize_filtered(width, height, filter, |target| tree.paint(scale, target))
+    crate::paint::rasterize_filtered(width, height, &Default::default(), |target| {
+        tree.paint(scale, target)
+    })
 }
 
 /// The 60×40 tree painted on the CPU at scale 1.

@@ -40,7 +40,7 @@ describe("AnimatePresence", () => {
     expect(style("app").backgroundLayers[0].type).toBe("radial");
     expect(style("stack").backgroundLayers[1]).toMatch(/^#/);
     expect(style("tw")).toMatchObject({ filter: { blur: 24 }, glass: { blur: 8 } });
-    expect(() => compileTree(<Window><View style={{ filter: "grayscale(1)" }} /></Window>)).toThrow("blur() and drop-shadow() only");
+    expect(() => compileTree(<Window><View style={{ filter: "url(#f)" }} /></Window>)).toThrow("blur(), drop-shadow() and the colour functions only");
     const more = compileTree(<Window>
       <View id="icon" style={{ filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.5)) blur(2px)" }} />
       <View id="hero" style={{ maskImage: "linear-gradient(to bottom, black 60%, transparent)" }} />
@@ -50,6 +50,52 @@ describe("AnimatePresence", () => {
     const hero = more.nodes.get("hero")!.style as Record<string, any>;
     expect(hero.maskImage.type).toBe("linear");
     expect(hero.maskImage.stops.at(-1).color).toBe("#00000000");
+  });
+
+  test("colour filter functions compile in written order from strings, objects, lists and classes", () => {
+    const tree = compileTree(<Window>
+      <View id="css" style={{ filter: "sepia(50%) blur(4px) hue-rotate(0.25turn) drop-shadow(1px 2px red) opacity(.5)" }} />
+      <View id="object" style={{ filter: { contrast: 1.2, grayscale: 1 } }} />
+      <View id="list" style={{ filter: [{ invert: 1 }, { brightness: 2 }] }} />
+      <View id="plain" style={{ filter: { blur: 3 } }} />
+      <View id="none" style={{ filter: "none" }} />
+      <View id="backdrop" style={{ backdropFilter: "blur(10px) grayscale() brightness(80%)" }} />
+      <View id="tw" className="hue-rotate-90 grayscale blur-sm backdrop-blur-sm backdrop-saturate-150 backdrop-sepia" />
+    </Window>);
+    const style = (id: string) => tree.nodes.get(id)!.style as Record<string, any>;
+    expect(style("css").filter).toEqual([
+      { sepia: 0.5 }, { blur: 4 }, { hueRotate: 90 }, { dropShadow: { x: 1, y: 2, blur: 0, color: "#ff0000" } }, { opacity: 0.5 },
+    ]);
+    expect(style("object").filter).toEqual([{ contrast: 1.2 }, { grayscale: 1 }]);
+    expect(style("list").filter).toEqual([{ invert: 1 }, { brightness: 2 }]);
+    expect(style("plain").filter).toEqual({ blur: 3 });
+    expect(style("none").filter).toBeUndefined();
+    expect(style("backdrop").glass).toEqual({ blur: 10, filter: [{ grayscale: 1 }, { brightness: 0.8 }] });
+    // Tailwind lists its functions blur, brightness, contrast, grayscale, hue-rotate, … whatever the class order.
+    expect(style("tw").filter).toEqual([{ blur: 8 }, { grayscale: 1 }, { hueRotate: 90 }]);
+    expect(style("tw").glass).toEqual({ blur: 8, filter: [{ saturate: 1.5 }, { sepia: 1 }] });
+    expect(() => compileTree(<Window><View style={{ filter: "saturate(-1)" }} /></Window>)).toThrow("not negative");
+    expect(() => compileTree(<Window><View style={{ backdropFilter: "drop-shadow(0 0 red)" }} /></Window>)).toThrow("drop-shadow()");
+  });
+
+  test("a colourless drop-shadow() casts currentColor, and backdrop blurs run where they are written", () => {
+    const tree = compileTree(<Window>
+      <View id="shadow" style={{ filter: "drop-shadow(1px 2px) drop-shadow(0 1px 2px CurrentColor)", hover: { filter: "drop-shadow(0 0 4px)" } }} />
+      <View id="before" style={{ backdropFilter: "brightness(2) blur(8px)" }} />
+      <View id="after" style={{ backdropFilter: "blur(8px) brightness(2)" }} />
+      <View id="two" style={{ backdropFilter: "blur(6px) blur(8px)" }} />
+      <View id="saturateFirst" style={{ backdropFilter: "saturate(2) blur(4px)" }} />
+    </Window>);
+    const style = (id: string) => tree.nodes.get(id)!.style as Record<string, any>;
+    expect(style("shadow").filter).toEqual([
+      { dropShadow: { x: 1, y: 2, blur: 0, color: "currentColor" } }, { dropShadow: { x: 0, y: 1, blur: 2, color: "currentColor" } },
+    ]);
+    expect(style("shadow").hover.filter).toEqual({ dropShadow: { x: 0, y: 0, blur: 4, color: "currentColor" } });
+    expect(style("before").glass).toEqual({ blur: 0, filter: [{ brightness: 2 }, { blur: 8 }] });
+    expect(style("after").glass).toEqual({ blur: 8, filter: [{ brightness: 2 }] });
+    // Two gaussians one after the other are one whose variance is theirs added.
+    expect(style("two").glass).toEqual({ blur: 10 });
+    expect(style("saturateFirst").glass).toEqual({ blur: 0, filter: [{ saturate: 2 }, { blur: 4 }] });
   });
 
   test("style.animation keyframes resolve CSS transforms and theme colours", () => {

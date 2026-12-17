@@ -714,7 +714,7 @@ fn composite_surface(
         (bounds.y1.ceil() as usize).min(fh),
     );
     let inner = inner_box(surface);
-    let opacity = surface.opacity;
+    let opacity = surface.opacity * surface.cover();
     let row = fw * 4;
     let rows = &mut bytes[y0 * row..y1 * row];
     par_rows(rows, row, |y, line| {
@@ -742,8 +742,8 @@ fn composite_surface(
 }
 
 /// `surface` shaded from the pixels in `bytes` (a frame of `size`), as premultiplied pixels
-/// over the whole device pixels it paints in the frame, by its coverage alone: drawn inside the
-/// layers around its first box, they apply their clips, masks and opacity.
+/// over the whole device pixels it paints in the frame, by its coverage and `cover` alone: drawn
+/// inside the layers around its first box, they apply their clips, masks and opacity.
 fn surface_image(
     plan: &GlassPlan,
     surface: &GlassSurface,
@@ -758,6 +758,7 @@ fn surface_image(
     }
     let shaded = shade_surface(plan, surface, bytes, size, under);
     let inner = inner_box(surface);
+    let cover = surface.cover();
     let (x0, y0) = (region.x0 as usize, region.y0 as usize);
     let columns = region.width() as usize;
     let mut pixels = vec![0_u8; columns * region.height() as usize * 4];
@@ -766,6 +767,7 @@ fn surface_image(
         for (x, dst) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let p = [(x0 + x) as f32 + 0.5, py];
             let (coverage, inside) = coverage(surface, &inner, p);
+            let coverage = coverage * cover;
             if coverage <= 0.0 {
                 continue;
             }
@@ -810,12 +812,15 @@ fn shade_surface(
             [0, 1, 2].map(|c| f32::from(p[c]) / 255.0 + under[c] * keep)
         };
         let step = 0.25 / k;
+        // `backdrop-filter` colour functions written before its blur recolour the pixels it blurs.
+        let before = surface.colors.before_blur();
         par_rows(&mut low, w, |y, line| {
             for (x, out) in line.iter_mut().enumerate() {
                 let (cx, cy) = (rx + (x as f32 + 0.5) / k, ry + (y as f32 + 0.5) / k);
                 let mut sum = [0.0; 3];
                 for (dx, dy) in [(-step, -step), (step, -step), (-step, step), (step, step)] {
                     let p = read((cx + dx).max(0.0), (cy + dy).max(0.0));
+                    let p = super::backdrop_colors(before, p);
                     for c in 0..3 {
                         sum[c] += p[c] * 0.25;
                     }

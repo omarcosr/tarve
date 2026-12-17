@@ -521,6 +521,11 @@ enum DrawCommand {
         region: [u32; 4],
         /// sigma, saturate, refraction, highlight, magnify (sigma and refraction in device pixels).
         params: [f32; 5],
+        /// `backdrop-filter` colour functions (`BackdropFilter::stages`).
+        colors: crate::paint::BackdropStages,
+        /// Device pixels between the backdrop samples the stages before the blur run on: one
+        /// per CSS px, as on Vello (`glass::gpu_scale`).
+        spacing: f32,
         /// Glass commands of one frame with the same non-zero key are drawn as one
         /// surface whose shapes join smoothly (`merge_glass`).
         merge: u64,
@@ -534,6 +539,15 @@ enum DrawCommand {
 
 /// Shapes one glass surface can fuse (the pixel shader's `glassShapes`).
 const MAX_GLASS_SHAPES: usize = 8;
+
+/// `ps_glass_filtered` and the buffer it reads a glass's colour stages from (`glassFilter`):
+/// `capacity` float4s.
+struct GlassFilter {
+    shader: ID3D11PixelShader,
+    buffer: ID3D11Buffer,
+    view: ID3D11ShaderResourceView,
+    capacity: usize,
+}
 
 /// What one glass draw uploads: the material, the backdrop region and the shapes.
 struct GlassSurface<'a> {
@@ -1093,6 +1107,8 @@ pub(crate) struct D3d11Graphics {
     glass_params: ID3D11Buffer,
     /// The shapes of a merged glass surface (`cbuffer GlassShapes`).
     glass_shapes: ID3D11Buffer,
+    /// What glass with `backdrop-filter` colour functions draws with, made for the first one.
+    glass_filter: Option<GlassFilter>,
     vertex_buffer: ID3D11Buffer,
     vertex_capacity: usize,
     /// The frame's `VertexState`s (`Buffer<float4> states` of the vertex shader), with
@@ -1344,7 +1360,7 @@ impl D3d11Graphics {
         )?;
         let glass_params = create_dynamic_buffer(
             &device,
-            48,
+            16 * 3,
             windows::Win32::Graphics::Direct3D11::D3D11_BIND_CONSTANT_BUFFER,
         )?;
         let glass_shapes = create_dynamic_buffer(
@@ -1409,6 +1425,7 @@ impl D3d11Graphics {
             target_transform,
             glass_params,
             glass_shapes,
+            glass_filter: None,
             vertex_buffer,
             vertex_capacity,
             state_buffer,
@@ -3165,14 +3182,22 @@ impl D3d11Graphics {
             DrawCommand::Glass {
                 quad,
                 params,
+                colors,
+                spacing,
                 blend,
                 shapes,
                 ..
             } => {
                 let mut seed = mix_hash(0, u64::from(blend.to_bits()));
-                for value in params.iter().chain(shapes.iter().flatten()) {
+                for value in params
+                    .iter()
+                    .chain(colors.rows.iter().flatten())
+                    .chain([&colors.shown, spacing])
+                    .chain(shapes.iter().flatten())
+                {
                     seed = mix_hash(seed, u64::from(value.to_bits()));
                 }
+                seed = mix_hash(seed, colors.pre as u64);
                 (3, quad.0, quad.1, seed)
             }
         };
@@ -3652,6 +3677,8 @@ impl D3d11Graphics {
                     quad,
                     region,
                     params,
+                    colors,
+                    spacing,
                     blend,
                     shapes,
                     ..
@@ -3667,6 +3694,8 @@ impl D3d11Graphics {
                         blend: *blend,
                         shapes,
                     };
+                    // Colour functions: every pass with the filtered shader, which reads them.
+                    let filtered = self.bind_glass_filter(colors, *spacing);
                     let blurred = if backdrop {
                         self.blur_backdrop(*blur_h, *blur_v, &surface)
                     } else {
@@ -3680,6 +3709,9 @@ impl D3d11Graphics {
                     unsafe { self.context.DrawIndexed(quad.1, quad.0, 0) };
                     if blurred {
                         unsafe { self.context.PSSetShaderResources(0, Some(&[None])) };
+                    }
+                    if filtered {
+                        unsafe { self.context.PSSetShader(&self.pixel_shader, None) };
                     }
                 }
             }
@@ -3790,25 +3822,53 @@ impl D3d11Graphics {
         true
     }
 
+    /// For a glass with `backdrop-filter` colour functions: uploads them (`glassFilter`) and binds
+    /// the shader that runs them. False, binding nothing, for one without (or no such shader).
+    fn bind_glass_filter(&self, colors: &crate::paint::BackdropStages, spacing: f32) -> bool {
+        let Some(filter) = &self.glass_filter else {
+            return false;
+        };
+        if colors.is_empty() || filter.capacity <= colors.rows.len() {
+            return false;
+        }
+        let mut data = vec![
+            colors.pre as f32,
+            (colors.rows.len() / 3 - colors.pre) as f32,
+            colors.shown,
+            spacing,
+        ];
+        data.extend(colors.rows.iter().flatten());
+        if upload_dynamic(&self.context, &filter.buffer, bytemuck::cast_slice(&data)).is_err() {
+            return false;
+        }
+        unsafe {
+            self.context
+                .PSSetShaderResources(3, Some(&[Some(filter.view.clone())]));
+            self.context.PSSetShader(&filter.shader, None);
+        }
+        true
+    }
+
     fn upload_glass_params(&self, surface: &GlassSurface, available: f32) -> Result<(), String> {
         let (params, region) = (surface.params, surface.region);
+        let data = vec![
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            self.width as f32,
+            self.height as f32,
+            available,
+            params[4],
+            region[0] as f32,
+            region[1] as f32,
+            region[2] as f32,
+            region[3] as f32,
+        ];
         upload_dynamic(
             &self.context,
             &self.glass_params,
-            bytemuck::cast_slice(&[
-                params[0],
-                params[1],
-                params[2],
-                params[3],
-                self.width as f32,
-                self.height as f32,
-                available,
-                params[4],
-                region[0] as f32,
-                region[1] as f32,
-                region[2] as f32,
-                region[3] as f32,
-            ]),
+            bytemuck::cast_slice(&data),
         )?;
         // The shapes relative to the first one's centre, which the quad's uv is measured from.
         let count = surface.shapes.len().min(MAX_GLASS_SHAPES);
@@ -4305,7 +4365,8 @@ impl D3d11Graphics {
 
     /// Liquid glass over a rounded box: `center`/`half`/`radius` in device pixels,
     /// `params` = sigma, saturate, refraction, highlight, magnify (sigma and refraction in
-    /// pixels); `merge`/`blend` fuse it with the other boxes of the same key.
+    /// pixels); `spacing` as in `DrawCommand::Glass`; `merge`/`blend` fuse it with the other
+    /// boxes of the same key.
     #[allow(clippy::too_many_arguments)]
     fn append_glass(
         &mut self,
@@ -4315,6 +4376,8 @@ impl D3d11Graphics {
         tint: Color,
         opacity: f32,
         params: [f32; 5],
+        colors: crate::paint::BackdropStages,
+        spacing: f32,
         merge: u64,
         blend: f32,
     ) {
@@ -4322,6 +4385,10 @@ impl D3d11Graphics {
         let [x0, y0, x1, y1] = glass_region(center, half, params, merge, blend, size);
         if x1 <= x0 || y1 <= y0 {
             return;
+        }
+        // Without its filter shader (not made), the glass draws unfiltered.
+        if !colors.is_empty() {
+            let _ = self.ensure_glass_filter(colors.rows.len() + 1);
         }
         // The blur passes cover the region unclipped: the glass quad applies the clip.
         let clip = std::mem::replace(&mut self.clip, NO_CLIP);
@@ -4380,10 +4447,44 @@ impl D3d11Graphics {
             quad: (first, 6),
             region: [x0 as u32, y0 as u32, x1 as u32, y1 as u32],
             params,
+            colors,
+            spacing,
             merge,
             blend,
             shapes: vec![[center[0], center[1], half[0], half[1], radius, opacity]],
         });
+    }
+
+    /// Makes `ps_glass_filtered` and a `glassFilter` buffer of at least `float4s` elements.
+    fn ensure_glass_filter(&mut self, float4s: usize) -> Result<(), String> {
+        if self
+            .glass_filter
+            .as_ref()
+            .is_some_and(|filter| filter.capacity >= float4s)
+        {
+            return Ok(());
+        }
+        let shader = match self.glass_filter.take() {
+            Some(filter) => filter.shader,
+            None => {
+                let mut shader = None;
+                unsafe {
+                    self.device
+                        .CreatePixelShader(GLASS_FILTERED_SHADER, None, Some(&mut shader))
+                }
+                .map_err(win_error)?;
+                shader.ok_or("D3D11 glass filter shader was not created")?
+            }
+        };
+        let capacity = float4s.next_power_of_two().max(64);
+        let (buffer, view) = create_float4_buffer(&self.device, capacity)?;
+        self.glass_filter = Some(GlassFilter {
+            shader,
+            buffer,
+            view,
+            capacity,
+        });
+        Ok(())
     }
 
     /// Plain triangles with per-vertex colours (three entries per triangle).
@@ -5479,6 +5580,8 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                             quad,
                             region,
                             params,
+                            colors,
+                            spacing,
                             merge,
                             blend,
                             shapes,
@@ -5488,6 +5591,8 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                             quad: (shift(quad.0), quad.1),
                             region: *region,
                             params: *params,
+                            colors: colors.clone(),
+                            spacing: *spacing,
                             merge: *merge,
                             blend: *blend,
                             shapes: shapes.clone(),
@@ -6159,6 +6264,8 @@ impl PaintTarget for D3d11PaintTarget<'_> {
                 glass.highlight.clamp(0.0, 1.0),
                 glass.magnify.clamp(0.0, 0.3),
             ],
+            glass.backdrop.stages(),
+            (1.0 / crate::glass::gpu_scale(scale)) as f32,
             merge,
             (glass.blend * scale as f32).clamp(0.0, 256.0),
         );
@@ -6939,9 +7046,17 @@ fn create_state_buffer(
     device: &ID3D11Device,
     capacity: usize,
 ) -> Result<(ID3D11Buffer, ID3D11ShaderResourceView), String> {
+    create_float4_buffer(device, capacity * 9)
+}
+
+/// A dynamic `Buffer<float4>` of `count` elements and its view.
+fn create_float4_buffer(
+    device: &ID3D11Device,
+    count: usize,
+) -> Result<(ID3D11Buffer, ID3D11ShaderResourceView), String> {
     let buffer = create_dynamic_buffer(
         device,
-        capacity * size_of::<VertexState>(),
+        count * 16,
         windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE,
     )?;
     let desc = windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC {
@@ -6953,7 +7068,7 @@ fn create_state_buffer(
                     FirstElement: 0,
                 },
                 Anonymous2: windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_SRV_1 {
-                    NumElements: (capacity * 9) as u32,
+                    NumElements: count as u32,
                 },
             },
         },
@@ -6986,6 +7101,8 @@ fn upload_dynamic(
 /// `d3dcompiler_47.dll` and ~20 ms of compilation on every start.
 const VERTEX_SHADER: &[u8] = include_bytes!("shaders/ui.vs.dxbc");
 const PIXEL_SHADER: &[u8] = include_bytes!("shaders/ui.ps.dxbc");
+/// `ps_glass_filtered` in `shaders/ui.hlsl`, regenerated with the other shaders.
+const GLASS_FILTERED_SHADER: &[u8] = include_bytes!("shaders/glass.ps.dxbc");
 
 #[allow(clippy::manual_c_str_literals)]
 fn create_shaders(
@@ -8256,6 +8373,8 @@ mod tests {
             quad: (12, 6),
             region: [0; 4],
             params: [0.0; 5],
+            colors: Default::default(),
+            spacing: 1.0,
             merge: 5,
             blend: 0.0,
             shapes: vec![[0.0; 6]],
@@ -8343,6 +8462,7 @@ mod shader_tests {
             ("vertex", VERTEX_SHADER),
             ("pixel", PIXEL_SHADER),
             ("ClearType pixel", cleartype::PIXEL_SHADER),
+            ("glass filter pixel", GLASS_FILTERED_SHADER),
         ] {
             assert!(
                 bytes.starts_with(b"DXBC"),
@@ -8522,6 +8642,11 @@ mod shader_tests {
                 &b"ps_cleartype\0"[..],
                 &b"ps_5_0\0"[..],
                 "cleartype.ps.dxbc",
+            ),
+            (
+                &b"ps_glass_filtered\0"[..],
+                &b"ps_5_0\0"[..],
+                "glass.ps.dxbc",
             ),
         ] {
             let blob = compile_shader(SOURCE, entry, target).unwrap();

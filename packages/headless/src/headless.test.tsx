@@ -164,6 +164,39 @@ describe("@tarve/headless", () => {
 
   // The website playground runs this build: without the native "markdown" and "syntax"
   // features a Markdown shows its raw source and Code has no highlighting.
+  test("CSS colour filters recolour boxes and their children with the Filter Effects matrices, in written order", async () => {
+    // Expected colours: the Filter Effects 1 matrices on sRGB channels, as Chrome applies the shorthands.
+    const box = (style: Record<string, unknown>, child?: Record<string, unknown>) => (
+      <View style={{ width: 40, height: 40, ...style }}>{child ? <View style={{ width: 20, height: 20, ...child }} /> : null}</View>
+    );
+    const image = await renderToRgba(
+      <Window width={320} height={60} style={{ background: "#ffffff" }}>
+        <Row gap={0}>
+          {box({ background: "#2563eb", filter: "grayscale(1)" })}
+          {box({ background: "#16a34a", filter: "invert(100%)" })}
+          {box({ background: "#ffffff", filter: "sepia()" })}
+          {box({ background: "#ff0000", filter: "hue-rotate(180deg)" })}
+          {box({ background: "#ff0000", filter: "brightness(0.5) invert(1)" })}
+          {box({ background: "#ff0000", filter: "invert(1) brightness(0.5)" })}
+          {box({ background: "#ffffff", filter: "invert(1)" }, { background: "#ff0000" })}
+          {box({ background: "#ffffff", filter: "opacity(0.5) invert(1)" })}
+        </Row>
+      </Window>,
+      { width: 320, height: 60 },
+    );
+    const at = (index: number, x = 30, y = 30) => pixel(image, index * 40 + x, y);
+    const near = (got: number[], want: number[]) => expect({ got, want, close: got.every((value, i) => Math.abs(value - want[i]!) <= 2) }).toMatchObject({ close: true });
+    near(at(0), [96, 96, 96]);
+    near(at(1), [233, 92, 181]);
+    near(at(2), [255, 255, 239]);
+    near(at(3), [0, 109, 109]);
+    near(at(4), [128, 255, 255]);
+    near(at(5), [0, 128, 128]);
+    near(at(6), [0, 0, 0]);
+    near(at(6, 10, 10), [0, 255, 255]);
+    near(at(7), [128, 128, 128]);
+  });
+
   test("Markdown is parsed and Code is highlighted, as on the desktop", async () => {
     const renderer = await createHeadlessTestRenderer(() => (
       <Window width={320} height={200}>

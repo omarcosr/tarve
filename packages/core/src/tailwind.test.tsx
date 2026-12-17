@@ -97,6 +97,47 @@ describe("tailwind classes", () => {
     expect(tw("bg-gradient-to-r")).toEqual({});
   });
 
+  test("a variant's filter functions add to the element's, as Tailwind's filter variables do", () => {
+    expect(tw("blur-sm hover:grayscale")).toEqual({ filter: { blur: 8 }, hover: { filter: [{ blur: 8 }, { grayscale: 1 }] } });
+    expect(tw("hover:grayscale blur-sm")).toEqual({ filter: { blur: 8 }, hover: { filter: [{ blur: 8 }, { grayscale: 1 }] } });
+    expect(tw("grayscale sepia hover:grayscale-0 focus:blur-none")).toEqual({
+      filter: [{ grayscale: 1 }, { sepia: 1 }], hover: { filter: [{ grayscale: 0 }, { sepia: 1 }] }, focus: { filter: [{ grayscale: 1 }, { sepia: 1 }] },
+    });
+    expect(tw("backdrop-blur-md hover:backdrop-grayscale")).toEqual({ glass: { blur: 12 }, hover: { glass: { blur: 12, filter: [{ grayscale: 1 }] } } });
+    expect(tw("backdrop-saturate-150 hover:backdrop-blur-sm")).toEqual({ glass: { blur: 0, saturate: 1.5 }, hover: { glass: { blur: 8, saturate: 1.5 } } });
+    expect(tw("blur-sm md:grayscale md:hover:invert")).toEqual({
+      filter: { blur: 8 }, md: { filter: [{ blur: 8 }, { grayscale: 1 }], hover: { filter: [{ blur: 8 }, { grayscale: 1 }, { invert: 1 }] } },
+    });
+  });
+
+  test("a state that leaves no filter function says so, and keeps none of the element's", () => {
+    expect(tw("blur-sm hover:blur-none")).toEqual({ filter: { blur: 8 }, hover: { filter: [] } });
+    expect(tw("blur-sm grayscale hover:filter-none")).toEqual({ filter: [{ blur: 8 }, { grayscale: 1 }], hover: { filter: [] } });
+    const native = (className: string, width = 600, selected = lightTheme) => compileTree(
+      <Window theme={selected} width={width}><div id="box" className={className} /></Window>,
+    ).nodes.get("box")!.style as Record<string, unknown>;
+    expect(native("blur-sm hover:blur-none")).toMatchObject({ filter: { blur: 8 }, hover: { filter: [] } });
+    expect(native("blur-sm grayscale hover:filter-none")).toMatchObject({ hover: { filter: [] } });
+    // The functions a sibling wrapper adds are cleared too, while both wrappers apply.
+    expect(native("md:blur-sm dark:hover:blur-none", 1024, darkTheme)).toMatchObject({ filter: { blur: 8 }, hover: { filter: [] } });
+    expect(native("blur-none").filter).toBeUndefined();
+    // A glass without `blur` is none: the native tree draws no glass while hovered.
+    const glass = tw("backdrop-blur-md hover:backdrop-filter-none") as Record<string, unknown>;
+    expect(glass.glass).toEqual({ blur: 12 });
+    expect(glass.hover).toEqual({ glass: {} });
+  });
+
+  test("an element's state composes with the functions md: and dark: add, as both apply at once", () => {
+    const wide = tw("md:grayscale hover:invert");
+    expect(wide.hover).toEqual({ filter: [{ invert: 1 }] });
+    expect((wide.md as Record<string, unknown>).hover).toEqual({ filter: [{ grayscale: 1 }, { invert: 1 }] });
+    const dark = tw("grayscale hover:blur-sm dark:sepia");
+    expect((dark.dark as Record<string, unknown>).hover).toEqual({ filter: [{ blur: 8 }, { grayscale: 1 }, { sepia: 1 }] });
+    expect(tw("hover:invert md:sepia md:hover:grayscale").md).toEqual({
+      filter: [{ sepia: 1 }], hover: { filter: [{ grayscale: 1 }, { invert: 1 }, { sepia: 1 }] },
+    });
+  });
+
   test("gap-x/gap-y, justify-around/evenly and dark: variants", () => {
     expect(tw("gap-x-4 gap-y-2 justify-around")).toEqual({ columnGap: 16, rowGap: 8, justify: "around" });
     expect(tw("justify-evenly")).toEqual({ justify: "evenly" });

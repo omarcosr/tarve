@@ -40,7 +40,7 @@ pub(crate) fn isolate_masked(calls: &mut [GlassCall], start: usize) {
 }
 
 /// One `glass` paint call, in device pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GlassCall {
     pub center: [f32; 2],
     pub half: [f32; 2],
@@ -51,6 +51,8 @@ pub(crate) struct GlassCall {
     pub opacity: f32,
     /// Blur sigma, saturation, refraction, highlight, magnify (lengths in device pixels).
     pub params: [f32; 5],
+    /// `backdrop-filter` colour functions (`BackdropFilter::stages`).
+    pub colors: crate::paint::BackdropStages,
     pub merge: u64,
     pub blend: f32,
 }
@@ -88,6 +90,7 @@ impl GlassCall {
                 glass.highlight.clamp(0.0, 1.0),
                 glass.magnify.clamp(0.0, 0.3),
             ],
+            colors: glass.backdrop.stages(),
             merge: glass.merge,
             blend: (glass.blend * scale).clamp(0.0, 256.0),
         })
@@ -124,6 +127,7 @@ pub(crate) struct GlassSurface {
     pub shapes: Vec<[f32; 6]>,
     pub tint: [f32; 4],
     pub params: [f32; 5],
+    pub colors: crate::paint::BackdropStages,
     pub blend: f32,
     pub merged: bool,
     /// The opacity of the layers around its first box (the CPU composites it itself).
@@ -137,6 +141,12 @@ pub(crate) struct GlassSurface {
 }
 
 impl GlassSurface {
+    /// How much of the frame under it the surface hides: all of it, unless its backdrop shows
+    /// only part of its filtered self (`opacity()`) under a translucent tint.
+    pub(crate) fn cover(&self) -> f32 {
+        1.0 - (1.0 - self.tint[3]) * (1.0 - self.colors.shown)
+    }
+
     /// Maps the atlas's texels onto the device pixels they shade.
     pub(crate) fn atlas_transform(&self, k: f64) -> Affine {
         Affine::translate((self.reach.x0, self.reach.y0))
@@ -321,6 +331,7 @@ pub(crate) fn plan(calls: &[GlassCall], frame: (u32, u32), k: f64) -> Option<Gla
                 shapes: vec![shape(call.opacity)],
                 tint: call.tint,
                 params: call.params,
+                colors: call.colors.clone(),
                 blend: call.blend,
                 merged: call.merge != 0,
                 opacity: call.opacity,
@@ -341,9 +352,19 @@ pub(crate) fn plan(calls: &[GlassCall], frame: (u32, u32), k: f64) -> Option<Gla
         .map(|s| s.reach.intersect(screen))
         .filter(|r| r.area() > 0.0)
         .reduce(|a, b| a.union(b))?;
+    // The origin on whole device pixels that are also whole backdrop pixels, so each backdrop
+    // pixel covers one CSS px of the frame rather than straddling two: colour functions before
+    // the blur run on each before any blend, as the CPU and CSS do.
+    let step = (1..=16_u32)
+        .map(f64::from)
+        .find(|n| {
+            let texels = n * k;
+            (texels - texels.round()).abs() < 1e-6
+        })
+        .unwrap_or(1.0);
     let region = Rect::new(
-        region.x0.floor(),
-        region.y0.floor(),
+        (region.x0 / step).floor() * step,
+        (region.y0 / step).floor() * step,
         region.x1.ceil(),
         region.y1.ceil(),
     );
@@ -460,11 +481,20 @@ pub(crate) fn shade(
         at(1.0 - 0.05 * curve)[2],
     ];
     let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let tint = surface.tint;
-    for (channel, tinted) in c.iter_mut().zip(tint) {
-        let saturated = luma + (*channel - luma) * saturate;
-        *channel = saturated * (1.0 - tint[3]) + tinted * tint[3];
+    for channel in &mut c {
+        *channel = luma + (*channel - luma) * saturate;
     }
+    let tint = surface.tint;
+    let c: [f32; 3] = if surface.colors.is_empty() {
+        std::array::from_fn(|i| c[i] * (1.0 - tint[3]) + tint[i] * tint[3])
+    } else {
+        let c = backdrop_colors(surface.colors.after_blur(), c);
+        // The tint over the backdrop, which shows `shown` of its filtered self over the frame.
+        let (shown, cover) = (surface.colors.shown, surface.cover());
+        std::array::from_fn(|i| {
+            (tint[i] * tint[3] + c[i] * (1.0 - tint[3]) * shown) / cover.max(1e-4)
+        })
+    };
     // The light comes from the top left; its reflection off the far side lights the bottom right.
     let facing = (n[0] * -0.55 + n[1] * -0.83).clamp(0.0, 1.0);
     let spec = facing.max((n[0] * 0.55 + n[1] * 0.83).clamp(0.0, 1.0) * 0.6);
@@ -482,6 +512,17 @@ pub(crate) fn shade(
         (c[2] + light).clamp(0.0, 1.0),
         (edge - sd * k).clamp(0.0, 1.0),
     ]
+}
+
+/// `c` through backdrop colour stages (`BackdropStages`: rows R, G, B per stage), each clamped.
+pub(crate) fn backdrop_colors(rows: &[[f32; 4]], mut c: [f32; 3]) -> [f32; 3] {
+    for stage in rows.as_chunks::<3>().0 {
+        c = std::array::from_fn(|row| {
+            let [r, g, b, constant] = stage[row];
+            (r * c[0] + g * c[1] + b * c[2] + constant).clamp(0.0, 1.0)
+        });
+    }
+    c
 }
 
 /// The bright line along the glass's edge at device pixel `p`, as `shade` leaves it out: brightest

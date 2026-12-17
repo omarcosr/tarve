@@ -8,11 +8,29 @@ use vello::{AaConfig, RenderParams, Renderer, wgpu};
 
 struct Pipelines {
     layout: wgpu::BindGroupLayout,
+    module: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
     blur_h: wgpu::ComputePipeline,
     blur_v: wgpu::ComputePipeline,
     shade: wgpu::ComputePipeline,
+    /// `blur_h_filtered` and `shade_filtered`, made for the first frame with `backdrop-filter`
+    /// colour functions.
+    filtered: Option<[wgpu::ComputePipeline; 2]>,
     sampler: wgpu::Sampler,
     globals: wgpu::Buffer,
+}
+
+impl Pipelines {
+    fn compute(&self, device: &wgpu::Device, entry_point: &str) -> wgpu::ComputePipeline {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("tarve-glass"),
+            layout: Some(&self.pipeline_layout),
+            module: &self.module,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
 }
 
 struct Target {
@@ -27,12 +45,14 @@ pub(super) struct GlassGpu {
     /// Horizontal pass, blurred backdrop, shaded glass: atlas-sized.
     atlas: Option<[Target; 3]>,
     surfaces: Option<(wgpu::Buffer, u64)>,
+    /// `filters` of glass.wgsl.
+    filters: Option<(wgpu::Buffer, u64)>,
     registered: Option<ImageData>,
     /// What the textures hold: the key of the backdrop drawn (`stage_key`), per capture the
     /// key of the backdrop its slots were blurred from, the blurred slots, the shaded plan.
     drawn_base: Option<u64>,
     blurred_from: Vec<Option<u64>>,
-    blurred: Option<Vec<[f32; 7]>>,
+    blurred: Option<Vec<Vec<f32>>>,
     shaded: Option<GlassPlan>,
     /// The passes the last `prepare` ran, per capture.
     #[cfg(test)]
@@ -64,7 +84,7 @@ fn stage_key(plan: &GlassPlan, stage: &GlassStage) -> u64 {
 /// blur passes and the plan they were shaded with.
 type Held<'a> = (
     &'a [Option<u64>],
-    Option<&'a Vec<[f32; 7]>>,
+    Option<&'a Vec<Vec<f32>>>,
     Option<&'a GlassPlan>,
 );
 
@@ -74,7 +94,7 @@ type Held<'a> = (
 fn stage_work(
     (blurred_from, blurred, shaded): Held<'_>,
     plan: &GlassPlan,
-    blur: &[[f32; 7]],
+    blur: &[Vec<f32>],
     (index, stage, key): (usize, &GlassStage, u64),
 ) -> (bool, bool) {
     let surfaces = stage.surfaces.clone();
@@ -90,12 +110,13 @@ fn stage_work(
     (blur_again, shade_again)
 }
 
-/// What a blur pass depends on besides the backdrop: each slot, its reach and its sigma.
-fn blur_key(plan: &GlassPlan) -> Vec<[f32; 7]> {
+/// What a blur pass depends on besides the backdrop, per surface: its slot, its reach, its
+/// sigma and the colour stages before its blur.
+fn blur_key(plan: &GlassPlan) -> Vec<Vec<f32>> {
     plan.surfaces
         .iter()
         .map(|s| {
-            [
+            let mut key = vec![
                 s.slot[0] as f32,
                 s.slot[1] as f32,
                 s.slot[2] as f32,
@@ -103,7 +124,9 @@ fn blur_key(plan: &GlassPlan) -> Vec<[f32; 7]> {
                 s.reach.x0 as f32,
                 s.reach.y0 as f32,
                 s.params[0],
-            ]
+            ];
+            key.extend(s.colors.before_blur().iter().flatten());
+            key
         })
         .collect()
 }
@@ -189,6 +212,14 @@ fn pipelines(device: &wgpu::Device) -> Pipelines {
                     view_dimension: wgpu::TextureViewDimension::D2,
                 },
             ),
+            entry(
+                5,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ),
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -210,6 +241,9 @@ fn pipelines(device: &wgpu::Device) -> Pipelines {
         blur_h: pipeline("blur_h"),
         blur_v: pipeline("blur_v"),
         shade: pipeline("shade"),
+        filtered: None,
+        module,
+        pipeline_layout,
         sampler: device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("tarve-glass"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -248,6 +282,49 @@ fn surface_data(plan: &GlassPlan) -> Vec<f32> {
     data
 }
 
+/// The surfaces' colour stages as the filtered passes read them (`filters` in glass.wgsl).
+fn filter_data(plan: &GlassPlan) -> Vec<f32> {
+    let count = plan.surfaces.len();
+    let mut data = Vec::with_capacity(count * 4);
+    let mut row = count;
+    for surface in &plan.surfaces {
+        let colors = &surface.colors;
+        data.extend([
+            row as f32,
+            colors.pre as f32,
+            (colors.rows.len() / 3 - colors.pre) as f32,
+            colors.shown,
+        ]);
+        row += colors.rows.len();
+    }
+    for surface in &plan.surfaces {
+        data.extend(surface.colors.rows.iter().flatten());
+    }
+    data
+}
+
+/// A storage buffer that holds `bytes`, made again (a power of two) only when it is too small.
+fn storage(
+    device: &wgpu::Device,
+    buffer: &mut Option<(wgpu::Buffer, u64)>,
+    bytes: u64,
+) -> wgpu::Buffer {
+    match buffer {
+        Some((kept, size)) if *size >= bytes => kept.clone(),
+        _ => {
+            let size = bytes.next_power_of_two().max(1024);
+            let made = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tarve-glass"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *buffer = Some((made.clone(), size));
+            made
+        }
+    }
+}
+
 impl GlassGpu {
     /// Shades the frame's glass into the atlas the frame scene draws; without glass, gives
     /// its textures back.
@@ -266,6 +343,7 @@ impl GlassGpu {
             self.base = None;
             self.atlas = None;
             self.surfaces = None;
+            self.filters = None;
             (self.drawn_base, self.blurred, self.shaded) = (None, None, None);
             self.blurred_from.clear();
             return Ok(());
@@ -321,21 +399,37 @@ impl GlassGpu {
         };
         let pipelines = self.pipelines.get_or_insert_with(|| pipelines(device));
         let data = surface_data(plan);
-        let bytes = (data.len() * 4) as u64;
-        if self.surfaces.as_ref().is_none_or(|(_, size)| *size < bytes) {
-            let size = bytes.next_power_of_two().max(1024);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("tarve-glass"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.surfaces = Some((buffer, size));
-        }
-        let Some((surfaces, _)) = &self.surfaces else {
-            return Ok(());
+        let surfaces = storage(device, &mut self.surfaces, (data.len() * 4) as u64);
+        queue.write_buffer(&surfaces, 0, bytemuck::cast_slice(&data));
+        // Without colour functions the plain passes run; `filters` is bound, unread.
+        let filtered = plan.surfaces.iter().any(|s| !s.colors.is_empty());
+        let data = if filtered {
+            filter_data(plan)
+        } else {
+            Vec::new()
         };
-        queue.write_buffer(surfaces, 0, bytemuck::cast_slice(&data));
+        let filters = storage(device, &mut self.filters, (data.len() * 4) as u64);
+        if filtered {
+            queue.write_buffer(&filters, 0, bytemuck::cast_slice(&data));
+            if pipelines.filtered.is_none() {
+                pipelines.filtered = Some([
+                    pipelines.compute(device, "blur_h_filtered"),
+                    pipelines.compute(device, "shade_filtered"),
+                ]);
+            }
+        }
+        let pipelines = &*pipelines;
+        let [blur_h, shade] = match &pipelines.filtered {
+            Some([blur_h, shade]) if filtered => [
+                if plan.surfaces.iter().any(|s| s.colors.pre > 0) {
+                    blur_h
+                } else {
+                    &pipelines.blur_h
+                },
+                shade,
+            ],
+            _ => [&pipelines.blur_h, &pipelines.shade],
+        };
         let bind = |src: &wgpu::TextureView, dst: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tarve-glass"),
@@ -361,16 +455,20 @@ impl GlassGpu {
                         binding: 4,
                         resource: wgpu::BindingResource::TextureView(dst),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: filters.as_entire_binding(),
+                    },
                 ],
             })
         };
         let blurs = work.iter().any(|&(_, blur_again, _)| blur_again).then(|| {
             [
-                (&pipelines.blur_h, bind(&base.view, &atlas[0].view)),
+                (blur_h, bind(&base.view, &atlas[0].view)),
                 (&pipelines.blur_v, bind(&atlas[0].view, &atlas[1].view)),
             ]
         });
-        let shade = (&pipelines.shade, bind(&atlas[1].view, &atlas[2].view));
+        let shade = (shade, bind(&atlas[1].view, &atlas[2].view));
         // Whether Vello draws the atlas as shaded so far (a later backdrop shows earlier glass).
         let mut shown = true;
         for (index, (stage, &(key, blur_again, shade_again))) in

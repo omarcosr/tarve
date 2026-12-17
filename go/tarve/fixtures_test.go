@@ -43,6 +43,18 @@ var fixtures = map[string]func() Child{
 			E("span", nil, "a span"), E("strong", nil, "loose strong"),
 			E("img", Props{"src": "https://example.com/a.png", "style": S{"width": 40, "height": 40, "objectFit": "contain"}}))
 	},
+	"filters": func() Child {
+		return Window(Props{"title": "filters", "width": 800, "height": 600},
+			View(Props{"id": "order", "style": S{"filter": "sepia(50%) blur(4px) hue-rotate(0.25turn) drop-shadow(1px 2px 3px rgba(255, 0, 0, 0.5)) opacity(.5)"}}),
+			View(Props{"id": "colours", "style": S{"filter": "grayscale() invert(1) brightness(120%) contrast(0.8) saturate(2) hue-rotate(-90deg)", "hover": S{"filter": "grayscale(0)"}}}),
+			View(Props{"id": "legacy", "style": S{"filter": "drop-shadow(0 2px 6px #00000080) blur(2px)"}}),
+			View(Props{"id": "none", "style": S{"filter": "blur(0) "}}),
+			View(Props{"id": "backdrop", "style": S{"backdropFilter": "blur(10px) grayscale(1) brightness(80%)"}}),
+			View(Props{"id": "saturate", "style": S{"backdropFilter": "saturate(1.5)"}}),
+			View(Props{"id": "current", "style": S{"filter": "drop-shadow(1px 2px) drop-shadow(0 1px 2px CurrentColor)", "focus": S{"filter": "drop-shadow(0 0 4px)"}}}),
+			View(Props{"id": "ordered", "style": S{"backdropFilter": "brightness(2) blur(8px) sepia(1)", "hover": S{"backdropFilter": "blur(6px) blur(8px) invert(1)"}}}),
+			View(Props{"id": "beforeBlur", "style": S{"backdropFilter": "saturate(2) blur(4px)"}}))
+	},
 	"glass": func() Child {
 		return Window(Props{"title": "glass", "width": 800, "height": 600, "backdrop": "blur"},
 			TitleBar(Props{"title": "Glass", "glass": true, "appearance": "dark", "style": S{"radius": 12}}),
@@ -181,7 +193,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

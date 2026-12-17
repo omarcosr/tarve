@@ -1045,7 +1045,7 @@ impl<O: ItemOut> PaintTarget for ItemWriter<O> {
             rect,
             radius,
             tint,
-            params: *glass,
+            params: glass.clone(),
         });
     }
 

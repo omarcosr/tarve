@@ -2302,6 +2302,7 @@ mod tests {
             magnify: 0.1,
             merge: 1,
             blend: 6.0,
+            backdrop: Default::default(),
         };
         let glassed = |rect: Rect, radius: f64, tint: Color, glass: GlassParams| {
             record(|target| target.glass(Affine::IDENTITY, rect, radius, tint, &glass))
@@ -2310,24 +2311,49 @@ mod tests {
         for (field, other) in [
             (
                 "center x",
-                glassed(Rect::new(62.0, 50.0, 142.0, 110.0), 12.0, tint, params),
+                glassed(
+                    Rect::new(62.0, 50.0, 142.0, 110.0),
+                    12.0,
+                    tint,
+                    params.clone(),
+                ),
             ),
             (
                 "center y",
-                glassed(Rect::new(60.0, 52.0, 140.0, 112.0), 12.0, tint, params),
+                glassed(
+                    Rect::new(60.0, 52.0, 140.0, 112.0),
+                    12.0,
+                    tint,
+                    params.clone(),
+                ),
             ),
             (
                 "half width",
-                glassed(Rect::new(58.0, 50.0, 142.0, 110.0), 12.0, tint, params),
+                glassed(
+                    Rect::new(58.0, 50.0, 142.0, 110.0),
+                    12.0,
+                    tint,
+                    params.clone(),
+                ),
             ),
             (
                 "half height",
-                glassed(Rect::new(60.0, 48.0, 140.0, 112.0), 12.0, tint, params),
+                glassed(
+                    Rect::new(60.0, 48.0, 140.0, 112.0),
+                    12.0,
+                    tint,
+                    params.clone(),
+                ),
             ),
-            ("radius", glassed(rect, 14.0, tint, params)),
+            ("radius", glassed(rect, 14.0, tint, params.clone())),
             (
                 "tint",
-                glassed(rect, 12.0, Color::from_rgba8(255, 200, 255, 40), params),
+                glassed(
+                    rect,
+                    12.0,
+                    Color::from_rgba8(255, 200, 255, 40),
+                    params.clone(),
+                ),
             ),
             (
                 "blur",
@@ -2337,7 +2363,7 @@ mod tests {
                     tint,
                     GlassParams {
                         blur: 10.0,
-                        ..params
+                        ..params.clone()
                     },
                 ),
             ),
@@ -2349,7 +2375,7 @@ mod tests {
                     tint,
                     GlassParams {
                         saturate: 1.5,
-                        ..params
+                        ..params.clone()
                     },
                 ),
             ),
@@ -2361,7 +2387,7 @@ mod tests {
                     tint,
                     GlassParams {
                         refraction: 6.0,
-                        ..params
+                        ..params.clone()
                     },
                 ),
             ),
@@ -2373,7 +2399,7 @@ mod tests {
                     tint,
                     GlassParams {
                         highlight: 0.7,
-                        ..params
+                        ..params.clone()
                     },
                 ),
             ),
@@ -2385,13 +2411,21 @@ mod tests {
                     tint,
                     GlassParams {
                         magnify: 0.2,
-                        ..params
+                        ..params.clone()
                     },
                 ),
             ),
             (
                 "merge",
-                glassed(rect, 12.0, tint, GlassParams { merge: 2, ..params }),
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        merge: 2,
+                        ..params.clone()
+                    },
+                ),
             ),
             (
                 "blend",
@@ -2401,12 +2435,30 @@ mod tests {
                     tint,
                     GlassParams {
                         blend: 8.0,
-                        ..params
+                        ..params.clone()
+                    },
+                ),
+            ),
+            (
+                "backdrop filter",
+                glassed(
+                    rect,
+                    12.0,
+                    tint,
+                    GlassParams {
+                        backdrop: crate::paint::BackdropFilter::new(
+                            [(crate::paint::ColorFunction::Grayscale, 1.0)],
+                            0,
+                        ),
+                        ..params.clone()
                     },
                 ),
             ),
         ] {
-            assert!(differ(glassed(rect, 12.0, tint, params), other), "{field}");
+            assert!(
+                differ(glassed(rect, 12.0, tint, params.clone()), other),
+                "{field}"
+            );
         }
     }
 

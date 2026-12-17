@@ -590,16 +590,25 @@ fn motion_value(node: &Node, property: &str, state: VisualState) -> Option<Vec<f
         "transform" => Some(transform_vector(
             visual_value(node, "transform", state).as_object(),
         )),
-        // The lens of a glass box: blur, saturate, refraction, highlight, magnify. A box with no
-        // glass in a state has nothing to move from or to (the merge key never animates).
+        // The lens of a glass box: blur, saturate, refraction, highlight, magnify, then each
+        // backdrop colour function as (its index in `ColorFunction::ALL`, its amount). A box with
+        // no glass in a state has nothing to move from or to (the merge key never animates).
         "glass" => glass_params(visual_value(node, "glass", state)).map(|glass| {
-            vec![
+            let mut values = vec![
                 glass.blur,
                 glass.saturate,
                 glass.refraction,
                 glass.highlight,
                 glass.magnify,
-            ]
+            ];
+            for &(function, amount) in glass.backdrop.functions() {
+                let kind = crate::paint::ColorFunction::ALL
+                    .iter()
+                    .position(|known| *known == function)
+                    .unwrap_or(0);
+                values.extend([kind as f32, amount]);
+            }
+            values
         }),
         "textShadow" => Some(
             text_shadow(node, state)
@@ -624,6 +633,7 @@ fn pad_motion_layers(property: &str, mut from: Vec<f32>, mut to: Vec<f32>) -> (V
     let (stride, geometry, alpha) = match property {
         "boxShadow" => (BOX_SHADOW_STRIDE, 4, 7),
         "textShadow" => (TEXT_SHADOW_STRIDE, 3, 6),
+        "glass" => return pad_backdrop_functions(from, to),
         _ => return (from, to),
     };
     let pad = |short: &mut Vec<f32>, long: &[f32]| {
@@ -633,6 +643,41 @@ fn pad_motion_layers(property: &str, mut from: Vec<f32>, mut to: Vec<f32>) -> (V
             layer[..geometry].fill(0.0);
             layer[alpha] = 0.0;
             short.extend(layer);
+        }
+    };
+    let longer = if from.len() < to.len() {
+        to.clone()
+    } else {
+        from.clone()
+    };
+    pad(&mut from, &longer);
+    pad(&mut to, &longer);
+    (from, to)
+}
+
+/// Backdrop colour functions (a glass motion vector past its lens) interpolate as CSS filter
+/// lists do: function by function where both lists hold the same ones in order, the shorter
+/// list taking the longer one's extra functions at their identity amounts. Lists that differ
+/// otherwise do not interpolate: the motion starts at its end.
+fn pad_backdrop_functions(mut from: Vec<f32>, mut to: Vec<f32>) -> (Vec<f32>, Vec<f32>) {
+    const LENS: usize = 5;
+    if from.len() < LENS || to.len() < LENS {
+        return (from, to);
+    }
+    let kinds =
+        |values: &[f32]| -> Vec<f32> { values[LENS..].iter().step_by(2).copied().collect() };
+    let (before, after) = (kinds(&from), kinds(&to));
+    let common = before.len().min(after.len());
+    if before[..common] != after[..common] {
+        return (to.clone(), to);
+    }
+    let pad = |short: &mut Vec<f32>, long: &[f32]| {
+        while short.len() + 1 < long.len() {
+            let kind = long[short.len()];
+            let identity = crate::paint::ColorFunction::ALL
+                .get(kind as usize)
+                .map_or(1.0, |function| function.identity());
+            short.extend([kind, identity]);
         }
     };
     let longer = if from.len() < to.len() {
@@ -3993,7 +4038,9 @@ impl Tree {
         if let Some(prev) = &previous
             && let Some(parent) = prev.parent
             && ((prev.flags.bits ^ flags.bits) & NodeFlags::TRANSFORM != 0
-                || prev.node.style.get("filter") != node.style.get("filter"))
+                || prev.node.style.get("filter") != node.style.get("filter")
+                || style_sets_anywhere(&prev.node, crate::protocol::StyleKey::Filter)
+                    != style_sets_anywhere(&node, crate::protocol::StyleKey::Filter))
         {
             self.child_ranges.get_mut().remove(&parent);
         }
@@ -6893,7 +6940,7 @@ impl Tree {
                 previous = next;
                 in_order
                     && entry.flags.bits & NodeFlags::TRANSFORM == 0
-                    && entry.node.style.get("filter").is_none()
+                    && !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Filter)
             })
         });
         if !ordered {
@@ -6916,7 +6963,7 @@ impl Tree {
             || bounds.y1 <= clip.y0
             || bounds.y0 >= clip.y1)
             && !entry.animates()
-            && entry.node.style.get("filter").is_none()
+            && !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Filter)
             && ((self.animating.is_empty() && self.transformed.is_empty())
                 || self.node_transform(id, offset).is_none())
     }
@@ -7034,68 +7081,154 @@ impl Tree {
         clip: BoxRect,
         target: &mut P,
     ) {
-        let clip_path = self.entries.get(id).and_then(|entry| {
-            entry.node.style["clipPath"]
-                .as_str()
-                .and_then(parse_css_clip_path)
-                .map(|path| (entry.rect, path))
-        });
-        if self.filtering.as_deref() != Some(id)
-            && let Some(filter) = self.offscreen_filter(id, scale)
-            && self.paint_filtered(id, offset, scale, clip, target, filter)
+        let Some(entry) = self.entries.get(id) else {
+            return;
+        };
+        let clip_path = entry.node.style["clipPath"]
+            .as_str()
+            .and_then(parse_css_clip_path)
+            .map(|path| (entry.rect, path));
+        let filtered = self.filtering.as_deref() != Some(id) && self.current_filter(id).is_some();
+        if filtered
+            && let Some(filter) = self.offscreen_filter(id, offset, scale, clip)
+            && self.paint_filtered(id, offset, scale, clip, target, &filter)
         {
             return;
         }
-        let Some((rect, (fill, path))) = clip_path else {
-            self.paint_node_content(id, offset, scale, clip, target);
-            return;
+        let colors = if filtered {
+            self.per_draw_colors(id)
+        } else {
+            Vec::new()
         };
-        let origin = rect + Vec2::new(-offset.x, -offset.y);
-        target.push_clip(
-            fill,
-            Affine::scale(scale) * Affine::translate((origin.x0, origin.y0)),
-            &path,
-        );
-        self.paint_node_content(id, offset, scale, clip, target);
-        target.pop_layer();
+        let recolored = !colors.is_empty() && target.push_color_filter(&colors);
+        if let Some((rect, (fill, path))) = clip_path {
+            let origin = rect + Vec2::new(-offset.x, -offset.y);
+            target.push_clip(
+                fill,
+                Affine::scale(scale) * Affine::translate((origin.x0, origin.y0)),
+                &path,
+            );
+            self.paint_node_content(id, offset, scale, clip, target);
+            target.pop_layer();
+        } else {
+            self.paint_node_content(id, offset, scale, clip, target);
+        }
+        if recolored {
+            target.pop_color_filter();
+        }
     }
 
-    /// A `filter` the box paint cannot draw itself (a blur of anything but a solid
-    /// childless box, a drop shadow), in device pixels.
-    fn offscreen_filter(&self, id: &str, scale: f64) -> Option<crate::paint::FilterSpec> {
+    /// The `filter` `id` paints with now: its own or its state's (`hover`, `focus`, …).
+    fn current_filter(&self, id: &str) -> Option<&Value> {
         let entry = self.entries.get(id)?;
-        let filter = entry.node.style.get("filter")?.as_object()?;
-        let blur = filter_blur(&entry.node);
-        let shadow = filter
-            .get("dropShadow")
-            .and_then(Value::as_object)
-            .and_then(|shadow| {
-                let number = |key: &str| shadow.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-                let colour = color(shadow.get("color")?.as_str()?);
-                Some((
-                    (number("x") * scale) as f32,
-                    (number("y") * scale) as f32,
-                    (number("blur").max(0.0) / 2.0 * scale) as f32,
-                    colour,
-                ))
-            });
-        let solid_box = entry.children.is_empty()
-            && paint_gradient(
-                &background_vector(&entry.node.style["background"]),
-                entry.rect,
-            )
-            .is_none()
-            && !matches!(
-                entry.node.kind.as_str(),
-                "text" | "image" | "svg" | "video" | "markdown" | "code" | "diff"
-            );
-        if shadow.is_none() && (blur <= 0.0 || solid_box) {
+        if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Filter) {
             return None;
         }
-        Some(crate::paint::FilterSpec {
-            blur: (blur * scale) as f32,
-            shadow,
-        })
+        let state = self.visual_state_for(id, &entry.node);
+        Some(visual_value(&entry.node, "filter", state)).filter(|filter| !filter.is_null())
+    }
+
+    /// A `filter` the box paint cannot draw itself, in device pixels. A childless box whose
+    /// paint the filter's steps leave as a layer would (`draws_like_a_layer`) blurs as it paints
+    /// and takes its colour functions per draw (`paint_clipped`); anything else (children,
+    /// which may overlap, a drop shadow, text, images, gradients, or several draws a colour
+    /// function clamps) is painted offscreen.
+    fn offscreen_filter(
+        &mut self,
+        id: &str,
+        offset: Vec2,
+        scale: f64,
+        clip: BoxRect,
+    ) -> Option<crate::paint::FilterSpec> {
+        use crate::paint::FilterStep;
+        let entry = self.entries.get(id)?;
+        let childless = entry.children.is_empty();
+        // CSS `drop-shadow()` without a colour casts `currentColor`.
+        let current = || {
+            let state = self.visual_state_for(id, &entry.node);
+            let own = visual_string(&entry.node, "foreground", "currentColor", state);
+            color(&self.current_foreground(id, own))
+        };
+        let steps = filter_steps(self.current_filter(id)?, scale, current);
+        if steps.is_empty() {
+            return None;
+        }
+        let shadow = steps
+            .iter()
+            .any(|step| matches!(step, FilterStep::DropShadow { .. }));
+        if !shadow && childless && self.draws_like_a_layer(id, offset, scale, clip, &steps) {
+            return None;
+        }
+        Some(crate::paint::FilterSpec { steps })
+    }
+
+    /// Whether childless `id` painted per draw through `steps` (its colours through their
+    /// matrices, its background blurred as it paints) shows what painting it into a layer and
+    /// filtering that does. Draws of one colour each keep their coverage and alpha either way,
+    /// and an affine colour map keeps how they mix, so the colour functions agree unless they
+    /// clamp a colour of overlapping draws. A blur is not compared: the background blurs per
+    /// draw, as before colour functions existed, which is not exactly the layer's blur.
+    fn draws_like_a_layer(
+        &mut self,
+        id: &str,
+        offset: Vec2,
+        scale: f64,
+        clip: BoxRect,
+        steps: &[crate::paint::FilterStep],
+    ) -> bool {
+        use crate::paint::FilterStep;
+        let mut probe = crate::paint::ColorDrawProbe::default();
+        // Painted as the layer paints it: unfiltered.
+        let previous = self.filtering.replace(id.to_string());
+        self.paint_node_content(id, offset, scale, clip, &mut probe);
+        self.filtering = previous;
+        if probe.other {
+            return false;
+        }
+        if steps.iter().any(|step| matches!(step, FilterStep::Blur(_))) {
+            return probe.colors.len() == 1 && probe.plain_box;
+        }
+        let matrices: Vec<_> = steps
+            .iter()
+            .filter_map(|step| match step {
+                FilterStep::Matrix(matrix) => Some(matrix),
+                _ => None,
+            })
+            .collect();
+        probe.colors.len() <= 1
+            || probe.colors.iter().all(|colour| {
+                let mut rgb = [
+                    colour.components[0],
+                    colour.components[1],
+                    colour.components[2],
+                ];
+                matrices.iter().all(|matrix| {
+                    rgb = std::array::from_fn(|row| {
+                        let weights = matrix[row];
+                        weights[0] * rgb[0]
+                            + weights[1] * rgb[1]
+                            + weights[2] * rgb[2]
+                            + weights[3] * colour.components[3]
+                            + weights[4]
+                    });
+                    rgb.iter().all(|value| (-1e-4..=1.0 + 1e-4).contains(value))
+                })
+            })
+    }
+
+    /// The colour functions of `id`'s `filter` a box takes per draw (none when it paints
+    /// offscreen, `offscreen_filter`, or inside that pass).
+    fn per_draw_colors(&self, id: &str) -> Vec<crate::paint::ColorMatrix> {
+        let Some(filter) = self.current_filter(id) else {
+            return Vec::new();
+        };
+        filter_steps(filter, 1.0, || Color::TRANSPARENT)
+            .into_iter()
+            .filter_map(|step| match step {
+                crate::paint::FilterStep::Matrix(matrix) => Some(matrix),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Paints the subtree of `id` unfiltered on the CPU through `filter` and draws the
@@ -7109,7 +7242,7 @@ impl Tree {
         scale: f64,
         clip: BoxRect,
         target: &mut P,
-        filter: crate::paint::FilterSpec,
+        filter: &crate::paint::FilterSpec,
     ) -> bool {
         let bounds = self.entries[id].bounds + Vec2::new(-offset.x, -offset.y);
         let reach = filter.reach() / scale;
@@ -7219,7 +7352,7 @@ impl Tree {
             || node.string("display", "flex") == "none"
             || style_sets_anywhere(node, crate::protocol::StyleKey::Transform)
             || node.style.get("transformMatrix").is_some()
-            || node.style.get("filter").is_some()
+            || style_sets_anywhere(node, crate::protocol::StyleKey::Filter)
         {
             return false;
         }
@@ -7269,15 +7402,15 @@ impl Tree {
         let image = match self.spin_images.get(id).filter(|(last, _)| *last == key) {
             Some((_, image)) => image.clone(),
             None => {
-                let filter = crate::paint::FilterSpec {
-                    blur: 0.0,
-                    shadow: None,
-                };
-                let pixels =
-                    crate::paint::rasterize_filtered(width as u16, height as u16, filter, |cpu| {
+                let pixels = crate::paint::rasterize_filtered(
+                    width as u16,
+                    height as u16,
+                    &Default::default(),
+                    |cpu| {
                         let mut mapped = crate::paint::TransformTarget::new(cpu);
                         self.paint_clipped(id, offset + origin, scale, local, &mut mapped);
-                    });
+                    },
+                );
                 let image = ImageData {
                     data: Blob::new(Arc::new(pixels)),
                     format: ImageFormat::Rgba8,
@@ -7558,7 +7691,17 @@ impl Tree {
         // for them until they go per-corner. The box itself is exact.
         let radius = radii.iter().copied().fold(0.0, f64::max);
         let shape = RoundedRect::from_rect(rect, (radii[0], radii[1], radii[2], radii[3]));
-        let opacity = visual_motion_number(entry, "opacity", 1.0, state).clamp(0.0, 1.0);
+        let mut opacity = visual_motion_number(entry, "opacity", 1.0, state).clamp(0.0, 1.0);
+        // Painted per draw, a filter's `opacity()` is an opacity group: it fades what the box
+        // paints together, as `opacity` does (the colour functions leave alpha alone).
+        let filter = visual_value(&node, "filter", state);
+        if self.filtering.as_deref() != Some(id) && !filter.is_null() {
+            for step in filter_steps(filter, 1.0, || Color::TRANSPARENT) {
+                if let crate::paint::FilterStep::Matrix(matrix) = step {
+                    opacity *= matrix[3][3];
+                }
+            }
+        }
         if opacity <= 0.0001 {
             return;
         }
@@ -7612,12 +7755,21 @@ impl Tree {
         } else {
             let glass = glass_params(visual_value(&node, "glass", state));
             match (glass, animated.get("glass")) {
-                (Some(mut glass), Some(lens)) if lens.len() == 5 => {
+                (Some(mut glass), Some(lens)) if lens.len() >= 5 => {
                     glass.blur = lens[0].clamp(0.0, 64.0);
                     glass.saturate = lens[1].clamp(0.0, 4.0);
                     glass.refraction = lens[2].clamp(0.0, 48.0);
                     glass.highlight = lens[3].clamp(0.0, 1.0);
                     glass.magnify = lens[4].clamp(0.0, 0.3);
+                    glass.backdrop = crate::paint::BackdropFilter::new(
+                        lens[5..].as_chunks::<2>().0.iter().filter_map(|pair| {
+                            let function =
+                                *crate::paint::ColorFunction::ALL.get(pair[0].round() as usize)?;
+                            let angle = function == crate::paint::ColorFunction::HueRotate;
+                            Some((function, if angle { pair[1] } else { pair[1].max(0.0) }))
+                        }),
+                        glass.backdrop.pre(),
+                    );
                     Some(glass)
                 }
                 (glass, _) => glass,
@@ -7627,7 +7779,7 @@ impl Tree {
         let blur = if self.filtering.as_deref() == Some(id) {
             0.0
         } else {
-            filter_blur(&node)
+            filter_blur(visual_value(&node, "filter", state))
         };
         if let Some(gradient) = paint_gradient(&background, rect) {
             if let Some(glass) = glass {
@@ -13255,7 +13407,18 @@ fn paint_reach(node: &Node, rect: BoxRect) -> (f64, bool) {
     } else {
         0.0
     };
-    (3.0 + filter_blur(node) * 3.0 + ink + thumb, clips)
+    // A state's filter (`hover`, `focus`, …) may blur more than its own.
+    let blur = if style_sets_anywhere(node, crate::protocol::StyleKey::Filter) {
+        crate::protocol::schema::STATE_STYLE_KEYS
+            .iter()
+            .filter_map(|state| node.style.get_key(*state)?.get("filter"))
+            .chain(node.style.get("filter"))
+            .map(filter_blur)
+            .fold(0.0, f64::max)
+    } else {
+        0.0
+    };
+    (3.0 + blur * 3.0 + ink + thumb, clips)
 }
 
 /// Whether `positions` places `next` otherwise than `previous`, at the same layout (`rect`):
@@ -13271,14 +13434,20 @@ fn places_otherwise(previous: &Node, next: &Node, rect: BoxRect) -> bool {
         || paint_reach(previous, rect) != paint_reach(next, rect)
 }
 
-/// `style.filter.blur`: CSS `filter: blur(r)`, `r` the gaussian standard deviation in px.
-fn filter_blur(node: &Node) -> f64 {
-    node.style
-        .get("filter")
-        .and_then(|filter| filter.get("blur"))
-        .and_then(Value::as_f64)
-        .filter(|blur| blur.is_finite())
-        .map_or(0.0, |blur| blur.clamp(0.0, 200.0))
+/// The blur of a `filter`: CSS `filter: blur(r)`, `r` the gaussian standard deviation in px
+/// (blurs one after another blur as one whose variance is theirs added).
+fn filter_blur(filter: &Value) -> f64 {
+    if filter.is_null() {
+        return 0.0;
+    }
+    filter_steps(filter, 1.0, || Color::TRANSPARENT)
+        .iter()
+        .map(|step| match step {
+            crate::paint::FilterStep::Blur(sigma) => sigma * sigma,
+            _ => 0.0,
+        })
+        .sum::<f64>()
+        .sqrt()
 }
 
 /// CSS blur radius is twice the gaussian standard deviation.

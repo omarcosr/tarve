@@ -347,6 +347,7 @@ func resolveThemeStyle(style S, t *Theme) S {
 		// groupHover and focusWithin are state styles too (applied while an ancestor is hovered or focus is inside).
 		if isStateKey(k) || k == "groupHover" || k == "focusWithin" {
 			if m, ok := asMap(v); ok {
+				m = resolveCssLayers(m, t)
 				next := make(S, len(m))
 				for sk, sv := range m {
 					if sv == nil {

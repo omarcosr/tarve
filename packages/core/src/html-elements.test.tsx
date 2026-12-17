@@ -158,6 +158,15 @@ test("a div with overflow auto scrolls, and CSS style names map to native ones",
   expect(JSON.stringify(tree.nodes.get("photo"))).toContain('"cover"');
 });
 
+test("a div's CSS filter and backdrop-filter compile their colour functions in written order", () => {
+  const tree = compileTree(<Window>
+    <div id="photo" style={{ filter: "contrast(1.5) grayscale(100%) blur(2px)" }} />
+    <div id="pane" style={{ backdropFilter: "blur(8px) invert(1) sepia(40%)" }} />
+  </Window>);
+  expect(tree.nodes.get("photo")!.style.filter).toEqual([{ contrast: 1.5 }, { grayscale: 1 }, { blur: 2 }]);
+  expect(tree.nodes.get("pane")!.style.glass).toMatchObject({ blur: 8, filter: [{ invert: 1 }, { sepia: 0.4 }] });
+});
+
 test("tables lay out as a grid of auto columns with bold headers", () => {
   const tree = compileTree(<Window><table id="t"><thead><tr><th>Name</th><th>Age</th></tr></thead><tbody><tr><td>Ana</td><td>30</td></tr></tbody></table></Window>);
   expect(tree.nodes.get("t")!.style).toMatchObject({ display: "grid", columns: "repeat(2, auto)", gap: 2 });

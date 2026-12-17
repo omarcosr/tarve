@@ -159,6 +159,12 @@ Main `style` keys (numbers are logical px; lengths also take `"50%"` and viewpor
   `align`: `start center end stretch baseline`; `justify`: `start center end between around evenly`.
 - Paint: `background` (colour or gradient string/object), `foreground` (text colour), `borderColor`,
   `radius`, `opacity`, `boxShadow`, `textShadow`, `transform`, `cursor`, `pointerEvents`, `userSelect`.
+- Filters: `filter` takes a CSS string (`"sepia(60%) blur(2px) hue-rotate(90deg)"`) or a list
+  (`[{ grayscale: 1 }, { blur: 2 }]`) of `blur drop-shadow grayscale sepia saturate hue-rotate invert brightness
+  contrast opacity`, run in written order (also in `hover`/`focus` state styles; a colourless `drop-shadow()` is
+  `currentColor`); `backdropFilter` takes `blur()` and the same colour functions in written order. A childless box
+  of plain fills is recoloured per draw; children, drop-shadow, text, images, gradients or clamped overlapping
+  colours cost one offscreen layer.
 - Text: `fontSize fontWeight fontFamily fontStyle lineHeight` (a multiple, or `"20px"`) `letterSpacing textAlign
   whiteSpace wordBreak overflowWrap textIndent textOverflow` (`clip ellipsis ellipsis-start ellipsis-middle`)
   `lineClamp textTransform textDecoration textDecorationStyle textDecorationColor textDecorationThickness
