@@ -503,6 +503,60 @@ fn a_disabled_or_inert_container_has_no_menu_for_what_it_holds_portaled_or_not()
 }
 
 #[test]
+fn a_modal_over_the_page_closes_its_menus_and_opens_none_until_it_goes() {
+    let document = |open: bool| {
+        let mut field = node(
+            "field",
+            "input",
+            json!({"width":240,"height":40,"fontSize":14,"shrink":0}),
+            vec![],
+        );
+        field.extra_mut().value = Some("hello".into());
+        let words: Node = serde_json::from_value(json!({
+            "id":"words", "kind":"text", "text":"Selectable words",
+            "style":{"fontSize":14,"userSelect":"text","width":300}, "children":[]
+        }))
+        .unwrap();
+        let mut children = vec![field, words];
+        if open {
+            let mut dialog = node(
+                "dialog",
+                "column",
+                json!({"position":"absolute","left":400,"top":300,"width":100,"height":100}),
+                vec![],
+            );
+            dialog.modal = true;
+            children.push(dialog);
+        }
+        root(children)
+    };
+    let mut tree = Tree::new(document(false));
+    tree.compute(640.0, 480.0).unwrap();
+    let field = tree.entries["field"].rect;
+    let words = tree.entries["words"].rect;
+    let text_at = (words.x0 + 2.0, words.center().y);
+
+    secondary_click(&mut tree, text_at.0, text_at.1);
+    assert!(tree.edit_menu_open());
+    tree.update(document(true));
+    tree.compute(640.0, 480.0).unwrap();
+    assert!(!tree.edit_menu_open(), "the text's closes under the modal");
+    assert!(tree.key("ContextMenu").is_empty());
+    assert!(
+        !tree.edit_menu_open(),
+        "the Menu key opens none under the modal"
+    );
+
+    tree.update(document(false));
+    tree.compute(640.0, 480.0).unwrap();
+    secondary_click(&mut tree, field.center().x, field.center().y);
+    assert!(tree.edit_menu_open());
+    tree.update(document(true));
+    tree.compute(640.0, 480.0).unwrap();
+    assert!(!tree.edit_menu_open(), "the field's closes under the modal");
+}
+
+#[test]
 fn the_menu_closes_when_its_field_goes_or_the_window_loses_focus() {
     let mut tree = page("input", "hello", |_| {});
     secondary_click(&mut tree, 20.0, 20.0);

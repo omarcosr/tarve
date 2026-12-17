@@ -275,7 +275,11 @@ impl Tree {
                 "text" | "markdown" | "code" | "diff"
             ) && self.user_select_mode(target) != UserSelectMode::None
         };
-        kind_fits && self.enabled_chain(target)
+        kind_fits
+            && self.enabled_chain(target)
+            && self
+                .active_modal()
+                .is_none_or(|modal| self.is_descendant_of(target, modal))
     }
 
     /// `menu` is still the menu of its field or text: a text menu's no control took focus and
