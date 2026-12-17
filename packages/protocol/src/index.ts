@@ -574,6 +574,92 @@ export interface NativeNode {
    * paints at the animated size; what it holds keeps its new layout and is not scaled.
    */
   layout?: boolean;
+  /** WAI-ARIA role, states, relations and live region, and the virtual accessible nodes of a custom-drawn node. */
+  aria?: NativeAria;
+}
+/** WAI-ARIA roles a node may take (`NativeAria.role`). */
+export type AriaRole =
+  | "alert" | "alertdialog" | "application" | "article" | "banner" | "blockquote" | "button" | "caption" | "cell" | "checkbox"
+  | "code" | "columnheader" | "combobox" | "comment" | "complementary" | "contentinfo" | "definition" | "deletion" | "dialog"
+  | "document" | "emphasis" | "feed" | "figure" | "form" | "generic" | "grid" | "gridcell" | "group" | "heading" | "img" | "image"
+  | "insertion" | "link" | "list" | "listbox" | "listitem" | "log" | "main" | "mark" | "marquee" | "math" | "menu" | "menubar"
+  | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "meter" | "navigation" | "none" | "note" | "option" | "paragraph"
+  | "presentation" | "progressbar" | "radio" | "radiogroup" | "region" | "row" | "rowgroup" | "rowheader" | "scrollbar"
+  | "search" | "searchbox" | "separator" | "slider" | "spinbutton" | "status" | "strong" | "switch" | "tab" | "table"
+  | "tablist" | "tabpanel" | "term" | "textbox" | "time" | "timer" | "toolbar" | "tooltip" | "tree" | "treegrid" | "treeitem";
+/** What assistive technology may ask of a virtual accessible node; each reaches the app as an `accessibleAction` event. */
+export type AccessibleAction = "focus" | "click" | "increment" | "decrement" | "setValue" | "scrollIntoView";
+/**
+ * WAI-ARIA semantics of a node, as the `role` and `aria-*` attributes give them. They change only
+ * what assistive technology reads: a built-in control keeps its behaviour. Relations name node ids.
+ */
+export interface NativeAria {
+  role?: AriaRole;
+  /** `aria-label`: the accessible name, before a control's label or the node's text. */
+  label?: string;
+  description?: string;
+  roleDescription?: string;
+  keyShortcuts?: string;
+  placeholder?: string;
+  checked?: boolean | "mixed";
+  pressed?: boolean | "mixed";
+  selected?: boolean;
+  expanded?: boolean;
+  current?: boolean | "page" | "step" | "location" | "date" | "time";
+  busy?: boolean;
+  invalid?: boolean | "grammar" | "spelling";
+  required?: boolean;
+  readOnly?: boolean;
+  /** Read as disabled, it and what it holds: assistive technology may focus them, not operate them (pointer and keyboard still do: set `disabled` for that). */
+  disabled?: boolean;
+  /** `aria-hidden`: it and what it holds are left out of the accessibility tree. */
+  hidden?: boolean;
+  modal?: boolean;
+  multiselectable?: boolean;
+  multiline?: boolean;
+  orientation?: "horizontal" | "vertical";
+  hasPopup?: boolean | "menu" | "listbox" | "tree" | "grid" | "dialog";
+  sort?: "ascending" | "descending" | "other" | "none";
+  /** One-based, as in ARIA. */
+  level?: number;
+  posInSet?: number;
+  setSize?: number;
+  rowIndex?: number;
+  colIndex?: number;
+  rowCount?: number;
+  colCount?: number;
+  rowSpan?: number;
+  colSpan?: number;
+  valueNow?: number;
+  valueMin?: number;
+  valueMax?: number;
+  valueText?: string;
+  /** `aria-labelledby`: names it before `label` or a `<label>`. */
+  labelledBy?: string[];
+  describedBy?: string[];
+  controls?: string[];
+  owns?: string[];
+  flowTo?: string[];
+  details?: string[];
+  errorMessage?: string;
+  activeDescendant?: string;
+  live?: "off" | "polite" | "assertive";
+  atomic?: boolean;
+  relevant?: string;
+  /** Accessible children of a custom-drawn node (a canvas, a surface), in its box. */
+  nodes?: NativeAccessibleNode[];
+}
+/** A virtual accessible node: what a custom-drawn widget shows assistive technology of one part of it. */
+export interface NativeAccessibleNode extends Omit<NativeAria, "nodes" | "role"> {
+  /** Unique among the node's virtual nodes; actions on it name it. */
+  id: string;
+  role: AriaRole;
+  /** Its text value (a text field's text); `valueNow` for a range. */
+  value?: string;
+  /** Its box in the node's border box, logical px. */
+  x: number; y: number; width: number; height: number;
+  actions?: AccessibleAction[];
+  children?: NativeAccessibleNode[];
 }
 export type ScrollOrientation = "vertical" | "horizontal" | "both";
 /** HTML `inputmode`: the soft keyboard a text field asks for. */
@@ -803,6 +889,8 @@ export type NativeCommand =
   | { type: "focus"; id: string; preventScroll?: boolean }
   /** Clears keyboard focus; with `id`, only when that node has it. */
   | { type: "blur"; id?: string }
+  /** Screen readers speak `text` (a live region of the window), after what they are saying (`polite`, default) or at once (`assertive`). */
+  | { type: "announce"; text: string; politeness?: "polite" | "assertive" }
   | { type: "capturePointer"; id: string | null }
   | { type: "scrollToItem"; id: string; index: number; offset?: number; smooth?: boolean }
   /** A scroll area's offsets, applied after the next layout; a missing axis stays, offsets clamp to the end. */
@@ -1043,6 +1131,11 @@ type NativeEventBody =
   | { type: "submit"; id: string; value: string }
   | { type: "paste"; id: string; files?: string[]; image?: { width: number; height: number; rgba: NativeEventBytes } }
   | { type: "valueChange"; id: string; value: number }
+  /**
+   * Assistive technology asked an action of a virtual accessible node (`NativeAria.nodes`) of node
+   * `id`: `node` is the virtual node's id; `value` the number or text of `setValue`.
+   */
+  | { type: "accessibleAction"; id: string; node: string; action: AccessibleAction; value?: number | string }
   | { type: "scroll"; id: string; offset: number; max: number; offsetX?: number; offsetY?: number; maxX?: number; maxY?: number; source?: ScrollSource }
   | { type: "virtualListLayout"; id: string; items: VirtualListMeasurement[] }
   | { type: "size"; id: string; width: number; height: number; x?: number; y?: number; borderWidth?: number; borderHeight?: number }

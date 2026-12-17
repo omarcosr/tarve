@@ -1,4 +1,4 @@
-import { Window, systemDragInput, type AppOptions, type DragDataInput, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type SystemDragOptions, type ThemeChoice, type TouchSelectionSnapshot, type VNode } from "@tarve/core";
+import { Window, systemDragInput, type AccessibleAction, type AppOptions, type DragDataInput, type EditMenuAction, type EditMenuSnapshot, type PixelComparison, type RgbaImage, type SystemDragOptions, type ThemeChoice, type TouchSelectionSnapshot, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
 import {
   createHeadlessApp,
@@ -11,14 +11,16 @@ import {
   type SceneNode,
   type SimulatedSystemAppearance,
 } from "@tarve/headless";
+import type { Announcement } from "@tarve/headless";
 import { TestElement, type ElementHost } from "./element";
 import { bindQueries, type Queries, type WaitForOptions } from "./queries";
 
 export { TestElement, roleOf, type Role } from "./element";
 export type { Matcher, MatcherOptions, Queries, RoleOptions, WaitForOptions } from "./queries";
-export type { SceneNode } from "@tarve/headless";
+export type { SceneNode, Announcement } from "@tarve/headless";
 
 type NativeEvent = Parameters<HeadlessBridge["emit"]>[0];
+type AccessibleNode = TestElement["accessibleNodes"][number];
 type NodeBox = Awaited<ReturnType<HeadlessApp["inspect"]>>["nodes"][number];
 
 export interface RenderOptions extends Omit<AppOptions, "bridge" | "debug" | "headless">, HeadlessBridgeOptions, HeadlessRuntimeOptions {
@@ -113,7 +115,14 @@ export interface FireEvent {
   windowFocus(focused: boolean): Promise<void>;
   /** The system changes its look (light or dark, accent colour, contrast), with the events a window gets from the system. */
   systemAppearance(change: SimulatedSystemAppearance): Promise<void>;
+  /**
+   * Asks `action` of the virtual accessible node `node` of the element (`aria.nodes`), as a screen
+   * reader does: its `onAccessibleAction` runs. Throws when the node does not take the action or
+   * is disabled (`aria-disabled`: but for `focus` and `scrollIntoView`), where native would send nothing.
+   */
+  accessibleAction(target: Target, node: string, action: AccessibleAction, value?: number | string): Promise<void>;
 }
+
 
 export interface RenderResult extends Queries {
   readonly app: HeadlessApp;
@@ -146,6 +155,8 @@ export interface RenderResult extends Queries {
   pixels(): RgbaImage;
   /** Advances the manual motion clock (transitions, spinners) and settles. */
   advance(milliseconds: number): Promise<void>;
+  /** Everything `app.announce` asked screen readers to say, in order. */
+  announcements(): readonly Announcement[];
 }
 
 const mounted = new Set<RenderResult>();
@@ -432,6 +443,30 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
       bridge.setSystemAppearance(change);
       await settle();
     },
+    async accessibleAction(target, nodeId, action, value) {
+      const element = resolve(target);
+      // The node, and whether it or a virtual node holding it is `aria-disabled`.
+      const find = (nodes: readonly AccessibleNode[], held: boolean): [AccessibleNode, boolean] | undefined => {
+        for (const node of nodes) {
+          const disabled = held || node.disabled === true;
+          if (node.id === nodeId) return [node, disabled];
+          const inner = find(node.children ?? [], disabled);
+          if (inner) return inner;
+        }
+        return undefined;
+      };
+      const found = find(element.accessibleNodes, false);
+      if (!found) throw new Error(`${element} has no accessible node ${JSON.stringify(nodeId)}`);
+      const [node, ariaDisabled] = found;
+      if (!node.actions?.includes(action)) throw new Error(`Accessible node ${JSON.stringify(nodeId)} of ${element} does not take ${action}`);
+      // As native: a disabled or inert element's nodes take no action; `aria-disabled` ones (or an
+      // `aria-disabled` element's) may take focus and be scrolled to, not be operated.
+      const off = element.closest((each) => each.node.disabled === true || each.node.inert === true) !== undefined
+        || ((ariaDisabled || element.closest((each) => each.node.aria?.disabled === true) !== undefined) && action !== "focus" && action !== "scrollIntoView");
+      if (off) throw new Error(`Accessible node ${JSON.stringify(nodeId)} of ${element} is disabled`);
+      bridge.emit(value === undefined ? { type: "accessibleAction", id: element.id, node: nodeId, action } : { type: "accessibleAction", id: element.id, node: nodeId, action, value });
+      await settle();
+    },
   };
 
   const queries = bindQueries({ elements, debug, waitFor });
@@ -472,6 +507,7 @@ export async function render(ui: VNode | (() => VNode), options: RenderOptions =
       await app.advanceMotion(milliseconds);
       await settle();
     },
+    announcements: () => bridge.announcements(),
   };
   mounted.add(result);
   return result;
@@ -512,6 +548,7 @@ export const fireEvent: FireEvent = {
   native: (event) => latest().fireEvent.native(event),
   windowFocus: (focused) => latest().fireEvent.windowFocus(focused),
   systemAppearance: (change) => latest().fireEvent.systemAppearance(change),
+  accessibleAction: (target, node, action, value) => ownerOf(target).fireEvent.accessibleAction(target, node, action, value),
 };
 
 /** The render input at `place` goes to: a point is the latest render's. */

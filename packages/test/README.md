@@ -36,7 +36,7 @@ Every query comes as `getBy*` (one element or throw), `getAllBy*`, `queryBy*` (o
 | Query | Matches |
 |---|---|
 | `ByText(text)` | The text a Text, Button, Markdown or Code shows |
-| `ByRole(role, { name, checked, selected, expanded, disabled })` | `control.role`, or the implicit role: `button`, `textbox` (Input, TextArea), `searchbox` (Input type=search), `slider`, `img`, `window` |
+| `ByRole(role, { name, checked, pressed, selected, expanded, disabled, hidden })` | The first known ARIA `role`, else `control.role`, else the implicit role: `button`, `textbox` (Input, TextArea), `searchbox` (Input type=search), `slider`, `img`, `window`. Elements screen readers skip (`aria-hidden`, `inert`, `display: none`) only with `hidden: true`; the window is always `window` |
 | `ByLabel(text)` | A control named by `<label htmlFor>`, a `Field` label, a `Label` in a `Field`, or its own `control.label` (Checkbox, Switch, Slider…) |
 | `ByPlaceholder(text)` | An Input or TextArea placeholder |
 | `ByDisplayValue(text)` | The current value of an Input or TextArea |

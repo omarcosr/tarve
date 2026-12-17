@@ -237,9 +237,13 @@ syntect = { version = "=5.3.0", default-features = false }
 two-face = { version = "=0.5.2", default-features = false }
 
 # Upstream accesskit_windows 0.35.0 does not expose AccessKit Invalid through
-# UIA_IsDataValidForFormPropertyId, so keep the Windows provider patch local.
+# UIA_IsDataValidForFormPropertyId, so keep the Windows provider patch local. It and
+# accesskit_atspi_common 0.20.0 (AT-SPI) also read an item's own set size, else its set's, never
+# an ancestor item's (src/node.rs `size_of_set`): ARIA gives `aria-setsize` per item. UIA's
+# SetFocus asks a disabled node too, as AT-SPI does: `aria-disabled` takes focus.
 [patch.crates-io]
 accesskit_windows = { path = "vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 # Taffy 0.14 with one fix: an auto-sized flex container counts its items' automatic
 # minimum size (see vendor/taffy/src/compute/flexbox.rs, "Tarve patch").
 taffy = { path = "vendor/taffy" }
@@ -249,9 +253,10 @@ rquickjs-sys = { path = "vendor/rquickjs-sys" }
 # android-activity 0.6.1 with one change: NativeActivity hover events (TalkBack's touch
 # exploration) are finished unhandled, so they reach the view AccessKit listens on.
 android-activity = { path = "vendor/android-activity" }
-# accesskit_android 0.8.0 with two changes: its JNI entry points catch a panic instead of aborting
-# the process (src/inject.rs), and an event raised after accessibility turned off is dropped
-# (src/event.rs) instead of throwing.
+# accesskit_android 0.8.0 with three changes: its JNI entry points catch a panic instead of aborting
+# the process (src/inject.rs), an event raised after accessibility turned off is dropped
+# (src/event.rs) instead of throwing, and a live node that comes or changes its name or text sends
+# a content change of its own (src/adapter.rs), which TalkBack speaks.
 accesskit_android = { path = "vendor/accesskit_android" }
 # vello and vello_encoding 0.12 with the bump-allocated buffers sized from use instead of
 # upstream's fixed ~165 MB: each frame reads back what its coarse stages needed and grows them

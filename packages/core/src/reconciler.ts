@@ -19,9 +19,10 @@ import { compileInline, type InlineContext, type InlineLabel } from "./inline-te
 import type { MediaRequest } from "./media-element";
 import { labelControl, labelText, textOf, type FormContext, type LabelActivation } from "./html-elements";
 import { View } from "./components/layout";
-import { DIV_SHORTHANDS, expandIntrinsic, noteCompiledNodes, textContent } from "./reconciler/intrinsics";
+import { DIV_SHORTHANDS, expandIntrinsic, innerSectioning, noteCompiledNodes, SECTIONING_ROLES, textContent, type Sectioning } from "./reconciler/intrinsics";
 import { compileSceneNode, SCENE_ENTITY_KINDS, SCENE_KINDS } from "./scene";
 import { sameValue } from "./reconciler/diff";
+import { ARIA_PROPS, setAria } from "./reconciler/aria";
 import { environmentKey, initialViewport, setViewportHook } from "./viewport";
 import { BREAKPOINTS, foldsAt, foldVariants, logicalSide, type Position, type VariantContext } from "./reconciler/variants";
 
@@ -121,13 +122,15 @@ const HANDLER_FLAGS = [
   ["onFocusEnter", "reportFocusWithin"], ["onFocusLeave", "reportFocusWithin"], ["onTypeAhead", "reportTypeAhead"],
   ["onDataDragEnter", "dataDropTarget"], ["onDataDragOver", "dataDropTarget"], ["onDataDragLeave", "dataDropTarget"], ["onDataDrop", "dataDropTarget"],
 ] as const;
+/** `NODE_KEYS`' mark of a prop `setAria` writes to the node's `aria`. */
+const ARIA = "\0aria";
 
 /**
  * The node key each prop above writes. Written by key, not `node.name = …`: JavaScriptCore gives
  * every node a compile creates a slot per property name written to it by name, set or not, so a
  * prop few nodes carry would make them all bigger.
  */
-const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS]);
+const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS, ...ARIA_PROPS.map(key => [key, ARIA] as const)]);
 /** Deletes the entries of `map` past its first `size` (the ones set since it had that many). */
 function trimMap(map: Map<string, unknown>, size: number): void {
   if (map.size <= size) return;
@@ -184,6 +187,8 @@ export function compileTree(
   let selectedTheme: ThemeDefinition = lightTheme;
   let inheritedFont: Record<string, unknown> = {};
   let currentForm: FormContext | undefined;
+  /** What compiles inside sectioning (`IntrinsicContext.sectioned`). */
+  let sectioned: Sectioning | undefined;
   /** Compiling inside a `<scene>`: where its entity kinds may be. */
   let inScene = false;
   const media = new Map<string, MediaRequest>();
@@ -395,7 +400,7 @@ export function compileTree(
     previous = store.get(path),
   ): NativeNode[] {
     const sameContext = previous !== undefined && previous.render === info.render && previous.group === group && previous.theme === selectedTheme
-      && previous.form === currentForm && sameValue(previous.font, inheritedFont)
+      && previous.form === currentForm && previous.sectioned === sectioned && sameValue(previous.font, inheritedFont)
       // A subtree with breakpoint styles is reused only at the breakpoint it was styled for.
       && (previous.breakpoint === undefined || previous.breakpoint === currentBreakpoint(previous.breakpoint.includes("x")))
       && (previous.position === undefined || (position !== undefined && previous.position === position.index + "/" + position.count));
@@ -463,6 +468,7 @@ export function compileTree(
     const font = inheritedFont;
     const theme = selectedTheme;
     const form = currentForm;
+    const inSection = sectioned;
     // Track whether this subtree reads the viewport, apart from the rest of the tree.
     const outerViewport = usesViewport, outerExact = exactViewport;
     usesViewport = false;
@@ -516,7 +522,7 @@ export function compileTree(
       // Placeholders claimSince replaces.
       const noEntries = EMPTY_ENTRIES as unknown as never[];
       const entry: MemoEntry = {
-        render: info.render, props: autoProps ? autoProps.vnode : props, group, theme, font, form, result,
+        render: info.render, props: autoProps ? autoProps.vnode : props, group, theme, font, form, sectioned: inSection, result,
         ids: undefined, nodes: noEntries, nodeIds: noEntries, handlers: noEntries, media: noEntries, bindings: noEntries, controls: noEntries,
         // Only reached on a cache miss: what this subtree's compile kept first.
         nested: memoOrder.length > seenBefore ? memoOrder.slice(seenBefore) : EMPTY_ENTRIES as unknown as MemoEntry[],
@@ -631,6 +637,7 @@ export function compileTree(
   // One context per compile instead of four closures per element (expandIntrinsic reads it synchronously).
   const intrinsicContext: Parameters<typeof expandIntrinsic>[2] = {
     form: undefined,
+    sectioned: undefined,
     labelable: (id, nativeId, activate) => {
       labelableTargets.set(id, nativeId);
       if (activate) labelActivations.set(id, activate);
@@ -908,19 +915,22 @@ export function compileTree(
       }
       intrinsicContext.form = currentForm;
       renderingComponent.direction = inheritedFont.textDirection;
+      intrinsicContext.sectioned = sectioned;
       const expanded = expandIntrinsic(child, path, intrinsicContext);
       if (expanded) {
         // `inert` is global: the element an intrinsic expands to takes it.
         if (child.props.inert === true && expanded.element.props.inert === undefined) {
           expanded.element = { ...expanded.element, props: { ...expanded.element.props, inert: true } };
         }
-        if (!expanded.form) return visit(expanded.element, path, group);
-        const previous = currentForm;
-        currentForm = expanded.form;
+        if (!expanded.form && !expanded.sectioning) return visit(expanded.element, path, group);
+        const outerForm = currentForm, outerSectioned = sectioned;
+        currentForm = expanded.form ?? currentForm;
+        sectioned = innerSectioning(sectioned, expanded.sectioning);
         try {
           return visit(expanded.element, path, group);
         } finally {
-          currentForm = previous;
+          currentForm = outerForm;
+          sectioned = outerSectioned;
         }
       }
     }
@@ -1103,6 +1113,8 @@ export function compileTree(
     const ownFont = inheritedFont;
     const outerScene = inScene;
     if (nativeType === "scene") inScene = true;
+    const outerSectioned = sectioned;
+    if (sectioned === undefined && SECTIONING_ROLES.has(p.role)) sectioned = "landmark";
     let children: NativeNode[];
     try {
       // Anonymous descendants are named from the nearest node, not the root: stable ids that
@@ -1115,6 +1127,7 @@ export function compileTree(
     } finally {
       inheritedFont = parentFont;
       inScene = outerScene;
+      sectioned = outerSectioned;
     }
     const node: NativeNode = { id, kind: nativeType as NativeNode["kind"], style, children };
     const optional = node as unknown as Record<string, unknown>;
@@ -1208,12 +1221,13 @@ export function compileTree(
       node.image = imageSource.image;
       node.fit = p.fit ?? "cover";
     }
-    // Props has a few keys; NODE_KEYS has twenty-odd.
+    // Props has a few keys; NODE_KEYS has dozens.
     for (const key in p) {
       const target = NODE_KEYS.get(key);
       if (target === undefined) continue;
       const value = p[key];
       if (target === key) { if (value !== undefined) optional[key] = value; }
+      else if (target === ARIA) { if (value !== undefined) setAria(node, key, value); }
       else if (value && p[target] === undefined) optional[target] = true;
     }
     if (p.submitOnEnter !== undefined) node.submitOnEnter = p.submitOnEnter === true;

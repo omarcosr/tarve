@@ -51,8 +51,6 @@ dependencies = [
 [[package]]
 name = "accesskit_atspi_common"
 version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9d47ad644916f6cb7e432a5ca0dbd7cc78281a9772881057bb72d4aadb93257"
 dependencies = [
  "accesskit 0.25.0",
  "accesskit_consumer",

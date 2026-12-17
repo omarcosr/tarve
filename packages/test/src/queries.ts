@@ -13,10 +13,13 @@ export interface MatcherOptions {
 export interface RoleOptions extends MatcherOptions {
   /** Accessible name: `control.label`, a `<label htmlFor>`, a `Field` label, or the content of a button/link. */
   name?: Matcher;
-  checked?: boolean;
+  checked?: boolean | "mixed";
+  pressed?: boolean | "mixed";
   selected?: boolean;
   expanded?: boolean;
   disabled?: boolean;
+  /** `true`: also elements screen readers do not read (`aria-hidden`, `inert`, `display: none`), as Testing Library's `hidden`. */
+  hidden?: boolean;
 }
 
 export interface WaitForOptions {
@@ -58,7 +61,9 @@ const byRole: QueryKind<Role, RoleOptions> = {
   find: (elements, role, options = {}) =>
     elements.filter((element) => {
       if (element.role !== role) return false;
+      if (options.hidden !== true && (element.ariaHidden || element.inert || element.displayNone)) return false;
       if (options.checked !== undefined && element.checked !== options.checked) return false;
+      if (options.pressed !== undefined && element.pressed !== options.pressed) return false;
       if (options.selected !== undefined && element.selected !== options.selected) return false;
       if (options.expanded !== undefined && element.expanded !== options.expanded) return false;
       if (options.disabled !== undefined && element.disabled !== options.disabled) return false;

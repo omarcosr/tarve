@@ -74,12 +74,12 @@ export function appFinished(app: AppHandle): Promise<void> {
 let automationClaimed = false;
 
 export type { TrayAvailability, TrayMenuItem, TrayOptions, TrayHandle } from "./app/tray";
-export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, FocusOptions } from "./app/types";
+export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, FocusOptions, AnnounceOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
-import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult } from "./app/types";
+import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions } from "./app/types";
 import { nativeDragData, imageOnly } from "./app/drag-data";
 const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", "listener", "hotkey", "lifecycle", "process"]);
 // <input type="file"> and <audio controls> reach the app that is rendering or
@@ -1486,6 +1486,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     blur(id?: string): void {
       if (!ended) sendAfterRender(id === undefined ? { type: "blur" } : { type: "blur", id });
+    },
+    announce(text: string, options?: AnnounceOptions): void {
+      if (ended || text === "") return;
+      sendAfterRender(options?.politeness === "assertive" ? { type: "announce", text, politeness: "assertive" } : { type: "announce", text });
     },
     capturePointer(id: string | null): void {
       if (!ended) sendAfterRender({ type: "capturePointer", id });

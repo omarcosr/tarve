@@ -273,4 +273,5 @@ export const NODE_PROPS: readonly string[] = [
   "reportTypeAhead",
   "paused",
   "layout",
+  "aria",
 ];

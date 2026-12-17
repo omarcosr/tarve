@@ -19,7 +19,7 @@ import { HeadlessBridge, type HeadlessBridgeOptions } from "./bridge";
 import { encodePng } from "./png";
 import { loadHeadlessRuntime, type HeadlessRuntimeOptions } from "./runtime";
 
-export { HeadlessBridge, type HeadlessBridgeOptions, type SimulatedSystemAppearance } from "./bridge";
+export { HeadlessBridge, type HeadlessBridgeOptions, type SimulatedSystemAppearance, type Announcement } from "./bridge";
 export { SceneTreeMirror, type SceneNode } from "./tree";
 export { encodePng } from "./png";
 export {

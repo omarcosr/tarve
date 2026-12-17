@@ -26,6 +26,7 @@ const { default: FlexItems } = await import("./fixtures/FlexItems.svelte");
 const { default: HtmlClass } = await import("./fixtures/HtmlClass.svelte");
 const { default: Inert } = await import("./fixtures/Inert.svelte");
 const { default: Direction } = await import("./fixtures/Direction.svelte");
+const { default: Aria } = await import("./fixtures/Aria.svelte");
 
 class FakeBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -261,6 +262,31 @@ describe("@tarve/svelte", () => {
     await settle();
     const patched = bridge.commands.flatMap(command => command.type === "patch" ? command.nodes : []);
     expect(patched.filter(item => item.id.endsWith("bound")).map(item => item.inert)).toEqual([undefined]);
+  });
+
+  test("role and aria-* attributes, the implicit roles of landmark elements, and a canvas's accessible nodes", async () => {
+    const { bridge, mounted } = start<{ toggle(): void; heard(): string[] }>(Aria);
+    await mounted.app.ready;
+    const node = (suffix: string) => find(bridge.document!.root, item => item.id.endsWith(suffix))!;
+    expect(node("top").aria).toEqual({ role: "banner" });
+    expect(node("links").aria).toEqual({ role: "navigation", label: "Main" });
+    expect(node("content").aria).toEqual({ role: "main" });
+    expect(node("post").aria).toEqual({ role: "article" });
+    // A header inside sectioning content and an unnamed section are no landmarks (HTML-AAM).
+    expect(node("post-head").aria).toBeUndefined();
+    expect(node("named").aria).toEqual({ role: "region", label: "Comments" });
+    expect(node("plain").aria).toBeUndefined();
+    expect(node("foot").aria).toEqual({ role: "contentinfo" });
+    expect(node("status").aria).toEqual({ role: "status", live: "polite", atomic: true });
+    expect(node("menu").aria).toEqual({ expanded: false, controls: ["list"] });
+    expect(node("chart").aria!.nodes!.map(item => item.label)).toEqual(["January"]);
+    mounted.component.toggle();
+    await settle();
+    const patched = bridge.commands.flatMap(command => command.type === "patch" ? command.nodes : []);
+    expect(patched.filter(item => item.id.endsWith("menu")).map(item => item.aria?.expanded)).toEqual([true]);
+    bridge.emit({ type: "accessibleAction", id: node("chart").id, node: "bar-1", action: "click" });
+    await settle();
+    expect(mounted.component.heard()).toEqual(["bar-1 click"]);
   });
 
   test("window keys, focus, element and window sizes, double clicks", async () => {

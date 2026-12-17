@@ -9,8 +9,8 @@
 // found in the LICENSE.chromium file.
 
 use accesskit::{
-    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Node, NodeId, Orientation,
-    Point, Role, ScrollUnit, TextSelection, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId,
+    Orientation, Point, Role, ScrollUnit, TextSelection, TreeId, TreeInfo, TreeUpdate,
 };
 use accesskit_consumer::{FilterResult, NodeRef, TextPosition, Tree, TreeChangeHandler};
 use jni::{
@@ -80,10 +80,28 @@ impl AdapterChangeHandler<'_> {
     }
 }
 
+impl AdapterChangeHandler<'_> {
+    /// Tarve: a live region that comes or reads anew: TalkBack speaks it on a content change
+    /// of its own (as Flutter's bridge sends one).
+    fn enqueue_live_region_changed(&mut self, node: &NodeRef) {
+        let id = self.node_id_map.get_or_create_java_id(node);
+        self.events.push(QueuedEvent::WindowContentChanged {
+            virtual_view_id: id,
+        });
+    }
+}
+
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
-    fn node_added(&mut self, _node: &NodeRef) {
+    fn node_added(&mut self, node: &NodeRef) {
         self.enqueue_window_content_changed_if_needed();
-        // TODO: live regions?
+        // A text carries its words as its text, not as a content description.
+        let wrapper = NodeWrapper(node);
+        if node.live() != Live::Off
+            && filter(node) == FilterResult::Include
+            && (wrapper.content_description().is_some() || wrapper.text().is_some())
+        {
+            self.enqueue_live_region_changed(node);
+        }
     }
 
     fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
@@ -93,6 +111,12 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
         }
         let old_wrapper = NodeWrapper(old_node);
         let new_wrapper = NodeWrapper(new_node);
+        if new_node.live() != Live::Off
+            && (new_wrapper.content_description() != old_wrapper.content_description()
+                || new_wrapper.text() != old_wrapper.text())
+        {
+            self.enqueue_live_region_changed(new_node);
+        }
         let old_text = old_wrapper.text();
         let new_text = new_wrapper.text();
         if old_text != new_text {
@@ -854,5 +878,66 @@ impl Adapter {
             _ => return None,
         }
         Some(QueuedEvents(events))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The java ids of the views TalkBack is told changed their content, the host's left out.
+    fn changed_views(tree: &mut Tree, nodes: Vec<(NodeId, Node)>) -> Vec<jint> {
+        let mut events = Vec::new();
+        let mut node_id_map = NodeIdMap::default();
+        let update = TreeUpdate {
+            nodes,
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        update_tree(&mut events, &mut node_id_map, None, tree, update);
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueuedEvent::WindowContentChanged { virtual_view_id }
+                    if *virtual_view_id != HOST_VIEW_ID =>
+                {
+                    Some(*virtual_view_id)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_text_that_comes_in_a_live_region_is_announced() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut region = Node::new(Role::Log);
+        region.set_label("Chat");
+        region.set_live(Live::Polite);
+        let mut tree = Tree::new(
+            TreeUpdate {
+                nodes: vec![(NodeId(0), root), (NodeId(1), region.clone())],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            true,
+        );
+        let mut message = Node::new(Role::Label);
+        message.set_value("Hello there");
+        region.set_children(vec![NodeId(2)]);
+        let changed = changed_views(
+            &mut tree,
+            vec![(NodeId(1), region.clone()), (NodeId(2), message)],
+        );
+        assert_eq!(changed.len(), 1, "the new text, not its unchanged region");
+
+        let mut quiet = Node::new(Role::Label);
+        quiet.set_value("Not news");
+        quiet.set_live(Live::Off);
+        region.set_children(vec![NodeId(2), NodeId(3)]);
+        assert!(changed_views(&mut tree, vec![(NodeId(1), region), (NodeId(3), quiet)]).is_empty());
     }
 }

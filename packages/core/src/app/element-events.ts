@@ -209,6 +209,8 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "typeAhead": run("typeAhead", handlers?.onTypeAhead as never, { query: event.query, target: event.target }); break;
       case "imageError": run("imageError", handlers?.onError as never, { src: event.src, message: event.message }); break;
       case "motionComplete": run("motionComplete", handlers?.onTransitionEnd as never, { property: event.property }); break;
+      case "accessibleAction": if (handlers?.onAccessibleAction) run("accessibleAction", handlers.onAccessibleAction as never,
+        event.value === undefined ? { node: event.node, action: event.action } : { node: event.node, action: event.action, value: event.value }); break;
     }
     return handled ? { handled, succeeded } : NOT_HANDLED;
   };

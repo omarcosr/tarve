@@ -212,6 +212,7 @@ node_props! {
     "reportTypeAhead" => extra report_type_ahead,
     "paused" => extra paused,
     "layout" => extra layout,
+    "aria" => extra aria,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

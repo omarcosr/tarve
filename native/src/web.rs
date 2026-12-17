@@ -234,6 +234,9 @@ impl WebTree {
                 let events = self.tree.capture_pointer(id);
                 self.events.extend(events);
             }
+            // No assistive technology reads the browser build's tree (the test renderer records
+            // announcements itself).
+            Command::Announce { .. } => {}
             Command::WheelResult { seq, consumed } => {
                 for turn in self.tree.answer_wheel(seq, consumed) {
                     let events = self.tree.scroll_turn(turn);

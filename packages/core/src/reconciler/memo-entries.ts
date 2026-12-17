@@ -5,6 +5,7 @@ import type { ThemeDefinition } from "../theme";
 import type { MemoInfo } from "../memo";
 import type { MediaRequest } from "../media-element";
 import type { FormContext, LabelActivation } from "../html-elements";
+import type { Sectioning } from "./intrinsics";
 import type { Handlers } from "./handlers";
 import type { NodeBinding } from "./bindings";
 import type { ComponentOwner } from "../lifecycle";
@@ -18,6 +19,8 @@ export interface MemoEntry {
   theme: ThemeDefinition;
   font: Record<string, unknown>;
   form: FormContext | undefined;
+  /** What it compiled inside (`IntrinsicContext.sectioned`). */
+  sectioned: Sectioning | undefined;
   result: NativeNode[];
   /** The ids it claimed, when they are not just its nodes' ids in order. */
   ids: string[] | undefined;

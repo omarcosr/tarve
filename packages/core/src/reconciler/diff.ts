@@ -97,6 +97,7 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = f
     || ((node.kind === "input" || node.kind === "textarea") && textFieldHintsChanged(old, node))
     || (old.scene3d !== node.scene3d && !sameValue(old.scene3d, node.scene3d))
     || (old.control !== node.control && !sameFields(old.control ?? {}, node.control ?? {}))
+    || (old.aria !== node.aria && !sameValue(old.aria, node.aria))
     || (old.style !== node.style && !sameStyle(old.style, node.style));
 }
 

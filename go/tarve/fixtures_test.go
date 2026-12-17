@@ -125,6 +125,14 @@ var fixtures = map[string]func() Child{
 				Button(Props{"id": "save"}, "Save"),
 				View(Props{"id": "aside", "inert": true}, Text(nil, "hidden"))))
 	},
+	"aria": func() Child {
+		return Window(Props{"title": "aria", "width": 800, "height": 600},
+			View(Props{"id": "nav", "role": "navigation", "aria-label": "Main"},
+				Button(Props{"id": "menu", "aria-expanded": "false", "aria-haspopup": "menu", "aria-controls": "menu-list"}, "Menu")),
+			E("div", Props{"id": "status", "role": "status", "aria-live": "polite", "aria-atomic": true, "aria-busy": false}, Text(nil, "Saved")),
+			View(Props{"id": "chart", "role": "img", "aria": S{"label": "Sales", "nodes": []S{{"id": "bar-1", "role": "button", "label": "January", "x": 0, "y": 0, "width": 10, "height": 40, "actions": []string{"click"}}}},
+				"aria-describedby": "status nav", "aria-level": "2", "onAccessibleAction": func(AccessibleActionEvent) {}}))
+	},
 	"pointer": func() Child {
 		return Window(Props{"title": "pointer", "width": 800, "height": 600},
 			Pressable(Props{"id": "pad", "onClick": func(PointerEvent) {}, "onPointerDown": func(PointerEvent) {}, "onDoubleClick": func(PointerEvent) {}}, Text(nil, "pad")),
@@ -242,7 +250,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

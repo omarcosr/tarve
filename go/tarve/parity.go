@@ -66,6 +66,11 @@ func (r *TestRenderer) Fire(id, handler string, args ...any) error {
 		case t == reflect.TypeOf(&ContextMenuEvent{}):
 			m := v.(map[string]any)
 			in[i] = reflect.ValueOf(&ContextMenuEvent{X: fnum(m["x"]), Y: fnum(m["y"])})
+		case t == reflect.TypeOf(AccessibleActionEvent{}):
+			m := v.(map[string]any)
+			node, _ := m["node"].(string)
+			action, _ := m["action"].(string)
+			in[i] = reflect.ValueOf(AccessibleActionEvent{Node: node, Action: action, Value: m["value"]})
 		case t == reflect.TypeOf(ScrollInfo{}):
 			m := v.(map[string]any)
 			s, _ := m["source"].(string)

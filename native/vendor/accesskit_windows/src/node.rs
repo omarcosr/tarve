@@ -691,8 +691,18 @@ impl NodeWrapper<'_> {
     }
 
     fn size_of_set(&self) -> Option<i32> {
+        // Tarve: an item's own set size (ARIA's `aria-setsize`, per item), else its set's: what
+        // holds it, not an item it is in.
         self.node
-            .size_of_set_from_container(&filter)
+            .size_of_set()
+            .or_else(|| {
+                let set = self.node.filtered_parent(&filter)?;
+                if self.node.is_item_like() && !set.is_item_like() {
+                    set.size_of_set()
+                } else {
+                    None
+                }
+            })
             .and_then(|s| s.try_into().ok())
     }
 
@@ -1131,7 +1141,16 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        self.do_action(|| (Action::Focus, None))
+        // Tarve: asked of a disabled node too, as AT-SPI's `grab_focus` is: ARIA's
+        // `aria-disabled` takes focus, and the app refuses a node that does not.
+        self.do_complex_action(|_, target_node, target_tree| {
+            Ok(Some(ActionRequest {
+                action: Action::Focus,
+                target_tree,
+                target_node,
+                data: None,
+            }))
+        })
     }
 
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {

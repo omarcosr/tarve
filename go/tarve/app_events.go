@@ -193,6 +193,11 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			e := TypeAheadEvent{Query: str("query"), Target: str("target")}
 			run(kind, func() { f(e) })
 		}
+	case "accessibleAction":
+		if f, ok := h("onAccessibleAction").(func(AccessibleActionEvent)); ok {
+			e := AccessibleActionEvent{Node: str("node"), Action: str("action"), Value: ev["value"]}
+			run(kind, func() { f(e) })
+		}
 	case "imageError":
 		if f, ok := h("onError").(func(src, message string)); ok {
 			run(kind, func() { f(str("src"), str("message")) })

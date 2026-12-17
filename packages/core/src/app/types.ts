@@ -231,6 +231,10 @@ export interface WindowFocusChange {
   /** The node of that window under the pointer that a press reaches (the click that took the focus). */
   pointerTarget?: string;
 }
+/** `app.announce` options: `assertive` interrupts what the screen reader is saying. */
+export interface AnnounceOptions {
+  politeness?: "polite" | "assertive";
+}
 /** `app.focus` options, as DOM `focus()` takes them. */
 export interface FocusOptions {
   /** Leave every scroll area where it is instead of scrolling the node into view. */
@@ -332,6 +336,12 @@ export interface AppHandle {
    * when that node has focus (`app.blur("search")`). The node that had focus gets `onBlur`.
    */
   blur(id?: string): void;
+  /**
+   * Screen readers speak `text` (a live region of the window): after what they are saying
+   * (`politeness: "polite"`, default) or interrupting it (`"assertive"`). Nothing happens while no
+   * assistive technology reads the window.
+   */
+  announce(text: string, options?: AnnounceOptions): void;
   /**
    * DOM `setPointerCapture`: pointer moves report to node `id` alone (`onPointerMove`), outside its
    * box too, and presses name it, until `capturePointer(null)` releases it. A drag needs it.

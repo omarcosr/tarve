@@ -16,11 +16,15 @@ const NATIVE: Record<string, (props: any) => VNode> = { row: Row, column: Column
 const INLINE = new Set(["span", "strong", "b", "em", "i", "cite", "var", "dfn", "u", "ins", "s", "del", "code", "kbd", "samp", "mark", "small", "sub", "sup", "a", "abbr", "br"]);
 /** Elements whose content is one run of text with inline markup. */
 const TEXT_CONTAINERS = new Set(["p", "span", "h1", "h2", "h3", "h4", "h5", "h6", "label", "a", "text", "legend", "summary", "dt", "caption", "th", "td", "option", ...INLINE]);
-/** Intrinsics the reconciler expands; any other tag (section, header, nav…) is a block `div`. */
+/**
+ * Intrinsics the reconciler expands (the sectioning and landmark elements with their implicit
+ * ARIA roles); any other tag is a block `div`.
+ */
 const KNOWN = new Set(["div", "audio", "p", "span", "h1", "h2", "h3", "h4", "h5", "h6", "img", "form", "audio", "canvas", "input", "textarea", "button", "a", "svg", "label", "select", "progress", "hr",
-  "pre", "blockquote", "meter", "fieldset", "legend", "ul", "ol", "li", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "details", "summary", ...INLINE]);
+  "pre", "blockquote", "meter", "fieldset", "legend", "ul", "ol", "li", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "details", "summary",
+  "nav", "main", "header", "footer", "aside", "search", "article", "section", "dialog", "figure", "figcaption", "address", "math", ...INLINE]);
 const BOOLEAN = new Set(["disabled", "inert", "checked", "selected", "required", "readonly", "multiple", "hidden", "open", "autofocus", "draggable", "drag-region", "focusable", "follow-tail", "layout"]);
-const SKIPPED = new Set(["class", "style", "role", "xmlns"]);
+const SKIPPED = new Set(["class", "style", "xmlns"]);
 /** Elements the pointer is over (per native's reports): kept across rebuilds of their handlers. */
 const pointerInside = new WeakSet<TElement>();
 const HOVER = ["mouseenter", "mouseleave", "mouseover", "mouseout", "pointerenter", "pointerleave", "pointerover", "pointerout"];
@@ -106,7 +110,8 @@ function props(element: TElement, tag: string): Record<string, any> {
     if (name === "for") out.htmlFor = value;
     else if (name === "tabindex") out.focusable = Number(value) >= 0;
     else if (name === "aria-label") out.ariaLabel = value;
-    else if (name.startsWith("aria-")) continue;
+    // The reconciler reads `role` and `aria-*` by their HTML names.
+    else if (name === "role" || name.startsWith("aria-")) out[name] = value;
     else if (BOOLEAN.has(name)) out[name === "readonly" ? "readOnly" : camelCase(name)] = value !== "false";
     else out[tag === "svg" || element.namespaceURI.endsWith("svg") ? (name === "viewBox" ? name : camelCase(name)) : camelCase(name)] = value;
   }
@@ -123,6 +128,7 @@ function props(element: TElement, tag: string): Record<string, any> {
   // CSS: `display: flex` lays out in a row unless flex-direction says otherwise, whatever the element.
   if (displayOf(out) === "flex" && out.style?.direction === undefined && !/(^|\s)flex-(row|col)/.test(out.class ?? "")) out.style = { ...out.style, direction: "row" };
   if (out.hidden) { out.style = { ...out.style, display: "none" }; delete out.hidden; }
+  if (element._accessibleNodes) out.aria = { nodes: element._accessibleNodes };
   return out;
 }
 
@@ -199,6 +205,8 @@ function addEvents(element: TElement, tag: string, out: Record<string, any>): vo
       if (wanted.has("scroll")) fire(element, "scroll", { bubbles: false });
     };
   }
+  // An action a screen reader asked of one of its `accessibleNodes`: `detail` is `{ node, action, value? }`.
+  if (wanted.has("accessibleaction")) out.onAccessibleAction = (event: object) => fire(element, "accessibleaction", { bubbles: false, detail: event });
   if (wanted.size === 0 && tag !== "input" && tag !== "textarea" && tag !== "select" && tag !== "form") return;
   // mousedown/mouseup/wheel come from native pointer events (events.ts); click is the native activation.
   if (wanted.has("click") || wanted.has("dblclick") || wanted.has("auxclick")) {
@@ -593,7 +601,8 @@ export function build(element: TElement): VNode {
   const native = NATIVE[tag];
   if (native) return native(out);
   if (FLEX_TEXT.has(tag) && (out.style?.display === "flex" || out.style?.display === "grid")) return flexText(out);
-  return jsx(KNOWN.has(tag) ? tag : "div", out);
+  if (KNOWN.has(tag)) return jsx(tag, out);
+  return jsx("div", out);
 }
 
 /**

@@ -4894,6 +4894,17 @@ impl ApplicationHandler<Command> for App {
                     accessibility_changed = true;
                 }
             }
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+            Command::Announce { text, politeness } => {
+                if let Some(accessibility) = self.accessibility.as_mut()
+                    && accessibility.is_active()
+                {
+                    accessibility.announce(&text, politeness.as_deref() == Some("assertive"));
+                    accessibility_changed = true;
+                }
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+            Command::Announce { .. } => {}
             Command::CapturePointer { id } => {
                 for event in self.tree.capture_pointer(id) {
                     self.events.push(event);

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Button, Checkbox, Column, Field, Input, Pressable, Scroll, Slider, Switch, Text, View, VirtualList, Window, darkTheme, signal } from "@tarve/core";
+import { Button, Checkbox, Column, Field, Input, Pressable, Scroll, Slider, Switch, Text, View, VirtualList, Window, darkTheme, signal, type AccessibleActionEvent } from "@tarve/core";
 import { Counter } from "../smoke/scenarios";
 import { cleanup, fireEvent, render, tarveMatchers, toMatchImageSnapshot, waitFor, waitForElementToBeRemoved, within } from "./index";
 
@@ -158,7 +158,8 @@ describe("@tarve/test", () => {
     expect(view.getByRole("button", { name: "Save" }).disabled).toBe(true);
     expect(view.getByTestId("email").disabled).toBe(true);
     expect(view.getByTestId("legend").disabled).toBe(false);
-    expect(view.getByRole("button", { name: "More" }).inert).toBe(true);
+    expect(view.queryByRole("button", { name: "More" })).toBeNull();
+    expect(view.getByRole("button", { name: "More", hidden: true }).inert).toBe(true);
     await fireEvent.click("save");
     await fireEvent.click("more");
     expect(clicks).toEqual(["behind"]);
@@ -629,6 +630,116 @@ describe("@tarve/test", () => {
     view.app.debug({ type: "input", action: "text", text: "Z" });
     await view.settle();
     expect(value).toBe("x Z y");
+  });
+
+  test("ARIA roles, names and states: queries read them as a screen reader does", async () => {
+    let expanded = false;
+    const view = await render(() => (
+      <Column>
+        <View role="navigation" aria-label="Main"><Button id="menu" aria-expanded={expanded} onClick={() => (expanded = !expanded)}>Menu</Button></View>
+        <Text id="dialog-title">Settings</Text>
+        <View id="dialog" role="dialog" aria-labelledby="dialog-title" aria-label="Ignored" />
+        <Button id="bold" aria-pressed="mixed">B</Button>
+        <Checkbox id="all" label="All" checked={false} aria-checked="mixed" />
+        <View role="group" aria-disabled><Button id="off">Off</Button></View>
+        <View role="none"><Button id="kept">Kept</Button></View>
+      </Column>
+    ));
+    expect(view.getByRole("navigation", { name: "Main" })).toBeDefined();
+    expect(view.getByRole("dialog", { name: "Settings" }).id).toBe("dialog");
+    expect(view.getByRole("button", { pressed: "mixed" }).id).toBe("bold");
+    expect(view.getByRole("checkbox", { name: "All", checked: "mixed" }).id).toBe("all");
+    expect(view.getByRole("button", { name: "Off" }).disabled).toBe(true);
+    expect(view.getByRole("button", { name: "Kept" }).id).toBe("kept");
+    await fireEvent.click(view.getByRole("button", { name: "Menu", expanded: false }));
+    expect(view.getByRole("button", { name: "Menu" }).expanded).toBe(true);
+  });
+
+  test("a canvas's virtual accessible nodes take the actions a screen reader asks of them", async () => {
+    const actions: string[] = [];
+    const view = await render(
+      <Column>
+        <canvas id="chart" width={100} height={100} role="figure" aria-label="Sales" onAccessibleAction={(event) => actions.push(`${event.node} ${event.action} ${event.value ?? ""}`.trim())}
+          aria={{ nodes: [
+            { id: "bar-1", role: "button", label: "January", x: 0, y: 0, width: 20, height: 80, actions: ["click"] },
+            { id: "bars", role: "group", label: "More", x: 0, y: 0, width: 100, height: 80, children: [
+              { id: "zoom", role: "slider", label: "Zoom", valueNow: 2, x: 0, y: 80, width: 100, height: 10, actions: ["setValue", "increment"] },
+            ] },
+            { id: "bar-2", role: "button", label: "February", disabled: true, x: 30, y: 0, width: 20, height: 80, actions: ["click"] },
+          ] }} />
+      </Column>,
+    );
+    const chart = view.getByRole("figure", { name: "Sales" });
+    expect(chart.accessibleNodes.map((node) => node.label)).toEqual(["January", "More", "February"]);
+    await fireEvent.accessibleAction(chart, "bar-1", "click");
+    await fireEvent.accessibleAction(chart, "zoom", "setValue", 5);
+    expect(actions).toEqual(["bar-1 click", "zoom setValue 5"]);
+    await expect(fireEvent.accessibleAction(chart, "bar-1", "increment")).rejects.toThrow(/does not take increment/);
+    await expect(fireEvent.accessibleAction(chart, "bar-2", "click")).rejects.toThrow(/disabled/);
+    expect(actions).toEqual(["bar-1 click", "zoom setValue 5"]);
+  });
+
+  test("a role native does not know is passed over for the next, and what screen readers skip is left out of role queries", async () => {
+    const view = await render(
+      <Column>
+        <View id="nav" role={"landmark navigation" as never} aria-label="Main" />
+        <Button id="save" role={"widget" as never}>Save</Button>
+        <View id="logo" role="image" aria-label="Logo" />
+        <View aria-hidden><Button id="secret">Secret</Button></View>
+        <View inert><Button id="frozen">Frozen</Button></View>
+      </Column>,
+    );
+    expect(view.getByRole("navigation", { name: "Main" }).id).toBe("nav");
+    expect(view.getByRole("button", { name: "Save" }).id).toBe("save");
+    expect(view.getByRole("img", { name: "Logo" }).id).toBe("logo");
+    expect(view.queryByRole("button", { name: "Secret" })).toBeNull();
+    expect(view.queryByRole("button", { name: "Frozen" })).toBeNull();
+    expect(view.getAllByRole("button", { hidden: true }).map((element) => element.id)).toEqual(["save", "secret", "frozen"]);
+  });
+
+  test("role queries leave out what display: none hides, and the window keeps its own role, as native reads them", async () => {
+    const view = await render(
+      <Window id="app" role="main" width={320} height={160}>
+        <View style={{ display: "none" }}><Button id="gone">Gone</Button></View>
+        <Button id="shown">Shown</Button>
+      </Window>,
+    );
+    expect(view.queryAllByRole("button").map((element) => element.id)).toEqual(["shown"]);
+    expect(view.getAllByRole("button", { hidden: true }).map((element) => element.id)).toEqual(["gone", "shown"]);
+    expect(view.getByRole("window").id).toBe("app");
+    expect(view.queryByRole("main")).toBeNull();
+  });
+
+  test("an aria-disabled virtual node, or one an aria-disabled node holds, takes focus and no other action", async () => {
+    const actions: string[] = [];
+    const heard = (event: AccessibleActionEvent) => actions.push(`${event.node} ${event.action}`);
+    const bar = (id: string) => ({ id, role: "button" as const, label: id, x: 0, y: 0, width: 10, height: 10, actions: ["focus" as const, "click" as const] });
+    const view = await render(
+      <Column>
+        <canvas id="chart" width={100} height={100} onAccessibleAction={heard}
+          aria={{ nodes: [{ id: "off", role: "group", disabled: true, x: 0, y: 0, width: 50, height: 50, children: [bar("inner")] }, bar("on")] }} />
+        <View aria-disabled>
+          <canvas id="plot" width={100} height={100} onAccessibleAction={heard} aria={{ nodes: [bar("held")] }} />
+        </View>
+      </Column>,
+    );
+    for (const [host, node] of [["chart", "inner"], ["plot", "held"]] as const) {
+      await expect(fireEvent.accessibleAction(view.getByTestId(host), node, "click")).rejects.toThrow(/disabled/);
+      await fireEvent.accessibleAction(view.getByTestId(host), node, "focus");
+    }
+    await fireEvent.accessibleAction(view.getByTestId("chart"), "on", "click");
+    expect(actions).toEqual(["inner focus", "held focus", "on click"]);
+  });
+
+  test("app.announce: what screen readers were asked to say", async () => {
+    const view = await render(<Text>Inbox</Text>);
+    view.app.announce("3 new messages");
+    view.app.announce("Connection lost", { politeness: "assertive" });
+    await view.settle();
+    expect(view.announcements()).toEqual([
+      { text: "3 new messages", politeness: "polite" },
+      { text: "Connection lost", politeness: "assertive" },
+    ]);
   });
 
   test("unmount closes the app", async () => {

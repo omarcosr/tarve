@@ -22,6 +22,12 @@ export interface SimulatedSystemAppearance {
   forcedColors?: SystemColors | null;
 }
 
+/** What `app.announce` asked screen readers to say. */
+export interface Announcement {
+  text: string;
+  politeness: "polite" | "assertive";
+}
+
 export interface HeadlessBridgeOptions {
   /** Logical size of the render target. Defaults to the Window's width and height. */
   width?: number;
@@ -76,6 +82,7 @@ export class HeadlessBridge implements NativeBridge {
   /** The simulated system look, and whether the app asked for it (it gets `systemAppearance` events from then on, as from a window). */
   private appearance: Required<SimulatedSystemAppearance> = { colorScheme: "light", accentColor: null, highContrast: false, forcedColors: null };
   private appearanceAsked = false;
+  private readonly announced: Announcement[] = [];
 
   constructor(private readonly options: HeadlessBridgeOptions = {}) {
     if (options.systemAppearance) this.appearance = { ...this.appearance, ...options.systemAppearance };
@@ -130,6 +137,11 @@ export class HeadlessBridge implements NativeBridge {
    */
   scene(): SceneNode | undefined {
     return this.mirror.root();
+  }
+
+  /** What `app.announce` asked screen readers to say, in order (no screen reader runs headless). */
+  announcements(): readonly Announcement[] {
+    return this.announced;
   }
 
   /** Bumped whenever the app sends the tree a change, so callers can cache what they derive from `scene()`. */
@@ -197,6 +209,9 @@ export class HeadlessBridge implements NativeBridge {
         return;
       case "fileDialog":
         this.emitSoon({ type: "fileDialog", requestId: command.requestId, paths: [], error: "File dialogs are not available headless" });
+        return;
+      case "announce":
+        this.announced.push({ text: command.text, politeness: command.politeness ?? "polite" });
         return;
     }
     this.mirror.apply(command);

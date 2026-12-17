@@ -1,5 +1,6 @@
 import type { Style } from "./protocol";
-import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
+import { jsx, type AriaAttributes, type BaseProps, type Child, type VNode } from "./jsx-runtime";
+import { accessibleProps } from "./reconciler/aria";
 import { Column, Icon, Pressable, Row, Text, View, type ViewProps } from "./components";
 import { theme } from "./theme";
 import { markPure } from "./memo";
@@ -78,7 +79,10 @@ export function Switch({ checked, label, disabled, onCheckedChange, glass, style
   });
 }
 
-export interface RadioOption { value: string; label: string; disabled?: boolean; /** The radio's node id. */ id?: string }
+/** A radio of a `RadioGroup`; its `role` and ARIA attributes are the radio's. */
+export interface RadioOption extends AriaAttributes, Pick<BaseProps, "role" | "aria"> {
+  value: string; label: string; disabled?: boolean; /** The radio's node id. */ id?: string;
+}
 export interface RadioGroupProps extends BaseProps {
   value: string;
   options: RadioOption[];
@@ -93,6 +97,7 @@ export function RadioGroup({ value, options, orientation = "vertical", disabled,
       const selected = option.value === value;
       const inactive = disabled || option.disabled;
       return jsx(Pressable, {
+        ...accessibleProps(option),
         id: option.id,
         disabled: inactive,
         control: { role: "radio", label: option.label, checked: selected },

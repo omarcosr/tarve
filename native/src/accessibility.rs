@@ -1,5 +1,6 @@
 use crate::accessibility_adapter::Adapter;
 use crate::{
+    event::Event,
     protocol::{Command, Control, Node as TarveNode, NodeKey},
     tree::{EditAction, Tree},
 };
@@ -11,8 +12,10 @@ use accesskit::{
 use node_hash::node_hash;
 #[cfg(feature = "fxhash")]
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::VecDeque;
 #[cfg(not(feature = "fxhash"))]
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use winit::{
     event::WindowEvent,
@@ -20,9 +23,15 @@ use winit::{
     window::Window,
 };
 
+mod aria;
 mod node_hash;
 #[cfg(test)]
 mod reference;
+
+/// How long an announcement's live region stays in the tree for clients to read its text.
+const ANNOUNCEMENT_READABLE: Duration = Duration::from_secs(5);
+/// The most announcement live regions kept at once.
+const ANNOUNCERS: usize = 8;
 
 #[derive(Default)]
 struct AccessibilityTree {
@@ -31,6 +40,19 @@ struct AccessibilityTree {
     /// The id of each node the last update built (a text run's: its field's).
     reverse: HashMap<NodeId, String>,
     text_run_starts: HashMap<NodeId, usize>,
+    /// The virtual accessible nodes (`aria.nodes`) the last update built, by their host's id and
+    /// their own.
+    virtual_ids: HashMap<String, HashMap<String, NodeId>>,
+    /// Each of those: its host's id, its own, and the actions it takes (`aria::ACTIONS` bits).
+    virtual_reverse: HashMap<NodeId, (String, String, u8)>,
+    /// What screen readers are to speak with the next update (`announce`, live regions).
+    announcements: Vec<(String, Live)>,
+    /// The live regions the last announcements were made in, children of the root, and when
+    /// each came: a client reads one's text after the event that tells of it, so a later one
+    /// does not take its place before `ANNOUNCEMENT_READABLE`.
+    announcers: VecDeque<(NodeId, AccessNode, Instant)>,
+    /// Each live region's texts at the last update, by its id.
+    live_regions: HashMap<NodeId, Vec<(String, String)>>,
     next_id: u64,
     /// The nodes as the platform adapter has them: an update sends only those that changed
     /// (an animation of colours changes none). Empty: the next update is the whole tree.
@@ -61,8 +83,13 @@ struct Inherited {
     parks: bool,
     /// It or an ancestor is the active modal.
     in_modal: bool,
-    /// Parked, under `display: none`, or beside the active modal.
+    /// Parked, under `display: none`, `aria-hidden`, or beside the active modal.
     hidden: bool,
+    /// It or an ancestor is `aria-hidden`.
+    aria_hidden: bool,
+    /// It or an ancestor is `aria-disabled`: read as disabled; assistive technology may focus
+    /// it, not operate it (pointer and keyboard still do).
+    aria_disabled: bool,
     /// A scroll view or text area with a scroll range.
     scrolls: bool,
     /// An ancestor scrolls.
@@ -89,11 +116,49 @@ struct BuiltTextRun {
 
 impl AccessibilityTree {
     fn set_active(&mut self, active: bool) {
-        // A client that comes (back) asks for the whole tree.
+        // A client that comes (back) asks for the whole tree, and hears what changes from then.
         if active != self.active {
             self.sent.clear();
+            self.announcements.clear();
+            self.announcers.clear();
+            self.live_regions.clear();
         }
         self.active = active;
+    }
+
+    /// Screen readers speak `text` with the next update; nothing while none reads the tree.
+    fn announce(&mut self, text: &str, assertive: bool) {
+        if self.active && !text.trim().is_empty() {
+            let live = if assertive {
+                Live::Assertive
+            } else {
+                Live::Polite
+            };
+            self.announcements.push((text.to_string(), live));
+        }
+    }
+
+    /// An action assistive technology asked of a virtual node, as its host's
+    /// `accessibleAction` event; `None` for any other node, or an action it does not take.
+    fn virtual_action(&self, request: &accesskit::ActionRequest) -> Option<Event> {
+        let (host, node, taken) = self.virtual_reverse.get(&request.target_node)?;
+        let (bit, action) = aria::action_bit(request.action)?;
+        if taken & bit == 0 {
+            return None;
+        }
+        let mut event = serde_json::json!({
+            "type": "accessibleAction", "id": host, "node": node, "action": action,
+        });
+        match &request.data {
+            Some(accesskit::ActionData::NumericValue(value)) if value.is_finite() => {
+                event["value"] = serde_json::json!(value);
+            }
+            Some(accesskit::ActionData::Value(value)) => {
+                event["value"] = serde_json::json!(value);
+            }
+            _ => {}
+        }
+        Some(Event::Json(event))
     }
 
     /// The platform asked for the initial tree: the next update sends every node.
@@ -236,6 +301,29 @@ impl AccessibilityTree {
         }
     }
 
+    /// A node's role: its `aria` role over its own (ARIA), but for the window, and for
+    /// `none` on what takes focus or is a control (ARIA's presentational role conflict).
+    fn node_role(node: &TarveNode, root: bool) -> Role {
+        let own = Self::role(node);
+        if root {
+            return own;
+        }
+        let Some(role) = node
+            .extra()
+            .aria
+            .as_deref()
+            .and_then(|aria| aria::role(aria.role.as_deref()?, aria.multiline))
+        else {
+            return own;
+        };
+        if role == Role::GenericContainer && (node.takes_focus() || node.extra().control.is_some())
+        {
+            own
+        } else {
+            role
+        }
+    }
+
     /// The id of each node of `order` (a new one numbered in document order) and what it
     /// takes from its ancestors, in one pass down the order; and each radio group's buttons,
     /// in document order.
@@ -256,6 +344,9 @@ impl AccessibilityTree {
             referenced.extend(entry.node.extra().labelled_by.iter().map(String::as_str));
             if let Some(control) = &entry.node.extra().control {
                 referenced.insert(control.group.as_str());
+            }
+            if let Some(aria) = entry.node.extra().aria.as_deref() {
+                aria::relation_targets(aria, &mut referenced);
             }
         }
         if let Some(focused) = tree.focused.as_deref() {
@@ -296,6 +387,11 @@ impl AccessibilityTree {
                     && tree.is_virtual_parked(&node.id));
             let in_modal = Some(key) == modal || parent.is_some_and(|parent| parent.in_modal);
             let control = node.extra().control.as_deref();
+            let aria = node.extra().aria.as_deref();
+            let aria_hidden = aria.is_some_and(|aria| aria.hidden)
+                || parent.is_some_and(|parent| parent.aria_hidden);
+            let aria_disabled = aria.is_some_and(|aria| aria.disabled)
+                || parent.is_some_and(|parent| parent.aria_disabled);
             if let Some(control) = control
                 && control.role == "radio"
                 && !control.group.is_empty()
@@ -315,6 +411,7 @@ impl AccessibilityTree {
                     ignored: Some(key) != root
                         && matches!(node.kind.as_str(), "view" | "row" | "column")
                         && control.is_none()
+                        && aria.is_none()
                         && !node.modal
                         && node.extra().labelled_by.is_empty()
                         && node.text.is_empty()
@@ -333,10 +430,13 @@ impl AccessibilityTree {
                     hidden: parked
                         || display_none
                         || inert
+                        || aria_hidden
                         || (modal.is_some()
                             && Some(key) != root
                             && !in_modal
                             && !modal_path.contains(&key)),
+                    aria_hidden,
+                    aria_disabled,
                     scrolls: matches!(node.kind.as_str(), "scroll" | "textarea")
                         && (entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0),
                     scroll_ancestor: parent
@@ -345,6 +445,19 @@ impl AccessibilityTree {
             );
         }
         (inherited, radio_groups)
+    }
+
+    /// The id of the node `name` names when this update builds it: a relation to any other
+    /// would name a node the client does not have (AccessKit panics reading it).
+    fn built_id(
+        tree: &Tree,
+        inherited: &HashMap<NodeKey, Inherited>,
+        name: &str,
+    ) -> Option<NodeId> {
+        inherited
+            .get(&tree.entries.key(name)?)
+            .filter(|node| !node.ignored)
+            .map(|node| node.id)
     }
 
     /// `children`'s ids, an ignored box's own children in its place.
@@ -644,6 +757,15 @@ impl AccessibilityTree {
         let root_id = self.ids[&tree.root];
         let mut nodes = Vec::with_capacity(tree.entries.len() * 2);
         let mut runs_built = 0;
+        // ARIA: what a client that comes reads as it is, not as changes.
+        let first = self.sent.is_empty();
+        let mut previous_virtual = std::mem::take(&mut self.virtual_ids);
+        self.virtual_reverse.clear();
+        let mut previous_live = std::mem::take(&mut self.live_regions);
+        let mut live_now: HashMap<NodeId, Vec<(String, String)>> = HashMap::default();
+        // The children of a live region announced here: AccessKit's `live` reaches what a region
+        // holds, and each platform would read a changed text in it a second time.
+        let mut quiet: Vec<NodeId> = Vec::new();
 
         for &key in &order {
             let inherited_here = inherited[&key];
@@ -671,7 +793,8 @@ impl AccessibilityTree {
                 )
             };
             let native_id = tarve_node.id.as_str();
-            let role = Self::role(&tarve_node);
+            let role = Self::node_role(&tarve_node, Some(key) == root);
+            let aria = tarve_node.extra().aria.as_deref();
             let id = inherited_here.id;
             let mut node = AccessNode::new(role);
 
@@ -679,11 +802,12 @@ impl AccessibilityTree {
                 node.set_label(title);
                 node.set_transform(Affine::scale(scale_factor));
             }
-            if let Some(rect) = tree.visible_rect(native_id)
-                && [rect.x0, rect.y0, rect.x1, rect.y1]
+            let rect = tree.visible_rect(native_id).filter(|rect| {
+                [rect.x0, rect.y0, rect.x1, rect.y1]
                     .iter()
                     .all(|value| value.is_finite())
-            {
+            });
+            if let Some(rect) = rect {
                 node.set_bounds(Rect {
                     x0: rect.x0,
                     y0: rect.y0,
@@ -705,7 +829,7 @@ impl AccessibilityTree {
                 }
                 Self::apply_control_state(&mut node, control);
                 if !control.group.is_empty()
-                    && let Some(group) = self.ids.get(&control.group).copied()
+                    && let Some(group) = Self::built_id(tree, &inherited, &control.group)
                 {
                     node.set_member_of(group);
                     if control.role == "radio" {
@@ -719,7 +843,7 @@ impl AccessibilityTree {
                     .extra()
                     .labelled_by
                     .iter()
-                    .filter_map(|label| self.ids.get(label).copied())
+                    .filter_map(|label| Self::built_id(tree, &inherited, label))
                     .collect();
                 if !labels.is_empty() {
                     node.set_labelled_by(labels);
@@ -783,6 +907,42 @@ impl AccessibilityTree {
                     }
                 }
                 _ => {}
+            }
+            // A text an ARIA role makes something else (a heading, a status) is named by its
+            // text, as ARIA names it from its content: only a label's name is its value.
+            if role != Role::Label
+                && aria.is_some_and(|aria| aria.role.is_some())
+                && matches!(
+                    tarve_node.kind.as_str(),
+                    "text" | "markdown" | "code" | "diff"
+                )
+                && node.label().is_none()
+                && let Some(value) = node.value().map(str::to_owned)
+            {
+                node.clear_value();
+                node.set_label(value);
+            }
+
+            if let Some(aria) = aria
+                && !aria.nodes.is_empty()
+            {
+                let host = aria::VirtualHost {
+                    host: native_id,
+                    origin: rect.map(|rect| (rect.x0, rect.y0)),
+                    hidden: inherited_here.hidden,
+                    enabled: !inherited_here.disabled && !inherited_here.inert,
+                    aria_disabled: inherited_here.aria_disabled,
+                };
+                let document = &*tree;
+                let find = |name: &str| Self::built_id(document, &inherited, name);
+                let top = self.build_virtual(
+                    &host,
+                    &aria.nodes,
+                    &mut previous_virtual,
+                    &find,
+                    &mut nodes,
+                );
+                children.extend(top);
             }
 
             if !children.is_empty() {
@@ -861,33 +1021,88 @@ impl AccessibilityTree {
                 }
             }
 
+            if inherited_here.aria_disabled {
+                node.set_disabled();
+            }
+            if let Some(aria) = aria {
+                let host_ids = self.virtual_ids.get(native_id);
+                aria::apply(&mut node, aria, |name| {
+                    host_ids
+                        .and_then(|ids| ids.get(name).copied())
+                        .or_else(|| Self::built_id(tree, &inherited, name))
+                });
+                let live = aria::live(aria, role);
+                if live != Live::Off {
+                    let atomic = aria::atomic(aria, role);
+                    // What changes in the region is announced here, as `aria-atomic`,
+                    // `aria-relevant` and `aria-busy` say. The platform reads a live node's own
+                    // name or text (a label, a text, a button's content) as it changes, past
+                    // them, a second time: the region and its children are left quiet.
+                    node.set_live(Live::Off);
+                    if !inherited_here.hidden {
+                        let texts = aria::live_texts(tree, key);
+                        let before = previous_live.remove(&id);
+                        if aria.busy {
+                            // Nothing reads until it ends; then all that changed meanwhile.
+                            live_now.insert(id, before.unwrap_or(texts));
+                        } else {
+                            let announcement = match &before {
+                                Some(before) => {
+                                    aria::changes(before, &texts, aria.relevant.as_deref(), atomic)
+                                }
+                                None if role == Role::Alert && !first => {
+                                    aria::changes(&[], &texts, None, true)
+                                }
+                                None => None,
+                            };
+                            if let Some(text) = announcement {
+                                self.announcements.push((text, live));
+                            }
+                            live_now.insert(id, texts);
+                        }
+                    }
+                    quiet.extend_from_slice(node.children());
+                }
+            }
+
             if !inherited_here.disabled && !inherited_here.inert {
+                // `aria-disabled`: assistive technology may focus, read and scroll to it, not
+                // operate it.
+                let operable = !inherited_here.aria_disabled;
                 if tarve_node.takes_focus() {
                     node.add_action(Action::Focus);
                 }
                 let invokable = tarve_node.kind == "button"
                     || (tarve_node.kind == "pressable"
                         && (tarve_node.focusable || tarve_node.extra().control.is_some()));
-                if !tarve_node.modal && invokable {
+                if operable && !tarve_node.modal && invokable {
                     node.add_action(Action::Click);
                 }
                 if matches!(tarve_node.kind.as_str(), "input" | "textarea") {
-                    node.add_action(Action::SetValue);
-                    node.add_action(Action::ReplaceSelectedText);
+                    if operable {
+                        node.add_action(Action::SetValue);
+                        node.add_action(Action::ReplaceSelectedText);
+                    }
                     if tree.user_select_mode(native_id) != crate::tree::UserSelectMode::None {
                         node.add_action(Action::SetTextSelection);
                     }
                 }
-                if matches!(tarve_node.kind.as_str(), "slider" | "splitter") {
+                if operable && matches!(tarve_node.kind.as_str(), "slider" | "splitter") {
                     node.add_action(Action::SetValue);
                     node.add_action(Action::Increment);
                     node.add_action(Action::Decrement);
                 }
-                if let Some(expanded) = tarve_node
-                    .extra()
-                    .control
-                    .as_ref()
-                    .and_then(|control| control.expanded)
+                // `aria-expanded` on what a click opens and closes.
+                if operable
+                    && let Some(expanded) = tarve_node
+                        .extra()
+                        .control
+                        .as_ref()
+                        .and_then(|control| control.expanded)
+                        .or_else(|| {
+                            aria.filter(|_| invokable && !tarve_node.modal)
+                                .and_then(|aria| aria.expanded)
+                        })
                 {
                     if expanded {
                         node.add_action(Action::Collapse);
@@ -914,6 +1129,64 @@ impl AccessibilityTree {
             }
 
             nodes.push((id, node));
+        }
+
+        if !quiet.is_empty() {
+            let at: HashMap<NodeId, usize> = nodes
+                .iter()
+                .enumerate()
+                .map(|(index, (id, _))| (*id, index))
+                .collect();
+            for id in quiet {
+                if let Some(&index) = at.get(&id)
+                    && nodes[index].1.live().is_none()
+                {
+                    nodes[index].1.set_live(Live::Off);
+                }
+            }
+        }
+        self.live_regions = live_now;
+        if !self.announcers.is_empty() {
+            let now = Instant::now();
+            self.announcers
+                .retain(|(_, _, at)| now.duration_since(*at) < ANNOUNCEMENT_READABLE);
+        }
+        if !self.announcements.is_empty() {
+            // A live region of its own for each announcement: a new node reads even when its
+            // text is the last one's.
+            let assertive = self
+                .announcements
+                .iter()
+                .any(|(_, live)| *live == Live::Assertive);
+            let text = self
+                .announcements
+                .drain(..)
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut announcer = AccessNode::new(Role::Status);
+            announcer.set_label(text);
+            announcer.set_live(if assertive {
+                Live::Assertive
+            } else {
+                Live::Polite
+            });
+            announcer.set_live_atomic();
+            if self.announcers.len() == ANNOUNCERS {
+                self.announcers.pop_front();
+            }
+            let id = self.next_id();
+            self.announcers.push_back((id, announcer, Instant::now()));
+        }
+        if !self.announcers.is_empty() {
+            if let Some((_, root_node)) = nodes.iter_mut().find(|(id, _)| *id == root_id) {
+                for (announcer_id, _, _) in &self.announcers {
+                    root_node.push_child(*announcer_id);
+                }
+            }
+            for (announcer_id, announcer, _) in &self.announcers {
+                nodes.push((*announcer_id, announcer.clone()));
+            }
         }
 
         // The touch toolbar's buttons are the window's last children: no focus, a click each.
@@ -1074,6 +1347,17 @@ impl AccessibilityBridge {
 
     pub(crate) fn text_run_start(&self, id: NodeId) -> Option<usize> {
         self.tree.text_run_starts.get(&id).copied()
+    }
+
+    /// Screen readers speak `text` with the next update (`assertive`: at once).
+    pub(crate) fn announce(&mut self, text: &str, assertive: bool) {
+        self.tree.announce(text, assertive);
+    }
+
+    /// An action assistive technology asked of a virtual node (`aria.nodes`), as the event
+    /// its host's app takes it as; `None` for any other node.
+    pub(crate) fn virtual_action(&self, request: &accesskit::ActionRequest) -> Option<Event> {
+        self.tree.virtual_action(request)
     }
 }
 
@@ -1782,6 +2066,745 @@ mod tests {
         ids.sort_by_key(|id| id.0);
         ids.dedup();
         assert_eq!(ids.len(), update.nodes.len());
+    }
+
+    fn built(builder: &mut AccessibilityTree, tree: &mut Tree) -> HashMap<NodeId, AccessNode> {
+        builder
+            .build(tree, "Example", 1.0)
+            .nodes
+            .into_iter()
+            .collect()
+    }
+
+    /// What a client holds of the tree after each update, as AccessKit keeps it: the nodes the
+    /// root reaches. A relation naming any other node panics AccessKit as it reads it.
+    #[derive(Default)]
+    struct Client {
+        root: Option<NodeId>,
+        nodes: HashMap<NodeId, AccessNode>,
+    }
+
+    impl Client {
+        fn update(&mut self, update: TreeUpdate) {
+            if let Some(tree) = &update.tree {
+                self.root = Some(tree.root);
+            }
+            self.nodes.extend(update.nodes);
+            let mut reached = HashSet::default();
+            let mut next = vec![self.root.unwrap()];
+            while let Some(id) = next.pop() {
+                if reached.insert(id) {
+                    next.extend_from_slice(self.nodes[&id].children());
+                }
+            }
+            self.nodes.retain(|id, _| reached.contains(id));
+            for (id, node) in &self.nodes {
+                let mut named = [
+                    node.labelled_by(),
+                    node.described_by(),
+                    node.controls(),
+                    node.owns(),
+                    node.flow_to(),
+                    node.details(),
+                    node.radio_group(),
+                ]
+                .concat();
+                named.extend(
+                    [
+                        node.error_message(),
+                        node.active_descendant(),
+                        node.member_of(),
+                        node.next_on_line(),
+                        node.previous_on_line(),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
+                for target in named {
+                    assert!(
+                        self.nodes.contains_key(&target),
+                        "{id:?} names {target:?}, which the client does not have"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_relation_to_a_node_that_went_is_dropped_before_a_client_reads_it() {
+        let document = |open: bool| {
+            let mut children = vec![json!({"id":"more","kind":"pressable","focusable":true,
+                "aria":{"role":"button","label":"More","expanded":open,"controls":["menu"]},
+                "labelledBy":["caption"],"children":[]})];
+            if open {
+                children.push(json!({"id":"menu","kind":"view","aria":{"role":"menu","label":"Actions"},"children":[]}));
+                children.push(
+                    json!({"id":"caption","kind":"text","text":"More actions","children":[]}),
+                );
+            }
+            node(json!({"id":"root","kind":"window","children":children}))
+        };
+        let mut tree = Tree::new(document(true));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let mut client = Client::default();
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        let more = builder.ids["more"];
+        assert_eq!(client.nodes[&more].controls(), &[builder.ids["menu"]]);
+        assert_eq!(client.nodes[&more].labelled_by(), &[builder.ids["caption"]]);
+
+        // Collapsed: the menu and the caption went, and the relations naming them with them.
+        tree.update(document(false));
+        tree.compute(640.0, 480.0).unwrap();
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        assert!(client.nodes[&more].controls().is_empty());
+        assert!(client.nodes[&more].labelled_by().is_empty());
+        assert_eq!(client.nodes[&more].is_expanded(), Some(false));
+    }
+
+    #[test]
+    fn a_virtual_node_names_a_plain_box_of_the_document() {
+        let mut tree = Tree::new(node(json!({"id":"root","kind":"window","children":[
+            {"id":"legend","kind":"view","children":[
+                {"id":"legend-text","kind":"text","text":"Bars are months","children":[]}
+            ]},
+            {"id":"chart","kind":"canvas","style":{"width":100,"height":100},"aria":{"nodes":[
+                {"id":"bar","role":"button","label":"January","x":0,"y":0,"width":10,"height":10,
+                    "describedBy":["legend"],"flowTo":["missing"]}
+            ]},"children":[]}
+        ]})));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let mut client = Client::default();
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        let bar = &client.nodes[&builder.virtual_ids["chart"]["bar"]];
+        assert_eq!(bar.described_by(), &[builder.ids["legend"]]);
+        assert!(bar.flow_to().is_empty());
+    }
+
+    #[test]
+    fn aria_roles_reach_the_accessibility_tree_and_built_in_controls_keep_theirs() {
+        let roles = [
+            ("banner", Role::Banner),
+            ("navigation", Role::Navigation),
+            ("main", Role::Main),
+            ("complementary", Role::Complementary),
+            ("contentinfo", Role::ContentInfo),
+            ("region", Role::Region),
+            ("search", Role::Search),
+            ("form", Role::Form),
+            ("dialog", Role::Dialog),
+            ("alertdialog", Role::AlertDialog),
+            ("alert", Role::Alert),
+            ("status", Role::Status),
+            ("log", Role::Log),
+            ("marquee", Role::Marquee),
+            ("timer", Role::Timer),
+            ("progressbar", Role::ProgressIndicator),
+            ("meter", Role::Meter),
+            ("toolbar", Role::Toolbar),
+            ("tooltip", Role::Tooltip),
+            ("feed", Role::Feed),
+            ("figure", Role::Figure),
+            ("math", Role::Math),
+            ("switch", Role::Switch),
+            ("tab", Role::Tab),
+            ("tablist", Role::TabList),
+            ("tabpanel", Role::TabPanel),
+            ("menuitemcheckbox", Role::MenuItemCheckBox),
+            ("menuitemradio", Role::MenuItemRadio),
+            ("tree", Role::Tree),
+            ("treegrid", Role::TreeGrid),
+            ("grid", Role::Grid),
+            ("heading", Role::Heading),
+            ("bogus listitem", Role::ListItem),
+        ];
+        let mut children: Vec<serde_json::Value> = roles
+            .iter()
+            .enumerate()
+            .map(|(index, (role, _))| {
+                json!({"id":format!("n{index}"),"kind":"view","aria":{"role":role,"label":role},"children":[]})
+            })
+            .collect();
+        children.push(
+            json!({"id":"save","kind":"button","text":"Save","aria":{"role":"none"},"children":[]}),
+        );
+        children.push(json!({"id":"agree","kind":"pressable","control":{"role":"checkbox","label":"Agree","checked":true},"children":[]}));
+        children.push(json!({"id":"title","kind":"text","text":"Settings","aria":{"role":"heading","level":2},"children":[]}));
+        children.push(json!({"id":"notes","kind":"view","aria":{"role":"textbox","multiline":true,"label":"Notes"},"children":[]}));
+        let mut tree = Tree::new(node(
+            json!({"id":"root","kind":"window","children":children}),
+        ));
+        tree.compute(640.0, 2000.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let by_id = built(&mut builder, &mut tree);
+        for (index, (name, role)) in roles.iter().enumerate() {
+            let node = &by_id[&builder.ids[&format!("n{index}")]];
+            assert_eq!(node.role(), *role, "{name}");
+            assert_eq!(node.label(), Some(*name));
+        }
+        // A focusable button keeps its role under `none`; a control keeps its own role.
+        assert_eq!(by_id[&builder.ids["save"]].role(), Role::Button);
+        assert_eq!(by_id[&builder.ids["agree"]].role(), Role::CheckBox);
+        let title = &by_id[&builder.ids["title"]];
+        assert_eq!(title.role(), Role::Heading);
+        assert_eq!(title.label(), Some("Settings"));
+        assert_eq!(title.level(), Some(1));
+        assert_eq!(
+            by_id[&builder.ids["notes"]].role(),
+            Role::MultilineTextInput
+        );
+    }
+
+    #[test]
+    fn aria_states_and_relations_reach_the_accessibility_tree() {
+        let root = node(json!({"id":"root","kind":"window","children":[
+            {"id":"bold","kind":"pressable","focusable":true,"aria":{"role":"button","label":"Bold","pressed":"mixed"},"children":[]},
+            {"id":"wrap","kind":"view","aria":{"role":"menuitemcheckbox","label":"Wrap","checked":"mixed"},"children":[]},
+            {"id":"radio","kind":"view","aria":{"role":"menuitemradio","label":"Large","checked":true},"children":[]},
+            {"id":"more","kind":"pressable","focusable":true,"aria":{"role":"button","label":"More","expanded":false,"hasPopup":"menu","controls":["menu"]},"children":[]},
+            {"id":"menu","kind":"view","aria":{"role":"menu","label":"Actions"},"children":[]},
+            {"id":"tab","kind":"view","aria":{"role":"tab","label":"One","selected":true,"posInSet":2,"setSize":5},"children":[]},
+            {"id":"page","kind":"view","aria":{"role":"link","label":"Home","current":"page"},"children":[]},
+            {"id":"odd","kind":"view","aria":{"role":"button","label":"Odd","current":"yes","hasPopup":"bogus"},"children":[]},
+            {"id":"popup","kind":"view","aria":{"role":"button","label":"Popup","hasPopup":"true","current":"false"},"children":[]},
+            {"id":"volume","kind":"slider","focusable":true,"control":{"role":"slider","value":5,"min":0,"max":10,"step":1},"aria":{"disabled":true},"children":[]},
+            {"id":"feed","kind":"view","aria":{"role":"feed","label":"News","busy":true,"flowTo":["page"],"owns":["menu"]},"children":[]},
+            {"id":"email","kind":"view","aria":{"role":"textbox","label":"Email","invalid":true,"required":true,"readOnly":true,
+                "describedBy":["hint"],"errorMessage":"error"},"children":[]},
+            {"id":"hint","kind":"text","text":"Your work address","children":[]},
+            {"id":"error","kind":"text","text":"Not an address","children":[]},
+            {"id":"off","kind":"view","aria":{"role":"group","label":"Off","disabled":true},"children":[
+                {"id":"inner","kind":"pressable","focusable":true,"aria":{"label":"Inner"},"children":[]}
+            ]},
+            {"id":"gone","kind":"view","aria":{"hidden":true},"children":[
+                {"id":"secret","kind":"button","text":"Hidden","children":[]}
+            ]},
+            {"id":"upload","kind":"view","aria":{"role":"progressbar","label":"Upload","valueNow":30,"valueMin":0,"valueMax":120,"valueText":"30 of 120 files"},"children":[]},
+            {"id":"tree","kind":"view","aria":{"role":"treegrid","label":"Files","multiselectable":true,"rowCount":40,"colCount":3},"children":[
+                {"id":"row","kind":"view","aria":{"role":"row","rowIndex":4,"level":3,"expanded":true},"children":[]}
+            ]},
+            {"id":"named","kind":"view","aria":{"role":"region"},"labelledBy":["hint"],"children":[]},
+            {"id":"titled","kind":"view","aria":{"role":"dialog","label":"Overridden","labelledBy":["error","hint"]},"labelledBy":["upload"],"children":[]},
+            {"id":"heading","kind":"view","aria":{"role":"heading","level":3,"label":"Section","roleDescription":"chapter","keyShortcuts":"Alt+3"},"children":[]}
+        ]}));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 1600.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let by_id = built(&mut builder, &mut tree);
+        let ids = builder.ids.clone();
+        let at = |id: &str| &by_id[&ids[id]];
+
+        assert_eq!(at("bold").toggled(), Some(Toggled::Mixed));
+        assert_eq!(at("wrap").toggled(), Some(Toggled::Mixed));
+        assert_eq!(at("radio").toggled(), Some(Toggled::True));
+        let more = at("more");
+        assert_eq!(more.is_expanded(), Some(false));
+        assert_eq!(more.has_popup(), Some(accesskit::HasPopup::Menu));
+        assert_eq!(more.controls(), &[ids["menu"]]);
+        assert!(more.supports_action(Action::Expand));
+        assert_eq!(at("tab").is_selected(), Some(true));
+        assert_eq!(at("tab").position_in_set(), Some(1));
+        // The item's set size is its own: not its container's, nor its siblings'.
+        assert_eq!(at("tab").size_of_set(), Some(5));
+        assert_eq!(by_id[&ids["root"]].size_of_set(), None);
+        assert_eq!(at("page").size_of_set(), None);
+        assert_eq!(
+            at("page").aria_current(),
+            Some(accesskit::AriaCurrent::Page)
+        );
+        // ARIA: an `aria-current` it does not list is `true`; an `aria-haspopup` it does not
+        // list is `false`.
+        assert_eq!(at("odd").aria_current(), Some(accesskit::AriaCurrent::True));
+        assert_eq!(at("odd").has_popup(), None);
+        assert_eq!(at("popup").has_popup(), Some(accesskit::HasPopup::Menu));
+        assert_eq!(at("popup").aria_current(), None);
+        let feed = at("feed");
+        assert!(feed.is_busy());
+        assert_eq!(feed.flow_to(), &[ids["page"]]);
+        assert_eq!(feed.owns(), &[ids["menu"]]);
+        let email = at("email");
+        assert_eq!(email.invalid(), Some(Invalid::True));
+        assert!(email.is_required() && email.is_read_only());
+        assert_eq!(email.described_by(), &[ids["hint"]]);
+        assert_eq!(email.error_message(), Some(ids["error"]));
+        assert!(at("off").is_disabled());
+        let inner = at("inner");
+        assert!(inner.is_disabled(), "aria-disabled reaches what it holds");
+        // Assistive technology may focus what is aria-disabled, not operate it.
+        assert!(inner.supports_action(Action::Focus));
+        assert!(!inner.supports_action(Action::Click));
+        let volume = at("volume");
+        assert!(volume.is_disabled() && volume.supports_action(Action::Focus));
+        assert!(
+            !volume.supports_action(Action::SetValue) && !volume.supports_action(Action::Increment)
+        );
+        assert!(at("gone").is_hidden() && at("secret").is_hidden());
+        let upload = at("upload");
+        assert_eq!(upload.numeric_value(), Some(30.0));
+        assert_eq!(upload.max_numeric_value(), Some(120.0));
+        assert_eq!(upload.value(), Some("30 of 120 files"));
+        let files = at("tree");
+        assert!(files.is_multiselectable());
+        assert_eq!(files.row_count(), Some(40));
+        assert_eq!(files.column_count(), Some(3));
+        let row = at("row");
+        assert_eq!(row.row_index(), Some(3));
+        assert_eq!(row.level(), Some(2));
+        assert_eq!(row.is_expanded(), Some(true));
+        assert_eq!(at("named").labelled_by(), &[ids["hint"]]);
+        // `aria-labelledby` names it before its `aria-label` and its `<label>`.
+        let titled = at("titled");
+        assert_eq!(titled.labelled_by(), &[ids["error"], ids["hint"]]);
+        assert_eq!(titled.label(), None);
+        let heading = at("heading");
+        assert_eq!(heading.role_description(), Some("chapter"));
+        assert_eq!(heading.keyboard_shortcut(), Some("Alt+3"));
+        assert_eq!(heading.level(), Some(2));
+    }
+
+    #[test]
+    fn live_regions_announce_what_changed_in_them() {
+        let document = |messages: &[&str], status: &str| {
+            let messages: Vec<serde_json::Value> = messages
+                .iter()
+                .enumerate()
+                .map(|(index, text)| json!({"id":format!("m{index}"),"kind":"text","text":text,"children":[]}))
+                .collect();
+            node(json!({"id":"root","kind":"window","children":[
+                {"id":"chat","kind":"column","aria":{"role":"log"},"children":messages},
+                {"id":"saved","kind":"column","aria":{"role":"status"},"children":[
+                    {"id":"state","kind":"text","text":status,"children":[]},
+                    {"id":"when","kind":"text","text":"just now","children":[]}
+                ]},
+                {"id":"named","kind":"text","text":status,"aria":{"live":"assertive"},"children":[]}
+            ]}))
+        };
+        let mut tree = Tree::new(document(&["Hi"], "Draft"));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        builder.set_active(true);
+        let first = built(&mut builder, &mut tree);
+        // A region announced here, and what it holds, do not read a second time on their own.
+        for id in ["chat", "saved", "m0", "state", "when"] {
+            assert_eq!(first[&builder.ids[id]].live(), Some(Live::Off), "{id}");
+        }
+        // A region named by its own text is announced here too: the platform reading its new
+        // name would read it a second time.
+        let named = &first[&builder.ids["named"]];
+        assert_eq!(named.live(), Some(Live::Off));
+        assert_eq!(named.value(), Some("Draft"));
+        assert!(builder.announcers.is_empty(), "what was there is not news");
+
+        // A log reads what came; a status reads whole.
+        tree.update(document(&["Hi", "Hello there"], "Saved"));
+        tree.compute(640.0, 480.0).unwrap();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let announcer = builder.announcers.back().unwrap().0;
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        let spoken = &by_id[&announcer];
+        assert_eq!(spoken.label(), Some("Hello there Saved just now Saved"));
+        assert_eq!(spoken.live(), Some(Live::Assertive));
+        assert!(by_id[&builder.ids["root"]].children().contains(&announcer));
+        assert_eq!(by_id[&builder.ids["named"]].value(), Some("Saved"));
+
+        // Nothing changed: nothing new is said.
+        tree.update(document(&["Hi", "Hello there"], "Saved"));
+        tree.compute(640.0, 480.0).unwrap();
+        builder.build(&mut tree, "Example", 1.0);
+        assert_eq!(builder.announcers.len(), 1);
+        assert_eq!(builder.announcers.back().unwrap().0, announcer);
+    }
+
+    #[test]
+    fn a_busy_region_waits_and_a_named_region_reads_as_atomic_and_relevant_say() {
+        let document = |messages: &[&str], busy: bool, home: &str, price: &str| {
+            let messages: Vec<serde_json::Value> = messages
+                .iter()
+                .enumerate()
+                .map(|(index, text)| json!({"id":format!("m{index}"),"kind":"text","text":text,"children":[]}))
+                .collect();
+            node(json!({"id":"root","kind":"window","children":[
+                {"id":"feed","kind":"column","aria":{"role":"log","label":"Chat","busy":busy},"children":messages},
+                {"id":"score","kind":"column","aria":{"live":"polite","label":"Score","atomic":true},"children":[
+                    {"id":"home","kind":"text","text":home,"children":[]},
+                    {"id":"away","kind":"text","text":"Away 1","children":[]}
+                ]},
+                {"id":"price","kind":"text","text":price,"aria":{"live":"polite","relevant":"additions"},"children":[]}
+            ]}))
+        };
+        let mut tree = Tree::new(document(&["Hi"], false, "Home 1", "$10"));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        builder.set_active(true);
+        let first = built(&mut builder, &mut tree);
+        // What the named regions hold reads here alone.
+        assert_eq!(first[&builder.ids["feed"]].live(), Some(Live::Off));
+        assert_eq!(first[&builder.ids["m0"]].live(), Some(Live::Off));
+        assert_eq!(first[&builder.ids["home"]].live(), Some(Live::Off));
+
+        // Busy: what came waits. Atomic: the whole score, not its label. `relevant`
+        // "additions": a changed price is no news.
+        tree.update(document(&["Hi", "One"], true, "Home 2", "$12"));
+        tree.compute(640.0, 480.0).unwrap();
+        builder.build(&mut tree, "Example", 1.0);
+        let spoken: Vec<_> = builder
+            .announcers
+            .iter()
+            .map(|(_, node, _)| node.label().unwrap().to_string())
+            .collect();
+        assert_eq!(spoken, ["Home 2 Away 1"]);
+
+        // Busy no more: all that came meanwhile.
+        tree.update(document(&["Hi", "One", "Two"], true, "Home 2", "$12"));
+        tree.compute(640.0, 480.0).unwrap();
+        builder.build(&mut tree, "Example", 1.0);
+        assert_eq!(builder.announcers.len(), 1, "still busy");
+        tree.update(document(&["Hi", "One", "Two"], false, "Home 2", "$12"));
+        tree.compute(640.0, 480.0).unwrap();
+        builder.build(&mut tree, "Example", 1.0);
+        assert_eq!(
+            builder.announcers.back().unwrap().1.label(),
+            Some("One Two")
+        );
+    }
+
+    #[test]
+    fn a_region_named_by_a_label_reads_what_changed_in_it_not_its_new_name() {
+        let document = |score: u32| {
+            node(json!({"id":"root","kind":"window","children":[
+                {"id":"score","kind":"column","aria":{"role":"status","label":format!("Score {score}")},"children":[
+                    {"id":"points","kind":"text","text":format!("{score} points"),"children":[]}
+                ]},
+                {"id":"cart-title","kind":"text","text":"Cart","children":[]},
+                {"id":"cart","kind":"column","aria":{"live":"polite","labelledBy":["cart-title"]},"children":[
+                    {"id":"items","kind":"text","text":format!("{score} items"),"children":[]}
+                ]}
+            ]}))
+        };
+        let mut tree = Tree::new(document(1));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        builder.set_active(true);
+        let mut client = Client::default();
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        tree.update(document(2));
+        tree.compute(640.0, 480.0).unwrap();
+        client.update(builder.build(&mut tree, "Example", 1.0));
+
+        let spoken: Vec<_> = builder
+            .announcers
+            .iter()
+            .map(|(_, node, _)| node.label().unwrap().to_string())
+            .collect();
+        assert_eq!(spoken, ["2 points 2 items"]);
+        // The platform reads a live node's new name itself ("Score 2"), past `aria-relevant`
+        // and `aria-busy`: the named regions are not live to it.
+        let score = &client.nodes[&builder.ids["score"]];
+        assert_eq!(score.label(), Some("Score 2"));
+        assert_eq!(score.live(), Some(Live::Off));
+        assert_eq!(client.nodes[&builder.ids["cart"]].live(), Some(Live::Off));
+    }
+
+    #[test]
+    fn what_a_long_log_announces_takes_time_in_proportion_to_its_length() {
+        let before: Vec<(String, String)> = (0..100_000)
+            .map(|index| (format!("m{index}"), format!("Message {index}")))
+            .collect();
+        let mut now = before.clone();
+        now.push(("latest".into(), "Latest".into()));
+        let started = Instant::now();
+        let text = aria::changes(&before, &now, Some("all"), false);
+        let elapsed = started.elapsed();
+        assert_eq!(text.as_deref(), Some("Latest"));
+        // Comparing each message with every other one took seconds at this length.
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn announcements_read_as_a_new_live_region_each_time_while_a_client_reads() {
+        let mut tree = Tree::new(node(json!({"id":"root","kind":"window","children":[]})));
+        tree.compute(320.0, 200.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        builder.announce("Saved", false);
+        builder.build(&mut tree, "Example", 1.0);
+        assert!(builder.announcers.is_empty(), "no client: nothing to say");
+
+        builder.set_active(true);
+        let mut client = Client::default();
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            builder.announce("Saved", false);
+            client.update(builder.build(&mut tree, "Example", 1.0));
+            let id = builder.announcers.back().unwrap().0;
+            assert_eq!(client.nodes[&id].label(), Some("Saved"));
+            assert_eq!(client.nodes[&id].live(), Some(Live::Polite));
+            seen.push(id);
+        }
+        assert_ne!(
+            seen[0], seen[1],
+            "the same words twice are two announcements"
+        );
+        builder.announce("Connection lost", true);
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        let id = builder.announcers.back().unwrap().0;
+        assert_eq!(client.nodes[&id].live(), Some(Live::Assertive));
+        assert_eq!(client.nodes[&id].label(), Some("Connection lost"));
+    }
+
+    #[test]
+    fn an_announcement_stays_readable_while_later_ones_come_then_goes() {
+        let mut tree = Tree::new(node(json!({"id":"root","kind":"window","children":[]})));
+        tree.compute(320.0, 200.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        builder.set_active(true);
+        let mut client = Client::default();
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        let root = builder.ids["root"];
+        let spoken = |client: &Client| -> Vec<String> {
+            client.nodes[&root]
+                .children()
+                .iter()
+                .filter_map(|id| client.nodes[id].label().map(str::to_string))
+                .collect()
+        };
+
+        // A second announcement in an update of its own does not take the first one's place
+        // before a client has read it.
+        builder.announce("First words", false);
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        builder.announce("Second words", false);
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        assert_eq!(spoken(&client), ["First words", "Second words"]);
+
+        // Once read long enough ago, it goes with the next update.
+        let long_ago = Instant::now().checked_sub(ANNOUNCEMENT_READABLE).unwrap();
+        builder.announcers[0].2 = long_ago;
+        client.update(builder.build(&mut tree, "Example", 1.0));
+        assert_eq!(spoken(&client), ["Second words"]);
+
+        // However many come at once, a few are kept.
+        for index in 0..ANNOUNCERS * 2 {
+            builder.announce(&format!("Note {index}"), false);
+            client.update(builder.build(&mut tree, "Example", 1.0));
+        }
+        let kept = spoken(&client);
+        assert_eq!(kept.len(), ANNOUNCERS);
+        assert_eq!(
+            kept.last().unwrap(),
+            &format!("Note {}", ANNOUNCERS * 2 - 1)
+        );
+    }
+
+    #[test]
+    fn virtual_nodes_of_a_custom_drawn_node_are_accessible_and_route_actions_to_the_app() {
+        let document = |disabled: bool| {
+            node(json!({"id":"root","kind":"window","children":[
+                {"id":"spacer","kind":"view","style":{"height":40},"children":[]},
+                {"id":"chart","kind":"canvas","disabled":disabled,"style":{"width":300,"height":150},"aria":{
+                    "role":"group","label":"Chart","activeDescendant":"bar-2",
+                    "nodes":[
+                        {"id":"bars","role":"listbox","label":"Bars","x":0,"y":0,"width":300,"height":120,"children":[
+                            {"id":"bar-1","role":"option","label":"January","value":"12","x":10,"y":20,"width":40,"height":100,
+                                "selected":false,"posInSet":1,"setSize":2,"actions":["focus","click","scrollIntoView"]},
+                            {"id":"bar-2","role":"option","label":"February","x":60,"y":40,"width":40,"height":80,
+                                "selected":true,"posInSet":2,"setSize":2,"actions":["focus","click"],"describedBy":["bar-1"]}
+                        ]},
+                        {"id":"zoom","role":"slider","label":"Zoom","x":0,"y":125,"width":300,"height":20,
+                            "valueNow":2,"valueMin":1,"valueMax":8,"actions":["increment","decrement","setValue"]}
+                    ]},
+                    "children":[]}
+            ]}))
+        };
+        let mut tree = Tree::new(document(false));
+        tree.compute(640.0, 480.0).unwrap();
+        let chart_rect = tree.visible_rect("chart").unwrap();
+        let mut builder = AccessibilityTree::default();
+        let by_id = built(&mut builder, &mut tree);
+        let chart = &by_id[&builder.ids["chart"]];
+        assert_eq!(chart.label(), Some("Chart"));
+        let virtual_ids = builder.virtual_ids["chart"].clone();
+        assert_eq!(
+            chart.children(),
+            &[virtual_ids["bars"], virtual_ids["zoom"]]
+        );
+        assert_eq!(chart.active_descendant(), Some(virtual_ids["bar-2"]));
+
+        let bars = &by_id[&virtual_ids["bars"]];
+        assert_eq!(bars.role(), Role::ListBox);
+        assert_eq!(
+            bars.children(),
+            &[virtual_ids["bar-1"], virtual_ids["bar-2"]]
+        );
+        assert_eq!(bars.size_of_set(), None);
+        let january = &by_id[&virtual_ids["bar-1"]];
+        assert_eq!(january.size_of_set(), Some(2));
+        assert_eq!(january.role(), Role::ListBoxOption);
+        assert_eq!(january.label(), Some("January"));
+        assert_eq!(january.value(), Some("12"));
+        assert_eq!(january.is_selected(), Some(false));
+        assert_eq!(january.position_in_set(), Some(0));
+        let bounds = january.bounds().unwrap();
+        assert_eq!(
+            (bounds.x0, bounds.y0),
+            (chart_rect.x0 + 10.0, chart_rect.y0 + 20.0)
+        );
+        assert_eq!(
+            (bounds.x1, bounds.y1),
+            (chart_rect.x0 + 50.0, chart_rect.y0 + 120.0)
+        );
+        assert!(january.supports_action(Action::Click));
+        assert!(january.supports_action(Action::ScrollIntoView));
+        let february = &by_id[&virtual_ids["bar-2"]];
+        assert_eq!(february.described_by(), &[virtual_ids["bar-1"]]);
+        let zoom = &by_id[&virtual_ids["zoom"]];
+        assert_eq!(zoom.role(), Role::Slider);
+        assert_eq!(zoom.numeric_value(), Some(2.0));
+        assert!(zoom.supports_action(Action::Increment));
+
+        let request = |target: NodeId, action: Action, data: Option<accesskit::ActionData>| {
+            accesskit::ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: target,
+                data,
+            }
+        };
+        let event = |builder: &AccessibilityTree, request: accesskit::ActionRequest| {
+            builder
+                .virtual_action(&request)
+                .map(|event| serde_json::to_value(&event).unwrap())
+        };
+        assert_eq!(
+            event(&builder, request(virtual_ids["bar-1"], Action::Click, None)),
+            Some(json!({"type":"accessibleAction","id":"chart","node":"bar-1","action":"click"}))
+        );
+        assert_eq!(
+            event(
+                &builder,
+                request(
+                    virtual_ids["zoom"],
+                    Action::SetValue,
+                    Some(accesskit::ActionData::NumericValue(5.0))
+                )
+            ),
+            Some(
+                json!({"type":"accessibleAction","id":"chart","node":"zoom","action":"setValue","value":5.0})
+            )
+        );
+        assert_eq!(
+            event(
+                &builder,
+                request(virtual_ids["zoom"], Action::Decrement, None)
+            )
+            .unwrap()["action"],
+            "decrement"
+        );
+        assert_eq!(
+            event(
+                &builder,
+                request(virtual_ids["bar-2"], Action::Increment, None)
+            ),
+            None,
+            "an action the node does not take"
+        );
+        assert_eq!(
+            event(&builder, request(builder.ids["chart"], Action::Click, None)),
+            None
+        );
+
+        // Ids hold across updates; a disabled host's nodes take no action.
+        tree.update(document(true));
+        tree.compute(640.0, 480.0).unwrap();
+        let by_id = built(&mut builder, &mut tree);
+        assert_eq!(builder.virtual_ids["chart"], virtual_ids);
+        let january = &by_id[&virtual_ids["bar-1"]];
+        assert!(january.is_disabled() && !january.supports_action(Action::Click));
+        assert_eq!(
+            event(&builder, request(virtual_ids["bar-1"], Action::Click, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn aria_disabled_virtual_nodes_take_focus_and_no_other_action() {
+        let bar = |id: &str| {
+            json!({"id":id,"role":"button","label":id,"x":0,"y":0,"width":10,"height":10,
+                "actions":["focus","click","scrollIntoView"]})
+        };
+        let mut tree = Tree::new(node(json!({"id":"root","kind":"window","children":[
+            {"id":"chart","kind":"canvas","style":{"width":100,"height":100},"aria":{"nodes":[
+                {"id":"off","role":"group","disabled":true,"x":0,"y":0,"width":50,"height":50,"children":[bar("inner")]},
+                bar("on")
+            ]},"children":[]},
+            {"id":"panel","kind":"view","aria":{"disabled":true},"children":[
+                {"id":"plot","kind":"canvas","style":{"width":100,"height":100},"aria":{"nodes":[bar("held")]},"children":[]}
+            ]}
+        ]})));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let by_id = built(&mut builder, &mut tree);
+        let request = |host: &str, node: &str, action: Action| accesskit::ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: builder.virtual_ids[host][node],
+            data: None,
+        };
+        for (host, node) in [("chart", "inner"), ("plot", "held")] {
+            let read = &by_id[&builder.virtual_ids[host][node]];
+            assert!(read.is_disabled(), "{node}");
+            assert!(read.supports_action(Action::Focus) && !read.supports_action(Action::Click));
+            assert!(
+                builder
+                    .virtual_action(&request(host, node, Action::Click))
+                    .is_none()
+            );
+            assert!(
+                builder
+                    .virtual_action(&request(host, node, Action::Focus))
+                    .is_some()
+            );
+        }
+        let on = &by_id[&builder.virtual_ids["chart"]["on"]];
+        assert!(!on.is_disabled() && on.supports_action(Action::Click));
+    }
+
+    #[test]
+    fn a_virtual_node_whose_id_came_before_is_left_out_with_what_it_holds() {
+        let mut tree = Tree::new(node(json!({"id":"root","kind":"window","children":[
+            {"id":"chart","kind":"canvas","style":{"width":100,"height":100},"aria":{"nodes":[
+                {"id":"a","role":"button","label":"First","x":0,"y":0,"width":10,"height":10},
+                {"id":"group","role":"group","x":0,"y":0,"width":10,"height":10,"children":[
+                    {"id":"a","role":"button","label":"Again","x":0,"y":0,"width":10,"height":10},
+                    {"id":"b","role":"button","label":"Kept","x":0,"y":0,"width":10,"height":10}
+                ]},
+                {"id":"group","role":"group","x":0,"y":0,"width":10,"height":10,"children":[
+                    {"id":"c","role":"button","label":"Dropped","x":0,"y":0,"width":10,"height":10}
+                ]}
+            ]},"children":[]}
+        ]})));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        // AccessKit panics on a node listed twice, or a child of two parents.
+        let mut listed = HashSet::default();
+        assert!(update.nodes.iter().all(|(id, _)| listed.insert(*id)));
+        let mut children = HashSet::default();
+        assert!(
+            update
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| node.children())
+                .all(|child| children.insert(*child))
+        );
+        let labels: Vec<_> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        assert!(labels.contains(&"First") && labels.contains(&"Kept"));
+        assert!(!labels.contains(&"Again") && !labels.contains(&"Dropped"));
     }
 
     #[test]

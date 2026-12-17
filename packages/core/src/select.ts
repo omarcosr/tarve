@@ -3,6 +3,7 @@ import { Column, Icon, Pressable, Row, Scroll, Text, View } from "./components";
 import { theme } from "./theme";
 import { renderDirection, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
+import { accessibleProps } from "./reconciler/aria";
 import { glassControl, glassInk, glassPopup, hoverLens, popupVeil, POPUP_BLUR, glassWash, resolveGlass, type GlassProp, type ResolvedGlass } from "./components/glass";
 
 export interface SelectOption { value: string; label: string; disabled?: boolean }
@@ -22,7 +23,7 @@ export interface SelectProps extends BaseProps {
 const OPEN_SELECTS = Symbol("tarve.openSelects");
 
 export function Select({ id, value, options, placeholder = "Select an option", disabled = false,
-  open, onOpenChange, onValueChange, glass, style }: SelectProps): VNode {
+  open, onOpenChange, onValueChange, glass, style, ...props }: SelectProps): VNode {
   const resolved = resolveGlass(glass);
   const surface = resolved ? { ...resolved, tint: undefined } : undefined;
   const ink = surface ? glassInk(surface) : theme.colors.foreground;
@@ -58,7 +59,8 @@ export function Select({ id, value, options, placeholder = "Select an option", d
   return jsx(Column, { id, style: { position: "relative", width: 220, height: 38, shrink: 0,
     zIndex: expanded ? 100 : 0, ...style },
     children: [
-      jsx(Pressable, { id: `${id}-trigger`, disabled, focusable: true,
+      // Its role and ARIA attributes are the trigger's, the combobox a user reaches.
+      jsx(Pressable, { ...accessibleProps(props), id: `${id}-trigger`, disabled, focusable: true,
         control: { role: "select", label: selected?.label ?? placeholder, expanded },
         onClick: () => setOpen(!expanded),
         onBlur: () => setOpen(false),

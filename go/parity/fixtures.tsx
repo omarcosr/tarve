@@ -116,6 +116,16 @@ export const fixtures: Record<string, () => unknown> = {
       </Column>
     </Window>
   ),
+  aria: () => (
+    <Window title="aria" width={800} height={600}>
+      <View id="nav" role="navigation" aria-label="Main">
+        <Button id="menu" aria-expanded="false" aria-haspopup="menu" aria-controls="menu-list">Menu</Button>
+      </View>
+      <div id="status" role="status" aria-live="polite" aria-atomic aria-busy={false}><Text>Saved</Text></div>
+      <View id="chart" role="img" aria={{ label: "Sales", nodes: [{ id: "bar-1", role: "button", label: "January", x: 0, y: 0, width: 10, height: 40, actions: ["click"] }] }}
+        aria-describedby="status nav" aria-level="2" onAccessibleAction={() => {}} />
+    </Window>
+  ),
   pointer: () => (
     <Window title="pointer" width={800} height={600}>
       <Pressable id="pad" onClick={() => {}} onPointerDown={() => {}} onDoubleClick={() => {}}><Text>pad</Text></Pressable>

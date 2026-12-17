@@ -4,7 +4,7 @@
  * view rebuilds only the dirty path and reuses every other compiled subtree.
  */
 
-import { onSystemAppearanceChange, systemAppearance } from "@tarve/core";
+import { onSystemAppearanceChange, systemAppearance, type NativeAccessibleNode } from "@tarve/core";
 import { matchesList, parseSelectorList, selectorMatches } from "./selectors";
 import { keyframesOf, interpolateFrames, easing } from "./dom-animation";
 
@@ -823,6 +823,7 @@ export class TElement extends TNode {
   _measured = false;
   /** The layout epoch the box was measured at (see `layout`). */
   _boxEpoch = -1;
+  declare _accessibleNodes?: readonly NativeAccessibleNode[];
   _measure(): void {
     if (this._measured) return;
     this._measured = true;
@@ -1051,7 +1052,19 @@ for (const name of ["placeholder", "name", "src", "href", "alt", "title", "min",
   });
 }
 
-export class THTMLElement extends TElement {}
+export class THTMLElement extends TElement {
+  /** The virtual accessible nodes of a custom-drawn element (`<canvas>`, `<surface>`): its `aria.nodes`. */
+  get accessibleNodes(): readonly NativeAccessibleNode[] | undefined { return this._accessibleNodes; }
+  set accessibleNodes(nodes: readonly NativeAccessibleNode[] | undefined) {
+    if (nodes === this._accessibleNodes) return;
+    this._accessibleNodes = nodes;
+    this._attrVersion++;
+    touch(this);
+  }
+  /** `accessibleNodes` as a template attribute, which Svelte writes lowercased. */
+  get accessiblenodes(): readonly NativeAccessibleNode[] | undefined { return this._accessibleNodes; }
+  set accessiblenodes(nodes: readonly NativeAccessibleNode[] | undefined) { this.accessibleNodes = nodes; }
+}
 export class TSVGElement extends TElement {}
 let mediaHook: ((element: THTMLMediaElement, action: "play" | "pause" | "seek" | "audioTrack" | "textTrack", value?: number) => void) | undefined;
 /** Native playback for `<audio>`: the mount sets this to the app's media controller. */

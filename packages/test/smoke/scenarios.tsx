@@ -181,6 +181,33 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "ARIA: declared roles and states, a canvas's virtual nodes taking actions, and announcements",
+    async run() {
+      const actions: string[] = [];
+      const view = await render(
+        <Column>
+          <View role="navigation" aria-label="Main"><Button id="bold" aria-pressed="mixed">B</Button></View>
+          <canvas id="chart" width={100} height={100} role="figure" aria-label="Sales" onAccessibleAction={(event) => actions.push(`${event.node} ${event.action} ${event.value ?? ""}`.trim())}
+            aria={{ nodes: [
+              { id: "bar-1", role: "button", label: "January", x: 0, y: 0, width: 20, height: 80, actions: ["click"] },
+              { id: "zoom", role: "slider", label: "Zoom", valueNow: 2, x: 0, y: 80, width: 100, height: 10, actions: ["setValue"] },
+            ] }} />
+        </Column>,
+      );
+      equal(view.getByRole("navigation", { name: "Main" }).role, "navigation", "landmark role");
+      equal(view.getByRole("button", { pressed: "mixed" }).id, "bold", "mixed pressed state");
+      const chart = view.getByRole("figure", { name: "Sales" });
+      equal(chart.accessibleNodes.map((node) => node.label).join(","), "January,Zoom", "virtual node labels");
+      await fireEvent.accessibleAction(chart, "bar-1", "click");
+      await fireEvent.accessibleAction(chart, "zoom", "setValue", 5);
+      equal(actions.join("|"), "bar-1 click|zoom setValue 5", "routed actions");
+      await rejects(fireEvent.accessibleAction(chart, "bar-1", "increment"), /does not take increment/, "an action the node does not take");
+      view.app.announce("Saved", { politeness: "assertive" });
+      await view.settle();
+      equal(view.announcements().map((item) => `${item.politeness} ${item.text}`).join("|"), "assertive Saved", "announcements");
+    },
+  },
+  {
     name: "edit menu: a secondary click or the Menu key opens it, and its items edit the field",
     async run() {
       let value = "hello world";

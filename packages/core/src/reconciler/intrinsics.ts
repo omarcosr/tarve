@@ -17,6 +17,7 @@ import { expandAudio, expandVideo, mediaRequest, type MediaElementProps, type Me
 import { expandHtml, expandInput, formValues, HTML_ELEMENTS, HTML_INPUT_TYPES, labelControl, storedValue, storeValue, type FormContext, type Labelable } from "../html-elements";
 import { currentRenderEpoch, currentRenderScope, onRenderScopeEnd, scopedState } from "../render-scope";
 import type { NativeNode } from "../protocol";
+import { accessibleProps } from "./aria";
 
 /**
  * HTML intrinsic elements (`<h1>`, `<form>`, `<select>`, `<div style={{ overflow }}>`…)
@@ -46,10 +47,27 @@ export function textContent(value: Child): string {
   return String(value);
 }
 
+/**
+ * What an element compiles inside, as HTML-AAM scopes landmarks: `"content"` is sectioning content
+ * (`<article>`, `<aside>`, `<nav>`, `<section>`), `"landmark"` a `<main>` or an element with role
+ * article, complementary, main, navigation or region.
+ */
+export type Sectioning = "landmark" | "content";
+
+/** The sectioning inside both: sectioning content holds more than a landmark. */
+export function innerSectioning(outer: Sectioning | undefined, inner: Sectioning | undefined): Sectioning | undefined {
+  return outer === "content" ? outer : inner ?? outer;
+}
+
+/** The roles inside which a `<header>` or `<footer>` is no landmark (HTML-AAM). */
+export const SECTIONING_ROLES: ReadonlySet<string> = new Set(["article", "complementary", "main", "navigation", "region"]);
+
 /** What the reconciler lends an intrinsic element while it compiles. */
 export interface IntrinsicContext {
   /** The enclosing `<form>`, if any. */
   form: FormContext | undefined;
+  /** What it compiles inside, if anything (`Sectioning`). */
+  sectioned: Sectioning | undefined;
   /** Names the native node a `<label htmlFor>` targets for `id`, and what activating the label does to it. */
   labelable: Labelable;
   /**
@@ -69,7 +87,18 @@ export interface IntrinsicExpansion {
   element: VNode;
   /** A `<form>`: the element's descendants compile inside this form. */
   form?: FormContext;
+  /** Sectioning: the element's descendants compile inside it. */
+  sectioning?: Sectioning;
 }
+
+/** HTML's implicit ARIA roles of the elements that render as a block `div` (HTML-AAM). */
+export const IMPLICIT_ROLES: Readonly<Record<string, string>> = {
+  nav: "navigation", main: "main", header: "banner", footer: "contentinfo", aside: "complementary", search: "search",
+  article: "article", section: "region", dialog: "dialog", figure: "figure", figcaption: "caption", address: "group", math: "math",
+};
+const SECTIONING: Readonly<Record<string, Sectioning>> = { article: "content", aside: "content", nav: "content", section: "content", main: "landmark" };
+const nonBlank = (value: unknown) => value != null && String(value).trim() !== "";
+const someNonBlank = (value: unknown) => Array.isArray(value) ? value.some(nonBlank) : nonBlank(value);
 
 const expand = (element: VNode): IntrinsicExpansion => ({ element });
 
@@ -143,8 +172,8 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
   const ua = (child.props as { userAgentStyles?: boolean }).userAgentStyles !== false;
   if (SCENE_KINDS.has(child.type)) return expand(expandScene(child.type, child.props as Record<string, any>, path));
   expandedTypes ??= new Set([
-    ...INLINE_TAG_NAMES, ...HTML_ELEMENTS, ...svgIntrinsicElements, "span", "p", "img", "form", "audio", "video", "canvas", "input", "textarea",
-    "button", "a", "svg", "label", "select", "option", "progress", "hr", "div",
+    ...INLINE_TAG_NAMES, ...HTML_ELEMENTS, ...svgIntrinsicElements, ...Object.keys(IMPLICIT_ROLES), "span", "p", "img", "form", "audio", "video", "canvas", "input",
+    "textarea", "button", "a", "svg", "label", "select", "option", "progress", "hr", "div",
   ]);
   if (!expandedTypes.has(child.type) && !(child.type in headingPreset)) return undefined;
   if (child.type in headingPreset) {
@@ -190,7 +219,25 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
         formProps.onSubmit?.(Object.fromEntries(values));
       },
     };
-    return { element: jsx("div", { id: formProps.id, style: formProps.style, control: { role: "group", label: formProps.ariaLabel ?? "Form" }, children: formProps.children }), form };
+    return { element: jsx("div", { id: formProps.id, style: formProps.style, control: { role: "group", label: formProps.ariaLabel ?? "Form" },
+      ...accessibleProps(formProps), children: formProps.children }), form };
+  }
+  if (child.type in IMPLICIT_ROLES) {
+    const props = child.props as Record<string, any>;
+    // HTML-AAM: a `<section>` is a region only with a name, an `<aside>` in sectioning content
+    // complementary only with one, a `<header>`/`<footer>` a landmark only outside sectioning.
+    const named = nonBlank(props.ariaLabel) || nonBlank(props["aria-label"]) || someNonBlank(props["aria-labelledby"])
+      || nonBlank(props.aria?.label) || someNonBlank(props.aria?.labelledBy);
+    const role = child.type === "section" ? (named ? "region" : undefined)
+      : child.type === "aside" ? (named || context.sectioned !== "content" ? IMPLICIT_ROLES.aside : undefined)
+      : (child.type === "header" || child.type === "footer") && context.sectioned ? undefined : IMPLICIT_ROLES[child.type];
+    let element = role === undefined || props.role !== undefined ? props : { ...props, role };
+    if (child.type === "dialog") {
+      // A dialog without `open` is not rendered (HTML's `dialog:not([open])`), whatever its style.
+      const { open, ...rest } = element;
+      element = open ? rest : { ...rest, style: { ...rest.style, display: "none" } };
+    }
+    return { element: jsx("div", element, child.key), sectioning: SECTIONING[child.type] };
   }
   if (child.type === "audio") {
     const props = child.props as MediaElementProps;

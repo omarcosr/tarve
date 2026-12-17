@@ -1,4 +1,4 @@
-import type { Control, DragDataType, DropEffect, MotionProperty, MotionValues, StateStyle, Style, SvgNode, TextHighlight } from "./protocol";
+import type { AccessibleAction, AriaRole, Control, DragDataType, DropEffect, MotionProperty, MotionValues, NativeAria, StateStyle, Style, SvgNode, TextHighlight } from "./protocol";
 import type { ImageSource } from "./components/image";
 import type { TextEditingProps } from "./components/input";
 import { styleWithClassName } from "./tailwind";
@@ -143,7 +143,24 @@ export interface DraggableProps {
   onDragMove?: (event: DragMoveEvent) => void;
   onDragEnd?: (event: DragEndEvent) => void;
 }
-export interface BaseProps {
+type AriaFlag = boolean | "true" | "false";
+type AriaNumber = number | `${number}`;
+/** HTML's `aria-*` attributes, the `aria` prop's keys by their HTML names; id lists are space-separated. */
+export interface AriaAttributes {
+  "aria-label"?: string; "aria-description"?: string; "aria-roledescription"?: string; "aria-keyshortcuts"?: string; "aria-placeholder"?: string;
+  "aria-valuetext"?: string; "aria-live"?: "off" | "polite" | "assertive"; "aria-relevant"?: string; "aria-orientation"?: "horizontal" | "vertical";
+  "aria-sort"?: "ascending" | "descending" | "other" | "none";
+  "aria-checked"?: AriaFlag | "mixed"; "aria-pressed"?: AriaFlag | "mixed"; "aria-current"?: AriaFlag | "page" | "step" | "location" | "date" | "time";
+  "aria-invalid"?: AriaFlag | "grammar" | "spelling"; "aria-haspopup"?: AriaFlag | "menu" | "listbox" | "tree" | "grid" | "dialog";
+  "aria-selected"?: AriaFlag; "aria-expanded"?: AriaFlag; "aria-busy"?: AriaFlag; "aria-required"?: AriaFlag; "aria-readonly"?: AriaFlag;
+  "aria-disabled"?: AriaFlag; "aria-hidden"?: AriaFlag; "aria-modal"?: AriaFlag; "aria-multiselectable"?: AriaFlag; "aria-multiline"?: AriaFlag; "aria-atomic"?: AriaFlag;
+  "aria-level"?: AriaNumber; "aria-posinset"?: AriaNumber; "aria-setsize"?: AriaNumber; "aria-rowindex"?: AriaNumber; "aria-colindex"?: AriaNumber;
+  "aria-rowcount"?: AriaNumber; "aria-colcount"?: AriaNumber; "aria-rowspan"?: AriaNumber; "aria-colspan"?: AriaNumber;
+  "aria-valuenow"?: AriaNumber; "aria-valuemin"?: AriaNumber; "aria-valuemax"?: AriaNumber;
+  "aria-labelledby"?: string; "aria-describedby"?: string; "aria-controls"?: string; "aria-owns"?: string; "aria-flowto"?: string; "aria-details"?: string;
+  "aria-errormessage"?: string; "aria-activedescendant"?: string;
+}
+export interface BaseProps extends AriaAttributes {
   id?: string;
   key?: string | number;
   /** Receives a handle to the native node once it is mounted (focus, measure, scrollIntoView…), and null once it is removed. */
@@ -206,6 +223,29 @@ export interface BaseProps {
    * (Tab skips them), and are hidden from screen readers, search and copy. They look the same.
    */
   inert?: boolean;
+  /**
+   * WAI-ARIA role (HTML `role`): what assistive technology reads it as — a landmark, a dialog, a
+   * live region, a widget drawn by hand. A built-in control (a button, an input) keeps its own.
+   */
+  role?: AriaRole;
+  /**
+   * WAI-ARIA states, relations and live region (HTML `aria-*`), read by assistive technology only.
+   * Relations name node ids. `nodes` are the accessible parts of a custom-drawn node (a canvas, a
+   * surface): their actions reach `onAccessibleAction`.
+   */
+  aria?: Aria;
+  /** Assistive technology asked an action of one of `aria.nodes` (a screen reader's click, a slider step). */
+  onAccessibleAction?: (event: AccessibleActionEvent) => void;
+}
+/** `aria`: a node's WAI-ARIA states, relations, live region and virtual accessible nodes. */
+export type Aria = Omit<NativeAria, "role">;
+/** An action assistive technology asked of a virtual accessible node (`aria.nodes`). */
+export interface AccessibleActionEvent {
+  /** The virtual node's `id`. */
+  node: string;
+  action: AccessibleAction;
+  /** `setValue`: the value asked for. */
+  value?: number | string;
 }
 /**
  * Keyboard focus came into or left a container's subtree (DOM `focusin`/`focusout` that
@@ -585,6 +625,8 @@ export interface IntrinsicListProps extends IntrinsicFlowProps { start?: number 
 /** `disabled` disables every control in it but those in its first `<legend>` (HTML). */
 export interface IntrinsicFieldsetProps extends IntrinsicFlowProps, ContainerInteractivityProps {}
 export interface IntrinsicDetailsProps extends IntrinsicFlowProps { open?: boolean; onToggle?: (open: boolean) => void }
+/** Shown only while `open`, as in HTML. */
+export interface IntrinsicDialogProps extends DivProps { open?: boolean }
 export interface IntrinsicCellProps extends IntrinsicFlowProps { colSpan?: number; rowSpan?: number }
 export interface IntrinsicCanvasProps extends IntrinsicBlockProps {
   /** CSS pixels; HTML's default canvas is 300×150. */
@@ -601,6 +643,9 @@ export namespace JSX {
   export interface IntrinsicAttributes { key?: string | number }
   export interface IntrinsicElements {
     div: DivProps;
+    /** Sectioning and landmark elements: a `div` with HTML's implicit ARIA role. */
+    nav: DivProps; main: DivProps; header: DivProps; footer: DivProps; aside: DivProps; search: DivProps; article: DivProps;
+    section: DivProps; dialog: IntrinsicDialogProps; figure: DivProps; figcaption: DivProps; address: DivProps; math: DivProps;
     form: IntrinsicFormProps;
     pre: TextElementProps;
     blockquote: IntrinsicFlowProps;

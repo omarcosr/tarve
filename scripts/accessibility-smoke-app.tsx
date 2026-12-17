@@ -13,7 +13,7 @@ import {
   TextArea,
   View,
   Window,
-  render,
+  createApp,
 } from "../packages/core/src/index";
 
 let email = "initial@example.com";
@@ -25,6 +25,9 @@ let navigationValue = "overview";
 let gridSelection: Array<string | number> = ["alpha"];
 let dialogOpen = false;
 let dialogValue = "dialog value";
+let barPresses = 0;
+let heldBarFocused = false;
+let menuOpen = false;
 
 const gridRows = [
   { id: "alpha", name: "Alpha row" },
@@ -52,6 +55,27 @@ function App() {
         <Button id="a11y-open-dialog" onClick={() => { dialogOpen = true; }}>
           Open accessibility dialog
         </Button>
+
+        <View id="a11y-landmark" role="navigation" aria-label="Smoke landmarks" style={{ direction: "row", gap: 12, align: "center" }}>
+          <Button id="a11y-announce" aria-posinset="1" aria-setsize="3" onClick={() => app.announce("Smoke announcement")}>Announce</Button>
+          <Button id="a11y-announce-twice" onClick={() => { app.announce("Alpha"); setTimeout(() => app.announce("Beta")); }}>Announce twice</Button>
+          <Button id="a11y-more" aria-expanded={menuOpen} aria-controls="a11y-menu" onClick={() => { menuOpen = !menuOpen; }}>Smoke more</Button>
+          {menuOpen && <View id="a11y-menu" role="menu" aria-label="Smoke menu"><Text>Smoke item</Text></View>}
+          <canvas id="a11y-chart" width={120} height={40} role="figure" aria-label="Smoke chart"
+            aria={{ nodes: [
+              { id: "bar", role: "button", label: "Smoke bar", x: 0, y: 0, width: 40, height: 40, actions: ["click"] },
+              { id: "held", role: "button", label: heldBarFocused ? "Smoke held bar focused" : "Smoke held bar", disabled: true,
+                x: 50, y: 0, width: 40, height: 40, actions: ["focus", "click"] },
+            ] }}
+            onAccessibleAction={(event) => {
+              if (event.node === "bar" && event.action === "click") barPresses++;
+              if (event.node === "held" && event.action === "focus") heldBarFocused = true;
+            }}
+            onDraw={(context) => { context.fillStyle = "#4a7"; context.fillRect(0, 0, 40, 40); }} />
+          <View id="a11y-status" role="status" aria-label={`Bar status ${barPresses}`}>
+            <Text>{barPresses ? `Bar activated ${barPresses}` : "Bar idle"}</Text>
+          </View>
+        </View>
 
         <NavigationMenu
           id="a11y-navigation"
@@ -90,6 +114,12 @@ function App() {
         <Scroll id="a11y-scroll" style={{ width: "100%", height: 110 }}>
           <Column gap={8} style={{ width: "100%" }}>
             <Text>Scrollable accessibility region</Text>
+            <View style={{ direction: "row", gap: 12, align: "center" }}>
+              <Button id="a11y-held" aria-disabled>Held action</Button>
+              <View id="a11y-tab" role="tab" aria-label="Smoke tab" aria-posinset="2" aria-setsize="5">
+                <Button id="a11y-tab-close">Close tab</Button>
+              </View>
+            </View>
             <View style={{ height: 260 }} />
             <Button id="a11y-scroll-target">Bring me into view</Button>
           </Column>
@@ -115,4 +145,5 @@ function App() {
   );
 }
 
-await render(App);
+const app = createApp(App);
+await app.closed;

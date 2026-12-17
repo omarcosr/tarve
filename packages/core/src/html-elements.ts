@@ -2,6 +2,7 @@ import type { BindableChild, Child, VNode } from "./jsx-runtime";
 import { INLINE_TAG_NAMES } from "./inline-text";
 import { isSignal } from "./signal";
 import { labelOr } from "./reconciler/bindings";
+import { accessibleProps } from "./reconciler/aria";
 import { jsx } from "./jsx-runtime";
 import { Button } from "./components/button";
 import { Text } from "./components/text";
@@ -103,7 +104,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       if (!form?.values.has(name ?? "")) record(checked);
       const change = (next: boolean) => { state.set(id, next); record(next); props.onCheckedChange?.(next); props.onChange?.(String(next)); };
       labelable(id, id, () => { if (!props.disabled) change(!checked); });
-      return Checkbox({ id, style, label: props.label ?? props.ariaLabel ?? "", checked, disabled: props.disabled, onCheckedChange: change });
+      return Checkbox({ ...accessibleProps(props), id, style, label: props.label ?? props.ariaLabel ?? "", checked, disabled: props.disabled, onCheckedChange: change });
     }
     case "radio": {
       const group = `radio:${name ?? id}`;
@@ -116,7 +117,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       const radio = `${id}/radio`;
       labelable(id, radio, () => { if (!props.disabled) choose(value); });
       return RadioGroup({ id, style, value: selected === value ? value : "", disabled: props.disabled,
-        options: [{ id: radio, value, label: props.label ?? props.ariaLabel ?? "" }], onValueChange: choose });
+        options: [{ ...accessibleProps(props), id: radio, value, label: props.label ?? props.ariaLabel ?? "" }], onValueChange: choose });
     }
     case "range": {
       // As a browser sanitizes them: a missing or non-numeric bound takes its default, a max below
@@ -133,7 +134,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       // `writing-mode: vertical-*` stands a range up (min at the bottom, as Chrome draws it).
       const vertical = /^vertical|^sideways/.test(String((style as Record<string, unknown>).writingMode ?? "")) || props.orient === "vertical";
       labelable(id, id, "focus");
-      return Slider({ id, style: rangeStyle(style), orientation: vertical ? "vertical" : "horizontal", value, min, max: max > min ? max : min + step, step, label: props.label ?? props.ariaLabel, disabled: props.disabled,
+      return Slider({ ...accessibleProps(props), id, style: rangeStyle(style), orientation: vertical ? "vertical" : "horizontal", value, min, max: max > min ? max : min + step, step, label: props.label ?? props.ariaLabel, disabled: props.disabled,
         onValueChange: next => { state.set(id, next); record(String(next)); props.onChange?.(String(next)); } });
     }
     case "date": {
@@ -142,7 +143,8 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       const open = (state.get(`${id}:open`) as boolean | undefined) ?? false;
       const month = (state.get(`${id}:month`) as string | undefined) ?? (value ?? new Date().toISOString()).slice(0, 7);
       labelable(id, `${id}-trigger`, "focus");
-      return DatePicker({ id, style, value, open, month, min: props.min, max: props.max, disabled: props.disabled, placeholder: props.placeholder ?? "yyyy-mm-dd",
+      // Its ARIA names the group a browser's date field is, the picker holding its button.
+      return DatePicker({ ...accessibleProps(props), id, style, value, open, month, min: props.min, max: props.max, disabled: props.disabled, placeholder: props.placeholder ?? "yyyy-mm-dd",
         onOpenChange: next => { state.set(`${id}:open`, next); },
         onMonthChange: next => { state.set(`${id}:month`, next); },
         onValueChange: next => { state.set(id, next); record(next); props.onChange?.(next); } });
@@ -164,7 +166,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       labelable(id, `${id}-swatch`, () => { if (!props.disabled) toggle(); });
       return Column({ id, gap: 6, style, children: [
         Row({ gap: 8, align: "center", children: [
-          Pressable({ id: `${id}-swatch`, disabled: props.disabled, control: { role: "button", label: props.label ?? props.ariaLabel ?? "Choose colour", expanded: open } as never,
+          Pressable({ ...accessibleProps(props), id: `${id}-swatch`, disabled: props.disabled, control: { role: "button", label: props.label ?? props.ariaLabel ?? "Choose colour", expanded: open } as never,
             onClick: toggle,
             style: { width: 44, height: 24, radius: 4, borderWidth: 1, borderColor: theme.colors.border, background: value } }),
           Input({ id: `${id}-hex`, value, disabled: props.disabled, onChange: pick, style: { width: 100, fontFamily: "monospace" } }),
@@ -214,7 +216,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       // Its label opens the file dialog, as a click on its button does.
       labelable(id, `${id}-choose`, () => { if (!props.disabled) choose(); });
       return Row({ id, gap: 8, align: "center", style, children: [
-        Button({ id: `${id}-choose`, variant: "outline", size: "sm", disabled: props.disabled, children: props.multiple ? "Choose files…" : "Choose file…",
+        Button({ ...accessibleProps(props), id: `${id}-choose`, variant: "outline", size: "sm", disabled: props.disabled, children: props.multiple ? "Choose files…" : "Choose file…",
           onClick: choose }),
         Text({ id: `${id}-name`, color: theme.colors.mutedForeground, children: label }),
       ] });
@@ -281,7 +283,7 @@ export function labelText(children: BindableChild): BindableChild {
 function block(props: Record<string, any>, extra: Record<string, unknown>, children: Child, uaMargin?: { block: number; inline?: number }): VNode {
   return View({ ...(props.id ? { id: props.id } : {}), ...(uaMargin ? { uaMargin } : {}),
     ...(props.onFocusEnter ? { onFocusEnter: props.onFocusEnter } : {}), ...(props.onFocusLeave ? { onFocusLeave: props.onFocusLeave } : {}),
-    style: { ...extra, ...canonicalizeIntrinsicStyle(props.style) }, children } as never);
+    ...accessibleProps(props), style: { ...extra, ...canonicalizeIntrinsicStyle(props.style) }, children } as never);
 }
 
 /**
@@ -308,7 +310,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       const min = Number(props.min ?? 0);
       const max = Number(props.max ?? 1);
       const value = Math.min(max, Math.max(min, Number(props.value ?? 0)));
-      return Progress({ ...(props.id ? { id: props.id } : {}), value: value - min, max: max - min, label: props.ariaLabel ?? props.title ?? "Meter",
+      return Progress({ ...(props.id ? { id: props.id } : {}), ...accessibleProps(props), value: value - min, max: max - min, label: props.ariaLabel ?? props.title ?? "Meter",
         // Chrome's meter: a green bar in a light grey, rounded track.
         style: { width: 80, height: 16, radius: 3, background: "#e6e6e6", foreground: "#107c10", ...canonicalizeIntrinsicStyle(props.style) } } as never);
     }
@@ -321,7 +323,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       const legendProps = legend?.props as Record<string, any> | undefined;
       return block(props, { direction: "column", gap: 4, position: "relative", padding: { top: legend ? 10 : 6, right: 12, bottom: 10, left: 12 },
         margin: { left: 2, right: 2, top: legend ? 9 : 0 }, borderWidth: 1, borderColor: "#b4b4b4" }, [
-        legend ? View({ ...(legendProps!.id ? { id: legendProps!.id } : {}), ...inertOf(legendProps), style: { position: "absolute", top: -10, [start]: 8, padding: { left: 2, right: 2 }, background: theme.colors.background,
+        legend ? View({ ...(legendProps!.id ? { id: legendProps!.id } : {}), ...inertOf(legendProps), ...accessibleProps(legendProps!), style: { position: "absolute", top: -10, [start]: 8, padding: { left: 2, right: 2 }, background: theme.colors.background,
           ...canonicalizeIntrinsicStyle(legendProps!.style) }, children: Text({ children: legendProps!.children }) } as never) : null,
         // A disabled fieldset disables what it holds but its first legend (HTML).
         jsx(View, { control: { role: "group", label: textOf(legend) }, disabled: props.disabled === true || undefined,
@@ -329,7 +331,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       ]);
     }
     case "legend":
-      return Text({ ...(props.id ? { id: props.id } : {}), style: canonicalizeIntrinsicStyle(props.style), children });
+      return Text({ ...(props.id ? { id: props.id } : {}), ...accessibleProps(props), style: canonicalizeIntrinsicStyle(props.style), children });
     case "ul":
     case "ol": {
       const items = childList(children);
@@ -340,7 +342,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
         const itemProps = item.props as Record<string, any>;
         return Row({ key: itemProps.id ?? index, ...inertOf(itemProps), align: "start", style: { width: "100%" }, children: [
           View({ style: { position: "absolute", [start]: -40, width: 34, align: "end" }, children: Text({ children: marker }) }),
-          View({ ...(itemProps.id ? { id: itemProps.id } : {}), style: { flex: 1, direction: "column", ...canonicalizeIntrinsicStyle(itemProps.style) }, children: flow(itemProps.children) }),
+          View({ ...(itemProps.id ? { id: itemProps.id } : {}), ...accessibleProps(itemProps), style: { flex: 1, direction: "column", ...canonicalizeIntrinsicStyle(itemProps.style) }, children: flow(itemProps.children) }),
         ] } as never);
       }), { block: 1 });
     }
@@ -361,7 +363,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       const rest = items.filter(child => child !== summary);
       const toggle = () => { const next = !open; state.set(id, next); props.onToggle?.(next); };
       return block({ ...props, id }, { direction: "column" }, [
-        Pressable({ id: `${id}-summary`, ...inertOf(summary?.props as Record<string, any> | undefined),
+        Pressable({ id: `${id}-summary`, ...inertOf(summary?.props as Record<string, any> | undefined), ...accessibleProps(summary?.props ?? {}),
           control: { role: "button", label: textOf(summary, "Details"), expanded: open } as never, onClick: toggle,
           style: { direction: "row", gap: 6, align: "center", radius: 0 }, children: [
             Icon({ name: open ? "chevron-down" : rtl ? "chevron-left" : "chevron-right", size: 12 } as never),
@@ -371,7 +373,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       ]);
     }
     case "summary":
-      return Text({ children });
+      return Text({ ...(props.id ? { id: props.id } : {}), ...accessibleProps(props), children });
     case "table":
       return expandTable(props);
     case "thead": case "tbody": case "tfoot": case "tr": case "th": case "td": case "caption":
@@ -459,11 +461,11 @@ function expandTable(props: Record<string, any>): VNode {
       && typeof (cellProps.children as VNode).type !== "string"
       ? cellProps.children
       : Text({ ...(header ? { weight: 700 } : {}), style: { textAlign: header ? "center" : "start" }, children: cellProps.children });
-    return View({ key: `${r}:${c}`, ...(cellProps.id ? { id: cellProps.id } : {}), ...inertOf(cellProps, row.inert),
+    return View({ key: `${r}:${c}`, ...(cellProps.id ? { id: cellProps.id } : {}), ...inertOf(cellProps, row.inert), ...accessibleProps(cellProps),
       style: { padding: 1, justify: "center", ...(colSpan > 1 ? { gridColumn: `span ${colSpan}` } : {}), ...(rowSpan > 1 ? { gridRow: `span ${rowSpan}` } : {}), ...(background ? { background } : {}), ...canonicalizeIntrinsicStyle(cellProps.style) },
       children: content } as never);
   }));
-  const grid = View({ ...(props.id ? { id: props.id } : {}), control: { role: "grid", label: textOf(caption, "Table") } as never,
+  const grid = View({ ...(props.id ? { id: props.id } : {}), ...accessibleProps(props), control: { role: "grid", label: textOf(caption, "Table") } as never,
     style: { display: "grid", columns: `repeat(${columns}, auto)`, gap: 2, padding: 2, justify: "start", ...canonicalizeIntrinsicStyle(props.style) }, children: cells } as never);
   // The caption is centred over the table's own width, as in CSS.
   // A table is as wide as its content (CSS display: table), not its container's

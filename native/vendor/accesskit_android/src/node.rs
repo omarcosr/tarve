@@ -70,7 +70,7 @@ impl NodeWrapper<'_> {
         self.0.is_selected().unwrap_or(false)
     }
 
-    fn content_description(&self) -> Option<String> {
+    pub(crate) fn content_description(&self) -> Option<String> {
         self.0.label()
     }
 

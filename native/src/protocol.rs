@@ -78,6 +78,86 @@ pub struct Control {
     pub multiselectable: bool,
 }
 
+/// An ARIA state that is a flag or one of a few names (`aria-checked="mixed"`,
+/// `aria-current="page"`, `aria-invalid="spelling"`, `aria-haspopup="menu"`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum AriaToken {
+    Flag(bool),
+    Name(String),
+}
+
+/// A node's WAI-ARIA role, states, relations and live region (`aria`), and the virtual accessible
+/// nodes of a custom-drawn one: what assistive technology reads, nothing it does.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Aria {
+    pub role: Option<String>,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub role_description: Option<String>,
+    pub key_shortcuts: Option<String>,
+    pub placeholder: Option<String>,
+    pub checked: Option<AriaToken>,
+    pub pressed: Option<AriaToken>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub current: Option<AriaToken>,
+    pub busy: bool,
+    pub invalid: Option<AriaToken>,
+    pub required: bool,
+    pub read_only: bool,
+    pub disabled: bool,
+    pub hidden: bool,
+    pub modal: bool,
+    pub multiselectable: bool,
+    pub multiline: bool,
+    pub orientation: Option<String>,
+    pub has_popup: Option<AriaToken>,
+    pub sort: Option<String>,
+    pub level: Option<f64>,
+    pub pos_in_set: Option<f64>,
+    pub set_size: Option<f64>,
+    pub row_index: Option<f64>,
+    pub col_index: Option<f64>,
+    pub row_count: Option<f64>,
+    pub col_count: Option<f64>,
+    pub row_span: Option<f64>,
+    pub col_span: Option<f64>,
+    pub value_now: Option<f64>,
+    pub value_min: Option<f64>,
+    pub value_max: Option<f64>,
+    pub value_text: Option<String>,
+    pub labelled_by: Vec<String>,
+    pub described_by: Vec<String>,
+    pub controls: Vec<String>,
+    pub owns: Vec<String>,
+    pub flow_to: Vec<String>,
+    pub details: Vec<String>,
+    pub error_message: Option<String>,
+    pub active_descendant: Option<String>,
+    pub live: Option<String>,
+    pub atomic: Option<bool>,
+    pub relevant: Option<String>,
+    pub nodes: Vec<AccessibleNode>,
+}
+
+/// A virtual accessible node of a custom-drawn node: one part of what it draws, in its border box.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccessibleNode {
+    pub id: String,
+    pub value: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub actions: Vec<String>,
+    pub children: Vec<AccessibleNode>,
+    #[serde(flatten)]
+    pub aria: Aria,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VirtualListLayout {
@@ -564,6 +644,7 @@ pub struct NodeExtra {
     /// Emit `typeAhead` with the text typed while a control in its subtree (or itself) has
     /// focus: the collection holding the control finds the item it names.
     pub report_type_ahead: bool,
+    pub aria: Option<Box<Aria>>,
     /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
     pub unknown: [Option<Box<str>>; 3],
 }
@@ -603,6 +684,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     layout: false,
     scene3d: Value::Null,
     report_type_ahead: false,
+    aria: None,
     unknown: [None, None, None],
 };
 
@@ -1100,6 +1182,8 @@ struct NodeJson {
     pub report_focus_within: bool,
     #[serde(default)]
     pub report_type_ahead: bool,
+    #[serde(default)]
+    pub aria: Option<Box<Aria>>,
 }
 
 fn default_true() -> bool {
@@ -1163,6 +1247,7 @@ impl From<NodeJson> for Node {
             layout: json.layout,
             scene3d: json.scene3d,
             report_type_ahead: json.report_type_ahead,
+            aria: json.aria,
             unknown: [
                 unknown(kind != NodeKind::Unknown, json.kind),
                 unknown(input_type != InputType::Unknown, json.input_type),
@@ -1298,6 +1383,8 @@ struct NodeJsonRef<'a> {
     disable_auto_dimming: bool,
     report_focus_within: bool,
     report_type_ahead: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aria: &'a Option<Box<Aria>>,
 }
 
 impl<'a> From<&'a Node> for NodeJsonRef<'a> {
@@ -1375,6 +1462,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             disable_auto_dimming: node.disable_auto_dimming,
             report_focus_within: node.report_focus_within,
             report_type_ahead: extra.report_type_ahead,
+            aria: &extra.aria,
         }
     }
 }
@@ -2175,6 +2263,12 @@ pub enum Command {
     /// Clears keyboard focus (DOM `blur()`): only from `id` when one is given.
     Blur {
         id: Option<String>,
+    },
+    /// Screen readers speak `text`: the window's live region (`assertive` interrupts).
+    Announce {
+        text: String,
+        #[serde(default)]
+        politeness: Option<String>,
     },
     /// DOM `setPointerCapture` (an id) and `releasePointerCapture` (`null`).
     CapturePointer {

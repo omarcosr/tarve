@@ -69,12 +69,46 @@ namespace TarveAccessibilitySmoke {
     [PreserveSig] int CreateAndCondition(IUIAutomationCondition condition1, IUIAutomationCondition condition2, out IUIAutomationCondition condition);
   }
 
+  [ComImport]
+  [Guid("14314595-b4bc-4055-95f2-58f2e42c9855")]
+  [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IUIAutomationElementArray {
+    [PreserveSig] int get_Length(out int length);
+    [PreserveSig] int GetElement(int index, out IUIAutomationElement element);
+  }
+
   public static class NativeUia {
     const int UIA_NamePropertyId = 30005;
     const int UIA_ControlTypePropertyId = 30003;
+    const int UIA_ControllerForPropertyId = 30104;
 
     static void Check(int hr) {
       if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+    }
+
+    static string NameOf(object element) {
+      object name;
+      Check(((IUIAutomationElement)element).GetCurrentPropertyValue(UIA_NamePropertyId, out name));
+      return name as string;
+    }
+
+    // The managed UIA client has no ControllerFor; the native one hands it over as an element array.
+    public static string[] ControllerForNames(IntPtr hwnd, string name, int controlTypeId) {
+      var value = GetCurrentPropertyValue(hwnd, name, controlTypeId, UIA_ControllerForPropertyId);
+      var names = new System.Collections.Generic.List<string>();
+      var array = value as IUIAutomationElementArray;
+      if (array != null) {
+        int length;
+        Check(array.get_Length(out length));
+        for (int i = 0; i < length; i++) {
+          IUIAutomationElement element;
+          Check(array.GetElement(i, out element));
+          names.Add(NameOf(element));
+        }
+      } else if (value is object[]) {
+        foreach (var element in (object[])value) names.Add(NameOf(element));
+      }
+      return names.ToArray();
     }
 
     public static object GetCurrentPropertyValue(IntPtr hwnd, string name, int controlTypeId, int propertyId) {
@@ -103,6 +137,34 @@ namespace TarveAccessibilitySmoke {
         if (root != null) Marshal.ReleaseComObject(root);
         if (automation != null) Marshal.ReleaseComObject(automation);
       }
+    }
+  }
+}
+'@
+
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase -TypeDefinition @'
+using System.Collections.Concurrent;
+using System.Windows.Automation;
+
+namespace TarveAccessibilitySmoke {
+  // UIA raises events on its own threads, where a PowerShell script block cannot run.
+  public sealed class LiveRegionRecorder {
+    public readonly ConcurrentQueue<string> Names = new ConcurrentQueue<string>();
+    readonly AutomationElement root;
+    readonly AutomationEventHandler handler;
+
+    public LiveRegionRecorder(AutomationElement root) {
+      this.root = root;
+      handler = (sender, args) => {
+        var element = sender as AutomationElement;
+        if (element == null) return;
+        try { Names.Enqueue(element.Current.Name); } catch (ElementNotAvailableException) {}
+      };
+      Automation.AddAutomationEventHandler(AutomationElementIdentifiers.LiveRegionChangedEvent, root, TreeScope.Subtree, handler);
+    }
+
+    public void Stop() {
+      Automation.RemoveAutomationEventHandler(AutomationElementIdentifiers.LiveRegionChangedEvent, root, handler);
     }
   }
 }
@@ -344,6 +406,25 @@ try {
   Assert-True ($null -ne $gridSelectionItem.Current.SelectionContainer) "DataGrid row must publish a SelectionContainer"
   Assert-True ($gridSelectionItem.Current.SelectionContainer.Current.ControlType -eq [System.Windows.Automation.ControlType]::DataGrid) "DataGrid row SelectionContainer must be the DataGrid"
 
+  # aria-disabled: assistive technology may focus it, a real node or a virtual one, not operate it.
+  $held = Wait-ByNameAndType -RootElement $window -Name "Held action" -ControlType ([System.Windows.Automation.ControlType]::Button)
+  Assert-True (-not $held.Current.IsEnabled) "aria-disabled must publish IsEnabled=false"
+  $held.SetFocus()
+  $null = Wait-Until -Message "UIA focus on the aria-disabled Held action" -Probe {
+    $current = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($current -and $current.Current.Name -eq "Held action") { $current } else { $null }
+  }
+  $heldBar = Wait-ByNameAndType -RootElement $window -Name "Smoke held bar" -ControlType ([System.Windows.Automation.ControlType]::Button)
+  Assert-True (-not $heldBar.Current.IsEnabled) "an aria-disabled virtual node must publish IsEnabled=false"
+  $heldBar.SetFocus()
+  $null = Wait-ByName -RootElement $window -Name "Smoke held bar focused"
+
+  # An item's aria-setsize is its own: not what it holds.
+  $tabSize = [TarveAccessibilitySmoke.NativeUia]::GetCurrentPropertyValue([IntPtr]$window.Current.NativeWindowHandle, "Smoke tab", [System.Windows.Automation.ControlType]::TabItem.Id, 30153)
+  $closeSize = [TarveAccessibilitySmoke.NativeUia]::GetCurrentPropertyValue([IntPtr]$window.Current.NativeWindowHandle, "Close tab", [System.Windows.Automation.ControlType]::Button.Id, 30153)
+  Assert-True ($tabSize -eq 5) "a tab's aria-setsize must reach its UIA SizeOfSet (got '$tabSize')"
+  Assert-True ($closeSize -eq 0) "an item's aria-setsize must not reach the UIA SizeOfSet of what it holds (got '$closeSize')"
+
   $scrollTarget = Wait-ByName -RootElement $window -Name "Bring me into view"
   $scrollItem = [System.Windows.Automation.ScrollItemPattern](Get-Pattern -Element $scrollTarget -Pattern ([System.Windows.Automation.ScrollItemPattern]::Pattern) -Label "Bring me into view")
   $scrollItem.ScrollIntoView()
@@ -351,6 +432,66 @@ try {
     $candidate = Find-ByName -RootElement $window -Name "Bring me into view"
     if ($candidate -and -not $candidate.Current.IsOffscreen) { $candidate } else { $null }
   }
+
+  $landmark = Wait-ByNameAndType -RootElement $window -Name "Smoke landmarks" -ControlType ([System.Windows.Automation.ControlType]::Group)
+  $landmarkRole = [TarveAccessibilitySmoke.NativeUia]::GetCurrentPropertyValue(
+    [IntPtr]$window.Current.NativeWindowHandle,
+    "Smoke landmarks",
+    $landmark.Current.ControlType.Id,
+    30101
+  )
+  Assert-True ($landmarkRole -eq "navigation") "role=navigation must reach UIA AriaRole (got '$landmarkRole')"
+
+  $buttonType = [System.Windows.Automation.ControlType]::Button.Id
+  $announceSize = [TarveAccessibilitySmoke.NativeUia]::GetCurrentPropertyValue([IntPtr]$window.Current.NativeWindowHandle, "Announce", $buttonType, 30153)
+  $siblingSize = [TarveAccessibilitySmoke.NativeUia]::GetCurrentPropertyValue([IntPtr]$window.Current.NativeWindowHandle, "Announce twice", $buttonType, 30153)
+  Assert-True ($announceSize -eq 3) "aria-setsize must reach the UIA SizeOfSet of its item (got '$announceSize')"
+  Assert-True ($siblingSize -eq 0) "one item's aria-setsize must not reach its siblings' UIA SizeOfSet (got '$siblingSize')"
+
+  $recorder = New-Object TarveAccessibilitySmoke.LiveRegionRecorder($window)
+  try {
+    $bar = Wait-ByNameAndType -RootElement $window -Name "Smoke bar" -ControlType ([System.Windows.Automation.ControlType]::Button)
+    $barInvoke = [System.Windows.Automation.InvokePattern](Get-Pattern -Element $bar -Pattern ([System.Windows.Automation.InvokePattern]::Pattern) -Label "Smoke bar")
+    $barInvoke.Invoke()
+    $null = Wait-ByName -RootElement $window -Name "Bar activated 1"
+
+    $announce = Wait-ByNameAndType -RootElement $window -Name "Announce" -ControlType ([System.Windows.Automation.ControlType]::Button)
+    $announceInvoke = [System.Windows.Automation.InvokePattern](Get-Pattern -Element $announce -Pattern ([System.Windows.Automation.InvokePattern]::Pattern) -Label "Announce")
+    $announceInvoke.Invoke()
+    $null = Wait-Until -Message "UIA LiveRegionChanged for the status change and app.announce" -Probe {
+      $names = @($recorder.Names.ToArray())
+      if (($names -contains "Bar activated 1") -and ($names -contains "Smoke announcement")) { ,$names } else { $null }
+    }
+
+    # Two announcements in updates of their own: the first stays readable when the second comes.
+    $twice = Wait-ByNameAndType -RootElement $window -Name "Announce twice" -ControlType ([System.Windows.Automation.ControlType]::Button)
+    ([System.Windows.Automation.InvokePattern](Get-Pattern -Element $twice -Pattern ([System.Windows.Automation.InvokePattern]::Pattern) -Label "Announce twice")).Invoke()
+    $heard = Wait-Until -Message "UIA LiveRegionChanged naming both quick announcements" -Probe {
+      $names = @($recorder.Names.ToArray())
+      if ((($names -contains "Alpha") -and ($names -contains "Beta")) -or ($names -contains "Alpha Beta")) { ,$names } else { $null }
+    }
+  } finally {
+    $recorder.Stop()
+  }
+  $statusEvents = @($heard | Where-Object { $_ -eq "Bar activated 1" }).Count
+  Assert-True ($statusEvents -eq 1) "the status change must raise one LiveRegionChanged (got $statusEvents)"
+  Assert-True (-not ($heard -contains "Bar status 1")) "a live region's new aria-label must not be read beside what changed in it (heard '$($heard -join "', '")')"
+
+  # aria-controls names the menu while it is there; collapsed, the relation goes with it and a
+  # client reading it gets nothing (it used to name the removed node and abort the app).
+  $more = Wait-ByNameAndType -RootElement $window -Name "Smoke more" -ControlType ([System.Windows.Automation.ControlType]::Button)
+  $moreExpand = [System.Windows.Automation.ExpandCollapsePattern](Get-Pattern -Element $more -Pattern ([System.Windows.Automation.ExpandCollapsePattern]::Pattern) -Label "Smoke more")
+  $moreExpand.Expand()
+  $null = Wait-ByName -RootElement $window -Name "Smoke menu"
+  $controlled = @([TarveAccessibilitySmoke.NativeUia]::ControllerForNames([IntPtr]$window.Current.NativeWindowHandle, "Smoke more", $buttonType))
+  Assert-True (($controlled.Count -eq 1) -and ($controlled[0] -eq "Smoke menu")) "aria-controls must reach UIA ControllerFor (got '$($controlled -join "', '")')"
+  $moreExpand.Collapse()
+  $null = Wait-Until -Message "the menu closes" -Probe {
+    if (Find-ByName -RootElement $window -Name "Smoke menu") { $null } else { $true }
+  }
+  $controlledAfter = @([TarveAccessibilitySmoke.NativeUia]::ControllerForNames([IntPtr]$window.Current.NativeWindowHandle, "Smoke more", $buttonType))
+  Assert-True ($controlledAfter.Count -eq 0) "a relation to a removed node must leave UIA ControllerFor (got '$($controlledAfter -join "', '")')"
+  Assert-True (-not $process.HasExited) "reading a relation to a removed node must not end the app"
 
   $openDialog = Wait-ByNameAndType -RootElement $window -Name "Open accessibility dialog" -ControlType ([System.Windows.Automation.ControlType]::Button)
   $invoke = [System.Windows.Automation.InvokePattern](Get-Pattern -Element $openDialog -Pattern ([System.Windows.Automation.InvokePattern]::Pattern) -Label "Open accessibility dialog")
@@ -404,6 +545,12 @@ try {
     modalIsolation = $true
     modalFocusRestore = $true
     scrollIntoView = "exercised"
+    ariaLandmark = $landmarkRole
+    setSizePerItem = "$announceSize, sibling $siblingSize, tab $tabSize, held by tab $closeSize"
+    ariaDisabledSetFocus = "real and virtual"
+    relationAfterRemoval = "dropped"
+    virtualNodeInvoke = "routed to onAccessibleAction"
+    liveRegionEvents = $heard
   } | ConvertTo-Json
 }
 finally {

@@ -31,6 +31,14 @@ impl App {
             events.extend(self.run_chosen_edit_action());
             return events;
         }
+        // A part of a custom-drawn node (`aria.nodes`): its app carries the action out.
+        if let Some(event) = self
+            .accessibility
+            .as_ref()
+            .and_then(|accessibility| accessibility.virtual_action(&request))
+        {
+            return vec![event];
+        }
         let text_run_start = self
             .accessibility
             .as_ref()

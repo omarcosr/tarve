@@ -1,4 +1,5 @@
-import { _nativeJsx, type VNode } from "./jsx-runtime";
+import { _nativeJsx, type AriaAttributes, type BaseProps, type VNode } from "./jsx-runtime";
+import { accessibleProps } from "./reconciler/aria";
 import { Button } from "./components/button";
 import { Text } from "./components/text";
 import { Row, View } from "./components/layout";
@@ -19,7 +20,7 @@ import type { Signal } from "./signal";
  * control bar; without, it renders nothing, as in a browser.
  */
 
-export interface MediaElementProps {
+export interface MediaElementProps extends AriaAttributes, Pick<BaseProps, "role" | "aria"> {
   id?: string;
   key?: string | number;
   src?: string;
@@ -246,7 +247,7 @@ function togglePlay(id: string, scope: object | undefined): void {
 }
 
 /** Play, time, seek bar and mute: the default controls of a browser's media element. */
-function controlBar(props: MediaElementProps, id: string, barId: string, label: string, style: Record<string, unknown>): VNode {
+function controlBar(props: MediaElementProps, id: string, barId: string, label: string, style: Record<string, unknown>, aria: Record<string, unknown> = {}): VNode {
   const scope = currentRenderScope();
   const state = shownState(props, id, scope);
   const muted = isMuted(props, state);
@@ -255,7 +256,7 @@ function controlBar(props: MediaElementProps, id: string, barId: string, label: 
   const overVideo = typeof style.foreground === "string";
   const round = { width: 36, height: 36, padding: { left: 0, right: 0 }, radius: 18, foreground,
     ...(overVideo ? { hover: { background: "rgba(255, 255, 255, 0.16)" }, active: { background: "rgba(255, 255, 255, 0.26)" } } : {}) };
-  return Row({ id: barId, gap: 8, align: "center", control: { role: "group", label } as never,
+  return Row({ id: barId, gap: 8, align: "center", control: { role: "group", label } as never, ...aria,
     style: { height: 54, padding: { left: 10, right: 10 }, radius: 27, background: theme.colors.muted, ...style },
     children: [
       Button({ id: `${id}-play`, size: "sm", variant: "ghost", control: { role: "button", label: state.paused ? "Play" : "Pause" } as never, style: round,
@@ -278,7 +279,7 @@ function controlBar(props: MediaElementProps, id: string, barId: string, label: 
 export function expandAudio(props: MediaElementProps, id: string): VNode {
   const style = canonicalizeIntrinsicStyle(props.style as never);
   if (!props.controls) return View({ id, style: { display: "none" } } as never);
-  return controlBar(props, id, id, props.ariaLabel ?? "Audio", { width: 300, ...style });
+  return controlBar(props, id, id, props.ariaLabel ?? "Audio", { width: 300, ...style }, accessibleProps(props));
 }
 
 /**
@@ -292,15 +293,16 @@ export function expandVideo(props: VideoElementProps, id: string): VNode {
   const objectFit = (props.style as { objectFit?: string } | undefined)?.objectFit;
   const fit = props.fit ?? (objectFit === "scale-down" ? "contain" : objectFit as VideoElementProps["fit"]) ?? "contain";
   const label = props.ariaLabel ?? "Video";
+  const aria = accessibleProps(props);
   // Subtitles need the player box: an external file chosen, or embedded cues ever shown.
   const cue = (props.subtitles && props.subtitle != null) || mediaState(id).cueText !== undefined;
-  if (!props.controls && !cue) return _nativeJsx("video", { id, fit, control: { role: "group", label }, style });
+  if (!props.controls && !cue) return _nativeJsx("video", { id, fit, control: { role: "group", label }, ...aria, style });
   // The player box takes the element's placement and size; the picture fills it.
   const { position, top, right, bottom, left, margin, flex, grow, shrink, alignSelf, width, height, ...picture } = style;
   const placement: Record<string, unknown> = { position: position ?? "relative", top, right, bottom, left, margin, flex, grow, shrink, alignSelf, width, height };
   for (const key of Object.keys(placement)) if (placement[key] === undefined) delete placement[key];
   return View({ id: `${id}-player`, style: placement, children: [
-    _nativeJsx("video", { id, fit, control: { role: "group", label }, style: { ...picture, ...(width !== undefined ? { width: "100%" } : {}), ...(height !== undefined ? { height: "100%" } : {}) } }),
+    _nativeJsx("video", { id, fit, control: { role: "group", label }, ...aria, style: { ...picture, ...(width !== undefined ? { width: "100%" } : {}), ...(height !== undefined ? { height: "100%" } : {}) } }),
     props.controls ? centerOverlay(props, id) : null,
     subtitleOverlay(props, id, props.controls ? 56 : 16),
     props.controls ? controlBar(props, id, `${id}-controls`, label, { position: "absolute", left: 8, right: 8, bottom: 8, background: "rgba(24, 24, 27, 0.72)", foreground: "#fafafa" }) : null,

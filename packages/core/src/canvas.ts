@@ -2,6 +2,7 @@ import type { VNode } from "./jsx-runtime";
 import { _nativeJsx } from "./jsx-runtime";
 import { heldImageSource, loadImageSource, serializeImageSource, type ImageBytesSource, type ImageProps } from "./components/image";
 import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
+import { accessibleProps } from "./reconciler/aria";
 import { cssColor } from "./css-shadow";
 import { NativeBytes, base64 } from "./bridge/bytes";
 import { canvasMeasureSymbol } from "./bridge/binding";
@@ -1937,5 +1938,6 @@ export function expandCanvas(props: Record<string, any>, key: string): VNode {
   props.onDraw?.(context);
   const id = String(props.id ?? key);
   return _nativeJsx("canvas", { id, canvas: context.payload(), ...(props.ariaLabel ? { control: { role: "group", label: props.ariaLabel } } : {}),
+    ...accessibleProps(props),
     style: { width, height, shrink: 0, position: "relative", overflow: "hidden", ...canonicalizeIntrinsicStyle(props.style) } });
 }

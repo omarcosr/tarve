@@ -466,6 +466,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		hasDataDropTarget                           bool
 		pointerHandlers                             int
 		uaMargin                                    float64
+		aria, ariaProps                             S
 	)
 	setField := func(k string, v any) {
 		if fields == nil {
@@ -525,8 +526,20 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 				handlers["refOwner"] = &c.owners.current.owner
 			}
 			c.anyRefs = true
+		case "aria":
+			aria, _ = asMap(v)
+		case "role":
+			if ariaProps == nil {
+				ariaProps = S{}
+			}
+			ariaProps["role"] = ariaText(v)
 		default:
-			if len(k) > 2 && k[0] == 'o' && k[1] == 'n' && handlerProps[k] {
+			if attribute, ok := ariaAttributes[k]; ok {
+				if ariaProps == nil {
+					ariaProps = S{}
+				}
+				ariaProps[attribute.key] = ariaValue(v, attribute.kind)
+			} else if len(k) > 2 && k[0] == 'o' && k[1] == 'n' && handlerProps[k] {
 				if handlers == nil {
 					handlers = make(Handlers, 2)
 				}
@@ -563,6 +576,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 				}
 			}
 		}
+	}
+	if aria != nil || ariaProps != nil {
+		setField("aria", merge(aria, ariaProps))
 	}
 	if id == "" {
 		id = path
