@@ -440,10 +440,16 @@ pub(crate) fn key_press(
     if let Some(name) = name {
         events.extend(tree.key(name));
     }
+    // Outside macOS, where Option types characters, and Android, whose Alt is also AltGr, Alt with
+    // a key is a shortcut (a menu's access key): what Windows still types for it goes into a text
+    // field alone, never to type-ahead.
+    let alt_shortcut =
+        modifiers.alt_key() && !cfg!(any(target_os = "macos", target_os = "android"));
     if !modifiers.control_key()
         && !modifiers.super_key()
         && !tree.ime_active()
         && matches!(name, None | Some("Space" | "ShiftSpace"))
+        && (!alt_shortcut || tree.text_field_focused())
         && let Some(text) = text
     {
         events.extend(tree.type_text(text));
@@ -571,7 +577,9 @@ pub(crate) fn tree_key_name(key: &Key, modifiers: ModifiersState) -> Option<&'st
             }
         }
         Key::Named(NamedKey::Space) => {
-            if shift {
+            if command {
+                "ModSpace"
+            } else if shift {
                 "ShiftSpace"
             } else {
                 "Space"
@@ -645,7 +653,11 @@ pub(crate) fn tree_key_name(key: &Key, modifiers: ModifiersState) -> Option<&'st
         }
         Key::Named(NamedKey::ContextMenu) => "ContextMenu",
         Key::Named(NamedKey::F10) if modifiers == ModifiersState::SHIFT => "ContextMenu",
-        Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("a") => {
+        Key::Character(value)
+            if (modifiers.control_key()
+                || (cfg!(target_os = "macos") && modifiers.super_key()))
+                && value.eq_ignore_ascii_case("a") =>
+        {
             "SelectAll"
         }
         Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("z") => {
@@ -5044,17 +5056,20 @@ impl ApplicationHandler<Command> for App {
                     let event = self.dom_pointer_event(phase, PointerExtra::Button(button));
                     self.events.push(event);
                 }
-                if action == "down" {
-                    // A script counts its presses on the clock it runs on: the test clock once
-                    // `motionAdvance` took over, else the wall clock.
+                if matches!(action.as_str(), "down" | "text" | "key") {
+                    // A script times its presses and typing (a double click, type-ahead) on
+                    // the clock it runs on: the test clock once `motionAdvance` took over,
+                    // else the wall clock.
                     if self.motion_test_clock {
                         self.tree.set_input_time(None);
                     } else {
                         self.sync_input_clock();
                     }
-                    if let Some(count) = click_count {
-                        self.tree.script_click_count(count);
-                    }
+                }
+                if action == "down"
+                    && let Some(count) = click_count
+                {
+                    self.tree.script_click_count(count);
                 }
                 #[cfg(target_os = "windows")]
                 self.edit_menu_input(true);

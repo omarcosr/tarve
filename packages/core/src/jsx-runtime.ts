@@ -209,6 +209,12 @@ export interface BaseProps {
  */
 export interface FocusWithinEvent { target: string; relatedTarget: string | null }
 /**
+ * Text typed while `target` (a control that is no text field) has focus: `query` is everything
+ * typed with no pause over 500 ms, a space inside it included. A collection moves focus or its
+ * value to the next item `query` names (`typeAheadMatch`).
+ */
+export interface TypeAheadEvent { query: string; target: string }
+/**
  * Interactivity of a container: `disabled` and focus coming into and leaving its subtree.
  */
 export interface ContainerInteractivityProps {
@@ -224,6 +230,11 @@ export interface ContainerInteractivityProps {
   onFocusEnter?: (event: FocusWithinEvent) => void;
   /** Keyboard focus left the subtree (to `relatedTarget`, or nowhere); moves inside it do not fire. */
   onFocusLeave?: (event: FocusWithinEvent) => void;
+  /**
+   * Text typed while it, or a control inside it that is no text field, has focus (the nearest
+   * node with the handler gets it): a list, tree, grid, menu or select's type-ahead.
+   */
+  onTypeAhead?: (event: TypeAheadEvent) => void;
 }
 /** Focus and key callbacks of a node that can hold keyboard focus. */
 export interface FocusProps {

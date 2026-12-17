@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { Text, Window } from "./components";
+import type { NativeBridge } from "./bridge";
+import { Pressable, Text, Window } from "./components";
 import { VirtualList } from "./virtual-list";
+import type { NativeCommand, NativeEvent, SceneDocument } from "./protocol";
 import { compileTree } from "./reconciler";
+import { createTestRenderer } from "./test-renderer";
 import { variableStore, type VariableListStore } from "./variable-list-state";
 
 describe("variable VirtualList keys", () => {
@@ -251,4 +254,123 @@ describe("variable VirtualList keys", () => {
       expect([1, 2, 3, "1", -0.5, 2 ** 31, "-0.5"].map(key => keys.layoutIndex(appended, keys.itemToken(key)))).toEqual([0, 1, 2, 3, 4, 5, undefined]);
     });
   }
+});
+
+describe("VirtualList type-ahead", () => {
+  test("an item the list has not mounted is sent before the focus typing gives it, in a fixed or variable list", async () => {
+    const items = Array.from({ length: 50 }, (_, index) => index === 40 ? "Zebra" : `item ${index}`);
+    for (const variable of [false, true]) {
+      let offset = 0;
+      let document!: SceneDocument;
+      let onEvent!: (event: NativeEvent) => void;
+      const sent: NativeCommand[] = [];
+      const bridge: NativeBridge = {
+        start(initial, listener) { document = initial; onEvent = listener; listener({ type: "ready" }); },
+        send(command) { sent.push(command); },
+        join() {},
+      };
+      const common = {
+        items, height: 80, overscan: 0, onScroll: (next: number) => { offset = next; },
+        typeAheadLabel: (item: string) => item, itemFocusId: (item: string) => `v-${item}`,
+        renderItem: (item: string) => <Pressable id={`v-${item}`}><Text>{item}</Text></Pressable>,
+      };
+      const renderer = await createTestRenderer(() => <Window>{variable
+        ? <VirtualList id="v" {...common} offset={offset} estimatedItemHeight={40} keyForItem={item => item} />
+        : <VirtualList id="v" {...common} offset={offset} itemHeight={40} />}</Window>, { bridge });
+      try {
+        const mounted = (command: unknown) => JSON.stringify(command).includes('"id":"v-Zebra"');
+        expect(mounted(document.root)).toBe(false);
+        onEvent({ type: "typeAhead", id: "v", query: "z", target: "v-item 0" });
+        renderer.app.flush();
+        const focusAt = sent.findIndex(command => command.type === "focus");
+        expect(sent[focusAt]).toMatchObject({ type: "focus", id: "v-Zebra" });
+        expect(sent.slice(0, focusAt).some(mounted)).toBe(true);
+      } finally {
+        renderer.close();
+      }
+    }
+  });
+
+  test("two lists over one items array each type ahead by their own label", async () => {
+    const items = [{ name: "alpha", code: "x1" }, { name: "bravo", code: "y2" }];
+    let onEvent!: (event: NativeEvent) => void;
+    const sent: NativeCommand[] = [];
+    const bridge: NativeBridge = {
+      start(_initial, listener) { onEvent = listener; listener({ type: "ready" }); },
+      send(command) { sent.push(command); },
+      join() {},
+    };
+    type Item = (typeof items)[number];
+    const list = (id: string, label: (item: Item) => string) => <VirtualList id={id} items={items} height={80} itemHeight={40}
+      offset={0} overscan={0} onScroll={() => {}}
+      typeAheadLabel={label} itemFocusId={(item: Item) => `${id}-${item.name}`}
+      renderItem={(item: Item) => <Pressable id={`${id}-${item.name}`}><Text>{item.name}</Text></Pressable>} />;
+    const renderer = await createTestRenderer(() => <Window>{list("a", item => item.name)}{list("b", item => item.code)}</Window>, { bridge });
+    try {
+      onEvent({ type: "typeAhead", id: "a", query: "b", target: "a-alpha" });
+      renderer.app.flush();
+      expect(sent.filter(command => command.type === "focus").at(-1)).toMatchObject({ id: "a-bravo" });
+      onEvent({ type: "typeAhead", id: "b", query: "y", target: "b-alpha" });
+      renderer.app.flush();
+      expect(sent.filter(command => command.type === "focus").at(-1)).toMatchObject({ id: "b-bravo" });
+    } finally {
+      renderer.close();
+    }
+  });
+
+  test("lists at the same place in two apps over one items array each type ahead by their own label", async () => {
+    const items = [{ name: "alpha", code: "x1" }, { name: "bravo", code: "y2" }];
+    type Item = (typeof items)[number];
+    const open = async (label: (item: Item) => string) => {
+      let onEvent!: (event: NativeEvent) => void;
+      const sent: NativeCommand[] = [];
+      const bridge: NativeBridge = {
+        start(_initial, listener) { onEvent = listener; listener({ type: "ready" }); },
+        send(command) { sent.push(command); },
+        join() {},
+      };
+      const renderer = await createTestRenderer(() => <Window><VirtualList id="v" items={items} height={80} itemHeight={40}
+        offset={0} overscan={0} onScroll={() => {}} typeAheadLabel={label} itemFocusId={(item: Item) => `v-${item.name}`}
+        renderItem={(item: Item) => <Pressable id={`v-${item.name}`}><Text>{item.name}</Text></Pressable>} /></Window>, { bridge });
+      const type = (query: string) => {
+        onEvent({ type: "typeAhead", id: "v", query, target: "v-alpha" });
+        renderer.app.flush();
+        return sent.filter(command => command.type === "focus").at(-1);
+      };
+      return { renderer, type };
+    };
+    const byName = await open(item => item.name);
+    const byCode = await open(item => item.code);
+    try {
+      expect(byName.type("b")).toMatchObject({ id: "v-bravo" });
+      expect(byCode.type("y")).toMatchObject({ id: "v-bravo" });
+    } finally {
+      byName.renderer.close();
+      byCode.renderer.close();
+    }
+  });
+
+  test("a key reads no item's name a second time while the items stay, and asks only mounted items for their focus id", async () => {
+    const items = Array.from({ length: 100_000 }, (_, index) => `item ${index}`);
+    let labels = 0;
+    let focusIds = 0;
+    let onEvent!: (event: NativeEvent) => void;
+    const bridge: NativeBridge = { start(_initial, listener) { onEvent = listener; listener({ type: "ready" }); }, send() {}, join() {} };
+    const renderer = await createTestRenderer(() => <Window>
+      <VirtualList id="v" items={items} itemHeight={40} height={80} offset={0} overscan={0} onScroll={() => {}}
+        typeAheadLabel={item => { labels++; return item; }} itemFocusId={item => { focusIds++; return `v-${item}`; }}
+        renderItem={item => <Pressable id={`v-${item}`}><Text>{item}</Text></Pressable>} />
+    </Window>, { bridge });
+    try {
+      for (const query of ["q", "qu", "qua"]) {
+        focusIds = 0;
+        onEvent({ type: "typeAhead", id: "v", query, target: "v-item 0" });
+        expect(focusIds).toBeLessThanOrEqual(3);
+        renderer.app.flush();
+      }
+      expect(labels).toBe(items.length);
+    } finally {
+      renderer.close();
+    }
+  });
 });

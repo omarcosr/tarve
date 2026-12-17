@@ -1,9 +1,11 @@
 import type { ScrollInfo, Style } from "./protocol";
-import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type Child, type ElementPointerEvent, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Icon, Pressable, Row, Text, View, Column, type IconName } from "./components";
-import { VirtualList } from "./virtual-list";
+import { VirtualList, fixedListTypeAhead } from "./virtual-list";
 import { theme } from "./theme";
 import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
+import { typeAheadMatch, typeAheadNames } from "./typeahead";
+import { clickGesture, keyGesture, nextSelection, selectionAnchors, type SelectionGesture } from "./collection-selection";
 
 const c = theme.colors;
 
@@ -19,11 +21,24 @@ export interface TreeNode<T = unknown> {
 export interface TreeViewProps<T = unknown> extends BaseProps {
   nodes: readonly TreeNode<T>[];
   expandedIds?: readonly string[];
+  /** `selectionMode="single"` (the default): the selected node. */
   selectedId?: string;
+  /**
+   * `"multiple"` selects several nodes (`selectedIds`, `onSelectionChange`) as a desktop tree does:
+   * a click selects the node alone, Ctrl/Cmd+click toggles it, Shift+click and Shift with the
+   * arrows, Home, End and the page keys select from the anchor, Ctrl/Cmd+Space toggles the focused
+   * node and Ctrl/Cmd+A selects every visible one.
+   */
+  selectionMode?: "single" | "multiple";
+  /** `selectionMode="multiple"`: the selected nodes. */
+  selectedIds?: readonly string[];
   indent?: number;
   rowHeight?: number;
   onExpandedChange?: (ids: string[]) => void;
   onSelectedChange?: (id: string, node: TreeNode<T>) => void;
+  /** `selectionMode="multiple"`: the whole selection after a press or key changed it, in tree order. */
+  onSelectionChange?: (ids: string[]) => void;
+  /** A press on a node (a plain one in `"multiple"` mode). */
   onActivate?: (id: string, node: TreeNode<T>) => void;
 }
 
@@ -33,7 +48,8 @@ interface FlatTreeNode<T> {
   parent?: TreeNode<T>;
 }
 
-function validateTree<T>(nodes: readonly TreeNode<T>[]): void {
+/** Checks the nodes' ids, and returns them. */
+function validateTree<T>(nodes: readonly TreeNode<T>[]): Set<string> {
   const ids = new Set<string>();
   const visit = (items: readonly TreeNode<T>[]) => {
     for (const item of items) {
@@ -44,10 +60,7 @@ function validateTree<T>(nodes: readonly TreeNode<T>[]): void {
     }
   };
   visit(nodes);
-}
-
-function treeHasId<T>(nodes: readonly TreeNode<T>[], id: string): boolean {
-  return nodes.some(node => node.id === id || (node.children ? treeHasId(node.children, id) : false));
+  return ids;
 }
 
 function flattenTree<T>(nodes: readonly TreeNode<T>[], expanded: ReadonlySet<string>, depth = 0, out: FlatTreeNode<T>[] = [], parent?: TreeNode<T>): FlatTreeNode<T>[] {
@@ -63,23 +76,30 @@ export function TreeView<T>({
   nodes,
   expandedIds = [],
   selectedId,
+  selectionMode = "single",
+  selectedIds = [],
   indent = 18,
   rowHeight = 32,
   onExpandedChange,
   onSelectedChange,
+  onSelectionChange,
   onActivate,
   style,
   id,
   ...props
 }: TreeViewProps<T>): VNode {
-  validateTree(nodes);
+  const ids = validateTree(nodes);
   if (!Number.isFinite(indent) || indent < 0 || !Number.isFinite(rowHeight) || rowHeight <= 0) {
     throw new RangeError("TreeView indent must be nonnegative and rowHeight must be greater than zero");
   }
   const expanded = new Set(expandedIds);
   if (expanded.size !== expandedIds.length) throw new TypeError("TreeView expandedIds must be unique");
   const visible = flattenTree(nodes, expanded);
-  if (selectedId !== undefined && !treeHasId(nodes, selectedId)) throw new RangeError("TreeView selectedId must reference a node");
+  if (selectedId !== undefined && !ids.has(selectedId)) throw new RangeError("TreeView selectedId must reference a node");
+  const multiple = selectionMode === "multiple";
+  const chosen = new Set(selectedIds);
+  if (chosen.size !== selectedIds.length) throw new TypeError("TreeView selectedIds must be unique");
+  if (selectedIds.some(selected => !ids.has(selected))) throw new RangeError("TreeView selectedIds must reference nodes");
   const setExpanded = (nodeId: string, next: boolean) => {
     const values = new Set(expanded);
     if (next) values.add(nodeId); else values.delete(nodeId);
@@ -87,34 +107,57 @@ export function TreeView<T>({
   };
   const scope = currentRenderScope();
   const base = id ?? componentPath();
+  const rowIdOf = (nodeId: string) => `${base}-node-${nodeId}`;
+  const select = (nodeId: string, gesture: SelectionGesture) => {
+    const anchors = selectionAnchors();
+    const order = visible.filter(entry => !entry.node.disabled).map(entry => entry.node.id);
+    const next = nextSelection(order, selectedIds, anchors.get(base) as string | undefined, nodeId, gesture);
+    anchors.set(base, next.anchor);
+    onSelectionChange?.(next.keys);
+  };
   return jsx(Column, {
     ...props,
     ...(id ? { id } : {}),
-    control: { role: "tree", orientation: "vertical", label: "Tree" },
+    control: { role: "tree", orientation: "vertical", label: "Tree", ...(multiple ? { multiselectable: true } : {}) },
     gap: 1,
     style: { width: "100%", ...style },
+    // Typing moves focus to the next visible node the text names.
+    onTypeAhead: ({ query, target }: TypeAheadEvent) => {
+      const index = typeAheadMatch(query, visible.length, index => visible[index]!.node.disabled ? undefined : visible[index]!.node.label,
+        visible.findIndex(entry => rowIdOf(entry.node.id) === target));
+      if (index >= 0) requestFocus(scope, rowIdOf(visible[index]!.node.id));
+    },
     children: visible.map(({ node, depth, parent }) => {
       const hasChildren = !!node.children?.length;
       const isExpanded = hasChildren && expanded.has(node.id);
-      const selected = node.id === selectedId;
-      const rowId = `${base}-node-${node.id}`;
+      const selected = multiple ? chosen.has(node.id) : node.id === selectedId;
+      const rowId = rowIdOf(node.id);
       return jsx(Pressable, {
         id: rowId,
         disabled: node.disabled,
         control: { role: "treeitem", label: node.label, selected, ...(hasChildren ? { expanded: isExpanded } : {}) },
-        onClick: () => {
-          onSelectedChange?.(node.id, node);
-          onActivate?.(node.id, node);
+        onClick: (event?: ElementPointerEvent) => {
+          if (!multiple) {
+            onSelectedChange?.(node.id, node);
+            onActivate?.(node.id, node);
+            return;
+          }
+          const gesture = clickGesture(event);
+          select(node.id, gesture);
+          if (gesture === "replace") onActivate?.(node.id, node);
         },
         // WAI-ARIA tree: Right opens a closed node, then goes to its first child; Left closes an
         // open node, else goes to its parent.
         onKeyDown: (key: string) => {
           if (key === "ArrowRight" && hasChildren) {
             if (!isExpanded) setExpanded(node.id, true);
-            else requestFocus(scope, `${base}-node-${node.children![0]!.id}`);
+            else requestFocus(scope, rowIdOf(node.children![0]!.id));
           } else if (key === "ArrowLeft") {
             if (isExpanded) setExpanded(node.id, false);
-            else if (parent) requestFocus(scope, `${base}-node-${parent.id}`);
+            else if (parent) requestFocus(scope, rowIdOf(parent.id));
+          } else if (multiple) {
+            const gesture = keyGesture(key);
+            if (gesture) select(node.id, gesture);
           }
         },
         style: {
@@ -294,16 +337,20 @@ export function DataGrid<T>({
       visible = order.map(index => shown[index]!);
     }
   }
-  const toggleSelection = (entry: GridEntry<T>) => {
+  const multiple = selectionMode === "multiple";
+  const base = id ?? componentPath();
+  const select = (entry: GridEntry<T>, gesture: SelectionGesture) => {
     if (selectionMode === "none") return;
-    const token = `${typeof entry.key}:${String(entry.key)}`;
-    let next: DataGridKey[];
-    if (selectionMode === "single") next = selectedTokens.has(token) ? [] : [entry.key];
-    else next = selectedTokens.has(token)
-      ? selectedKeys.filter(key => `${typeof key}:${String(key)}` !== token)
-      : [...selectedKeys, entry.key];
-    onSelectionChange?.(next);
+    if (!multiple) {
+      onSelectionChange?.(selectedTokens.has(`${typeof entry.key}:${String(entry.key)}`) ? [] : [entry.key]);
+      return;
+    }
+    const anchors = selectionAnchors();
+    const next = nextSelection(visible.map(shown => shown.key), selectedKeys, anchors.get(base) as DataGridKey | undefined, entry.key, gesture);
+    anchors.set(base, next.anchor);
+    onSelectionChange?.(next.keys);
   };
+  const firstColumn = columns[0]!;
   const header = jsx(Row, {
     ...(id ? { id: `${id}-header` } : {}),
     style: { width: "100%", height: 38, shrink: 0, borderWidth: { bottom: 1 }, borderColor: c.border, background: "#00000000" },
@@ -343,6 +390,7 @@ export function DataGrid<T>({
     }),
   });
   const bodyHeight = Math.max(rowHeight, height - 38);
+  const rowNames = typeAheadNames(rows, `${base}\0${firstColumn.key}`, index => String(gridValue(firstColumn, rows[index]!, index) ?? ""));
   const body = visible.length === 0
     ? jsx(View, { ...(id ? { id: `${id}-empty` } : {}), style: { height: bodyHeight, align: "center", justify: "center" },
         children: typeof empty === "string" || typeof empty === "number" ? jsx(Text, { size: 13, color: c.mutedForeground, children: empty }) : empty })
@@ -355,17 +403,25 @@ export function DataGrid<T>({
         overscan,
         keyForItem: (entry: GridEntry<T>) => entry.key,
         onScroll,
+        // Typing moves focus to the next row whose first column the text names, read once per
+        // `rows` array and first column key, in any order the grid shows them.
+        ...{ onTypeAhead: fixedListTypeAhead(visible.length, (index, needle) => rowNames(visible[index]!.sourceIndex, needle),
+          index => `${base}-row-${String(visible[index]!.key)}`, { itemHeight: rowHeight, height: bodyHeight, offset, overscan, onScroll }) },
         renderItem: (entry: GridEntry<T>) => {
           const token = `${typeof entry.key}:${String(entry.key)}`;
           const selected = selectedTokens.has(token);
           const selectable = selectionMode !== "none";
           return jsx(Pressable, {
-            ...(id ? { id: `${id}-row-${String(entry.key)}` } : {}),
+            id: `${base}-row-${String(entry.key)}`,
             ...(selectable ? { rovingGroup: true } : {}),
             control: selectable
               ? { role: "option", label: `Row ${entry.sourceIndex + 1}`, selected }
               : { role: "row", label: `Row ${entry.sourceIndex + 1}` },
-            onClick: () => { toggleSelection(entry); onRowActivate?.(entry.row, entry.sourceIndex); },
+            onClick: (event?: ElementPointerEvent) => { select(entry, clickGesture(event)); onRowActivate?.(entry.row, entry.sourceIndex); },
+            ...(multiple ? { onKeyDown: (key: string) => {
+              const gesture = keyGesture(key);
+              if (gesture) select(entry, gesture);
+            } } : {}),
             style: { width: "100%", height: rowHeight, shrink: 0, direction: "row", radius: 0, background: selected ? c.muted : "#00000000", hover: { background: c.muted }, borderWidth: { bottom: 1 }, borderColor: c.border },
             children: columns.map(column => jsx(View, {
               style: { width: column.width, flex: column.width === undefined ? 1 : undefined, minWidth: 0, height: "100%", padding: { left: 10, right: 10 }, align: column.align ?? "start", justify: "center" },
@@ -377,7 +433,7 @@ export function DataGrid<T>({
   return jsx(Column, {
     ...props,
     ...(id ? { id } : {}),
-    control: { role: "grid", orientation: "vertical", label: "Data grid" },
+    control: { role: "grid", orientation: "vertical", label: "Data grid", ...(multiple ? { multiselectable: true } : {}) },
     style: { width: "100%", height, borderWidth: 1, borderColor: c.border, radius: theme.radius.md, background: c.card, ...style },
     children: [header, body],
   });

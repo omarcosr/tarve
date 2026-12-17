@@ -102,4 +102,25 @@ describe("AppMenuBar", () => {
     expect(menus).toEqual(["open"]);
     app.close();
   });
+
+  test("typing in an open menu focuses the next enabled item it names", async () => {
+    let onEvent!: (event: NativeEvent) => void;
+    const focused: string[] = [];
+    const bridge: NativeBridge = {
+      start(_, listener) { onEvent = listener; listener({ type: "ready" }); },
+      send(command) { if (command.type === "focus") focused.push(command.id); },
+      join() {},
+    };
+    const app = createApp(() => <Window><Text>body</Text></Window>, { bridge });
+    await app.ready;
+    app.menuBar([{ label: "&Edit", items: [{ id: "copy", label: "&Copy" }, { type: "separator" }, { id: "cut", label: "Cu&t", disabled: true }, { id: "close", label: "C&lose" }] }]);
+    await Promise.resolve();
+    onEvent({ type: "click", id: "tarve-menubar-menu-0" });
+    await Promise.resolve();
+    onEvent({ type: "typeAhead", id: "tarve-menubar-popup-0", query: "c", target: "tarve-menubar-item-0-0" });
+    onEvent({ type: "typeAhead", id: "tarve-menubar-popup-0", query: "c", target: "tarve-menubar-item-0-3" });
+    await Promise.resolve();
+    expect(focused).toEqual(["tarve-menubar-item-0-3", "tarve-menubar-item-0-0"]);
+    app.close();
+  });
 });

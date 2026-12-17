@@ -1,5 +1,5 @@
 import type { Style } from "./protocol";
-import { Fragment, jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
+import { Fragment, jsx, type BaseProps, type Child, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import {
   Button,
   Circle,
@@ -17,6 +17,7 @@ import {
 } from "./components";
 import { buttonVariants, theme } from "./theme";
 import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
+import { typeAheadMatch } from "./typeahead";
 
 const c = theme.colors;
 const transparent = "#00000000";
@@ -1073,6 +1074,8 @@ export interface MenubarProps extends BaseProps {
 
 export function Menubar({ menus, openMenu, onOpenMenuChange, onSelect, style, id, ...props }: MenubarProps): VNode {
   if (new Set(menus.map(menu => menu.value)).size !== menus.length) throw new TypeError("Menubar menu values must be unique");
+  const scope = currentRenderScope();
+  const base = id ?? componentPath();
   return jsx(Row, {
     ...props,
     ...(id ? { id } : {}),
@@ -1080,8 +1083,15 @@ export function Menubar({ menus, openMenu, onOpenMenuChange, onSelect, style, id
     style: { position: "relative", padding: 3, background: c.card, borderWidth: 1, borderColor: c.border, radius: theme.radius.sm, ...style },
     children: menus.map(menu => {
       const expanded = openMenu === menu.value;
+      const itemId = (item: MenubarItem) => `${base}-item-${menu.value}-${item.value}`;
       return jsx(View, {
         style: { position: "relative" },
+        // An open menu's type-ahead: focus goes to the next item the text names.
+        ...(expanded ? { onTypeAhead: ({ query, target }: TypeAheadEvent) => {
+          const index = typeAheadMatch(query, menu.items.length, index => menu.items[index]!.disabled ? undefined : menu.items[index]!.label,
+            menu.items.findIndex(item => itemId(item) === target));
+          if (index >= 0) requestFocus(scope, itemId(menu.items[index]!));
+        } } : {}),
         children: [
           jsx(Pressable, {
             ...(id ? { id: `${id}-menu-${menu.value}` } : {}),
@@ -1118,7 +1128,7 @@ export function Menubar({ menus, openMenu, onOpenMenuChange, onSelect, style, id
                 },
                 children: menu.items.map(item =>
                   jsx(Pressable, {
-                    ...(id ? { id: `${id}-item-${menu.value}-${item.value}` } : {}),
+                    id: itemId(item),
                     disabled: item.disabled,
                     control: { role: "menuitem", label: item.label, checked: item.checked },
                     onClick: () => {

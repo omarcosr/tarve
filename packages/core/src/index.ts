@@ -29,6 +29,7 @@ export type { CarouselItem, CarouselProps, ChartDatum, ChartProps, DrawerProps, 
 export { Attachment, Bubble, Marker, Message, MessageScroller } from "./chat-controls";
 export type { AttachmentStatus, AttachmentProps, BubbleSide, BubbleVariant, BubbleProps, MarkerProps, MessageProps, MessageScrollerProps } from "./chat-controls";
 export { TreeView, DataGrid } from "./desktop-controls";
+export { typeAheadMatch } from "./typeahead";
 export type { TreeNode, TreeViewProps, DataGridKey, DataGridSortDirection, DataGridSort, DataGridColumn, DataGridProps } from "./desktop-controls";
 export { normalizeHotkey } from "./hotkeys";
 export { createTextSearchController, findRanges } from "./text-search";
@@ -74,7 +75,7 @@ export { theme, Theme, lightTheme, darkTheme, createTheme, buttonVariants } from
 export type { ThemeColors, ThemeFocusOutline, ThemeDefinition, ThemeOverrides, ButtonVariant } from "./theme";
 export { Style } from "./style";
 export type { StateStyle, OutlineStyle, BorderStyle, TextShadow, BoxShadow, Transform, Gradient, GradientStop, GradientSide, GradientLength, GradientCentre, RadialExtent, LinearGradient, RadialGradient, ConicGradient, ConicGradientStop, UserSelect, TextDecoration, GlassMaterial, Renderer, TextRendering, WindowPosition, WindowPositionPreset, WindowLevel, WindowBackdrop, WindowBackdropOptions, WindowChrome, WindowActivation, AppBarEdge, ScreenInfo, DesktopWidget, FileDialogFilter, FileDialogOptions, ScrollOrientation, DropEffect, DragDataType, ScrollPosition, ScrollSource, ScrollInfo, MotionProperty, NumericMotionProperty, MotionEasing, MotionTransition, MotionTransitions, MotionValues, MemoryReading, NativeStats, PhaseSummary, EditMenuAction, EditMenuSnapshot } from "./protocol";
-export type { VNode, Child, PastePayload, DragPosition, DragMoveEvent, DragEndEvent, DropEvent, SizeEvent, DraggableProps, DropTargetProps, FileDropEvent, FileDropTargetProps, DataDragEnterEvent, DataDropEvent, DataDropTargetProps, DroppedImage, ElementPointerEvent, ElementWheelEvent, ElementContextMenuEvent, FocusWithinEvent, ContainerInteractivityProps } from "./jsx-runtime";
+export type { VNode, Child, PastePayload, DragPosition, DragMoveEvent, DragEndEvent, DropEvent, SizeEvent, DraggableProps, DropTargetProps, FileDropEvent, FileDropTargetProps, DataDragEnterEvent, DataDropEvent, DataDropTargetProps, DroppedImage, ElementPointerEvent, ElementWheelEvent, ElementContextMenuEvent, FocusWithinEvent, TypeAheadEvent, ContainerInteractivityProps } from "./jsx-runtime";
 export { BunFfiBridge, openExternal } from "./bridge";
 export type { NativeBridge, BunFfiBridgeOptions } from "./bridge";
 export { CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, OffscreenCanvas, ImageBitmap, createImageBitmap, parseCanvasFont } from "./canvas";

@@ -323,6 +323,12 @@ export interface Control {
   required?: boolean;
   description?: string;
   sortDirection?: "ascending" | "descending" | "other";
+  /**
+   * A tree, grid or list whose items can be selected together (`aria-multiselectable`): Shift
+   * with an arrow, Home, End or a page key moves focus and sends the item it lands on that key;
+   * Ctrl/Cmd+Space (`ModSpace`) and Select All go to the focused item.
+   */
+  multiselectable?: boolean;
 }
 export interface VirtualListLayout {
   estimatedItemHeight: number;
@@ -461,6 +467,8 @@ export interface NativeNode {
   disableAutoDimming?: boolean;
   /** Emit `focusEnter`/`focusLeave` when keyboard focus comes into or leaves its subtree. */
   reportFocusWithin?: boolean;
+  /** Emit `typeAhead` with the text typed while it or a control in its subtree (no text field) has focus. */
+  reportTypeAhead?: boolean;
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   /** Optional initial numeric values used only when the native node is first mounted. */
   motionFrom?: MotionValues;
@@ -956,6 +964,12 @@ type NativeEventBody =
    * `reportFocusWithin`), not moving inside it: `target` took or lost focus, `relatedTarget` lost or took it.
    */
   | { type: "focusEnter" | "focusLeave"; id: string; target: string; relatedTarget: string | null }
+  /**
+   * Text typed while `target` (no text field) had focus, reaching its nearest node with
+   * `reportTypeAhead` (`id`): `query` is everything typed with no pause over 500 ms, a space
+   * inside it included (WAI-ARIA type-ahead).
+   */
+  | { type: "typeAhead"; id: string; query: string; target: string }
   /** An `image` node's source failed to load or decode. */
   | { type: "imageError"; id: string; src: string; message: string }
   /** `fallback`: the US key's name, matched when `shortcut` (the layout's own) has no hotkey. `modal`: a modal is open. */

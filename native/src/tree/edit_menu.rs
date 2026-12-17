@@ -698,7 +698,7 @@ impl Tree {
         match action {
             EditAction::Paste => {
                 let text = clipboard.text().filter(|text| !text.is_empty())?;
-                Some(self.type_text(&text))
+                Some(self.insert_text(&text))
             }
             EditAction::Copy | EditAction::Cut => {
                 let Some(text) = self.selected_text() else {

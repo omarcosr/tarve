@@ -19,15 +19,19 @@ import {
   Toaster,
   type TableColumn,
 } from "./extra-controls";
+import type { VNode } from "./jsx-runtime";
+import { ContextMenu, DropdownMenu } from "./popups";
 import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
 import { compileTree } from "./reconciler";
 import { createTestRenderer } from "./test-renderer";
 
 /** Native as far as keys go: it sends a focused node's keys to its handlers and records the focus the app asks for. */
 class KeyBridge implements NativeBridge {
+  document?: SceneDocument;
   focused: string[] = [];
   private onEvent?: (event: NativeEvent) => void;
-  start(_document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
+  start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
+    this.document = document;
     this.onEvent = onEvent;
     onEvent({ type: "ready" });
   }
@@ -37,7 +41,15 @@ class KeyBridge implements NativeBridge {
   key(id: string, key: string): void {
     this.onEvent?.({ type: "key", id, key });
   }
+  emit(event: NativeEvent): void {
+    this.onEvent?.(event);
+  }
   join(): void {}
+}
+
+/** The nodes of `root` that take type-ahead. */
+function typeAheadHolders(root: NativeNode): string[] {
+  return [...(root.reportTypeAhead ? [root.id] : []), ...root.children.flatMap(typeAheadHolders)];
 }
 
 describe("extra controls", () => {
@@ -344,5 +356,32 @@ describe("extra controls", () => {
     tree.handlers.get("menu-item-file-new")?.onClick?.();
     tree.handlers.get("hover-trigger")?.onHover?.(false);
     expect(events).toEqual(["file:new", "menu:closed", "hover:false"]);
+  });
+
+  test("typing in an open menu focuses the next enabled item it names; a closed menu takes no typing", async () => {
+    const items = [{ value: "copy", label: "Copy" }, { value: "cut", label: "Cut", disabled: true }, { value: "close", label: "Close" }];
+    const menus: [(open: boolean) => VNode, (value: string) => string][] = [
+      [open => <DropdownMenu id="m" open={open} trigger={<Button>Edit</Button>} items={items} />, value => `m-item-${value}`],
+      [open => <ContextMenu id="m" open={open} trigger={<Text>Target</Text>} items={items} />, value => `m-item-${value}`],
+      [open => <Menubar id="m" openMenu={open ? "edit" : undefined} menus={[{ value: "edit", label: "Edit", items }]} />, value => `m-item-edit-${value}`],
+    ];
+    for (const [menu, itemId] of menus) {
+      const bridge = new KeyBridge();
+      const renderer = await createTestRenderer(() => <Window>{menu(true)}</Window>, { bridge });
+      try {
+        const [holder] = typeAheadHolders(bridge.document!.root);
+        const type = (query: string, target: string) => {
+          bridge.emit({ type: "typeAhead", id: holder!, query, target: itemId(target) });
+          renderer.app.flush();
+        };
+        type("c", "copy");
+        type("c", "close");
+        type("cl", "close");
+        expect(bridge.focused).toEqual([itemId("close"), itemId("copy"), itemId("close")]);
+      } finally {
+        renderer.close();
+      }
+      expect(typeAheadHolders(compileTree(<Window>{menu(false)}</Window>).document.root)).toEqual([]);
+    }
   });
 });

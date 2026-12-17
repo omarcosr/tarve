@@ -1,8 +1,9 @@
 import type { Control, Style } from "./protocol";
-import { jsx, type BaseProps, type Child, type ElementContextMenuEvent, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type Child, type ElementContextMenuEvent, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Button, Column, Icon, Pressable, Row, Scroll, Text, Input, View, type IconName } from "./components";
 import { theme } from "./theme";
 import { currentRenderScope, requestFocus, scopedState } from "./render-scope";
+import { typeAheadMatch } from "./typeahead";
 
 const c = theme.colors;
 export const POPUP_Z_INDEX = 1000;
@@ -308,6 +309,16 @@ export interface DropdownMenuProps extends BaseProps {
   contentStyle?: Style;
 }
 
+/** An open menu's type-ahead: focus goes to the next item the text names. */
+function menuTypeAhead(id: string, items: readonly DropdownMenuItem[]): (event: TypeAheadEvent) => void {
+  const scope = currentRenderScope();
+  return ({ query, target }) => {
+    const index = typeAheadMatch(query, items.length, index => items[index]!.disabled ? undefined : items[index]!.label,
+      items.findIndex(item => `${id}-item-${item.value}` === target));
+    if (index >= 0) requestFocus(scope, `${id}-item-${items[index]!.value}`);
+  };
+}
+
 function menuItems(
   id: string,
   items: readonly DropdownMenuItem[],
@@ -370,6 +381,7 @@ export function DropdownMenu({
   return jsx(View, {
     id,
     control: { role: "navigation", orientation: "vertical" },
+    ...(open && !disabled ? { onTypeAhead: menuTypeAhead(id, items) } : {}),
     style: { position: "relative", zIndex: open ? POPUP_Z_INDEX : 0, ...style },
     children: [
       popupTrigger(trigger, {
@@ -440,6 +452,7 @@ export function ContextMenu({
   return jsx(View, {
     id,
     control: { role: "navigation", orientation: "vertical" },
+    ...(open && !disabled ? { onTypeAhead: menuTypeAhead(id, items) } : {}),
     style: { position: "relative", zIndex: open ? POPUP_Z_INDEX : 0, ...style },
     children: [
       popupTrigger(trigger, {

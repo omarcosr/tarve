@@ -209,6 +209,7 @@ node_props! {
     "reportSelection" => hints report_selection,
     "dataDropTarget" => extra data_drop_target,
     "dropEffect" => extra drop_effect,
+    "reportTypeAhead" => extra report_type_ahead,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

@@ -41,6 +41,17 @@ describe("Select", () => {
     expect(values).toEqual(["a", "c"]);
   });
 
+  test("typing picks the next enabled option it names, closed or open, and leaves one it still names", () => {
+    for (const open of [false, true]) {
+      const { tree, trigger, values } = render({ value: "a", open });
+      expect(tree.nodes.get("pick-trigger")?.reportTypeAhead).toBe(true);
+      trigger.onTypeAhead!({ query: "g", target: "pick-trigger" });
+      trigger.onTypeAhead!({ query: "b", target: "pick-trigger" });
+      trigger.onTypeAhead!({ query: "AL", target: "pick-trigger" });
+      expect(values).toEqual(["c"]);
+    }
+  });
+
   test("keys do nothing when every option is disabled", () => {
     const { trigger, values } = render({ options: [{ value: "x", label: "X", disabled: true }] });
     for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) trigger.onKeyDown!(key);

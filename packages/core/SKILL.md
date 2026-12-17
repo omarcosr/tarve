@@ -263,6 +263,11 @@ let tab = "general", dark = false, size = "m", open = false;
   keeps the default keyboard.
 - Keyboard: `onKeyDown(key)` and `onEscape` on fields and on boxes with `focusable`; `onFocus`/`onBlur`;
   `onFocusEnter`/`onFocusLeave({ target, relatedTarget })` on containers (focus came into or left the subtree);
+  type-ahead (typing moves to the next item whose name starts with the text, 500 ms to add a character) is built
+  into `Select`, menus, `TreeView`, `DataGrid` and `VirtualList` (`typeAheadLabel` + `itemFocusId`), and a container's
+  `onTypeAhead({ query, target })` with `typeAheadMatch(query, count, label, from)` adds it to your own list;
+  `TreeView`/`DataGrid` `selectionMode="multiple"` take Shift+click/arrows (range), Ctrl/Cmd+click or Ctrl/Cmd+Space
+  (toggle) and Ctrl/Cmd+A, reporting the whole selection once per gesture;
   `app.focus(id, { preventScroll? })`, `app.blur()`; app shortcuts with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister; they fire
   only while a window of the app has focus, never system-wide). A hotkey matches the layout's own key first, then the
   US key at the same place (Russian `Ctrl+С` runs `"Ctrl+С"`, else `"Ctrl+C"`; Hebrew's `/` on Q runs `"Ctrl+Q"`);

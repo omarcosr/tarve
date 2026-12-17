@@ -74,6 +74,7 @@ fn the_window_keys_take_the_names_the_tree_scrolls_by() {
         Some("ShiftPageDown")
     );
     for command in [ModifiersState::CONTROL, ModifiersState::SUPER] {
+        assert_eq!(named(NamedKey::Space, command), Some("ModSpace"));
         assert_eq!(named(NamedKey::Home, command), Some("ModHome"));
         assert_eq!(named(NamedKey::End, command), Some("ModEnd"));
         assert_eq!(

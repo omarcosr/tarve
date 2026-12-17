@@ -274,21 +274,44 @@ func DropdownMenu(p Props) *VNode {
 	}
 	ts, _ := p["triggerStyle"].(S)
 	fallback := S{"role": "button", "label": label, "expanded": open}
-	return View(Props{"id": id, "control": S{"role": "navigation", "orientation": "vertical"},
-		"style": merge(S{"position": "relative", "zIndex": z}, styleOf(p)), "children": []Child{
-			popupTrigger(p["trigger"], triggerOptions{id: id + "-trigger", disabled: disabled, rovingGroup: true, style: ts,
-				fallback: fallback, interactive: merge(fallback),
-				onClick: func() { setOpen(!open) }, onEscape: closeFn,
-				onKeyDown: func(key string) {
-					switch key {
-					case "Escape":
-						closeFn()
-					case "ArrowDown", "ArrowUp", "Home", "End":
-						setOpen(true)
-					}
-				}}),
-			content,
-		}})
+	root := Props{"id": id, "control": S{"role": "navigation", "orientation": "vertical"},
+		"style": merge(S{"position": "relative", "zIndex": z}, styleOf(p))}
+	if content != nil {
+		// Typing moves focus to the next item the text names.
+		app := activeApp
+		root["onTypeAhead"] = func(e TypeAheadEvent) {
+			from := -1
+			for i, it := range items {
+				if id+"-item-"+it.Value == e.Target {
+					from = i
+				}
+			}
+			next := TypeAheadMatch(e.Query, len(items), func(i int) string {
+				if items[i].Disabled {
+					return ""
+				}
+				return items[i].Label
+			}, from)
+			if next >= 0 && app != nil {
+				app.Focus(id + "-item-" + items[next].Value)
+			}
+		}
+	}
+	root["children"] = []Child{
+		popupTrigger(p["trigger"], triggerOptions{id: id + "-trigger", disabled: disabled, rovingGroup: true, style: ts,
+			fallback: fallback, interactive: merge(fallback),
+			onClick: func() { setOpen(!open) }, onEscape: closeFn,
+			onKeyDown: func(key string) {
+				switch key {
+				case "Escape":
+					closeFn()
+				case "ArrowDown", "ArrowUp", "Home", "End":
+					setOpen(true)
+				}
+			}}),
+		content,
+	}
+	return View(root)
 }
 
 func math_min(a, b float64) float64 {

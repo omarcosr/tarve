@@ -19,6 +19,7 @@ use crate::{
 use base64::Engine as _;
 mod baseline;
 mod child_ranges;
+mod collection;
 mod deferral;
 mod deferred_layout;
 mod edit_menu;

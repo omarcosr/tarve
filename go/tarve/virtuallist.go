@@ -78,6 +78,10 @@ func viewportStyle(style S, height float64) S {
 // Props: id, count (item count), itemHeight (fixed) or estimatedItemHeight (variable), height (unset: fills its parent),
 // offset, overscan (2), keyForItem func(int) any, renderItem func(int) Child,
 // onScroll func(offset, max float64, info ScrollInfo), alignment, followTail, style; other props go to the Scroll.
+// typeAheadLabel func(int) string with itemFocusId func(int) string: typing while an item has focus
+// moves it to the next item, mounted or not, whose name (typeAheadLabel; "" skips the item, a
+// disabled one) starts with the text, as TypeAheadMatch finds it; itemFocusId names the node in an
+// item that takes focus.
 func VirtualList(p Props) *VNode {
 	if p["height"] == nil {
 		id := str(p, "id")
@@ -114,12 +118,47 @@ func listRest(p Props) Props {
 	rest := Props{}
 	for k, v := range p {
 		switch k {
-		case "count", "itemHeight", "estimatedItemHeight", "height", "offset", "overscan", "keyForItem", "renderItem", "onScroll", "alignment", "followTail", "style":
+		case "count", "itemHeight", "estimatedItemHeight", "height", "offset", "overscan", "keyForItem", "renderItem", "onScroll", "alignment", "followTail", "style",
+			"typeAheadLabel", "itemFocusId":
 		default:
 			rest[k] = v
 		}
 	}
 	return rest
+}
+
+// listTypeAhead is the onTypeAhead of a list with typeAheadLabel and itemFocusId (nil without
+// them): focus goes to the next item the text names, after reveal mounted it when the list has not.
+// The item with focus is a mounted one: those from start to end, or retained (-1 for none), which
+// the list keeps mounted out of its window.
+func listTypeAhead(p Props, count, start, end, retained int, reveal func(int)) func(TypeAheadEvent) {
+	label, _ := p["typeAheadLabel"].(func(int) string)
+	focusID, _ := p["itemFocusId"].(func(int) string)
+	if label == nil || focusID == nil {
+		return nil
+	}
+	app := activeApp
+	return func(e TypeAheadEvent) {
+		from := -1
+		if retained >= 0 && focusID(retained) == e.Target {
+			from = retained
+		}
+		for i := start; from < 0 && i < end; i++ {
+			if focusID(i) == e.Target {
+				from = i
+			}
+		}
+		next := TypeAheadMatch(e.Query, count, label, from)
+		if next < 0 {
+			return
+		}
+		reveal(next)
+		if app != nil {
+			// After the render that mounts the item.
+			app.Update()
+			app.Focus(focusID(next))
+		}
+	}
 }
 
 func overscanOf(p Props) int {
@@ -165,6 +204,17 @@ func fixedVirtualList(p Props) *VNode {
 	}
 	q := listRest(p)
 	q["onScroll"] = p["onScroll"]
+	// An item out of view scrolls in, as focus would scroll it: the least that shows it, which the
+	// offset the owner keeps takes before the item is focused.
+	if onTypeAhead := listTypeAhead(p, count, start, end, -1, func(index int) {
+		top := float64(index) * itemHeight
+		next := math.Min(math.Max(scroll, top+itemHeight-height), top)
+		if onScroll, ok := p["onScroll"].(func(float64, float64, ScrollInfo)); ok && next != scroll {
+			onScroll(next, math.Max(0, total-height), ScrollInfo{Source: "program"})
+		}
+	}); onTypeAhead != nil {
+		q["onTypeAhead"] = onTypeAhead
+	}
 	q["control"] = S{"role": "virtualList", "value": scroll}
 	q["style"] = viewportStyle(styleOf(p), height)
 	q["children"] = Column(Props{"style": S{"width": "100%"}, "children": children})
@@ -315,9 +365,9 @@ func variableVirtualList(p Props) *VNode {
 		after = Row(Props{"key": "after", "style": S{"height": total - prefix[end], "shrink": 0}})
 	}
 	children = append(children, after)
-	retainedKey := ""
+	retainedKey, retained := "", -1
 	if i, ok := unique[st.focusedKey]; ok && st.focusedKey != "" && (i < start || i >= end) {
-		retainedKey = st.focusedKey
+		retainedKey, retained = st.focusedKey, i
 		r := row(i)
 		r.Props = copyProps(r.Props)
 		r.Props["style"] = merge(styleOf(r.Props), S{"position": "absolute", "top": -1_000_000, "left": 0, "width": "100%", "shrink": 0})
@@ -361,13 +411,22 @@ func variableVirtualList(p Props) *VNode {
 			st.heights[m.Key] = m.Height
 		}
 	}
-	q["onVirtualListScrollToItem"] = func(index int, itemOffset float64, smooth bool) {
+	scrollToItem := func(index int, itemOffset float64, smooth bool) {
 		if index < 0 || math.IsInf(itemOffset, 0) || math.IsNaN(itemOffset) {
 			return
 		}
 		st.followingTail = false
 		store.nextGeneration++
 		st.scrollRequest = &scrollRequest{generation: store.nextGeneration, index: index, offset: itemOffset, smooth: smooth}
+	}
+	q["onVirtualListScrollToItem"] = scrollToItem
+	// An item out of view scrolls to the top, as scrollToItem does, in the render that focuses it.
+	if onTypeAhead := listTypeAhead(p, count, start, end, retained, func(index int) {
+		if index < first || index >= last {
+			scrollToItem(index, 0, false)
+		}
+	}); onTypeAhead != nil {
+		q["onTypeAhead"] = onTypeAhead
 	}
 	q["onVirtualListFocus"] = func(key *string) {
 		if key == nil {

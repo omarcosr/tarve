@@ -1,7 +1,8 @@
-import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type Child, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Column, Icon, Pressable, Row, Text, View } from "./components";
 import { theme } from "./theme";
 import { currentRenderScope, scopedState } from "./render-scope";
+import { typeAheadMatch } from "./typeahead";
 import type { Style } from "./protocol";
 
 const c = theme.colors;
@@ -131,21 +132,28 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
               : item.accelerator ? jsx(Text, { size: 12, color: c.mutedForeground, children: item.accelerator }) : null,
           ],
         }),
-        subOpen ? popup(`${id}-submenu-${top}-${index}`, { top: -5, left: "100%" }, menuEntries(item.items!, `${path}-${index}`, top, true), false) : null,
+        subOpen ? popup(`${id}-submenu-${top}-${index}`, { top: -5, left: "100%" }, item.items!, `${path}-${index}`, top, true, false) : null,
       ],
     }, `item-${index}`);
   });
   // The menu's surface: a portal over the window (a submenu is drawn inside its menu's).
-  const popup = (popupId: string, at: Style, children: Child[], portal = true) => jsx(Column, {
+  const popup = (popupId: string, at: Style, list: readonly MenuBarItem[], path: string, top: number, nested: boolean, portal = true) => jsx(Column, {
     id: popupId,
     portal,
     control: { role: "navigation", orientation: "vertical" },
+    // Typing moves focus to the next item the text names.
+    onTypeAhead: ({ query, target }: TypeAheadEvent) => {
+      const shown = entries(list).filter(({ item }) => item.type !== "separator") as Array<{ item: Entry; index: number }>;
+      const next = typeAheadMatch(query, shown.length, i => shown[i]!.item.disabled ? undefined : accessKey(shown[i]!.item.label).text,
+        shown.findIndex(({ index }) => `${id}-item-${path}-${index}` === target));
+      if (next >= 0) focus(`${id}-item-${path}-${shown[next]!.index}`);
+    },
     style: {
       position: "absolute", ...at, zIndex: POPUP_Z_INDEX + 1, minWidth: 200, padding: 4, background: c.card,
       borderWidth: 1, borderColor: c.border, radius: theme.radius.md, pointerEvents: "block",
       shadow: { x: 0, y: 6, blur: 18, color: "#0000002e" },
     },
-    children,
+    children: menuEntries(list, path, top, nested),
   });
   return jsx(Row, {
     ...props,
@@ -188,7 +196,7 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
                 onOutsideClick: close,
                 onEscape: () => { close(); focus(`${id}-menu-${index}`); },
                 style: { position: "absolute", top: "100%", left: 0, zIndex: POPUP_Z_INDEX + 1, positionTryFallbacks: "flip-block, flip-inline, flip-block flip-inline" },
-                children: popup(`${id}-popup-${index}`, { top: 2, left: 0 }, menuEntries(item.items!, String(index), index, false)),
+                children: popup(`${id}-popup-${index}`, { top: 2, left: 0 }, item.items!, String(index), index, false),
               })
             : null,
         ],

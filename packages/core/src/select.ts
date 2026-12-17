@@ -1,7 +1,8 @@
-import { jsx, type BaseProps, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Column, Icon, Pressable, Row, Scroll, Text, View } from "./components";
 import { theme } from "./theme";
 import { scopedState } from "./render-scope";
+import { typeAheadMatch } from "./typeahead";
 import { glassControl, glassInk, glassPopup, hoverLens, popupVeil, POPUP_BLUR, glassWash, resolveGlass, type GlassProp, type ResolvedGlass } from "./components/glass";
 
 export interface SelectOption { value: string; label: string; disabled?: boolean }
@@ -64,6 +65,12 @@ export function Select({ id, value, options, placeholder = "Select an option", d
           else if (key === "Home") edge(false);
           else if (key === "End") edge(true);
           else if (key === "Escape") setOpen(false);
+        },
+        // Typing picks the next option it names, open or closed, as the arrows do.
+        onTypeAhead: ({ query }: TypeAheadEvent) => {
+          const index = typeAheadMatch(query, options.length, index => options[index]!.disabled ? undefined : options[index]!.label,
+            options.findIndex(option => option.value === value));
+          if (index >= 0 && options[index]!.value !== value) onValueChange?.(options[index]!.value);
         },
         style: surface
           ? { ...glassControl(surface, 19, { press: false }), width: "100%", height: 38, direction: "row", align: "center", justify: "between",

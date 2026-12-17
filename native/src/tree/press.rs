@@ -209,15 +209,21 @@ impl Tree {
         self.press.count
     }
 
+    /// When the input handled now happened (ms), and whether on the host's clock (else on the
+    /// motion clock): two times compare only on the same one.
+    pub(super) fn input_clock(&self) -> (f64, bool) {
+        match self.press.input_time {
+            Some(time) => (time, true),
+            None => (self.motion_time_ms, false),
+        }
+    }
+
     /// Counts a press of `button` on `target` (the node under the pointer) now: one more of a
     /// run when it comes within the double-click time of the last press, on the same clock, of
     /// the same button, on the same node, inside the double-click rectangle centred on it (a
     /// finger's within the double-tap slop); else the first. A scripted count wins.
     fn count_press(&mut self, button: i64, target: Option<String>) {
-        let (time, host_clock) = match self.press.input_time {
-            Some(time) => (time, true),
-            None => (self.motion_time_ms, false),
-        };
+        let (time, host_clock) = self.input_clock();
         let at = self.mouse;
         let limit = self.press.double_click;
         let touch = self.press.device.kind == PointerKind::Touch;

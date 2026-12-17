@@ -45,6 +45,11 @@ secondary click, and for the Menu key or Shift+F10 on the focused node (with not
 page's selection ends in). Its `PreventDefault()` keeps the built-in
 edit menu of a text field or selectable text (Undo, Redo, Cut, Copy, Paste, Delete, Select All) shut.
 
+Typing while an item of an open `DropdownMenu` or of a `VirtualList` with `typeAheadLabel` (`func(int) string`)
+and `itemFocusId` (`func(int) string`) has focus moves focus to the next item whose name starts with the text,
+as in TypeScript; a container's `onTypeAhead` takes `func(TypeAheadEvent)` for your own lists, and
+`TypeAheadMatch` does the matching.
+
 Handlers, renders and `Post`ed functions run on the goroutine in `app.Run()`; network work runs in
 goroutines that `app.Post` their results back.
 

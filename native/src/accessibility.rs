@@ -458,6 +458,9 @@ impl AccessibilityTree {
         if let Some(selected) = control.selected {
             node.set_selected(selected);
         }
+        if control.multiselectable {
+            node.set_multiselectable();
+        }
         if let Some(expanded) = control.expanded {
             node.set_expanded(expanded);
         }
@@ -1365,6 +1368,30 @@ mod tests {
         assert_eq!(day.role(), Role::GridCell);
         assert_eq!(day.label(), Some("2026-03-02"));
         assert_eq!(day.is_selected(), Some(true));
+    }
+
+    #[test]
+    fn a_multiselectable_tree_says_so_and_a_single_select_one_does_not() {
+        let root = node(json!({
+            "id":"root","kind":"window","children":[
+                {"id":"files","kind":"column","control":{"role":"tree","label":"Files","multiselectable":true},"children":[
+                    {"id":"a","kind":"pressable","control":{"role":"treeitem","label":"a.ts","selected":true},"children":[]},
+                    {"id":"b","kind":"pressable","control":{"role":"treeitem","label":"b.ts","selected":false},"children":[]}
+                ]},
+                {"id":"single","kind":"column","control":{"role":"tree","label":"Single"},"children":[]}
+            ]
+        }));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        let ids = &builder.ids;
+
+        assert!(by_id[&ids["files"]].is_multiselectable());
+        assert!(!by_id[&ids["single"]].is_multiselectable());
+        assert_eq!(by_id[&ids["a"]].is_selected(), Some(true));
+        assert_eq!(by_id[&ids["b"]].is_selected(), Some(false));
     }
 
     #[test]

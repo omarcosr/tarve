@@ -98,7 +98,7 @@ const COPIED_PROPS = [
 ] as const;
 /** Handlers and the node flag each turns on (unless the flag is a prop given): native sends those events only to nodes with it. */
 const HANDLER_FLAGS = [
-  ["onFocusEnter", "reportFocusWithin"], ["onFocusLeave", "reportFocusWithin"],
+  ["onFocusEnter", "reportFocusWithin"], ["onFocusLeave", "reportFocusWithin"], ["onTypeAhead", "reportTypeAhead"],
   ["onDataDragEnter", "dataDropTarget"], ["onDataDragOver", "dataDropTarget"], ["onDataDragLeave", "dataDropTarget"], ["onDataDrop", "dataDropTarget"],
 ] as const;
 

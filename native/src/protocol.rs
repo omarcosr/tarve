@@ -72,6 +72,10 @@ pub struct Control {
     pub description: String,
     #[serde(default)]
     pub sort_direction: String,
+    /// A tree, grid or list whose items can be selected together (`aria-multiselectable`):
+    /// Shift with the moving keys, Ctrl/Cmd+Space and Select All reach the focused item.
+    #[serde(default)]
+    pub multiselectable: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -552,6 +556,9 @@ pub struct NodeExtra {
     pub drop_effect: Option<DropEffect>,
     /// A `<scene>`'s settings and its entities' (camera, light, mesh, …) properties.
     pub scene3d: Value,
+    /// Emit `typeAhead` with the text typed while a control in its subtree (or itself) has
+    /// focus: the collection holding the control finds the item it names.
+    pub report_type_ahead: bool,
     /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
     pub unknown: [Option<Box<str>>; 3],
 }
@@ -588,6 +595,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     data_drop_target: false,
     drop_effect: None,
     scene3d: Value::Null,
+    report_type_ahead: false,
     unknown: [None, None, None],
 };
 
@@ -1079,6 +1087,8 @@ struct NodeJson {
     pub disable_auto_dimming: bool,
     #[serde(default)]
     pub report_focus_within: bool,
+    #[serde(default)]
+    pub report_type_ahead: bool,
 }
 
 fn default_true() -> bool {
@@ -1139,6 +1149,7 @@ impl From<NodeJson> for Node {
             data_drop_target: json.data_drop_target,
             drop_effect: json.drop_effect,
             scene3d: json.scene3d,
+            report_type_ahead: json.report_type_ahead,
             unknown: [
                 unknown(kind != NodeKind::Unknown, json.kind),
                 unknown(input_type != InputType::Unknown, json.input_type),
@@ -1269,6 +1280,7 @@ struct NodeJsonRef<'a> {
     inert: bool,
     disable_auto_dimming: bool,
     report_focus_within: bool,
+    report_type_ahead: bool,
 }
 
 impl<'a> From<&'a Node> for NodeJsonRef<'a> {
@@ -1343,6 +1355,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             inert: node.inert,
             disable_auto_dimming: node.disable_auto_dimming,
             report_focus_within: node.report_focus_within,
+            report_type_ahead: extra.report_type_ahead,
         }
     }
 }

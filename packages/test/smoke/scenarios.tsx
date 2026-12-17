@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Button, Checkbox, Column, Field, Input, Row, Scroll, Switch, Text, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
+import { Button, Checkbox, Column, DataGrid, Field, Input, Row, Scroll, Switch, Text, TreeView, View, Window, darkTheme, type RgbaImage } from "@tarve/core";
 import { renderToRgba } from "@tarve/headless";
 import counterSnapshot from "../__snapshots__/counter.png" with { type: "file" };
 import { fireEvent, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
@@ -230,6 +230,41 @@ export const scenarios: Scenario[] = [
       const stopped = offset;
       await view.advance(200);
       equal(offset, stopped, "offset after the drag left");
+    },
+  },
+  {
+    name: "collections: type-ahead moves focus, a multiselectable tree extends and selects all",
+    async run() {
+      let selected: string[] = [];
+      const changes: string[] = [];
+      const view = await render(() => (
+        <TreeView id="t" selectionMode="multiple" selectedIds={selected} expandedIds={["src"]}
+          onSelectionChange={(ids) => { changes.push(ids.join(",")); selected = ids; }}
+          nodes={[
+            { id: "src", label: "src", children: [{ id: "a", label: "a.ts" }, { id: "b", label: "b.ts", disabled: true }, { id: "c", label: "c.ts" }] },
+            { id: "readme", label: "README" },
+          ]} />
+      ));
+      const focused = async () => (await view.app.inspect()).focused;
+      await fireEvent.click("t-node-a");
+      await fireEvent.type("t-node-a", "re");
+      equal(await focused(), "t-node-readme", "focus after typing re");
+      await fireEvent.key("ShiftArrowUp");
+      equal(await focused(), "t-node-c", "focus after Shift+Up");
+      await fireEvent.key("SelectAll");
+      equal(changes.join(" | "), "a | a,c | src,a,c,readme", "selection changes");
+      equal(view.getByTestId("t").node.control?.multiselectable, true, "multiselectable");
+      equal(view.getByTestId("t-node-readme").selected, true, "README selected");
+
+      const rows = Array.from({ length: 100 }, (_, id) => ({ id, name: id === 80 ? "Émile" : `item ${id}` }));
+      let offset = 0;
+      const grid = await render(() => (
+        <DataGrid id="g" rows={rows} rowKey={(row) => row.id} height={200} rowHeight={40} offset={offset}
+          onScroll={(next) => (offset = next)} columns={[{ key: "name", header: "Name" }]} />
+      ));
+      equal(grid.element("g-row-80"), undefined, "row 80 mounted before typing");
+      await grid.fireEvent.type("g-row-0", "e");
+      equal((await grid.app.inspect()).focused, "g-row-80", "focus after typing e in the grid");
     },
   },
   {

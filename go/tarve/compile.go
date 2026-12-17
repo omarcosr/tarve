@@ -406,20 +406,20 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	// One pass over the props: a node has a few, and the compiler asks about thirty.
 	var (
-		id                                         string
-		style                                      S
-		rawControl                                 any
-		children                                   Child
-		handlers                                   Handlers
-		fields                                     map[string]any
-		rovingTrue, notFocusable, focusableTrue    bool
-		keys                                       bool
-		drop, fileDrop, size, pointer, closeHandle bool
-		selection, focusWithin, dataDrop           bool
-		hasDropTarget, hasFileDropTarget           bool
-		hasDataDropTarget                          bool
-		pointerHandlers                            int
-		uaMargin                                   float64
+		id                                          string
+		style                                       S
+		rawControl                                  any
+		children                                    Child
+		handlers                                    Handlers
+		fields                                      map[string]any
+		rovingTrue, notFocusable, focusableTrue     bool
+		keys                                        bool
+		drop, fileDrop, size, pointer, closeHandle  bool
+		selection, focusWithin, typeAhead, dataDrop bool
+		hasDropTarget, hasFileDropTarget            bool
+		hasDataDropTarget                           bool
+		pointerHandlers                             int
+		uaMargin                                    float64
 	)
 	setField := func(k string, v any) {
 		if fields == nil {
@@ -497,6 +497,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					selection = true
 				case "onFocusEnter", "onFocusLeave":
 					focusWithin = true
+				case "onTypeAhead":
+					typeAhead = true
 				case "onCloseRequest":
 					closeHandle = true
 				case "onKeyDown":
@@ -645,6 +647,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	if focusWithin {
 		node.set("reportFocusWithin", true)
+	}
+	if typeAhead {
+		node.set("reportTypeAhead", true)
 	}
 	if isRichLeaf {
 		syntax := map[string]any{}

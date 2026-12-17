@@ -19,7 +19,7 @@ Status of `Input`/`TextArea` editing in `native/src/tree.rs` before any move to 
 | Shift+movement extends selection | `key` (`selecting`) | `ShiftArrow*`, `ShiftWord*` | yes |
 | Select all | `key` | yes | yes |
 | Backspace/Delete, by grapheme and by word | `key` | Backspace, word variants, `delete_removes_the_grapheme_after_the_caret_or_the_selection` | yes |
-| Typing/paste replaces the selection | `type_text` | indirect (IME, OTP) | yes (`insert_or_replace_selection`) |
+| Typing/paste replaces the selection | `insert_text` (`type_text` sends text typed outside a field to the collection's type-ahead) | indirect (IME, OTP) | yes (`insert_or_replace_selection`) |
 | Enter: newline (textarea), submit (input, `submitOnEnter`, `Mod+Enter`) | `key` | `input_and_textarea_emit_explicit_submit_events` | no — app policy |
 | Undo/redo with typing coalescing, pauses, delete/paste groups | `undo_edit`, `commit_edit` | 5 `native_undo_*` tests | **no undo** |
 | Controlled value: reject/revert, reset history on external change | `commit_edit`, `revert_rejected_edit`, `set_input` | `rejected_controlled_edit_…`, `native_undo_history_resets_…` | no — app policy |

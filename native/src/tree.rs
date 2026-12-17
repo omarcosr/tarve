@@ -30,6 +30,7 @@ use vello::{
 };
 mod boundaries;
 mod canvas_nodes;
+mod collection;
 mod css_layout;
 mod edit_menu;
 pub use edit_menu::EditAction;
@@ -997,6 +998,8 @@ struct PendingRoving {
     target: RovingTarget,
     /// The scroll offset asked for; the list renders it as its `virtualList` control value.
     offset: f64,
+    /// The Shift key that moved it, which the row it lands on gets (`multiselect_key`).
+    extend: Option<String>,
 }
 
 /// Rows a virtual list has not mounted before (`.0`) and after (`.1`) the ones it has.
@@ -2047,6 +2050,8 @@ pub struct Tree {
     scroll_requests: Vec<(String, Option<f64>, Option<f64>, bool)>,
     /// The grid row a key went to, until an update mounts it (`rove_grid`).
     pending_roving: Option<PendingRoving>,
+    /// The type-ahead string being typed in a collection (`collection::type_ahead`).
+    type_ahead: Option<collection::TypeAhead>,
     /// The scroll areas a pixel-scroll gesture (a swipe and its fling) moves, per axis, fixed
     /// by its first event: content sliding under a still finger never takes the scroll over.
     pub(crate) wheel_latch: Option<[Option<String>; 2]>,
@@ -2976,6 +2981,7 @@ impl Tree {
             scroll_animations: HashMap::default(),
             scroll_requests: Vec::new(),
             pending_roving: None,
+            type_ahead: None,
             wheel_latch: None,
             wheel_latch_at: None,
             overscroll: overscroll::State::default(),
@@ -9106,8 +9112,11 @@ impl Tree {
     /// Up/Down/Home/End/PageUp/PageDown on a row of a vertical grid: the row beside it, the first
     /// or last, the one a page of its scroll area on. A virtual list mounts only the rows near its
     /// viewport: one it has not mounted is scrolled to, and takes focus when the update that
-    /// mounts it is laid out (`resolve_pending_roving`).
+    /// mounts it is laid out (`resolve_pending_roving`). With Shift (a multiselectable
+    /// collection's, `multiselect_key`) the row it lands on gets the key too.
     fn rove_grid(&mut self, id: &str, group: &str, key: &str) -> Vec<Event> {
+        let extend = key.starts_with("Shift").then(|| key.to_string());
+        let key = key.strip_prefix("Shift").unwrap_or(key);
         let mut scroll = None;
         let mut ancestor = self.entries[id].parent;
         while let Some(parent) = ancestor {
@@ -9164,9 +9173,15 @@ impl Tree {
             if target == id {
                 return vec![];
             }
-            return self.focus(&target).map_or_else(Vec::new, |blurred| {
-                vec![json_event!({"type":"blur", "id":blurred})]
-            });
+            let mut events: Vec<Event> = self
+                .focus(&target)
+                .map(|blurred| json_event!({"type":"blur", "id":blurred}))
+                .into_iter()
+                .collect();
+            if let Some(key) = extend {
+                events.push(json_event!({"type":"key", "id":target, "key":key}));
+            }
+            return events;
         }
         let (Some(scroll), Some((from, to))) = (scroll, unmounted) else {
             return vec![];
@@ -9177,6 +9192,7 @@ impl Tree {
             offset: self.entries[&scroll].scroll,
             scroll,
             target,
+            extend,
         });
         events
     }
@@ -9251,6 +9267,9 @@ impl Tree {
             .into_iter()
             .collect();
         events.extend(self.pending_interaction_events.split_off(queued));
+        if let Some(key) = pending.extend {
+            events.push(json_event!({"type":"key", "id":target, "key":key}));
+        }
         self.pending_layout_events.extend(events);
     }
     fn focus_order(&self) -> Vec<String> {
@@ -11241,6 +11260,7 @@ impl Tree {
         } else {
             key
         };
+        let key = self.plain_mod_space(key);
         // `onKeyDown` of a focused field or focus target: queued, so it follows what the key did.
         if let Some(id) = self.focused.as_deref().filter(|id| {
             self.entries
@@ -11346,6 +11366,9 @@ impl Tree {
                 self.ime_cancel();
             }
         }
+        if let Some(events) = self.multiselect_key(&id, key) {
+            return events;
+        }
         if self.entries[&id]
             .node
             .extra()
@@ -11403,6 +11426,9 @@ impl Tree {
             && matches!(key, "ArrowDown" | "ArrowUp" | "Home" | "End" | "Escape")
         {
             return vec![json_event!({"type":"key", "id":id, "key":key})];
+        }
+        if matches!(key, "Space" | "ShiftSpace") && !editable_focus && self.space_types_ahead(&id) {
+            return vec![];
         }
         let node = &self.entries[&id].node;
         let is_link = node
@@ -11775,10 +11801,30 @@ impl Tree {
         self.dirty.full_paint = true;
         vec![]
     }
+    /// Text typed on the keyboard: into the focused text field, or, while something else has
+    /// focus, the type-ahead of the collection holding it (`collection::type_ahead`).
     pub fn type_text(&mut self, text: &str) -> Vec<Event> {
         if self.edit_menu_open() {
             return vec![];
         }
+        match self.focused.clone() {
+            Some(id) if !self.text_field_focused() => {
+                self.vertical_goal = None;
+                self.ime_cancel();
+                self.type_ahead(&id, text)
+            }
+            _ => self.insert_text(text),
+        }
+    }
+    /// Whether the node with focus is a text field (read-only or not).
+    pub(crate) fn text_field_focused(&self) -> bool {
+        self.focused
+            .as_deref()
+            .and_then(|id| self.entries.get(id))
+            .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"))
+    }
+    /// `text` into the focused text field, typed or pasted; nothing when no field has focus.
+    pub fn insert_text(&mut self, text: &str) -> Vec<Event> {
         self.vertical_goal = None;
         self.ime_cancel();
         let Some(id) = self.focused.clone() else {

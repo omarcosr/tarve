@@ -1,7 +1,8 @@
-import { jsx, type BaseProps, type Child, type SizeEvent, type VNode } from "./jsx-runtime";
+import { jsx, type BaseProps, type Child, type SizeEvent, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import type { ScrollInfo, VirtualListMeasurement } from "./protocol";
 import { Column, Row, Scroll } from "./components";
-import { currentRenderScope } from "./render-scope";
+import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
+import { typeAheadFind, typeAheadNames } from "./typeahead";
 import { forgetHeight, itemLayout, itemToken, layoutIndex, observeLogicalKey, pruneLogicalHeights, rememberHeight, variableState, variableStore, windowedOffsets } from "./variable-list-state";
 
 export interface VirtualListProps<T> extends BaseProps {
@@ -20,6 +21,57 @@ export interface VirtualListProps<T> extends BaseProps {
   onScroll: (offset: number, max: number, info: ScrollInfo) => void;
   /** The viewport takes keyboard focus (a press inside it, Tab): the arrows, Page Up/Down, Space and Home/End scroll it. */
   focusable?: boolean;
+  /**
+   * Type-ahead over every item, mounted or not: an item's name, which typing while an item has
+   * focus matches (`undefined` for one it skips, a disabled one). Needs `itemFocusId`. Read when
+   * a key first needs it, then kept while `items` is the same array.
+   */
+  typeAheadLabel?: (item: T, index: number) => string | undefined;
+  /** With `typeAheadLabel`: the id of the node in an item that takes its focus. */
+  itemFocusId?: (item: T, index: number) => string;
+}
+
+/**
+ * The `onTypeAhead` of a list of `count` items whose names `starts` matches (`typeAheadNames`):
+ * focus goes to the next item the text names, after `reveal` mounted it when the list has not.
+ * The item with focus is a mounted one: those from `start` to `end`, or `retained`, which the
+ * list keeps mounted out of its window.
+ */
+function listTypeAhead(count: number, starts: (index: number, needle: string) => boolean, focusId: (index: number) => string,
+  start: number, end: number, retained: number, reveal: (index: number) => void): (event: TypeAheadEvent) => void {
+  const scope = currentRenderScope();
+  return ({ query, target }) => {
+    let from = retained >= 0 && focusId(retained) === target ? retained : -1;
+    for (let index = start; from < 0 && index < end; index++) if (focusId(index) === target) from = index;
+    const index = typeAheadFind(query, count, starts, from);
+    if (index < 0) return;
+    reveal(index);
+    requestFocus(scope, focusId(index));
+  };
+}
+
+/** The items a fixed-height list mounts at `offset`, and the offset it shows. */
+function fixedWindow(count: number, itemHeight: number, height: number, offset: number, overscan: number) {
+  const total = count * itemHeight;
+  const scroll = Math.min(offset, Math.max(0, total - height));
+  const start = Math.max(0, Math.floor(scroll / itemHeight) - overscan);
+  const end = Math.min(count, Math.ceil((scroll + height) / itemHeight) + overscan);
+  return { total, scroll, start, end };
+}
+
+/**
+ * The `onTypeAhead` of a fixed-height list (`listTypeAhead`). An item out of view scrolls in, as
+ * focus would scroll it: the least that shows it, which the offset the owner keeps takes before
+ * the item is focused.
+ */
+export function fixedListTypeAhead(count: number, starts: (index: number, needle: string) => boolean, focusId: (index: number) => string,
+  { itemHeight, height, offset, overscan, onScroll }: Pick<VirtualListProps<unknown>, "itemHeight" | "offset" | "onScroll"> & { height: number; overscan: number }): (event: TypeAheadEvent) => void {
+  const { total, scroll, start, end } = fixedWindow(count, itemHeight, height, offset, overscan);
+  return listTypeAhead(count, starts, focusId, start, end, -1, index => {
+    const top = index * itemHeight;
+    const next = Math.min(Math.max(scroll, top + itemHeight - height), top);
+    if (next !== scroll) onScroll(next, Math.max(0, total - height), { source: "program" });
+  });
 }
 
 export interface VariableVirtualListProps<T> extends Omit<VirtualListProps<T>, "itemHeight" | "keyForItem"> {
@@ -32,7 +84,8 @@ export interface VariableVirtualListProps<T> extends Omit<VirtualListProps<T>, "
   followTail?: boolean;
 }
 
-export interface WindowedVirtualListProps<T> extends Omit<VariableVirtualListProps<T>, "overscan"> {
+/** Its items are only the mounted window: type-ahead has no names for the rest. */
+export interface WindowedVirtualListProps<T> extends Omit<VariableVirtualListProps<T>, "overscan" | "typeAheadLabel" | "itemFocusId"> {
   /** Total logical row count; `items` contains only the mounted window. */
   itemCount: number;
   /** Logical index represented by `items[0]`. */
@@ -81,16 +134,13 @@ function viewportStyle(style: BaseProps["style"], height: number): BaseProps["st
 }
 
 function fixedVirtualList<T>({
-  items, itemHeight, height = FILL_ESTIMATE, offset, overscan = 2, keyForItem, renderItem, onScroll, style, ...props
+  items, itemHeight, height = FILL_ESTIMATE, offset, overscan = 2, keyForItem, renderItem, onScroll, typeAheadLabel, itemFocusId, style, ...props
 }: VirtualListProps<T>): VNode {
   if (![itemHeight, height, offset, overscan].every(Number.isFinite)
     || itemHeight <= 0 || height <= 0 || offset < 0 || overscan < 0 || !Number.isInteger(overscan)) {
     throw new RangeError("VirtualList requires positive fixed heights, a nonnegative offset and integer overscan");
   }
-  const total = items.length * itemHeight;
-  const scroll = Math.min(offset, Math.max(0, total - height));
-  const start = Math.max(0, Math.floor(scroll / itemHeight) - overscan);
-  const end = Math.min(items.length, Math.ceil((scroll + height) / itemHeight) + overscan);
+  const { scroll, start, end } = fixedWindow(items.length, itemHeight, height, offset, overscan);
   const rows: VNode[] = [];
   for (let index = start; index < end; index++) {
     const item = items[index];
@@ -99,7 +149,11 @@ function fixedVirtualList<T>({
       children: renderItem(item, index),
     }, keyForItem?.(item, index) ?? index));
   }
-  return jsx(Scroll, { ...props, onScroll, control: { role: "virtualList", value: scroll }, style: viewportStyle(style, height),
+  const onTypeAhead = typeAheadLabel && itemFocusId
+    ? fixedListTypeAhead(items.length, typeAheadNames(items, componentPath(), index => typeAheadLabel(items[index]!, index)),
+      index => itemFocusId(items[index]!, index), { itemHeight, height, offset, overscan, onScroll })
+    : undefined;
+  return jsx(Scroll, { ...props, onScroll, ...(onTypeAhead ? { onTypeAhead } : {}), control: { role: "virtualList", value: scroll }, style: viewportStyle(style, height),
     children: jsx(Column, { style: { width: "100%" }, children: [
       start > 0 ? jsx(Row, { style: { height: start * itemHeight, shrink: 0 } }, "before") : null,
       ...rows,
@@ -110,7 +164,7 @@ function fixedVirtualList<T>({
 
 function variableVirtualList<T>({
   id, items, estimatedItemHeight, height = FILL_ESTIMATE, offset, overscan = 2, keyForItem, renderItem, onScroll,
-  alignment = "top", followTail = false, style, ...props
+  alignment = "top", followTail = false, typeAheadLabel, itemFocusId, style, ...props
 }: VariableVirtualListProps<T>): VNode {
   if (![estimatedItemHeight, height, offset, overscan].every(Number.isFinite)
     || estimatedItemHeight <= 0 || height <= 0 || offset < 0 || overscan < 0 || !Number.isInteger(overscan)) {
@@ -259,6 +313,14 @@ function variableVirtualList<T>({
     const index = rowIndexByKey.get(key);
     if (index !== undefined) state.retainedRow = { key, index, vnode: rows[index - start]! };
   };
+  // An item out of view scrolls to the top, as scrollToItem does, in the render that focuses it.
+  const onTypeAhead = typeAheadLabel && itemFocusId
+    ? listTypeAhead(items.length, typeAheadNames(items, componentPath(), index => typeAheadLabel(items[index]!, index)),
+      index => itemFocusId(items[index]!, index), start, end, retainedIndex, index => {
+        if (index >= firstVisible && index < lastVisible) return;
+        onVirtualListScrollToItem(index, 0);
+      })
+    : undefined;
 
   return jsx(Scroll, {
     ...props,
@@ -267,6 +329,7 @@ function variableVirtualList<T>({
     onVirtualListLayout,
     onVirtualListScrollToItem,
     onVirtualListFocus,
+    ...(onTypeAhead ? { onTypeAhead } : {}),
     control: { role: "virtualList", value: scroll },
     virtualList: {
       estimatedItemHeight,
