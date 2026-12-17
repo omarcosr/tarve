@@ -1,4 +1,4 @@
-//! CSS inheritance the tree resolves: `currentColor` and `pointer-events`.
+//! CSS inheritance the tree resolves: `currentColor`, `pointer-events` and `visibility`.
 use super::*;
 
 impl Tree {
@@ -32,12 +32,21 @@ impl Tree {
         }
     }
 
+    /// What `entry` passes the pointer through for, from what its parent did (`inherited`):
+    /// its `pointer-events` and its `visibility`, each inheriting on its own.
+    pub(super) fn pointer_pass(&self, entry: &Entry, inherited: PointerPass) -> PointerPass {
+        PointerPass {
+            muted: Self::pointer_muted(&entry.node, inherited.muted),
+            hidden: self.hidden_in(entry, inherited.hidden),
+        }
+    }
+
     /// What the nodes holding the portal layer `id` give it: it is hit-tested on its own, apart
     /// from them, as if they held it where it is drawn.
     pub(super) fn layer_pointer(&self, id: &str) -> LayerPointer {
         let mut layer = LayerPointer::default();
-        // `pointer-events` inherits: the nearest value set above the layer.
-        let mut muted = None;
+        // `pointer-events` and `visibility` inherit: the nearest value set above the layer.
+        let (mut muted, mut hidden) = (None, None);
         let mut current = self.entries.get(id).and_then(|entry| entry.parent);
         while let Some(key) = current {
             let Some(entry) = self.entries.get(key) else {
@@ -53,10 +62,32 @@ impl Tree {
                     .and_then(Value::as_str)
                     .map(|value| value == "none");
             }
+            if hidden.is_none() {
+                hidden = self.own_hidden(entry);
+            }
             current = entry.parent;
         }
-        layer.muted = muted.unwrap_or(false);
+        layer.pass = PointerPass {
+            muted: muted.unwrap_or(false),
+            hidden: hidden.unwrap_or(false),
+        };
         layer
+    }
+}
+
+/// What a box passes the pointer through for, inherited down the tree: `pointer-events: none`
+/// (`muted`) and `visibility: hidden` (`hidden`). Either keeps the box itself from taking it;
+/// what it holds may still.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct PointerPass {
+    pub muted: bool,
+    pub hidden: bool,
+}
+
+impl PointerPass {
+    /// Whether the box lets the pointer through.
+    pub fn passes(self) -> bool {
+        self.muted || self.hidden
     }
 }
 
@@ -67,8 +98,8 @@ pub(super) struct LayerPointer {
     pub inert: bool,
     /// One is disabled: nothing in the layer takes a press or a hover style.
     pub disabled: bool,
-    /// `pointer-events` leaves the layer muted.
-    pub muted: bool,
+    /// What the layer's holders leave it passing the pointer through for.
+    pub pass: PointerPass,
 }
 
 impl LayerPointer {

@@ -33,15 +33,17 @@ const CLASSES = [
   // sizing
   "w-full", "w-1/2", "w-3/4", "w-64", "w-xs", "w-lg", "h-10", "h-screen", "min-w-0", "min-w-sm", "max-w-md", "max-w-3xs", "max-w-none", "size-12", "min-h-40",
   // flex
-  "flex", "inline-flex", "block", "hidden", "flex-col", "flex-row-reverse", "flex-wrap", "flex-nowrap",
+  "flex", "inline-flex", "block", "hidden", "flex-col", "flex-row-reverse", "flex-wrap", "flex-nowrap", "flex-wrap-reverse",
+  "order-1", "-order-2", "order-12", "order-[13]", "order-first", "order-last", "order-none",
   "flex-1", "flex-auto", "flex-initial", "flex-none", "grow", "grow-0", "shrink", "shrink-0", "basis-1/2",
   "items-start", "items-center", "items-end", "items-stretch",
   "justify-start", "justify-center", "justify-end", "justify-between", "justify-around", "justify-evenly",
   "gap-2", "gap-px", "gap-x-6", "gap-y-2",
   // grid
   "grid", "grid-cols-4", "col-span-2", "col-span-full", "row-span-3",
-  // position
-  "relative", "absolute", "static", "inset-0", "inset-x-0", "inset-y-2", "top-1/2", "-left-2", "right-4", "bottom-0", "start-2", "end-0", "z-10", "-z-10", "z-50", "sr-only",
+  "grid-flow-row", "grid-flow-col", "grid-flow-dense", "grid-flow-row-dense", "grid-flow-col-dense",
+  // position and visibility
+  "relative", "absolute", "static", "sticky", "top-0", "-top-1", "invisible", "visible", "inset-0", "inset-x-0", "inset-y-2", "top-1/2", "-left-2", "right-4", "bottom-0", "start-2", "end-0", "z-10", "-z-10", "z-50", "sr-only",
   // typography
   "text-xs", "text-sm", "text-base", "text-lg", "text-xl", "text-2xl", "text-4xl",
   "font-thin", "font-light", "font-normal", "font-medium", "font-semibold", "font-bold", "font-black",
@@ -403,13 +405,17 @@ function toCss(style: Style | StateStyle): Decls {
   if (s.columnGap !== undefined) out["column-gap"] = String(s.columnGap);
   if (s.display !== undefined) out.display = s.display;
   if (s.direction !== undefined) out["flex-direction"] = s.direction;
-  if (s.wrap !== undefined) out["flex-wrap"] = s.wrap ? "wrap" : "nowrap";
-  if (s.align !== undefined) out["align-items"] = s.align === "start" || s.align === "end" ? `flex-${s.align}` : s.align;
+  if (s.wrap !== undefined) out["flex-wrap"] = s.wrap === "reverse" ? "wrap-reverse" : s.wrap ? "wrap" : "nowrap";
+  if (s.order !== undefined) out.order = String(s.order);
+  if (s.autoFlow !== undefined) out["grid-auto-flow"] = s.autoFlow;
+  if (s.visibility !== undefined) out.visibility = s.visibility;
+  if (s.align !== undefined) out["align-items"] = s.align;
   if (s.group) out["--tw-group"] = "true";
-  if (s.justify !== undefined) out["justify-content"] = { start: "flex-start", end: "flex-end", center: "center", between: "space-between", around: "space-around", evenly: "space-evenly", stretch: "stretch" }[s.justify];
-  const edges = (value: string) => value === "start" || value === "end" ? `flex-${value}` : value;
-  if (s.alignSelf !== undefined) out["align-self"] = edges(s.alignSelf);
-  if (s.alignContent !== undefined) out["align-content"] = { start: "flex-start", end: "flex-end", center: "center", stretch: "stretch", between: "space-between", around: "space-around", evenly: "space-evenly" }[s.alignContent];
+  const spaces = (value: string) => ({ between: "space-between", around: "space-around", evenly: "space-evenly" })[value] ?? value;
+  // Tarve's own `justify: "start"` is CSS `flex-start` (its default, `normal`, in a flex box).
+  if (s.justify !== undefined) out["justify-content"] = s.justify === "start" ? "flex-start" : spaces(s.justify);
+  if (s.alignSelf !== undefined) out["align-self"] = s.alignSelf;
+  if (s.alignContent !== undefined) out["align-content"] = spaces(s.alignContent);
   if (s.justifyItems !== undefined) out["justify-items"] = s.justifyItems;
   if (s.justifySelf !== undefined) out["justify-self"] = s.justifySelf;
   if (s.flex !== undefined) out.flex = typeof s.flex === "number" ? `${s.flex} 1 0` : s.flex;

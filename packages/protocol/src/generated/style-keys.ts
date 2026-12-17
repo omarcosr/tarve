@@ -200,6 +200,9 @@ export const STYLE_KEYS = [
   "contrastMore",
   "forcedColors",
   "notForcedColors",
+  "order",
+  "visibility",
+  "autoFlow",
 ] as const;
 export type StyleKey = (typeof STYLE_KEYS)[number];
 
@@ -247,6 +250,7 @@ export const STATE_STYLE_KEYS = [
   "textDecorationColor",
   "textDecorationThickness",
   "textUnderlineOffset",
+  "visibility",
 ] as const;
 export type StateStyleKey = (typeof STATE_STYLE_KEYS)[number];
 
@@ -364,7 +368,7 @@ export const STYLE_KEY_KINDS = {
   bottom: "length",
   left: "length",
   direction: "enum",
-  wrap: "bool",
+  wrap: "mixed",
   gap: "number",
   rowGap: "number",
   columnGap: "number",
@@ -505,6 +509,9 @@ export const STYLE_KEY_KINDS = {
   contrastMore: "style",
   forcedColors: "style",
   notForcedColors: "style",
+  order: "number",
+  visibility: "enum",
+  autoFlow: "enum",
 } as const;
 
 /** The accepted strings of each enum key. */
@@ -513,14 +520,14 @@ export const STYLE_ENUMS = {
   outlineStyle: ["dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset", "none", "hidden"],
   textDecoration: ["none", "underline", "overline", "line-through"],
   boxSizing: ["border-box", "content-box"],
-  position: ["relative", "absolute"],
+  position: ["relative", "absolute", "sticky"],
   direction: ["row", "row-reverse", "column", "column-reverse"],
-  align: ["start", "center", "end", "stretch", "baseline"],
-  justify: ["start", "center", "end", "between", "around", "evenly", "stretch"],
-  alignSelf: ["start", "center", "end", "stretch", "baseline"],
-  alignContent: ["start", "center", "end", "stretch", "between", "around", "evenly"],
+  align: ["start", "center", "end", "stretch", "baseline", "flex-start", "flex-end"],
+  justify: ["start", "center", "end", "between", "around", "evenly", "stretch", "flex-start", "flex-end"],
+  alignSelf: ["start", "center", "end", "stretch", "baseline", "flex-start", "flex-end"],
+  alignContent: ["start", "center", "end", "stretch", "between", "around", "evenly", "flex-start", "flex-end"],
   justifyItems: ["start", "center", "end", "stretch"],
-  justifySelf: ["start", "center", "end", "stretch"],
+  justifySelf: ["start", "center", "end", "stretch", "flex-start", "flex-end"],
   display: ["flex", "grid", "block", "none"],
   cursor: ["auto", "none", "default", "pointer", "text", "vertical-text", "move", "grab", "grabbing", "not-allowed", "no-drop", "wait", "progress", "help", "crosshair", "copy", "alias", "context-menu", "cell", "zoom-in", "zoom-out", "col-resize", "row-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "all-scroll"],
   overflow: ["visible", "hidden", "clip"],
@@ -537,6 +544,8 @@ export const STYLE_ENUMS = {
   wordBreak: ["normal", "break-all", "keep-all"],
   overflowWrap: ["normal", "anywhere", "break-word"],
   textDirection: ["ltr", "rtl"],
+  visibility: ["visible", "hidden"],
+  autoFlow: ["row", "column", "dense", "row dense", "column dense"],
 } as const;
 
 /** Properties `motionFrom` and AnimatePresence enter/exit values take. */
@@ -567,6 +576,7 @@ export const MOTION_PROPERTIES = [
   "textShadow",
   "transform",
   "glass",
+  "visibility",
 ] as const;
 /** `transition.*.easing` and `animation.easing` values. */
 export const MOTION_EASINGS = [

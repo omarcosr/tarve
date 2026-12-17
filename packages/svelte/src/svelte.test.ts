@@ -510,7 +510,7 @@ describe("@tarve/svelte", () => {
     expect("inline" in badge.style!).toBe(false);
     // A flex <p> with an icon and text keeps both on one line, aligned as its CSS says.
     const tip = find(root, node => node.id === "tip")!;
-    expect(tip.style).toMatchObject({ wrap: false, align: "start", direction: "row" });
+    expect(tip.style).toMatchObject({ wrap: false, align: "flex-start", direction: "row" });
     // A flex text element is a box centring its text.
     const num = find(root, node => node.id === "num")!;
     expect(num.kind).not.toBe("text");

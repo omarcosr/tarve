@@ -76,7 +76,8 @@ func viewportStyle(style S, height float64) S {
 
 // VirtualList renders only the rows in view.
 // Props: id, count (item count), itemHeight (fixed) or estimatedItemHeight (variable), height (unset: fills its parent),
-// offset, overscan (2), keyForItem func(int) any, renderItem func(int) Child,
+// offset, overscan (2), keyForItem func(int) any, renderItem func(int) Child, header Child and headerHeight
+// (fixed lists: a header that stays at the top while the rows scroll under it),
 // onScroll func(offset, max float64, info ScrollInfo), alignment, followTail, style; other props go to the Scroll.
 // typeAheadLabel func(int) string with itemFocusId func(int) string: typing while an item has focus
 // moves it to the next item, mounted or not, whose name (typeAheadLabel; "" skips the item, a
@@ -118,7 +119,7 @@ func listRest(p Props) Props {
 	rest := Props{}
 	for k, v := range p {
 		switch k {
-		case "count", "itemHeight", "estimatedItemHeight", "height", "offset", "overscan", "keyForItem", "renderItem", "onScroll", "alignment", "followTail", "style",
+		case "count", "itemHeight", "estimatedItemHeight", "height", "offset", "overscan", "keyForItem", "renderItem", "onScroll", "alignment", "followTail", "header", "headerHeight", "style",
 			"typeAheadLabel", "itemFocusId":
 		default:
 			rest[k] = v
@@ -178,13 +179,21 @@ func fixedVirtualList(p Props) *VNode {
 	if itemHeight <= 0 || height <= 0 || offset < 0 {
 		panic("tarve: VirtualList requires positive fixed heights and a nonnegative offset")
 	}
+	headerHeight := numOr(p, "headerHeight", 0)
+	if headerHeight < 0 {
+		panic("tarve: VirtualList requires a nonnegative headerHeight")
+	}
 	keyFor, _ := p["keyForItem"].(func(int) any)
 	render, _ := p["renderItem"].(func(int) Child)
-	total := float64(count) * itemHeight
+	total := headerHeight + float64(count)*itemHeight
 	scroll := math.Min(offset, math.Max(0, total-height))
+	// The header covers the top of the viewport: the rows in view are the ones below it.
 	start := max(0, int(math.Floor(scroll/itemHeight))-overscan)
-	end := min(count, int(math.Ceil((scroll+height)/itemHeight))+overscan)
+	end := min(count, int(math.Ceil((scroll+height-headerHeight)/itemHeight))+overscan)
 	children := []Child{}
+	if header, ok := p["header"]; ok && header != nil {
+		children = append(children, Row(Props{"key": "header", "style": S{"position": "sticky", "top": 0, "width": "100%", "height": headerHeight, "shrink": 0}, "children": header}))
+	}
 	if start > 0 {
 		children = append(children, Row(Props{"key": "before", "style": S{"height": float64(start) * itemHeight, "shrink": 0}}))
 	} else {
@@ -208,7 +217,7 @@ func fixedVirtualList(p Props) *VNode {
 	// offset the owner keeps takes before the item is focused.
 	if onTypeAhead := listTypeAhead(p, count, start, end, -1, func(index int) {
 		top := float64(index) * itemHeight
-		next := math.Min(math.Max(scroll, top+itemHeight-height), top)
+		next := math.Min(math.Max(scroll, headerHeight+top+itemHeight-height), top)
 		if onScroll, ok := p["onScroll"].(func(float64, float64, ScrollInfo)); ok && next != scroll {
 			onScroll(next, math.Max(0, total-height), ScrollInfo{Source: "program"})
 		}

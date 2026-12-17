@@ -12,7 +12,7 @@ export type Renderer = "auto" | "gpu" | "cpu";
 /** Numeric properties: usable in `motionFrom` and AnimatePresence enter/exit values. */
 export type NumericMotionProperty = "width" | "height" | "top" | "right" | "bottom" | "left" | "opacity" | "radius";
 /** Colour and shadow properties also transition on hover/active/focus/disabled changes. */
-export type MotionProperty = NumericMotionProperty | "background" | "foreground" | "borderColor" | "boxShadow" | "textShadow" | "transform" | "glass";
+export type MotionProperty = NumericMotionProperty | "background" | "foreground" | "borderColor" | "boxShadow" | "textShadow" | "transform" | "glass" | "visibility";
 /**
  * `spring`: a damped spring with one soft overshoot, settled at the end of the duration.
  * `step-start` and `step-end`: CSS's, `steps(1, jump-start)` and `steps(1, jump-end)`.
@@ -151,6 +151,8 @@ export interface StateStyle {
   /** Colour, gradient object, or CSS `linear-gradient(…)` / `radial-gradient(…)` string. */
   background?: string | Gradient; foreground?: string | Gradient; borderColor?: string | Gradient; borderColors?: { top?: string; right?: string; bottom?: string; left?: string }; borderStyle?: BorderStyle; radius?: CornerRadius;
   opacity?: number;
+  /** CSS `visibility`: a hidden box keeps its space but isn't painted, hit, focused or announced; a `visible` descendant still shows. */
+  visibility?: "visible" | "hidden";
   outlineWidth?: number; outlineColor?: string; outlineOffset?: number; outlineRadius?: number; outlineStyle?: OutlineStyle;
   placeholderColor?: string; selectionColor?: string; caretColor?: string;
   scrollbarColor?: string; placeholderBackground?: string;
@@ -209,18 +211,25 @@ export interface Style extends StateStyle {
   flex?: number | string; grow?: number; basis?: Length | "auto"; shrink?: number; aspectRatio?: number;
   /** CSS `box-sizing`: `width`/`height` size the border box (Tarve's default) or the content box. */
   boxSizing?: "border-box" | "content-box";
-  position?: "relative" | "absolute"; top?: Length; right?: Length; bottom?: Length; left?: Length;
-  direction?: "row" | "row-reverse" | "column" | "column-reverse"; wrap?: boolean; gap?: number;
+  /**
+   * `sticky` keeps the box in flow and, as it scrolls, holds it within its `top`/`right`/`bottom`/`left`
+   * of the nearest scroll container while its containing block is in view (CSS `position: sticky`).
+   */
+  position?: "relative" | "absolute" | "sticky"; top?: Length; right?: Length; bottom?: Length; left?: Length;
+  /** CSS `flex-wrap`: `true` is `wrap`, `"reverse"` is `wrap-reverse` (lines stack from the cross end). */
+  direction?: "row" | "row-reverse" | "column" | "column-reverse"; wrap?: boolean | "reverse"; gap?: number;
+  /** CSS `order` of a flex or grid item: lower first, ties in document order. */
+  order?: number;
   /** CSS `row-gap` / `column-gap`; each falls back to `gap`. */
   rowGap?: number; columnGap?: number;
-  padding?: Insets; margin?: Margins; align?: "start" | "center" | "end" | "stretch" | "baseline";
+  padding?: Insets; margin?: Margins; align?: "start" | "center" | "end" | "stretch" | "baseline" | "flex-start" | "flex-end";
   /** CSS `justify-content`: `around` and `evenly` are `space-around` / `space-evenly`. */
-  justify?: "start" | "center" | "end" | "between" | "around" | "evenly" | "stretch";
+  justify?: "start" | "center" | "end" | "between" | "around" | "evenly" | "stretch" | "flex-start" | "flex-end";
   /** CSS `align-self`, `align-content`, `justify-items`, `justify-self`. */
-  alignSelf?: "start" | "center" | "end" | "stretch" | "baseline";
-  alignContent?: "start" | "center" | "end" | "stretch" | "between" | "around" | "evenly";
+  alignSelf?: "start" | "center" | "end" | "stretch" | "baseline" | "flex-start" | "flex-end";
+  alignContent?: "start" | "center" | "end" | "stretch" | "between" | "around" | "evenly" | "flex-start" | "flex-end";
   justifyItems?: "start" | "center" | "end" | "stretch";
-  justifySelf?: "start" | "center" | "end" | "stretch";
+  justifySelf?: "start" | "center" | "end" | "stretch" | "flex-start" | "flex-end";
   /** `block` stacks children and collapses adjacent vertical margins, as CSS block flow does. */
   display?: "flex" | "grid" | "block" | "none";
   /**
@@ -236,6 +245,8 @@ export interface Style extends StateStyle {
   rows?: number | string;
   /** CSS `grid-auto-rows` / `grid-auto-columns`: the size of implicit tracks (`30`, `"30px"`, `"minmax(0, 1fr)"`, `"auto"`). */
   autoRows?: number | string; autoColumns?: number | string;
+  /** CSS `grid-auto-flow`: fill rows (default) or columns; `dense` back-fills earlier holes. */
+  autoFlow?: "row" | "column" | "dense" | "row dense" | "column dense";
   zIndex?: number;
   /**
    * CSS `position-try-fallbacks` for a `portal` root: `"none"` or a comma-separated list of options,

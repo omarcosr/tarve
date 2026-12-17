@@ -212,6 +212,40 @@ fn long_lists_in_a_column_directly_in_a_scroll_or_out_of_order_paint_and_hit_as_
 }
 
 #[test]
+fn a_long_list_with_sticky_rows_stays_culled_and_paints_and_hits_as_every_row_does() {
+    let rows = || {
+        let rows = (0..300)
+            .map(|index| {
+                let background = ["#202020", "#404040"][index % 2];
+                let mut style = json!({"width":"100%","height":40,"shrink":0,
+                    "background":background});
+                if index % 50 == 0 {
+                    style["position"] = json!("sticky");
+                    style["top"] = json!(0);
+                    style["background"] = json!("#ff0000");
+                } else if index == 299 {
+                    style["position"] = json!("sticky");
+                    style["bottom"] = json!(0);
+                    style["background"] = json!("#0000ff");
+                }
+                node(&format!("row-{index}"), "pressable", style, vec![])
+            })
+            .collect();
+        vec![scroll("sticky", rows, true)]
+    };
+    let (mut ranged, mut walked) = trees(rows);
+    for offset in [0.0, 1000.0, 2010.0, 5000.0, 11_000.0] {
+        scroll_both(&mut ranged, &mut walked, &[("sticky", offset)]);
+        ranged.child_ranges_used.set(0);
+        assert_same(&mut ranged, &mut walked);
+        assert!(
+            ranged.child_ranges_used.get() > 0,
+            "the list is culled at {offset}"
+        );
+    }
+}
+
+#[test]
 fn a_transformed_control_elsewhere_leaves_a_long_list_culled() {
     let row = |list: &str, index: usize| {
         node(

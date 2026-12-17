@@ -193,6 +193,19 @@ var fixtures = map[string]func() Child{
 				Text(nil, "before"), E(fixtureThrower, nil)),
 			ErrorBoundary(Props{"fallback": Text(nil, "unused")}, Text(Props{"ref": NewRef[*Element]()}, "kept")))
 	},
+	"layout": func() Child {
+		return Window(Props{"title": "layout", "width": 800, "height": 600},
+			Scroll(Props{"id": "pane", "style": S{"height": 120}},
+				View(Props{"id": "head", "style": S{"position": "sticky", "top": 0, "background": "#111111"}}, Text(nil, "Head")),
+				View(Props{"id": "cells", "style": S{"display": "grid", "columns": 3, "autoFlow": "column dense"}},
+					View(Props{"id": "late", "style": S{"order": 2, "visibility": "hidden", "transition": S{"visibility": S{"duration": 200}}}}),
+					View(Props{"id": "shown", "style": S{"order": -1, "visibility": "visible"}})),
+				View(Props{"id": "foot", "style": S{"position": "sticky", "bottom": 4, "left": 2}})),
+			E("div", Props{"id": "lines", "style": S{"display": "flex", "flexWrap": "wrap-reverse"}}),
+			E("div", Props{"id": "wrapped", "style": S{"display": "flex", "flexWrap": "wrap"}}),
+			E("div", Props{"id": "flow", "style": S{"display": "grid", "gridAutoFlow": "row dense"}}),
+			View(Props{"id": "native", "style": S{"wrap": "reverse"}}))
+	},
 }
 
 var fixtureLabeled = NewComponent(func(props Props) Component {
@@ -250,7 +263,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria", "layout"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

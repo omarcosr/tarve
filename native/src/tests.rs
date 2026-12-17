@@ -55,6 +55,7 @@ mod text_geometry;
 mod text_style;
 mod titlebar_index;
 mod touch_select;
+mod visibility_sticky_order;
 mod window_options;
 
 #[test]

@@ -167,6 +167,25 @@ test("a div's CSS filter and backdrop-filter compile their colour functions in w
   expect(tree.nodes.get("pane")!.style.glass).toMatchObject({ blur: 8, filter: [{ invert: 1 }, { sepia: 0.4 }] });
 });
 
+test("CSS flex-wrap, grid-auto-flow, order, visibility and sticky style names reach native", () => {
+  const tree = compileTree(<Window>
+    <div id="lines" style={{ display: "flex", flexWrap: "wrap-reverse" }} />
+    <div id="wrapped" style={{ display: "flex", flexWrap: "wrap" }} />
+    <div id="cells" style={{ display: "grid", gridAutoFlow: "column dense" }}>
+      <div id="late" style={{ order: 2, visibility: "hidden" }} />
+    </div>
+    <div id="pane" style={{ overflow: "auto", height: 100 }}>
+      <div id="head" style={{ position: "sticky", top: 0 }} />
+    </div>
+  </Window>);
+  expect(tree.nodes.get("lines")!.style).toMatchObject({ wrap: "reverse" });
+  expect(tree.nodes.get("lines")!.style).not.toHaveProperty("flexWrap");
+  expect(tree.nodes.get("wrapped")!.style).toMatchObject({ wrap: true });
+  expect(tree.nodes.get("cells")!.style).toMatchObject({ autoFlow: "column dense" });
+  expect(tree.nodes.get("late")!.style).toMatchObject({ order: 2, visibility: "hidden" });
+  expect(tree.nodes.get("head")!.style).toMatchObject({ position: "sticky", top: 0 });
+});
+
 test("tables lay out as a grid of auto columns with bold headers", () => {
   const tree = compileTree(<Window><table id="t"><thead><tr><th>Name</th><th>Age</th></tr></thead><tbody><tr><td>Ana</td><td>30</td></tr></tbody></table></Window>);
   expect(tree.nodes.get("t")!.style).toMatchObject({ display: "grid", columns: "repeat(2, auto)", gap: 2 });

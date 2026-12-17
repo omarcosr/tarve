@@ -17,11 +17,18 @@ impl Tree {
                 self.portal_clip(portal, root_rect),
                 false,
                 mouse,
-                layer.muted,
+                layer.pass,
             ) {
                 return Some(id);
             }
         }
-        self.hit(&self.root, Vec2::ZERO, root_rect, false, mouse, false)
+        self.hit(
+            &self.root,
+            Vec2::ZERO,
+            root_rect,
+            false,
+            mouse,
+            PointerPass::default(),
+        )
     }
 }

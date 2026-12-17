@@ -29,6 +29,8 @@ struct FlexItem {
 
     /// The order of the node relative to it's siblings
     order: u32,
+    /// CSS `order`: where the item lays out among its siblings
+    css_order: i32,
 
     /// The base size of this item
     size: Size<Option<f32>>,
@@ -659,7 +661,8 @@ fn generate_anonymous_flex_items(
         constants.node_inner_size.with_main(constants.dir, None)
     };
 
-    tree.child_ids(node)
+    let mut items: Vec<FlexItem> = tree
+        .child_ids(node)
         .enumerate()
         .map(|(index, child)| (index, child, tree.get_flexbox_child_style(child)))
         .filter(|(_, _, style)| style.position() != Position::Absolute)
@@ -678,6 +681,7 @@ fn generate_anonymous_flex_items(
             FlexItem {
                 node: child,
                 order: index as u32,
+                css_order: child_style.order(),
                 size: child_style
                     .size()
                     .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
@@ -736,7 +740,12 @@ fn generate_anonymous_flex_items(
                 offset_cross: 0.0,
             }
         })
-        .collect()
+        .collect();
+    // CSS `order`: items lay out in order-modified document order (a stable sort).
+    if items.iter().any(|item| item.css_order != 0) {
+        items.sort_by_key(|item| item.css_order);
+    }
+    items
 }
 
 /// Determine the available main and cross space for the flex items.

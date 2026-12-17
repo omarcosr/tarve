@@ -422,9 +422,12 @@ pub(crate) fn validate_easing(value: &Value) -> Result<(), String> {
 
 /// A run's timing from a `transition` entry or an `animation`: its duration (a spring's own
 /// settles it), delay and easing; none when it would not animate (no duration, a bad delay).
+/// A `transition`'s run of no duration after a delay runs, as CSS's does: it keeps the old value
+/// through the delay (the `visibility 0s 0.3s` of a fade-out).
 pub(super) fn run_timing(
     config: &serde_json::Map<String, Value>,
     default_duration: f64,
+    transition: bool,
 ) -> Option<(f64, f64, MotionEasing)> {
     let duration = config
         .get("duration")
@@ -436,7 +439,8 @@ pub(super) fn run_timing(
     }
     match parse_easing(config.get("easing"), duration) {
         Ok(easing @ MotionEasing::Physics(_)) => Some((duration, delay, easing)),
-        easing => (duration.is_finite() && duration > 0.0)
+        easing => (duration.is_finite()
+            && (duration > 0.0 || (transition && duration == 0.0 && delay > 0.0)))
             .then(|| (duration, delay, easing.unwrap_or(MotionEasing::Ease))),
     }
 }
@@ -603,8 +607,8 @@ mod tests {
     #[test]
     fn a_physical_spring_animates_whatever_the_duration() {
         let spring = json!({"easing":{"type":"spring","stiffness":300,"damping":20},"duration":0});
-        assert!(run_timing(spring.as_object().unwrap(), 200.0).is_some());
+        assert!(run_timing(spring.as_object().unwrap(), 200.0, true).is_some());
         let tween = json!({"easing":"linear","duration":0});
-        assert!(run_timing(tween.as_object().unwrap(), 200.0).is_none());
+        assert!(run_timing(tween.as_object().unwrap(), 200.0, true).is_none());
     }
 }

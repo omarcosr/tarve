@@ -77,6 +77,8 @@ struct Inherited {
     inert: bool,
     /// It or an ancestor has `display: none`.
     display_none: bool,
+    /// `visibility: hidden`: its own, or the nearest ancestor's that sets it.
+    invisible: bool,
     /// It or an ancestor is the row a virtual list keeps parked.
     parked: bool,
     /// A virtual list that keeps a row parked.
@@ -378,6 +380,7 @@ impl AccessibilityTree {
             let display_none = node.string("display", "flex") == "none"
                 || node.kind.is_scene_entity()
                 || parent.is_some_and(|parent| parent.display_none);
+            let invisible = tree.hidden_in(entry, parent.is_some_and(|parent| parent.invisible));
             // Outside a parked row, only a row of a list that parks one can be it.
             let parked = parent.is_some_and(|parent| parent.parked)
                 || (parent
@@ -408,18 +411,22 @@ impl AccessibilityTree {
                 Inherited {
                     id,
                     parent: entry.parent,
+                    // A hidden box is left out as a plain one is: what it holds that shows
+                    // stands in its place (unless something names it).
                     ignored: Some(key) != root
-                        && matches!(node.kind.as_str(), "view" | "row" | "column")
-                        && control.is_none()
-                        && aria.is_none()
-                        && !node.modal
-                        && node.extra().labelled_by.is_empty()
-                        && node.text.is_empty()
-                        && !node.takes_focus()
-                        && !referenced.contains(node.id.as_str()),
+                        && !referenced.contains(node.id.as_str())
+                        && (invisible
+                            || (matches!(node.kind.as_str(), "view" | "row" | "column")
+                                && control.is_none()
+                                && aria.is_none()
+                                && !node.modal
+                                && node.extra().labelled_by.is_empty()
+                                && node.text.is_empty()
+                                && !node.takes_focus())),
                     disabled,
                     inert,
                     display_none,
+                    invisible,
                     parked,
                     parks: node
                         .extra()
@@ -429,6 +436,7 @@ impl AccessibilityTree {
                     in_modal,
                     hidden: parked
                         || display_none
+                        || invisible
                         || inert
                         || aria_hidden
                         || (modal.is_some()
@@ -1476,6 +1484,47 @@ mod tests {
         accessibility.set_active(true);
         let update = accessibility.build(&mut tree, "Window", 1.0);
         assert_eq!(update.nodes, whole(&mut tree).nodes);
+    }
+
+    #[test]
+    fn hidden_nodes_leave_the_tree_and_sticky_ones_report_where_they_show() {
+        let root = node(json!({
+            "id":"root","kind":"window","children":[
+                {"id":"panel","kind":"column","style":{"visibility":"hidden"},"children":[
+                    {"id":"gone","kind":"text","text":"Gone","children":[]},
+                    {"id":"off","kind":"button","text":"Off","children":[]},
+                    {"id":"shown","kind":"button","text":"Shown",
+                        "style":{"visibility":"visible"},"children":[]}
+                ]},
+                {"id":"list","kind":"scroll","style":{"width":100,"height":50,"shrink":0},"children":[
+                    {"id":"head","kind":"button","text":"Head",
+                        "style":{"position":"sticky","top":0,"height":20,"shrink":0},"children":[]},
+                    {"id":"rest","kind":"view","style":{"height":200,"shrink":0},"children":[]}
+                ]}
+            ]
+        }));
+        let mut tree = Tree::new(root);
+        tree.compute(400.0, 300.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        for id in ["panel", "gone", "off"] {
+            assert!(!by_id.contains_key(&builder.ids[id]), "{id} is left out");
+        }
+        let shown = builder.ids["shown"];
+        assert!(!by_id[&shown].is_hidden());
+        assert!(
+            by_id[&builder.ids["root"]].children().contains(&shown),
+            "the visible button stands in for its hidden parent"
+        );
+
+        tree.scroll_to_2d("list", 0.0, 30.0);
+        tree.compute(400.0, 300.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        let top = |id: &str| by_id[&builder.ids[id]].bounds().unwrap().y0;
+        assert_eq!(top("head"), top("list"), "the header shows at the top");
     }
 
     #[test]

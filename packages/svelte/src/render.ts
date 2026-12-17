@@ -315,16 +315,9 @@ function children(element: TElement, tag: string, display?: unknown): Child {
     for (let child = element._first; child; child = child._next) out.push(plain(child));
     return jsx("span", { children: out });
   }
-  const orders: number[] = [];
   for (let child = element._first; child; child = child._next) {
-    if (child.nodeType === ELEMENT_NODE) {
-      out.push(elementChild(child as TElement));
-      orders.push(Number((child as TElement)._renderCache?.props.style?.order ?? 0) || 0);
-    } else if (child.nodeType === TEXT_NODE && !isBlank(child)) { out.push((child as TCharacterData).data); orders.push(0); }
-  }
-  // CSS `order`: a flex or grid container lays its items out by it (stable for equal values).
-  if ((display === "flex" || display === "grid") && orders.some(order => order !== 0)) {
-    return out.map((item, index) => ({ item, order: orders[index]!, index })).sort((a, b) => a.order - b.order || a.index - b.index).map(entry => entry.item);
+    if (child.nodeType === ELEMENT_NODE) out.push(elementChild(child as TElement));
+    else if (child.nodeType === TEXT_NODE && !isBlank(child)) out.push((child as TCharacterData).data);
   }
   return out.length ? out : undefined;
 }

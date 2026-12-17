@@ -21,16 +21,20 @@ const STATIC: Record<string, Out> = {
   block: { display: "block" }, hidden: { display: "none" },
   "flex-row": { direction: "row" }, "flex-row-reverse": { direction: "row-reverse" },
   "flex-col": { direction: "column" }, "flex-col-reverse": { direction: "column-reverse" },
-  "flex-wrap": { wrap: true }, "flex-nowrap": { wrap: false },
+  "flex-wrap": { wrap: true }, "flex-nowrap": { wrap: false }, "flex-wrap-reverse": { wrap: "reverse" },
+  "order-first": { order: -9999 }, "order-last": { order: 9999 }, "order-none": { order: 0 },
+  "grid-flow-row": { autoFlow: "row" }, "grid-flow-col": { autoFlow: "column" }, "grid-flow-dense": { autoFlow: "dense" },
+  "grid-flow-row-dense": { autoFlow: "row dense" }, "grid-flow-col-dense": { autoFlow: "column dense" },
+  visible: { visibility: "visible" }, invisible: { visibility: "hidden" },
   "flex-1": { flex: 1 }, "flex-auto": { flex: "1 1 auto" }, "flex-initial": { flex: "0 1 auto" }, "flex-none": { flex: "none" },
   grow: { grow: 1 }, "grow-0": { grow: 0 }, shrink: { shrink: 1 }, "shrink-0": { shrink: 0 },
   "flex-grow": { grow: 1 }, "flex-grow-0": { grow: 0 }, "flex-shrink": { shrink: 1 }, "flex-shrink-0": { shrink: 0 },
-  "items-start": { align: "start" }, "items-center": { align: "center" }, "items-end": { align: "end" }, "items-stretch": { align: "stretch" }, "items-baseline": { align: "baseline" },
-  "self-auto": { alignSelf: undefined }, "self-start": { alignSelf: "start" }, "self-center": { alignSelf: "center" }, "self-end": { alignSelf: "end" }, "self-stretch": { alignSelf: "stretch" }, "self-baseline": { alignSelf: "baseline" },
-  "content-start": { alignContent: "start" }, "content-center": { alignContent: "center" }, "content-end": { alignContent: "end" }, "content-stretch": { alignContent: "stretch" },
+  "items-start": { align: "flex-start" }, "items-center": { align: "center" }, "items-end": { align: "flex-end" }, "items-stretch": { align: "stretch" }, "items-baseline": { align: "baseline" },
+  "self-auto": { alignSelf: undefined }, "self-start": { alignSelf: "flex-start" }, "self-center": { alignSelf: "center" }, "self-end": { alignSelf: "flex-end" }, "self-stretch": { alignSelf: "stretch" }, "self-baseline": { alignSelf: "baseline" },
+  "content-start": { alignContent: "flex-start" }, "content-center": { alignContent: "center" }, "content-end": { alignContent: "flex-end" }, "content-stretch": { alignContent: "stretch" },
   "content-between": { alignContent: "between" }, "content-around": { alignContent: "around" }, "content-evenly": { alignContent: "evenly" },
   "justify-items-start": { justifyItems: "start" }, "justify-items-center": { justifyItems: "center" }, "justify-items-end": { justifyItems: "end" }, "justify-items-stretch": { justifyItems: "stretch" },
-  "justify-self-auto": { justifySelf: undefined }, "justify-self-start": { justifySelf: "start" }, "justify-self-center": { justifySelf: "center" }, "justify-self-end": { justifySelf: "end" }, "justify-self-stretch": { justifySelf: "stretch" },
+  "justify-self-auto": { justifySelf: undefined }, "justify-self-start": { justifySelf: "flex-start" }, "justify-self-center": { justifySelf: "center" }, "justify-self-end": { justifySelf: "flex-end" }, "justify-self-stretch": { justifySelf: "stretch" },
   "place-items-start": { align: "start", justifyItems: "start" }, "place-items-center": { align: "center", justifyItems: "center" }, "place-items-end": { align: "end", justifyItems: "end" }, "place-items-stretch": { align: "stretch", justifyItems: "stretch" },
   "place-content-start": { alignContent: "start", justify: "start" }, "place-content-center": { alignContent: "center", justify: "center" }, "place-content-end": { alignContent: "end", justify: "end" },
   "place-content-between": { alignContent: "between", justify: "between" }, "place-content-around": { alignContent: "around", justify: "around" }, "place-content-evenly": { alignContent: "evenly", justify: "evenly" }, "place-content-stretch": { alignContent: "stretch", justify: "stretch" },
@@ -40,9 +44,9 @@ const STATIC: Record<string, Out> = {
   "origin-center": { transform: { originX: 0.5, originY: 0.5 } }, "origin-top": { transform: { originX: 0.5, originY: 0 } }, "origin-top-right": { transform: { originX: 1, originY: 0 } },
   "origin-right": { transform: { originX: 1, originY: 0.5 } }, "origin-bottom-right": { transform: { originX: 1, originY: 1 } }, "origin-bottom": { transform: { originX: 0.5, originY: 1 } },
   "origin-bottom-left": { transform: { originX: 0, originY: 1 } }, "origin-left": { transform: { originX: 0, originY: 0.5 } }, "origin-top-left": { transform: { originX: 0, originY: 0 } },
-  "justify-start": { justify: "start" }, "justify-center": { justify: "center" }, "justify-end": { justify: "end" }, "justify-between": { justify: "between" },
+  "justify-start": { justify: "flex-start" }, "justify-center": { justify: "center" }, "justify-end": { justify: "flex-end" }, "justify-between": { justify: "between" },
   "justify-around": { justify: "around" }, "justify-evenly": { justify: "evenly" },
-  relative: { position: "relative" }, absolute: { position: "absolute" }, static: { position: "relative" },
+  relative: { position: "relative" }, absolute: { position: "absolute" }, static: { position: "relative" }, sticky: { position: "sticky" },
   // Visually hidden, still in the tree for assistive technology, as Tailwind's `sr-only`.
   "sr-only": { position: "absolute", width: 1, height: 1, padding: 0, margin: -1, overflow: "hidden", whiteSpace: "nowrap" },
   "pointer-events-auto": { pointerEvents: "auto" }, "transition-none": { transition: undefined },
@@ -284,6 +288,10 @@ const HANDLERS: Record<string, Handler> = {
   z: (out, value, negative) => {
     const resolved = number(value);
     if (resolved !== undefined) out.zIndex = negative ? -resolved : resolved;
+  },
+  order: (out, value, negative) => {
+    const resolved = number(value);
+    if (resolved !== undefined && Number.isInteger(resolved)) out.order = negative ? -resolved : resolved;
   },
   flex: (out, value) => {
     const raw = arbitrary(value);

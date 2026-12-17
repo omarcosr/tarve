@@ -246,6 +246,34 @@ pub(super) fn shared_layout_style(styles: &mut LayoutStyles, entry: &Entry) -> s
     style
 }
 
+/// `top`, `right`, `bottom` and `left` as layout reads them: none for a sticky box, whose
+/// offsets apply where it paints (`Tree::sticky_shift`), not where it is laid out.
+pub(super) fn layout_inset(entry: &Entry) -> Rect<LengthPercentageAuto> {
+    if entry.flags.bits & NodeFlags::STICKY != 0 {
+        return Rect {
+            top: auto(),
+            right: auto(),
+            bottom: auto(),
+            left: auto(),
+        };
+    }
+    Rect {
+        top: motion_limit(entry, "top"),
+        right: motion_limit(entry, "right"),
+        bottom: motion_limit(entry, "bottom"),
+        left: motion_limit(entry, "left"),
+    }
+}
+
+/// CSS `order` of a flex or grid item: where it is laid out and painted among its siblings.
+pub(super) fn css_order(node: &Node) -> i32 {
+    node.style
+        .get_key(crate::protocol::StyleKey::Order)
+        .and_then(Value::as_f64)
+        .filter(|order| order.is_finite())
+        .map_or(0, |order| order as i32)
+}
+
 pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
     let node = &entry.node;
     let pad = node.insets("padding");
@@ -292,22 +320,18 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
             .as_f64()
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value > 0.0),
-        flex_wrap: if node.style["wrap"].as_bool().unwrap_or(false) {
-            FlexWrap::Wrap
-        } else {
-            FlexWrap::NoWrap
+        flex_wrap: match &node.style["wrap"] {
+            Value::Bool(true) => FlexWrap::Wrap,
+            Value::String(wrap) if wrap == "reverse" => FlexWrap::WrapReverse,
+            _ => FlexWrap::NoWrap,
         },
         position: if node.string("position", "relative") == "absolute" {
             Position::Absolute
         } else {
             Position::Relative
         },
-        inset: Rect {
-            top: motion_limit(entry, "top"),
-            right: motion_limit(entry, "right"),
-            bottom: motion_limit(entry, "bottom"),
-            left: motion_limit(entry, "left"),
-        },
+        inset: layout_inset(entry),
+        order: css_order(node),
         size: Size {
             width: motion_dimension(entry, "width"),
             height: motion_dimension(entry, "height"),
@@ -348,16 +372,20 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
         flex_grow: node.number("flex", 0.0),
         // CSS: every flex item may shrink (`flex-shrink: 1`), never below its content.
         flex_shrink: node.number("shrink", 1.0),
+        // `flex-start` and `flex-end` flip with `wrap: "reverse"`; `start` and `end` do not.
         align_items: Some(match node.string("align", "stretch") {
             "start" => AlignItems::START,
+            "flex-start" => AlignItems::FLEX_START,
             "center" => AlignItems::CENTER,
             "end" => AlignItems::END,
+            "flex-end" => AlignItems::FLEX_END,
             "baseline" => AlignItems::BASELINE,
             _ => AlignItems::STRETCH,
         }),
         justify_content: Some(match node.string("justify", "start") {
             "center" => JustifyContent::CENTER,
             "end" => JustifyContent::END,
+            "flex-end" => JustifyContent::FLEX_END,
             "between" => JustifyContent::SPACE_BETWEEN,
             "around" => JustifyContent::SPACE_AROUND,
             "evenly" => JustifyContent::SPACE_EVENLY,
@@ -400,6 +428,13 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
         // CSS `grid-auto-rows` / `grid-auto-columns`: the size of implicit tracks.
         style.grid_auto_rows = auto_tracks(&node.style["autoRows"]);
         style.grid_auto_columns = auto_tracks(&node.style["autoColumns"]);
+        // CSS `grid-auto-flow`: `dense` alone is `row dense`.
+        style.grid_auto_flow = match node.string("autoFlow", "row") {
+            "column" => taffy::style::GridAutoFlow::Column,
+            "dense" | "row dense" => taffy::style::GridAutoFlow::RowDense,
+            "column dense" => taffy::style::GridAutoFlow::ColumnDense,
+            _ => taffy::style::GridAutoFlow::Row,
+        };
     }
     // CSS `grid-column` / `grid-row`: "span 2", "2", "1 / 3", "2 / span 2".
     if let Some(line) = grid_line(&node.style["gridColumn"]) {

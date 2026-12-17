@@ -1,6 +1,6 @@
 // Views exercising what the examples do not: variants, inline runs, HTML elements, glass, audio
 // controls. go/tarve/fixtures_test.go builds the same views in Go.
-import { Accordion, Badge, Button, Card, Checkbox, Code, Column, component, createRef, darkTheme, Diff, ErrorBoundary, Glass, Input, Link, Markdown, Pressable, Progress, RadioGroup, Row, Separator, Svg, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
+import { Accordion, Badge, Button, Card, Checkbox, Code, Column, component, createRef, darkTheme, Diff, ErrorBoundary, Glass, Input, Link, Markdown, Pressable, Progress, RadioGroup, Row, Scroll, Separator, Svg, Switch, Tabs, Text, TextArea, Theme, TitleBar, View, Window } from "@tarve/core";
 
 const dark = Theme.create(darkTheme, { colors: { primary: "#ff0033" } });
 
@@ -191,6 +191,22 @@ export const fixtures: Record<string, () => unknown> = {
         <Thrower />
       </ErrorBoundary>
       <ErrorBoundary fallback={<Text>unused</Text>}><Text ref={createRef()}>kept</Text></ErrorBoundary>
+    </Window>
+  ),
+  layout: () => (
+    <Window title="layout" width={800} height={600}>
+      <Scroll id="pane" style={{ height: 120 }}>
+        <View id="head" style={{ position: "sticky", top: 0, background: "#111111" }}><Text>Head</Text></View>
+        <View id="cells" style={{ display: "grid", columns: 3, autoFlow: "column dense" }}>
+          <View id="late" style={{ order: 2, visibility: "hidden", transition: { visibility: { duration: 200 } } }} />
+          <View id="shown" style={{ order: -1, visibility: "visible" }} />
+        </View>
+        <View id="foot" style={{ position: "sticky", bottom: 4, left: 2 }} />
+      </Scroll>
+      <div id="lines" style={{ display: "flex", flexWrap: "wrap-reverse" }} />
+      <div id="wrapped" style={{ display: "flex", flexWrap: "wrap" }} />
+      <div id="flow" style={{ display: "grid", gridAutoFlow: "row dense" }} />
+      <View id="native" style={{ wrap: "reverse" }} />
     </Window>
   ),
 };

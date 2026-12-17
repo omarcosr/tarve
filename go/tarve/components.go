@@ -120,7 +120,7 @@ func canonicalizeState(v any) S {
 	return out
 }
 
-var edgeNames = map[string]string{"flex-start": "start", "flex-end": "end", "space-between": "between", "space-around": "around", "space-evenly": "evenly"}
+var edgeNames = map[string]string{"space-between": "between", "space-around": "around", "space-evenly": "evenly"}
 
 func edge(v any) any {
 	if s, ok := v.(string); ok {
@@ -149,7 +149,15 @@ func canonicalizeIntrinsicStyle(style S) S {
 	if out["justify"] == nil && out["justifyContent"] != nil {
 		out["justify"] = edge(out["justifyContent"])
 	}
-	for _, k := range []string{"borderRadius", "alignItems", "justifyContent", "objectFit", "flexDirection", "backgroundColor", "color"} {
+	if out["wrap"] == nil && out["flexWrap"] != nil {
+		if out["flexWrap"] == "wrap-reverse" {
+			out["wrap"] = "reverse"
+		} else {
+			out["wrap"] = out["flexWrap"] == "wrap"
+		}
+	}
+	alias("autoFlow", "gridAutoFlow")
+	for _, k := range []string{"borderRadius", "alignItems", "justifyContent", "objectFit", "flexDirection", "backgroundColor", "color", "flexWrap", "gridAutoFlow"} {
 		delete(out, k)
 	}
 	for _, k := range intrinsicStates {
@@ -171,7 +179,7 @@ var intrinsicStates = append(append([]string{}, stateKeys...), "inactive")
 func hasAliases(style S) bool {
 	for k, v := range style {
 		switch k {
-		case "flexDirection", "backgroundColor", "color", "borderRadius", "alignItems", "justifyContent", "objectFit", "dark", "contrastMore", "forcedColors", "notForcedColors":
+		case "flexDirection", "backgroundColor", "color", "borderRadius", "alignItems", "justifyContent", "objectFit", "flexWrap", "gridAutoFlow", "dark", "contrastMore", "forcedColors", "notForcedColors":
 			return true
 		case "hover", "focus", "focusVisible", "active", "disabled", "inactive":
 			if m, ok := asMap(v); ok && (m["backgroundColor"] != nil || m["color"] != nil) {

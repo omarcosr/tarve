@@ -313,7 +313,7 @@ const TRANSITION_PROPERTIES: Record<string, string> = {
   "max-width": "maxWidth", "min-width": "minWidth", fill: "foreground", stroke: "foreground",
 };
 // `layout`: how an element with the `layout` attribute moves to a new box.
-const MOTION_PROPERTIES = new Set(["all", "width", "height", "top", "right", "bottom", "left", "opacity", "radius", "background", "foreground", "borderColor", "boxShadow", "textShadow", "transform", "layout"]);
+const MOTION_PROPERTIES = new Set(["all", "width", "height", "top", "right", "bottom", "left", "opacity", "visibility", "radius", "background", "foreground", "borderColor", "boxShadow", "textShadow", "transform", "layout"]);
 const TRANSITION_EASINGS: Record<string, string> = { ease: "ease", linear: "linear", "ease-in": "easeIn", "ease-out": "easeOut", "ease-in-out": "easeInOut", "step-start": "steps(1, jump-start)", "step-end": "steps(1, jump-end)" };
 
 function seconds(text: string): number | undefined {
@@ -335,10 +335,11 @@ export function cssTransition(value: string): Record<string, { duration: number;
       else if (/^(cubic-bezier|steps)\(.*\)$/.test(part)) easing = part;
       else property = part;
     }
-    const [duration = 0, delay] = times;
-    if (duration <= 0) continue;
+    const [duration = 0, delay = 0] = times;
+    // No duration after a delay still waits the delay out (`visibility 0s 0.3s`).
+    if (duration < 0 || (duration === 0 && delay <= 0)) continue;
     const key = property === "all" ? "all" : TRANSITION_PROPERTIES[property] ?? camelCase(property);
-    // Properties Tarve does not animate (`filter`, `visibility`) just change.
+    // Properties Tarve does not animate (`filter`) just change.
     if (!MOTION_PROPERTIES.has(key)) continue;
     out[key] = { duration, ...(delay ? { delay } : {}), ...(easing ? { easing } : {}) };
   }
@@ -494,11 +495,10 @@ export function cssStyle(declarations: Map<string, string> | Iterable<[string, s
         continue;
       }
     }
-    // Tarve positions boxes relative or absolute only: `fixed` is absolute to its positioned
-    // ancestor (the viewport while the page is not scrolled), `sticky` stays in the flow.
+    // `fixed` is absolute to its positioned ancestor (the viewport while the page is not scrolled).
     if (property === "position") {
       const position = raw.trim();
-      style.position = position === "fixed" ? "absolute" : position === "sticky" ? "relative" : position;
+      style.position = position === "fixed" ? "absolute" : position;
       continue;
     }
     // `scrollbar-color: <thumb> <track>`: Tarve paints the thumb over a clear track.
@@ -586,7 +586,14 @@ export function cssStyle(declarations: Map<string, string> | Iterable<[string, s
       if (ratio && Number(ratio[2] ?? 1) > 0) style.aspectRatio = Number(ratio[1]) / Number(ratio[2] ?? 1);
       continue;
     }
-    if (property === "flexWrap") { style.wrap = raw.trim() !== "nowrap"; continue; }
+    if (property === "flexWrap") { const wrap = raw.trim(); style.wrap = wrap === "wrap-reverse" ? "reverse" : wrap !== "nowrap"; continue; }
+    // `grid-auto-flow: dense column` is `column dense`; `dense` alone keeps rows.
+    if (property === "gridAutoFlow") {
+      const parts = words(raw);
+      const axis = parts.find(part => part === "row" || part === "column");
+      style.autoFlow = parts.includes("dense") ? (axis ? `${axis} dense` : "dense") : axis;
+      continue;
+    }
     if (property === "flex" && /^\d*\.?\d+$/.test(raw.trim())) { style.flex = Number(raw); continue; }
     // The shorthand's other forms (`0 0 200px`, `1 1 auto`, `none`) pass as CSS text.
     if (property === "flex") { style.flex = raw.trim(); continue; }

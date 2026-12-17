@@ -5,7 +5,7 @@
 //   bun run test:renderer-parity          # KEEP=1 keeps work/renderer-parity-*.png
 //   PARITY_WGPU_BACKEND=vulkan            # Vello's backend on Windows (default dx12)
 //   TARVE_SMOKE_FORCED_WGPU=0             # leaves Vello out on Windows (it needs a real GPU adapter)
-import { Column, Image, Row, Svg, Text, View, Window, compareRgbaImages, createApp, darkTheme, readPngRgba, type Renderer, type RgbaImage, type Style } from "@tarve/core";
+import { Column, Image, Row, Scroll, Svg, Text, View, Window, compareRgbaImages, createApp, darkTheme, readPngRgba, type Renderer, type RgbaImage, type Style } from "@tarve/core";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -124,6 +124,30 @@ function SvgText() {
   );
 }
 
+/** A scroll view of two sections, each with a header sticky at its top, and a footer sticky at its bottom. */
+const STICKY = { width: 300, height: 160, head: 24, row: 30, rows: 6, foot: 20 } as const;
+const STICKY_SECTION = STICKY.head + STICKY.row * STICKY.rows;
+/** Scroll offsets it is captured at: both headers in place, the first pushed out by the end of its section, the second at the top. */
+const STICKY_SCROLLS = [0, 60, 190, 260];
+const STICKY_COLORS = { "sticky-head-0": [0xdc, 0x26, 0x26], "sticky-head-1": [0x7c, 0x3a, 0xed], "sticky-foot": [0x25, 0x63, 0xeb] } as const;
+const STICKY_IDS = ["sticky-list", "sticky-row-0", ...Object.keys(STICKY_COLORS)];
+
+function StickyList() {
+  return (
+    <Scroll id="sticky-list" style={{ width: STICKY.width, height: STICKY.height, shrink: 0, background: "#ffffff", scrollbarWidth: "none" }}>
+      {[0, 1].map(section => (
+        <Column key={section} style={{ shrink: 0 }}>
+          <View id={`sticky-head-${section}`} style={{ position: "sticky", top: 0, height: STICKY.head, shrink: 0, background: section ? "#7c3aed" : "#dc2626" }} />
+          {Array.from({ length: STICKY.rows }, (_, row) => (
+            <View key={row} id={`sticky-row-${section * STICKY.rows + row}`} style={{ height: STICKY.row, shrink: 0, background: row % 2 ? "#e5e7eb" : "#9ca3af" }} />
+          ))}
+        </Column>
+      ))}
+      <View id="sticky-foot" style={{ position: "sticky", bottom: 0, height: STICKY.foot, shrink: 0, background: "#2563eb" }} />
+    </Scroll>
+  );
+}
+
 function Scene() {
   return (
     <Window title="Renderer parity" width={WIDTH} height={840} resizable={false} theme={darkTheme} style={{ background: "#f4f4f5" }}>
@@ -173,7 +197,10 @@ function Scene() {
         </Row>
         <BlurPairs />
       </Column>
-      <GlassCases />
+      <Column gap={12}>
+        <GlassCases />
+        <StickyList />
+      </Column>
       </Row>
     </Window>
   );
@@ -184,14 +211,27 @@ const BOX_IDS = [...PAIRS.map(pair => pair.name), "between", "fused-masked", "fu
 
 /** Logical x, y, width, height. */
 type Box = [number, number, number, number];
-/** What a child reports beside its capture: the backend that drew it and the blurred boxes by id. */
-interface Capture { renderer: string; boxes: Record<string, Box> }
+/**
+ * What a child reports beside its capture: the backend that drew it, the blurred boxes by id and,
+ * for each of `STICKY_SCROLLS` (captured to `stickyPath`), the sticky list's boxes.
+ */
+interface Capture { renderer: string; boxes: Record<string, Box>; sticky: Record<string, Box>[] }
+
+const stickyPath = (path: string, index: number) => `${path}.sticky-${index}.png`;
 
 async function capture(renderer: Renderer, path: string): Promise<void> {
   const app = createApp(Scene, { debug: true, renderer });
   try {
     await app.ready;
     let previous = await app.inspect();
+    const settle = async () => {
+      for (let stable = 0; stable < 3;) {
+        await sleep(50);
+        const current = await app.inspect();
+        stable = current.frames > 0 && current.frames === previous.frames ? stable + 1 : 0;
+        previous = current;
+      }
+    };
     // A finger's long press on a word: the touch selection's handles and floating toolbar.
     const words = previous.nodes.find(node => node.id === "touch-words");
     if (!words) throw new Error("no node touch-words");
@@ -200,12 +240,7 @@ async function capture(renderer: Renderer, path: string): Promise<void> {
     app.debug({ type: "input", action: "up", pointerType: "touch" });
     const touch = (await app.inspect()).touchSelection;
     if (!touch?.toolbar || touch.handles.length !== 2) throw new Error(`the long press shows no handles and toolbar: ${JSON.stringify(touch)}`);
-    for (let stable = 0; stable < 3;) {
-      await sleep(50);
-      const current = await app.inspect();
-      stable = current.frames > 0 && current.frames === previous.frames ? stable + 1 : 0;
-      previous = current;
-    }
+    await settle();
     await app.capture(path);
     const box = (id: string): Box => {
       const node = previous.nodes.find(node => node.id === id);
@@ -214,7 +249,17 @@ async function capture(renderer: Renderer, path: string): Promise<void> {
     };
     const boxes = Object.fromEntries([...BOX_IDS, "staged"].map(id => [id, box(id)]));
     // The snapshot names its backend beyond the typed fields.
-    const report: Capture = { renderer: (previous as unknown as { renderer: string }).renderer, boxes };
+    const report: Capture = { renderer: (previous as unknown as { renderer: string }).renderer, boxes, sticky: [] };
+    const [listX, listY] = box("sticky-list");
+    app.debug({ type: "input", action: "move", x: listX + STICKY.width / 2, y: listY + STICKY.height / 2 } as never);
+    for (const [index, scroll] of STICKY_SCROLLS.entries()) {
+      if (index > 0) {
+        app.debug({ type: "input", action: "wheel", deltaY: scroll - STICKY_SCROLLS[index - 1]! } as never);
+        await settle();
+      }
+      await app.capture(stickyPath(path, index));
+      report.sticky.push(Object.fromEntries(STICKY_IDS.map(id => [id, box(id)])));
+    }
     writeFileSync(path + ".json", JSON.stringify(report));
   } finally {
     app.close();
@@ -298,6 +343,12 @@ function redness(image: RgbaImage, scale: number, x: number, y: number): number 
   return image.rgba[at]! - image.rgba[at + 1]!;
 }
 
+/** The red, green and blue of the pixel at logical `x`, `y`. */
+function rgbAt(image: RgbaImage, scale: number, x: number, y: number): number[] {
+  const at = (Math.round(y * scale) * image.width + Math.round(x * scale)) * 4;
+  return [image.rgba[at]!, image.rgba[at + 1]!, image.rgba[at + 2]!];
+}
+
 /** The largest step of red over green between neighbouring pixels down logical column `x`, from `y0` to `y1`. */
 function redStep(image: RgbaImage, scale: number, x: number, y0: number, y1: number): number {
   let worst = 0;
@@ -365,10 +416,47 @@ images.forEach((image, index) => {
     failures.push(`${name}: ${(result.differenceRatio * 100).toFixed(2)}% of pixels differ from cpu beyond ${THRESHOLD} (allowed ${(MAX_RATIO * 100).toFixed(2)}%); see ${paths[0]} and ${paths[index]}`);
   }
 });
+// The sticky list at each scroll: its headers and footer where CSS puts them, painted there (a later
+// one over an earlier), and alike on every renderer.
+const stickyShots = await Promise.all(paths.map(path => Promise.all(STICKY_SCROLLS.map((_, index) => readPngRgba(stickyPath(path, index))))));
+stickyShots.forEach((shots, target) => {
+  const name = targets[target]!.name, report = reports[target]!;
+  shots.forEach((image, index) => {
+    const boxes = report.sticky[index]!;
+    const [listX, listY] = boxes["sticky-list"]!;
+    const top = (id: string) => boxes[id]![1] - listY;
+    const scroll = STICKY.head - top("sticky-row-0");
+    const expected: [keyof typeof STICKY_COLORS, number, number][] = [
+      ["sticky-head-0", Math.min(0, STICKY_SECTION - STICKY.head - scroll), STICKY.head],
+      ["sticky-head-1", Math.max(0, STICKY_SECTION - scroll), STICKY.head],
+      ["sticky-foot", Math.min(2 * STICKY_SECTION - scroll, STICKY.height - STICKY.foot), STICKY.foot],
+    ];
+    console.log(JSON.stringify({ renderer: name, case: "sticky", scroll, ...Object.fromEntries(expected.map(([id]) => [id, top(id)])) }));
+    if (Math.abs(scroll - STICKY_SCROLLS[index]!) > 0.5) failures.push(`${name}: sticky: the list scrolled to ${scroll}, not ${STICKY_SCROLLS[index]}`);
+    const scale = image.width / WIDTH;
+    expected.forEach(([id, y, height], order) => {
+      if (Math.abs(top(id) - y) > 0.5) failures.push(`${name}: sticky at ${scroll}: ${id} is ${top(id)} px from the list's top, not ${y}`);
+      const middle = y + height / 2;
+      if (middle < 0 || middle >= STICKY.height || expected.slice(order + 1).some(([, other, size]) => other <= middle && middle < other + size)) return;
+      const pixel = rgbAt(image, scale, listX + STICKY.width / 2, listY + middle);
+      if (pixel.some((value, channel) => Math.abs(value - STICKY_COLORS[id][channel]!) > THRESHOLD)) {
+        failures.push(`${name}: sticky at ${scroll}: ${id} is not painted where it shows (${pixel.join(", ")} at ${middle} px)`);
+      }
+    });
+    if (target === 0) return;
+    const result = compareRgbaImages(image, stickyShots[0]![index]!, { threshold: THRESHOLD });
+    console.log(JSON.stringify({ renderer: name, case: "sticky", scroll, ...result, threshold: THRESHOLD, maxRatio: MAX_RATIO }));
+    if (result.differenceRatio > MAX_RATIO) {
+      failures.push(`${name}: sticky at ${scroll}: ${(result.differenceRatio * 100).toFixed(2)}% of pixels differ from cpu beyond ${THRESHOLD}; see ${stickyPath(paths[0]!, index)} and ${stickyPath(paths[target]!, index)}`);
+    }
+  });
+});
 if (failures.length) {
   for (const failure of failures) console.error(`renderer parity: ${failure}`);
   process.exit(1);
 }
-if (process.env.KEEP !== "1") for (const path of paths) for (const file of [path, path + ".json"]) rmSync(file, { force: true });
+if (process.env.KEEP !== "1") {
+  for (const path of paths) for (const file of [path, path + ".json", ...STICKY_SCROLLS.map((_, index) => stickyPath(path, index))]) rmSync(file, { force: true });
+}
 console.log("renderer parity ok");
 process.exit(0);

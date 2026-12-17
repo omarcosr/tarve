@@ -445,6 +445,29 @@ describe("@tarve/test", () => {
     expect(last.y + last.height).toBeCloseTo(list.y + list.height);
   });
 
+  test("a visibility: hidden button keeps its space but takes no click; a visible child of a hidden box does", async () => {
+    let ghost = 0;
+    let shown = 0;
+    let under = 0;
+    const view = await render(() => (
+      <Column>
+        <Pressable id="under" onClick={() => under++} style={{ width: 120, height: 40 }}>
+          <Button id="ghost" onClick={() => ghost++} style={{ visibility: "hidden", width: 120, height: 40 }}>Ghost</Button>
+        </Pressable>
+        <View id="panel" style={{ visibility: "hidden" }}>
+          <Button id="shown" onClick={() => shown++} style={{ visibility: "visible" }}>Shown</Button>
+        </View>
+      </Column>
+    ));
+    const box = (await view.box("ghost"))!;
+    expect(box.height).toBe(40);
+    expect((await view.box("panel"))!.y).toBeGreaterThanOrEqual(box.y + box.height);
+    await fireEvent.click("ghost");
+    expect([ghost, under]).toEqual([0, 1]);
+    await fireEvent.click("shown");
+    expect(shown).toBe(1);
+  });
+
   test("pointer handlers get the press's button, place and click count, and a double click", async () => {
     const log: unknown[] = [];
     const view = await render(() => (

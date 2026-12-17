@@ -55,7 +55,7 @@ pub(super) fn animation_tracks(
     let to = animation.get("to").and_then(Value::as_object);
     let Some(timing) = animation
         .as_object()
-        .and_then(|animation| run_timing(animation, 1000.0))
+        .and_then(|animation| run_timing(animation, 1000.0, false))
     else {
         return;
     };

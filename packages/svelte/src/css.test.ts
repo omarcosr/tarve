@@ -57,6 +57,28 @@ describe("Svelte CSS", () => {
     expect(cssStyle("transition: layout 250ms ease-out").transition).toEqual({ layout: { duration: 250, easing: "easeOut" } });
   });
 
+  test("sticky, visibility, order, wrap-reverse and grid-auto-flow keep their CSS meaning", () => {
+    expect(cssStyle("position: sticky; top: 0; bottom: 1rem")).toEqual({ position: "sticky", top: 0, bottom: 16 });
+    expect(cssStyle("position: fixed").position).toBe("absolute");
+    expect(cssStyle("visibility: hidden; order: -2")).toEqual({ visibility: "hidden", order: -2 });
+    expect(cssStyle("flex-wrap: wrap-reverse").wrap).toBe("reverse");
+    expect(cssStyle("flex-wrap: wrap").wrap).toBe(true);
+    expect(cssStyle("flex-wrap: nowrap").wrap).toBe(false);
+    expect(cssStyle("grid-auto-flow: column").autoFlow).toBe("column");
+    expect(cssStyle("grid-auto-flow: dense column").autoFlow).toBe("column dense");
+    expect(cssStyle("grid-auto-flow: row dense").autoFlow).toBe("row dense");
+    expect(cssStyle("grid-auto-flow: dense").autoFlow).toBe("dense");
+    // `visibility` flips discretely: it transitions like the other animated properties.
+    expect(cssStyle("transition: visibility 0.2s, opacity 0.2s ease-in").transition).toEqual({
+      visibility: { duration: 200 }, opacity: { duration: 200, easing: "easeIn" },
+    });
+    // The fade-out idiom: hidden only once the fade ends; no duration and no delay is no transition.
+    expect(cssStyle("transition: opacity 0.3s, visibility 0s 0.3s").transition).toEqual({
+      opacity: { duration: 300 }, visibility: { duration: 0, delay: 300 },
+    });
+    expect(cssStyle("transition: visibility 0s").transition).toBeUndefined();
+  });
+
   test("a line-height length is a px line box whatever the font size; a number stays a multiple", () => {
     const context = { width: 1000, height: 800, fontSize: 16 };
     expect(cssStyle("font-size: 20px; line-height: 30px", context)).toEqual({ fontSize: 20, lineHeight: "30px" });

@@ -38,13 +38,14 @@ fn ignored_boxes<'a>(tree: &Tree, order: &'a [String]) -> HashSet<&'a str> {
         .filter(|id| {
             let node = &tree.entries[*id].node;
             *id != tree.root
-                && matches!(node.kind.as_str(), "view" | "row" | "column")
-                && node.extra().control.is_none()
-                && !node.modal
-                && node.extra().labelled_by.is_empty()
-                && node.text.is_empty()
-                && !node.takes_focus()
                 && !referenced.contains(id)
+                && (tree.hidden(*id)
+                    || (matches!(node.kind.as_str(), "view" | "row" | "column")
+                        && node.extra().control.is_none()
+                        && !node.modal
+                        && node.extra().labelled_by.is_empty()
+                        && node.text.is_empty()
+                        && !node.takes_focus()))
         })
         .collect()
 }
@@ -94,7 +95,7 @@ fn effectively_inert(tree: &Tree, id: &str) -> bool {
 }
 
 fn hidden(tree: &Tree, id: &str, modal: Option<&str>) -> bool {
-    if tree.is_virtual_parked(id) {
+    if tree.is_virtual_parked(id) || tree.hidden(id) {
         return true;
     }
     let mut current = Some(id);
@@ -539,9 +540,18 @@ fn row(index: usize, step: usize) -> serde_json::Value {
         10 => json!({"id":id("slider"),"kind":"slider",
             "control":{"role":"slider","label":"Volume","value":volume,"min":0,"max":10,"step":1},
             "children":[]}),
-        11 => json!({"id":id("box"),"kind":"view","children":[
-            {"id":id("box-inner"),"kind":"row","children":[
-                {"id":id("box-text"),"kind":"text","text":label,"children":[]}]}]}),
+        11 => {
+            let shown = if index % 32 == 11 {
+                json!({"visibility":"visible"})
+            } else {
+                json!({})
+            };
+            json!({"id":id("box"),"kind":"view",
+                "style":{"visibility":if changed {"hidden"} else {"visible"}},"children":[
+                {"id":id("box-inner"),"kind":"row","children":[
+                    {"id":id("box-text"),"kind":"text","text":label,"style":shown,"children":[]},
+                    {"id":id("box-button"),"kind":"button","text":label,"children":[]}]}]})
+        }
         12 => json!({"id":id("named"),"kind":"input","labelledBy":[id("name-label")],
             "children":[]}),
         13 => json!({"id":id("press"),"kind":"pressable","focusable":true,"children":[

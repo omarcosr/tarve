@@ -1329,6 +1329,7 @@ impl Tree {
         let offset = match entry.parent {
             Some(parent)
                 if !entry.node.portal
+                    && entry.flags.bits & NodeFlags::STICKY == 0
                     && entry.scroll == 0.0
                     && entry.scroll_x == 0.0
                     && self.entries[parent].scroll == 0.0
@@ -1538,6 +1539,8 @@ impl Tree {
             || baseline(parent_style.align_items)
             || baseline(style.align_self)
             || style.position != taffy::style::Position::Relative
+            // A sticky box shows away from where it is laid out: it may show though far.
+            || entry.flags.bits & NodeFlags::STICKY != 0
         {
             return false;
         }
@@ -1736,7 +1739,7 @@ impl Tree {
                 {
                     deferred.push(child);
                 } else {
-                    stack.push((child, offset));
+                    stack.push((child, offset - self.sticky_shift(child)));
                 }
             }
         }

@@ -12,14 +12,17 @@ function canonicalizeStateStyle(style: IntrinsicStateStyle | undefined): StateSt
 }
 
 const STATES = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin", "inactive"] as const;
-const edge = (value: unknown) => value === "flex-start" ? "start" : value === "flex-end" ? "end"
-  : value === "space-between" ? "between" : value === "space-around" ? "around" : value === "space-evenly" ? "evenly" : value;
+const edge = (value: unknown) => value === "space-between" ? "between" : value === "space-around" ? "around" : value === "space-evenly" ? "evenly" : value;
 
 export function canonicalizeIntrinsicStyle(style: IntrinsicStyle | undefined): Style {
   // Callers own (and may write) the result: a new object each time.
   if (!style) return {};
   const result = { ...style } as IntrinsicStyle & Record<string, unknown>;
   if (result.direction === undefined && result.flexDirection !== undefined) result.direction = result.flexDirection;
+  if (result.wrap === undefined && result.flexWrap !== undefined) result.wrap = result.flexWrap === "wrap-reverse" ? "reverse" : result.flexWrap === "wrap";
+  if (result.autoFlow === undefined && result.gridAutoFlow !== undefined) result.autoFlow = result.gridAutoFlow;
+  delete result.flexWrap;
+  delete result.gridAutoFlow;
   if (result.background === undefined && result.backgroundColor !== undefined) result.background = result.backgroundColor;
   if (result.foreground === undefined && result.color !== undefined) result.foreground = result.color;
   if (result.radius === undefined && result.borderRadius !== undefined) result.radius = result.borderRadius;

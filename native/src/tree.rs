@@ -88,12 +88,15 @@ mod rich_async;
 #[cfg(test)]
 pub(crate) use rich_async::RICH_SYNC_BYTES;
 mod slider;
+mod sticky;
 pub(crate) mod system_drag;
 mod text_api;
 mod touch_select;
 mod touch_target;
+mod visibility;
 mod wheel;
 use css_layout::{LayoutStyles, layout_style, shared_layout_style};
+use inherit::PointerPass;
 #[allow(unused_imports)]
 pub(crate) use keyframes::*;
 #[allow(unused_imports)]
@@ -139,6 +142,8 @@ const LAYOUT_KEYS: &[&str] = &[
     "autoColumns",
     "gridColumn",
     "gridRow",
+    "autoFlow",
+    "order",
     "borderWidth",
     "position",
     "top",
@@ -221,6 +226,7 @@ const MOTION_PROPERTIES: &[&str] = &[
     "textShadow",
     "transform",
     "glass",
+    "visibility",
 ];
 /// Paint-only properties that can also transition when hover/active/focus/
 /// disabled changes. Layout properties only animate on JS updates.
@@ -234,6 +240,7 @@ const STATE_MOTION_PROPERTIES: &[&str] = &[
     "borderColor",
     "boxShadow",
     "textShadow",
+    "visibility",
 ];
 /// Numbers per shadow layer in a motion vector.
 const BOX_SHADOW_STRIDE: usize = 9;
@@ -325,10 +332,12 @@ impl MotionTrack {
             return None;
         }
         let duration_ms = match easing {
-            MotionEasing::Physics(spring) => spring.settle_ms(&from, &to, &[]),
+            MotionEasing::Physics(spring) => {
+                Some(spring.settle_ms(&from, &to, &[])).filter(|ms| *ms > 0.0)?
+            }
             _ => duration_ms,
         };
-        (duration_ms > 0.0).then(|| Self {
+        Some(Self {
             current: from.clone(),
             from,
             to,
@@ -474,7 +483,7 @@ fn motion_transition(node: &Node, property: &str) -> Option<(f64, f64, MotionEas
         .get(property)
         .or_else(|| transitions.get("all"))?
         .as_object()?;
-    run_timing(config, 200.0)
+    run_timing(config, 200.0, true)
 }
 
 /// How a `layout` node moves to a new box: `transition.layout`, else `transition.all`, else a
@@ -484,7 +493,7 @@ fn layout_transition(node: &Node) -> Option<(f64, f64, MotionEasing)> {
     match transitions
         .and_then(|transitions| transitions.get("layout").or_else(|| transitions.get("all")))
     {
-        Some(config) => run_timing(config.as_object()?, 200.0),
+        Some(config) => run_timing(config.as_object()?, 200.0, true),
         None => Some((200.0, 0.0, MotionEasing::Ease)),
     }
 }
@@ -609,6 +618,12 @@ fn motion_value(node: &Node, property: &str, state: VisualState) -> Option<Vec<f
                 })
                 .unwrap_or_default(),
         ),
+        // 1 visible, 0 hidden: shown while the run is between them (`Tree::own_hidden`).
+        "visibility" => match visual_value(node, "visibility", state).as_str() {
+            Some("hidden") => Some(vec![0.0]),
+            Some("visible") => Some(vec![1.0]),
+            _ => None,
+        },
         _ => visual_value(node, property, state)
             .as_f64()
             .map(|value| value as f32)
@@ -1612,6 +1627,8 @@ const SIMPLE_PAINT_KEYS: &[&str] = &[
     "autoColumns",
     "gridColumn",
     "gridRow",
+    "autoFlow",
+    "order",
     "position",
     "top",
     "right",
@@ -1941,7 +1958,7 @@ fn motion_tracks_for_node(
                     "height" if previous.rect.height().is_finite() => {
                         Some(vec![previous.rect.height() as f32])
                     }
-                    "opacity" => Some(vec![1.0]),
+                    "opacity" | "visibility" => Some(vec![1.0]),
                     "radius" => Some(vec![0.0; 4]),
                     _ => None,
                 });
@@ -2246,6 +2263,13 @@ pub struct Tree {
     /// Parents whose children differ in stacking order; hit testing sorts
     /// only these, so wide flat containers are walked without a sort.
     stacked_parents: HashSet<NodeKey>,
+    /// Boxes with a child that sets `order`: CSS paints a flex or grid container's items in it.
+    ordered_parents: HashSet<NodeKey>,
+    /// Parents of sticky boxes, and their positioned children with no `zIndex` (sticky,
+    /// absolute) in document order: CSS paints those over the other children, in tree order.
+    sticky_layers: HashMap<NodeKey, Vec<NodeKey>>,
+    /// Every child `sticky_layers` holds.
+    layered: HashSet<NodeKey>,
     /// Top-level portal roots in ascending stacking order.
     portal_order: Vec<String>,
     /// Nodes with a `transform` in their base or state styles.
@@ -2435,6 +2459,10 @@ pub struct Tree {
     paint_moves: bool,
     /// Scroll containers whose content is painting unscrolled (`PaintTarget::scroll_begin`).
     paint_retained_scroll: usize,
+    /// While painting: the box being painted is `visibility: hidden` (what it holds inherits it).
+    paint_hidden: bool,
+    /// Sticky boxes and how far the last paint showed them from where they are laid out.
+    sticky_painted: HashMap<String, Vec2>,
     paint_reuse: bool,
     /// Per parent of a long list (`children_in_y`): whether its children lie in layout order.
     /// `positions` writing bounds, and a child's filter or transform changing, drop it.
@@ -2673,12 +2701,22 @@ impl NodeFlags {
     /// An `inactive` style that changes the box's own paint (a selection colour alone shows
     /// only under a selection, which repaints when the window's focus changes).
     const INACTIVE: u32 = 1 << 24;
+    /// `visibility` in its style or a state style (`Tree::own_hidden`).
+    const VISIBILITY: u32 = 1 << 25;
+    /// `position: sticky` (`Tree::sticky_shift`).
+    const STICKY: u32 = 1 << 26;
+    /// A CSS `order` other than 0 (`Tree::ordered_parents`).
+    const ORDERED: u32 = 1 << 27;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
         use crate::protocol::pointer_handlers;
         use crate::protocol::schema::STATE_STYLE_KEYS;
         let spinning = spin_period(node).is_some();
+        let sticky = node
+            .style
+            .get_key(StyleKey::Position)
+            .is_some_and(|position| position == "sticky");
         // By interned key (its filter bits worked out once): every created node asks.
         let transformed = node.style.get_key(StyleKey::Transform).is_some()
             || node.style.get_key(StyleKey::TransformMatrix).is_some()
@@ -2740,6 +2778,12 @@ impl NodeFlags {
                     .is_some_and(|style| style.keys().any(|key| key != "selectionColor")),
                 Self::INACTIVE,
             ),
+            (
+                style_sets_anywhere(node, StyleKey::Visibility),
+                Self::VISIBILITY,
+            ),
+            (sticky, Self::STICKY),
+            (css_layout::css_order(node) != 0, Self::ORDERED),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2786,6 +2830,8 @@ pub(crate) struct NodeIndex {
     /// Nodes taking drags from other apps (`dataDropTarget`).
     data_drop_targets: HashSet<String>,
     inactive_styled: HashSet<String>,
+    sticky: HashSet<String>,
+    ordered: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
 }
@@ -2827,6 +2873,8 @@ impl Tree {
             (NodeFlags::FOCUS_WITHIN, &mut index.focus_reporters),
             (NodeFlags::DATA_DROP, &mut index.data_drop_targets),
             (NodeFlags::INACTIVE, &mut index.inactive_styled),
+            (NodeFlags::STICKY, &mut index.sticky),
+            (NodeFlags::ORDERED, &mut index.ordered),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -2862,7 +2910,8 @@ impl Tree {
             | NodeFlags::FOCUS_WITHIN
             | NodeFlags::DATA_DROP
             | NodeFlags::LAYOUT
-            | NodeFlags::INACTIVE;
+            | NodeFlags::INACTIVE
+            | NodeFlags::VISIBILITY;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -2994,7 +3043,47 @@ impl Tree {
                 stacked_parents.insert(parent);
             }
         }
+        // CSS paints a positioned box with no `zIndex` (a sticky one, an absolute one beside
+        // it) over the in-flow boxes beside it, in tree order: over them in their parent, where
+        // the parent's own level stays theirs.
+        let mut sticky_layers: HashMap<NodeKey, Vec<NodeKey>> = HashMap::default();
+        let mut layered = HashSet::default();
+        for id in &self.index.sticky {
+            let Some(parent) = self.entries.get(id.as_str()).and_then(|entry| entry.parent) else {
+                continue;
+            };
+            if sticky_layers.contains_key(&parent) {
+                continue;
+            }
+            let layer: Vec<NodeKey> = self.entries[parent]
+                .children
+                .iter()
+                .copied()
+                .filter(|&child| {
+                    let entry = &self.entries[child];
+                    !entry.node.portal
+                        && !self.index.z_index.contains_key(&entry.node.id)
+                        && (entry.flags.bits & NodeFlags::STICKY != 0
+                            || entry.node.string("position", "relative") == "absolute")
+                })
+                .collect();
+            for &child in &layer {
+                let level = stacking.entry(child).or_insert(0.0);
+                *level = level.max(f32::MIN_POSITIVE);
+                layered.insert(child);
+            }
+            sticky_layers.insert(parent, layer);
+        }
+        let ordered_parents = self
+            .index
+            .ordered
+            .iter()
+            .filter_map(|id| self.entries.get(id.as_str())?.parent)
+            .collect();
         self.stacked_parents = stacked_parents;
+        self.ordered_parents = ordered_parents;
+        self.sticky_layers = sticky_layers;
+        self.layered = layered;
         self.stacking = stacking;
         let mut pinned = HashSet::default();
         for id in &self.index.pins {
@@ -3039,6 +3128,8 @@ impl Tree {
             let index = &tree.index;
             (
                 tree.stacked_parents.clone(),
+                tree.ordered_parents.clone(),
+                tree.sticky_layers.clone(),
                 tree.portal_order.clone(),
                 tree.transformed.clone(),
                 tree.run_texts.clone(),
@@ -3077,26 +3168,76 @@ impl Tree {
         self.refresh_stacking();
         animating_ok && cached == snapshot(self)
     }
-    /// Children of `id` in ascending stacking order (stable), borrowed when
-    /// no reordering is needed.
+    /// Children of `id` in paint order (`ordered_children`), borrowed when no reordering is
+    /// needed.
     fn hit_order<'a>(&self, id: &str, children: &'a [NodeKey]) -> std::borrow::Cow<'a, [NodeKey]> {
-        if self.stacked_parents.is_empty()
-            || !self
-                .entries
-                .key(id)
-                .is_some_and(|key| self.stacked_parents.contains(&key))
-        {
-            return std::borrow::Cow::Borrowed(children);
+        match self.entries.key(id) {
+            Some(key) => self.ordered_children(key, children, None),
+            None => std::borrow::Cow::Borrowed(children),
         }
-        let mut sorted = children.to_vec();
-        sorted.sort_by(|a, b| {
-            self.stacking
-                .get(a)
+    }
+
+    /// The children of `key` in paint order (hit testing walks it backwards): by stacking
+    /// level, ties in CSS `order` and then in document order, the positioned ones beside a
+    /// sticky box (`sticky_layers`) over the rest; borrowed when that is document order. With
+    /// `reach` (from, to), only the ones whose bounds may reach it (`children_in_y`) and the
+    /// positioned ones that may show there.
+    fn ordered_children<'a>(
+        &self,
+        key: NodeKey,
+        children: &'a [NodeKey],
+        reach: Option<(f64, f64)>,
+    ) -> std::borrow::Cow<'a, [NodeKey]> {
+        // A block box lays out and paints its children in document order.
+        let ordered = !self.ordered_parents.is_empty()
+            && self.ordered_parents.contains(&key)
+            && self.entries[key].node.string("display", "flex") != "block";
+        if ordered || (!self.stacked_parents.is_empty() && self.stacked_parents.contains(&key)) {
+            let level = |child: &NodeKey| self.stacking.get(child).copied().unwrap_or(0.0);
+            let order = |child: &NodeKey| {
+                if ordered {
+                    css_layout::css_order(&self.entries[*child].node)
+                } else {
+                    0
+                }
+            };
+            let mut sorted = children.to_vec();
+            sorted.sort_by(|a, b| {
+                level(a)
+                    .total_cmp(&level(b))
+                    .then_with(|| order(a).cmp(&order(b)))
+            });
+            return std::borrow::Cow::Owned(sorted);
+        }
+        let reached = match reach {
+            Some((from, to)) => self.children_in_y(key, children, from, to),
+            None => children,
+        };
+        let Some(layer) = (!self.sticky_layers.is_empty())
+            .then(|| self.sticky_layers.get(&key))
+            .flatten()
+        else {
+            return std::borrow::Cow::Borrowed(reached);
+        };
+        // A sticky box moves down from where it lies by its `top`, up by its `bottom`.
+        let shows = |child: &&NodeKey| {
+            let entry = &self.entries[**child];
+            let Some((from, to)) = reach.filter(|_| entry.flags.bits & NodeFlags::STICKY != 0)
+            else {
+                return true;
+            };
+            let style = &entry.node.style;
+            (entry.bounds.y1 >= from || !style["top"].is_null())
+                && (entry.bounds.y0 <= to || !style["bottom"].is_null())
+        };
+        std::borrow::Cow::Owned(
+            reached
+                .iter()
+                .filter(|child| !self.layered.contains(*child))
+                .chain(layer.iter().filter(shows))
                 .copied()
-                .unwrap_or(0.0)
-                .total_cmp(&self.stacking.get(b).copied().unwrap_or(0.0))
-        });
-        std::borrow::Cow::Owned(sorted)
+                .collect(),
+        )
     }
 
     /// The portal layers (`is_portal_root`) in document order.
@@ -3216,6 +3357,9 @@ impl Tree {
             virtual_focus: None,
             stacking: HashMap::default(),
             stacked_parents: HashSet::default(),
+            ordered_parents: HashSet::default(),
+            sticky_layers: HashMap::default(),
+            layered: HashSet::default(),
             portal_order: Vec::new(),
             transformed: HashSet::default(),
             spinning: HashSet::default(),
@@ -3303,6 +3447,8 @@ impl Tree {
             paint_moved_parents: Vec::new(),
             paint_moves: false,
             paint_retained_scroll: 0,
+            paint_hidden: false,
+            sticky_painted: HashMap::default(),
             paint_reuse: false,
             child_ranges: Default::default(),
             #[cfg(test)]
@@ -4240,6 +4386,15 @@ impl Tree {
         {
             self.child_ranges.get_mut().remove(&parent);
         }
+        // Positioned beside a sticky box, it paints over the boxes in flow (`sticky_layers`).
+        if let Some(prev) = &previous
+            && prev
+                .parent
+                .is_some_and(|parent| self.sticky_layers.contains_key(&parent))
+            && prev.node.style.get("position") != node.style.get("position")
+        {
+            self.stacking_stale = true;
+        }
         self.reindex(
             &node.id,
             previous
@@ -4415,9 +4570,12 @@ impl Tree {
             return false;
         }
         if let Some(style) = &set.style
-            && style
-                .keys()
-                .any(|key| !PAINT_ONLY.contains(&key) && !PLACEMENT.contains(&key))
+            && style.keys().any(|key| {
+                (!PAINT_ONLY.contains(&key) && !PLACEMENT.contains(&key))
+                    // A sticky box's insets move where it paints, not where it lays out.
+                    || (entry.flags.bits & NodeFlags::STICKY != 0
+                        && matches!(key, "left" | "top" | "right" | "bottom"))
+            })
         {
             return false;
         }
@@ -6309,13 +6467,7 @@ impl Tree {
             .and_then(|layout_id| self.layout.style(layout_id).ok())
             .map(|current| {
                 let mut style = current.clone();
-                let node_style = &entry.node.style;
-                style.inset = Rect {
-                    top: limit(&node_style["top"]),
-                    right: limit(&node_style["right"]),
-                    bottom: limit(&node_style["bottom"]),
-                    left: limit(&node_style["left"]),
-                };
+                style.inset = css_layout::layout_inset(entry);
                 std::rc::Rc::new(style)
             });
         let style = if moved.is_some() {
@@ -6871,6 +7023,9 @@ impl Tree {
             !self.index.links.is_empty(),
             !self.index.decorations.is_empty(),
         );
+        if !self.index.sticky.is_empty() || !self.sticky_painted.is_empty() {
+            self.mark_sticky_moved();
+        }
         self.paint_moves = target.moves_spans();
         if !self.paint_moves {
             for key in std::mem::take(&mut self.paint_moved) {
@@ -6910,6 +7065,7 @@ impl Tree {
         }
         let target = &mut crate::paint::TransformTarget::new(target);
         let root_rect = self.entries[&self.root].rect;
+        self.paint_hidden = false;
         self.paint_node(&self.root.clone(), Vec2::ZERO, scale, root_rect, target);
         self.paint_status_bar_strip(scale, target);
         // In the order hit testing uses (`refresh_stacking`). From the first layer shown past
@@ -6935,7 +7091,12 @@ impl Tree {
                     .collect();
                 target.begin_beyond_root(&portal, &region);
             }
+            // It inherits `visibility` from the boxes holding it, painted apart from it.
+            self.paint_hidden = self.entries[&portal]
+                .parent
+                .is_some_and(|parent| self.hidden(parent));
             self.paint_node(&portal, offset, scale, clip, target);
+            self.paint_hidden = false;
             if beyond {
                 target.end_beyond_root();
             }
@@ -7369,32 +7530,113 @@ impl Tree {
                 scale,
             );
         }
-        for child in &children {
-            self.paint_node(child, offset + scrolled, scale, clip, target);
+        for (child, offset) in &children {
+            self.paint_node(child, *offset, scale, clip, target);
         }
         true
     }
 
+    /// Paints `id`'s children, inside its padding box when it clips its overflow and moved by
+    /// its scroll (`scrolled`); they inherit its `visibility` (`hidden`).
+    fn paint_box_children<P: PaintTarget>(
+        &mut self,
+        (id, node): (&str, &Node),
+        (rect, border, radii): (BoxRect, [f64; 4], [f64; 4]),
+        scrolled: Vec2,
+        (offset, scale, clip): (Vec2, f64, BoxRect),
+        hidden: bool,
+        target: &mut P,
+    ) {
+        let transform = Affine::scale(scale);
+        let clips_children = clips_overflow(node);
+        // CSS clips overflow to the padding box: inside the border, each corner's radius
+        // shrunk by its borders. Clipping to the border box let a child (a poster scaled on
+        // hover) paint over the border, where an overlay filling the padding box left it bare.
+        let padding_box = BoxRect::new(
+            rect.x0 + border[3],
+            rect.y0 + border[0],
+            (rect.x1 - border[1]).max(rect.x0 + border[3]),
+            (rect.y1 - border[2]).max(rect.y0 + border[0]),
+        );
+        let inner_radii = inner_corner_radii(radii, border);
+        // A square box holding all its ancestors' clip lets through needs no layer of its own.
+        let clip_layer = clips_children
+            && !(inner_radii == (0.0, 0.0, 0.0, 0.0) && padding_box.union(clip) == padding_box);
+        if clip_layer {
+            target.push_clip(
+                Fill::NonZero,
+                transform,
+                &RoundedRect::from_rect(padding_box, inner_radii),
+            );
+        }
+        let child_clip = if clips_children {
+            clip.intersect(padding_box)
+        } else {
+            clip
+        };
+        // Retained scrolling (CPU renderer): the content paints unscrolled and the target
+        // moves it by the scroll, snapped to whole device pixels as browsers scroll, so a
+        // frame that only scrolls moves the pixels already drawn. A rounded clip would move
+        // its corners with them: those boxes paint scrolled geometry.
+        let device_scroll = Vec2::new((scrolled.x * scale).round(), (scrolled.y * scale).round());
+        let retained_scroll = node.kind == "scroll"
+            && clips_children
+            && inner_radii == (0.0, 0.0, 0.0, 0.0)
+            && target.scroll_begin(
+                scroll_paint_key(id),
+                BoxRect::new(
+                    child_clip.x0 * scale,
+                    child_clip.y0 * scale,
+                    child_clip.x1 * scale,
+                    child_clip.y1 * scale,
+                ),
+                device_scroll,
+            );
+        let (child_offset, child_clip) = if retained_scroll {
+            (offset, child_clip + device_scroll / scale)
+        } else {
+            (offset + scrolled, child_clip)
+        };
+        self.paint_retained_scroll += usize::from(retained_scroll);
+        let inherited = std::mem::replace(&mut self.paint_hidden, hidden);
+        for (child, offset) in &self.paint_children(id, child_offset, child_clip, node.portal) {
+            self.paint_node(child, *offset, scale, child_clip, target);
+        }
+        self.paint_hidden = inherited;
+        self.paint_retained_scroll -= usize::from(retained_scroll);
+        if retained_scroll {
+            target.scroll_end();
+        }
+        if clip_layer {
+            target.pop_layer();
+        }
+    }
+
     /// The children of `id` to paint at `offset` inside `clip`, in paint order (by stacking
-    /// level, ties in document order): portals only when `portals`, and none `paint_node`
-    /// would paint nothing of. A long list in layout order costs a binary search
-    /// (`children_in_y`), any other a bounds test per row, not a paint call.
-    fn paint_children(&self, id: &str, offset: Vec2, clip: BoxRect, portals: bool) -> Vec<String> {
+    /// level, ties in document order), each with its own offset (a sticky one's moved by its
+    /// `sticky_shift`): portals only when `portals`, and none `paint_node` would paint nothing
+    /// of. A long list in layout order costs a binary search (`children_in_y`), any other a
+    /// bounds test per row, not a paint call.
+    fn paint_children(
+        &self,
+        id: &str,
+        offset: Vec2,
+        clip: BoxRect,
+        portals: bool,
+    ) -> Vec<(String, Vec2)> {
         let entry = &self.entries[id];
-        let children = self.hit_order(id, &entry.children);
-        self.children_in_y(
+        self.ordered_children(
             entry.node.key,
-            &children,
-            clip.y0 + offset.y,
-            clip.y1 + offset.y,
+            &entry.children,
+            Some((clip.y0 + offset.y, clip.y1 + offset.y)),
         )
         .iter()
-        .map(|&child| &self.entries[child])
-        .filter(|child| {
+        .map(|&child| (&self.entries[child], offset - self.sticky_shift(child)))
+        .filter(|(child, offset)| {
             (portals || !child.node.portal)
-                && !self.paint_culled(&child.node.id, child, offset, clip)
+                && !self.paint_culled(&child.node.id, child, *offset, clip)
         })
-        .map(|child| child.node.id.clone())
+        .map(|(child, offset)| (child.node.id.clone(), offset))
         .collect()
     }
 
@@ -7506,6 +7748,8 @@ impl Tree {
             #[cfg(not(feature = "fxhash"))]
             let mut hasher = std::hash::DefaultHasher::new();
             id.hash(&mut hasher);
+            // Inherited from what holds it, which a portal is painted apart from.
+            self.paint_hidden.hash(&mut hasher);
             for value in [
                 offset.x,
                 offset.y,
@@ -8000,7 +8244,8 @@ impl Tree {
                 if tree.entries[child].node.portal && !entry.node.portal {
                     continue;
                 }
-                if walk(tree, tree.entries.id(*child), scrolled, state) {
+                let offset = scrolled - tree.sticky_shift(*child);
+                if walk(tree, tree.entries.id(*child), offset, state) {
                     return true;
                 }
             }
@@ -8171,6 +8416,7 @@ impl Tree {
             && entry.node.simple_paint()
             && !entry.animates()
             && self.filtering.is_none()
+            && !self.paint_hidden
             && id != self.root
             && self.paint_simple(id, offset, scale, clip, target)
         {
@@ -8210,6 +8456,13 @@ impl Tree {
         // for them until they go per-corner. The box itself is exact.
         let radius = radii.iter().copied().fold(0.0, f64::max);
         let shape = RoundedRect::from_rect(rect, (radii[0], radii[1], radii[2], radii[3]));
+        let border = if suppress_root_chrome {
+            [0.0; 4]
+        } else {
+            node.insets("borderWidth")
+                .map(|value| value.max(0.0) as f64)
+        };
+        let hidden = self.hidden_in(entry, self.paint_hidden);
         let mut opacity = visual_motion_number(entry, "opacity", 1.0, state).clamp(0.0, 1.0);
         // Painted per draw, a filter's `opacity()` is an opacity group: it fades what the box
         // paints together, as `opacity` does (the colour functions leave alpha alone).
@@ -8245,6 +8498,26 @@ impl Tree {
             .and_then(|value| paint_gradient(&background_vector(value), rect));
         if let Some(mask) = &mask {
             target.push_mask(transform, rect, mask);
+        }
+        let scrolled = Vec2::new(scroll_x, scroll) + overscroll;
+        // CSS `visibility: hidden`: nothing of the box itself paints (no background, border,
+        // text, scrollbar), what it holds does where it is `visible`, faded and masked with it.
+        if hidden {
+            self.paint_box_children(
+                (id, &node),
+                (rect, border, radii),
+                scrolled,
+                (offset, scale, clip),
+                true,
+                target,
+            );
+            if let Some(mask) = &mask {
+                target.pop_mask(transform, rect, mask);
+            }
+            if opacity_layer {
+                target.pop_layer();
+            }
+            return;
         }
         let shadows = if suppress_root_chrome {
             Vec::new()
@@ -8333,12 +8606,6 @@ impl Tree {
                 }
             }
         }
-        let border = if suppress_root_chrome {
-            [0.0; 4]
-        } else {
-            node.insets("borderWidth")
-                .map(|value| value.max(0.0) as f64)
-        };
         if shadows.iter().any(|shadow| shadow.inset) {
             let padding_box = BoxRect::new(
                 rect.x0 + border[3],
@@ -9091,67 +9358,14 @@ impl Tree {
                 target.pop_layer();
             }
         }
-        let clips_children = clips_overflow(&node);
-        // CSS clips overflow to the padding box: inside the border, each corner's radius
-        // shrunk by its borders. Clipping to the border box let a child (a poster scaled on
-        // hover) paint over the border, where an overlay filling the padding box left it bare.
-        let padding_box = BoxRect::new(
-            rect.x0 + border[3],
-            rect.y0 + border[0],
-            (rect.x1 - border[1]).max(rect.x0 + border[3]),
-            (rect.y1 - border[2]).max(rect.y0 + border[0]),
+        self.paint_box_children(
+            (id, &node),
+            (rect, border, radii),
+            scrolled,
+            (offset, scale, clip),
+            false,
+            target,
         );
-        let inner_radii = inner_corner_radii(radii, border);
-        // A square box holding all its ancestors' clip lets through needs no layer of its own.
-        let clip_layer = clips_children
-            && !(inner_radii == (0.0, 0.0, 0.0, 0.0) && padding_box.union(clip) == padding_box);
-        if clip_layer {
-            target.push_clip(
-                Fill::NonZero,
-                transform,
-                &RoundedRect::from_rect(padding_box, inner_radii),
-            );
-        }
-        let child_clip = if clips_children {
-            clip.intersect(padding_box)
-        } else {
-            clip
-        };
-        let scrolled = Vec2::new(scroll_x, scroll) + overscroll;
-        // Retained scrolling (CPU renderer): the content paints unscrolled and the target
-        // moves it by the scroll, snapped to whole device pixels as browsers scroll, so a
-        // frame that only scrolls moves the pixels already drawn. A rounded clip would move
-        // its corners with them: those boxes paint scrolled geometry.
-        let device_scroll = Vec2::new((scrolled.x * scale).round(), (scrolled.y * scale).round());
-        let retained_scroll = node.kind == "scroll"
-            && clips_children
-            && inner_radii == (0.0, 0.0, 0.0, 0.0)
-            && target.scroll_begin(
-                scroll_paint_key(id),
-                BoxRect::new(
-                    child_clip.x0 * scale,
-                    child_clip.y0 * scale,
-                    child_clip.x1 * scale,
-                    child_clip.y1 * scale,
-                ),
-                device_scroll,
-            );
-        let (child_offset, child_clip) = if retained_scroll {
-            (offset, child_clip + device_scroll / scale)
-        } else {
-            (offset + scrolled, child_clip)
-        };
-        self.paint_retained_scroll += usize::from(retained_scroll);
-        for child in &self.paint_children(id, child_offset, child_clip, node.portal) {
-            self.paint_node(child, child_offset, scale, child_clip, target);
-        }
-        self.paint_retained_scroll -= usize::from(retained_scroll);
-        if retained_scroll {
-            target.scroll_end();
-        }
-        if clip_layer {
-            target.pop_layer();
-        }
         if node.kind == "diff" {
             let pad = node.insets("padding");
             let inner = (
@@ -9359,14 +9573,21 @@ impl Tree {
                 self.ancestor_scroll_offset(portal),
                 self.portal_clip(portal, root_rect),
                 point.into(),
-                layer.muted,
+                layer.pass,
                 skip,
             ) {
                 return path;
             }
         }
-        self.hover_path_in(&self.root, Vec2::ZERO, root_rect, point.into(), false, skip)
-            .unwrap_or_default()
+        self.hover_path_in(
+            &self.root,
+            Vec2::ZERO,
+            root_rect,
+            point.into(),
+            PointerPass::default(),
+            skip,
+        )
+        .unwrap_or_default()
     }
 
     fn hover_path_in(
@@ -9375,7 +9596,7 @@ impl Tree {
         offset: Vec2,
         clip: BoxRect,
         mouse: vello::kurbo::Point,
-        muted: bool,
+        pass: PointerPass,
         skip: Option<NodeKey>,
     ) -> Option<Vec<(String, bool)>> {
         let entry = self.entries.get(id)?;
@@ -9394,33 +9615,32 @@ impl Tree {
         {
             return None;
         }
-        let muted = Self::pointer_muted(&entry.node, muted);
+        let pass = self.pointer_pass(entry, pass);
         let rect = Self::painted_rect(entry) + Vec2::new(-offset.x, -offset.y);
         let clips = clips_overflow(&entry.node);
         let clip = if clips { clip.intersect(rect) } else { clip };
         if !clip.contains(mouse) || (clips && !self.rounded_contains(id, rect, mouse)) {
             return None;
         }
-        let children = self.hit_order(id, &entry.children);
         let y = mouse.y + offset.y + entry.scroll;
-        let children = self.children_in_y(entry.node.key, &children, y, y);
+        let children = self.ordered_children(entry.node.key, &entry.children, Some((y, y)));
         for child in children.iter().rev() {
             if self.entries[child].node.portal && !entry.node.portal {
                 continue;
             }
             if let Some(mut path) = self.hover_path_in(
                 self.entries.id(*child),
-                offset + Vec2::new(entry.scroll_x, entry.scroll),
+                offset + Vec2::new(entry.scroll_x, entry.scroll) - self.sticky_shift(*child),
                 clip,
                 mouse,
-                muted,
+                pass,
                 skip,
             ) {
                 path.insert(0, (id.to_string(), rect.contains(mouse)));
                 return Some(path);
             }
         }
-        (!muted && rect.contains(mouse) && self.rounded_contains(id, rect, mouse))
+        (!pass.passes() && rect.contains(mouse) && self.rounded_contains(id, rect, mouse))
             .then(|| vec![(id.to_string(), true)])
     }
 
@@ -9449,38 +9669,54 @@ impl Tree {
                 self.portal_clip(portal, root_rect),
                 scroll_only,
                 mouse,
-                layer.muted,
+                layer.pass,
             ) {
                 return Some(id);
             }
         }
-        self.hit(&self.root, Vec2::ZERO, root_rect, scroll_only, mouse, false)
+        self.hit(
+            &self.root,
+            Vec2::ZERO,
+            root_rect,
+            scroll_only,
+            mouse,
+            PointerPass::default(),
+        )
     }
 
     fn selectable_text_hit_root(&self) -> Option<String> {
         let root_rect = self.entries[&self.root].rect;
         let portals = &self.portal_order;
         for portal in portals.iter().rev() {
-            if !self.layer_pointer(portal).takes_presses() {
+            let layer = self.layer_pointer(portal);
+            if !layer.takes_presses() {
                 continue;
             }
             match self.selectable_text_hit(
                 portal,
                 self.ancestor_scroll_offset(portal),
                 self.portal_clip(portal, root_rect),
+                layer.pass.hidden,
             ) {
                 SelectableTextHit::Text(id) => return Some(id),
                 SelectableTextHit::Blocked => return None,
                 SelectableTextHit::Miss => {}
             }
         }
-        match self.selectable_text_hit(&self.root, Vec2::ZERO, root_rect) {
+        match self.selectable_text_hit(&self.root, Vec2::ZERO, root_rect, false) {
             SelectableTextHit::Text(id) => Some(id),
             SelectableTextHit::Miss | SelectableTextHit::Blocked => None,
         }
     }
 
-    fn selectable_text_hit(&self, id: &str, offset: Vec2, clip: BoxRect) -> SelectableTextHit {
+    /// `hidden`: the parent is `visibility: hidden` (a hidden text is not selected).
+    fn selectable_text_hit(
+        &self,
+        id: &str,
+        offset: Vec2,
+        clip: BoxRect,
+        hidden: bool,
+    ) -> SelectableTextHit {
         let entry = &self.entries[id];
         if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(self.mouse)
             || entry.node.disabled
@@ -9489,6 +9725,7 @@ impl Tree {
         {
             return SelectableTextHit::Miss;
         }
+        let hidden = self.hidden_in(entry, hidden);
         let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
         let clip = if clips_overflow(&entry.node) {
             clip.intersect(rect)
@@ -9505,13 +9742,17 @@ impl Tree {
             }
             match self.selectable_text_hit(
                 self.entries.id(*child),
-                offset + Vec2::new(entry.scroll_x, entry.scroll),
+                offset + Vec2::new(entry.scroll_x, entry.scroll) - self.sticky_shift(*child),
                 clip,
+                hidden,
             ) {
                 SelectableTextHit::Text(id) => return SelectableTextHit::Text(id),
                 SelectableTextHit::Blocked => return SelectableTextHit::Blocked,
                 SelectableTextHit::Miss => {}
             }
+        }
+        if hidden {
+            return SelectableTextHit::Miss;
         }
         if matches!(
             entry.node.kind.as_str(),
@@ -9542,7 +9783,7 @@ impl Tree {
         clip: BoxRect,
         scroll_only: bool,
         mouse: vello::kurbo::Point,
-        muted: bool,
+        pass: PointerPass,
     ) -> Option<String> {
         let entry = &self.entries[id];
         let (mouse, clip) = match self.node_transform(id, offset) {
@@ -9559,32 +9800,31 @@ impl Tree {
         {
             return None;
         }
-        let muted = Self::pointer_muted(&entry.node, muted);
+        let pass = self.pointer_pass(entry, pass);
         let rect = Self::painted_rect(entry) + Vec2::new(-offset.x, -offset.y);
         let clips = clips_overflow(&entry.node);
         let clip = if clips { clip.intersect(rect) } else { clip };
         if !clip.contains(mouse) || (clips && !self.rounded_contains(id, rect, mouse)) {
             return None;
         }
-        let children = self.hit_order(id, &entry.children);
         let y = mouse.y + offset.y + entry.scroll;
-        let children = self.children_in_y(entry.node.key, &children, y, y);
+        let children = self.ordered_children(entry.node.key, &entry.children, Some((y, y)));
         for child in children.iter().rev() {
             if self.entries[child].node.portal && !entry.node.portal {
                 continue;
             }
             if let Some(id) = self.hit(
                 self.entries.id(*child),
-                offset + Vec2::new(entry.scroll_x, entry.scroll),
+                offset + Vec2::new(entry.scroll_x, entry.scroll) - self.sticky_shift(*child),
                 clip,
                 scroll_only,
                 mouse,
-                muted,
+                pass,
             ) {
                 return Some(id);
             }
         }
-        if muted {
+        if pass.passes() {
             return None;
         }
         let blocks_pointer = entry.node.string("pointerEvents", "auto") == "block";
@@ -9662,9 +9902,11 @@ impl Tree {
             .is_some_and(|target| target.node.interactive())
             && self.enabled_chain(id)
     }
-    /// No node from `id` up to the root is disabled, inert or `display: none`.
+    /// No node from `id` up to the root is disabled, inert or `display: none`, and `id` is not
+    /// `visibility: hidden` (the nearest box setting it says).
     fn enabled_chain(&self, id: &str) -> bool {
         let mut current = Some(id);
+        let mut visibility_known = false;
         while let Some(current_id) = current {
             let Some(entry) = self.entries.get(current_id) else {
                 return false;
@@ -9674,6 +9916,12 @@ impl Tree {
                 || entry.node.string("display", "flex") == "none"
             {
                 return false;
+            }
+            if !visibility_known && let Some(hidden) = self.own_hidden(entry) {
+                if hidden {
+                    return false;
+                }
+                visibility_known = true;
             }
             current = self.entries.parent_of(entry);
         }
@@ -10105,6 +10353,11 @@ impl Tree {
                     self.visible_rect(self.entries.id(parent_id)),
                 )
             {
+                let viewport = if self.index.sticky.is_empty() {
+                    viewport
+                } else {
+                    self.sticky_free_view(parent_id, id, viewport)
+                };
                 let delta_x = if target.x0 < viewport.x0 {
                     target.x0 - viewport.x0
                 } else if target.x1 > viewport.x1 {
@@ -13602,12 +13855,16 @@ impl Tree {
             let Some((start, end)) = self.static_selection_range_for(self.entries.id(*id)) else {
                 continue;
             };
+            // As a browser copies: what `visibility` hides is not text on the page.
+            if self.hidden(*id) {
+                continue;
+            }
             let node = &self.entries[id].node;
             let part = node
                 .rich
                 .as_ref()
                 .and_then(|rich| rich.copy_text(&node.text, start..end))
-                .or_else(|| node.text.get(start..end).map(str::to_string))
+                .or_else(|| crate::text::visible_text(node, start..end))
                 // A text's U+FFFC is where a control in its lines lies, not text.
                 .map(|part| match node.kind {
                     NodeKind::Text => part.replace(crate::text::INLINE_OBJECT, ""),
@@ -13942,7 +14199,7 @@ impl Tree {
         for child in &e.children {
             self.snapshot_node(
                 self.entries.id(*child),
-                offset + Vec2::new(e.scroll_x, e.scroll),
+                offset + Vec2::new(e.scroll_x, e.scroll) - self.sticky_shift(*child),
                 shift,
                 out,
             );
@@ -14803,8 +15060,10 @@ fn shade_hex(hex: &str, amount: f64) -> String {
 fn align_keyword(value: &str) -> Option<AlignItems> {
     Some(match value {
         "start" => AlignItems::START,
+        "flex-start" => AlignItems::FLEX_START,
         "center" => AlignItems::CENTER,
         "end" => AlignItems::END,
+        "flex-end" => AlignItems::FLEX_END,
         "stretch" => AlignItems::STRETCH,
         "baseline" => AlignItems::BASELINE,
         _ => return None,
@@ -14814,8 +15073,10 @@ fn align_keyword(value: &str) -> Option<AlignItems> {
 fn content_keyword(value: &str) -> Option<AlignContent> {
     Some(match value {
         "start" => AlignContent::START,
+        "flex-start" => AlignContent::FLEX_START,
         "center" => AlignContent::CENTER,
         "end" => AlignContent::END,
+        "flex-end" => AlignContent::FLEX_END,
         "stretch" => AlignContent::STRETCH,
         "between" => AlignContent::SPACE_BETWEEN,
         "around" => AlignContent::SPACE_AROUND,

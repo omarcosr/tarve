@@ -29,6 +29,12 @@ export interface VirtualListProps<T> extends BaseProps {
   typeAheadLabel?: (item: T, index: number) => string | undefined;
   /** With `typeAheadLabel`: the id of the node in an item that takes its focus. */
   itemFocusId?: (item: T, index: number) => string;
+  /**
+   * A header above the rows, `headerHeight` px tall, that stays at the top of the viewport while
+   * they scroll under it (`position: sticky`); give it a background.
+   */
+  header?: Child;
+  headerHeight?: number;
 }
 
 /**
@@ -51,11 +57,12 @@ function listTypeAhead(count: number, starts: (index: number, needle: string) =>
 }
 
 /** The items a fixed-height list mounts at `offset`, and the offset it shows. */
-function fixedWindow(count: number, itemHeight: number, height: number, offset: number, overscan: number) {
-  const total = count * itemHeight;
+function fixedWindow(count: number, itemHeight: number, height: number, offset: number, overscan: number, headerHeight: number) {
+  const total = headerHeight + count * itemHeight;
   const scroll = Math.min(offset, Math.max(0, total - height));
+  // The header covers the top of the viewport: the rows in view are the ones below it.
   const start = Math.max(0, Math.floor(scroll / itemHeight) - overscan);
-  const end = Math.min(count, Math.ceil((scroll + height) / itemHeight) + overscan);
+  const end = Math.min(count, Math.ceil((scroll + height - headerHeight) / itemHeight) + overscan);
   return { total, scroll, start, end };
 }
 
@@ -65,16 +72,16 @@ function fixedWindow(count: number, itemHeight: number, height: number, offset: 
  * the item is focused.
  */
 export function fixedListTypeAhead(count: number, starts: (index: number, needle: string) => boolean, focusId: (index: number) => string,
-  { itemHeight, height, offset, overscan, onScroll }: Pick<VirtualListProps<unknown>, "itemHeight" | "offset" | "onScroll"> & { height: number; overscan: number }): (event: TypeAheadEvent) => void {
-  const { total, scroll, start, end } = fixedWindow(count, itemHeight, height, offset, overscan);
+  { itemHeight, height, offset, overscan, onScroll, headerHeight = 0 }: Pick<VirtualListProps<unknown>, "itemHeight" | "offset" | "onScroll" | "headerHeight"> & { height: number; overscan: number }): (event: TypeAheadEvent) => void {
+  const { total, scroll, start, end } = fixedWindow(count, itemHeight, height, offset, overscan, headerHeight);
   return listTypeAhead(count, starts, focusId, start, end, -1, index => {
     const top = index * itemHeight;
-    const next = Math.min(Math.max(scroll, top + itemHeight - height), top);
+    const next = Math.min(Math.max(scroll, headerHeight + top + itemHeight - height), top);
     if (next !== scroll) onScroll(next, Math.max(0, total - height), { source: "program" });
   });
 }
 
-export interface VariableVirtualListProps<T> extends Omit<VirtualListProps<T>, "itemHeight" | "keyForItem"> {
+export interface VariableVirtualListProps<T> extends Omit<VirtualListProps<T>, "itemHeight" | "keyForItem" | "header" | "headerHeight"> {
   /** Stable list id is required so measured heights survive rerenders. */
   id: string;
   itemHeight?: never;
@@ -134,13 +141,13 @@ function viewportStyle(style: BaseProps["style"], height: number): BaseProps["st
 }
 
 function fixedVirtualList<T>({
-  items, itemHeight, height = FILL_ESTIMATE, offset, overscan = 2, keyForItem, renderItem, onScroll, typeAheadLabel, itemFocusId, style, ...props
+  items, itemHeight, height = FILL_ESTIMATE, offset, overscan = 2, keyForItem, renderItem, onScroll, typeAheadLabel, itemFocusId, header, headerHeight = 0, style, ...props
 }: VirtualListProps<T>): VNode {
-  if (![itemHeight, height, offset, overscan].every(Number.isFinite)
-    || itemHeight <= 0 || height <= 0 || offset < 0 || overscan < 0 || !Number.isInteger(overscan)) {
-    throw new RangeError("VirtualList requires positive fixed heights, a nonnegative offset and integer overscan");
+  if (![itemHeight, height, offset, overscan, headerHeight].every(Number.isFinite)
+    || itemHeight <= 0 || height <= 0 || offset < 0 || overscan < 0 || !Number.isInteger(overscan) || headerHeight < 0) {
+    throw new RangeError("VirtualList requires positive fixed heights, a nonnegative offset and headerHeight and integer overscan");
   }
-  const { scroll, start, end } = fixedWindow(items.length, itemHeight, height, offset, overscan);
+  const { scroll, start, end } = fixedWindow(items.length, itemHeight, height, offset, overscan, headerHeight);
   const rows: VNode[] = [];
   for (let index = start; index < end; index++) {
     const item = items[index];
@@ -151,10 +158,11 @@ function fixedVirtualList<T>({
   }
   const onTypeAhead = typeAheadLabel && itemFocusId
     ? fixedListTypeAhead(items.length, typeAheadNames(items, componentPath(), index => typeAheadLabel(items[index]!, index)),
-      index => itemFocusId(items[index]!, index), { itemHeight, height, offset, overscan, onScroll })
+      index => itemFocusId(items[index]!, index), { itemHeight, height, offset, overscan, onScroll, headerHeight })
     : undefined;
   return jsx(Scroll, { ...props, onScroll, ...(onTypeAhead ? { onTypeAhead } : {}), control: { role: "virtualList", value: scroll }, style: viewportStyle(style, height),
     children: jsx(Column, { style: { width: "100%" }, children: [
+      ...(header === undefined ? [] : [jsx(Row, { style: { position: "sticky", top: 0, width: "100%", height: headerHeight, shrink: 0 }, children: header }, "header")]),
       start > 0 ? jsx(Row, { style: { height: start * itemHeight, shrink: 0 } }, "before") : null,
       ...rows,
       end < items.length ? jsx(Row, { style: { height: (items.length - end) * itemHeight, shrink: 0 } }, "after") : null,

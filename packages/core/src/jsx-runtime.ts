@@ -296,7 +296,7 @@ export type IntrinsicStateStyle = StateStyle & {
   backgroundColor?: string;
   color?: string;
 };
-export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "active" | "disabled" | "inactive" | "overflow" | "dark" | "contrastMore" | "forcedColors" | "notForcedColors"> & {
+export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "active" | "disabled" | "inactive" | "overflow" | "dark" | "contrastMore" | "forcedColors" | "notForcedColors" | "alignContent" | "alignSelf"> & {
   /** Overrides under a dark window theme (Tailwind's `dark:`). */
   dark?: Omit<IntrinsicStyle, "dark">;
   /** Overrides while the system asks for more contrast (CSS `prefers-contrast: more`, Tailwind's `contrast-more:`). */
@@ -311,6 +311,9 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   overflowY?: Style["overflow"] | "auto" | "scroll";
   /** CSS-like alias for Tarve's native `direction`. */
   flexDirection?: Style["direction"];
+  /** CSS `flex-wrap` and `grid-auto-flow` (Tarve's `wrap` and `autoFlow`). */
+  flexWrap?: "nowrap" | "wrap" | "wrap-reverse";
+  gridAutoFlow?: Style["autoFlow"];
   /** CSS-like alias for Tarve's native `background`. */
   backgroundColor?: string;
   /** CSS-like alias for Tarve's native `foreground`. */
@@ -320,6 +323,8 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   /** CSS `align-items` and `justify-content` (Tarve's `align` and `justify`). */
   alignItems?: "flex-start" | "start" | "center" | "flex-end" | "end" | "stretch";
   justifyContent?: "flex-start" | "start" | "center" | "flex-end" | "end" | "space-between" | "space-around" | "space-evenly";
+  alignContent?: Style["alignContent"] | "flex-start" | "flex-end" | "space-between" | "space-around" | "space-evenly";
+  alignSelf?: Style["alignSelf"] | "flex-start" | "flex-end";
   /** CSS `object-fit` on an `<img>` (its `fit` prop). */
   objectFit?: "fill" | "contain" | "cover" | "none" | "scale-down";
   hover?: IntrinsicStateStyle;

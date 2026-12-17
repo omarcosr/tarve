@@ -776,6 +776,33 @@ fn display_text(node: &Node) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Whether a run's style hides it (CSS `visibility: hidden` on a span): laid out, but neither
+/// painted nor copied.
+pub(crate) fn run_hidden(style: &Value) -> bool {
+    style["visibility"] == "hidden"
+}
+
+/// The colour a hidden run's glyphs and lines take.
+const HIDDEN_RUN: &str = "#00000000";
+
+/// The text of `range` of `node` but what its hidden runs hold; None off character boundaries.
+pub(crate) fn visible_text(node: &Node, range: Range<usize>) -> Option<String> {
+    let text = node.text.get(range.clone())?;
+    let runs = text_runs(node, node.text.len(), &node.text);
+    if !runs.iter().any(|run| run_hidden(run.style)) {
+        return Some(text.to_string());
+    }
+    let mut out = String::new();
+    let mut at = range.start;
+    for run in runs.iter().filter(|run| run_hidden(run.style)) {
+        let start = run.start.clamp(at, range.end);
+        out.push_str(&node.text[at..start]);
+        at = at.max(run.end.min(range.end));
+    }
+    out.push_str(&node.text[at..range.end]);
+    Some(out)
+}
+
 pub(crate) fn text_runs<'a>(node: &'a Node, len: usize, text: &str) -> Vec<TextRun<'a>> {
     let Some(runs) = node.extra().runs.as_array() else {
         return vec![];
@@ -842,12 +869,22 @@ pub(crate) fn run_brush(style: &Value, base: (f32, LineHeight)) -> Option<TextBr
     let decoration = style["textDecorationStyle"]
         .as_str()
         .map_or(DecorationStyle::Solid, DecorationStyle::parse);
-    if !style["foreground"].is_string() && shift == 0.0 && decoration == DecorationStyle::Solid {
+    let hidden = run_hidden(style);
+    if !style["foreground"].is_string()
+        && shift == 0.0
+        && decoration == DecorationStyle::Solid
+        && !hidden
+    {
         return None;
     }
     let size = crate::environment::scaled(style["fontSize"].as_f64()).unwrap_or(base.0);
+    let foreground = if hidden {
+        Some(HIDDEN_RUN.to_string())
+    } else {
+        style["foreground"].as_str().map(str::to_string)
+    };
     Some(TextBrush(
-        style["foreground"].as_str().map(str::to_string),
+        foreground,
         shift,
         crate::environment::line_box(base.1, size),
         decoration,
@@ -913,7 +950,12 @@ fn push_text_style(
     }
     // Read back by `draw_layout_with`: a brush colours the line, a size is its thickness and an
     // offset puts the underline's top edge that far below the baseline.
-    if let Some(color) = style["textDecorationColor"].as_str() {
+    let decoration_color = if run_hidden(style) {
+        Some(HIDDEN_RUN)
+    } else {
+        style["textDecorationColor"].as_str()
+    };
+    if let Some(color) = decoration_color {
         let brush = TextBrush::color(color.to_string());
         builder.push(
             StyleProperty::UnderlineBrush(Some(brush.clone())),
@@ -3734,7 +3776,10 @@ impl TextEngine {
                 let Some(background) = run.style["background"].as_str() else {
                     continue;
                 };
-                if !run.style["padding"].is_null() || !run.style["radius"].is_null() {
+                if !run.style["padding"].is_null()
+                    || !run.style["radius"].is_null()
+                    || run_hidden(run.style)
+                {
                     continue;
                 }
                 let anchor = Cursor::from_byte_index(layout, run.start, Affinity::Downstream);
@@ -3753,8 +3798,11 @@ impl TextEngine {
                     );
                 }
             }
+            // A hidden run's box keeps its room in the lines (`shape_text`) unpainted.
             for chip in text_chips(&runs) {
-                draw_chip(target, layout, &chip, origin, scale);
+                if !run_hidden(chip.style) {
+                    draw_chip(target, layout, &chip, origin, scale);
+                }
             }
         }
         draw_layout(target, layout, origin, color, scale);

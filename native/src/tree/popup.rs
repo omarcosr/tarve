@@ -118,7 +118,7 @@ impl Tree {
                 self.ancestor_scroll_offset(id),
                 clip,
                 Affine::IDENTITY,
-                layer.muted,
+                layer.pass,
                 &mut region,
             );
         }
@@ -143,7 +143,7 @@ impl Tree {
         offset: Vec2,
         clip: BoxRect,
         space: Affine,
-        muted: bool,
+        pass: super::PointerPass,
         region: &mut Vec<BoxRect>,
     ) {
         let entry = &self.entries[id];
@@ -162,7 +162,7 @@ impl Tree {
         {
             return;
         }
-        let muted = Self::pointer_muted(&entry.node, muted);
+        let pass = self.pointer_pass(entry, pass);
         let rect = entry.rect + Vec2::new(-offset.x, -offset.y);
         let clip = if super::clips_overflow(&entry.node) {
             clip.intersect(rect)
@@ -175,14 +175,14 @@ impl Tree {
             }
             self.collect_hit_region(
                 self.entries.id(child),
-                offset + Vec2::new(entry.scroll_x, entry.scroll),
+                offset + Vec2::new(entry.scroll_x, entry.scroll) - self.sticky_shift(child),
                 clip,
                 space,
-                muted,
+                pass,
                 region,
             );
         }
-        if muted {
+        if pass.passes() {
             return;
         }
         let node = &entry.node;
@@ -326,12 +326,15 @@ impl Tree {
         offset
     }
 
+    /// The scroll of every ancestor, less how far it and its ancestors that are sticky show
+    /// from where they are laid out (`sticky_shift`).
     pub(super) fn scroll_offset(&self, id: impl super::EntryKey) -> Vec2 {
-        let mut offset = Vec2::ZERO;
-        let mut parent = self.entries[id].parent;
+        let key = self.entries[id].node.key;
+        let mut offset = -self.sticky_shift(key);
+        let mut parent = self.entries[key].parent;
         while let Some(parent_key) = parent {
             let entry = &self.entries[parent_key];
-            offset += Vec2::new(entry.scroll_x, entry.scroll);
+            offset += Vec2::new(entry.scroll_x, entry.scroll) - self.sticky_shift(parent_key);
             parent = entry.parent;
         }
         offset

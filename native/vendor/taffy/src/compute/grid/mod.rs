@@ -242,9 +242,20 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // Match items (children) to a definite grid position (row start/end and column start/end position)
     let mut items = Vec::with_capacity(tree.child_count(node));
     let mut cell_occupancy_matrix = CellOccupancyMatrix::with_track_counts(est_col_counts, est_row_counts);
+    // CSS `order`: items are placed in order-modified document order (a stable sort). Empty when
+    // every item keeps its place.
+    let mut order: Vec<usize> = Vec::new();
+    if get_child_styles_iter(node).any(|style| style.order() != 0) {
+        order = (0..tree.child_count(node)).collect();
+        order.sort_by_key(|&index| tree.get_grid_child_style(tree.get_child_id(node, index)).order());
+    }
     let in_flow_children_iter = || {
         tree.child_ids(node)
             .enumerate()
+            .map(|(position, child_node)| match order.get(position) {
+                Some(&index) => (index, tree.get_child_id(node, index)),
+                None => (position, child_node),
+            })
             .map(|(index, child_node)| (index, child_node, tree.get_grid_child_style(child_node)))
             .filter(|(_, _, style)| {
                 style.box_generation_mode() != BoxGenerationMode::None && style.position() != Position::Absolute

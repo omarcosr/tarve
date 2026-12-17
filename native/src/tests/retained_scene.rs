@@ -555,6 +555,65 @@ fn a_portal_repaints_when_what_it_inherits_changes() {
     pair.frame("trigger recoloured");
 }
 
+#[test]
+fn a_portal_repaints_when_what_holds_it_turns_hidden_or_visible() {
+    let visibilities = ["hidden", "visible", "hidden"];
+    assert_cpu_frames_match_fresh(
+        inherited_colour_doc(),
+        visibilities
+            .iter()
+            .map(|visibility| vec![set("trigger", json!({"visibility":visibility}))])
+            .collect(),
+    );
+    let mut pair = Pair::new(inherited_colour_doc);
+    for visibility in visibilities {
+        pair.sets(|| vec![set("trigger", json!({"visibility":visibility}))]);
+        pair.frame(visibility);
+    }
+}
+
+/// A list scrolling with no whole repaint (a virtual list's), a header sticky in its first
+/// section.
+fn sticky_list_doc() -> Node {
+    serde_json::from_value(json!({"id":"root","kind":"window","style":{},"children":[
+        {"id":"list","kind":"scroll","style":{"width":200,"height":100,"shrink":0},
+            "control":{"role":"virtualList","value":0},"children":[
+            {"id":"section","kind":"column","style":{"shrink":0},"children":[
+                {"id":"head","kind":"view","style":{"position":"sticky","top":0,"height":20,
+                    "shrink":0,"background":"#ff0000"},"children":[]},
+                {"id":"body","kind":"view","style":{"height":300,"shrink":0,
+                    "background":"#00ff00"},"children":[]}
+            ]},
+            {"id":"tail","kind":"view","style":{"height":200,"shrink":0,"background":"#0000ff"},
+                "children":[]}
+        ]}
+    ]}))
+    .unwrap()
+}
+
+#[test]
+fn a_sticky_box_paints_where_each_scroll_leaves_it_in_retained_frames() {
+    let scrolls = [40.0, 120.0, 290.0, 0.0];
+    assert_cpu_changes_match_fresh(
+        sticky_list_doc(),
+        scrolls
+            .into_iter()
+            .map(|scroll| {
+                Box::new(move |tree: &mut Tree| {
+                    tree.scroll_to_2d("list", 0.0, scroll);
+                }) as Change
+            })
+            .collect(),
+    );
+    let mut pair = Pair::new(sticky_list_doc);
+    for scroll in scrolls {
+        pair.change(|tree| {
+            tree.scroll_to_2d("list", 0.0, scroll);
+        });
+        pair.frame(&format!("scrolled to {scroll}"));
+    }
+}
+
 /// A pressable whose label takes its colour and fades with it, beside a group whose caption
 /// recolours while the group is hovered.
 fn hover_doc() -> Node {

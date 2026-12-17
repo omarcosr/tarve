@@ -176,7 +176,7 @@ Main `style` keys (numbers are logical px; lengths also take `"50%"` and viewpor
   (`padding`/`margin`/`borderWidth` take a number or `{ top, right, bottom, left }`; margin sides take `"auto"`).
 - Flex/grid: `direction wrap gap rowGap columnGap align justify alignSelf display` (`"flex" | "grid" | "block" | "none"`),
   `columns rows gridColumn gridRow`; `position: "absolute"` with `top right bottom left zIndex`; `overflow: "hidden"`.
-  `align`: `start center end stretch baseline`; `justify`: `start center end between around evenly`.
+  `align`: `start center end stretch baseline flex-start flex-end`; `justify`: `start center end between around evenly flex-start flex-end` (`align`'s `flex-start`/`flex-end` flip with `wrap: "reverse"`, its `start`/`end` do not).
 - Paint: `background` (colour or gradient string/object), `foreground` (text colour), `borderColor`,
   `radius`, `opacity`, `boxShadow`, `textShadow`, `transform`, `cursor`, `pointerEvents`, `userSelect`.
 - Filters: `filter` takes a CSS string (`"sepia(60%) blur(2px) hue-rotate(90deg)"`) or a list

@@ -188,6 +188,12 @@ pub trait CoreStyle {
     fn contain(&self) -> Contain {
         Contain::NONE
     }
+
+    /// CSS `order`: a flex or grid item's place in its container's order-modified document order
+    #[inline(always)]
+    fn order(&self) -> i32 {
+        0
+    }
 }
 
 /// Sets the layout used for the children of this node
@@ -619,6 +625,8 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     pub scrollbar_width: f32,
     /// The layout-affecting parts of the CSS `contain` property
     pub contain: Contain,
+    /// CSS `order` of a flex or grid item: items lay out by it, equal values in document order
+    pub order: i32,
 
     #[cfg(feature = "float_layout")]
     /// Should the box be floated
@@ -771,6 +779,7 @@ impl<S: CheapCloneStr> Style<S> {
         overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
         scrollbar_width: 0.0,
         contain: Contain::NONE,
+        order: 0,
         #[cfg(feature = "float_layout")]
         float: Float::None,
         #[cfg(feature = "float_layout")]
@@ -920,6 +929,10 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
     fn contain(&self) -> Contain {
         self.contain
     }
+    #[inline(always)]
+    fn order(&self) -> i32 {
+        self.order
+    }
 }
 
 impl<T: CoreStyle> CoreStyle for &'_ T {
@@ -992,6 +1005,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn contain(&self) -> Contain {
         (*self).contain()
+    }
+    #[inline(always)]
+    fn order(&self) -> i32 {
+        (*self).order()
     }
 }
 
@@ -1431,6 +1448,7 @@ mod tests {
             overflow: Default::default(),
             scrollbar_width: 0.0,
             contain: Default::default(),
+            order: 0,
             position: Default::default(),
             #[cfg(feature = "flexbox")]
             flex_direction: Default::default(),
