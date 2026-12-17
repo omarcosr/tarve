@@ -3,7 +3,7 @@ import { jsx, type BaseProps, type Child, type ElementPointerEvent, type TypeAhe
 import { Icon, Pressable, Row, Text, View, Column, type IconName } from "./components";
 import { VirtualList, fixedListTypeAhead } from "./virtual-list";
 import { theme } from "./theme";
-import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
+import { componentPath, currentRenderScope, logicalArrow, renderDirection, requestFocus } from "./render-scope";
 import { typeAheadMatch, typeAheadNames } from "./typeahead";
 import { clickGesture, keyGesture, nextSelection, selectionAnchors, type SelectionGesture } from "./collection-selection";
 
@@ -115,6 +115,8 @@ export function TreeView<T>({
     anchors.set(base, next.anchor);
     onSelectionChange?.(next.keys);
   };
+  const direction = renderDirection(style?.textDirection);
+  const rtl = direction === "rtl";
   return jsx(Column, {
     ...props,
     ...(id ? { id } : {}),
@@ -147,8 +149,9 @@ export function TreeView<T>({
           if (gesture === "replace") onActivate?.(node.id, node);
         },
         // WAI-ARIA tree: Right opens a closed node, then goes to its first child; Left closes an
-        // open node, else goes to its parent.
-        onKeyDown: (key: string) => {
+        // open node, else goes to its parent (the other way round right-to-left).
+        onKeyDown: (pressed: string) => {
+          const key = logicalArrow(pressed, direction);
           if (key === "ArrowRight" && hasChildren) {
             if (!isExpanded) setExpanded(node.id, true);
             else requestFocus(scope, rowIdOf(node.children![0]!.id));
@@ -167,7 +170,7 @@ export function TreeView<T>({
           direction: "row",
           align: "center",
           gap: 6,
-          padding: { left: 6 + depth * indent, right: 8 },
+          padding: rtl ? { right: 6 + depth * indent, left: 8 } : { left: 6 + depth * indent, right: 8 },
           radius: theme.radius.sm,
           background: selected ? c.muted : "#00000000",
           hover: { background: c.muted },
@@ -181,7 +184,7 @@ export function TreeView<T>({
                 control: { role: "button", label: `${isExpanded ? "Collapse" : "Expand"} ${node.label}` },
                 onClick: () => setExpanded(node.id, !isExpanded),
                 style: { width: 20, height: 20, align: "center", justify: "center", background: "#00000000" },
-                children: jsx(Icon, { name: isExpanded ? "chevron-down" : "chevron-right", size: 13 }),
+                children: jsx(Icon, { name: isExpanded ? "chevron-down" : rtl ? "chevron-left" : "chevron-right", size: 13 }),
               })
             : jsx(View, { style: { width: 20, height: 20, shrink: 0 } }),
           node.icon ? jsx(Icon, { name: node.icon, size: 15, color: node.disabled ? c.disabledForeground : c.foreground }) : null,

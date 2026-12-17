@@ -143,6 +143,8 @@ describe("form and visual controls", () => {
     tree.handlers.get("native-option-b")?.onClick?.();
     expect(selected).toEqual(["b"]);
     expect(tree.nodes.get("rtl")?.children.map(child => child.id)).toEqual(["first", "second"]);
-    expect(tree.nodes.get("rtl")?.style.direction).toBe("row-reverse");
+    expect(tree.nodes.get("rtl")?.style.direction).toBe("row");
+    expect(tree.nodes.get("rtl")?.style.textDirection).toBe("rtl");
+    expect(tree.nodes.get("second")?.style.textDirection).toBe("rtl");
   });
 });

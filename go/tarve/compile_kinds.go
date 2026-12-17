@@ -9,21 +9,32 @@ var handlerProps = set("onClick", "onMarkdownLink", "onToggleFile", "onShowMore"
 	"onSize", "onPointerMove", "onPointerLeave", "onHover", "onError", "onPointerDown", "onPointerUp", "onPointerCancel", "onDoubleClick", "onWheel",
 	"onSelectionChange")
 var inheritedFont = []string{"fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace", "wordBreak", "overflowWrap", "textIndent"}
-var inheritedFontSet = set(inheritedFont...)
+
+// inheritedFontSet is what a node passes to its descendants: the font, and CSS direction
+// (textDirection), which every kind takes (it mirrors layout), not only text.
+var inheritedFontSet = set(append([]string{"textDirection"}, inheritedFont...)...)
 
 // matchParentTextAlign is the computed value of text-align: match-parent under a parent
-// whose computed value is parent.
-func matchParentTextAlign(parent any) any {
+// whose computed value is parent and direction direction.
+func matchParentTextAlign(parent, direction any) any {
+	rtl := direction == "rtl"
 	switch parent {
 	case nil, "start", "match-parent":
+		if rtl {
+			return "right"
+		}
 		return "left"
 	case "end":
+		if rtl {
+			return "left"
+		}
 		return "right"
 	}
 	return parent
 }
+
 var controlFont = []string{"fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "textTransform"}
-var variantKeys = []string{"first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark"}
+var variantKeys = append([]string{"first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "dark", "rtl", "ltr"}, logicalKeys...)
 
 func set(keys ...string) map[string]bool {
 	m := make(map[string]bool, len(keys))

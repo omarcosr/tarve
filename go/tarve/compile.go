@@ -538,7 +538,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 			delete(control, "group")
 		}
 	}
-	style = foldVariants(style, c.theme, variantContext{pos: pos, width: c.viewportWidth(), height: c.viewportHeight(), usedViewport: &c.usesViewport})
+	style = foldVariants(style, c.theme, variantContext{pos: pos, width: c.viewportWidth(), height: c.viewportHeight(), usedViewport: &c.usesViewport, direction: c.font.style["textDirection"]})
 	if uaMargin != 0 && style["margin"] == nil {
 		size := numberOr(style["fontSize"], numberOr(c.font.style["fontSize"], FontSize))
 		vertical := math.Round(uaMargin*size*100) / 100

@@ -1,4 +1,4 @@
-import { extendTailwind, viewport } from "@tarve/core";
+import { extendTailwind, LogicalCascade, viewport } from "@tarve/core";
 import { camelCase, parseDeclarations, styleDependencies, windowInstance, type TElement } from "./dom";
 import { ancestorState, parseSelectorList, ruleState, selectorMatches, usesHas, type PseudoElement, type Selector } from "./selectors";
 
@@ -33,6 +33,8 @@ const ALIASES: Record<string, string> = { flexGrow: "grow", flexShrink: "shrink"
 const BOXES = new Set(["padding", "margin", "borderWidth"]);
 const CORNERS = ["topLeft", "topRight", "bottomRight", "bottomLeft"] as const;
 const DYNAMIC = /var\(|\d[dsl]?(vw|vh|vmin|vmax)\b/;
+/** Properties that write logical keys (`padding-inline-start`, `border-inline`, `border-start-end-radius`). */
+const LOGICAL_PROPERTY = /Inline|Block|^border(Start|End)(Start|End)Radius$/;
 const kebab = (name: string) => name.startsWith("--") ? name : name.replace(/[A-Z]/g, letter => "-" + letter.toLowerCase());
 
 /** What a value is resolved against: the viewport for `vw`/`vh`, the font size for `em`. */
@@ -377,11 +379,17 @@ export function cssStyle(declarations: Map<string, string> | Iterable<[string, s
     if (typeof size === "number") context = { ...context, fontSize: size };
   }
   const style: Record<string, unknown> = {};
+  // Declarations apply in order: a physical side after a logical one wins where they meet.
+  let cascade: LogicalCascade | undefined;
+  let logicalWritten = false;
   for (const [name, rawValue] of entries) {
     if (name.startsWith("--")) continue;
     const raw = resolveMath(rawValue.includes("var(") ? substitute(rawValue, variables) : rawValue, context);
     if (!raw) continue;
     let property = camelCase(name);
+    if (logicalWritten) { (cascade ??= new LogicalCascade()).take(style); logicalWritten = false; }
+    if (cascade?.size) cascade.override(cssStyle([[name, rawValue]], context, variables));
+    if (LOGICAL_PROPERTY.test(property)) logicalWritten = true;
     // `em` lengths are of the element's own font size once the rule sets it.
     if (typeof style.fontSize === "number" && context.fontSize !== style.fontSize) context = { ...context, fontSize: style.fontSize };
     if (property === "border" || property === "outline" || /^border(Top|Right|Bottom|Left)$/.test(property)) {
@@ -515,6 +523,33 @@ export function cssStyle(declarations: Map<string, string> | Iterable<[string, s
       }
       continue;
     }
+    // Logical shorthands (`margin-inline: 4px 8px`, `border-inline-start: 2px solid red`): their start
+    // and end keys (the same value when one), which the reconciler maps to sides by `direction`.
+    const logical = /^(margin|padding|inset|border)(Inline|Block)(Start|End|Width|Color)?$/.exec(property);
+    if (logical && (logical[1] === "border" || logical[3] === undefined)) {
+      const [, group, axis, which] = logical;
+      const edges = which === "Start" || which === "End" ? [which] : ["Start", "End"];
+      const parts = words(raw);
+      if (group !== "border" || which === "Width" || which === "Color") {
+        const suffix = group === "border" ? which! : "";
+        for (const [index, edge] of edges.entries()) {
+          const part = parts[Math.min(index, parts.length - 1)];
+          if (part === undefined || (group === "inset" && part === "auto")) continue;
+          const key = `${group}${axis}${edge}${suffix}`;
+          style[key] = suffix === "Color" ? part : cssValue(suffix === "Width" ? "borderWidth" : key, part, context);
+        }
+        continue;
+      }
+      for (const part of parts) {
+        const width = length(part, "borderWidth", context);
+        if (/^(solid|dashed|dotted|double)$/.test(part)) { style.borderStyle = part; continue; }
+        for (const edge of edges) {
+          if (width !== undefined || part === "none" || part === "hidden") style[`border${axis}${edge}Width`] = width ?? 0;
+          else style[`border${axis}${edge}Color`] = part;
+        }
+      }
+      continue;
+    }
     const edge = /^(padding|margin)(Top|Right|Bottom|Left)$/.exec(property);
     if (edge) {
       const key = edge[1]!;
@@ -535,7 +570,13 @@ export function cssStyle(declarations: Map<string, string> | Iterable<[string, s
     if (property === "WebkitBoxOrient") continue;
     if (property === "display" && /^-webkit-(inline-)?box$/.test(raw.trim())) continue;
     // CSS `direction` is the text direction, not Tarve's flex `direction`.
-    if (property === "direction") { style.textDirection = raw.trim(); continue; }
+    if (property === "direction") {
+      const direction = raw.trim().toLowerCase();
+      // Inherited: `inherit`, `unset` and `revert` leave the parent's; an invalid value is ignored, as in CSS.
+      if (direction === "ltr" || direction === "rtl" || direction === "initial") style.textDirection = direction === "initial" ? "ltr" : direction;
+      else if (direction === "inherit" || direction === "unset" || direction === "revert") style.textDirection = undefined;
+      continue;
+    }
     if (property === "writingMode" || property === "WebkitAppearance") { style[property === "WebkitAppearance" ? "appearance" : property] = raw.trim(); continue; }
     // Track lists stay CSS text (`100px 100px`, `repeat(4, 1fr)`): a lone length is a track, not a count.
     if (/^grid(Template|Auto)(Columns|Rows)$/.test(property)) { style[ALIASES[property]!] = raw.trim(); continue; }
@@ -560,6 +601,8 @@ export function cssStyle(declarations: Map<string, string> | Iterable<[string, s
     const value = cssValue(property, raw, context);
     style[property] = BOXES.has(property) ? box(value) : value;
   }
+  if (logicalWritten) (cascade ??= new LogicalCascade()).take(style);
+  cascade?.place(style);
   return style;
 }
 

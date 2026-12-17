@@ -5,6 +5,7 @@ import { Checkbox, RadioGroup, type RadioOption } from "./controls";
 import { Field } from "./form-controls";
 import { Sheet, type SheetSide } from "./extra-controls";
 import { theme } from "./theme";
+import { renderDirection } from "./render-scope";
 
 const c = theme.colors;
 const transparent = "#00000000";
@@ -149,6 +150,8 @@ export function NavigationMenu({ items, value, openValue, onValueChange, onOpenV
   if (openValue !== undefined && !items.some(item => item.value === openValue && item.links && item.links.length > 0)) {
     throw new RangeError("NavigationMenu openValue must reference an item with links");
   }
+  // Content opens under its trigger's inline start: its right edge right to left.
+  const start = renderDirection(style?.textDirection) === "rtl" ? "right" : "left";
   return jsx(Row, {
     ...props,
     ...(id ? { id } : {}),
@@ -185,7 +188,7 @@ export function NavigationMenu({ items, value, openValue, onValueChange, onOpenV
             onOutsideClick: () => onOpenValueChange?.(undefined),
             onEscape: () => onOpenValueChange?.(undefined),
             gap: 2,
-            style: { position: "absolute", top: "100%", left: 0, margin: { top: 6 }, minWidth: 240, padding: 6, background: c.card,
+            style: { position: "absolute", top: "100%", [start]: 0, margin: { top: 6 }, minWidth: 240, padding: 6, background: c.card,
               borderWidth: 1, borderColor: c.border, radius: theme.radius.md, zIndex: 1000, pointerEvents: "block",
               positionTryFallbacks: "flip-block, flip-inline, flip-block flip-inline" },
             children: item.links!.map(link => jsx(Pressable, {

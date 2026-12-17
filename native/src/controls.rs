@@ -38,11 +38,14 @@ impl SliderMetrics {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SliderGeometry {
     pub track: Rect,
-    /// From the track's start (left, or bottom when vertical) to the thumb's centre.
+    /// From the track's start (left, the right when `reversed`, or bottom when vertical) to the
+    /// thumb's centre.
     pub fill: Rect,
     pub thumb: Rect,
     pub center: Point,
     pub vertical: bool,
+    /// A horizontal slider mirrored for right-to-left (`mirrored`): its start is the right.
+    pub reversed: bool,
     /// The thumb centre's travel along the axis: (at min, at max).
     travel: (f64, f64),
 }
@@ -99,6 +102,7 @@ impl SliderGeometry {
                 thumb: Rect::from_center_size((x, y), (thumb_w, thumb_h)),
                 center: Point::new(x, y),
                 vertical,
+                reversed: false,
                 travel,
             }
         } else {
@@ -117,8 +121,28 @@ impl SliderGeometry {
                 thumb: Rect::from_center_size((x, y), (thumb_w, thumb_h)),
                 center: Point::new(x, y),
                 vertical,
+                reversed: false,
                 travel,
             }
+        }
+    }
+
+    /// A horizontal slider in `rect` mirrored, as a right-to-left range input runs: its min
+    /// at the right, filled from there. A vertical one is as it was.
+    pub(crate) fn mirrored(self, rect: Rect) -> Self {
+        if self.vertical {
+            return self;
+        }
+        let flip = |x: f64| rect.x0 + rect.x1 - x;
+        let mirror = |r: Rect| Rect::new(flip(r.x1), r.y0, flip(r.x0), r.y1);
+        Self {
+            track: mirror(self.track),
+            fill: mirror(self.fill),
+            thumb: mirror(self.thumb),
+            center: Point::new(flip(self.center.x), self.center.y),
+            reversed: true,
+            travel: (flip(self.travel.0), flip(self.travel.1)),
+            ..self
         }
     }
 

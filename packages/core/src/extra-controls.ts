@@ -16,7 +16,7 @@ import {
   type ButtonProps,
 } from "./components";
 import { buttonVariants, theme } from "./theme";
-import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
+import { componentPath, currentRenderScope, logicalArrow, renderDirection, requestFocus } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
 
 const c = theme.colors;
@@ -110,6 +110,8 @@ export interface BreadcrumbProps extends BaseProps {
 
 export function Breadcrumb({ items, separator = "/", style, id, ...props }: BreadcrumbProps): VNode {
   const children: Child[] = [];
+  // Text mirrors as it shapes (`›` becomes `‹`, `/` stays); an icon turns to point along the trail.
+  const rtl = renderDirection(style?.textDirection) === "rtl";
   items.forEach((item, index) => {
     if (index > 0) {
       children.push(typeof separator === "string" || typeof separator === "number"
@@ -119,7 +121,7 @@ export function Breadcrumb({ items, separator = "/", style, id, ...props }: Brea
             color: c.mutedForeground,
             children: separator,
           })
-        : separator);
+        : rtl ? jsx(View, { ...(id ? { id: `${id}-separator-${index}` } : {}), style: { transform: { scaleX: -1 } }, children: separator }) : separator);
     }
     const current = index === items.length - 1;
     if (item.onClick && !current) {
@@ -412,6 +414,8 @@ export function Calendar({
   const { selected, minimum, maximum } = validateCalendarInputs(month, value, min, max, weekStartsOn);
   const scope = currentRenderScope();
   const base = id ?? componentPath();
+  // Right-to-left the weeks run from the right, so Left is the next day.
+  const direction = renderDirection(style?.textDirection);
   const visible = parseCalendarMonth(month);
   const daysInMonth = new Date(Date.UTC(visible.year, visible.month, 0)).getUTCDate();
   const firstWeekday = new Date(Date.UTC(visible.year, visible.month - 1, 1)).getUTCDay();
@@ -439,7 +443,7 @@ export function Calendar({
         onClick: () => onValueChange?.(date),
         // A gridcell's arrow, Home/End and Page keys come here; they move focus only: Enter or Space picks the date.
         onKeyDown: (key: string) => {
-          const target = calendarKeyTarget(parsed, key, weekStartsOn, minimum, maximum, isDateDisabled);
+          const target = calendarKeyTarget(parsed, logicalArrow(key, direction), weekStartsOn, minimum, maximum, isDateDisabled);
           if (target === undefined) return;
           if (target.slice(0, 7) !== month) onMonthChange?.(target.slice(0, 7));
           requestFocus(scope, `${base}-day-${target}`);
@@ -618,7 +622,7 @@ export function DatePicker({
             isDateDisabled,
             onValueChange: choose,
             onMonthChange,
-            style: { position: "absolute", top: 42, left: 0, zIndex: 100, pointerEvents: "block" },
+            style: { position: "absolute", top: 42, insetInlineStart: 0, zIndex: 100, pointerEvents: "block" },
           })
         : null,
     ],
@@ -1076,6 +1080,8 @@ export function Menubar({ menus, openMenu, onOpenMenuChange, onSelect, style, id
   if (new Set(menus.map(menu => menu.value)).size !== menus.length) throw new TypeError("Menubar menu values must be unique");
   const scope = currentRenderScope();
   const base = id ?? componentPath();
+  // A menu opens under its trigger's inline start: its right edge right to left.
+  const start = renderDirection(style?.textDirection) === "rtl" ? "right" : "left";
   return jsx(Row, {
     ...props,
     ...(id ? { id } : {}),
@@ -1117,7 +1123,7 @@ export function Menubar({ menus, openMenu, onOpenMenuChange, onSelect, style, id
                 style: {
                   position: "absolute",
                   top: "100%",
-                  left: 0,
+                  [start]: 0,
                   minWidth: 180,
                   padding: 4,
                   background: c.card,
@@ -1174,11 +1180,13 @@ export interface HoverCardProps extends BaseProps {
   onOpenChange?: (open: boolean) => void;
 }
 
-function hoverCardPlacement(side: HoverCardSide): Style {
-  if (side === "top") return { bottom: "100%", left: 0 };
+/** Above or below, the card lines up with the trigger's inline start (its right edge right to left). */
+function hoverCardPlacement(side: HoverCardSide, rtl: boolean): Style {
+  const start = rtl ? { right: 0 } : { left: 0 };
+  if (side === "top") return { bottom: "100%", ...start };
   if (side === "right") return { left: "100%", top: 0 };
   if (side === "left") return { right: "100%", top: 0 };
-  return { top: "100%", left: 0 };
+  return { top: "100%", ...start };
 }
 
 function hoverCardTrigger(trigger: Child, onHover: (hovered: boolean) => void, id?: string): Child {
@@ -1224,7 +1232,7 @@ export function HoverCard({ open, trigger, side = "bottom", width = 280, onOpenC
             portal: true,
             style: {
               position: "absolute",
-              ...hoverCardPlacement(side),
+              ...hoverCardPlacement(side, renderDirection(style?.textDirection) === "rtl"),
               width,
               padding: 16,
               background: c.card,

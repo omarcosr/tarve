@@ -6,8 +6,9 @@ export const UNIT = 4;
 export const BASE_FONT = 16;
 export const SIDES: Record<string, readonly Side[] | "all"> = {
   "": "all", x: ["left", "right"], y: ["top", "bottom"], t: ["top"], r: ["right"], b: ["bottom"], l: ["left"],
-  s: ["left"], e: ["right"],
 };
+/** Logical sides (`ms-*`, `pe-*`, `border-s-*`): the inline start and end, which `textDirection` maps to left or right. */
+export const LOGICAL_SIDES: Record<string, "InlineStart" | "InlineEnd"> = { s: "InlineStart", e: "InlineEnd" };
 
 export const SHADES = ["50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950"];
 export const NAMED_COLORS: Record<string, string> = { white: "#ffffff", black: "#000000", transparent: "transparent" };
@@ -60,4 +61,4 @@ export const STATE_VARIANTS: Record<string, "hover" | "focus" | "focusVisible" |
   "group-hover": "groupHover", "focus-within": "focusWithin",
 };
 /** Variants the reconciler folds (theme, position among siblings, window size, system): each nests a full style, under its Style key. */
-export const WRAPPER_VARIANTS: Record<string, string> = { dark: "dark", first: "first", last: "last", odd: "odd", even: "even", sm: "sm", md: "md", lg: "lg", xl: "xl", "2xl": "2xl", portrait: "portrait", landscape: "landscape", "pointer-coarse": "pointerCoarse", "pointer-fine": "pointerFine", "motion-reduce": "motionReduce", "motion-safe": "motionSafe" };
+export const WRAPPER_VARIANTS: Record<string, string> = { dark: "dark", rtl: "rtl", ltr: "ltr", first: "first", last: "last", odd: "odd", even: "even", sm: "sm", md: "md", lg: "lg", xl: "xl", "2xl": "2xl", portrait: "portrait", landscape: "landscape", "pointer-coarse": "pointerCoarse", "pointer-fine": "pointerFine", "motion-reduce": "motionReduce", "motion-safe": "motionSafe" };

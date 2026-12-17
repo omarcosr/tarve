@@ -2,17 +2,19 @@ import type { Style } from "./protocol";
 import { jsx, type BaseProps, type Child, type VNode } from "./jsx-runtime";
 import { Column, View } from "./components";
 import { POPUP_Z_INDEX, popupPosition, popupTrigger, triggerLabel, type PopupSide } from "./popups";
-/** `side` alone aligns the flyout's start edge with the anchor's; `-end` aligns the end edges. */
+import { renderDirection } from "./render-scope";
+/** `side` alone aligns the flyout's start edge with the anchor's; `-end` aligns the end edges (inline edges follow `textDirection`). */
 export type FlyoutPlacement = PopupSide | `${PopupSide}-start` | `${PopupSide}-end`;
 
 function flyoutPosition(placement: FlyoutPlacement, gap: number): Style {
   const [side, align] = placement.split("-") as [PopupSide, "start" | "end" | undefined];
   if (align !== "end") return popupPosition(side, gap);
+  const end = renderDirection() === "rtl" ? "left" : "right";
   switch (side) {
-    case "top": return { bottom: "100%", right: 0, margin: { bottom: gap } };
+    case "top": return { bottom: "100%", [end]: 0, margin: { bottom: gap } };
     case "right": return { bottom: 0, left: "100%", margin: { left: gap } };
     case "left": return { bottom: 0, right: "100%", margin: { right: gap } };
-    default: return { top: "100%", right: 0, margin: { top: gap } };
+    default: return { top: "100%", [end]: 0, margin: { top: gap } };
   }
 }
 

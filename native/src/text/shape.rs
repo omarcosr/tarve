@@ -375,6 +375,11 @@ fn build_layout(
     padding: &[(Range<usize>, ChipSpacing)],
 ) -> Layout<TextBrush> {
     let mut builder = context.ranged_builder(fonts, content, 1.0, true);
+    // CSS `direction: rtl` sets the paragraph's base direction (`start` is its right edge);
+    // otherwise the text's first strong character decides, as before.
+    if node.rtl() {
+        builder.set_base_direction(parley::BaseDirection::Rtl);
+    }
     builder.push_default(StyleProperty::FontSize(node.font_size(14.0)));
     // CSS `font-optical-sizing: auto`: a variable font's `opsz` axis follows
     // the font size. Fonts without the axis ignore it.

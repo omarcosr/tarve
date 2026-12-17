@@ -2,7 +2,7 @@
 import { resolveStyleString, resolveThemeStyle, type ThemeDefinition } from "../theme";
 import { isSignal, type Signal } from "../signal";
 import type { BoundInline } from "../inline-text";
-import { foldVariants, type VariantContext } from "./variants";
+import { foldVariants, logicalSide, writeLogical, type VariantContext } from "./variants";
 
 /**
  * A node's value bound to a signal: a style key (resolved like the rest of the style when the
@@ -10,8 +10,11 @@ import { foldVariants, type VariantContext } from "./variants";
  */
 export interface NodeBinding {
   signal: Signal<unknown>;
-  /** The style key, and the theme and viewport the node compiled with (`resolveBoundStyle`). */
-  style?: { key: string; theme: ThemeDefinition; viewport: [number, number] };
+  /**
+   * The style key, and the theme and viewport the node compiled with (`resolveBoundStyle`); for a
+   * logical key (`paddingInlineStart`), whether the node is right to left, which picks its side.
+   */
+  style?: { key: string; theme: ThemeDefinition; viewport: [number, number]; rtl?: boolean };
   text?: unknown[];
   /**
    * A text node's white space and `textTransform`, which its pieces lay out with as they compiled
@@ -55,9 +58,20 @@ export function boundControlValue(value: unknown, control: { min?: number; max?:
   return Math.max(control.min ?? -Infinity, Math.min(number, control.max ?? Infinity));
 }
 const noop = (): void => {};
-/** Writes the style values a bound signal's `value` stands for into `out`, resolved like the rest of the style. */
-export function resolveBoundStyle(binding: NonNullable<NodeBinding["style"]>, value: unknown, out: Map<string, unknown>): void {
+/**
+ * Writes the style values a bound signal's `value` stands for into `out`, resolved like the rest
+ * of the style; a logical key's lands on its side of `current`'s (the node's style now).
+ */
+export function resolveBoundStyle(binding: NonNullable<NodeBinding["style"]>, value: unknown, out: Map<string, unknown>, current: Readonly<Record<string, unknown>>): void {
   const { key, theme: bindingTheme } = binding;
+  if (binding.rtl !== undefined) {
+    const resolved = typeof value === "string" ? resolveStyleString(key, value, bindingTheme) : value;
+    const group = logicalSide(key)![0];
+    const physical: Record<string, unknown> = group === "inset" ? {} : { [group]: current[group] };
+    writeLogical(physical, key, resolved, binding.rtl);
+    for (const name in physical) out.set(name, physical[name]);
+    return;
+  }
   // Strings and numbers (a colour, an opacity) resolve on their own, as resolveThemeStyle
   // would; anything else (a gradient, a shadow) goes through the whole resolution.
   if (typeof value === "string") out.set(key, resolveStyleString(key, value, bindingTheme));

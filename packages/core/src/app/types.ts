@@ -338,7 +338,9 @@ export interface AppHandle {
   scrollToItem(id: string, index: number, offset?: number, options?: { smooth?: boolean }): void;
   /**
    * Scrolls a `<Scroll>` (DOM `scrollTo`): `y: "end"` reaches the bottom, after the layout of
-   * an update sent just before. A missing axis keeps its offset.
+   * an update sent just before. A missing axis keeps its offset. `x` is CSS `scrollLeft`: `0`
+   * and `"start"` are the start edge, the right one right to left, where offsets run negative
+   * leftwards and `"end"` is the left end (as `onScrollPosition` reports them).
    */
   scrollTo(id: string, position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void;
   /**

@@ -25,6 +25,7 @@ const { default: VideoFixture } = await import("./fixtures/Video.svelte");
 const { default: FlexItems } = await import("./fixtures/FlexItems.svelte");
 const { default: HtmlClass } = await import("./fixtures/HtmlClass.svelte");
 const { default: Inert } = await import("./fixtures/Inert.svelte");
+const { default: Direction } = await import("./fixtures/Direction.svelte");
 
 class FakeBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -533,6 +534,30 @@ describe("@tarve/svelte", () => {
     mounted.component.play(false);
     await settle();
     expect(background()).toBe("#ff0000");
+  });
+
+  test("dir and CSS direction lay a subtree out right to left; logical properties follow it; <html dir> sets the page's", async () => {
+    const bridge = new FakeBridge();
+    const mounted = mount<Record<string, any>, { pageDirection(dir: string): void }>(Direction as never, { bridge });
+    cleanup = async () => { await mounted.unmount(); documentInstance.documentElement.removeAttribute("dir"); };
+    await mounted.app.ready;
+    const latest = (id: string) => {
+      const sent = bridge.commands.flatMap(command => command.type === "patch" ? command.nodes : command.type === "mutate" ? command.mutations.flatMap(mutation => "node" in mutation ? [mutation.node] : []) : []);
+      return [...sent].reverse().find(node => node.id === id) ?? find(bridge.document!.root, node => node.id === id);
+    };
+    expect(latest("attr")?.style?.textDirection).toBe("rtl");
+    expect(latest("attrChild")?.style?.textDirection).toBe("rtl");
+    expect(latest("styledChild")?.style).toMatchObject({ textDirection: "rtl", margin: { right: 8 }, padding: { left: 4 } });
+    expect(latest("plain")?.style?.textDirection).toBeUndefined();
+    // `RTL` is `rtl`; `inherit` takes the parent's over an earlier `ltr`.
+    expect(latest("upper")?.style?.textDirection).toBe("rtl");
+    expect(latest("inherits")?.style?.textDirection).toBe("rtl");
+    // Left to right, the later of `padding-left` and `padding-inline-start` sets the left, as in CSS.
+    expect(latest("later")?.style?.padding).toEqual({ left: 8 });
+    expect(latest("earlier")?.style?.padding).toEqual({ left: 16 });
+    mounted.component.pageDirection("rtl");
+    await settle();
+    expect(latest("plain")?.style?.textDirection).toBe("rtl");
   });
 
   test("titleBar with a <TitleBar> in the component renders one bar", async () => {

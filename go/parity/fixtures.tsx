@@ -118,6 +118,22 @@ export const fixtures: Record<string, () => unknown> = {
       <View id="up" onPointerUp={() => {}} />
     </Window>
   ),
+  rtl: () => (
+    <Window title="rtl" width={800} height={600}>
+      <View style={{ textDirection: "rtl", textAlign: "start", padding: 4, paddingInlineStart: 12, borderInlineEndWidth: 2, borderStartStartRadius: 6,
+        rtl: { background: "#eeeeee" }, ltr: { background: "#111111" } }}>
+        <Text style={{ textAlign: "match-parent", marginInlineEnd: 8 }}>שלום</Text>
+        <Switch checked label="On" />
+        <Checkbox checked label="Check" />
+        <RadioGroup value="a" orientation="horizontal" options={[{ value: "a", label: "A" }, { value: "b", label: "B" }]} />
+        <View style={{ textDirection: "ltr", insetInlineStart: 3 }}><Text>ltr</Text></View>
+        <Text>a <span style={{ rtl: { fontWeight: 700 }, ltr: { fontStyle: "italic" }, paddingInlineStart: 6 }}>b</span></Text>
+        <View style={{ width: 10, height: 10, hover: { marginInlineEnd: 3, borderEndEndRadius: 4 } }} />
+      </View>
+      <div dir="rtl" style={{ display: "flex" }}><span>html</span></div>
+      <View style={{ marginInlineStart: 5, ltr: { opacity: 0.5 } }} />
+    </Window>
+  ),
   audio: () => (
     <Window title="audio" width={800} height={600}>
       <audio id="player" src="https://example.com/a.mp3" controls muted ariaLabel="Song" style={{ width: 400 }} />

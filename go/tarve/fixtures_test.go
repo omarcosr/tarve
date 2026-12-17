@@ -130,6 +130,20 @@ var fixtures = map[string]func() Child{
 			View(Props{"id": "canvas", "onWheel": func(*WheelEvent) {}, "onPointerCancel": func(PointerEvent) {}}),
 			View(Props{"id": "up", "onPointerUp": func(PointerEvent) {}}))
 	},
+	"rtl": func() Child {
+		return Window(Props{"title": "rtl", "width": 800, "height": 600},
+			View(Props{"style": S{"textDirection": "rtl", "textAlign": "start", "padding": 4, "paddingInlineStart": 12, "borderInlineEndWidth": 2, "borderStartStartRadius": 6,
+				"rtl": S{"background": "#eeeeee"}, "ltr": S{"background": "#111111"}}},
+				Text(Props{"style": S{"textAlign": "match-parent", "marginInlineEnd": 8}}, "שלום"),
+				Switch(Props{"checked": true, "label": "On"}),
+				Checkbox(Props{"checked": true, "label": "Check"}),
+				RadioGroup(Props{"value": "a", "orientation": "horizontal", "options": []RadioOption{{Value: "a", Label: "A"}, {Value: "b", Label: "B"}}}),
+				View(Props{"style": S{"textDirection": "ltr", "insetInlineStart": 3}}, Text(nil, "ltr")),
+				Text(nil, "a ", E("span", Props{"style": S{"rtl": S{"fontWeight": 700}, "ltr": S{"fontStyle": "italic"}, "paddingInlineStart": 6}}, "b")),
+				View(Props{"style": S{"width": 10, "height": 10, "hover": S{"marginInlineEnd": 3, "borderEndEndRadius": 4}}})),
+			E("div", Props{"dir": "rtl", "style": S{"display": "flex"}}, E("span", nil, "html")),
+			View(Props{"style": S{"marginInlineStart": 5, "ltr": S{"opacity": 0.5}}}))
+	},
 	"audio": func() Child {
 		return Window(Props{"title": "audio", "width": 800, "height": 600},
 			Audio(Props{"id": "player", "src": "https://example.com/a.mp3", "controls": true, "muted": true, "ariaLabel": "Song", "style": S{"width": 400}}),
@@ -214,7 +228,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

@@ -276,6 +276,12 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
             "column-reverse" => FlexDirection::ColumnReverse,
             _ => FlexDirection::Column,
         },
+        // CSS `direction`: rows, grid columns, `start`/`end` and blocks run from the right.
+        direction: if node.rtl() {
+            taffy::style::Direction::Rtl
+        } else {
+            taffy::style::Direction::Ltr
+        },
         // CSS `box-sizing`: Tarve sizes border boxes unless a node asks for content boxes.
         box_sizing: if node.string("boxSizing", "border-box") == "content-box" {
             taffy::style::BoxSizing::ContentBox

@@ -280,7 +280,12 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   disabled?: IntrinsicStateStyle;
 };
 export type DivStyle = IntrinsicStyle;
-export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTargetProps, FileDropTargetProps, DataDropTargetProps, ContainerInteractivityProps {
+/** Attributes every HTML element takes. */
+export interface HtmlGlobalProps {
+  /** HTML `dir`: the element's `textDirection` (CSS `direction`), which its style's own overrides. */
+  dir?: "ltr" | "rtl";
+}
+export interface DivProps extends Omit<BaseProps, "style" | "children">, HtmlGlobalProps, DropTargetProps, FileDropTargetProps, DataDropTargetProps, ContainerInteractivityProps {
   style?: IntrinsicStyle;
   children?: BindableChild;
   gap?: number;
@@ -307,7 +312,7 @@ export interface DivProps extends Omit<BaseProps, "style" | "children">, DropTar
   onBlur?: () => void;
   onEscape?: () => void;
 }
-export interface SpanProps extends Omit<BaseProps, "style"> {
+export interface SpanProps extends Omit<BaseProps, "style">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   size?: number;
   weight?: number;
@@ -319,7 +324,7 @@ export interface SpanProps extends Omit<BaseProps, "style"> {
 export interface TextElementProps extends Omit<SpanProps, "children"> { children?: BindableChild }
 export type ParagraphProps = TextElementProps;
 export type HeadingProps = TextElementProps;
-export interface IntrinsicLabelProps extends Omit<BaseProps, "style" | "children"> {
+export interface IntrinsicLabelProps extends Omit<BaseProps, "style" | "children">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   /** The label's text; a signal in it is text bound to it, and so is the label's accessible name. */
   children?: BindableChild;
@@ -328,7 +333,7 @@ export interface IntrinsicLabelProps extends Omit<BaseProps, "style" | "children
   disabled?: boolean;
   onClick?: (event: ElementPointerEvent) => void;
 }
-export interface ImgProps extends Omit<BaseProps, "style" | "children"> {
+export interface ImgProps extends Omit<BaseProps, "style" | "children">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   src: ImageSource;
   width?: number;
@@ -338,7 +343,7 @@ export interface ImgProps extends Omit<BaseProps, "style" | "children"> {
   paused?: boolean;
 }
 export type IntrinsicInputType = "text" | "password" | "email" | "number" | "search" | "tel" | "url" | "checkbox" | "radio" | "range" | "date" | "file" | "color" | "time";
-export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children">, TextEditingProps {
+export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children">, TextEditingProps, HtmlGlobalProps {
   style?: IntrinsicStyle;
   type?: IntrinsicInputType;
   /** Form field name: `<form onSubmit>` receives values keyed by it. */
@@ -373,7 +378,7 @@ export interface IntrinsicInputProps extends Omit<BaseProps, "style" | "children
   /** The most characters the user can bring the value to, as HTML `maxlength`. */
   maxLength?: number;
 }
-export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "children">, TextEditingProps {
+export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "children">, TextEditingProps, HtmlGlobalProps {
   style?: IntrinsicStyle;
   /** Form field name: `<form onSubmit>` receives the text keyed by it. */
   name?: string;
@@ -402,7 +407,7 @@ export interface IntrinsicTextareaProps extends Omit<BaseProps, "style" | "child
   /** As HTML `wrap`: `off` keeps each line whole and scrolls sideways. */
   wrap?: "soft" | "off";
 }
-export interface IntrinsicButtonProps extends Omit<BaseProps, "style" | "children"> {
+export interface IntrinsicButtonProps extends Omit<BaseProps, "style" | "children">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   children?: BindableChild;
   variant?: "default" | "secondary" | "outline" | "ghost" | "destructive";
@@ -414,7 +419,7 @@ export interface IntrinsicButtonProps extends Omit<BaseProps, "style" | "childre
   onClick?: (event: ElementPointerEvent) => void;
   onHover?: (hovered: boolean) => void;
 }
-export interface IntrinsicAnchorProps extends Omit<BaseProps, "style" | "children"> {
+export interface IntrinsicAnchorProps extends Omit<BaseProps, "style" | "children">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   children?: BindableChild;
   href: string;
@@ -423,7 +428,7 @@ export interface IntrinsicAnchorProps extends Omit<BaseProps, "style" | "childre
   onClick?: (event: ElementPointerEvent) => void;
   onHover?: (hovered: boolean) => void;
 }
-export interface IntrinsicSvgProps extends Omit<BaseProps, "style"> {
+export interface IntrinsicSvgProps extends Omit<BaseProps, "style">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   size?: number;
   width?: number;
@@ -508,7 +513,7 @@ export interface IntrinsicOptionProps {
   disabled?: boolean;
   children?: Child;
 }
-export interface IntrinsicSelectProps extends Omit<BaseProps, "style"> {
+export interface IntrinsicSelectProps extends Omit<BaseProps, "style">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   /** Form field name: `<form onSubmit>` receives the chosen value keyed by it. */
   name?: string;
@@ -523,13 +528,13 @@ export interface IntrinsicSelectProps extends Omit<BaseProps, "style"> {
   onChange?: (value: string) => void;
   onValueChange?: (value: string) => void;
 }
-export interface IntrinsicProgressProps extends Omit<BaseProps, "style" | "children"> {
+export interface IntrinsicProgressProps extends Omit<BaseProps, "style" | "children">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   value: number;
   max?: number;
   label?: string;
 }
-export interface IntrinsicHrProps extends Omit<BaseProps, "style" | "children"> {
+export interface IntrinsicHrProps extends Omit<BaseProps, "style" | "children">, HtmlGlobalProps {
   style?: IntrinsicStyle;
   orientation?: "horizontal" | "vertical";
 }
@@ -555,7 +560,7 @@ export function _isNativeVNode(vnode: VNode): boolean {
 export const jsxs = jsx;
 export const jsxDEV = jsx;
 export function Fragment(props: { children?: Child }): VNode { return jsx("fragment", props); }
-export interface IntrinsicBlockProps extends Omit<BaseProps, "style"> { style?: IntrinsicStyle }
+export interface IntrinsicBlockProps extends Omit<BaseProps, "style">, HtmlGlobalProps { style?: IntrinsicStyle }
 /** A block whose content may hold signals: text bound to them, updated without a render. */
 export interface IntrinsicFlowProps extends Omit<IntrinsicBlockProps, "children"> { children?: BindableChild }
 export interface IntrinsicFormProps extends IntrinsicFlowProps {

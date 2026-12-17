@@ -498,11 +498,12 @@ export interface DirectionProps extends BaseProps {
   orientation?: "horizontal" | "vertical";
   gap?: number;
 }
-/** Layout direction helper. RTL reverses visual horizontal flow while preserving logical/focus order. Text bidi is not changed. */
-export function Direction({ dir = "ltr", orientation = "horizontal", gap = 0, children, style, ...props }: DirectionProps): VNode {
+/**
+ * A box with HTML `dir` (`textDirection`): `rtl` mirrors everything inside as a browser does (rows run
+ * from the right, text starts at the right, controls mirror) while logical and focus order stay.
+ * Without `dir` it keeps the direction it inherits.
+ */
+export function Direction({ dir, orientation = "horizontal", gap = 0, children, style, ...props }: DirectionProps): VNode {
   const Component = orientation === "horizontal" ? Row : Column;
-  const direction: Style["direction"] = orientation === "horizontal"
-    ? (dir === "rtl" ? "row-reverse" : "row")
-    : "column";
-  return jsx(Component, { ...props, gap, style: { ...style, direction }, children });
+  return jsx(Component, { ...props, gap, style: dir ? { ...style, textDirection: dir } : style, children });
 }

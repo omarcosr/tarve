@@ -155,6 +155,48 @@ await parity(app, async () => {
 `,
   },
 
+  // Right to left: a row and text from the right, logical padding (one bound to a signal) and
+  // Tailwind's logical classes, a radio group's ArrowLeft to the next radio, and a sideways
+  // scroll area that starts at its right end and reports CSS scrollLeft.
+  rtl: {
+    source: String.raw`import { Column, RadioGroup, Row, Scroll, Text, View, Window, createApp, signal } from "@tarve/core";
+const pad = signal(4);
+let selected = "a";
+const positions: number[] = [];
+function View_() {
+  return (
+    <Window title="RTL parity" width={360} height={240} resizable={false} style={{ background: "#ffffff" }}>
+      <Column style={{ textDirection: "rtl", padding: 10, gap: 8 }}>
+        <Row style={{ gap: 6, paddingInlineStart: pad }}>
+          <View style={{ width: 40, height: 20, background: "#ef4444" }} />
+          <View className="ps-4 pl-2 border-s-4 border-blue-500" style={{ width: 60, height: 20, background: "#22c55e" }} />
+        </Row>
+        <Text style={{ fontSize: 16, foreground: "#000000" }}>שלום עולם, hello</Text>
+        <RadioGroup id="choices" orientation="horizontal" value={selected} onValueChange={value => { selected = value; app.update(); }}
+          options={[{ value: "a", label: "A", id: "ra" }, { value: "b", label: "B", id: "rb" }, { value: "c", label: "C", id: "rc" }]} />
+        <Scroll id="area" orientation="horizontal" onScrollPosition={position => positions.push(position.x)} style={{ width: 200, height: 40, shrink: 0 }}>
+          <Row style={{ gap: 4 }}>{Array.from({ length: 12 }, (_, i) => <View key={i} style={{ width: 36, height: 30, shrink: 0, background: i % 2 ? "#a1a1aa" : "#3f3f46" }} />)}</Row>
+        </Scroll>
+      </Column>
+    </Window>
+  );
+}
+const app = createApp(View_, { renderer: "cpu", debug: true });
+await parity(app, async () => {
+  const snapshot = await settle(app);
+  await stage(app, "initial");
+  pad.value = 24;
+  click(app, snapshot.nodes.find((n: any) => n.id === "ra"));
+  await wait(100);
+  app.debug({ type: "input", action: "key", text: "ArrowLeft" });
+  app.scrollTo("area", { x: "end" });
+  await wait(400);
+  await stage(app, "after");
+  return { selected, positions };
+});
+`,
+  },
+
   // @tarve/router: <Link> pushes, a button pushes, Escape goes back, a button pops to the root,
   // a tab switch keeps each stack, and router.back() from code.
   router: {

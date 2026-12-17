@@ -81,7 +81,8 @@ func Switch(p Props) *VNode {
 	q["style"] = merge(S{"direction": "row", "align": "center", "gap": 9, "minHeight": 28}, style)
 	q["children"] = []Child{
 		View(Props{"style": S{"position": "relative", "width": 36, "height": 20, "shrink": 0, "radius": 10, "background": track},
-			"children": View(Props{"style": S{"position": "absolute", "top": 2, "left": left, "width": 16, "height": 16, "radius": 8, "background": thumb}})}),
+			// The thumb sits at the track's start when off: its right edge right-to-left.
+			"children": View(Props{"style": S{"position": "absolute", "top": 2, "insetInlineStart": left, "width": 16, "height": 16, "radius": 8, "background": thumb}})}),
 		Text(Props{"color": color, "children": label}),
 	}
 	return Pressable(q)

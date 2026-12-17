@@ -12,6 +12,13 @@ describe("Svelte CSS", () => {
     });
     expect(cssStyle("margin: 10px auto")).toEqual({ margin: { top: 10, right: "auto", bottom: 10, left: "auto" } });
     expect(cssStyle("direction: rtl; flex-direction: column")).toEqual({ textDirection: "rtl", direction: "column" });
+    // Logical properties keep their start/end (the reconciler maps them by direction); shorthands split.
+    expect(cssStyle("margin-inline: 4px 8px; padding-block: 1rem; inset-inline-start: 10px; padding-inline-end: 2px; border-start-end-radius: 6px")).toEqual({
+      marginInlineStart: 4, marginInlineEnd: 8, paddingBlockStart: 16, paddingBlockEnd: 16, insetInlineStart: 10, paddingInlineEnd: 2, borderStartEndRadius: 6,
+    });
+    expect(cssStyle("border-inline-start: 4px solid #e11; border-inline-end-width: 1px; border-inline-color: red blue")).toEqual({
+      borderInlineStartWidth: 4, borderStyle: "solid", borderInlineStartColor: "red", borderInlineEndWidth: 1, borderInlineEndColor: "blue",
+    });
     expect(cssStyle("border-top: 4px solid #e11; border-left: 1px solid #ff0")).toEqual({
       borderWidth: { top: 4, left: 1 }, borderStyle: "solid", borderColor: "#e11", borderColors: { top: "#e11", left: "#ff0" },
     });

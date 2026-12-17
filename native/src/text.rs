@@ -543,6 +543,7 @@ pub const TEXT_KEYS: &[&str] = &[
     "textDecorationStyle",
     "lineClamp",
     "overflow",
+    "textDirection",
 ];
 
 /// CSS `word-break` and `overflow-wrap`; nothing is pushed for their defaults.
@@ -1516,8 +1517,12 @@ fn markdown_accessibility_lines(
 }
 
 fn alignment_for_node(node: &Node) -> parley::Alignment {
+    // `direction: rtl` makes every paragraph right-to-left, so its start is the right edge
+    // (an empty field's caret goes there too, `empty_caret_x`).
+    let rtl = node.rtl();
     match node.string("textAlign", "start") {
         "center" => parley::Alignment::Center,
+        "end" if rtl => parley::Alignment::Left,
         "end" => parley::Alignment::End,
         "justify" => parley::Alignment::Justify,
         // Physical edges: they do not flip for right-to-left text.
@@ -1525,7 +1530,8 @@ fn alignment_for_node(node: &Node) -> parley::Alignment {
         "right" => parley::Alignment::Right,
         // The front ends resolve `match-parent` to the parent's value; one that reaches the
         // tree unresolved has no parent value, so it is the initial `start` against the
-        // initial left-to-right direction.
+        // node's direction.
+        _ if rtl => parley::Alignment::Right,
         "match-parent" => parley::Alignment::Left,
         _ => parley::Alignment::Start,
     }
@@ -2902,6 +2908,9 @@ impl TextEngine {
                     let mut builder =
                         self.context
                             .ranged_builder(&mut self.fonts, value, 1.0, true);
+                    if node.rtl() {
+                        builder.set_base_direction(parley::BaseDirection::Rtl);
+                    }
                     builder.push_default(StyleProperty::FontSize(node.font_size(14.0)));
                     builder.push_default(StyleProperty::FontWeight(FontWeight::new(
                         node.number("fontWeight", 400.0),
@@ -4263,8 +4272,8 @@ impl TextEngine {
         ))
     }
     /// Where the caret of an empty field sits in a line box `width` wide: CSS lays the empty
-    /// line out in the field's (left-to-right) direction, at its `textAlign` edge or centre,
-    /// whatever its placeholder's direction.
+    /// line out in the field's direction (`alignment_for_node`), at its `textAlign` edge or
+    /// centre, whatever its placeholder's direction.
     pub fn empty_caret_x(&self, id: NodeKey, width: f32) -> f64 {
         let width = f64::from(width.max(0.0));
         match self

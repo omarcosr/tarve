@@ -1,7 +1,7 @@
 import { jsx, type BaseProps, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Column, Icon, Pressable, Row, Scroll, Text, View } from "./components";
 import { theme } from "./theme";
-import { scopedState } from "./render-scope";
+import { renderDirection, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
 import { glassControl, glassInk, glassPopup, hoverLens, popupVeil, POPUP_BLUR, glassWash, resolveGlass, type GlassProp, type ResolvedGlass } from "./components/glass";
 
@@ -35,6 +35,9 @@ export function Select({ id, value, options, placeholder = "Select an option", d
   const enabled = options.filter(option => !option.disabled);
   const selected = options.find(option => option.value === value);
   const popupHeight = Math.min(240, Math.max(40, options.length * 34 + 8));
+  // The caret is at the end: on the left right-to-left, and the padding with it.
+  const rtl = renderDirection(style?.textDirection) === "rtl";
+  const pad = (label: number, caret: number) => rtl ? { left: caret, right: label } : { left: label, right: caret };
   const setOpen = (next: boolean) => {
     if (open === undefined) {
       if (next) openSelects.add(id); else openSelects.delete(id);
@@ -74,9 +77,9 @@ export function Select({ id, value, options, placeholder = "Select an option", d
         },
         style: surface
           ? { ...glassControl(surface, 19, { press: false }), width: "100%", height: 38, direction: "row", align: "center", justify: "between",
-              padding: { left: 16, right: 12 }, disabled: { opacity: 0.45 } }
+              padding: pad(16, 12), disabled: { opacity: 0.45 } }
           : { width: "100%", height: 38, direction: "row", align: "center", justify: "between",
-              padding: { left: 12, right: 10 }, background: theme.colors.input,
+              padding: pad(12, 10), background: theme.colors.input,
               borderWidth: 1, borderColor: theme.colors.border, radius: theme.radius.sm,
               hover: { borderColor: theme.colors.mutedForeground },
               disabled: { background: theme.colors.disabled, foreground: theme.colors.disabledForeground } },
@@ -92,7 +95,7 @@ export function Select({ id, value, options, placeholder = "Select an option", d
                 padding: 4, background: theme.colors.card, borderWidth: 1, borderColor: theme.colors.border,
                 radius: theme.radius.md, pointerEvents: "block", positionTryFallbacks: "flip-block" },
             children: jsx(Column, { gap: 2, style: { width: "100%" },
-              children: options.map(option => surface ? glassOption(option, option.value === value, surface, ink, () => choose(option.value), `${id}-option-${option.value}`) : jsx(Pressable, { id: `${id}-option-${option.value}`,
+              children: options.map(option => surface ? glassOption(option, option.value === value, surface, ink, () => choose(option.value), `${id}-option-${option.value}`, pad(8, 12)) : jsx(Pressable, { id: `${id}-option-${option.value}`,
                 disabled: option.disabled, focusable: false,
                 control: { role: "option", label: option.label, selected: option.value === value },
                 onClick: () => choose(option.value),
@@ -118,11 +121,11 @@ export function Select({ id, value, options, placeholder = "Select an option", d
  * chosen or not) and, under the pointer, a drop of glass whose corners are concentric with the
  * popup's (popup radius less its padding).
  */
-function glassOption(option: SelectOption, chosen: boolean, surface: ResolvedGlass, ink: string, onClick: () => void, id: string): VNode {
+function glassOption(option: SelectOption, chosen: boolean, surface: ResolvedGlass, ink: string, onClick: () => void, id: string, padding: { left: number; right: number }): VNode {
   return jsx(Pressable, { id, disabled: option.disabled, focusable: false,
     control: { role: "option", label: option.label, selected: chosen },
     onClick,
-    style: { position: "relative", minHeight: 30, padding: { left: 8, right: 12 }, radius: 13, direction: "row", align: "center", gap: 6, shrink: 0,
+    style: { position: "relative", minHeight: 30, padding, radius: 13, direction: "row", align: "center", gap: 6, shrink: 0,
       background: "#00000000", group: !option.disabled,
       transition: { transform: { duration: 420, easing: "spring" } },
       ...(option.disabled ? {} : { active: { transform: "scale(0.97)" } }) },

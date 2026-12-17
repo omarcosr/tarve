@@ -1,9 +1,10 @@
 // Records how Chrome lays out each CSS parity case (packages/svelte/css-parity/cases.ts) into
 // baseline.json: the reference `css-parity.test.ts` holds Tarve to. Rerun when cases change:
 //   bun scripts/css-parity-baseline.ts        (CHROME=path to override the browser)
-//   ONLY=<visual case name> re-shoots just that screenshot and leaves the rest as recorded.
+//   ONLY=<name prefix> records just the cases (layout and visual) whose names start with it and
+//   leaves the rest as recorded.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BASE_CSS, CASES, slug, VIEWPORT, VISUAL_CASES, VISUAL_CSS } from "../packages/svelte/css-parity/cases";
@@ -37,9 +38,11 @@ addEventListener("load", () => {
 const chrome = chromePath();
 const dir = mkdtempSync(join(tmpdir(), "css-parity-"));
 const only = process.env.ONLY;
-const baseline: Record<string, Record<string, number[]>> = {};
+const picked = (name: string) => !only || name.startsWith(only);
+const baselinePath = join(import.meta.dirname, "../packages/svelte/css-parity/baseline.json");
+const baseline: Record<string, Record<string, number[]>> = only ? JSON.parse(readFileSync(baselinePath, "utf8")) : {};
 try {
-  for (const item of only ? [] : CASES) {
+  for (const item of CASES.filter(item => picked(item.name))) {
     const file = join(dir, "case.html");
     writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_CSS}\n${item.css}</style></head><body><div id="case">${item.html}</div>${MEASURE}</body></html>`);
     const { width, height } = VIEWPORT;
@@ -53,7 +56,7 @@ try {
   const visualDir = join(import.meta.dirname, "../packages/svelte/css-parity/visual");
   if (!only) rmSync(visualDir, { recursive: true, force: true });
   mkdirSync(visualDir, { recursive: true });
-  for (const item of VISUAL_CASES.filter(item => !only || item.name === only)) {
+  for (const item of VISUAL_CASES.filter(item => picked(item.name))) {
     const file = join(dir, "visual.html");
     writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_CSS}\n${VISUAL_CSS}\n${item.css}</style></head><body><div id="case">${item.html}</div></body></html>`);
     const out = join(visualDir, `${slug(item.name)}.png`);
@@ -66,5 +69,7 @@ try {
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
-if (!only) writeFileSync(join(import.meta.dirname, "../packages/svelte/css-parity/baseline.json"), JSON.stringify(baseline, null, 1) + "\n");
-if (!only) console.log(`${CASES.length} cases → packages/svelte/css-parity/baseline.json`);
+// Kept in the cases' order, so a partial run rewrites only the entries it recorded.
+const ordered = Object.fromEntries(CASES.filter(item => baseline[item.name]).map(item => [item.name, baseline[item.name]!]));
+writeFileSync(baselinePath, JSON.stringify(ordered, null, 1) + "\n");
+console.log(`${CASES.filter(item => picked(item.name)).length} cases → packages/svelte/css-parity/baseline.json`);

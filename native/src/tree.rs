@@ -145,6 +145,7 @@ const LAYOUT_KEYS: &[&str] = &[
     "right",
     "bottom",
     "left",
+    "textDirection",
 ];
 
 /// Node kinds whose paint depends only on their own state, their ancestors' and their
@@ -1552,6 +1553,7 @@ const SIMPLE_PAINT_KEYS: &[&str] = &[
     "fontFamily",
     "lineHeight",
     "textAlign",
+    "textDirection",
     "cursor",
 ];
 
@@ -2100,7 +2102,7 @@ pub struct Tree {
     /// Smooth `scrollToItem` requests in flight, by list id.
     scroll_animations: HashMap<String, ScrollAnimation>,
     /// `scrollTo` requests, applied after the next layout: (id, x, y, smooth).
-    scroll_requests: Vec<(String, Option<f64>, Option<f64>, bool)>,
+    scroll_requests: Vec<rich_async::ScrollRequest>,
     /// The grid row a key went to, until an update mounts it (`rove_grid`).
     pending_roving: Option<PendingRoving>,
     /// The type-ahead string being typed in a collection (`collection::type_ahead`).
@@ -2496,6 +2498,27 @@ struct DecorationPaint {
     color: Option<Color>,
     thickness: Option<f64>,
     offset: Option<f64>,
+}
+
+/// How far right `positions` moves what a right-to-left scroll area holds: layout lays its
+/// content out from the right edge, overflowing to the left, and moved by the sideways scroll
+/// range it starts at 0 as any scroll area's does, shown from its right end (`scroll_x` at
+/// the range's end).
+fn rtl_scroll_shift(entry: &Entry) -> f64 {
+    if entry.node.kind == NodeKind::Scroll && entry.scroll_max_x > 0.0 && entry.node.rtl() {
+        entry.scroll_max_x
+    } else {
+        0.0
+    }
+}
+
+/// Left for Right and Right for Left: the key a right-to-left row means by `key`.
+fn mirrored_arrow(key: &str) -> &str {
+    match key {
+        "ArrowLeft" => "ArrowRight",
+        "ArrowRight" => "ArrowLeft",
+        _ => key,
+    }
 }
 
 /// A textarea's text width and visible height inside its padding and border.
@@ -5459,7 +5482,7 @@ impl Tree {
             let changed = (next - list.scroll).abs() > 1e-6;
             let (from, scroll_x, max_x, max_y) = (
                 list.scroll,
-                list.scroll_x,
+                list.scroll_x - rtl_scroll_shift(list),
                 list.scroll_max_x,
                 list.scroll_max,
             );
@@ -5779,11 +5802,13 @@ impl Tree {
     pub fn request_scroll_to(
         &mut self,
         id: &str,
-        x: Option<f64>,
+        x: Option<crate::protocol::ScrollX>,
         y: Option<f64>,
         smooth: bool,
     ) -> Result<(), String> {
-        if x.is_some_and(|x| x.is_nan()) || y.is_some_and(|y| y.is_nan()) {
+        if matches!(x, Some(crate::protocol::ScrollX::Offset(x)) if x.is_nan())
+            || y.is_some_and(|y| y.is_nan())
+        {
             return Err("scrollTo offsets must be numbers".into());
         }
         self.scroll_requests.push((id.to_string(), x, y, smooth));
@@ -5798,7 +5823,15 @@ impl Tree {
             let Some(entry) = self.entries.get(&id) else {
                 continue;
             };
-            let next_x = x.unwrap_or(entry.scroll_x).clamp(0.0, entry.scroll_max_x);
+            // CSS `scrollLeft` from the start edge: the right one right to left (`rtl_scroll_shift`).
+            let next_x = match x {
+                None => entry.scroll_x,
+                Some(crate::protocol::ScrollX::Edge(_)) => {
+                    entry.scroll_max_x - rtl_scroll_shift(entry)
+                }
+                Some(crate::protocol::ScrollX::Offset(x)) => x + rtl_scroll_shift(entry),
+            }
+            .clamp(0.0, entry.scroll_max_x);
             let next_y = y.unwrap_or(entry.scroll).clamp(0.0, entry.scroll_max);
             let from = entry.scroll;
             let running = self.scroll_animations.remove(&id);
@@ -6043,13 +6076,32 @@ impl Tree {
         }
     }
 
-    /// The unrounded window position `positions` laid `id` out at (the viewport origin for none).
-    fn absolute_origin(&self, id: Option<NodeKey>) -> Result<(f64, f64), String> {
+    /// The unrounded window position `positions` laid the children of `id` out from: where it
+    /// sits, moved by its `rtl_scroll_shift` (the viewport origin for none).
+    fn children_origin(&self, id: Option<NodeKey>) -> Result<(f64, f64), String> {
         let Some(id) = id else {
             return Ok((f64::from(self.viewport.0), f64::from(self.viewport.1)));
         };
-        let parent = self.absolute_origin(self.entries[id].parent)?;
-        self.layout_origin(id, parent)
+        let parent = self.children_origin(self.entries[id].parent)?;
+        let origin = self.layout_origin(id, parent)?;
+        Ok((origin.0 + rtl_scroll_shift(&self.entries[id]), origin.1))
+    }
+    /// How far right the right-to-left scroll areas above `entry` placed it (`rtl_scroll_shift`).
+    /// Its box less that is where it sits before scrolling for a page that reads the areas'
+    /// offsets as CSS `scrollLeft` (0 at the start edge, negative leftwards). Direction is
+    /// written into every descendant, so a left-to-right box has none above it.
+    fn rtl_shift_above(&self, entry: &Entry) -> f64 {
+        if !entry.node.rtl() {
+            return 0.0;
+        }
+        let mut shift = 0.0;
+        let mut parent = entry.parent;
+        while let Some(key) = parent {
+            let above = &self.entries[key];
+            shift += rtl_scroll_shift(above);
+            parent = above.parent;
+        }
+        shift
     }
     /// The boxes of these nodes as of the last layout, shaped like their `size`
     /// events: the content box and where the border box sits in the window.
@@ -6068,12 +6120,12 @@ impl Tree {
                 (entry.rect.height() - f64::from(pad[0] + pad[2] + border[0] + border[2])).max(0.0);
             let mut layout_box = json!({
                 "width":round(width), "height":round(height),
-                "x":round(entry.rect.x0), "y":round(entry.rect.y0),
+                "x":round(entry.rect.x0 - self.rtl_shift_above(entry)), "y":round(entry.rect.y0),
                 "borderWidth":round(entry.rect.width()), "borderHeight":round(entry.rect.height())
             });
-            // A scroll area's offsets and reach (DOM scrollTop, scrollHeight), after any scrollTo.
+            // A scroll area's offsets and reach (DOM scrollLeft, scrollTop, scrollHeight), after any scrollTo.
             if entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0 || entry.node.kind == "scroll" {
-                layout_box["scrollX"] = json!(round(entry.scroll_x));
+                layout_box["scrollX"] = json!(round(entry.scroll_x - rtl_scroll_shift(entry)));
                 layout_box["scrollY"] = json!(round(entry.scroll));
                 layout_box["scrollMaxX"] = json!(round(entry.scroll_max_x));
                 layout_box["scrollMaxY"] = json!(round(entry.scroll_max));
@@ -6102,7 +6154,7 @@ impl Tree {
             let size = (
                 round(width),
                 round(height),
-                round(entry.rect.x0),
+                round(entry.rect.x0 - self.rtl_shift_above(entry)),
                 round(entry.rect.y0),
             );
             if self.reported_sizes.get(id) == Some(&size) {
@@ -6259,7 +6311,7 @@ impl Tree {
                 || entry.node.kind == "textarea");
         let horizontal = entry.node.scroll_orientation == ScrollOrientation::Horizontal;
         let (mut before_x, before_y) = (entry.scroll_x, entry.scroll);
-        let (was_rect, was_bounds) = (entry.rect, entry.bounds);
+        let (was_rect, was_bounds, was_max_x) = (entry.rect, entry.bounds, entry.scroll_max_x);
         let at_end = follow
             && if horizontal {
                 entry.scroll_x >= entry.scroll_max_x - 0.5
@@ -6319,6 +6371,13 @@ impl Tree {
         } else {
             0.0
         };
+        // A right-to-left scroll area starts at its right end and keeps its offset from there
+        // as its content grows or shrinks, as a browser's does (`rtl_scroll_shift`).
+        if entry.node.kind == NodeKind::Scroll && entry.node.rtl() {
+            let grown = entry.scroll_max_x - was_max_x;
+            entry.scroll_x += grown;
+            before_x += grown;
+        }
         if at_end && horizontal {
             entry.scroll_x = entry.scroll_max_x;
         } else if at_end {
@@ -6330,8 +6389,9 @@ impl Tree {
             (entry.scroll_x - before_x).abs() > 1e-6 || (entry.scroll - before_y).abs() > 1e-6;
         self.hover_after_scroll |= moved;
         if follow && moved {
+            let scroll_left = entry.scroll_x - rtl_scroll_shift(entry);
             let (offset, max) = if horizontal {
-                (entry.scroll_x, entry.scroll_max_x)
+                (scroll_left, entry.scroll_max_x)
             } else {
                 (entry.scroll, entry.scroll_max)
             };
@@ -6340,7 +6400,7 @@ impl Tree {
                     id: entry.node.id.clone(),
                     offset,
                     max,
-                    offset_x: entry.scroll_x,
+                    offset_x: scroll_left,
                     offset_y: entry.scroll,
                     max_x: entry.scroll_max_x,
                     max_y: entry.scroll_max,
@@ -6364,11 +6424,12 @@ impl Tree {
             entry.bounds = bounds;
             return Ok(bounds);
         }
+        let children_origin = (origin.0 + rtl_scroll_shift(entry), origin.1);
         // Lent out while the children are placed, as `build_layout` does.
         let children = std::mem::take(&mut entry.children);
         let mut placed = Ok(());
         for &child in &children {
-            match self.positions(child, origin) {
+            match self.positions(child, children_origin) {
                 Ok(child_bounds) if !clips => bounds = bounds.union(child_bounds),
                 Ok(_) => {}
                 Err(error) => {
@@ -8981,17 +9042,17 @@ impl Tree {
             let track = rect.height() - 12.0;
             let thumb = (track * rect.height() / (rect.height() + scroll_max)).max(28.0);
             let top = rect.y0 + 6.0 + (track - thumb) * scroll / scroll_max;
+            // On the left of a right-to-left box, as a browser puts it.
+            let x0 = if node.rtl() {
+                rect.x0 + 3.0
+            } else {
+                rect.x1 - 3.0 - bar
+            };
             target.fill(
                 Fill::NonZero,
                 transform,
                 color(visual_string(&node, "scrollbarColor", "#d4d4d8", state)),
-                &RoundedRect::new(
-                    rect.x1 - 3.0 - bar,
-                    top,
-                    rect.x1 - 3.0,
-                    top + thumb,
-                    bar / 2.0,
-                ),
+                &RoundedRect::new(x0, top, x0 + bar, top + thumb, bar / 2.0),
             );
         }
         if matches!(node.kind.as_str(), "scroll" | "textarea") && scroll_max_x > 0.0 && bar > 0.0 {
@@ -10256,7 +10317,13 @@ impl Tree {
             )
         };
         let room = (span - f64::from(inset) - handle).max(1.0);
-        self.set_slider(id, start + (pointer - grab) / room * 100.0)
+        // Right to left, what goes before it is on its right.
+        let moved = if control.orientation != "vertical" && entry.node.rtl() {
+            grab - pointer
+        } else {
+            pointer - grab
+        };
+        self.set_slider(id, start + moved / room * 100.0)
     }
     fn begin_static_text_selection(&mut self, id: &str) {
         match self.user_select_mode(id) {
@@ -11109,9 +11176,14 @@ impl Tree {
         let rect = self.visible_rect(&id)?;
         if entry.scroll_max > 0.0 {
             let track = rect.height() - 12.0;
+            let (bar0, bar1) = if entry.node.rtl() {
+                (rect.x0, rect.x0 + 10.0)
+            } else {
+                (rect.x1 - 10.0, rect.x1)
+            };
             if track > 0.0
-                && self.mouse.0 >= rect.x1 - 10.0
-                && self.mouse.0 <= rect.x1
+                && self.mouse.0 >= bar0
+                && self.mouse.0 <= bar1
                 && self.mouse.1 >= rect.y0 + 6.0
                 && self.mouse.1 <= rect.y1 - 6.0
             {
@@ -11254,9 +11326,11 @@ impl Tree {
             self.dirty.paint = true;
             self.dirty.full_paint = true;
         }
+        // CSS `scrollLeft`: from the start edge, negative leftwards right to left.
+        let scroll_left = next_x - rtl_scroll_shift(entry);
         let (offset, max) =
             if entry.node.kind == "scroll" && entry.node.scroll_orientation == "horizontal" {
-                (next_x, entry.scroll_max_x)
+                (scroll_left, entry.scroll_max_x)
             } else {
                 (next_y, entry.scroll_max)
             };
@@ -11267,7 +11341,7 @@ impl Tree {
                 id: id.to_owned(),
                 offset,
                 max,
-                offset_x: next_x,
+                offset_x: scroll_left,
                 offset_y: next_y,
                 max_x: entry.scroll_max_x,
                 max_y: entry.scroll_max,
@@ -12044,13 +12118,24 @@ impl Tree {
         {
             return vec![json_event!({"type":"click", "id": id})];
         }
+        // Left and Right follow what they show: right to left, the next item (and a larger
+        // value) is on the left, as a browser's radio buttons, tabs and range inputs go.
+        let along = if self.entries[&id].node.rtl() {
+            mirrored_arrow(key)
+        } else {
+            key
+        };
         // The keys a slider or splitter does not use (Space, a splitter's other arrows) scroll,
         // as a browser's range input leaves them.
         if self.entries[&id].node.kind == "slider" {
             let control = self.entries[&id].node.extra().control.as_ref().unwrap();
             // A browser's big step: a tenth of the range, never less than a step.
             let page = ((control.max - control.min) / 10.0).max(control.step);
-            let value = match key {
+            let value = match if control.orientation == "vertical" {
+                key
+            } else {
+                along
+            } {
                 "ArrowRight" | "ArrowUp" => Some(control.value + control.step),
                 "ArrowLeft" | "ArrowDown" => Some(control.value - control.step),
                 "PageUp" => Some(control.value + page),
@@ -12065,7 +12150,7 @@ impl Tree {
         }
         if self.entries[&id].node.kind == "splitter" {
             let control = self.entries[&id].node.extra().control.as_ref().unwrap();
-            let value = match (control.orientation.as_str(), key) {
+            let value = match (control.orientation.as_str(), along) {
                 ("vertical", "ArrowDown") | ("horizontal", "ArrowRight") => {
                     Some(control.value + control.step)
                 }
@@ -12110,7 +12195,7 @@ impl Tree {
                 .iter()
                 .position(|candidate| candidate == &id)
                 .unwrap_or(0);
-            let next = match key {
+            let next = match along {
                 "Home" => 0,
                 "End" => choices.len() - 1,
                 "ArrowLeft" | "ArrowUp" => (index + choices.len() - 1) % choices.len(),
@@ -12208,7 +12293,7 @@ impl Tree {
                 .iter()
                 .position(|candidate| candidate == &id)
                 .unwrap_or(0);
-            let next = match key {
+            let next = match along {
                 "Home" => 0,
                 "End" => choices.len() - 1,
                 "ArrowLeft" | "ArrowUp" => (index + choices.len() - 1) % choices.len(),
@@ -13697,7 +13782,7 @@ impl Tree {
             "x":e.rect.x0-offset.x,"y":e.rect.y0-offset.y,
             "width":e.rect.width(),"height":e.rect.height(),
             "scroll":e.scroll,"scrollMax":e.scroll_max,
-            "scrollX":e.scroll_x,"scrollY":e.scroll,
+            "scrollX":e.scroll_x - rtl_scroll_shift(e),"scrollY":e.scroll,
             "scrollMaxX":e.scroll_max_x,"scrollMaxY":e.scroll_max,
             "text":e.node.display_text(),"control":e.node.extra().control,
             "virtualListAnchor":virtual_list_anchor

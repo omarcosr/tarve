@@ -19,7 +19,7 @@ import { DIV_SHORTHANDS, expandIntrinsic, noteCompiledNodes, textContent } from 
 import { compileSceneNode, SCENE_ENTITY_KINDS, SCENE_KINDS } from "./scene";
 import { sameValue } from "./reconciler/diff";
 import { environmentKey, initialViewport, setViewportHook } from "./viewport";
-import { BREAKPOINTS, foldsAt, foldVariants, luminance, type Position, type VariantContext } from "./reconciler/variants";
+import { BREAKPOINTS, foldsAt, foldVariants, logicalSide, luminance, type Position, type VariantContext } from "./reconciler/variants";
 
 const isPrimitive = (child: Child): child is string | number => typeof child === "string" || typeof child === "number";
 const isVNodeChild = (child: Child): child is VNode => typeof child === "object" && child !== null && !Array.isArray(child) && !isSignal(child);
@@ -308,6 +308,7 @@ export function compileTree(
       // The output keeps no list position: visitComponent passes none.
       let output: Child = item;
       renderingComponent.path = path;
+      renderingComponent.direction = inheritedFont.textDirection;
       do output = ((output as VNode).type as Component)((output as VNode).props);
       while (isVNodeChild(output) && plainComponent(output) && !pureRoot(output, pureElement));
       if (!isVNodeChild(output) || !pureRoot(output, pureElement)) return visit(output, path, group, false, undefined);
@@ -460,6 +461,7 @@ export function compileTree(
       positionRead = false;
       try {
         renderingComponent.path = path;
+        renderingComponent.direction = inheritedFont.textDirection;
         result = visit(info.render(props), path, group, false, info.template ? position : undefined);
       } finally {
         readPosition = positionRead;
@@ -585,7 +587,7 @@ export function compileTree(
         }
       },
       linkColor: resolveStyleString("foreground", theme.colors.primary, selectedTheme),
-      resolve: style => resolveThemeStyle(foldVariants(style, selectedTheme, { viewportWidth: viewportWidth(), viewportHeight: viewportHeight(), usedViewport: () => { usesViewport = true; } }) as never, selectedTheme) as Record<string, unknown>,
+      resolve: style => resolveThemeStyle(foldVariants(style, selectedTheme, { viewportWidth: viewportWidth(), viewportHeight: viewportHeight(), usedViewport: () => { usesViewport = true; }, direction: base.textDirection }) as never, selectedTheme) as Record<string, unknown>,
       register(id, onClick) {
         const runId = id ?? `${textId}/run:${runs++}`;
         if (ids.has(runId)) throw new Error(`Duplicate node id: ${runId}`);
@@ -666,6 +668,7 @@ export function compileTree(
     const info = (type as unknown as Record<symbol, MemoInfo<object> | undefined>)[MEMO];
     if (info && memoStore) return visitMemo(memoStore, info, child.props as object, path, group, position);
     renderingComponent.path = path;
+    renderingComponent.direction = inheritedFont.textDirection;
     if (collecting === 0 || (type as unknown as Record<symbol, unknown>)[TEXT_SLOT] !== true) {
       return visit(type(child.props), path, group, false, info?.template ? position : undefined);
     }
@@ -792,7 +795,15 @@ export function compileTree(
     }
     const isNativeVNode = adapterNative || _isNativeVNode(child);
     if (!isNativeVNode) {
+      // HTML `dir` (its user-agent rule): the element's CSS `direction`, which its own style overrides.
+      const dir = child.props.dir;
+      if (dir !== undefined) {
+        const { dir: _dir, ...rest } = child.props;
+        const props = dir === "rtl" || dir === "ltr" ? { ...rest, style: { textDirection: dir, ...rest.style } } : rest;
+        return visit({ ...child, props }, path, group, adapterNative, position);
+      }
       intrinsicContext.form = currentForm;
+      renderingComponent.direction = inheritedFont.textDirection;
       const expanded = expandIntrinsic(child, path, intrinsicContext);
       if (expanded) {
         // `inert` is global: the element an intrinsic expands to takes it.
@@ -927,7 +938,14 @@ export function compileTree(
       variants.position = position;
       variants.viewportWidth = viewportWidth();
       variants.viewportHeight = viewportHeight();
+      variants.direction = inheritedFont.textDirection;
       folded = foldVariants(rawStyle, selectedTheme, variants);
+      if (nodeBindings) {
+        // A bound logical key lands on the side this node's direction gives it.
+        for (const binding of nodeBindings) {
+          if (binding.style && logicalSide(binding.style.key)) binding.style.rtl = (folded.textDirection ?? inheritedFont.textDirection) === "rtl";
+        }
+      }
     }
     const parentFont = inheritedFont;
     const uaMargin = p.uaMargin as { block: number; inline?: number } | undefined;

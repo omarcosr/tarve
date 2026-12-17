@@ -116,7 +116,7 @@ func transformText(text string, transform any, wordStart bool) string {
 }
 
 func (c *compiler) resolveRun(style S) S {
-	return resolveThemeStyle(foldVariants(style, c.theme, variantContext{width: c.viewportWidth(), height: c.viewportHeight(), usedViewport: &c.usesViewport}), c.theme)
+	return resolveThemeStyle(foldVariants(style, c.theme, variantContext{width: c.viewportWidth(), height: c.viewportHeight(), usedViewport: &c.usesViewport, direction: c.font.style["textDirection"]}), c.theme)
 }
 
 func (c *compiler) collectInline(child Child, style S, id string, textID string, runs *int, out *[]piece) {
@@ -352,6 +352,15 @@ func expandIntrinsic(v *VNode, path string) Child {
 		return nil
 	}
 	p := v.Props
+	// HTML dir (its user-agent rule): the element's CSS direction, which its own style overrides.
+	if dir, ok := p["dir"]; ok {
+		q := copyProps(p)
+		delete(q, "dir")
+		if dir == "rtl" || dir == "ltr" {
+			q["style"] = merge(S{"textDirection": dir}, styleOf(p))
+		}
+		p = q
+	}
 	if h, ok := headingPreset[kind]; ok {
 		q := copyProps(p)
 		if q["size"] == nil {

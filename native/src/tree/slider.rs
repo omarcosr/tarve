@@ -50,12 +50,17 @@ pub(super) fn slider_geometry(
     state: VisualState,
 ) -> Option<SliderGeometry> {
     let control = node.extra().control.as_ref()?;
-    Some(SliderGeometry::new(
+    let geometry = SliderGeometry::new(
         rect,
         control.orientation == "vertical",
         slider_ratio(control),
         &slider_metrics(node, state),
-    ))
+    );
+    Some(if node.rtl() {
+        geometry.mirrored(rect)
+    } else {
+        geometry
+    })
 }
 
 /// How far past its box a slider paints: a thumb taller than the box, its border and
@@ -187,6 +192,13 @@ pub(super) fn paint_slider<P: PaintTarget>(
             radii.0.max(radii.1),
             fill.y0 - track.y0,
         )
+    } else if geometry.reversed {
+        (
+            fill.width(),
+            radii.1.max(radii.2),
+            radii.0.max(radii.3),
+            fill.x0 - track.x0,
+        )
     } else {
         (
             fill.width(),
@@ -202,6 +214,8 @@ pub(super) fn paint_slider<P: PaintTarget>(
             // Rounded where the track is, square where it ends at the thumb.
             let corners = if geometry.vertical {
                 (0.0, 0.0, radii.2, radii.3)
+            } else if geometry.reversed {
+                (0.0, radii.1, radii.2, 0.0)
             } else {
                 (radii.0, 0.0, 0.0, radii.3)
             };

@@ -5,6 +5,7 @@ import { theme } from "./theme";
 import { markPure } from "./memo";
 import { isSignal, type Bindable } from "./signal";
 import { glassInk, glassWash, resolveGlass, type GlassProp } from "./components/glass";
+import { renderDirection } from "./render-scope";
 
 const c = theme.colors;
 
@@ -39,6 +40,8 @@ export interface SwitchProps extends BaseProps {
 }
 export function Switch({ checked, label, disabled, onCheckedChange, glass, style, ...props }: SwitchProps): VNode {
   const resolved = resolveGlass(glass);
+  // The thumb sits at the track's start when off: its right edge right-to-left.
+  const side = renderDirection(style?.textDirection) === "rtl" ? "right" : "left";
   if (resolved) {
     const surface = { ...resolved, tint: undefined };
     const ink = typeof style?.foreground === "string" ? style.foreground : glassInk(surface);
@@ -52,10 +55,10 @@ export function Switch({ checked, label, disabled, onCheckedChange, glass, style
         jsx(View, { style: { position: "relative", width: 54, height: 26, shrink: 0, radius: 13,
           background: checked ? resolved.tint ?? "#34c759" : glassWash(surface, 16),
           transition: { background: { duration: 240, easing: "easeOut" } } },
-          children: jsx(View, { style: { position: "absolute", top: 2, left: checked ? 22 : 2, width: 30, height: 22, radius: 11,
+          children: jsx(View, { style: { position: "absolute", top: 2, [side]: checked ? 22 : 2, width: 30, height: 22, radius: 11,
             background: "#fffffff2", glass: { blur: 0.5, saturate: 1, refraction: 10, highlight: 1, magnify: 0.12 },
             boxShadow: [{ y: 2, blur: 6, color: "#00000033" }, { y: 0, blur: 1, color: "#0000001a" }],
-            transition: { left: { duration: 300, easing: "easeOut" } } } }) }),
+            transition: { [side]: { duration: 300, easing: "easeOut" } } } }) }),
       ],
     });
   }
@@ -66,7 +69,7 @@ export function Switch({ checked, label, disabled, onCheckedChange, glass, style
     children: [
       jsx(View, { style: { position: "relative", width: 36, height: 20, shrink: 0, radius: 10,
         background: disabled ? c.disabled : checked ? c.primary : c.border },
-        children: jsx(View, { style: { position: "absolute", top: 2, left: checked ? 18 : 2,
+        children: jsx(View, { style: { position: "absolute", top: 2, [side]: checked ? 18 : 2,
           // On the checked track (`primary`) the thumb takes `primaryForeground`: the dark theme's
           // primary is near-white, the same as its thumb, which drew one white blob.
           width: 16, height: 16, radius: 8, background: checked && !disabled ? c.primaryForeground : c.sliderThumb } }) }),

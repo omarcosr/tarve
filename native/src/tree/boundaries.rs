@@ -549,7 +549,7 @@ impl Tree {
             let origin = match origins[parent] {
                 Some(origin) => origin,
                 None => {
-                    let origin = self.absolute_origin(Some(parents[parent]))?;
+                    let origin = self.children_origin(Some(parents[parent]))?;
                     origins[parent] = Some(origin);
                     origin
                 }
@@ -1131,7 +1131,7 @@ impl Tree {
 
     /// Places a subtree laid out on its own (`positions`) where its parent is.
     fn place_subtree(&mut self, id: NodeKey) -> Result<BoxRect, String> {
-        let parent_origin = self.absolute_origin(self.entries[id].parent)?;
+        let parent_origin = self.children_origin(self.entries[id].parent)?;
         self.positions(id, parent_origin)
     }
 
@@ -1142,7 +1142,7 @@ impl Tree {
         let parent = self.entries[id].parent;
         let origin = match placements.get(&parent) {
             Some(&(origin, _)) => origin,
-            None => self.absolute_origin(parent)?,
+            None => self.children_origin(parent)?,
         };
         let bounds = self.positions(id, origin)?;
         placements

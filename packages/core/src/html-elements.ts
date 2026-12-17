@@ -13,7 +13,7 @@ import { Checkbox, Progress, RadioGroup, Slider } from "./controls";
 import { DatePicker } from "./extra-controls";
 import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
 import { theme } from "./theme";
-import { resetScopedState, scopedState } from "./render-scope";
+import { renderDirection, resetScopedState, scopedState } from "./render-scope";
 
 /**
  * HTML elements that are not single native nodes: the remaining `<input>` types,
@@ -295,6 +295,9 @@ function inertOf(props: Record<string, any> | undefined, held = false): { inert?
 /** Lists, tables, fieldsets and details, with Chromium's user-agent spacing. */
 export function expandHtml(type: string, props: Record<string, any>, key: string): VNode {
   const children = props.children as Child;
+  // The user-agent's inline-start side: list indents, markers and legends sit on the right right-to-left.
+  const rtl = renderDirection(props.style?.textDirection) === "rtl";
+  const start = rtl ? "right" : "left";
   switch (type) {
     case "pre":
       // User-agent: white-space: pre; font-family: monospace.
@@ -318,7 +321,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       const legendProps = legend?.props as Record<string, any> | undefined;
       return block(props, { direction: "column", gap: 4, position: "relative", padding: { top: legend ? 10 : 6, right: 12, bottom: 10, left: 12 },
         margin: { left: 2, right: 2, top: legend ? 9 : 0 }, borderWidth: 1, borderColor: "#b4b4b4" }, [
-        legend ? View({ ...(legendProps!.id ? { id: legendProps!.id } : {}), ...inertOf(legendProps), style: { position: "absolute", top: -10, left: 8, padding: { left: 2, right: 2 }, background: theme.colors.background,
+        legend ? View({ ...(legendProps!.id ? { id: legendProps!.id } : {}), ...inertOf(legendProps), style: { position: "absolute", top: -10, [start]: 8, padding: { left: 2, right: 2 }, background: theme.colors.background,
           ...canonicalizeIntrinsicStyle(legendProps!.style) }, children: Text({ children: legendProps!.children }) } as never) : null,
         // A disabled fieldset disables what it holds but its first legend (HTML).
         jsx(View, { control: { role: "group", label: textOf(legend) }, disabled: props.disabled === true || undefined,
@@ -331,12 +334,12 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
     case "ol": {
       const items = childList(children);
       let number = Number(props.start ?? 1);
-      return block(props, { direction: "column", padding: { left: 40 } }, items.map((item, index) => {
+      return block(props, { direction: "column", padding: { [start]: 40 } }, items.map((item, index) => {
         if (!isElement(item, "li")) return item;
         const marker = type === "ul" ? "•" : `${number++}.`;
         const itemProps = item.props as Record<string, any>;
         return Row({ key: itemProps.id ?? index, ...inertOf(itemProps), align: "start", style: { width: "100%" }, children: [
-          View({ style: { position: "absolute", left: -40, width: 34, align: "end" }, children: Text({ children: marker }) }),
+          View({ style: { position: "absolute", [start]: -40, width: 34, align: "end" }, children: Text({ children: marker }) }),
           View({ ...(itemProps.id ? { id: itemProps.id } : {}), style: { flex: 1, direction: "column", ...canonicalizeIntrinsicStyle(itemProps.style) }, children: flow(itemProps.children) }),
         ] } as never);
       }), { block: 1 });
@@ -348,7 +351,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
     case "dt":
       return block(props, { direction: "column" }, flow(children));
     case "dd":
-      return block(props, { direction: "column", padding: { left: 40 } }, flow(children));
+      return block(props, { direction: "column", padding: { [start]: 40 } }, flow(children));
     case "details": {
       const id = String(props.id ?? key);
       const state = htmlState();
@@ -361,7 +364,7 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
         Pressable({ id: `${id}-summary`, ...inertOf(summary?.props as Record<string, any> | undefined),
           control: { role: "button", label: textOf(summary, "Details"), expanded: open } as never, onClick: toggle,
           style: { direction: "row", gap: 6, align: "center", radius: 0 }, children: [
-            Icon({ name: open ? "chevron-down" : "chevron-right", size: 12 } as never),
+            Icon({ name: open ? "chevron-down" : rtl ? "chevron-left" : "chevron-right", size: 12 } as never),
             ...(summary ? childList((summary.props as Record<string, any>).children).map(child => typeof child === "string" ? Text({ children: child }) : child) : [Text({ children: "Details" })]),
           ] }),
         ...(open ? rest : []),
@@ -478,7 +481,7 @@ function expandTable(props: Record<string, any>): VNode {
  * browser), `trackColor`/`thumbColor` come from its `::-webkit-slider-runnable-track`/`-thumb` rules.
  */
 function rangeStyle(style: Record<string, any>): Record<string, any> {
-  const { appearance, accentColor, trackColor, writingMode: _writing, textDirection: _direction, ...rest } = style;
+  const { appearance, accentColor, trackColor, writingMode: _writing, ...rest } = style;
   const out: Record<string, any> = { ...rest };
   if (accentColor !== undefined && accentColor !== "auto") out.foreground = accentColor;
   if (appearance === "none") {

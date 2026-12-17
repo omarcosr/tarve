@@ -1,7 +1,8 @@
 import type { Insets, Length, MotionEasing, Style, Transform, GradientSide, LinearGradient } from "./protocol";
 import { theme } from "./theme";
 import { PALETTE } from "./tailwind-palette";
-import { type Side, UNIT, BASE_FONT, SIDES, SHADES, NAMED_COLORS, FONT_SIZES, FONT_WEIGHTS, FONT_FAMILIES, LEADING, TRACKING, RADII, CONTAINERS, SHADOWS, TEXT_SHADOWS, BLURS, OBJECT_FITS, INSET_SHADOWS, EASINGS, CURSORS, BORDER_STYLES, OVERFLOWS, WHITESPACE, STATE_VARIANTS, WRAPPER_VARIANTS } from "./tailwind-tables";
+import { LogicalCascade, logicalSide } from "./reconciler/variants";
+import { type Side, UNIT, BASE_FONT, SIDES, LOGICAL_SIDES, SHADES, NAMED_COLORS, FONT_SIZES, FONT_WEIGHTS, FONT_FAMILIES, LEADING, TRACKING, RADII, CONTAINERS, SHADOWS, TEXT_SHADOWS, BLURS, OBJECT_FITS, INSET_SHADOWS, EASINGS, CURSORS, BORDER_STYLES, OVERFLOWS, WHITESPACE, STATE_VARIANTS, WRAPPER_VARIANTS } from "./tailwind-tables";
 
 /**
  * Tailwind utility classes compiled to Tarve styles, with no CSS and no DOM.
@@ -238,8 +239,8 @@ const HANDLERS: Record<string, Handler> = {
     const resolved = CONTAINERS[value] ?? length(value, false);
     if (resolved !== undefined) out.maxWidth = resolved;
   },
-  // Logical offsets, read left-to-right.
-  start: offsetHandler(["left"]), end: offsetHandler(["right"]),
+  // Logical offsets: the left, or the right under `textDirection: "rtl"` (the reconciler folds them).
+  start: offsetHandler(["insetInlineStart"]), end: offsetHandler(["insetInlineEnd"]),
   // `space-x-*`/`space-y-*` put margins between siblings; a flex gap is the same spacing.
   "space-x": lengthHandler("columnGap", false), "space-y": lengthHandler("rowGap", false),
   object: (out, value) => { if (OBJECT_FITS.has(value)) out.objectFit = value; },
@@ -387,6 +388,16 @@ const HANDLERS: Record<string, Handler> = {
     if (BORDER_STYLES.has(value)) { out.borderStyle = value; return; }
     const dash = value.indexOf("-");
     const head = dash < 0 ? value : value.slice(0, dash);
+    // `border-s`, `border-e-2`, `border-s-red-500`: the logical side's width or colour.
+    const logical = LOGICAL_SIDES[head];
+    if (logical) {
+      const rest = dash < 0 ? "" : value.slice(dash + 1);
+      const width = rest === "" ? 1 : px(arbitrary(rest) ?? rest);
+      if (width !== undefined) { out[`border${logical}Width`] = width; return; }
+      const resolved = color(rest);
+      if (resolved !== undefined) out[`border${logical}Color`] = resolved;
+      return;
+    }
     const sides = head.length === 1 ? SIDES[head] : undefined;
     if (sides && sides !== "all" && (dash < 0 || /^(\d|\[)/.test(value.slice(dash + 1)))) {
       borderSideHandler(sides)(out, dash < 0 ? "" : value.slice(dash + 1), false);
@@ -405,6 +416,8 @@ const HANDLERS: Record<string, Handler> = {
     const size = corners ? (dash < 0 ? "" : value.slice(dash + 1)) : value;
     const resolved = RADII[size] ?? px(arbitrary(size) ?? "");
     if (resolved === undefined) return;
+    const logical = LOGICAL_CORNERS[head];
+    if (logical) { for (const corner of logical) out[corner] = resolved; return; }
     if (!corners) { out.radius = resolved; return; }
     const current = out.radius;
     const next: Record<Corner, number> = typeof current === "number"
@@ -499,6 +512,16 @@ for (const [suffix, sides] of Object.entries(SIDES)) {
   HANDLERS[`p${suffix}`] = insetHandler("padding", sides);
   HANDLERS[`m${suffix}`] = insetHandler("margin", sides);
 }
+for (const [suffix, side] of Object.entries(LOGICAL_SIDES)) {
+  HANDLERS[`p${suffix}`] = (out, value) => {
+    const resolved = length(value, false);
+    if (typeof resolved === "number") out[`padding${side}`] = resolved;
+  };
+  HANDLERS[`m${suffix}`] = (out, value, negative) => {
+    const resolved = length(value);
+    if (resolved !== undefined) out[`margin${side}`] = negative && typeof resolved === "number" ? -resolved : resolved;
+  };
+}
 
 const PREFIXES = Object.keys(HANDLERS).sort((a, b) => b.length - a.length);
 
@@ -536,9 +559,37 @@ function applyUtility(out: Out, utility: string): void {
   }
 }
 
+/** A style a class writes to with the logical values waiting there (`LogicalCascade`). */
+interface LogicalScope { cascade: LogicalCascade; holder: Out; state?: string; direction?: "rtl" | "ltr" }
+
+const UNSET = Symbol("unset");
+const SIDES_UNSET = () => ({ top: UNSET, right: UNSET, bottom: UNSET, left: UNSET });
+
+/**
+ * The physical sides and corners a utility sets: it runs over a style whose sides are all
+ * `UNSET`, and what it leaves `UNSET` it did not set (`rounded-l-sm` fills the other corners in).
+ */
+function physicalWrites(utility: string): Out {
+  const probe: Out = {
+    padding: SIDES_UNSET(), margin: SIDES_UNSET(), borderWidth: SIDES_UNSET(), borderColors: SIDES_UNSET(),
+    radius: { topLeft: UNSET, topRight: UNSET, bottomRight: UNSET, bottomLeft: UNSET }, ...SIDES_UNSET(),
+  };
+  applyUtility(probe, utility);
+  const writes: Out = {};
+  for (const key in probe) {
+    const value = probe[key];
+    if (value === UNSET) continue;
+    if (value === null || typeof value !== "object") { writes[key] = value; continue; }
+    const set = Object.entries(value).filter(([, side]) => side !== UNSET);
+    if (set.length) writes[key] = Object.fromEntries(set);
+  }
+  return writes;
+}
+
 function compile(classes: string): Out {
   const out: Out = {};
   const wrappers: Out[] = [out];
+  let logical: Map<Out, LogicalScope> | undefined;
   for (const token of classes.split(/\s+/)) {
     if (!token) continue;
     const parts = splitVariants(token);
@@ -547,19 +598,34 @@ function compile(classes: string): Out {
     // inside them. Variants the native tree has no notion of (`print:`, `peer-*`) drop the class.
     let target = out;
     let state: (typeof STATE_VARIANTS)[string] | undefined;
+    let direction: "rtl" | "ltr" | undefined;
     let supported = true;
     for (const variant of parts) {
       if (Object.hasOwn(WRAPPER_VARIANTS, variant)) {
         const key = WRAPPER_VARIANTS[variant]!, next = (target[key] as Out | undefined) ?? (target[key] = {});
         if (!wrappers.includes(next)) wrappers.push(next);
         target = next;
+        if (key === "rtl" || key === "ltr") direction = key;
       } else if (STATE_VARIANTS[variant]) state = STATE_VARIANTS[variant];
       else supported = false;
     }
     if (!supported) continue;
+    const holder = target;
     if (state) target = (target[state] as Out | undefined) ?? (target[state] = {});
+    // Classes apply in order: a physical side after a logical one wins where they meet (`ps-4 pl-2`
+    // pads the left 8 left-to-right and the right 16 right-to-left, as Tailwind's CSS does).
+    const scope = logical?.get(target);
+    if (scope?.cascade.size) scope.cascade.override(physicalWrites(utility));
     applyUtility(target, utility);
+    for (const key in target) {
+      if (!logicalSide(key)) continue;
+      let entry = scope;
+      if (!entry) (logical ??= new Map()).set(target, entry = { cascade: new LogicalCascade(), holder, state, direction });
+      entry.cascade.take(target);
+      break;
+    }
   }
+  if (logical) for (const [target, { cascade, holder, state, direction }] of logical) cascade.place(target, holder, state, direction);
   for (const wrapper of wrappers) finishGradients(wrapper);
   finishFilters(out);
   return out;
@@ -596,7 +662,7 @@ export function styleWithClassName(className: string, style: Record<string, unkn
   if (!style) return compiled;
   for (const alias of Object.keys(ALIASES)) if (style[alias] !== undefined) delete compiled[ALIASES[alias]];
   const merged: Out = { ...compiled, ...style };
-  for (const state of ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin", "dark", "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe"] as const) {
+  for (const state of ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin", "dark", "rtl", "ltr", "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe"] as const) {
     if (compiled[state] && style[state]) merged[state] = { ...(compiled[state] as Out), ...(style[state] as Out) };
   }
   return merged;
@@ -845,9 +911,13 @@ function finishGradients(out: Out): void {
 type Corner = "topLeft" | "topRight" | "bottomRight" | "bottomLeft";
 const CORNERS: Record<string, readonly Corner[]> = {
   t: ["topLeft", "topRight"], r: ["topRight", "bottomRight"], b: ["bottomRight", "bottomLeft"], l: ["topLeft", "bottomLeft"],
-  s: ["topLeft", "bottomLeft"], e: ["topRight", "bottomRight"],
+  s: [], e: [], ss: [], se: [], es: [], ee: [],
   tl: ["topLeft"], tr: ["topRight"], br: ["bottomRight"], bl: ["bottomLeft"],
-  ss: ["topLeft"], se: ["topRight"], es: ["bottomLeft"], ee: ["bottomRight"],
+};
+/** `rounded-s`, `rounded-ee`…: logical corners, which `textDirection` maps to physical ones. */
+const LOGICAL_CORNERS: Record<string, readonly string[]> = {
+  s: ["borderStartStartRadius", "borderEndStartRadius"], e: ["borderStartEndRadius", "borderEndEndRadius"],
+  ss: ["borderStartStartRadius"], se: ["borderStartEndRadius"], es: ["borderEndStartRadius"], ee: ["borderEndEndRadius"],
 };
 
 

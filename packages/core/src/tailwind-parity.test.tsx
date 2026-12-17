@@ -29,7 +29,7 @@ const REM = 16;
 
 const CLASSES = [
   // spacing
-  "p-4", "px-2", "py-0.5", "pt-px", "pb-8", "m-0", "-mt-2", "mx-3", "ml-1.5", "mx-auto", "m-auto", "ms-2", "me-4", "space-x-4", "space-y-2",
+  "p-4", "px-2", "py-0.5", "pt-px", "pb-8", "m-0", "-mt-2", "mx-3", "ml-1.5", "mx-auto", "m-auto", "ms-2", "me-4", "-ms-1", "ps-3", "pe-1.5", "space-x-4", "space-y-2",
   // sizing
   "w-full", "w-1/2", "w-3/4", "w-64", "w-xs", "w-lg", "h-10", "h-screen", "min-w-0", "min-w-sm", "max-w-md", "max-w-3xs", "max-w-none", "size-12", "min-h-40",
   // flex
@@ -57,10 +57,11 @@ const CLASSES = [
   "bg-red-500", "bg-zinc-900", "bg-slate-50", "bg-emerald-950", "bg-white", "bg-black", "bg-transparent",
   "text-white", "text-slate-400", "text-rose-700", "border-blue-200", "bg-red-500/50", "text-white/80", "border-black/10",
   // borders and radii
-  "border", "border-0", "border-2", "border-4", "border-t", "border-b-0", "border-x-4", "border-l-2",
+  "border", "border-0", "border-2", "border-4", "border-t", "border-b-0", "border-x-4", "border-l-2", "border-s", "border-e-2", "border-s-red-500",
   "border-solid", "border-dashed", "border-dotted", "border-double", "border-none",
   "rounded", "rounded-none", "rounded-xs", "rounded-sm", "rounded-md", "rounded-lg", "rounded-xl", "rounded-2xl", "rounded-3xl", "rounded-4xl", "rounded-full",
   "rounded-t-lg", "rounded-b-2xl", "rounded-l-md", "rounded-r-full", "rounded-tl-xl", "rounded-br-sm",
+  "rounded-s-lg", "rounded-e-md", "rounded-ss-xl", "rounded-se-sm", "rounded-es-lg", "rounded-ee-full",
   // effects
   "shadow-2xs", "shadow-xs", "shadow-sm", "shadow", "shadow-md", "shadow-lg", "shadow-xl", "shadow-2xl", "shadow-none",
   "inset-shadow-2xs", "inset-shadow-xs", "inset-shadow-sm", "outline-hidden",
@@ -118,7 +119,7 @@ const DIVERGENCES: Record<string, string[]> = {
   "inline-flex": ["display"],                    // No inline formatting context; an inline-flex box is a flex box.
   "static": ["position"],                        // Taffy has no static; relative without offsets is the same box.
   // `space-*` puts a margin on every child but the first; a flex gap is that spacing without touching the children.
-  "space-x-4": ["margin-left", "margin-right", "--tw-space-x-reverse", "column-gap"],
+  "space-x-4": ["margin-inline-start", "margin-inline-end", "--tw-space-x-reverse", "column-gap"],
   "space-y-2": ["margin-top", "margin-bottom", "--tw-space-y-reverse", "row-gap"],
   "font-sans": ["font-family"],                  // Tarve names one generic family that appears in Tailwind's stack (checked below).
   "font-serif": ["font-family"],
@@ -309,10 +310,16 @@ const LOGICAL: Record<string, string[]> = {
   "margin-inline": ["margin-left", "margin-right"], "margin-block": ["margin-top", "margin-bottom"],
   "inset-inline": ["left", "right"], "inset-block": ["top", "bottom"],
   "border-inline-width": ["border-left-width", "border-right-width"], "border-block-width": ["border-top-width", "border-bottom-width"],
-  "padding-inline-start": ["padding-left"], "padding-inline-end": ["padding-right"],
-  "margin-inline-start": ["margin-left"], "margin-inline-end": ["margin-right"],
   "margin-block-start": ["margin-top"], "margin-block-end": ["margin-bottom"],
-  "inset-inline-start": ["left"], "inset-inline-end": ["right"],
+};
+/** Tarve's logical keys (folded by `textDirection` later) and the CSS property each is. */
+const LOGICAL_KEYS: Record<string, string> = {
+  marginInlineStart: "margin-inline-start", marginInlineEnd: "margin-inline-end", paddingInlineStart: "padding-inline-start", paddingInlineEnd: "padding-inline-end",
+  insetInlineStart: "inset-inline-start", insetInlineEnd: "inset-inline-end",
+  borderInlineStartWidth: "border-inline-start-width", borderInlineEndWidth: "border-inline-end-width",
+  borderInlineStartColor: "border-inline-start-color", borderInlineEndColor: "border-inline-end-color",
+  borderStartStartRadius: "border-start-start-radius", borderStartEndRadius: "border-start-end-radius",
+  borderEndStartRadius: "border-end-start-radius", borderEndEndRadius: "border-end-end-radius",
 };
 
 /** Properties Tailwind emits for bookkeeping; the compared value lives elsewhere. */
@@ -322,6 +329,7 @@ const IGNORED = new Set([
   "-webkit-box-orient", "-webkit-user-select", "--tw-ring-inset", "background-image", "--tw-border-style",
   "--tw-leading", "--tw-font-weight", "--tw-tracking", "--tw-duration", "--tw-ease", "--tw-scale-z", "--tw-outline-style",
   "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "border-inline-style", "border-block-style",
+  "border-inline-start-style", "border-inline-end-style",
   "-webkit-backdrop-filter", "backdrop-filter", "filter", "--tw-text-shadow-color", "--tw-shadow-color", "--tw-inset-shadow-color",
   "clip", "border-width", "clip-path",
 ]);
@@ -385,6 +393,7 @@ function toCss(style: Style | StateStyle): Decls {
       if (radius) out[`border-${css}-radius`] = String(radius);
     }
   }
+  for (const [key, css] of Object.entries(LOGICAL_KEYS)) if (s[key] !== undefined) out[css] = String(s[key]);
   const length = (v: unknown) => typeof v === "number" ? String(v) : String(v);
   for (const [key, css] of [["width", "width"], ["height", "height"], ["minWidth", "min-width"], ["minHeight", "min-height"], ["maxWidth", "max-width"], ["maxHeight", "max-height"], ["top", "top"], ["right", "right"], ["bottom", "bottom"], ["left", "left"], ["basis", "flex-basis"]] as const) {
     if (s[key] !== undefined) out[css] = length(s[key]);

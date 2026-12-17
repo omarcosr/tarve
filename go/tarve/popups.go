@@ -2,17 +2,19 @@ package tarve
 
 const popupZ = 1000
 
+// popupPosition: above or below, the popup's start edge lines up with the trigger's (its right
+// edge right-to-left).
 func popupPosition(side string) S {
 	const gap = 6
 	switch side {
 	case "top":
-		return S{"bottom": "100%", "left": 0, "margin": S{"bottom": gap}}
+		return S{"bottom": "100%", "insetInlineStart": 0, "margin": S{"bottom": gap}}
 	case "right":
 		return S{"top": 0, "left": "100%", "margin": S{"left": gap}}
 	case "left":
 		return S{"top": 0, "right": "100%", "margin": S{"right": gap}}
 	}
-	return S{"top": "100%", "left": 0, "margin": S{"top": gap}}
+	return S{"top": "100%", "insetInlineStart": 0, "margin": S{"top": gap}}
 }
 
 func popupSurface(side string, style S) S {
@@ -137,13 +139,13 @@ func tooltipLane(side string) S {
 	base := S{"position": "absolute", "zIndex": popupZ + 1, "pointerEvents": "auto"}
 	switch side {
 	case "top":
-		return merge(base, S{"bottom": "100%", "left": 0, "right": -maxWidth, "align": "start", "margin": S{"bottom": gap}})
+		return merge(base, S{"bottom": "100%", "insetInlineStart": 0, "insetInlineEnd": -maxWidth, "align": "start", "margin": S{"bottom": gap}})
 	case "right":
 		return merge(base, S{"top": 0, "left": "100%", "right": -maxWidth - gap, "align": "start", "margin": S{"left": gap}})
 	case "left":
 		return merge(base, S{"top": 0, "right": "100%", "left": -maxWidth - gap, "align": "end", "margin": S{"right": gap}})
 	}
-	return merge(base, S{"top": "100%", "left": 0, "right": -maxWidth, "align": "start", "margin": S{"top": gap}})
+	return merge(base, S{"top": "100%", "insetInlineStart": 0, "insetInlineEnd": -maxWidth, "align": "start", "margin": S{"top": gap}})
 }
 
 type hoveredTooltip struct{ id string }
@@ -172,7 +174,7 @@ func Tooltip(p Props) *VNode {
 		lane = View(Props{"id": id + "-lane", "portal": true, "style": tooltipLane(side), "children": View(Props{"id": id + "-content",
 			"style": merge(popupSurface(side, merge(S{"minWidth": 0, "maxWidth": 320, "padding": S{"left": 8, "right": 8, "top": 5, "bottom": 5},
 				"background": T.Foreground, "foreground": T.Background}, styleOf(Props{"style": p["contentStyle"]}))),
-				S{"position": "relative", "top": nil, "right": nil, "bottom": nil, "left": nil, "margin": nil}),
+				S{"position": "relative", "top": nil, "right": nil, "bottom": nil, "left": nil, "insetInlineStart": nil, "margin": nil}),
 			"children": content})})
 	}
 	return View(Props{"id": id, "style": merge(S{"position": "relative", "zIndex": z}, styleOf(p)), "children": []Child{

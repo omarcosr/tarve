@@ -26,7 +26,7 @@ const CODE_MS_PER_BYTE: f64 = 1.6 / 1024.0;
 const PROSE_MS_PER_BYTE: f64 = 0.8 / 65536.0;
 
 /// A `scrollTo` request: (id, x, y, smooth).
-pub(super) type ScrollRequest = (String, Option<f64>, Option<f64>, bool);
+pub(super) type ScrollRequest = (String, Option<crate::protocol::ScrollX>, Option<f64>, bool);
 /// A request held for the rich results inside its target: the scroll it reached, and each node
 /// with the generation whose result it waits for.
 pub(super) type HeldScroll = (ScrollRequest, f64, Vec<(String, u64)>);

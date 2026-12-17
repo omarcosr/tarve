@@ -4,6 +4,7 @@ export { Checkbox, Switch, RadioGroup, Slider, Card, Badge, Separator, Progress,
 export type { CheckboxProps, SwitchProps, RadioOption, RadioGroupProps, SliderProps, CardProps, BadgeProps, SeparatorProps, ProgressProps, TabItem, TabsProps, AccordionItem, AccordionProps } from "./controls";
 export { VirtualList } from "./virtual-list";
 export { viewport } from "./viewport";
+export { logicalArrow, renderDirection } from "./render-scope";
 export type { Viewport, ViewportOrientation, ViewportPointer } from "./viewport";
 export { markPure, memo, shallowEqual, template } from "./memo";
 export { Signal, batch, isSignal, signal, type Bindable } from "./signal";
@@ -93,4 +94,5 @@ export { threadsafeCallback, threadsafeComObject, releaseCom, guidBytes, THREADS
 export { messageWindow, MessageWindowUnsupportedError, type MessageWindow, type MessageWindowChild, type MessageWindowChildInfo, type MessageWindowEvent, type MessageWindowFolderWatch, type MessageWindowKeyedReply, type MessageWindowReplyTarget, type MessageWindowTarget, type MessageWindowMessage, type MessageWindowOptions, type MessageWindowRegistryWatch, type MessageWindowReply, type MessageWindowWinEvent, type MessageWindowForward, type MessageWindowIcon, type MessageWindowIconSource, type MessageWindowRange } from "./message-window";
 export { peekWindow, setWindowPeek, windowThumbnail, WindowDwmUnsupportedError, type WindowHandle, type WindowPeekOptions, type WindowRect, type WindowThumbnail, type WindowThumbnailProperties } from "./window-dwm";
 export { extendTailwind, tw } from "./tailwind";
+export { LogicalCascade } from "./reconciler/variants";
 

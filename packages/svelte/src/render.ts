@@ -628,6 +628,8 @@ function hasInlineLevelChild(element: TElement): boolean {
 }
 
 const CONTROL_TAGS = new Set(["button", "input", "select", "textarea", "img", "svg", "progress", "meter", "video", "audio", "canvas", "surface", "titlebar"]);
+const LOGICAL_BOX = ["paddingInlineStart", "paddingInlineEnd", "paddingBlockStart", "paddingBlockEnd",
+  "borderInlineStartWidth", "borderInlineEndWidth", "borderBlockStartWidth", "borderBlockEndWidth"];
 
 /**
  * CSS defaults Tarve's layout does not share: `box-sizing: content-box` (unless the page resets it,
@@ -637,7 +639,7 @@ const CONTROL_TAGS = new Set(["button", "input", "select", "textarea", "img", "s
 function boxDefaults(element: TElement, tag: string, out: Record<string, any>): void {
   const style = out.style as Record<string, unknown> | undefined;
   if (!CONTROL_TAGS.has(tag) && style && style.boxSizing === undefined && !usesPreflight()
-    && (style.padding !== undefined || style.borderWidth !== undefined)) out.style = { ...style, boxSizing: "content-box" };
+    && (style.padding !== undefined || style.borderWidth !== undefined || LOGICAL_BOX.some(key => style[key] !== undefined))) out.style = { ...style, boxSizing: "content-box" };
   // A CSS block lays out as one (Taffy's block layout): vertical margins collapse, `margin: auto`
   // centres, children stack at full width. One holding inline-level boxes (`inline-block` badges)
   // stays a flex column, where those can shrink to their content.
@@ -720,7 +722,7 @@ export function canvasBackground(): unknown {
 }
 
 /** Text properties a page inherits from `<html>` and `<body>`. */
-const CANVAS_TEXT = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "color", "foreground", "textAlign", "textTransform"] as const;
+const CANVAS_TEXT = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "color", "foreground", "textAlign", "textTransform", "textDirection"] as const;
 
 /**
  * What `<html>` and `<body>` pass down to the page, as in a browser: their text properties
@@ -731,6 +733,8 @@ export function canvasText(): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const element of [documentInstance.documentElement, documentInstance.body]) {
     const style = elementStyle(element, (element.getAttribute("class") ?? "").split(/\s+/).filter(Boolean)) as Record<string, unknown> | undefined;
+    const dir = element.getAttribute("dir");
+    if (dir === "rtl" || dir === "ltr") out.textDirection = dir;
     if (!style) continue;
     for (const key of CANVAS_TEXT) if (style[key] !== undefined) out[key === "color" ? "foreground" : key] = style[key];
   }
@@ -831,5 +835,16 @@ function inlineLevel(element: TElement, style: Record<string, unknown>): Record<
   const parentDisplay = displayOf(parentProps);
   if (parentDisplay === "flex" || parentDisplay === "grid") return rest;
   const align = parentStyle?.textAlign;
-  return { ...rest, alignSelf: align === "center" ? "center" : align === "right" || align === "end" ? "end" : "start" };
+  // The column's start and end follow its direction; `left` and `right` stay where they are.
+  const end = align === "end" || ((align === "left" || align === "right") && (align === "right") !== rightToLeft(parent));
+  return { ...rest, alignSelf: align === "center" ? "center" : end ? "end" : "start" };
+}
+
+/** Whether `element` lays out right to left: its nearest own or inherited `direction` (CSS over `dir`). */
+function rightToLeft(element: TElement): boolean {
+  for (let current: TElement | null = element; current; current = current.parentElement) {
+    const direction = styleOf(current)?.textDirection ?? current.getAttribute("dir");
+    if (direction === "rtl" || direction === "ltr") return direction === "rtl";
+  }
+  return false;
 }

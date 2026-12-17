@@ -1390,6 +1390,14 @@ impl Node {
     pub fn string<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
         self.style[key].as_str().unwrap_or(fallback)
     }
+    /// CSS `direction: rtl` (`textDirection`). The front ends write an inherited value into
+    /// every descendant, so the node's own style says.
+    #[inline]
+    pub fn rtl(&self) -> bool {
+        self.style
+            .get_key(StyleKey::TextDirection)
+            .is_some_and(|value| value == "rtl")
+    }
     /// A string style key that is absent by default. `None` means "do not paint
     /// this layer at all", which is how a row opts out of a background wash.
     pub fn optional_string<'a>(&'a self, key: &str) -> Option<&'a str> {
@@ -1935,6 +1943,21 @@ pub struct DragData {
     pub image: Option<Box<ImageSource>>,
 }
 
+/// `scrollTo`'s sideways offset, CSS `scrollLeft`: from the start edge, so `0` down to
+/// `-max` in a right-to-left area, or `"end"`: the far end in the area's direction.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum ScrollX {
+    Offset(f64),
+    Edge(ScrollEdge),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollEdge {
+    End,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Command {
@@ -2162,9 +2185,10 @@ pub enum Command {
     },
     /// DOM `scrollTo`: a scroll area's offsets, applied after the next layout (so content
     /// added just before is in reach). A missing axis keeps its offset; offsets clamp to the end.
+    /// `x` is CSS `scrollLeft` (`ScrollX`).
     ScrollTo {
         id: String,
-        x: Option<f64>,
+        x: Option<ScrollX>,
         y: Option<f64>,
         #[serde(default)]
         smooth: bool,
@@ -2328,6 +2352,12 @@ pub fn validate(root: &Node) -> Result<(), String> {
         validate_enum(
             StyleKey::UserSelect,
             n.style.get_key(StyleKey::UserSelect),
+            &n.id,
+            None,
+        )?;
+        validate_enum(
+            StyleKey::TextDirection,
+            n.style.get_key(StyleKey::TextDirection),
             &n.id,
             None,
         )?;
@@ -2527,6 +2557,12 @@ fn validate_node_properties(node: &Node) -> Result<(), String> {
         validate_enum(
             StyleKey::UserSelect,
             node.style.get_key(StyleKey::UserSelect),
+            &node.id,
+            None,
+        )?;
+        validate_enum(
+            StyleKey::TextDirection,
+            node.style.get_key(StyleKey::TextDirection),
             &node.id,
             None,
         )?;

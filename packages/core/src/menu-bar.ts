@@ -1,7 +1,7 @@
 import { jsx, type BaseProps, type Child, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Column, Icon, Pressable, Row, Text, View } from "./components";
 import { theme } from "./theme";
-import { currentRenderScope, scopedState } from "./render-scope";
+import { currentRenderScope, logicalArrow, renderDirection, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
 import type { Style } from "./protocol";
 
@@ -72,6 +72,10 @@ const itemStyle: Style = {
  */
 export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }: AppMenuBarProps): VNode {
   const state = menuBarState(id);
+  // Right-to-left, the bar runs from the right, menus hang from their item's right edge,
+  // submenus open to the left and Left/Right swap.
+  const direction = renderDirection(style?.textDirection);
+  const rtl = direction === "rtl";
   const close = () => { state.open = null; state.sub = null; };
   const tops = entries(items).filter(({ item }) => item.type !== "separator") as Array<{ item: Entry; index: number }>;
   const openAt = (position: number, focusFirst: boolean) => {
@@ -111,7 +115,8 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
             choose(item, item.id ?? itemId);
           },
           onHover: (entered: boolean) => { if (entered && !nested) state.sub = submenu ? index : null; },
-          onKeyDown: (key: string) => {
+          onKeyDown: (pressed: string) => {
+            const key = logicalArrow(pressed, direction);
             if (key === "ArrowRight" && submenu && !nested) { state.sub = index; return; }
             if (key === "ArrowLeft" && nested) { state.sub = null; focus(`${id}-item-${top}-${path.split("-").at(-1)}`); return; }
             if (key === "ArrowRight") openAt(position + 1, true);
@@ -128,11 +133,11 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
               ],
             }),
             submenu
-              ? jsx(Icon, { name: "chevron-right", size: 13, color: c.mutedForeground })
+              ? jsx(Icon, { name: rtl ? "chevron-left" : "chevron-right", size: 13, color: c.mutedForeground })
               : item.accelerator ? jsx(Text, { size: 12, color: c.mutedForeground, children: item.accelerator }) : null,
           ],
         }),
-        subOpen ? popup(`${id}-submenu-${top}-${index}`, { top: -5, left: "100%" }, item.items!, `${path}-${index}`, top, true, false) : null,
+        subOpen ? popup(`${id}-submenu-${top}-${index}`, { top: -5, ...(rtl ? { right: "100%" } : { left: "100%" }) }, item.items!, `${path}-${index}`, top, true, false) : null,
       ],
     }, `item-${index}`);
   });
@@ -177,7 +182,8 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
               if (open) close(); else { state.open = index; state.sub = null; }
             },
             onHover: (entered: boolean) => { if (entered && state.open !== null && state.open !== index && menu) { state.open = index; state.sub = null; } },
-            onKeyDown: (key: string) => {
+            onKeyDown: (pressed: string) => {
+              const key = logicalArrow(pressed, direction);
               if (menu && (key === "ArrowDown" || key === "Enter" || key === "Space")) openAt(position, true);
               else if (state.open !== null && (key === "ArrowRight" || key === "ArrowLeft")) openAt(position + (key === "ArrowRight" ? 1 : -1), true);
             },
@@ -195,8 +201,8 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
                 dismissOnOutside: true,
                 onOutsideClick: close,
                 onEscape: () => { close(); focus(`${id}-menu-${index}`); },
-                style: { position: "absolute", top: "100%", left: 0, zIndex: POPUP_Z_INDEX + 1, positionTryFallbacks: "flip-block, flip-inline, flip-block flip-inline" },
-                children: popup(`${id}-popup-${index}`, { top: 2, left: 0 }, item.items!, String(index), index, false),
+                style: { position: "absolute", top: "100%", ...(rtl ? { right: 0 } : { left: 0 }), zIndex: POPUP_Z_INDEX + 1, positionTryFallbacks: "flip-block, flip-inline, flip-block flip-inline" },
+                children: popup(`${id}-popup-${index}`, { top: 2, ...(rtl ? { right: 0 } : { left: 0 }) }, item.items!, String(index), index, false),
               })
             : null,
         ],

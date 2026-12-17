@@ -292,7 +292,7 @@ export interface Style extends StateStyle {
   /**
    * CSS `text-align`. `start`/`end` follow the text direction; `left`/`right` are physical and never flip
    * for right-to-left text; `match-parent` takes the parent's value with `start`/`end` resolved against the
-   * parent's direction (left-to-right: Tarve has no `direction` property), so it computes to `left`/`right`.
+   * parent's `textDirection`, so it computes to `left`/`right`.
    * A single-line `Input` aligns its one line (and its placeholder and caret) in its content box, where
    * `justify` is `start` as on any last line; a line wider than the box scrolls sideways to keep the caret in view.
    */
@@ -355,6 +355,27 @@ export interface Style extends StateStyle {
    * box shows only its background.
    */
   windowBackdrop?: "none" | "blur";
+  /**
+   * CSS `direction` (HTML `dir`): `rtl` mirrors the box as a browser does: a row runs from the right,
+   * `start`/`end` alignment, grid columns, `textAlign` `start`/`end`, logical properties, a scroll
+   * area's vertical bar (on the left) and where it starts sideways (at the right), and the built-in
+   * controls. Inherited: descendants without their own value take it. (`direction` is the flex direction.)
+   */
+  textDirection?: "ltr" | "rtl";
+  /** Applied while the box's `textDirection` is right-to-left / left-to-right (Tailwind's `rtl:` / `ltr:`); folded by the reconciler. */
+  rtl?: Omit<Style, "dark">; ltr?: Omit<Style, "dark">;
+  /**
+   * CSS logical properties, folded by the reconciler into the physical side `textDirection` maps them
+   * to (inline start is the left, or the right under `rtl`; block start is the top). Each wins over the
+   * physical side it lands on.
+   */
+  marginInlineStart?: Length; marginInlineEnd?: Length; marginBlockStart?: Length; marginBlockEnd?: Length;
+  paddingInlineStart?: Length; paddingInlineEnd?: Length; paddingBlockStart?: Length; paddingBlockEnd?: Length;
+  insetInlineStart?: Length; insetInlineEnd?: Length; insetBlockStart?: Length; insetBlockEnd?: Length;
+  borderInlineStartWidth?: number; borderInlineEndWidth?: number; borderBlockStartWidth?: number; borderBlockEndWidth?: number;
+  borderInlineStartColor?: string; borderInlineEndColor?: string; borderBlockStartColor?: string; borderBlockEndColor?: string;
+  /** CSS logical corner radii: `borderStartStartRadius` is the top-left corner, or the top-right under `rtl`. */
+  borderStartStartRadius?: number; borderStartEndRadius?: number; borderEndStartRadius?: number; borderEndEndRadius?: number;
 }
 type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Holds<T extends true> = T;
@@ -569,6 +590,7 @@ export interface NativeDragData {
  */
 export type ScrollSource = "user" | "program" | "layout";
 export interface ScrollInfo { source: ScrollSource }
+/** `x` is CSS `scrollLeft`: from the start edge, so `0` to `-maxX` in a right-to-left area. */
 export interface ScrollPosition { x: number; y: number; maxX: number; maxY: number; source: ScrollSource }
 export type WindowPositionPreset =
   | "top-left" | "top" | "top-right"
@@ -770,7 +792,8 @@ export type NativeCommand =
   | { type: "capturePointer"; id: string | null }
   | { type: "scrollToItem"; id: string; index: number; offset?: number; smooth?: boolean }
   /** A scroll area's offsets, applied after the next layout; a missing axis stays, offsets clamp to the end. */
-  | { type: "scrollTo"; id: string; x?: number; y?: number; smooth?: boolean }
+  /** `x` is CSS `scrollLeft` (negative leftwards in a right-to-left area); `"end"` its far end in the area's direction. */
+  | { type: "scrollTo"; id: string; x?: number | "end"; y?: number; smooth?: boolean }
   | { type: "inspect"; requestId: string }
   /**
    * The focused text field and its selection, as UTF-8 offsets and as UTF-16 `start`/`end`

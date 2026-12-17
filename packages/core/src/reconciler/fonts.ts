@@ -7,11 +7,16 @@ import { theme } from "../theme";
  * monospace explicitly, like the user-agent style sheet.
  */
 export const INHERITED_FONT = ["fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace", "textShadow", "wordBreak", "overflowWrap", "textIndent"] as const;
-export const INHERITED_FONT_SET: ReadonlySet<string> = new Set(INHERITED_FONT);
-/** The computed value of `text-align: match-parent` under a parent whose computed value is `parent`. */
-export function matchParentTextAlign(parent: unknown): string {
-  if (parent === undefined || parent === "start" || parent === "match-parent") return "left";
-  if (parent === "end") return "right";
+/**
+ * What a node passes to its descendants: the font, and CSS `direction` (`textDirection`), which
+ * every kind takes (it mirrors layout), not only text.
+ */
+export const INHERITED_FONT_SET: ReadonlySet<string> = new Set([...INHERITED_FONT, "textDirection"]);
+/** The computed value of `text-align: match-parent` under a parent whose computed value is `parent` and direction `direction`. */
+export function matchParentTextAlign(parent: unknown, direction?: unknown): string {
+  const rtl = direction === "rtl";
+  if (parent === undefined || parent === "start" || parent === "match-parent") return rtl ? "right" : "left";
+  if (parent === "end") return rtl ? "left" : "right";
   return String(parent);
 }
 /** Inherited font values that controls (buttons, inputs, code) take too. */
@@ -30,8 +35,11 @@ export function finishStyle(
   initialFont: () => Record<string, unknown>,
 ): Record<string, unknown> {
   // CSS `text-align: match-parent` computes to the parent's value, with start/end resolved against the
-  // parent's direction (left-to-right: there is no `direction` property), so descendants inherit left/right.
-  if (fontStyle.textAlign === "match-parent") fontStyle.textAlign = matchParentTextAlign(parentFont.textAlign);
+  // parent's direction, so descendants inherit left/right.
+  if (fontStyle.textAlign === "match-parent") fontStyle.textAlign = matchParentTextAlign(parentFont.textAlign, parentFont.textDirection);
+  // Right-to-left is written into every descendant: native reads a node's own style alone. (Left-to-right
+  // is native's initial value, so it is not.)
+  if (parentFont.textDirection === "rtl" && fontStyle.textDirection === undefined) fontStyle.textDirection = "rtl";
   if (fontClass === "inherit") {
     const initial = initialFont();
     for (let index = 0; index < INHERITED_FONT.length; index++) {

@@ -2,7 +2,7 @@ import type { Control, Style } from "./protocol";
 import { jsx, type BaseProps, type Child, type ElementContextMenuEvent, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Button, Column, Icon, Pressable, Row, Scroll, Text, Input, View, type IconName } from "./components";
 import { theme } from "./theme";
-import { currentRenderScope, requestFocus, scopedState } from "./render-scope";
+import { currentRenderScope, renderDirection, requestFocus, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
 
 const c = theme.colors;
@@ -16,17 +16,19 @@ function boundedHeight(count: number, rowHeight: number, maxHeight: number, extr
 
 export type PopupSide = "top" | "right" | "bottom" | "left";
 
+/** Above or below, the popup's start edge lines up with the trigger's: its right edge right-to-left. */
 export function popupPosition(side: PopupSide, gap = 6): Style {
+  const start = renderDirection() === "rtl" ? "right" : "left";
   switch (side) {
     case "top":
-      return { bottom: "100%", left: 0, margin: { bottom: gap } };
+      return { bottom: "100%", [start]: 0, margin: { bottom: gap } };
     case "right":
       return { top: 0, left: "100%", margin: { left: gap } };
     case "left":
       return { top: 0, right: "100%", margin: { right: gap } };
     case "bottom":
     default:
-      return { top: "100%", left: 0, margin: { top: gap } };
+      return { top: "100%", [start]: 0, margin: { top: gap } };
   }
 }
 
@@ -158,14 +160,14 @@ function tooltipLane(side: PopupSide): Style {
   const base: Style = { position: "absolute", zIndex: POPUP_Z_INDEX + 1, pointerEvents: "auto" };
   switch (side) {
     case "top":
-      return { ...base, bottom: "100%", left: 0, right: -TOOLTIP_MAX_WIDTH, align: "start", margin: { bottom: gap } };
+      return { ...base, bottom: "100%", insetInlineStart: 0, insetInlineEnd: -TOOLTIP_MAX_WIDTH, align: "start", margin: { bottom: gap } };
     case "right":
       return { ...base, top: 0, left: "100%", right: -TOOLTIP_MAX_WIDTH - gap, align: "start", margin: { left: gap } };
     case "left":
       return { ...base, top: 0, right: "100%", left: -TOOLTIP_MAX_WIDTH - gap, align: "end", margin: { right: gap } };
     case "bottom":
     default:
-      return { ...base, top: "100%", left: 0, right: -TOOLTIP_MAX_WIDTH, align: "start", margin: { top: gap } };
+      return { ...base, top: "100%", insetInlineStart: 0, insetInlineEnd: -TOOLTIP_MAX_WIDTH, align: "start", margin: { top: gap } };
   }
 }
 

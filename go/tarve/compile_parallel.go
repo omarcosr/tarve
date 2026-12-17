@@ -58,9 +58,14 @@ func (c *compiler) derive(key derivedKey) *derivedEntry {
 	}
 	parent := key.font.style
 	// CSS text-align: match-parent computes to the parent's value with start/end resolved
-	// against the parent's direction (left-to-right), so descendants inherit left/right.
+	// against the parent's direction, so descendants inherit left/right.
 	if resolved["textAlign"] == "match-parent" {
-		put("textAlign", matchParentTextAlign(parent["textAlign"]))
+		put("textAlign", matchParentTextAlign(parent["textAlign"], parent["textDirection"]))
+	}
+	// Right-to-left is written into every descendant: native reads a node's own style alone.
+	// (Left-to-right is native's initial value, so it is not.)
+	if resolved["textDirection"] == nil && parent["textDirection"] == "rtl" {
+		put("textDirection", "rtl")
 	}
 	switch key.class {
 	case 1:

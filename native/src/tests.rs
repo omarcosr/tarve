@@ -23,6 +23,7 @@ mod collection;
 mod color_filters;
 mod deferral;
 mod deferred_layout;
+mod direction;
 mod edit_menu;
 mod editor_session;
 mod focus;
@@ -5932,8 +5933,13 @@ fn scroll_to_applies_after_the_layout_that_grew_the_content() {
     tree.advance_motion(tree.motion_time_ms() + 2000.0);
     assert_eq!(tree.entries["list"].scroll, 0.0);
     assert!(
-        tree.request_scroll_to("list", Some(f64::NAN), None, false)
-            .is_err()
+        tree.request_scroll_to(
+            "list",
+            Some(crate::protocol::ScrollX::Offset(f64::NAN)),
+            None,
+            false
+        )
+        .is_err()
     );
     // An unknown id is a no-op.
     tree.request_scroll_to("missing", None, Some(10.0), false)

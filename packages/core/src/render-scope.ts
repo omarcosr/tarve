@@ -66,8 +66,26 @@ export function scopedState<T>(key: symbol, create: () => T, scope: object = act
   return value;
 }
 
-/** The path of the component the reconciler is calling, set as it calls each (`componentPath`). */
-export const renderingComponent = { path: "root" };
+/**
+ * The path of the component the reconciler is calling, set as it calls each (`componentPath`), and
+ * the `textDirection` it inherits (`renderDirection`).
+ */
+export const renderingComponent: { path: string; direction: unknown } = { path: "root", direction: undefined };
+
+/**
+ * Read while a component renders: the `textDirection` its nodes inherit (CSS `direction`, HTML
+ * `dir`), or `own`, the one its root sets. Built-in controls mirror their icons, placements and
+ * arrow keys by it, as a browser does.
+ */
+export function renderDirection(own?: unknown): "ltr" | "rtl" {
+  return (own ?? renderingComponent.direction) === "rtl" ? "rtl" : "ltr";
+}
+
+/** What a left-to-right control means by `key`: under right-to-left, ArrowLeft and ArrowRight swap. */
+export function logicalArrow(key: string, direction: "ltr" | "rtl"): string {
+  if (direction === "ltr") return key;
+  return key === "ArrowLeft" ? "ArrowRight" : key === "ArrowRight" ? "ArrowLeft" : key;
+}
 
 /**
  * Read while a component renders: its place in the tree, the id its root node takes without one

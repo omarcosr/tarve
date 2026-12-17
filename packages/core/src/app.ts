@@ -660,7 +660,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         const value = binding.signal.value;
         const key = binding.style.key;
         // A colour or a number resolves to one value of its own key (`resolveBoundStyle`).
-        if ((typeof value === "string" || typeof value === "number") && text === undefined) {
+        if ((typeof value === "string" || typeof value === "number") && text === undefined && binding.style.rtl === undefined) {
           const resolved = typeof value === "string" ? resolveStyleString(key, value, binding.style.theme) : value;
           (node.style as Record<string, unknown>)[key] = resolved;
           if (ownShadow) (ownShadow.style as Record<string, unknown>)[key] = resolved;
@@ -673,7 +673,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
           continue;
         }
         scratchStyle.clear();
-        resolveBoundStyle(binding.style, value, scratchStyle);
+        resolveBoundStyle(binding.style, value, scratchStyle, node.style as Record<string, unknown>);
         const style: Record<string, unknown> = {};
         for (const [name, resolved] of scratchStyle) {
           style[name] = resolved;
@@ -1363,15 +1363,18 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     scrollTo(id: string, position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void {
       if (!id) throw new TypeError("scrollTo requires a scroll area id");
-      // JSON has no Infinity: the end is the largest finite offset, which native clamps.
-      const axis = (value: number | "start" | "end" | undefined, name: string) => {
+      // JSON has no Infinity: the bottom is the largest finite offset, which native clamps. Sideways,
+      // offsets are CSS `scrollLeft` (from the start edge, negative leftwards right to left) and
+      // `"end"` is the left end right to left: native knows the direction.
+      const axis = (value: number | "start" | "end" | undefined, name: "x" | "y"): number | undefined => {
         if (value === undefined) return undefined;
         if (value === "start") return 0;
         if (value === "end" || value === Infinity) return Number.MAX_VALUE;
         if (typeof value !== "number" || Number.isNaN(value)) throw new RangeError(`scrollTo ${name} must be a number, "start" or "end"`);
-        return Math.max(0, value);
+        if (name === "y") return Math.max(0, value);
+        return value === -Infinity ? -Number.MAX_VALUE : value;
       };
-      const x = axis(position.x, "x");
+      const x = position.x === "end" || position.x === Infinity ? "end" : axis(position.x, "x");
       const y = axis(position.y, "y");
       if (!ended) sendAfterRender({ type: "scrollTo", id, ...(x !== undefined ? { x } : {}), ...(y !== undefined ? { y } : {}), ...(position.smooth ? { smooth: true } : {}) });
     },
