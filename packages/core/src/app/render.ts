@@ -1,6 +1,7 @@
 import { appFinished, createApp } from "../app";
 import { reportFatalError } from "../fatal";
 import type { VNode } from "../jsx-runtime";
+import { relaunching } from "./quit";
 import { stoppedBySignal } from "./shutdown";
 import type { AppHandle, AppOptions } from "./types";
 
@@ -37,10 +38,11 @@ export async function render(view: () => VNode, options?: AppOptions): Promise<v
     if (registry[DEV_APP_KEY] === app) delete registry[DEV_APP_KEY];
   });
   // Under --hot the process ends with the window, once its plugins' onClosed cleanup ran; closed
-  // by a stop signal, it ends as shutdown.ts says (128 + the signal's number, or the app's listener).
+  // by a stop signal, it ends as shutdown.ts says (128 + the signal's number, or the app's listener),
+  // and by a relaunch once its cleanup ran (quit.ts: 1 after an error).
   if (hot) void appFinished(app).then(() => {
     if (app.error) console.error("[tarve] the app ended with an error:", app.error);
-    else if (stoppedBySignal()) return;
+    if (relaunching() || (!app.error && stoppedBySignal())) return;
     process.exit(app.error ? 1 : 0);
   });
   try {

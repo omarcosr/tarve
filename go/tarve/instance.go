@@ -75,6 +75,23 @@ func (s *SingleInstance) Release() {
 	}
 }
 
+// heldInstances are the first instances this process answers for, which a relaunch releases so
+// the new process becomes the first instance.
+var heldInstances struct {
+	sync.Mutex
+	list []*SingleInstance
+}
+
+func releaseInstances() {
+	heldInstances.Lock()
+	held := heldInstances.list
+	heldInstances.list = nil
+	heldInstances.Unlock()
+	for _, instance := range held {
+		instance.Release()
+	}
+}
+
 func (s *SingleInstance) deliver(launch InstanceLaunch) {
 	s.mu.Lock()
 	listeners := make([]func(InstanceLaunch), 0, len(s.listeners))
@@ -271,6 +288,9 @@ func RequestSingleInstance(options SingleInstanceOptions) (*SingleInstance, erro
 		var once sync.Once
 		s.Primary = true
 		s.release = func() { once.Do(func() { listener.Close() }) }
+		heldInstances.Lock()
+		heldInstances.list = append(heldInstances.list, s)
+		heldInstances.Unlock()
 		return s, nil
 	}
 	return nil, errors.New("tarve: could not reach or become the app's first instance")

@@ -69,10 +69,31 @@ still go to `OnError`. `NewSignal`, `NewComputed`, `Effect` and `Batch` are the
 signals of @tarve/core for the app's own logic: a Go view is not bound to them node by node, it
 renders again on `Update`.
 
+The app's lifecycle is @tarve/core's: `app.Quit()` asks every `app.OnQuitRequest(func(r *tarve.QuitRequest))`
+handler (`r.Reason` is `"app"`, `"signal"` or `"relaunch"`; `r.PreventDefault()` keeps the app) and
+then quits; `Options{KeepRunning: true}` (Windows, Linux) leaves the app running when its window
+closes (`Show`/`Activate` open it again) and `app.OnLastWindowClosed(func())` hears it close;
+`app.OnSessionEnd(func(tarve.SessionEnd))` (Windows, Linux) hears the OS end the session, which
+waits until the handlers returned (save there; Windows waits 4 s at most, and native requests such as
+`app.Request` are answered meanwhile, ahead of input that came before them), then the app quits;
+`SessionEnd.Expired` closes when the hold ran out, and a request native has not answered by the time
+the app quits fails. `app.Relaunch(tarve.RelaunchOptions{Cleanup: …})`
+(Windows, Linux) quits, and once `Run`'s app finished, runs `Cleanup` (one that panics is reported and
+the relaunch goes on), releases the single-instance lock and starts the program again with the same
+arguments, from the directory it started in (on Linux a program whose file is gone, as `go run`'s,
+through /proc/self/exe); `Closed()` closes then, and `Run` returns nil, and the old process ends as
+`main` returns (it returns an error on macOS and Android, before anything quits; `Run` returns the error
+of a start that failed). A stop signal during the relaunch, or an error that ended the app (which `Run`
+returns), lets `Cleanup` run and starts nothing; after a stop signal that quit the app, `Relaunch`
+returns false, and `Cleanup` runs all the same. `Closed()` closes after `Cleanup` and the components'
+`OnCleanup`: one that waits for it never returns. `Quit` on an app that already closes or has closed
+returns true without asking.
+
 While `app.Run()` runs, Ctrl+C and SIGTERM (on Windows Ctrl+C, Ctrl+Break and the console's close)
-close the window as `app.Close()` does: `Run` returns nil and the program ends when `main` returns.
-A second signal exits at once with 128 + its number (130 for Ctrl+C or, on Windows, Ctrl+Break);
-one within 100 ms of the first is a copy of it (npm passing Ctrl+C on), not a second.
+ask the app to quit as `app.Quit()` does: unless an `OnQuitRequest` handler keeps it, `Run` returns nil
+and the program ends when `main` returns. A second signal exits at once with 128 + its number (130 for
+Ctrl+C or, on Windows, Ctrl+Break), also after a handler kept the app; one within 100 ms of the first
+is a copy of it (npm passing Ctrl+C on), not a second.
 
 `go test ./...` renders the counter and `go/parity/fixtures.tsx` views in Go and in TypeScript
 (`go/parity/dump.tsx`, through bun) over their states and handler sequences and requires identical

@@ -95,6 +95,8 @@ mod window_occlusion;
 #[cfg(any(target_os = "android", feature = "qjs-prototype"))]
 pub mod qjs_sets;
 #[cfg(not(target_arch = "wasm32"))]
+mod relaunch;
+#[cfg(not(target_arch = "wasm32"))]
 mod remote_image;
 #[cfg(not(target_arch = "wasm32"))]
 mod renderer;
@@ -106,6 +108,8 @@ mod scene3d;
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "scene3d")))]
 #[path = "scene3d_off.rs"]
 mod scene3d;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod session_end;
 mod shadow;
 #[cfg(target_os = "windows")]
 mod smtc;

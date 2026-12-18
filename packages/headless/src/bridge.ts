@@ -8,6 +8,7 @@ import { SceneTreeMirror, type SceneNode } from "./tree";
 type SceneDocument = Parameters<NativeBridge["start"]>[0];
 type NativeEvent = Parameters<Parameters<NativeBridge["start"]>[1]>[0];
 type NativeCommand = Parameters<NativeBridge["send"]>[0];
+type SessionEndReason = Extract<NativeEvent, { type: "sessionEnd" }>["reason"];
 type SystemAppearanceAnswer = NonNullable<ReturnType<NonNullable<NativeBridge["systemAppearance"]>>>;
 
 /** The system's look a headless app sees (`systemAppearance()`), as `setSystemAppearance` changes it. */
@@ -70,6 +71,12 @@ export class HeadlessBridge implements NativeBridge {
   private frames = 0;
   private readonly epoch = performance.now();
   private closed = false;
+  /** `keepRunning`: closing the window leaves the app running, as on a desktop; `windowClosed` until it is shown again. */
+  private keepRunning = false;
+  private windowClosed = false;
+  /** The app follows the session's end (`onSessionEnd`), and what its answer settles (`endSession`). */
+  private sessionWatched = false;
+  private sessionAnswered?: () => void;
   /** Bumped by every command and every delivered event, so `settle` can tell when work stops. */
   private activity = 0;
   /** Remote images being fetched; `settle` waits for them. */
@@ -111,6 +118,24 @@ export class HeadlessBridge implements NativeBridge {
     if (this.appearance.highContrast !== before.highContrast || JSON.stringify(this.appearance.forcedColors) !== JSON.stringify(before.forcedColors)) {
       this.emit(this.environment());
     }
+  }
+
+  /**
+   * Simulates the OS ending the session, as a desktop does: an app with `onSessionEnd` handlers
+   * gets `sessionEnd`, and once they settled (`sessionEndReady`) it quits. Resolves when the app
+   * has answered, or at once when it does not listen (then it keeps running, as the OS would end
+   * the process).
+   */
+  endSession(reason: SessionEndReason = "shutdown"): Promise<void> {
+    if (this.closed || !this.sessionWatched) return Promise.resolve();
+    return new Promise(resolve => {
+      this.sessionAnswered = () => {
+        this.sessionAnswered = undefined;
+        this.send({ type: "quit" });
+        resolve();
+      };
+      this.emit({ type: "sessionEnd", reason });
+    });
   }
 
   /** Simulates the window becoming (or no longer being) the active one, as the system tells a window. */
@@ -165,6 +190,7 @@ export class HeadlessBridge implements NativeBridge {
 
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
     this.onEvent = onEvent;
+    this.keepRunning = document.keepRunning === true;
     this.mirror.reset(document.root);
     const { WebTree } = headlessRuntime();
     this.tree = new WebTree(this.json(document));
@@ -188,8 +214,27 @@ export class HeadlessBridge implements NativeBridge {
     this.activity++;
     switch (command.type) {
       case "close":
+        if (this.keepRunning) {
+          // Its only window: closing it leaves no window open.
+          if (!this.windowClosed) this.emitSoon({ type: "lastWindowClosed" });
+          this.windowClosed = true;
+          return;
+        }
         this.dispose();
         queueMicrotask(() => this.onEvent?.({ type: "closed" }));
+        return;
+      case "quit":
+        this.dispose();
+        queueMicrotask(() => this.onEvent?.({ type: "closed" }));
+        return;
+      case "window":
+        if (command.action === "show" || command.action === "activate") this.windowClosed = false;
+        break;
+      case "sessionEnd":
+        this.sessionWatched = command.watch;
+        return;
+      case "sessionEndReady":
+        this.sessionAnswered?.();
         return;
       case "cancelCloseRequest":
         return;

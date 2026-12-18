@@ -1010,8 +1010,9 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetMenu, GetPropW, GetWindowLongPtrW, GetWindowRect,
-        HWND_BOTTOM, STYLESTRUCT, SWP_NOZORDER, WINDOWPOS, WM_COMMAND, WM_EXITSIZEMOVE, WM_MOVING,
-        WM_NCCALCSIZE, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
+        HWND_BOTTOM, STYLESTRUCT, SWP_NOZORDER, WINDOWPOS, WM_COMMAND, WM_ENDSESSION,
+        WM_EXITSIZEMOVE, WM_MOVING, WM_NCCALCSIZE, WM_SETTINGCHANGE, WM_STYLECHANGING,
+        WM_WINDOWPOSCHANGING,
     };
 
     const WM_GETDPISCALEDSIZE: u32 = 0x02E4;
@@ -1054,6 +1055,22 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
                 }
             }
             WM_EXITSIZEMOVE => with_logical_size(hwnd as u64, |state| state.moving.set(false)),
+            // The process may end once this returns: an app that listens saves first.
+            WM_ENDSESSION
+                if main
+                    && wparam != 0
+                    && crate::session_end::SESSION.end(
+                        crate::session_end::windows_reason(lparam),
+                        |answered| {
+                            crate::session_end::serve_until(
+                                answered,
+                                crate::session_end::WINDOWS_HOLD,
+                            );
+                        },
+                    ) =>
+            {
+                return 0;
+            }
             WM_SETTINGCHANGE => {
                 SETTINGS_GENERATION.with(|generation| generation.set(generation.get() + 1));
                 // Dark mode and the accent ("ImmersiveColorSet"), high contrast, animation.
@@ -1156,6 +1173,15 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
 
 #[cfg(not(target_os = "windows"))]
 fn install_dpi_scaled_size(_: &Window, _: bool) {}
+
+/// The window is a Wayland surface (not X11 or XWayland).
+#[cfg(target_os = "linux")]
+fn on_wayland(window: &Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    window
+        .window_handle()
+        .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+}
 
 #[cfg(not(target_os = "windows"))]
 fn configure_custom_window_chrome(
@@ -1391,6 +1417,9 @@ fn earlier_flow(a: ControlFlow, b: ControlFlow) -> ControlFlow {
 struct Host {
     main: App,
     others: Vec<(String, App)>,
+    /// Some window was open at the last `settle`: under `keepRunning`, the first `settle` with
+    /// none tells the app `lastWindowClosed`.
+    windows_open: bool,
     /// While a window plays an animated image (Windows): what tells it when it cannot be seen.
     #[cfg(target_os = "windows")]
     occlusion: Option<crate::window_occlusion::Watch>,
@@ -1526,6 +1555,15 @@ impl Host {
             }
             false
         });
+        let last_closed;
+        (self.windows_open, last_closed) = windows_left(
+            self.windows_open,
+            self.main.window_closed,
+            self.others.len(),
+        );
+        if last_closed {
+            self.main.events.push(json!({"type": "lastWindowClosed"}));
+        }
         #[cfg(target_os = "windows")]
         self.sync_occlusion(event_loop, false);
         let flow = self
@@ -1613,11 +1651,13 @@ impl ApplicationHandler<Command> for Host {
             #[cfg(windows)]
             Command::WindowsMoved => self.sync_occlusion(event_loop, true),
             Command::ToWindow { window, command } => match *command {
-                // The tray, notifications and the media session are the app's, not a window's.
+                // The tray, notifications, the media session and quitting are the app's, not a window's.
                 command @ (Command::Tray { .. }
                 | Command::Notify(_)
                 | Command::ScheduleNotification(_)
-                | Command::SystemMedia { .. }) => self.main.user_event(event_loop, command),
+                | Command::SystemMedia { .. }
+                | Command::Quit
+                | Command::SessionEnd { .. }) => self.main.user_event(event_loop, command),
                 command => {
                     if let Some(app) = self.window_mut(&window) {
                         app.user_event(event_loop, command);
@@ -1734,6 +1774,8 @@ impl App {
             #[cfg(target_os = "windows")]
             edit_menu: edit_menu::NativeEditMenu::default(),
             parked: false,
+            window_closed: false,
+            reopen_fullscreen: false,
             iconic: false,
             minimized_collected: false,
             presence: crate::power::Presence::new(),
@@ -1906,6 +1948,13 @@ pub fn run(
             ))),
         }
     }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    if document.keep_running {
+        events.push(crate::protocol::nonfatal_error(format!(
+            "keepRunning: not supported on {}: closing the window quits the app",
+            std::env::consts::OS
+        )));
+    }
     let main = App::new(
         document,
         EventSink {
@@ -1919,10 +1968,15 @@ pub fn run(
     let mut host = Host {
         main,
         others: Vec::new(),
+        windows_open: true,
         #[cfg(target_os = "windows")]
         occlusion: None,
     };
-    event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
+    let ran = event_loop.run_app(&mut host);
+    // The app is gone: a session's end no longer waits for it.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    crate::session_end::watch(None, "");
+    ran.map_err(|e| e.to_string())?;
     let app = host.main;
     if let Some(error) = app.fatal {
         return Err(error);
@@ -1963,6 +2017,11 @@ struct App {
     /// Hidden by the app (`app.hide()`, close-to-tray): no GPU device, no
     /// frames, no motion ticks until it is shown again.
     parked: bool,
+    /// The main window closed under `keepRunning` (`close_kept`): no longer open, until
+    /// `show` or `activate` opens it again; the app keeps running meanwhile.
+    window_closed: bool,
+    /// The window `close_kept` let go of (Wayland) was full screen: made again, it goes back.
+    reopen_fullscreen: bool,
     /// Minimized: the GPU device, swap chain and textures are given back as when
     /// parked, but the window stays in the taskbar. Restored on the next resize.
     iconic: bool,
@@ -2272,6 +2331,30 @@ pub(crate) enum GraphicsRecoveryCircuitAction {
     Fatal,
 }
 
+/// Whether a window of the app is open (the main one unless `close_kept` closed it, or one
+/// `openWindow` opened), and whether the last one just closed: `was_open` is the last answer.
+pub(crate) fn windows_left(was_open: bool, main_closed: bool, others: usize) -> (bool, bool) {
+    let open = !main_closed || others > 0;
+    (open, was_open && !open)
+}
+
+/// What a window `close_kept` let go of (Wayland) opens with again: its last logical `size`,
+/// unless it was maximized or full screen, where the size it had before stays for going back to,
+/// and whether it was maximized. Returns whether it was full screen, which it goes back to once open.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn keep_closed_window_state(
+    options: &mut crate::protocol::WindowOptions,
+    size: (f64, f64),
+    maximized: bool,
+    fullscreen: bool,
+) -> bool {
+    if !maximized && !fullscreen {
+        (options.width, options.height) = size;
+    }
+    options.maximized = maximized;
+    fullscreen
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CloseRequestAction {
     Exit,
@@ -2289,16 +2372,74 @@ pub(crate) fn close_request_action(intercept: bool, pending: &mut bool) -> Close
     CloseRequestAction::Emit
 }
 impl App {
-    fn request_close(&mut self, _event_loop: &ActiveEventLoop) {
+    fn request_close(&mut self, event_loop: &ActiveEventLoop) {
         let intercept = self
             .tree
             .entries
             .get(&self.tree.root)
             .is_some_and(|entry| entry.node.close_intercept);
         match close_request_action(intercept, &mut self.close_request_pending) {
-            CloseRequestAction::Exit => self.exit_requested = true,
+            CloseRequestAction::Exit => self.close(event_loop),
             CloseRequestAction::Emit => self.events.push(json!({"type":"closeRequest"})),
             CloseRequestAction::Ignore => {}
+        }
+    }
+    /// Closing the main window under `keepRunning` leaves the app running (Windows and Linux).
+    fn keeps_running(&self) -> bool {
+        self.is_main
+            && self.document.keep_running
+            && cfg!(any(target_os = "windows", target_os = "linux"))
+    }
+    /// The window closes: the app with it, unless it keeps running.
+    fn close(&mut self, event_loop: &ActiveEventLoop) {
+        if self.keeps_running() {
+            self.close_kept(event_loop);
+            return;
+        }
+        // The env-gated profiler samples the event loop's thread: its report comes as the app ends.
+        #[cfg(target_os = "windows")]
+        if self.is_main {
+            crate::profiler::finish();
+        }
+        self.exit_requested = true;
+    }
+    /// The main window closes and the app keeps running: hidden, its renderer given back as for
+    /// `app.hide()`, so the tray, the media session and the menu bar keep the window they belong
+    /// to; on Wayland, which cannot hide a window, the window goes and `reopen` makes it again
+    /// with the size and state it closed with.
+    fn close_kept(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_request_pending = false;
+        self.window_closed = true;
+        self.park(event_loop);
+        #[cfg(target_os = "linux")]
+        if self.window.as_deref().is_some_and(on_wayland) {
+            self.accessibility = None;
+            self.drag_link = None;
+            if let Some(window) = self.window.take() {
+                let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+                self.reopen_fullscreen = keep_closed_window_state(
+                    &mut self.document.window,
+                    (size.width, size.height),
+                    window.is_maximized(),
+                    window.fullscreen().is_some(),
+                );
+                crate::window_ext::release_window(&window);
+                let id = u64::from(window.id());
+                WINDOW_LOGICAL_SIZE.with(|sizes| sizes.borrow_mut().remove(&id));
+            }
+        }
+    }
+    /// `show` or `activate` after `close_kept`: the main window is open again, made anew where it went.
+    fn reopen(&mut self, event_loop: &ActiveEventLoop) {
+        self.window_closed = false;
+        if self.window.is_none() {
+            self.parked = false;
+            self.resumed(event_loop);
+            if std::mem::take(&mut self.reopen_fullscreen)
+                && let Some(window) = &self.window
+            {
+                set_fullscreen(window, true);
+            }
         }
     }
     fn root_color(&self, key: &str, fallback: &str) -> String {
@@ -4257,11 +4398,7 @@ impl ApplicationHandler<Command> for App {
                         self.window = Some(window.clone());
                         #[cfg(target_os = "linux")]
                         {
-                            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                            self.tree.ime_reset_commits =
-                                window.window_handle().is_ok_and(|handle| {
-                                    matches!(handle.as_raw(), RawWindowHandle::Wayland(_))
-                                });
+                            self.tree.ime_reset_commits = on_wayland(&window);
                         }
                         self.sync_display_rate();
                         self.motion_epoch = Instant::now();
@@ -4447,11 +4584,46 @@ impl ApplicationHandler<Command> for App {
                     .push(apply_started.elapsed().as_secs_f64() * 1000.0);
             }
             Command::Stats { request_id, reset } => self.stats(request_id, reset),
-            Command::Close => {
+            Command::Close => self.close(event_loop),
+            Command::Quit => {
                 #[cfg(target_os = "windows")]
                 crate::profiler::finish();
                 self.exit_requested = true;
             }
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Command::SessionEnd { watch } => {
+                let target = watch.then(|| {
+                    let events = self.events.clone();
+                    let proxy = self.event_proxy.clone();
+                    crate::session_end::Target {
+                        tell: Box::new(move |event| events.push(event)),
+                        quit: Box::new(move || {
+                            let _ = proxy.send_event(Command::Quit);
+                        }),
+                    }
+                });
+                let who = match &self.document.app_identity {
+                    Some(identity) => identity.name.as_str(),
+                    None => self.document.window.title.as_str(),
+                };
+                crate::session_end::watch(target, who);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            Command::SessionEnd { watch } => {
+                if watch {
+                    self.events.push(crate::protocol::nonfatal_error(format!(
+                        "session end: not supported on {}",
+                        std::env::consts::OS
+                    )));
+                }
+            }
+            // Windows: dispatched while WM_ENDSESSION holds the window's thread (`serve_until`).
+            Command::SessionEndReady => {
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                crate::session_end::SESSION.ready();
+            }
+            // Answered on the host's thread once the app finished (`bridge::dispatch`).
+            Command::Relaunch { .. } => {}
             Command::CancelCloseRequest => self.close_request_pending = false,
             Command::ReleaseMemory => self.release_memory(),
             Command::Hotkey {
@@ -4608,6 +4780,9 @@ impl ApplicationHandler<Command> for App {
                 self.keep_window_opacity();
             }
             Command::Window { action } => {
+                if self.window_closed && matches!(action.as_str(), "show" | "activate") {
+                    self.reopen(event_loop);
+                }
                 if let Some(window) = &self.window {
                     match action.as_str() {
                         // An activity cannot hide: it goes to the background, still running.

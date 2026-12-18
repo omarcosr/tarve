@@ -12,9 +12,10 @@ import (
 // within 100 ms (finger tapping peaks near 7 a second). A signal this soon after the first is a copy of it.
 const signalCopyWindow = 100 * time.Millisecond
 
-// quitOnSignal makes Ctrl+C and SIGTERM quit the app as Close does instead of killing the
-// process (on Windows Ctrl+C and Ctrl+Break arrive as os.Interrupt, the console's close as
-// SIGTERM); a second one exits at once with 128 + its number. stop restores the default.
+// quitOnSignal makes Ctrl+C and SIGTERM ask the app to quit as Quit does (reason "signal";
+// OnQuitRequest may keep it) instead of killing the process (on Windows Ctrl+C and Ctrl+Break
+// arrive as os.Interrupt, the console's close as SIGTERM); a second one exits at once with
+// 128 + its number. stop restores the default.
 func (a *App) quitOnSignal() (stop func()) {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -22,7 +23,7 @@ func (a *App) quitOnSignal() (stop func()) {
 	go func() {
 		select {
 		case <-signals:
-			a.Post(a.Close)
+			a.stopSignal()
 		case <-done:
 			return
 		}

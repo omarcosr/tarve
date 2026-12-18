@@ -6007,6 +6007,7 @@ dependencies = [
  "accesskit_winit",
  "arboard",
  "ash",
+ "async-channel",
  "async-io",
  "base64 0.22.1",
  "bevy",

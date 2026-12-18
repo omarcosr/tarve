@@ -18,6 +18,7 @@ import { type KeepAlive, type KeepAliveOptions, type SecureStore, type Authentic
 import type { FileTypeAssociation } from "../associations";
 import type { AppPerformance } from "./performance";
 import type { ScrollIntoViewOptions } from "../refs";
+import type { QuitRequest, RelaunchOptions, SessionEndEvent } from "./quit";
 
 export type AppErrorSource =
   | "render"
@@ -116,6 +117,15 @@ export interface AppOptions {
   rememberWindow?: boolean | string;
   /** What the window close button does without an onCloseRequest handler: quit (default) or hide the window, e.g. for tray apps. */
   closeBehavior?: "exit" | "hide";
+  /**
+   * Windows and Linux, opt-in (tray apps): closing the window (its close button, `close()`) no
+   * longer ends the app, nor the windows `openWindow` opened. The window goes away with its GPU
+   * renderer (on Windows and X11 it is hidden; Wayland, which cannot hide a window, destroys it)
+   * and `show()` or `activate()` opens it again as it was; `onLastWindowClosed` tells when no
+   * window is left open. The app then runs until `quit()`, a stop signal or the session's end.
+   * Elsewhere (macOS, Android) it is reported as unsupported and closing the window quits.
+   */
+  keepRunning?: boolean;
   /**
    * GPU antialiasing on Windows (D3D11). `0` (default): no multisampling; shape edges
    * get a one-pixel coverage fringe, ~30 MB less memory. `2`, `4` or `8`: MSAA with that
@@ -317,13 +327,62 @@ export interface AppHandle {
    * needed; the handle stays valid while the id does.
    */
   textField(id: string): TextFieldHandle;
+  /**
+   * Closes this window without asking its `onCloseRequest`. Closing the first window ends the app
+   * and every window, unless the app keeps running (`keepRunning`); it does not ask `onQuitRequest`.
+   */
   close(): void;
+  /**
+   * Asks the app to quit: every `onQuitRequest` handler runs, and unless one calls
+   * `preventDefault()` (or throws) the app and all its windows close, also under `keepRunning`.
+   * Returns whether it quits; an app that already closes (`close()`, a quit under way) or has
+   * closed quits without asking. A window opened with `openWindow` quits the whole app.
+   */
+  quit(): boolean;
+  /**
+   * Hears every request to quit the app: `app.quit()` (`reason: "app"`), Ctrl+C or SIGTERM
+   * (`"signal"`; a second signal exits at once), `app.relaunch()` (`"relaunch"`). `preventDefault()`
+   * keeps the app running, e.g. to ask about unsaved work and quit later. Closing a window asks its
+   * `onCloseRequest` instead. Returns what removes the handler.
+   */
+  onQuitRequest(handler: (request: QuitRequest) => void): () => void;
+  /** Under `keepRunning`: the app's last open window closed (the first one, and every one `openWindow` opened). */
+  onLastWindowClosed(listener: () => void): () => void;
+  /**
+   * Windows and Linux: the OS ends the session. Windows: logoff, shutdown, or an installer's
+   * Restart Manager closing the app (`reason: "close"`). Linux: shutdown and reboot, through
+   * logind (a delay inhibitor is held while a handler is registered). A Linux logout is no session
+   * end: with logind's KillUserProcesses=yes it sends SIGTERM, a quit request (one a handler keeps
+   * holds the logout until systemd's stop timeout, 90 s by default); otherwise the app loses its
+   * display. The session waits until every handler (and the promise it returns) settled, for at
+   * most 4 s on Windows (which reports an app that has not answered within 5 s) and logind's
+   * InhibitDelayMaxSec on Linux (5 s by default), then the app quits without asking
+   * `onQuitRequest` (`event.expired` turns true when the hold ran out first). Native requests the
+   * handlers make meanwhile are answered; on Windows input that came before them waits for the
+   * hold's end. Elsewhere (macOS, Android) registering reports an error. Returns what removes the
+   * handler.
+   */
+  onSessionEnd(handler: (event: SessionEndEvent) => void | PromiseLike<void>): () => void;
+  /**
+   * Windows and Linux: quits the app (`onQuitRequest` with `reason: "relaunch"` may keep it) and,
+   * once it closed, its plugins cleaned up and `cleanup` settled (one that fails is reported, and
+   * the relaunch goes on), starts the program again with the arguments it was started with, from
+   * the directory it was started in, on its own (the single-instance lock is released first), then
+   * settles `app.closed` and ends the process: with 0, or 1 when the program could not start. A
+   * stop signal during the relaunch, or an error that ended the app, lets `cleanup` run and starts
+   * nothing: the process exits as the signal says, or with 1. Under `tarve run` and `tarve dev`
+   * the CLI starts the app again. Returns false when a handler kept the app, or when a stop signal
+   * quit it already: `cleanup` still runs, then the process exits as the signal says. Throws on
+   * macOS and Android, where it is not supported.
+   */
+  relaunch(options?: RelaunchOptions): boolean;
   /**
    * Opens another window of the app, rendering `view` (a `<Window>` of its own: title,
    * size, position, backdrop…). It returns that window's own handle: `update()`,
    * `close()`, `closed`, `onEvent`, `inspect()`… for that window only. The tray,
    * notifications, media session, desktop widget and `alwaysOnBottom`/`skipTaskbar`
-   * stay with the first window. Closing the first window closes every other one.
+   * stay with the first window. Closing the first window closes every other one, unless
+   * the app keeps running (`keepRunning`).
    */
   openWindow(view: () => VNode, options?: OpenWindowOptions): AppHandle;
   /**

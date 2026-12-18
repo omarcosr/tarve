@@ -796,6 +796,11 @@ export interface SceneDocument {
   memoryTrimDelay?: number;
   /** `AppOptions.lowPower`: a minimized window gives its renderer back. */
   lowPower?: boolean;
+  /**
+   * `AppOptions.keepRunning` (Windows, Linux): closing the main window does not end the app, which
+   * runs until `quit`; `lastWindowClosed` tells when no window is left open.
+   */
+  keepRunning?: boolean;
   /** App font files (CSS `@font-face`), usable by their family name. */
   fonts?: NativeByteData[];
   /** Windows app identity (AppUserModelID): names the app in media controls and notifications. */
@@ -830,6 +835,8 @@ export type FileDialogMode = "openFile" | "openFiles" | "openFolder" | "saveFile
  * (anything else), `aborted`.
  */
 export type MediaErrorCode = "aborted" | "network" | "decode" | "format";
+/** Why the OS ends the session (`sessionEnd`). */
+export type SessionEndReason = "logoff" | "shutdown" | "close";
 export type WindowAction = "show" | "hide" | "minimize" | "focus" | "activate" | "maximize" | "unmaximize" | "fullscreen" | "exitFullscreen" | "toggleFullscreen";
 export interface NativeTrayMenuItem {
   id?: string; label?: string; /** Shown next to the label in a menu bar (`Ctrl+S`). */ accelerator?: string; separator?: boolean; checked?: boolean; disabled?: boolean; items?: NativeTrayMenuItem[];
@@ -848,6 +855,14 @@ export type NativeCommand =
   | { type: "mutate"; mutations: TreeMutation[] }
   | { type: "update"; root: NativeNode }
   | { type: "close" }
+  /** Ends the app and closes every window, also under `keepRunning`. */
+  | { type: "quit" }
+  /** Follows the OS session's end (`watch`), or stops: `sessionEnd` events, held until `sessionEndReady` (Windows, Linux). */
+  | { type: "sessionEnd"; watch: boolean }
+  /** The app saved after `sessionEnd`: the session may end, and the app quits. */
+  | { type: "sessionEndReady" }
+  /** Starts this program again with the arguments it was started with, from `cwd`, on its own (Windows, Linux); sent once the app finished. */
+  | { type: "relaunch"; cwd: string }
   /** Answers `background` once the JS heap is collected: native gives the freed pages back. */
   | { type: "releaseMemory" }
   | { type: "cancelCloseRequest" }
@@ -1108,6 +1123,15 @@ type NativeEventBody =
   /** The monitors changed (Windows: one added or removed, resolution, scale, work area). */
   | { type: "screensChange"; screens: ScreenInfo[] }
   | { type: "closeRequest" }
+  /** Under `keepRunning`: the app's last open window closed; the app keeps running. */
+  | { type: "lastWindowClosed" }
+  /**
+   * The OS ends the session (`sessionEnd` watched): `logoff`, `shutdown` (also a reboot) or `close` (Windows' Restart Manager, an
+   * installer, closes the app). The session waits for `sessionEndReady`, up to the OS's own deadline; then the app quits.
+   */
+  | { type: "sessionEnd"; reason: SessionEndReason }
+  /** The session stopped waiting for `sessionEndReady` (its hold ran out): the app quits now. */
+  | { type: "sessionEndExpired" }
   /** The window was hidden or minimized (once per minimize; the renderer is given back only when hidden or under `lowPower`): the app collects its JS garbage, then sends `releaseMemory`. */
   | { type: "background" }
   | { type: "tray"; action: "click" | "doubleClick" }

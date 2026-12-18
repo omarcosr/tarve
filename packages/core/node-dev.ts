@@ -8,7 +8,7 @@ import type { Plugin } from "esbuild";
 import { fileImportAttributes } from "./esbuild-file-imports";
 import { frameworkPlugins } from "./framework-plugins";
 import { runtimeHost } from "./src/host";
-import { superviseStop } from "./supervise";
+import { runRelaunched, superviseStop } from "./supervise";
 
 /**
  * The app bundle lives in a temp directory, so modules that locate files next to
@@ -73,31 +73,35 @@ process.on("disconnect", () => process.exit(0));
   try {
     await compiler.rebuild();
     await compiler.watch();
-    child = fork(bootstrap, [app], {
-      execPath: nodeExecutable(),
-      stdio: ["inherit", "inherit", "inherit", "ipc"],
-      execArgv: ["--disable-warning=ExperimentalWarning", ...execArgv],
-      env: { ...process.env, TARVE_DEV: "1", TARVE_HOT: "1", TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) },
-    });
-    child.on("message", message => {
-      if (typeof message === "object" && message && "version" in message) {
-        if (Number(message.version) === 1) readyToReload = true;
-        console.log(Number(message.version) === 1 ? "tarve dev: ready" : "tarve dev: remounted");
-      }
-    });
-    const running = child;
-    let stopping = false;
-    const unsupervise = superviseStop(running, () => { stopping = true; });
-    try {
-      const code = await new Promise<number>((resolve, reject) => {
-        running.once("error", reject);
-        running.once("exit", (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+    const env = { ...process.env, TARVE_DEV: "1", TARVE_HOT: "1", TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) };
+    return await runRelaunched(async env => {
+      readyToReload = false;
+      const running = fork(bootstrap, [app], {
+        execPath: nodeExecutable(),
+        stdio: ["inherit", "inherit", "inherit", "ipc"],
+        execArgv: ["--disable-warning=ExperimentalWarning", ...execArgv],
+        env,
       });
-      if (code !== 0 && !stopping) throw new Error(`Node application exited with code ${code}`);
-      return code;
-    } finally {
-      unsupervise();
-    }
+      child = running;
+      running.on("message", message => {
+        if (typeof message === "object" && message && "version" in message) {
+          if (Number(message.version) === 1) readyToReload = true;
+          console.log(Number(message.version) === 1 ? "tarve dev: ready" : "tarve dev: remounted");
+        }
+      });
+      let stopping = false;
+      const unsupervise = superviseStop(running, () => { stopping = true; });
+      try {
+        const code = await new Promise<number>((resolve, reject) => {
+          running.once("error", reject);
+          running.once("exit", (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+        });
+        if (code !== 0 && !stopping) throw new Error(`Node application exited with code ${code}`);
+        return code;
+      } finally {
+        unsupervise();
+      }
+    }, env);
   } finally {
     if (child && !child.killed && child.exitCode === null) child.kill();
     await compiler.dispose();
@@ -120,19 +124,18 @@ export async function runNode(entrypoint: string, execArgv: string[] = []): Prom
       loader: { ".png": "file", ".jpg": "file", ".jpeg": "file", ".webp": "file", ".gif": "file", ".svg": "file" },
       plugins: [installedBuildApi, fileImportAttributes, ...frameworks],
     });
-    const child = spawn(nodeExecutable(), ["--disable-warning=ExperimentalWarning", ...execArgv, app], {
-      stdio: "inherit",
-      env: { ...process.env, TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) },
-    });
-    const unsupervise = superviseStop(child);
-    try {
-      return await new Promise<number>((resolveCode, reject) => {
-        child.once("error", reject);
-        child.once("exit", code => resolveCode(code ?? 1));
-      });
-    } finally {
-      unsupervise();
-    }
+    return await runRelaunched(async env => {
+      const child = spawn(nodeExecutable(), ["--disable-warning=ExperimentalWarning", ...execArgv, app], { stdio: "inherit", env });
+      const unsupervise = superviseStop(child);
+      try {
+        return await new Promise<number>((resolveCode, reject) => {
+          child.once("error", reject);
+          child.once("exit", code => resolveCode(code ?? 1));
+        });
+      } finally {
+        unsupervise();
+      }
+    }, { ...process.env, TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) });
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

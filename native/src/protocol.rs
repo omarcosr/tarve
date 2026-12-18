@@ -1759,6 +1759,10 @@ pub struct Document {
     /// `lowPower`: a minimized window gives its renderer back too.
     #[serde(default, rename = "lowPower")]
     pub low_power: bool,
+    /// `keepRunning`: closing the main window hides it (Wayland: destroys it) and the app
+    /// keeps running until `quit`; `lastWindowClosed` tells when no window is left open.
+    #[serde(default, rename = "keepRunning")]
+    pub keep_running: bool,
     /// Windows AppUserModelID identity for media controls and notifications.
     #[serde(default, rename = "appIdentity")]
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -2079,6 +2083,20 @@ pub enum Command {
         root: Box<Node>,
     },
     Close,
+    /// Ends the app and every window, also under `keepRunning`.
+    Quit,
+    /// Follows the OS session's end (`watch`) or stops: `sessionEnd` events, held until
+    /// `sessionEndReady` (`crate::session_end`).
+    SessionEnd {
+        watch: bool,
+    },
+    /// The app saved after a `sessionEnd` event: the session may end, and the app quits.
+    SessionEndReady,
+    /// Starts this program again with the same arguments, from `cwd` (the directory it was
+    /// started in), on its own (`crate::relaunch`).
+    Relaunch {
+        cwd: std::path::PathBuf,
+    },
     CancelCloseRequest,
     /// The app collected its JS garbage after a `background` event: free
     /// allocator pages go back to the OS now that the engine let go of them.

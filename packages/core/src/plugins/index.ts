@@ -54,7 +54,11 @@ export interface PluginContext {
   registerCommand<A extends unknown[], R>(name: string, handler: (...args: A) => R): () => void;
   /** After the window is up and every plugin's setup finished (right away when that already happened). */
   onReady(listener: () => MaybePromise<void>): () => void;
-  /** After the app's last window closed; libraries the plugin loaded are closed after these listeners. */
+  /**
+   * After the app's last window closed; libraries the plugin loaded are closed after these
+   * listeners. During `app.relaunch()` `app.closed` settles after them, once the program started
+   * again: a listener that awaits it waits forever.
+   */
   onClosed(listener: () => MaybePromise<void>): () => void;
   /** Links of the app's `protocols` (see `app.onOpenUrl`). */
   onOpenUrl(listener: OpenUrlListener): () => void;
@@ -184,6 +188,8 @@ function embeddedNative(name: string, target: PluginTarget): (() => string) | un
 
 export interface PluginHostOptions {
   app: AppHandle;
+  /** The app's window closed (default `app.closed`, which a relaunch settles only once it started the program again). */
+  closed?: Promise<void>;
   request(command: NativeCommand & { requestId: string }, timeoutMs?: number | null): Promise<NativeEvent>;
   /** Reports an error a plugin threw outside a command call (setup, lifecycle listeners). */
   report(error: unknown, event: string): void;
@@ -351,7 +357,7 @@ export function createPluginHost(plugins: readonly TarvePlugin[], options: Plugi
     for (const listener of [...readyListeners]) await call(listener, "ready");
   }, () => { /* The window failed to open: app.ready reports it. */ });
 
-  const closed = app.closed.then(async () => {
+  const closed = (options.closed ?? app.closed).then(async () => {
     closedFired = true;
     await ready;
     for (const listener of [...closedListeners]) await call(listener, "closed");

@@ -36,7 +36,12 @@ type Options struct {
 	Renderer string
 	// CloseBehavior "hide" hides the window on close instead of quitting.
 	CloseBehavior string
-	AppIdentity   *AppIdentity
+	// KeepRunning (Windows, Linux; tray apps): closing the window no longer ends the app, which
+	// runs until Quit, a stop signal or the session's end. The window goes away with its GPU
+	// renderer (hidden on Windows and X11, destroyed on Wayland) and Show or Activate opens it
+	// again; OnLastWindowClosed tells when it closed. Elsewhere it is reported as unsupported.
+	KeepRunning bool
+	AppIdentity *AppIdentity
 	// Icon is the window, taskbar and tray icon (a PNG/ICO path).
 	Icon string
 	// OnError receives handler panics and native errors; nil logs them.
@@ -190,6 +195,8 @@ type App struct {
 
 	reqMu   sync.Mutex
 	pending map[string]chan map[string]any
+	// nativeGone: native quit, and answers no request (failRequests).
+	nativeGone bool
 
 	hotkeys      map[string][]*hotkey
 	tray         *TrayOptions
@@ -201,6 +208,9 @@ type App struct {
 	lastNotify   func()
 	notifyCount  int
 	listeners    []func(map[string]any)
+
+	// lifecycle holds the quit, session end, last window and relaunch handlers (quit.go).
+	lifecycle appLifecycle
 
 	ready, closed chan struct{}
 	readyOnce     sync.Once
@@ -361,6 +371,9 @@ func (a *App) compileView() (tree *CompiledTree, err error) {
 	if a.options.CloseBehavior == "hide" {
 		tree.Root.set("closeIntercept", true)
 	}
+	if a.options.KeepRunning {
+		tree.Document["keepRunning"] = true
+	}
 	for k, v := range a.identityDocument() {
 		tree.Document[k] = v
 	}
@@ -460,11 +473,14 @@ func (a *App) encodeDocument(t *CompiledTree) []byte {
 
 func (a *App) pump() {
 	buf := make([]byte, 64<<10)
+	// expired is the session end's SessionEnd.Expired: a handler holds Run's goroutine meanwhile.
+	var expired chan struct{}
 	for {
 		var data []byte
 		var err error
 		buf, data, err = a.bridge.wait(buf)
 		if err != nil {
+			a.failRequests()
 			a.events <- map[string]any{"type": "error", "message": err.Error(), "fatal": true}
 			a.events <- map[string]any{"type": "closed"}
 			close(a.events)
@@ -484,11 +500,37 @@ func (a *App) pump() {
 				continue
 			}
 		}
+		switch ev["type"] {
+		case "sessionEnd":
+			expired = make(chan struct{})
+			ev["expired"] = expired
+		case "sessionEndExpired":
+			if expired != nil {
+				close(expired)
+				expired = nil
+			}
+		}
+		closed := ev["type"] == "closed" && ev["window"] == nil
+		if closed {
+			// Here, not on Run's goroutine: a handler waiting there for an answer would hold it.
+			a.failRequests()
+		}
 		a.events <- ev
-		if ev["type"] == "closed" && ev["window"] == nil {
+		if closed {
 			close(a.events)
 			return
 		}
+	}
+}
+
+// failRequests fails the requests waiting for an answer, and every later one: native quit.
+func (a *App) failRequests() {
+	a.reqMu.Lock()
+	defer a.reqMu.Unlock()
+	a.nativeGone = true
+	for id, ch := range a.pending {
+		close(ch)
+		delete(a.pending, id)
 	}
 }
 
@@ -511,9 +553,10 @@ func (a *App) Update() {
 	}
 }
 
-// Run delivers events, posted functions and renders until the window closes, then joins the native thread.
-// It returns the error that ended the app (a native failure), nil after a normal close. Meanwhile
-// Ctrl+C and SIGTERM close the window as Close does, and a second one exits at once.
+// Run delivers events, posted functions and renders until the app quits, then joins the native thread
+// (and starts the program again after Relaunch). It returns the error that ended the app (a native
+// failure, a relaunch that could not start), nil after a normal close. Meanwhile Ctrl+C and SIGTERM
+// ask to quit as Quit does (OnQuitRequest may keep the app), and a second one exits at once.
 func (a *App) Run() error {
 	defer a.quitOnSignal()()
 	for !a.ended {
@@ -539,7 +582,7 @@ func (a *App) Run() error {
 			a.renderQueued()
 		}
 	}
-	return errors.Join(a.fatal, a.bridge.join())
+	return errors.Join(a.fatal, a.bridge.join(), a.relaunchAfterRun())
 }
 
 // emptyPatch answers a held input that changed nothing (answerHeldInput); sent once at ready, it
@@ -555,7 +598,10 @@ func (a *App) answerHeldInput(sent int) {
 	a.sendInternal(emptyPatch)
 }
 
-func (a *App) Ready() <-chan struct{}  { return a.ready }
+func (a *App) Ready() <-chan struct{} { return a.ready }
+
+// Closed closes once the app closed and its components' OnCleanup ran; after Relaunch, once the
+// program started again, after Cleanup. An OnCleanup or Cleanup that waits for it never returns.
 func (a *App) Closed() <-chan struct{} { return a.closed }
 
 func (a *App) invoke(event, target string, fn func()) (ok bool) {
@@ -825,14 +871,11 @@ func (a *App) finishClosed() {
 		return
 	}
 	a.ended, a.closing = true, true
-	a.reqMu.Lock()
-	for id, ch := range a.pending {
-		close(ch)
-		delete(a.pending, id)
-	}
-	a.reqMu.Unlock()
 	a.endLifecycle()
-	close(a.closed)
+	// A relaunch closes it once it started the program again (relaunchAfterRun).
+	if a.lifecycle.relaunching == nil {
+		close(a.closed)
+	}
 }
 
 func fnum(v any) float64 { f, _ := num(v); return f }
@@ -867,6 +910,12 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		}
 	case "closeRequest":
 		a.closeRequest()
+	case "lastWindowClosed":
+		a.lastWindowClosed()
+	case "sessionEnd":
+		reason, _ := ev["reason"].(string)
+		expired, _ := ev["expired"].(chan struct{})
+		a.sessionEnd(reason, expired)
 	case "tray", "trayMenu", "trayAvailability", "notificationClick":
 		ran := false
 		run := func(name string, fn func()) {
@@ -950,21 +999,25 @@ func (a *App) closeRequest() {
 			a.sendInternal(S{"type": "window", "action": "hide"})
 			a.sendInternal(S{"type": "cancelCloseRequest"})
 		} else if a.sendInternal(S{"type": "close"}) {
-			a.closing = true
+			a.noteCloseSent()
 		}
 		return
 	}
 	req := &CloseRequest{}
-	if !a.invoke("closeRequest", root, func() { h(req) }) {
-		if !a.closing {
+	closesBefore := a.lifecycle.closesSent
+	ok := a.invoke("closeRequest", root, func() { h(req) })
+	// The handler closed the window itself (Close): no second decision.
+	decided := a.closing || a.lifecycle.closesSent != closesBefore
+	if !ok {
+		if !decided {
 			a.sendInternal(S{"type": "cancelCloseRequest"})
 		}
-	} else if !a.closing && req.defaultPrevented {
+	} else if !decided && req.defaultPrevented {
 		if a.sendInternal(S{"type": "cancelCloseRequest"}) {
 			a.Update()
 		}
-	} else if !a.closing && a.sendInternal(S{"type": "close"}) {
-		a.closing = true
+	} else if !decided && a.sendInternal(S{"type": "close"}) {
+		a.noteCloseSent()
 	}
 }
 
@@ -982,6 +1035,10 @@ func (a *App) Request(command S, timeout time.Duration) (map[string]any, error) 
 	id := requestID()
 	ch := make(chan map[string]any, 1)
 	a.reqMu.Lock()
+	if a.nativeGone {
+		a.reqMu.Unlock()
+		return nil, errors.New("tarve: native window closed")
+	}
 	a.pending[id] = ch
 	a.reqMu.Unlock()
 	command = merge(command, S{"requestId": id})
@@ -1107,13 +1164,16 @@ func (a *App) sendAfterRender(command S) {
 	a.sendPublic(command)
 }
 
+// Close closes the window without asking its onCloseRequest: the app with it, unless
+// Options.KeepRunning. It does not ask OnQuitRequest.
 func (a *App) Close() {
 	if a.ended || a.closing {
 		return
 	}
 	a.sendPublic(S{"type": "close"})
-	a.closing = true
+	a.noteCloseSent()
 }
+
 // Focus gives node id keyboard focus; its scroll ancestors scroll to show it with room for its focus
 // ring, unless PreventScroll.
 func (a *App) Focus(id string, options ...FocusOptions) {

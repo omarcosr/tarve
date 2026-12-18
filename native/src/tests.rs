@@ -12,7 +12,7 @@ use crate::{
         close_request_action, cursor_for_node, graphics_fault_action,
         graphics_recoveries_after_stability, graphics_recovery_circuit_action,
         graphics_recovery_delay, graphics_recovery_failure_action, ime_allowed_for_node,
-        shortcut_name, text_field_consumes,
+        keep_closed_window_state, shortcut_name, text_field_consumes, windows_left,
     },
     tree::Tree,
 };
@@ -338,6 +338,89 @@ fn close_request_protocol_and_coalescing_are_explicit() {
         CloseRequestAction::Emit,
         "canceling should allow a later close request through"
     );
+}
+
+#[test]
+fn app_lifecycle_commands_parse_as_the_hosts_write_them() {
+    let parse = |text: &str| protocol::Command::from_json(text.as_bytes()).unwrap();
+    assert!(matches!(
+        parse(r#"{"type":"quit"}"#),
+        protocol::Command::Quit
+    ));
+    assert!(matches!(
+        parse(r#"{"type":"sessionEnd","watch":true}"#),
+        protocol::Command::SessionEnd { watch: true }
+    ));
+    assert!(matches!(
+        parse(r#"{"type":"sessionEnd","watch":false}"#),
+        protocol::Command::SessionEnd { watch: false }
+    ));
+    assert!(matches!(
+        parse(r#"{"type":"sessionEndReady"}"#),
+        protocol::Command::SessionEndReady
+    ));
+    assert!(matches!(
+        parse(r#"{"type":"relaunch","cwd":"C:/Users/me/notes"}"#),
+        protocol::Command::Relaunch { cwd } if cwd == std::path::Path::new("C:/Users/me/notes")
+    ));
+}
+
+#[test]
+fn a_window_made_again_after_close_kept_opens_as_it_closed() {
+    let mut options: protocol::WindowOptions = serde_json::from_value(json!({
+        "title": "Notes", "width": 800.0, "height": 600.0, "minWidth": 0.0, "minHeight": 0.0,
+        "background": "#ffffff", "position": null, "desktopWidget": null
+    }))
+    .unwrap();
+    // Resized by the user, then closed: it opens at that size, not the one it started with.
+    assert!(!keep_closed_window_state(
+        &mut options,
+        (1024.0, 700.0),
+        false,
+        false
+    ));
+    assert_eq!(
+        (options.width, options.height, options.maximized),
+        (1024.0, 700.0, false)
+    );
+    // Closed maximized: it opens maximized, and un-maximizes back to its last size.
+    assert!(!keep_closed_window_state(
+        &mut options,
+        (1920.0, 1080.0),
+        true,
+        false
+    ));
+    assert_eq!(
+        (options.width, options.height, options.maximized),
+        (1024.0, 700.0, true)
+    );
+    // Closed full screen: it goes back to full screen, then to the size it had before.
+    assert!(keep_closed_window_state(
+        &mut options,
+        (1920.0, 1080.0),
+        false,
+        true
+    ));
+    assert_eq!(
+        (options.width, options.height, options.maximized),
+        (1024.0, 700.0, false)
+    );
+}
+
+#[test]
+fn the_last_window_closing_is_told_once_until_a_window_opens_again() {
+    // The main window closes under keepRunning with no other window: told.
+    assert_eq!(windows_left(true, true, 0), (false, true));
+    // Later settles with still none open: not again.
+    assert_eq!(windows_left(false, true, 0), (false, false));
+    // Another window keeps the app's windows open while the main one is closed.
+    assert_eq!(windows_left(false, true, 1), (true, false));
+    assert_eq!(windows_left(true, true, 0), (false, true));
+    // Opened again: the next close tells again.
+    assert_eq!(windows_left(false, false, 0), (true, false));
+    assert_eq!(windows_left(true, true, 0), (false, true));
+    // An `openWindow` window closing while the main one is open is not the last.
+    assert_eq!(windows_left(true, false, 0), (true, false));
 }
 
 #[test]

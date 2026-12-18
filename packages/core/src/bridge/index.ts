@@ -38,6 +38,11 @@ export interface NativeBridge {
    * without it the window's `environment` event brings them.
    */
   contrast?(): SystemContrast | undefined;
+  /**
+   * Starts this program again with the arguments it was started with, from `cwd` (`app.relaunch()`),
+   * once the app finished: after `join`. Throws when it cannot. Optional: without it there is no relaunch.
+   */
+  relaunch?(cwd: string): void;
 }
 
 export interface BunFfiBridgeOptions {
@@ -474,5 +479,12 @@ export class BunFfiBridge implements NativeBridge {
     const result = this.library.symbols.tarve_join();
     if (result !== 0) throw this.error();
     this.joined = true;
+  }
+
+  relaunch(cwd: string): void {
+    if (!this.library) throw new Error("Bridge not started");
+    // Native starts the process on this thread (`bridge::dispatch`): the event loop has ended.
+    const command = this.encoder.encode(JSON.stringify({ type: "relaunch", cwd }));
+    if (this.library.symbols.tarve_send(command, command.length) !== 0) throw this.error();
   }
 }

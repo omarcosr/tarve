@@ -12,8 +12,9 @@ import (
 	"time"
 )
 
-// signalBridge stands in for native: ready once started, and closed once told to close, as
-// native's close command does; mode "hang": the close never finishes, "stdin": once stdin has a line.
+// signalBridge stands in for native: ready once started, and closed once told to quit, as
+// native's quit command does; mode "hang": the quit never finishes, "stdin": once stdin has a line,
+// "veto": the app's OnQuitRequest keeps it running.
 type signalBridge struct {
 	events chan string
 	mode   string
@@ -24,8 +25,8 @@ func (b *signalBridge) start(_, _ []byte) error {
 	return nil
 }
 func (b *signalBridge) send(p []byte) error {
-	if strings.Contains(string(p), `"type":"close"`) {
-		fmt.Println("native: close")
+	if strings.Contains(string(p), `"type":"quit"`) {
+		fmt.Println("native: quit")
 		switch b.mode {
 		case "hang":
 		case "stdin":
@@ -55,6 +56,12 @@ func TestSignalHelperProcess(t *testing.T) {
 	if err != nil {
 		fmt.Println("start:", err)
 		os.Exit(3)
+	}
+	if mode == "veto" {
+		a.OnQuitRequest(func(r *QuitRequest) {
+			fmt.Println("quit request " + r.Reason)
+			r.PreventDefault()
+		})
 	}
 	go func() {
 		<-a.Ready()
@@ -119,24 +126,24 @@ func runInterrupted(t *testing.T, mode string, then func(waitFor func(string), i
 	return output, cmd.ProcessState.ExitCode()
 }
 
-func TestInterruptClosesTheWindowAndRunReturns(t *testing.T) {
+func TestInterruptQuitsTheAppAndRunReturns(t *testing.T) {
 	output, code := runInterrupted(t, "close", nil)
-	want := []string{"ready", "native: close", "closed, Run returned <nil>"}
+	want := []string{"ready", "native: quit", "closed, Run returned <nil>"}
 	if strings.Join(output, "\n") != strings.Join(want, "\n") || code != 0 {
 		t.Fatalf("printed %q, exit code %d; want %q and 0", output, code, want)
 	}
 }
 
 // npm passes the terminal's Ctrl+C on to the program it runs, which the terminal reached too.
-func TestACopyOfTheInterruptClosesTheWindowOnce(t *testing.T) {
+func TestACopyOfTheInterruptQuitsTheAppOnce(t *testing.T) {
 	output, code := runInterrupted(t, "stdin", func(waitFor func(string), interruptAgain func(), stdin io.Writer) {
-		waitFor("native: close")
+		waitFor("native: quit")
 		interruptAgain()
 		// Had the copy exited the app, it would have by now.
 		time.Sleep(signalCopyWindow)
 		fmt.Fprintln(stdin)
 	})
-	want := []string{"ready", "native: close", "closed, Run returned <nil>"}
+	want := []string{"ready", "native: quit", "closed, Run returned <nil>"}
 	if strings.Join(output, "\n") != strings.Join(want, "\n") || code != 0 {
 		t.Fatalf("printed %q, exit code %d; want %q and 0", output, code, want)
 	}
@@ -144,11 +151,23 @@ func TestACopyOfTheInterruptClosesTheWindowOnce(t *testing.T) {
 
 func TestSecondInterruptExitsAtOnce(t *testing.T) {
 	output, code := runInterrupted(t, "hang", func(waitFor func(string), interruptAgain func(), _ io.Writer) {
-		waitFor("native: close")
+		waitFor("native: quit")
 		time.Sleep(signalCopyWindow)
 		interruptAgain()
 	})
-	want := []string{"ready", "native: close"}
+	want := []string{"ready", "native: quit"}
+	if strings.Join(output, "\n") != strings.Join(want, "\n") || code != 130 {
+		t.Fatalf("printed %q, exit code %d; want %q and 130 (128 + SIGINT)", output, code, want)
+	}
+}
+
+func TestAQuitHandlerKeepsTheAppOnInterruptAndASecondOneExits(t *testing.T) {
+	output, code := runInterrupted(t, "veto", func(waitFor func(string), interruptAgain func(), _ io.Writer) {
+		waitFor("quit request signal")
+		time.Sleep(signalCopyWindow)
+		interruptAgain()
+	})
+	want := []string{"ready", "quit request signal"}
 	if strings.Join(output, "\n") != strings.Join(want, "\n") || code != 130 {
 		t.Fatalf("printed %q, exit code %d; want %q and 130 (128 + SIGINT)", output, code, want)
 	}

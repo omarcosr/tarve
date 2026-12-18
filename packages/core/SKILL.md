@@ -196,6 +196,19 @@ Main `style` keys (numbers are logical px; lengths also take `"50%"` and viewpor
 `Window` props: `title width height minWidth minHeight resizable maximized position frameless backdrop
 theme visible onCloseRequest` (call `event.preventDefault()` to cancel a close).
 
+App lifecycle: `app.quit()` asks every `app.onQuitRequest(request => …)` (`request.reason`: `app signal
+relaunch`; `request.preventDefault()` keeps the app; Ctrl+C/SIGTERM come here, a second signal exits at
+once) and returns whether it quits; `app.close()` closes the window without asking. Windows and Linux only
+(macOS and Android report them unsupported): `createApp(view, { keepRunning: true })` keeps the app running
+when its window closes (`app.show()` opens it again, `app.onLastWindowClosed` hears it);
+`app.onSessionEnd(async ({ reason }) => save())` (`logoff shutdown close`) holds the OS session's end until
+it settles (Windows: 4 s at most; native requests answer meanwhile; `event.expired` turns true when the hold
+ran out), then the app quits; a Linux logout is no session end (SIGTERM only with logind's
+KillUserProcesses=yes). `app.relaunch({ cleanup })` quits, starts the program again with the same arguments
+from the directory it started in, and exits (`tarve run`/`tarve dev` start it again themselves); `app.closed`
+settles after the start (a plugin's `onClosed` or the `cleanup` awaiting it waits forever); a stop signal or an
+app error during it runs `cleanup` and starts nothing, and after a stop signal that quit the app it returns false.
+
 ## Text and components
 
 `Text` takes `size`, `weight`, `color` and `style`. Controls are controlled: pass the value and

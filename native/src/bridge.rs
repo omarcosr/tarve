@@ -838,6 +838,11 @@ pub(crate) fn send_sets_frame(frame: Vec<u8>) -> i32 {
     reason = "`proxy` borrows the guard: the command is sent under the host lock"
 )]
 fn dispatch(command: Command) -> Result<i32, String> {
+    // Answered on this thread: it comes once the app finished, when the event loop is gone.
+    if let Command::Relaunch { cwd } = command {
+        crate::relaunch::spawn(cwd)?;
+        return Ok(0);
+    }
     validate_command(&command, false)?;
     let state = host().lock().map_err(|e| e.to_string())?;
     let proxy = &state.as_ref().ok_or("App not started")?.proxy;

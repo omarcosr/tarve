@@ -1175,3 +1175,37 @@ test("an image read from a file is sent once, not again on renders that leave it
     app.close();
   }
 });
+
+describe("app lifecycle headless", () => {
+  test("keepRunning: closing the window leaves the app running until a quit its handlers allow", async () => {
+    const app = await createHeadlessApp(() => <Window width={120} height={60}><Text>tray</Text></Window>, { keepRunning: true });
+    const seen: string[] = [];
+    app.onLastWindowClosed(() => seen.push("last window closed"));
+    let keep = true;
+    app.onQuitRequest(request => { seen.push(`quit ${request.reason}`); if (keep) request.preventDefault(); });
+    app.close();
+    await app.settle();
+    expect(seen).toEqual(["last window closed"]);
+    expect(app.quit()).toBe(false);
+    let closed = false;
+    void app.closed.then(() => { closed = true; });
+    await app.settle();
+    expect(closed).toBe(false);
+    keep = false;
+    expect(app.quit()).toBe(true);
+    await app.closed;
+    expect(seen).toEqual(["last window closed", "quit app", "quit app"]);
+  });
+
+  test("the session's end waits for the app's handlers, then the app quits", async () => {
+    const app = await createHeadlessApp(() => <Window width={120} height={60}><Text>saving</Text></Window>);
+    const saved: string[] = [];
+    app.onSessionEnd(async ({ reason }) => {
+      await Promise.resolve();
+      saved.push(reason);
+    });
+    await app.bridge.endSession("logoff");
+    expect(saved).toEqual(["logoff"]);
+    await app.closed;
+  });
+});

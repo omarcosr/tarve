@@ -1,6 +1,6 @@
 import type { AppBarEdge, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, setEnvironment, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
 import { applyMediaEvent, quietMediaEvent, type MediaController } from "./media-element";
 import { BunFfiBridge, type NativeBridge } from "./bridge";
@@ -57,8 +57,53 @@ export type { DevOptions } from "./devtools/inspector";
 const childWindowBridges = new WeakSet<NativeBridge>();
 /** Windows opened with `openWindow` share the first window's plugins and their commands. */
 const childPluginHosts = new WeakMap<NativeBridge, PluginHost>();
+/** And its quit, session end, last window and relaunch: they are the app's. */
+const childLifecycles = new WeakMap<NativeBridge, AppLifecycle>();
+
+type HostProcess = { cwd?(): string; env?: Record<string, string | undefined>; exit?(code: number): never; platform?: string };
+const hostProcess = (): HostProcess | undefined => (globalThis as { process?: HostProcess }).process;
+
+/** The directory the program was started in, noted as Tarve loads: a relaunch starts from it. */
+const LAUNCH_DIRECTORY = (() => {
+  // process.cwd() throws once the directory was removed under the process.
+  try { return hostProcess()?.cwd?.(); } catch { return undefined; }
+})();
+
+/**
+ * The file `tarve run` and `tarve dev` mark for a relaunch (supervise.ts), given to the process the
+ * CLI starts as "<nonce>:<file>", the file holding the nonce. The first process to load Tarve with
+ * it is the CLI's app, also through a shim between them (Volta's and Scoop's node.exe start node
+ * as their child), and takes the nonce out of the file and the variable out of the environment: a
+ * process the app starts with the variable all the same (Bun.spawn passes the environment the
+ * process started with) finds no nonce, and relaunches on its own.
+ */
+const RELAUNCH_MARKER = (() => {
+  const host = hostProcess();
+  const value = host?.env?.TARVE_RELAUNCH;
+  if (value === undefined) return undefined;
+  delete host!.env!.TARVE_RELAUNCH;
+  const [, nonce, marker] = /^([^:]+):(.+)$/s.exec(value) ?? [];
+  if (marker === undefined || !existsSync(marker) || readFileSync(marker, "utf8") !== nonce) return undefined;
+  rmSync(marker);
+  return marker;
+})();
+
+/**
+ * What starts the program again for `app.relaunch()`. Under `tarve run` and `tarve dev` the CLI
+ * that started the app runs it again, as the app's temporary build and its place in the terminal
+ * go with this process: the app marks the CLI's file as the relaunch begins (a stop the CLI hears
+ * from then on ends it), then for the start. Elsewhere native starts this program with its
+ * arguments, from the directory it was started in.
+ */
+function relaunchProgram(bridge: NativeBridge): Relauncher | undefined {
+  const marker = RELAUNCH_MARKER;
+  if (marker) return { begin: () => writeFileSync(marker, ""), start: () => writeFileSync(marker, "start") };
+  if (!bridge.relaunch || LAUNCH_DIRECTORY === undefined) return undefined;
+  return { start: () => bridge.relaunch!(LAUNCH_DIRECTORY) };
+}
 import { createPluginHost, type PluginHost } from "./plugins";
 import { quitOnSignal } from "./app/shutdown";
+import { createAppLifecycle, type AppLifecycle, type Relauncher } from "./app/quit";
 import { createOpenRequests } from "./app/open-requests";
 import { createDeviceRequests, type DeviceRequests } from "./app/device";
 import { createNotifications } from "./app/notifications";
@@ -76,6 +121,7 @@ let automationClaimed = false;
 export type { TrayAvailability, TrayMenuItem, TrayOptions, TrayHandle } from "./app/tray";
 export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, FocusOptions, AnnounceOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
+export type { QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent } from "./app/quit";
 export type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import type { TextFieldHandle, WindowFocusChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
@@ -154,6 +200,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   }
   /** A window opened with openWindow: its opener shows the toasts and takes uncaught errors. */
   const openedWindow = !!(options.bridge && childWindowBridges.has(options.bridge));
+  /** Closing this window leaves the app running (`keepRunning`, the first window). */
+  const keepsRunning = options.keepRunning === true && !openedWindow;
   // The system's look is asked for through this app's bridge, when something first reads it.
   if (!openedWindow) setSystemAppearanceSource(bridge.systemAppearance ? () => bridge.systemAppearance!() : undefined);
   /** `appearanceEpoch()` when the committed view compiled: a later one renders it again. */
@@ -241,6 +289,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (options.pointerEvents) tree.document.pointerEvents = true;
     if (options.memoryTrimDelay !== undefined) tree.document.memoryTrimDelay = options.memoryTrimDelay === false ? -1 : options.memoryTrimDelay;
     if (options.lowPower) tree.document.lowPower = true;
+    if (keepsRunning) tree.document.keepRunning = true;
     return tree;
   }
 
@@ -306,6 +355,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let heldAnswer: { sent: number; running: number; expires: number; waitsUntil: number } | undefined;
   let ended = false;
   let closing = false;
+  /** `close` commands sent: under `keepRunning` the app is not closing after one. */
+  let closesSent = 0;
+  function noteCloseSent(): void {
+    closesSent++;
+    if (!keepsRunning) closing = true;
+  }
   let started = false;
   let readySettled = false;
   let closedSettled = false;
@@ -316,8 +371,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let resolveReady!: () => void;
   let rejectReady!: (error: Error) => void;
   let resolveClosed!: () => void;
+  let resolveAppClosed!: () => void;
   const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  /** The window closed: the app's own teardown and its plugins' cleanup follow it. */
   const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
+  /** `app.closed`: with `closed`, or once a relaunch started the program again (an app that exits on it then leaves the new one running). */
+  const appClosed = new Promise<void>((resolve) => { resolveAppClosed = resolve; });
   let resolveJoined!: () => void;
   const joined = new Promise<void>((resolve) => { resolveJoined = resolve; });
   const opens = createOpenRequests({ protocols: options.protocols, fileTypes: options.fileTypes, report: error => reportError(error, { source: "listener", event: "open" }) });
@@ -345,6 +404,22 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   }
   /** Plugin setups and commands; a window opened with `openWindow` reuses its opener's. */
   let pluginHost: PluginHost | undefined = options.bridge ? childPluginHosts.get(options.bridge) : undefined;
+  const lifecycle: AppLifecycle = (options.bridge && childLifecycles.get(options.bridge)) || createAppLifecycle({
+    send: command => sendInternal(command, { source: "bridge", event: command.type }),
+    quit: () => {
+      if (!ended && !closing && sendInternal({ type: "quit" }, { source: "bridge", event: "quit" })) closing = true;
+    },
+    closing: () => ended || closing,
+    update: () => update(),
+    report: (error, source, event) => { reportError(error, { source, event }); },
+    finished: () => appFinished(app),
+    closed: () => appClosed,
+    failed: () => terminalError !== undefined,
+    relaunch: relaunchProgram(bridge),
+    exit: code => { hostProcess()?.exit?.(code); },
+    // No `process` in a browser (the WebAssembly playground).
+    platform: hostProcess()?.platform ?? "browser",
+  });
 
   function reportError(value: unknown, context: Omit<AppErrorEvent, "error">): Error {
     const error = asError(value);
@@ -397,6 +472,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (closedSettled) return;
     closedSettled = true;
     resolveClosed();
+    const relaunch = lifecycle.relaunchSettled();
+    if (relaunch) void relaunch.then(resolveAppClosed);
+    else resolveAppClosed();
   }
 
   function sendInternal(command: NativeCommand, context: Omit<AppErrorEvent, "error">): boolean {
@@ -1141,27 +1219,34 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (!ended && committed && event.type === "closeRequest" && !backTaken) {
       const targetId = committed.document.root.id;
       const handler = committed.handlers.get(targetId)?.onCloseRequest;
+      const closeWindow = (): void => {
+        if (sendInternal({ type: "close" }, { source: "bridge", event: "closeRequest:close", targetId })) noteCloseSent();
+      };
       if (!handler) {
         if (options.closeBehavior === "hide") {
           sendInternal({ type: "window", action: "hide" }, { source: "bridge", event: "closeRequest:hide", targetId });
           sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest", targetId });
-        } else if (sendInternal({ type: "close" }, { source: "bridge", event: "closeRequest:close", targetId })) closing = true;
+        } else closeWindow();
       } else {
         let defaultPrevented = false;
         const closeRequest = {
           get defaultPrevented(): boolean { return defaultPrevented; },
           preventDefault(): void { defaultPrevented = true; },
         };
+        const closesBefore = closesSent;
         const succeeded = invokeHandler("closeRequest", targetId, handler as (...args: never[]) => void, closeRequest as never);
+        // The handler closed the window itself (`app.close()`): no second decision.
+        const decided = closing || closesSent !== closesBefore;
         if (!succeeded) {
-          if (!closing) sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest", targetId });
-        } else if (!closing && defaultPrevented) {
+          if (!decided) sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest", targetId });
+        } else if (!decided && defaultPrevented) {
           if (sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest", targetId })) update();
-        } else if (!closing) {
-          if (sendInternal({ type: "close" }, { source: "bridge", event: "closeRequest:close", targetId })) closing = true;
+        } else if (!decided) {
+          closeWindow();
         }
       }
     }
+    if (!ended && (event.type === "lastWindowClosed" || event.type === "sessionEnd" || event.type === "sessionEndExpired")) lifecycle.event(event);
 
     if (!ended && (event.type === "tray" || event.type === "trayMenu" || event.type === "trayAvailability" || event.type === "notificationClick")) {
       const run = (name: string, handler: (() => void) | undefined): boolean => {
@@ -1376,7 +1461,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
   const app: AppHandle = {
     ready,
-    closed,
+    closed: appClosed,
     get error() {
       return terminalError;
     },
@@ -1469,6 +1554,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const childBridge = windowBridge(id);
       childWindowBridges.add(childBridge);
       if (pluginHost) childPluginHosts.set(childBridge, pluginHost);
+      childLifecycles.set(childBridge, lifecycle);
       return createApp(windowView, {
         debug: options.debug, renderer: options.renderer, componentAdapters: options.componentAdapters,
         onError: options.onError, maxFps: options.maxFps, msaa: options.msaa, textRendering: options.textRendering, lowPower: options.lowPower, ...rest,
@@ -1479,8 +1565,13 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     close(): void {
       if (ended || closing) return;
       sendPublic({ type: "close" });
-      closing = true;
+      noteCloseSent();
     },
+    quit: () => lifecycle.quit("app"),
+    onQuitRequest: handler => lifecycle.onQuitRequest(handler),
+    onLastWindowClosed: listener => lifecycle.onLastWindowClosed(listener),
+    onSessionEnd: handler => lifecycle.onSessionEnd(handler),
+    relaunch: relaunchOptions => lifecycle.relaunch(relaunchOptions),
     focus(id: string, options?: FocusOptions): void {
       if (!ended) sendAfterRender(options?.preventScroll ? { type: "focus", id, preventScroll: true } : { type: "focus", id });
     },
@@ -1830,6 +1921,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   if (!pluginHost && options.plugins?.length) {
     pluginHost = createPluginHost(options.plugins, {
       app,
+      closed,
       request: (command, timeoutMs) => requests.request(command, timeoutMs),
       report: (error, event) => { reportError(error, { source: "plugin", event }); },
     });
@@ -1887,7 +1979,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   }
 
   if (!ended) commitLifecycle(committed.refs);
-  if (!ended && !openedWindow) quitOnSignal(app, appFinished(app));
+  if (!ended && !openedWindow) quitOnSignal(() => lifecycle.quit("signal"), appFinished(app));
   if (controlAddress && !ended) attachControl(controlAddress, { app, root: () => committed?.document.root });
   if (automation && !ended) void runAutomation(app, automation);
   return app;

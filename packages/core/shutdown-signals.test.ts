@@ -1,4 +1,4 @@
-// A stop signal closes a real app (hidden native window, CPU renderer) as app.close() does: on
+// A stop signal quits a real app (hidden native window, CPU renderer) as app.quit() does: on
 // Bun and Node.js under `tarve run`, and on txiki.js. One native app per process.
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
@@ -27,16 +27,20 @@ const directories: string[] = [];
 afterAll(() => { for (const directory of directories) rmSync(directory, { recursive: true, force: true }); });
 
 interface FixtureOptions {
+  /** The app closes itself once ready (app.close()), and its plugin's cleanup lasts until a stop signal came. */
+  closes?: boolean;
   /** The plugin's cleanup never ends. */
   hang?: boolean;
   /** The app listens to the terminal's stop itself: on the second one it saves, then exits with 7. */
   listens?: boolean;
   /** Started by render(), as `tarve dev` reloads it, instead of createApp(). */
   render?: boolean;
+  /** The app's onQuitRequest keeps it running. */
+  vetoes?: boolean;
 }
 
 /** An app whose close request is always refused, with a plugin whose onClosed cleanup is async. */
-function fixture({ hang = false, listens = false, render = false }: FixtureOptions = {}): string {
+function fixture({ closes = false, hang = false, listens = false, render = false, vetoes = false }: FixtureOptions = {}): string {
   const directory = mkdtempSync(join(work, "signals-"));
   directories.push(directory);
   const core = resolve(import.meta.dirname, "src").replaceAll("\\", "/");
@@ -44,6 +48,7 @@ function fixture({ hang = false, listens = false, render = false }: FixtureOptio
 import { join } from "node:path";
 import { createApp, definePlugin, render, Text, Window } from "${core}/index.ts";
 import { jsx } from "${core}/jsx-runtime.ts";
+import { stoppedBySignal } from "${core}/app/shutdown.ts";
 const lines: string[] = [];
 const note = (line: string) => { lines.push(line); writeFileSync(join(process.cwd(), ${JSON.stringify(LOG)}), lines.join("\\n")); };
 const cleanup = definePlugin({
@@ -51,6 +56,7 @@ const cleanup = definePlugin({
   setup(ctx) {
     ctx.onClosed(async () => {
       await new Promise(resolve => setTimeout(resolve, 20));
+      ${closes ? "await new Promise<void>(resolve => { const timer = setInterval(() => { if (stoppedBySignal()) { clearInterval(timer); resolve(); } }, 10); });" : ""}
       note("plugin onClosed");
       ${hang ? "setInterval(() => {}, 1000); await new Promise(() => {});" : ""}
     });
@@ -64,7 +70,8 @@ const view = () => jsx(Window, {
 process.on("exit", code => note("exit " + code));
 ${render ? `await render(view, { headless: true, renderer: "cpu", plugins: [cleanup] });` : `const app = createApp(view, { headless: true, renderer: "cpu", plugins: [cleanup] });
 void app.closed.then(() => note("app.closed"));
-await app.ready;`}
+await app.ready;
+${vetoes ? `app.onQuitRequest(request => { note("quitRequest " + request.reason); request.preventDefault(); });` : ""}`}
 ${listens ? `let signals = 0;
 setInterval(() => {}, 1000);
 process.on(${JSON.stringify(TERMINAL_SIGNAL)}, async () => {
@@ -75,6 +82,7 @@ process.on(${JSON.stringify(TERMINAL_SIGNAL)}, async () => {
   process.exit(7);
 });` : ""}
 note("ready");
+${closes ? "app.close();" : ""}
 `);
   return directory;
 }
@@ -199,7 +207,7 @@ async function stopOnce(argv: (directory: string) => string[] | Promise<string[]
   await logged(directory, "ready", app);
   app.stop(signal);
   const exited = await exitCode(app, directory);
-  // Closed as app.close() does: the refused close request is never asked; cleanup, then exit.
+  // Quit as app.quit() does: the refused close request is never asked; cleanup, then exit.
   const closed = options.render ? CLOSED.filter(line => line !== "app.closed") : CLOSED;
   expect({ log: readLog(directory), exited }).toEqual({ log: [...closed, `exit ${code}`], exited: code });
 }
@@ -284,6 +292,28 @@ for (const [runtime, flags] of [["Bun", []], ["Node.js", ["--runtime", "node"]]]
     await stopOnce(directory => [process.execPath, cli, "dev", join(directory, "app.ts"), ...flags], "terminal", TERMINAL_EXIT, {}, { render: true });
   }, 60_000);
 }
+
+test.skipIf(!hasNative)("an app whose onQuitRequest keeps it stays running, and a second signal exits at once", async () => {
+  const directory = fixture({ vetoes: true });
+  const app = await start([process.execPath, join(directory, "app.ts")], directory);
+  await logged(directory, "ready", app);
+  app.stop("terminal");
+  expect(await logged(directory, "quitRequest signal", app)).toEqual(["ready", "quitRequest signal"]);
+  await afterCopies();
+  expect(app.running()).toBe(true);
+  app.stop("terminal");
+  const exited = await exitCode(app, directory);
+  expect({ log: readLog(directory), exited }).toEqual({ log: ["ready", "quitRequest signal", `exit ${TERMINAL_EXIT}`], exited: TERMINAL_EXIT });
+}, 60_000);
+
+test.skipIf(!hasNative)("a stop signal after the app closed itself, while its cleanup runs, exits as the signal says once the cleanup ran", async () => {
+  const directory = fixture({ closes: true });
+  const app = await start([process.execPath, join(directory, "app.ts")], directory);
+  await logged(directory, "app.closed", app);
+  app.stop("terminal");
+  const exited = await exitCode(app, directory);
+  expect({ log: readLog(directory), exited }).toEqual({ log: [...CLOSED, `exit ${TERMINAL_EXIT}`], exited: TERMINAL_EXIT });
+}, 60_000);
 
 test.skipIf(!hasNative)("a second signal while the app shuts down exits at once", async () => {
   const directory = fixture({ hang: true });

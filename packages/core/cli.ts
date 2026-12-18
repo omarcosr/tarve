@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { resolveAppMetadata, runtimeMetadata } from "./package-metadata";
 import { build, smolExecArgv } from "./build";
 import { devNode, runNode } from "./node-dev";
-import { superviseStop } from "./supervise";
+import { runRelaunched, superviseStop } from "./supervise";
 import { selectRuntime } from "./runtime-select";
 import { frameworkPreloads } from "./framework-plugins";
 import { generateUpdateKeys, release } from "./updates-build";
@@ -251,8 +251,8 @@ async function main(): Promise<number> {
   const smol = values.smol ? smolExecArgv("bun") : [];
   const env = bunRunEnv();
   return command === "dev"
-    ? forward(process.execPath, [...smol, ...frameworkPreloads(app), "--hot", app], { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
-    : forward(process.execPath, [...smol, ...frameworkPreloads(app), app], env);
+    ? runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), "--hot", app], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
+    : runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), app], env), env);
 }
 
 /**
