@@ -41,8 +41,10 @@ fn screen_list(event_loop: &ActiveEventLoop, monitors: &[winit::monitor::Monitor
         .collect()
 }
 
-/// Set by the window procedure when monitors or work areas may have changed (Windows:
-/// `WM_SETTINGCHANGE` with `SPI_SETWORKAREA`, `WM_DISPLAYCHANGE`, `WM_DPICHANGED`).
+/// Set when monitors or work areas may have changed: by the window procedure on Windows
+/// (`WM_SETTINGCHANGE` with `SPI_SETWORKAREA`, `WM_DISPLAYCHANGE`, `WM_DPICHANGED`); on Linux by a
+/// scale change and, while the app follows `screens`, by RandR or the compositor's outputs
+/// (crate::system_state).
 static SCREENS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The screens the last `screensChange` reported.
 static LAST_SCREENS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
@@ -51,7 +53,7 @@ static LAST_SCREENS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(Non
 /// (a window's refresh rate: `App::sync_display_rate`).
 static DISPLAY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub(crate) fn screens_maybe_changed() {
     SCREENS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     DISPLAY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -1064,6 +1064,17 @@ export type NativeCommand =
    * `unregisterAll`; answered by `globalHotkey`. `description` says what it does, in the Wayland portal's dialog.
    */
   | { type: "globalHotkey"; requestId: string; action: "register" | "unregister" | "unregisterAll"; accelerator?: string; description?: string }
+  /**
+   * Whether the system starts the app at sign-in (no `enabled`), or turn it on or off: the Run value `id` under HKCU (the
+   * Windows setup's), a packaged app's StartupTask, a Linux XDG autostart entry `<id>.desktop` running `command`. Answered by `startAtLogin`.
+   */
+  | { type: "startAtLogin"; requestId: string; id: string; name?: string; command?: string[]; enabled?: boolean }
+  /** Keep the system (`system`) and the screen (`display`, which keeps the system too) awake while set; both false releases it. Answered by `keepAwake`. */
+  | { type: "keepAwake"; requestId: string; system?: boolean; display?: boolean; name?: string; reason?: string }
+  /** The system topics this window's app follows now: a newly listed one reports its state at once and on every change; one left out stops (no watch runs for it). */
+  | { type: "systemWatch"; topics: SystemTopic[] }
+  /** One topic's state now, answered by that topic's event with the same `requestId`. */
+  | { type: "systemState"; requestId: string; topic: Exclude<SystemTopic, "memory" | "screens"> }
   /** The app's answer to each `wheel` event: `consumed` when its handler called `preventDefault()`. The turn scrolls once all its events are answered and none consumed it. */
   | { type: "wheelResult"; seq: number; consumed: boolean }
   /** The app's answer to a `context` event with a `seq`: `prevented` when its handler called `preventDefault()`, which keeps the built-in edit menu shut. */
@@ -1086,6 +1097,31 @@ export type NativeCommand =
 export interface SystemColors {
   canvas: string; canvasText: string; highlight: string; highlightText: string;
   buttonFace: string; buttonText: string; grayText: string; linkText: string;
+}
+/** What `systemWatch` follows: power, battery, network, memory pressure, the locale and the monitors (`screensChange`). */
+export type SystemTopic = "power" | "battery" | "network" | "memory" | "locale" | "screens";
+/** `supported: false` (with `error`) where the platform, or this system, has no such source. */
+export interface NativeSystemSupport { supported: boolean; error?: string }
+/** On battery (DC power) or on AC; null where the system does not tell. */
+export interface NativePowerState extends NativeSystemSupport { onBattery?: boolean | null }
+/**
+ * The battery as the DOM Battery Status API has it: `level` 0–1, `charging` (on external power), `chargingTime`
+ * (seconds to full, 0 when full) and `dischargingTime` (seconds to empty), null where unknown; `present: false` without one.
+ */
+export interface NativeBatteryStatus extends NativeSystemSupport {
+  present?: boolean; level?: number | null; charging?: boolean; chargingTime?: number | null; dischargingTime?: number | null;
+}
+/** `online`: the system reports internet access; `metered`: the connection costs by use (null where the system does not tell). */
+export interface NativeNetworkStatus extends NativeSystemSupport { online?: boolean; metered?: boolean | null }
+/**
+ * The user's languages (preferred first) and regional formats, BCP 47 tags: `formatLocale` is the locale the formats
+ * follow, `region` the user's country. Patterns in Unicode (CLDR) date pattern syntax, with the user's own changes to
+ * them; `longDate` null where the system has none (Linux). `firstDayOfWeek` 1 Monday … 7 Sunday; `currency` ISO 4217.
+ */
+export interface NativeSystemLocale extends NativeSystemSupport {
+  languages?: string[]; formatLocale?: string; region?: string | null;
+  shortDate?: string; longDate?: string | null; shortTime?: string; longTime?: string; hour12?: boolean; firstDayOfWeek?: number;
+  decimalSeparator?: string; groupSeparator?: string; currency?: string | null; currencySymbol?: string;
 }
 /** The OS colour scheme and accent colour (`systemAppearance` event, `tarve_system_appearance`). */
 export interface NativeSystemAppearance {
@@ -1233,7 +1269,10 @@ type NativeEventBody =
   }
   /** `windowScreen`: index in `screens` of the monitor the window is on (`null` where unknown). */
   | { type: "screens"; requestId: string; screens: ScreenInfo[]; cursor: { x: number; y: number } | null; windowScreen?: number | null }
-  /** The monitors changed (Windows: one added or removed, resolution, scale, work area). */
+  /**
+   * The monitors changed: one added or removed, resolution, scale, work area (Windows, always); Linux while the app
+   * follows `screens` (RandR on X11, the compositor's outputs on Wayland).
+   */
   | { type: "screensChange"; screens: ScreenInfo[] }
   | { type: "closeRequest" }
   /** Under `keepRunning`: the app's last open window closed; the app keeps running. */
@@ -1423,6 +1462,16 @@ type NativeEventBody =
   | { type: "globalHotkey"; requestId: string; supported: boolean; registered: boolean; code?: GlobalHotkeyErrorCode; error?: string; trigger?: string }
   /** A registered global hotkey was pressed, whichever app had focus. */
   | { type: "globalHotkeyPress"; accelerator: string }
+  /** Whether the system starts the app at sign-in, after the change asked for (`error` when it could not be made). */
+  | { type: "startAtLogin"; requestId: string; supported: boolean; enabled: boolean; error?: string }
+  | { type: "keepAwake"; requestId: string; supported: boolean; error?: string }
+  /** Power, followed (`systemWatch`) or answering `systemState`; `event` when the system is about to suspend or has resumed. */
+  | ({ type: "power"; requestId?: string; event?: "suspend" | "resume" } & NativePowerState)
+  | ({ type: "battery"; requestId?: string } & NativeBatteryStatus)
+  | ({ type: "network"; requestId?: string } & NativeNetworkStatus)
+  /** Memory is low (`low`), or no longer is: Windows' memory resource notifications, Linux's memory pressure (PSI) or available memory. */
+  | ({ type: "memoryPressure"; low: boolean } & NativeSystemSupport)
+  | ({ type: "locale"; requestId?: string } & NativeSystemLocale)
   /** A plugin's native library called `tarve_plugin_emit` (`data`: base64). */
   | { type: "pluginEvent"; channel: string; data: string }
   /** Links and files the OS asked the app to open (Android VIEW intents); `initial` for the launch's own. */

@@ -15,6 +15,7 @@ import { installFolderName, parseInstallerConfig, type SetupManifest } from "./s
 import type { BuildOptions } from "./build";
 import { addOverlay } from "./src/exe-overlay";
 import { runtimeHost } from "./src/host";
+import { setupAppId } from "./src/install-record";
 
 export interface SetupPackageOptions extends PackageOptions {
   /** Runtime of the installer executable (default: the one `tarve` runs on; txiki for the smallest installer). */
@@ -55,7 +56,7 @@ export function setupManifest(executable: string, metadata: AppMetadata, options
     protocols: options.protocols ? [...options.protocols] : undefined,
     fileTypes: options.fileTypes ? [...options.fileTypes] : undefined,
   });
-  const appId = metadata.appId ?? (metadata.name.replace(/[^A-Za-z0-9.]+/g, "").replace(/^[^A-Za-z]+/, "") || "TarveApp");
+  const appId = metadata.appId ?? setupAppId(metadata.name);
   const homepage = config.homepage ?? (typeof found?.manifest.homepage === "string" ? found.manifest.homepage : undefined);
   const beside = files.map(file => ({ name: file.name, size: statSync(file.path).size }));
   return {

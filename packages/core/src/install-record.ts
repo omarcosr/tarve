@@ -5,6 +5,11 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
+/** The id the setup registers an app under (the Apps & features key, the Run value) when its package.json names no `appId`. */
+export function setupAppId(name: string): string {
+  return name.replace(/[^A-Za-z0-9.]+/g, "").replace(/^[^A-Za-z]+/, "") || "TarveApp";
+}
+
 /** The installer's record in the install folder. */
 export const SETUP_STATE_NAME = "tarve-setup.json";
 export const UNINSTALLER_NAME = "Uninstall.exe";

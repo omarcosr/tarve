@@ -161,7 +161,8 @@ export function createNativeRequests({ send, reportError, closedError }: NativeR
     webSignIn,
     permissions,
     settle(event) {
-      if (!("requestId" in event)) return;
+      // A followed topic's events (`power`, `locale`, …) carry none: only answers to reads do.
+      if (!("requestId" in event) || event.requestId === undefined) return;
       const item = pending.get(event.requestId);
       if (!item) return;
       if (item.timer) clearTimeout(item.timer);

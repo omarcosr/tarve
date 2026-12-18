@@ -17,6 +17,7 @@ import { type DevOptions } from "../devtools/inspector";
 import { type TarvePlugin } from "../plugins";
 import { type OpenFilesListener, type OpenUrlListener } from "./open-requests";
 import { type KeepAlive, type KeepAliveOptions, type SecureStore, type AuthenticateOptions, type AuthenticateResult, type PositionOptions, type PositionResult, type ShareOptions, type ShareResult, type SpeechOptions, type SpeechSession } from "./device";
+import type { BatteryStatus, KeepAwakeHold, KeepAwakeOptions, MemoryPressure, NetworkStatus, PowerChange, PowerState, StartAtLoginOptions, StartAtLoginResult, SystemLocale } from "./system-state";
 import type { FileTypeAssociation } from "../associations";
 import type { AppPerformance } from "./performance";
 import type { ScrollIntoViewOptions } from "../refs";
@@ -684,11 +685,75 @@ export interface AppHandle {
    */
   startDrag(id: string, data: DragOutData, options?: DragOutOptions): Promise<DragOutResult>;
   /**
-   * Called with every monitor when they change (Windows): one added or removed, a resolution or
-   * scale change, or a work area moved by the taskbar or an AppBar. Event-driven, once for each
-   * burst of system notifications that leaves the screens different. Returns the unsubscribe.
+   * Called with every monitor when they change: one added or removed, a resolution or scale
+   * change, or (Windows) a work area moved by the taskbar or an AppBar. Event-driven, once for each
+   * burst of system notifications that leaves the screens different: Windows' display messages;
+   * on Linux RandR (X11) or the compositor's outputs (Wayland), followed only while a listener is
+   * subscribed. macOS: not supported (never called). Returns the unsubscribe.
    */
   onScreensChange(listener: (screens: ScreenInfo[]) => void): () => void;
+  /**
+   * Whether the system starts the app when the user signs in: the Run value the Windows setup
+   * writes (HKCU, named by the app id; off when the user turned it off in Task Manager), a packaged
+   * (MSIX) app's StartupTask (`tarve package --format msix` with package.json `tarve.startAtLogin`),
+   * a Linux XDG autostart entry (the user's, else a system-wide one of the same name, which turning
+   * it off hides). `{ supported: false }` on macOS.
+   */
+  startAtLogin(options?: Pick<StartAtLoginOptions, "id">): Promise<StartAtLoginResult>;
+  /**
+   * Turns starting at sign-in on or off, at run time (a settings toggle): this executable (and its
+   * script under a runtime) with `args`. Turning it on clears the user's earlier "off" in Task
+   * Manager; a packaged app's StartupTask the user turned off stays off (`error` says so).
+   */
+  setStartAtLogin(enabled: boolean, options?: StartAtLoginOptions): Promise<StartAtLoginResult>;
+  /**
+   * Keeps the system from sleeping while held, and the screen on too with `display`: the window
+   * thread's execution state on Windows. On Linux a logind `sleep:idle` block inhibitor, and what the
+   * desktop honours: GNOME's session manager (and MATE's, Cinnamon's, Budgie's, which share its
+   * interface) for suspend and, with `display`, idle; `org.freedesktop.PowerManagement` (KDE Plasma,
+   * Xfce) for suspend; `org.freedesktop.ScreenSaver` for `display` elsewhere. A desktop with none of
+   * these that suspends through logind as the user honours the inhibitor only from systemd 257 on.
+   * `supported: false` with `error` when nothing could hold the system; `error` names any of these
+   * that failed. Holds add up until each is released; closing the window releases them.
+   * On Windows devices with Modern Standby a hold without `display` may not keep the system out of
+   * standby once the display turns off; a `display` hold keeps the screen on, and so the system
+   * awake. Sleep the user asks for (power button, lid, Start > Sleep) ends every hold.
+   * `{ supported: false }` on macOS.
+   */
+  keepAwake(options?: KeepAwakeOptions): KeepAwakeHold;
+  /** On battery or on AC now. */
+  powerState(): Promise<PowerState>;
+  /**
+   * Called with the power state now, then whenever it changes (AC plugged or unplugged) and when the
+   * system is about to suspend (`event: "suspend"`) or resumed (`"resume"`): powrprof notifications
+   * on Windows; logind `PrepareForSleep` and UPower on Linux, where a logind delay inhibitor holds
+   * the suspend until the app took the event, at most 2 s. Returns the unsubscribe.
+   */
+  onPowerChange(listener: (state: PowerChange) => void): () => void;
+  /** The battery now (Windows `GetSystemPowerStatus`, UPower's display device on Linux). */
+  battery(): Promise<BatteryStatus>;
+  /**
+   * Called with the battery now, then on its changes: on Linux every change UPower reports (level,
+   * charging, estimates); on Windows when the power source (AC or battery) or the percentage changes,
+   * the only battery changes Windows tells of, so `dischargingTime` is as of the last of those.
+   * Returns the unsubscribe.
+   */
+  onBatteryChange(listener: (state: BatteryStatus) => void): () => void;
+  /** Online (internet access) and metered now: the internet connection profile on Windows, NetworkManager on Linux. */
+  network(): Promise<NetworkStatus>;
+  /** Called with the network now, then whenever it goes online or offline or its cost changes. Returns the unsubscribe. */
+  onNetworkChange(listener: (state: NetworkStatus) => void): () => void;
+  /**
+   * Called with whether memory is low now, then when that changes: Windows' memory resource
+   * notifications; on Linux the kernel's memory pressure (a PSI trigger), or available memory under
+   * 5 % (`/proc/meminfo`, read every 5 s while subscribed) where PSI triggers are not open to the user.
+   * Returns the unsubscribe.
+   */
+  onMemoryPressure(listener: (state: MemoryPressure) => void): () => void;
+  /** The user's languages and regional formats (see `SystemLocale`). */
+  locale(): Promise<SystemLocale>;
+  /** Called with the locale now, then when the user changes their regional settings (Windows; Linux sessions set it at sign-in). Returns the unsubscribe. */
+  onLocaleChange(listener: (locale: SystemLocale) => void): () => void;
   /**
    * Shows a system tray icon (Windows, Linux); `onAvailability` / `availability()` say whether it can be seen.
    * Icons with different `id`s show side by side; a call with an id already shown (default `"tray"`) replaces

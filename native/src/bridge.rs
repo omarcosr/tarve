@@ -337,6 +337,19 @@ struct Queue {
     events: VecDeque<(std::time::Instant, Vec<u8>)>,
     /// The frequent events as records, for a host that reads them (`binaryEvents`).
     records: Option<Records>,
+    /// How many events were ever queued and taken: the n-th queued (from 1) is taken once
+    /// `taken >= n`.
+    queued: u64,
+    taken: u64,
+    /// Threads in [`Events::wait_taken`]: a take wakes them only while there are any.
+    awaiting_take: usize,
+}
+impl Queue {
+    fn pop(&mut self) -> Option<(std::time::Instant, Vec<u8>)> {
+        let event = self.events.pop_front()?;
+        self.taken += 1;
+        Some(event)
+    }
 }
 impl Events {
     pub(crate) fn new(records: bool) -> Result<Self, String> {
@@ -344,6 +357,9 @@ impl Events {
             queue: Mutex::new(Queue {
                 events: VecDeque::new(),
                 records: records.then(Records::default),
+                queued: 0,
+                taken: 0,
+                awaiting_take: 0,
             }),
             wake: Condvar::new(),
             wake_pipe: Mutex::new(WakePipe::new()?),
@@ -357,8 +373,13 @@ impl Events {
     }
 
     pub fn push(&self, event: impl Into<Event>) {
+        self.push_numbered(event);
+    }
+
+    /// Queues `event`: its number, for [`Events::wait_taken`].
+    pub(crate) fn push_numbered(&self, event: impl Into<Event>) -> u64 {
         let event = event.into();
-        let should_wake = {
+        let (should_wake, number) = {
             let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
             // Under the lock: a record names the strings the records queued before it defined.
             let bytes = match (&event, queue.records.as_mut()) {
@@ -369,7 +390,8 @@ impl Events {
             };
             let was_empty = queue.events.is_empty();
             queue.events.push_back((std::time::Instant::now(), bytes));
-            was_empty
+            queue.queued += 1;
+            (was_empty, queue.queued)
         };
         // Every waiter (tarve_wait_event, tarve_wait_event_ready) sees the push; none waits on a timer.
         self.wake.notify_all();
@@ -380,6 +402,31 @@ impl Events {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .signal();
+        }
+        number
+    }
+
+    /// Blocks until the host took the event numbered `number` ([`Events::push_numbered`]), at
+    /// most `bound`: true when it did. Woken by the take itself.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "false positive: the guard is handed to the condvar wait"
+    )]
+    pub(crate) fn wait_taken(&self, number: u64, bound: std::time::Duration) -> bool {
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue.awaiting_take += 1;
+        let (mut queue, _) = self
+            .wake
+            .wait_timeout_while(queue, bound, |queue| queue.taken < number)
+            .unwrap_or_else(|p| p.into_inner());
+        queue.awaiting_take -= 1;
+        queue.taken >= number
+    }
+
+    /// After a take: wakes the threads waiting to hear of it ([`Events::wait_taken`]).
+    fn taken(&self, awaited: bool) {
+        if awaited {
+            self.wake.notify_all();
         }
     }
 
@@ -416,8 +463,10 @@ impl Events {
         if data.len() > capacity as usize {
             return Ok(-(data.len() as i32));
         }
-        let (queued, data) = queue.events.pop_front().unwrap();
+        let (queued, data) = queue.pop().unwrap();
+        let awaited = queue.awaiting_take > 0;
         drop(queue);
+        self.taken(awaited);
         note_event_taken();
         crate::stats::record_event_wait(queued);
         // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.
@@ -449,7 +498,7 @@ impl Events {
                 }
                 break;
             }
-            let (queued, data) = queue.events.pop_front().unwrap();
+            let (queued, data) = queue.pop().unwrap();
             crate::stats::record_event_wait(queued);
             let mut header = [0; BATCH_HEADER];
             header[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
@@ -465,7 +514,9 @@ impl Events {
             written += size;
         }
         let emptied = queue.events.is_empty();
+        let awaited = written > 0 && queue.awaiting_take > 0;
         drop(queue);
+        self.taken(awaited);
         // Idle: the pages of what the window freed for this thread go back now. A batch that
         // emptied the queue is the bridge's last call until native wakes it again.
         if emptied {
@@ -476,6 +527,38 @@ impl Events {
         }
         note_event_taken();
         Ok(written as i32)
+    }
+
+    /// A queue for the tests of what pushes events.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Arc<Events> {
+        Arc::new(Events::new(false).expect("wake pipe"))
+    }
+
+    /// Takes the queued events as JSON, waiting up to `timeout` for the first one.
+    #[cfg(test)]
+    pub(crate) fn take_json(&self, timeout: std::time::Duration) -> Vec<serde_json::Value> {
+        self.wait_ready(timeout);
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let taken: Vec<serde_json::Value> = std::iter::from_fn(|| queue.pop())
+            .map(|(_, bytes)| serde_json::from_slice(&bytes).expect("a JSON event"))
+            .collect();
+        let awaited = !taken.is_empty() && queue.awaiting_take > 0;
+        drop(queue);
+        self.taken(awaited);
+        taken
+    }
+
+    /// The queued events as JSON, left queued, waiting up to `timeout` for the first one.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn queued_json(&self, timeout: std::time::Duration) -> Vec<serde_json::Value> {
+        self.wait_ready(timeout);
+        let queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue
+            .events
+            .iter()
+            .map(|(_, bytes)| serde_json::from_slice(bytes).expect("a JSON event"))
+            .collect()
     }
 
     fn wake_pipe_name(&self) -> String {
@@ -929,8 +1012,10 @@ pub unsafe extern "C" fn tarve_wait_event(ptr: *mut u8, capacity: u32) -> i32 {
         if data.len() > capacity as usize {
             return Ok(-(data.len() as i32));
         }
-        let (queued, data) = queue.events.pop_front().unwrap();
+        let (queued, data) = queue.pop().unwrap();
+        let awaited = queue.awaiting_take > 0;
         drop(queue);
+        events.taken(awaited);
         note_event_taken();
         crate::stats::record_event_wait(queued);
         // SAFETY: caller owns a writable buffer of capacity bytes; length checked above.

@@ -164,6 +164,55 @@ pub struct GlobalHotkey {
     pub description: Option<String>,
 }
 
+/// `startAtLogin()` (no `enabled`) and `setStartAtLogin(enabled)`: the entry that has the system
+/// start the app at sign-in (crate::system_state); answered by a `startAtLogin` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub struct StartAtLogin {
+    pub request_id: String,
+    /// Names the entry: the Windows Run value, the Linux autostart file.
+    pub id: String,
+    /// The autostart entry's display name; Windows lists Run values by `id`.
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub name: String,
+    /// What the system runs: the executable, then its arguments.
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `keepAwake(...)`: the system kept awake (`system`), the screen on too (`display`), or neither
+/// (released); answered by a `keepAwake` event.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub struct KeepAwake {
+    pub request_id: String,
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub display: bool,
+    /// Who holds it and why, where the system lists the holds (Linux inhibitors).
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub name: String,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub reason: String,
+}
+
+/// One topic's state now (`power`, `battery`, `network`, `locale`), answered by that topic's
+/// event carrying `request_id`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemState {
+    pub request_id: String,
+    pub topic: String,
+}
+
 /// Android: a sign-in page in the system WebView; answered by a `webSignIn` event.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

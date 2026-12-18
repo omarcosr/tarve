@@ -1238,6 +1238,10 @@ fn install_dpi_scaled_size(window: &Window, main: bool, maximize_button: bool) {
                 if wparam as u32 == windows_sys::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA {
                     crate::window_ext::screens_maybe_changed();
                 }
+                // SAFETY: a WM_SETTINGCHANGE's lParam: null or a NUL-terminated string.
+                if unsafe { crate::system_state::is_intl_change(lparam) } {
+                    crate::system_state::locale_changed();
+                }
             }
             windows_sys::Win32::UI::WindowsAndMessaging::WM_DWMCOLORIZATIONCOLORCHANGED
             | windows_sys::Win32::UI::WindowsAndMessaging::WM_SYSCOLORCHANGE
@@ -1467,12 +1471,36 @@ pub(crate) struct EventSink {
 }
 
 impl EventSink {
+    /// The main window's sink into `events`, for the tests of what pushes events.
+    #[cfg(test)]
+    pub(crate) fn for_tests(events: Arc<Events>) -> EventSink {
+        EventSink {
+            events,
+            window: None,
+        }
+    }
+
     pub(crate) fn push(&self, event: impl Into<Event>) {
+        self.events.push(self.tagged(event));
+    }
+
+    /// Pushes `event` and waits until the app took it, at most `bound`: true when it did.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn push_and_wait_taken(
+        &self,
+        event: impl Into<Event>,
+        bound: std::time::Duration,
+    ) -> bool {
+        let number = self.events.push_numbered(self.tagged(event));
+        self.events.wait_taken(number, bound)
+    }
+
+    fn tagged(&self, event: impl Into<Event>) -> Event {
         let mut event = event.into();
         if let Some(window) = &self.window {
             event.set_window(window);
         }
-        self.events.push(event);
+        event
     }
 
     /// Bytes for an event: a handle the host takes, or base64 (`crate::byte_handles::event_value`).
@@ -1924,6 +1952,13 @@ impl ApplicationHandler<Command> for Host {
         }
         self.settle(event_loop);
     }
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        // The monitors' watch uses the loop's Wayland display: it ends before the loop does.
+        self.main.system = crate::system_state::SystemState::new();
+        for (_, app) in &mut self.others {
+            app.system = crate::system_state::SystemState::new();
+        }
+    }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(change) = crate::window_ext::screens_change(event_loop) {
             for (_, app) in &mut self.others {
@@ -1986,6 +2021,9 @@ impl ApplicationHandler<Command> for Host {
             // Every window's `about_to_wait`, which follows, reads the appearance again.
             #[cfg(target_os = "linux")]
             Command::SystemAppearanceChanged => {}
+            // `about_to_wait`, which follows, reads the monitors again.
+            #[cfg(target_os = "linux")]
+            Command::ScreensChanged => {}
             #[cfg(windows)]
             Command::EditMenuTick => {
                 self.main.about_to_wait(event_loop);
@@ -2189,6 +2227,7 @@ impl App {
             global_hotkeys: None,
             taskbar: Default::default(),
             thumbnail_buttons: Vec::new(),
+            system: crate::system_state::SystemState::new(),
             media: Default::default(),
             videos,
             surfaces,
@@ -2490,6 +2529,9 @@ struct App {
     taskbar: crate::taskbar::Button,
     /// The window's thumbnail toolbar buttons (crate::thumb_bar).
     thumbnail_buttons: Vec<crate::protocol::jump_list::ThumbnailButton>,
+    /// The system state this window's app follows and its keep-awake hold (`systemWatch`,
+    /// `keepAwake`); dropped with the window.
+    system: crate::system_state::SystemState,
     media: crate::media::Media,
     /// `<video>` elements: the platform decoder and the pictures it hands the tree.
     videos: crate::video::Videos,
@@ -6336,6 +6378,34 @@ impl ApplicationHandler<Command> for App {
                     })
                     .request(request);
             }
+            Command::StartAtLogin(request) => {
+                crate::system_state::start_at_login(request, &self.events)
+            }
+            Command::KeepAwake(request) => self.system.keep_awake(request, &self.events),
+            Command::SystemWatch { topics } => {
+                // Linux follows the monitors on a thread of its own, which wakes the loop.
+                #[cfg(target_os = "linux")]
+                let (wake, wayland): (crate::system_state::Wake, _) = {
+                    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+                    let proxy = std::sync::Mutex::new(self.event_proxy.clone());
+                    let wake = move || {
+                        if let Ok(proxy) = proxy.lock() {
+                            let _ = proxy.send_event(Command::ScreensChanged);
+                        }
+                    };
+                    let wayland = match event_loop.display_handle().map(|handle| handle.as_raw()) {
+                        Ok(RawDisplayHandle::Wayland(handle)) => {
+                            Some(crate::system_state::WaylandDisplay(handle.display))
+                        }
+                        _ => None,
+                    };
+                    (Arc::new(wake), wayland)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (wake, wayland): (crate::system_state::Wake, _) = (Arc::new(|| {}), None);
+                self.system.watch(&topics, &self.events, &wake, wayland);
+            }
+            Command::SystemState(request) => self.system.state(request, &self.events),
             Command::FileDialog(crate::protocol::requests::FileDialog {
                 mode,
                 options,
@@ -6583,6 +6653,7 @@ impl ApplicationHandler<Command> for App {
         self.sync_edit_menu_choice();
         self.sync_transparency_effects();
         self.sync_system_appearance();
+        self.system.sync();
         self.tick_videos(event_loop);
         if motion_due {
             self.advance_live_motion();
@@ -6803,6 +6874,10 @@ impl ApplicationHandler<Command> for App {
                 // On another monitor, maybe at another refresh rate.
                 self.sync_display_rate();
                 self.sync_overlay_area();
+                // A monitor's scale changed, or the window moved to another (Windows hears of
+                // it through `WM_DPICHANGED`).
+                #[cfg(target_os = "linux")]
+                crate::window_ext::screens_maybe_changed();
             }
             WindowEvent::Occluded(occluded) => self.set_occluded(occluded, event_loop),
             WindowEvent::RedrawRequested => {

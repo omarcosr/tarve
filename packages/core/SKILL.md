@@ -378,6 +378,18 @@ let tab = "general", dark = false, size = "m", open = false;
   call, and watches only while a listener is added. HTML, images, files, `sensitive` and `onChange` work on Windows and
   Linux (Wayland through XWayland); on macOS and Android they reject, and `onChange` reports
   `{ supported: false, error }` (also when watching stops; listeners are then removed).
+- System state (Windows, Linux; macOS answers `{ supported: false, error }`): `setStartAtLogin(enabled, { args })`
+  and `startAtLogin()` → `{ supported, enabled, error? }`; `const hold = keepAwake({ display, reason })`, then
+  `hold.release()` (Windows Modern Standby: only `display: true` reliably keeps the system out of standby once
+  the display would turn off; Linux: logind plus GNOME's session manager, `org.freedesktop.PowerManagement`
+  on KDE/Xfce or `org.freedesktop.ScreenSaver`; logind alone holds a desktop's own suspend only from systemd 257); `onPowerChange` (`onBattery`, `event: "suspend" | "resume"`), `onBatteryChange`
+  (`level`, `charging`, `chargingTime`, `dischargingTime`; on Windows only on a power source or percentage
+  change), `onNetworkChange` (`online`, `metered`), `onMemoryPressure`
+  (`low`), `onLocaleChange` (`languages`, `formatLocale`, `region`, CLDR `shortDate`/`shortTime`/…, `hour12`,
+  `firstDayOfWeek` 1 Mon…7 Sun, separators, `currency`), `onScreensChange(screens)`. Each listener gets the
+  state now, then changes; check `state.supported` first. Nothing is watched while no one listens. One-off
+  reads: `powerState()`, `battery()`, `network()`, `locale()`. `Intl` is not changed: pass
+  `locale.formatLocale` / `hour12` to `Intl` where the user's formats matter.
 - Errors: `createApp(App, { onError(event) {} })` receives render/handler/listener failures.
 
 ## Theming

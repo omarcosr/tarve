@@ -159,6 +159,7 @@
     "smoke:menus-input": "bun run build:native && bun scripts/smoke-menus-input.tsx",
     "smoke:notify": "bun run build:native && bun scripts/smoke-notify.tsx",
     "smoke:taskbar": "bun run build:native && bun scripts/smoke-taskbar.tsx",
+    "smoke:system-state": "bun run build:native && bun scripts/smoke-system-state.tsx",
     "smoke:hidden": "bun run build:native && bun scripts/smoke-hidden.tsx",
     "smoke:lifecycle": "bun run build:native && bun scripts/smoke-lifecycle.tsx",
     "smoke:minimized": "bun run build:native && bun scripts/smoke-minimized.tsx && bun scripts/smoke-minimized.tsx --frameless",

@@ -57,6 +57,7 @@ export { share, getCurrentPosition, watchPosition, authenticate, recognizeSpeech
 export type { AppClipboard, ClipboardChange, ClipboardHtmlOptions, ClipboardImage, ClipboardWriteOptions, DragOutData, DragOutOptions, DragOutResult, NotificationClick, TaskbarResult, TaskbarProgressState, AttentionKind, MessageBoxKind, MessageBoxOptions, MessageBoxResult } from "./app/types";
 export type { JumpList, JumpListCategory, JumpListItem, JumpListResult, JumpListTask, ThumbnailButton } from "./app/jump-list";
 export type { KeepAlive, KeepAliveOptions, KeepAliveResult, SecureStore, SecureStoreResult, SecureStoreOpenResult, AuthenticateOptions, AuthenticateResult, AuthErrorCode, GeoErrorCode, GeoPosition, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechErrorCode, SpeechOptions, SpeechResult, SpeechSession } from "./device";
+export type { BatteryStatus, KeepAwakeHold, KeepAwakeOptions, KeepAwakeResult, MemoryPressure, NetworkStatus, PowerChange, PowerState, StartAtLoginOptions, StartAtLoginResult, SystemLocale, SystemTopic, SystemUnsupported } from "./app/system-state";
 export { definePlugin, isTarvePlugin, loadPlugins, PLUGIN_API_VERSION, PLUGIN_TARGETS } from "./plugins";
 export type { NativeLibrarySource, PluginClient, PluginCommand, PluginCommands, PluginContext, PluginDefinition, PluginRequest, PluginRequestOptions, TarvePlugin } from "./plugins";
 export { discoverPlugins, readPluginManifest } from "./plugins/discovery";

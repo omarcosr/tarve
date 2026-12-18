@@ -138,6 +138,8 @@ use tarve_syntax as syntax;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod system_appearance;
 #[cfg(not(target_arch = "wasm32"))]
+mod system_state;
+#[cfg(not(target_arch = "wasm32"))]
 mod taskbar;
 #[cfg(test)]
 mod tests;

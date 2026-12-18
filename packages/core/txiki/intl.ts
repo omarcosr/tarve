@@ -10,6 +10,17 @@ import { DATE_KEYS, LOCALES, NAMES, TEMPLATES, type LocaleData } from "./intl-da
 
 declare const TARVE_TXIKI_PLATFORM: "win32" | "linux";
 
+/**
+ * The POSIX locale ICU takes as its default (as Node's Intl does on Linux): the first of `LC_ALL`,
+ * `LC_MESSAGES` and `LANG` that is set. One set but empty ends the search as it does in ICU, whose
+ * root locale (`und`) Node's Intl then uses; txiki.js has no root locale data and formats it as en-US.
+ */
+export function posixDefaultLocale(env: Record<string, string | undefined>): string | undefined {
+  const name = env.LC_ALL ?? env.LC_MESSAGES ?? env.LANG;
+  if (name === "") return "und";
+  return name?.split(".")[0] || undefined;
+}
+
 let systemLocale: string | undefined;
 function defaultLocale(): string {
   if (systemLocale) return systemLocale;
@@ -20,7 +31,7 @@ function defaultLocale(): string {
       const length = dlopen("kernel32.dll", { GetUserDefaultLocaleName: { args: ["buffer", "i32"], returns: "i32" } }).symbols.GetUserDefaultLocaleName(buffer, 85);
       if (length > 1) found = String.fromCharCode(...new Uint16Array(buffer.buffer, 0, length - 1));
     } else {
-      found = (tjs.env.LC_ALL || tjs.env.LC_NUMERIC || tjs.env.LANG || "").split(".")[0];
+      found = posixDefaultLocale(tjs.env);
     }
   } catch { /* en-US */ }
   return systemLocale = resolveLocale(found || "en-US");

@@ -5,7 +5,7 @@ import * as committed from "./intl-data";
 // intl.ts runs inside txiki.js: stand in for its globals.
 mock.module("tjs:ffi", () => ({ dlopen: () => { throw new Error("no ffi in tests"); } }));
 Object.assign(globalThis, { TARVE_TXIKI_PLATFORM: "linux", tjs: { env: { LANG: "pt_BR.UTF-8" } } });
-const { txikiIntl } = await import("./intl");
+const { posixDefaultLocale, txikiIntl } = await import("./intl");
 
 // The shim formats with the committed data; comparing it with this host's Intl only
 // means something where the host's ICU produces that data (not, for one, a Windows
@@ -44,6 +44,18 @@ test.skipIf(!hostMatches)("txiki.js Intl dates match ICU for every bundled local
     }
   }
   expect(mismatches.slice(0, 10)).toEqual([]);
+});
+
+test("on Linux the default locale is the one ICU (Node's Intl) takes from the environment", () => {
+  expect(posixDefaultLocale({ LANG: "pt_BR.UTF-8", LC_NUMERIC: "de_DE.UTF-8", LC_TIME: "it_IT.UTF-8" })).toBe("pt_BR");
+  expect(posixDefaultLocale({ LANG: "pt_BR.UTF-8", LC_MESSAGES: "fr_FR.UTF-8" })).toBe("fr_FR");
+  expect(posixDefaultLocale({ LC_ALL: "es_ES.UTF-8", LC_MESSAGES: "fr_FR.UTF-8", LANG: "pt_BR.UTF-8" })).toBe("es_ES");
+  expect(posixDefaultLocale({})).toBeUndefined();
+  // Set but empty: Node 26 on Linux answers `und` (ICU's root) for each of these, not LANG's pt-BR.
+  expect(posixDefaultLocale({ LC_ALL: "", LANG: "pt_BR.UTF-8" })).toBe("und");
+  expect(posixDefaultLocale({ LC_MESSAGES: "", LANG: "pt_BR.UTF-8" })).toBe("und");
+  expect(posixDefaultLocale({ LC_ALL: "", LC_MESSAGES: "fr_FR.UTF-8", LANG: "pt_BR.UTF-8" })).toBe("und");
+  expect(posixDefaultLocale({ LC_MESSAGES: "", LC_ALL: "de_DE.UTF-8" })).toBe("de_DE");
 });
 
 test("the default locale comes from the system and unknown locales fall back by language", () => {

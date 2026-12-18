@@ -2555,6 +2555,20 @@ pub enum Command {
     ClipboardWatch {
         watching: bool,
     },
+    StartAtLogin(requests::StartAtLogin),
+    KeepAwake(requests::KeepAwake),
+    /// The system topics the window's app follows now (crate::system_state): a topic newly
+    /// listed reports its state at once and on every change; one left out stops.
+    SystemWatch {
+        #[serde(default)]
+        topics: Vec<String>,
+    },
+    SystemState(requests::SystemState),
+    /// The monitors may have changed (a watch of crate::system_state saw it): the windows'
+    /// `about_to_wait`, which follows, reads them again.
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    ScreensChanged,
     /// The app's answer to a `wheel` event: whether its handler took the turn
     /// (`preventDefault`); the turn scrolls once every `wheel` event of it is answered and
     /// none took it.

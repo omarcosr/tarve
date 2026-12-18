@@ -45,6 +45,7 @@ Objective: ship Tarve as a publishable native GUI toolkit for Bun/TypeScript wit
 - [x] npm tarball consumer tests validate the installed declarations rather than only workspace types.
 - [x] Standalone Windows executable build embeds the Bun app/runtime and native DLL and runs with no development repository on PATH.
 - [x] Idle event loop performs no continuous frame polling.
+- [x] System state on Windows and Linux (X11 and Wayland): start at login toggled at run time (HKCU Run value, MSIX StartupTask, XDG autostart), keep-awake holds (system or display), power (AC/battery, suspend/resume), battery, network (online, metered), memory pressure, locale and regional formats, and monitor changes. A topic is watched (an OS callback, a D-Bus or display-server thread) only while the app has a listener for it; macOS is not a shipped target and answers `supported: false` for each. The Linux D-Bus routes (logind, UPower, GNOME's session manager, org.freedesktop.PowerManagement, org.freedesktop.ScreenSaver) and glibc's formats are covered by `scripts/test-linux-system-state.sh` against fakes on a private bus and generated locales.
 
 ## Release and operational hardening
 

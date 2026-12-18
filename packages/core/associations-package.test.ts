@@ -110,6 +110,36 @@ describe("package associations", () => {
     })).not.toContain("<Extensions>");
   });
 
+  test("package.json tarve.startAtLogin makes the MSIX manifest declare the StartupTask native start at login toggles", () => {
+    const directory = project();
+    const json = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+    expect(resolveAppAssociations(join(directory, "app.tsx")).startAtLogin).toBeUndefined();
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ ...json, tarve: { ...json.tarve, startAtLogin: true } }));
+    expect(resolveAppAssociations(join(directory, "app.tsx")).startAtLogin).toBe(true);
+
+    const fields = {
+      identity: "Acme.Notes", publisher: "CN=Acme", publisherDisplayName: "Acme", version: "1.2.3.0", arch: "x64" as const,
+      displayName: "Acme Notes", description: "Notes", executable: "AcmeNotes.exe", applicationId: "AcmeNotes", startupTask: true,
+    };
+    // The TaskId native/src/system_state/windows.rs asks the package for.
+    const task = '<desktop:StartupTask TaskId="TarveStartAtLogin" Enabled="false" DisplayName="Acme Notes" />';
+    for (const manifest of [appxManifest(fields), appxManifest({ ...fields, protocols: ["acme"] })]) {
+      expect(manifest).toContain('<desktop:Extension Category="windows.startupTask" Executable="AcmeNotes.exe" EntryPoint="Windows.FullTrustApplication">');
+      expect(manifest).toContain(task);
+      expect(manifest.indexOf("<Extensions>")).toBeLessThan(manifest.indexOf(task));
+      expect(manifest.indexOf(task)).toBeLessThan(manifest.indexOf("</Extensions>"));
+      expect(manifest.indexOf("</Extensions>")).toBeLessThan(manifest.indexOf("</Application>"));
+      expect(manifest.split("<Extensions>").length).toBe(2);
+    }
+    expect(appxManifest({ ...fields, protocols: ["acme"] })).toContain('<uap:Protocol Name="acme" />');
+    expect(appxManifest(fields)).toContain('\n  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"\n  IgnorableNamespaces="uap rescap desktop">\n');
+    // Without it the manifest declares no desktop namespace either: as before the StartupTask existed.
+    const without = appxManifest({ ...fields, startupTask: false });
+    expect(without).not.toContain("StartupTask");
+    expect(without).not.toContain("desktop");
+    expect(without).toContain('/restrictedcapabilities"\n  IgnorableNamespaces="uap rescap">\n');
+  });
+
   test("Android manifest gets a VIEW intent-filter per scheme", () => {
     const manifest = androidManifest({ packageName: "acme.notes", label: "Notes", versionCode: 1, versionName: "1", icon: false, protocols: ["acme"] });
     expect(manifest).toContain('<data android:scheme="acme"/>');

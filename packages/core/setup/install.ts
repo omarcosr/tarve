@@ -53,6 +53,8 @@ export class SetupError extends Error {
 }
 
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/** Where Task Manager and Settings record a Run value the user turned on or off. */
+const STARTUP_APPROVED_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 const SHELL_FOLDERS = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
 
 /** The registry and processes of the machine the installer runs on. */
@@ -408,6 +410,7 @@ export async function uninstall(manifest: SetupManifest, directory: string, syst
   }
   progress("stepRegistry", 0.4);
   regDelete(system, RUN_KEY, manifest.appId);
+  regDelete(system, STARTUP_APPROVED_KEY, manifest.appId);
   for (const scheme of manifest.protocols) regRun(system, protocolUnregistryCommands(scheme), false);
   for (const type of manifest.fileTypes) regRun(system, fileTypeUnregistryCommands(type, fileTypeProgId(manifest.appId, type.ext)), false);
   regDelete(system, paths.uninstallKey);

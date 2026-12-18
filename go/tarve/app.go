@@ -227,6 +227,8 @@ type App struct {
 	// zoom is the content zoom, as zoom events report it.
 	zoom          float64
 	zoomListeners []*func(float64)
+	// system is what the app follows of the system's state, and its keep-awake holds.
+	system systemState
 
 	ready, closed chan struct{}
 	readyOnce     sync.Once
@@ -980,6 +982,8 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		if h := a.menuHandlers[id]; h != nil && a.invoke("menu", id, h) {
 			a.Update()
 		}
+	case "power", "battery", "network", "memoryPressure", "locale", "screensChange":
+		a.systemEvent(ev)
 	case "systemMedia":
 		if a.mediaAction != nil {
 			action, _ := ev["action"].(string)

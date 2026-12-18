@@ -123,6 +123,7 @@ import { quitOnSignal } from "./app/shutdown";
 import { createAppLifecycle, type AppLifecycle, type Relauncher } from "./app/quit";
 import { createOpenRequests } from "./app/open-requests";
 import { createDeviceRequests, type DeviceRequests } from "./app/device";
+import { createSystemState } from "./app/system-state";
 import { createNotifications } from "./app/notifications";
 import { createGlobalHotkeys } from "./app/global-hotkeys";
 export type { GlobalHotkeyErrorCode, GlobalHotkeyOptions, GlobalHotkeyResult } from "./app/global-hotkeys";
@@ -554,6 +555,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     send: command => { if (!ended) sendPublic(command); },
     report: (error, event) => reportError(error, { source: "listener", event }),
   });
+  const system = createSystemState({
+    request: (command, timeoutMs) => requests.request(command, timeoutMs),
+    send: command => { if (!ended) sendPublic(command); },
+    report: (error, event) => reportError(error, { source: "listener", event }),
+  });
+  void closed.then(() => system.dispose());
   const notifications = createNotifications({ send: command => { if (!ended) sendPublic(command); }, permissions: (action, names) => requests.permissions(action, names) });
   const globalHotkeys = createGlobalHotkeys({
     // A register waits for the user on a Wayland desktop's dialog: no timeout. An unregister never
@@ -1382,6 +1389,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
     requests.settle(event);
     if (!ended && (event.type === "position" || event.type === "speech")) device[event.type](event);
+    if (!ended) system.dispatch(event);
     if (!ended && event.type === "open") opens.deliver(event, event.initial);
     if (!ended && event.type === "clipboardChange") clipboard.changed(event);
 
@@ -1831,8 +1839,23 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     onScreensChange(listener: (screens: ScreenInfo[]) => void): () => void {
       screensListeners.add(listener);
-      return () => { screensListeners.delete(listener); };
+      system.followScreens(true);
+      return () => {
+        if (screensListeners.delete(listener) && !screensListeners.size) system.followScreens(false);
+      };
     },
+    startAtLogin: loginOptions => system.startAtLogin(loginOptions),
+    setStartAtLogin: (enabled, loginOptions) => system.setStartAtLogin(enabled, loginOptions),
+    keepAwake: awakeOptions => system.keepAwake(awakeOptions),
+    powerState: () => system.power(),
+    onPowerChange: listener => system.onPowerChange(listener),
+    battery: () => system.battery(),
+    onBatteryChange: listener => system.onBatteryChange(listener),
+    network: () => system.network(),
+    onNetworkChange: listener => system.onNetworkChange(listener),
+    onMemoryPressure: listener => system.onMemoryPressure(listener),
+    locale: () => system.locale(),
+    onLocaleChange: listener => system.onLocaleChange(listener),
     tray(initial: TrayOptions): TrayHandle {
       return trays.tray(initial);
     },

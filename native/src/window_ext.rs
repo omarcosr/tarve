@@ -557,6 +557,6 @@ pub(crate) fn release_window(window: &Window) {
 }
 
 mod screens;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use screens::screens_maybe_changed;
 pub(crate) use screens::{display_generation, screens, screens_change, work_area};

@@ -197,6 +197,9 @@ describe.skipIf(!windows)("install and uninstall", () => {
     const activator = "{0A1B2C3D-4E5F-5A6B-8C7D-8E9FA0B1C2D3}";
     system.registry.set("HKCU\\Software\\Classes\\AppUserModelId\\Acme.Notes", new Map([["DisplayName", "Acme Notes"], ["CustomActivator", activator]]));
     system.registry.set(`HKCU\\Software\\Classes\\CLSID\\${activator}`, new Map([["", ""]]));
+    // The user turned start at login off in Task Manager since (app.setStartAtLogin reads this too).
+    const approved = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    system.registry.set(approved, new Map([["Acme.Notes", "03 00 00 00"], ["Other.App", "02 00 00 00"]]));
     // Uninstall from the install folder: the hook, the option's undo, then everything goes.
     const uninstallSystem: FakeSystem = { ...system, self: paths.uninstaller };
     expect(installedDirectory(m, uninstallSystem)).toBe(choices.directory);
@@ -211,6 +214,7 @@ describe.skipIf(!windows)("install and uninstall", () => {
     expect(system.registry.has(`HKCU\\Software\\Classes\\CLSID\\${activator}`)).toBe(false);
     expect(system.jumpListsDeleted).toEqual(["Acme.Notes"]);
     expect(system.registry.get("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")!.has("Acme.Notes")).toBe(false);
+    expect([...system.registry.get(approved)!.keys()]).toEqual(["Other.App"]);
     expect(system.registry.has("HKCU\\Software\\Classes\\acmenotes")).toBe(false);
     // Packs go; the app's own data beside them stays.
     expect(existsSync(join(system.env.LOCALAPPDATA!, "Acme.Notes", "packs"))).toBe(false);

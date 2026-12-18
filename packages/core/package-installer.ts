@@ -56,6 +56,8 @@ export interface PackageOptions {
   protocols?: readonly string[];
   /** File types the app opens, beside package.json `tarve.fileTypes`. */
   fileTypes?: readonly FileTypeAssociation[];
+  /** msix: declare the StartupTask `app.setStartAtLogin` turns on and off, as package.json `tarve.startAtLogin` does. */
+  startAtLogin?: boolean;
   /** A Go executable's native runtime (default: the one `tarve build` embeds for the target: this host's for its own OS, the Tarve package's native/<platform>/ for another). */
   nativeLibrary?: string;
 }
@@ -421,13 +423,30 @@ function logo(context: Context, size: number): Uint8Array {
   return encodePng(resizeSquare(decodePng(context.icon.png), size), size, size);
 }
 
-/** The MSIX AppxManifest.xml for a full-trust desktop app. */
-export function appxManifest(fields: { identity: string; publisher: string; publisherDisplayName: string; version: string; arch: "x64" | "arm64"; displayName: string; description: string; executable: string; applicationId: string; protocols?: readonly string[]; fileTypes?: readonly (FileTypeAssociation & { logo?: string })[] }): string {
+/** The TaskId of the StartupTask an MSIX package declares for `app.setStartAtLogin` (native/src/system_state/windows.rs). */
+export const STARTUP_TASK_ID = "TarveStartAtLogin";
+
+/**
+ * The MSIX AppxManifest.xml for a full-trust desktop app. `startupTask`: it declares the StartupTask
+ * `app.setStartAtLogin` turns on and off (off until then; Settings > Apps > Startup lists it).
+ */
+export function appxManifest(fields: { identity: string; publisher: string; publisherDisplayName: string; version: string; arch: "x64" | "arm64"; displayName: string; description: string; executable: string; applicationId: string; protocols?: readonly string[]; fileTypes?: readonly (FileTypeAssociation & { logo?: string })[]; startupTask?: boolean }): string {
+  const startup = fields.startupTask ? [
+    `        <desktop:Extension Category="windows.startupTask" Executable="${xml(fields.executable)}" EntryPoint="Windows.FullTrustApplication">`,
+    `          <desktop:StartupTask TaskId="${STARTUP_TASK_ID}" Enabled="false" DisplayName="${xml(fields.displayName)}" />`,
+    "        </desktop:Extension>",
+    "",
+  ].join("\n") : "";
+  const associations = msixExtensions(fields.protocols, fields.fileTypes);
+  const extensions = !startup ? associations
+    : associations ? associations.replace(/ {6}<\/Extensions>\n$/, `${startup}      </Extensions>\n`)
+    : `      <Extensions>\n${startup}      </Extensions>\n`;
+  const desktop = startup ? `\n  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"` : "";
   return `<?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap rescap">
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"${desktop}
+  IgnorableNamespaces="uap rescap${startup ? " desktop" : ""}">
   <Identity Name="${xml(fields.identity)}" Publisher="${xml(fields.publisher)}" Version="${fields.version}" ProcessorArchitecture="${fields.arch}" />
   <Properties>
     <DisplayName>${xml(fields.displayName)}</DisplayName>
@@ -444,7 +463,7 @@ export function appxManifest(fields: { identity: string; publisher: string; publ
     <Application Id="${xml(fields.applicationId)}" Executable="${xml(fields.executable)}" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="${xml(fields.displayName)}" Description="${xml(fields.description)}" BackgroundColor="transparent"
         Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png" />
-${msixExtensions(fields.protocols, fields.fileTypes)}    </Application>
+${extensions}    </Application>
   </Applications>
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
@@ -502,7 +521,7 @@ function packageMsix(context: Context): PackageArtifact {
   writeFileSync(join(folder, "AppxManifest.xml"), appxManifest({
     identity, publisher, publisherDisplayName: publisherName.replace(/^CN=/i, ""), version, arch: context.info.arch === "arm64" ? "arm64" : "x64",
     displayName: metadata.name, description: metadata.description ?? metadata.name, executable: exe, applicationId,
-    protocols: context.associations.protocols, fileTypes,
+    protocols: context.associations.protocols, fileTypes, startupTask: context.associations.startAtLogin,
   }));
   const signing = `sign with: signtool sign /fd SHA256 /a /f cert.pfx /p <password> <file>.msix (the certificate subject must be exactly ${publisher})`;
   const makeappx = findMakeAppx(context.options.makeappx);
@@ -566,7 +585,7 @@ export function packageApp(options: PackageOptions): PackageArtifact[] {
   const context: Context = {
     executable, bytes, info, metadata, outDir, options,
     icon: png ? { png, size: pngSize(png) } : undefined,
-    associations: resolveAppAssociations(options.entrypoint ?? executable, { protocols: options.protocols ? [...options.protocols] : undefined, fileTypes: options.fileTypes ? [...options.fileTypes] : undefined }),
+    associations: resolveAppAssociations(options.entrypoint ?? executable, { protocols: options.protocols ? [...options.protocols] : undefined, fileTypes: options.fileTypes ? [...options.fileTypes] : undefined, startAtLogin: options.startAtLogin }),
     tasks: resolveDesktopActions(options.entrypoint ?? executable),
     beside: runtime ? [{ name: runtime.name, data: new Uint8Array(readFileSync(runtime.path)) }] : [],
   };
