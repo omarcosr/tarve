@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_ANDROID_PERMISSIONS, abisOf, androidAppLink, androidConfig, androidManifest, androidPackageName, androidPermissionName, androidVersionCode, appBundleModule, crc32, goSource, readZip, usesHaptics, writeAndroidResources, writeZip, zipEntry } from "./android-build";
+import { DEFAULT_ANDROID_PERMISSIONS, abisOf, androidAppLink, androidConfig, androidManifest, androidPackageName, androidPermissionName, androidVersionCode, appBundleModule, crc32, goAppEntries, goSource, readZip, usesHaptics, writeAndroidResources, writeZip, zipEntry } from "./android-build";
 
 describe("Android APK metadata", () => {
   test("package names come from the app id, else the name", () => {
@@ -75,6 +75,20 @@ describe("Android APK metadata", () => {
     expect(activity).toContain('<data android:mimeType="text/markdown"/>');
     expect(activity).toContain('<data android:pathPattern=".*\\\\.tarvenote"/>');
     expect(activity.match(/<data android:scheme="content"\/>/g)).toHaveLength(2);
+  });
+
+  test("a Go app's dev APK carries the marker that makes it load a pushed library", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tarve-android-go-"));
+    try {
+      const library = join(directory, "libtarveapp.so");
+      writeFileSync(library, "go app");
+      const dev = goAppEntries({ "arm64-v8a": library }, true);
+      expect(dev.map(entry => entry.name)).toEqual(["lib/arm64-v8a/libtarveapp.so", "assets/tarve/dev"]);
+      expect(new TextDecoder().decode(readZip(writeZip(dev, () => 4))[0]!.data)).toBe("go app");
+      expect(goAppEntries({ "arm64-v8a": library }, false).map(entry => entry.name)).toEqual(["lib/arm64-v8a/libtarveapp.so"]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   test("App Links are verified VIEW filters per host, share targets SEND filters, and only a dev APK is debuggable", () => {

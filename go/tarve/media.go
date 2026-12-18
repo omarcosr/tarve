@@ -77,13 +77,14 @@ func clampRate(rate float64) float64 {
 // onError (func(string) or func(message, code string)).
 func Audio(p Props) *VNode { return jsx("audio", copyProps(p)) }
 
-func expandAudio(p Props, id string) *VNode {
+// expandAudio is the audio element as the compiler renders it in scope.
+func expandAudio(p Props, id string, scope *renderScope) *VNode {
 	style := canonicalizeIntrinsicStyle(styleOf(p))
 	if !truthy(p["controls"]) {
 		return View(Props{"id": id, "style": S{"display": "none"}})
 	}
 	label := orString(p["ariaLabel"], "Audio")
-	return controlBar(p, id, id, label, merge(S{"width": 300}, style))
+	return controlBar(scope, p, id, id, label, merge(S{"width": 300}, style))
 }
 
 func mediaClock(seconds *float64) string {
@@ -98,8 +99,8 @@ func mediaClock(seconds *float64) string {
 	return fmt.Sprintf("%d:%02d", m, s)
 }
 
-func shownMediaState(p Props, id string) *mediaState {
-	st := mediaStates()[id]
+func shownMediaState(scope *renderScope, p Props, id string) *mediaState {
+	st := mediaStates(scope)[id]
 	if st == nil {
 		return &mediaState{paused: true}
 	}
@@ -122,9 +123,11 @@ var mediaGlyphs = map[string][]SvgElement{
 	"pause": {SvgEl("rect", "x", 6, "y", 4.5, "width", 4, "height", 15, "rx", 1.4), SvgEl("rect", "x", 14, "y", 4.5, "width", 4, "height", 15, "rx", 1.4)},
 }
 
-func controlBar(p Props, id, barID, label string, style S) *VNode {
-	states := mediaStates()
-	st := shownMediaState(p, id)
+// controlBar is a media element's controls, rendered in scope: its handlers read and change that
+// scope's media states when they run, as TypeScript's do.
+func controlBar(scope *renderScope, p Props, id, barID, label string, style S) *VNode {
+	states := mediaStates(scope)
+	st := shownMediaState(scope, p, id)
 	muted := mediaMuted(p, st)
 	foreground := T.Foreground
 	overVideo := false
@@ -135,7 +138,7 @@ func controlBar(p Props, id, barID, label string, style S) *VNode {
 	if overVideo {
 		round["hover"], round["active"] = S{"background": "rgba(255, 255, 255, 0.16)"}, S{"background": "rgba(255, 255, 255, 0.26)"}
 	}
-	app := activeApp
+	app := scope.app
 	ctl := func() *MediaController {
 		if app == nil {
 			return nil
@@ -169,7 +172,7 @@ func controlBar(p Props, id, barID, label string, style S) *VNode {
 		Button(Props{"id": id + "-play", "size": "sm", "variant": "ghost", "control": S{"role": "button", "label": playLabel}, "style": round,
 			"onClick": func() {
 				if m := ctl(); m != nil {
-					if shownMediaState(p, id).paused {
+					if shownMediaState(scope, p, id).paused {
 						m.Play()
 					} else {
 						m.Pause()
@@ -180,7 +183,7 @@ func controlBar(p Props, id, barID, label string, style S) *VNode {
 		Text(Props{"id": id + "-time", "size": 12, "style": timeStyle}, mediaClock(&t)+" / "+mediaClock(st.duration)),
 		Slider(Props{"id": id + "-seek", "label": label + " position", "value": math.Min(st.time, duration), "min": 0, "max": maxD, "step": 0.1,
 			"style": S{"flex": 1, "minWidth": 40}, "onValueChange": func(v float64) {
-				next := *shownMediaState(p, id)
+				next := *shownMediaState(scope, p, id)
 				next.time, next.waiting = v, true
 				states[id] = &next
 				if m := ctl(); m != nil {
@@ -189,7 +192,7 @@ func controlBar(p Props, id, barID, label string, style S) *VNode {
 			}}),
 		Button(Props{"id": id + "-mute", "size": "sm", "variant": "ghost", "control": S{"role": "button", "label": muteLabel},
 			"onClick": func() {
-				next := *shownMediaState(p, id)
+				next := *shownMediaState(scope, p, id)
 				next.muted, next.mutedAttribute, next.hasMuted = !muted, p["muted"] == true, true
 				states[id] = &next
 				if m := ctl(); m != nil {
@@ -213,13 +216,14 @@ type mediaState struct {
 	muted, mutedAttribute, hasMuted bool
 }
 
-func mediaStates() map[string]*mediaState {
-	return scopedState("tarve.mediaStates", func() map[string]*mediaState { return map[string]*mediaState{} })
+func mediaStates(scope *renderScope) map[string]*mediaState {
+	return scopedState(scope, "tarve.mediaStates", func() map[string]*mediaState { return map[string]*mediaState{} })
 }
 
-func applyMediaEvent(ev map[string]any, request *MediaRequest) func() {
+// applyMediaEvent records a media event in the media states of scope, the app's.
+func applyMediaEvent(scope *renderScope, ev map[string]any, request *MediaRequest) func() {
 	id, _ := ev["id"].(string)
-	states := mediaStates()
+	states := mediaStates(scope)
 	known := states[id]
 	if known == nil {
 		known = &mediaState{paused: true}

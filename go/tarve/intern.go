@@ -89,8 +89,8 @@ type resolvedEntry struct {
 }
 
 // tables are the compiler's caches: interned styles and fonts, theme-resolved styles, derived node
-// styles. A parallel compile worker writes to its own tables and reads the shared ones, which no one
-// writes meanwhile; its tables are merged afterwards.
+// styles. A parallel compile worker writes to its own tables and reads its render scope's, which no
+// one writes meanwhile; its tables are merged afterwards.
 type tables struct {
 	theme    *Theme
 	styles   internTable
@@ -104,15 +104,17 @@ func newTables(t *Theme) *tables {
 	return &tables{theme: t, styles: internTable{}, fonts: internTable{}, resolved: map[uint64][]*resolvedEntry{}, derived: map[derivedKey]*derivedEntry{}}
 }
 
-// shared are the tables kept between renders.
-var shared = newTables(LightTheme)
+// styleTables are the tables an app's renders keep: its windows share them (they render on its
+// goroutine), as does a scope that replaces its scope (Remount, the dev overlay).
+type styleTables struct{ current *tables }
 
-// sharedFor returns the shared tables for theme t, starting over when the theme changes or they grow large.
-func sharedFor(t *Theme) *tables {
-	if shared.theme != t || shared.size > 1<<16 {
-		shared = newTables(t)
+// tablesFor returns the scope's tables for theme t, kept between renders, starting over when the
+// theme changes or they grow large.
+func (s *renderScope) tablesFor(t *Theme) *tables {
+	if c := s.styles.current; c == nil || c.theme != t || c.size > 1<<16 {
+		s.styles.current = newTables(t)
 	}
-	return shared
+	return s.styles.current
 }
 
 func (c *compiler) intern(which int, style S) *interned {

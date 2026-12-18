@@ -148,18 +148,21 @@ func TestNotificationOptionsAndClicksFromAnEarlierRun(t *testing.T) {
 	}
 	image, _ := filepath.Abs("a.png")
 	clicked := 0
-	if err := a.NotifyWith(NotifyOptions{Title: "Chat", Body: "Hi", ID: "m1", Image: image, Silent: true, Tag: "chat", Group: "inbox", Args: "room=7", OnClick: func() { clicked++ }}); err != nil {
-		t.Fatal(err)
+	if result := a.NotifyWith(NotifyOptions{Title: "Chat", Body: "Hi", ID: "m1", Image: image, Silent: true, Tag: "chat", Group: "inbox", Args: "room=7", OnClick: func() { clicked++ }}); !result.Supported {
+		t.Fatal("a notification with options is not supported")
 	}
-	if err := a.NotifyWith(NotifyOptions{Title: "x", Image: "relative.png"}); err == nil {
-		t.Fatal("a relative image is accepted")
+	if message := panicMessage(func() { a.NotifyWith(NotifyOptions{Title: "x", Image: "relative.png"}) }); message != "tarve: notify image must be an absolute path" {
+		t.Fatalf("a relative image: %q", message)
 	}
 	// Tags count UTF-16 units, as native does: 32 astral characters fit, 33 do not.
-	if err := a.NotifyWith(NotifyOptions{Title: "x", Tag: strings.Repeat("😀", 33)}); err == nil {
-		t.Fatal("a 66-unit tag is accepted")
+	if message := panicMessage(func() { a.NotifyWith(NotifyOptions{Title: "x", Tag: strings.Repeat("😀", 33)}) }); message != "tarve: notify tag must be 1-64 characters" {
+		t.Fatalf("a 66-unit tag: %q", message)
 	}
-	if err := a.NotifyWith(NotifyOptions{Title: "x", ID: "m2", Tag: strings.Repeat("😀", 32)}); err != nil {
-		t.Fatal(err)
+	if message := panicMessage(func() { a.NotifyWith(NotifyOptions{Title: "x", Group: strings.Repeat("g", 65)}) }); message != "tarve: notify group must be 1-64 characters" {
+		t.Fatalf("a 65-unit group: %q", message)
+	}
+	if result := a.NotifyWith(NotifyOptions{Title: "x", ID: "m2", Tag: strings.Repeat("😀", 32)}); !result.Supported {
+		t.Fatal("a 64-unit tag is refused")
 	}
 	var clicks []NotificationClick
 	a.OnNotificationClick(func(click NotificationClick) { clicks = append(clicks, click) })

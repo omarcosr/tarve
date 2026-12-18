@@ -9,3 +9,5 @@ func dlopen(path string) (uintptr, error) {
 }
 
 func dlsym(handle uintptr, name string) (uintptr, error) { return purego.Dlsym(handle, name) }
+
+func dlclose(handle uintptr) error { return purego.Dlclose(handle) }

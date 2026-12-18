@@ -218,7 +218,12 @@ func viewportLength(v any, ctx variantContext) (any, bool) {
 	if !ok {
 		return v, false
 	}
-	m := viewportUnit.FindStringSubmatch(strings.TrimSpace(text))
+	text = strings.TrimSpace(text)
+	// Every style string passes here: one that does not end as a unit (vh, vw, vmin, vmax) is none.
+	if n := len(text); n < 3 || text[n-1] != 'h' && text[n-1] != 'w' && text[n-1] != 'n' && text[n-1] != 'x' {
+		return v, false
+	}
+	m := viewportUnit.FindStringSubmatch(text)
 	if m == nil {
 		return v, false
 	}

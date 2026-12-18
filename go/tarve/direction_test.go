@@ -2,6 +2,7 @@ package tarve
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -108,6 +109,62 @@ func TestDirAttributeAndMatchParent(t *testing.T) {
 	}
 	if got := tree.Nodes["match"].Style["textAlign"]; got != "right" {
 		t.Errorf("match: textAlign %v, want right", got)
+	}
+}
+
+// A glass Switch takes the direction of its own place: a right-to-left subtree after it, holding
+// a component, does not flip it on the next render.
+func TestGlassSwitchKeepsItsDirectionAcrossRenders(t *testing.T) {
+	inner := Component(func(Props) Child { return Text(nil, "x") })
+	view := func() Child {
+		return Window(Props{"title": "t"},
+			Switch(Props{"id": "sw", "glass": true, "checked": false, "label": "L"}),
+			View(Props{"style": S{"textDirection": "rtl"}}, E(inner, Props{})))
+	}
+	knob := func(tree *CompiledTree) string {
+		for id, n := range tree.Nodes {
+			if strings.HasPrefix(id, "sw") && n != nil && n.Style["position"] == "absolute" {
+				if n.Style["left"] != nil {
+					return "left"
+				}
+				if n.Style["right"] != nil {
+					return "right"
+				}
+			}
+		}
+		return "none"
+	}
+	scope := newRenderScope()
+	first := compileTree(view, false, "cpu", scope, true, nil, nil)
+	second := compileTree(view, false, "cpu", scope, true, nil, first)
+	if knob(first) != "left" || knob(second) != "left" {
+		t.Fatalf("knob side: first %s, second %s, want left both times", knob(first), knob(second))
+	}
+}
+
+// A control rendered by a NewComponent or a Memo takes the path and direction of its own place,
+// as one a function component renders does.
+func TestControlsInOwnedAndMemoComponentsTakeTheirPlace(t *testing.T) {
+	nodes := []TreeNode{{ID: "a", Label: "A"}}
+	owned := NewComponent(func(Props) Component {
+		return func(Props) Child { return TreeView(Props{"nodes": nodes}) }
+	})
+	memo := NewMemo(func(Props) Child { return TreeView(Props{"nodes": nodes}) }, nil)
+	tree := compileDirection(t, func() Child {
+		return Window(Props{"title": "t"},
+			View(Props{"id": "rtl", "style": S{"textDirection": "rtl"}}, E(owned, Props{})),
+			View(Props{"id": "ltr"}, E(memo, Props{})))
+	})
+	for parent, want := range map[string]string{"rtl": "right", "ltr": "left"} {
+		view := tree.Nodes[parent].Children[0]
+		row := tree.Nodes[view.ID+"-node-a"]
+		if row == nil {
+			t.Fatalf("%s: no row %s-node-a under its TreeView", parent, view.ID)
+		}
+		padding, _ := row.Style["padding"].(map[string]any)
+		if padding[want] != 6.0 && padding[want] != 6 {
+			t.Errorf("%s: row padding %v, want the indent on the %s", parent, padding, want)
+		}
 	}
 }
 

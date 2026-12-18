@@ -142,7 +142,7 @@ func TestOpenAndShareEventsReachTheirListenersAndTheLaunchIsReplayed(t *testing.
 		initial bool
 	}
 	got := make(chan any, 16)
-	a.OnOpenURL(func(url string, initial bool) { got <- opened{url, initial} })
+	a.OnOpenUrl(func(url string, e OpenEvent) { got <- opened{url, e.Initial} })
 	next := func() any {
 		select {
 		case v := <-got:
@@ -163,15 +163,19 @@ func TestOpenAndShareEventsReachTheirListenersAndTheLaunchIsReplayed(t *testing.
 	}
 	stopFirst()
 	// Added after the launch's link and share came: each once.
-	a.OnOpenURL(func(url string, initial bool) { got <- "late " + url })
+	a.OnOpenUrl(func(url string, _ OpenEvent) { got <- "late " + url })
 	stop := a.OnShareReceived(func(content SharedContent, initial bool) { got <- content })
 	seen := []any{next(), next()}
 	if !reflect.DeepEqual(seen, []any{"late https://example.com/items/7", SharedContent{MimeType: "text/plain", Text: "hello", Subject: "Hi", Files: []string{}}}) {
 		t.Fatalf("replayed %v", seen)
 	}
-	a.OnOpenFiles(func(files []string, initial bool) { got <- files })
+	type openedFiles struct {
+		files   []string
+		initial bool
+	}
+	a.OnOpenFiles(func(files []string, e OpenEvent) { got <- openedFiles{files, e.Initial} })
 	bridge.events <- `{"type":"open","urls":[],"files":["/data/cache/opened/1/a.note"],"initial":false}`
-	if v := next(); !reflect.DeepEqual(v, []string{"/data/cache/opened/1/a.note"}) {
+	if v := next(); !reflect.DeepEqual(v, openedFiles{[]string{"/data/cache/opened/1/a.note"}, false}) {
 		t.Fatalf("files %v", v)
 	}
 	stop()

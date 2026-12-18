@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -206,7 +207,244 @@ var fixtures = map[string]func() Child{
 			E("div", Props{"id": "flow", "style": S{"display": "grid", "gridAutoFlow": "row dense"}}),
 			View(Props{"id": "native", "style": S{"wrap": "reverse"}}))
 	},
+	"forms": func() Child {
+		return Window(Props{"title": "forms", "width": 800, "height": 600},
+			Alert(Props{"title": "Saved", "description": "All good", "variant": "success", "icon": E(Icon, Props{"name": "check"})}, "more"),
+			Alert(Props{"description": "Broken", "variant": "destructive"}),
+			AspectRatio(Props{"ratio": 16.0 / 9, "width": 200}, Text(nil, "wide")),
+			ButtonGroup(Props{"orientation": "vertical", "gap": 2}, Button(nil, "A"), Button(nil, "B")),
+			Empty(Props{"title": "Nothing", "description": "Add one", "action": Button(nil, "Add")}),
+			Label(Props{"required": true}, "Name"),
+			Label(Props{"onClick": func() {}, "disabled": true}, "Click"),
+			Field(Props{"id": "email", "label": "Email", "description": "We never share it", "error": "Required", "required": true, "disabled": true},
+				E(Input, Props{"id": "email-input", "placeholder": "you@example.com"}),
+				E(Checkbox, Props{"checked": true, "label": "Remember"})),
+			InputGroup(Props{"prefix": Text(nil, "@"), "suffix": Text(nil, ".com")}, E(Input, Props{"id": "handle"})),
+			InputOTP(Props{"id": "otp", "value": "12", "length": 4, "mask": true, "onValueChange": func(string) {}}),
+			Item(Props{"title": "Row", "description": "Detail", "selected": true, "onClick": func() {}}),
+			Item(Props{"title": "Static", "leading": Text(nil, "L")}),
+			Kbd(nil, "Ctrl"),
+			Toggle(Props{"pressed": true, "label": "Bold", "variant": "outline", "size": "sm"}, "B"),
+			Toggle(Props{"pressed": false, "label": "Glass", "glass": ControlGlass{Variant: "clear", Appearance: "dark"}}, "G"),
+			ToggleGroup(Props{"id": "align", "value": "left", "items": []ToggleGroupItem{{Value: "left", Label: "Left"}, {Value: "right", Label: "Right", Disabled: true}}}),
+			ToggleGroup(Props{"id": "styles", "type": "multiple", "value": []string{"b"}, "items": []ToggleGroupItem{{Value: "b", Label: "Bold"}, {Value: "i", Label: "Italic"}}}),
+			ToggleGroup(Props{"id": "tabs", "value": "two", "glass": true, "items": []ToggleGroupItem{{Value: "one", Label: "One"}, {Value: "two", Label: "Two"}}}),
+			Typography(Props{"variant": "h2"}, "Heading"),
+			Typography(Props{"variant": "code"}, "x()"),
+			Typography(Props{"variant": "lead"}, "Lead"),
+			Direction(Props{"dir": "rtl", "orientation": "vertical"}, Text(nil, "rtl")),
+			Select(Props{"id": "fruit", "value": "b", "open": true, "options": []SelectOption{{Value: "a", Label: "Apple"}, {Value: "b", Label: "Banana", Disabled: true}}, "aria-describedby": "hint"}),
+			Select(Props{"id": "glassy", "open": true, "glass": "clear", "options": []SelectOption{{Value: "a", Label: "Apple"}}}),
+			NativeSelect(Props{"id": "plain", "options": []SelectOption{{Value: "a", Label: "Apple"}}, "disabled": true}),
+			Button(Props{"id": "gb", "glass": true}, "Go"),
+			Button(Props{"glass": ControlGlass{Appearance: "dark"}, "variant": "destructive", "size": "sm"}, "Delete ", Text(nil, "now")),
+			Button(Props{"glass": true, "variant": "ghost", "style": S{"fontWeight": 700}}, "Ghost"),
+			Input(Props{"id": "gi", "glass": ControlGlass{Tint: "#ff000080"}, "placeholder": "Search"}),
+			Switch(Props{"id": "gs", "checked": true, "glass": true, "label": "Wi-Fi"}),
+			Switch(Props{"glass": "clear", "label": "Off", "style": S{"textDirection": "rtl"}}))
+	},
+	"menus": func() Child {
+		return Window(Props{"title": "menus", "width": 800, "height": 600},
+			AppMenuBar(Props{"id": "bar", "items": []MenuBarItem{
+				{Label: "&File", Items: []MenuBarItem{{ID: "new", Label: "&New", Accelerator: "Ctrl+N"}, {Separator: true}, {Label: "Recent", Items: []MenuBarItem{{Label: "a.txt"}}}}},
+				{Label: "&Help", Disabled: true}, {Label: "About"}}}),
+			Toaster(Props{"id": "toasts", "position": "top-left", "onDismiss": func(string) {}, "toasts": []ToastItem{
+				{ID: "t1", Title: "Hello", Description: "World", Variant: "success", Action: &ToastAction{Label: "Undo", OnClick: func() {}}}, {ID: "t2", Title: "Plain"}}}),
+			Toast(Props{"id": "lone", "title": "Lone", "variant": "destructive"}))
+	},
+	"canvas": func() Child {
+		return Window(Props{"title": "canvas", "width": 800, "height": 600},
+			Canvas(Props{"id": "paint", "width": 64, "height": 32, "ariaLabel": "Chart", "aria-describedby": "d", "style": S{"width": 128}, "onDraw": func(ctx *CanvasContext) {
+				ctx.SetFillStyle("#ff0000")
+				ctx.FillRect(2, 2, 10, 10)
+				ctx.SetStrokeStyle("rgba(0, 0, 255, 0.5)")
+				ctx.SetLineWidth(3)
+				ctx.SetLineDash([]float64{4, 2, 1})
+				ctx.BeginPath()
+				ctx.MoveTo(1, 1)
+				ctx.QuadraticCurveTo(10, 30, 20, 4)
+				ctx.BezierCurveTo(30, 0, 40, 30, 50, 10)
+				ctx.Arc(40, 16, 6, 0, math.Pi*1.5, true)
+				ctx.ClosePath()
+				ctx.Stroke()
+				gradient := ctx.CreateLinearGradient(0, 0, 64, 0)
+				gradient.AddColorStop(1, "white")
+				gradient.AddColorStop(0, "#00ff0080")
+				ctx.SetFillStyle(gradient)
+				ctx.Save()
+				ctx.Translate(5, 5)
+				ctx.Rotate(0.5)
+				ctx.SetGlobalAlpha(0.5)
+				ctx.SetGlobalCompositeOperation("multiply")
+				ctx.SetShadowColor("black")
+				ctx.SetShadowBlur(4)
+				ctx.SetFilter("blur(2px) drop-shadow(1px 2px 3px red) opacity(50%)")
+				ctx.RoundRect(0, 0, 20, 10, Radius(4), RoundRectRadius{2, 3})
+				ctx.Fill("evenodd")
+				ctx.Restore()
+				ctx.Rect(30, 2, 8, 8)
+				ctx.Clip()
+				ctx.SetFont("italic bold 12px Georgia, serif")
+				ctx.SetTextAlign("center")
+				ctx.SetTextBaseline("middle")
+				ctx.SetLetterSpacing("2px")
+				ctx.SetDirection("rtl")
+				ctx.FillText("Hi\tthere", 32, 16, 40)
+				ctx.ClearRect(60, 0, 2, 2)
+				ctx.FillPath(NewPath2D("M0 0 h10 v10 Z m20 20 a5 5 0 1 1 10 0"))
+				ctx.DrawImage("https://example.com/a.png", 1, 2, 3, 4)
+				ctx.PutImageData(NewImageData(1, 1, []byte{1, 2, 3, 4}), 0, 0)
+			}}),
+			Canvas(Props{"id": "paint2", "width": 48, "height": 24, "onDraw": func(ctx *CanvasContext) {
+				ctx.Reset()
+				ctx.SetLineCap("round")
+				ctx.SetLineJoin("bevel")
+				ctx.SetMiterLimit(4)
+				ctx.SetLineDashOffset(1.5)
+				ctx.SetLineDash([]float64{3, 1})
+				ctx.SetShadowOffsetX(2)
+				ctx.SetShadowOffsetY(-1)
+				ctx.SetShadowColor("#00000080")
+				ctx.SetImageSmoothingEnabled(false)
+				ctx.SetImageSmoothingQuality("high")
+				ctx.SetTransform(2, 0, 0, 2, 1, 1)
+				ctx.Transform(1, 0.5, 0, 1, 0, 0)
+				radial := ctx.CreateRadialGradient(10, 10, 1, 12, 12, 8)
+				radial.AddColorStop(0, "red")
+				radial.AddColorStop(1, "blue")
+				ctx.SetStrokeStyle(radial)
+				ctx.StrokeRect(1, 1, 8, 6)
+				ctx.ResetTransform()
+				ctx.BeginPath()
+				ctx.MoveTo(2, 2)
+				ctx.ArcTo(20, 2, 20, 20, 5)
+				ctx.Ellipse(30, 12, 6, 3, 0.3, 0, math.Pi, false)
+				ctx.Stroke()
+				ctx.ScrollPathIntoView()
+				conic := ctx.CreateConicGradient(0.5, 24, 12)
+				conic.AddColorStop(0, "yellow")
+				conic.AddColorStop(1, "green")
+				ctx.SetFillStyle(conic)
+				shape := NewPath2D()
+				shape.Rect(0, 0, 4, 4)
+				moved := NewPath2D()
+				moved.AddPath(shape, Matrix{1, 0, 0, 1, 10, 10})
+				ctx.FillPath(moved)
+				pattern := ctx.CreatePattern("https://example.com/tile.png", "repeat-x")
+				pattern.SetTransform(Matrix{0.5, 0, 0, 0.5, 0, 0})
+				ctx.SetFillStyle(pattern)
+				ctx.FillRect(0, 16, 48, 8)
+				ctx.ClipPath(shape, "evenodd")
+				ctx.SetFont("16px serif")
+				ctx.SetWordSpacing("3px")
+				ctx.SetFontKerning("none")
+				ctx.SetFontStretch("condensed")
+				ctx.SetFontVariantCaps("small-caps")
+				ctx.SetTextRendering("geometricPrecision")
+				ctx.StrokeText("a b", 4, 20)
+				ctx.PutImageData(ctx.CreateImageData(2, 1), 40, 0)
+			}}),
+			Canvas(nil))
+	},
+	"scene": func() Child {
+		return Window(Props{"title": "scene", "width": 800, "height": 600},
+			Scene(Props{"id": "world", "background": "#101010", "style": S{"width": 300, "height": 200}},
+				Camera(Props{"position": []float64{0, 1, 5}, "fov": 50}),
+				Light(Props{"type": "directional", "rotation": []float64{-45, 0, 0}, "intensity": 2}),
+				Group(Props{"id": "g", "position": []float64{1, 0, 0}},
+					Mesh(Props{"id": "box", "geometry": S{"type": "box"}, "material": S{"color": "#ff0000"}, "onClick": func(ScenePointerEvent) {}})),
+				Model(Props{"id": "duck", "src": "https://example.com/duck.glb", "position": []float64{0, 0, -1}, "vertices": "verts", "onLoad": func(ModelLoadEvent) {}}),
+				Instances(Props{"id": "stars", "geometry": S{"type": "box"}, "instances": []float64{0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0.5}, "billboard": true, "onClick": func(ScenePointerEvent) {}}),
+				GpuBuffer(Props{"name": "verts", "data": []uint32{1, 2, 3}}),
+				GpuTexture(Props{"name": "field", "size": []int{8, 8}, "format": "r32float"}),
+				Compute(Props{"code": "@compute @workgroup_size(1) fn main() {}", "workgroups": []int{1, 1, 1}})),
+			Surface(Props{"id": "frames", "style": S{"width": 100, "height": 100}}))
+	},
+	"display": func() Child {
+		type person struct {
+			Name string
+			Age  int
+		}
+		return Window(Props{"title": "display", "width": 800, "height": 600},
+			Skeleton(Props{"width": 120}),
+			Spinner(Props{"size": 24, "label": "Busy"}),
+			Avatar(Props{"id": "ava", "fallback": "AB", "size": 30}),
+			Avatar(Props{"src": "https://example.com/a.png"}),
+			Breadcrumb(Props{"id": "crumbs", "separator": "›", "items": []BreadcrumbItem{{Label: "Home", OnClick: func() {}}, {Label: "Docs", Disabled: true, OnClick: func() {}}, {Label: "Page"}}}),
+			Breadcrumb(Props{"items": []BreadcrumbItem{{Label: "A"}, {Label: "B"}}, "separator": Icon(Props{"name": "chevron-right"}), "style": S{"textDirection": "rtl"}}),
+			Pagination(Props{"id": "pages", "page": 5, "pageCount": 10, "onPageChange": func(int) {}}),
+			Calendar(Props{"id": "cal", "month": "2024-02", "value": "2024-02-29", "min": "2024-02-03", "weekStartsOn": 1, "isDateDisabled": func(date string) bool { return strings.HasSuffix(date, "10") }}),
+			DatePicker(Props{"id": "picker", "open": true, "month": "2024-03", "value": "2024-03-05"}),
+			Collapsible(Props{"id": "more", "open": true, "trigger": Text(nil, "More")}, Text(nil, "Hidden")),
+			Table(Props{"id": "people", "columns": []TableColumn{{Key: "name", Header: "Name", Field: "Name"}, {Key: "age", Header: "Age", Field: "Age", Width: 60, Align: "end"}},
+				"data": []person{{"Ann", 31}, {"Bo", 0}}, "rowKey": func(row any, _ int) any { return row.(person).Name }, "onRowClick": func(any, int) {}}),
+			DataTable(Props{"columns": []TableColumn{{Key: "x", Header: "X"}}, "data": []any{}}))
+	},
+	"advanced": func() Child {
+		return Window(Props{"title": "advanced", "width": 800, "height": 600},
+			Carousel(Props{"id": "slides", "index": 1, "loop": true, "items": []CarouselItem{{Value: "a", Content: Text(nil, "A")}, {Value: "b", Content: Text(nil, "B"), Label: "Second"}}}),
+			Chart(Props{"id": "bars", "data": []ChartDatum{{Label: "Mon", Value: 3}, {Label: "Tue", Value: 0, Color: "#ff0000"}}, "max": 4}),
+			NavigationMenu(Props{"id": "nav", "value": "docs", "openValue": "learn", "items": []NavigationMenuItem{{Value: "home", Label: "Home"},
+				{Value: "learn", Label: "Learn", Links: []NavigationMenuLink{{Value: "docs", Label: "Docs", Description: "Read"}, {Value: "api", Label: "API", Disabled: true}}}}}),
+			Resizable(Props{"id": "split", "size": 30, "first": Text(nil, "Left"), "second": Text(nil, "Right"), "onSizeChange": func(float64) {}}),
+			Sidebar(Props{"id": "side", "value": "inbox", "header": Text(nil, "Mail"), "items": []SidebarItem{{Value: "inbox", Label: "Inbox", Icon: "check", Badge: Text(nil, "3")}, {Value: "sent", Label: "sent"}}}),
+			Sidebar(Props{"id": "narrow", "collapsed": true, "items": []SidebarItem{{Value: "inbox", Label: "Inbox"}}}),
+			Questionnaire(Props{"id": "quiz", "current": 1, "values": map[string]any{"name": "Ann", "color": []string{"red"}}, "questions": []QuestionnaireQuestion{
+				{ID: "name", Title: "Name", Type: "text"},
+				{ID: "color", Title: "Colors", Description: "Pick", Type: "multiple", Required: true, Options: []RadioOption{{Value: "red", Label: "Red"}, {Value: "blue", Label: "Blue"}}}}}),
+			Questionnaire(Props{"id": "pick", "current": 0, "values": map[string]any{}, "questions": []QuestionnaireQuestion{{ID: "one", Title: "One", Type: "single", Options: []RadioOption{{Value: "a", Label: "A"}}}}}))
+	},
+	"chat": func() Child {
+		return Window(Props{"title": "chat", "width": 800, "height": 600},
+			Attachment(Props{"id": "file", "name": "a.pdf", "size": "2 MB", "status": "uploading", "progress": 40, "onRemove": func() {}}),
+			Attachment(Props{"name": "b.pdf", "status": "error"}),
+			Bubble(Props{"side": "outgoing"}, "Hi ", Text(Props{"color": "#ff0000"}, "red")),
+			Marker(Props{"label": "Today"}),
+			Message(Props{"id": "m1", "side": "outgoing", "author": "ann lee", "timestamp": "9:00", "actions": Button(nil, "Reply")}, "Hello"),
+			Message(Props{"avatarSrc": "https://example.com/a.png", "bubbleVariant": "secondary"}, Column(nil, Text(nil, "Nested"))),
+			MessageScroller(Props{"height": 200, "gap": 4}, Text(nil, "Line")))
+	},
+	"desktop": func() Child {
+		rows := []map[string]any{{"id": 1, "name": "alpha", "size": 3}, {"id": 2, "name": "beta", "size": 10}, {"id": 3, "name": "Gamma", "size": 2}}
+		return Window(Props{"title": "desktop", "width": 800, "height": 600},
+			TreeView(Props{"id": "tree", "expandedIds": []string{"root"}, "selectedId": "leaf", "nodes": []TreeNode{
+				{ID: "root", Label: "Root", Icon: "check", Children: []TreeNode{{ID: "leaf", Label: "Leaf"}, {ID: "off", Label: "Off", Disabled: true}}},
+				{ID: "closed", Label: "Closed", Children: []TreeNode{{ID: "inner", Label: "Inner"}}}}}),
+			TreeView(Props{"id": "multi", "selectionMode": "multiple", "selectedIds": []string{"a"}, "nodes": []TreeNode{{ID: "a", Label: "A"}}, "style": S{"textDirection": "rtl"}}),
+			DataGrid(Props{"id": "grid", "height": 200, "rowHeight": 30, "sort": &DataGridSort{Column: "name", Direction: "desc"}, "selectionMode": "multiple",
+				"selectedKeys": []any{2}, "rowKey": func(row any, _ int) any { return row.(map[string]any)["id"] },
+				"columns": []DataGridColumn{{Key: "name", Header: "Name", Sortable: true}, {Key: "size", Header: "Size", Align: "end", Width: 80}},
+				"rows":    rows, "filter": "a"}),
+			DataGrid(Props{"columns": []DataGridColumn{{Key: "x", Header: "X"}}, "rows": []any{}, "rowKey": func(_ any, index int) any { return index }}))
+	},
+	"misc": func() Child {
+		return Window(Props{"title": "misc", "width": 800, "height": 600},
+			Portal(Props{"id": "layer"}, Text(nil, "Over")),
+			ScrollArea(Props{"id": "area", "style": S{"height": 50}}, Text(nil, "Scrolled")),
+			List(Props{"id": "list", "gap": 3, "items": []string{"x", "y"}, "renderItem": func(item any, _ int) Child { return Text(nil, item) }, "keyForItem": func(item any, _ int) any { return item }}),
+			Overflow(Props{"id": "tools", "items": []string{"a", "b"}, "gap": 4, "max": 300, "renderItem": func(item any, _ int) Child { return Text(nil, item) },
+				"renderOverflow": func(hidden []any) Child { return Text(nil, len(hidden)) }}),
+			E(AnimatePresence, Props{"id": "fade", "present": true, "enter": S{"opacity": 0}, "exit": S{"opacity": 0}}, View(Props{"id": "fading", "style": S{"opacity": 1}})))
+	},
+	"overlays": func() Child {
+		return Window(Props{"title": "overlays", "width": 800, "height": 600},
+			Popover(Props{"id": "pop", "open": true, "trigger": Button(nil, "Open"), "side": "top"}, Text(nil, "Body")),
+			ContextMenu(Props{"id": "ctx", "open": true, "trigger": Text(nil, "Area"), "items": []DropdownMenuItem{{Value: "copy", Label: "Copy", Shortcut: "Ctrl+C"}, {Value: "cut", Label: "Cut", Disabled: true}}}),
+			Combobox(Props{"id": "combo", "open": true, "query": "ap", "options": []ComboboxOption{{Value: "apple", Label: "Apple"}, {Value: "pear", Label: "Pear", Keywords: []string{"fruit"}}}}),
+			Command(Props{"id": "cmd", "query": "", "items": []CommandItem{{Value: "new", Label: "New", Group: "File", Shortcut: "Ctrl+N"}, {Value: "quit", Label: "Quit"}}}),
+			Flyout(Props{"id": "fly", "open": true, "placement": "right-end", "anchor": Button(nil, "Anchor")}, Text(nil, "Flown")),
+			AlertDialog(Props{"open": true, "title": "Delete?", "description": "It goes for good"}),
+			Sheet(Props{"open": true, "side": "left", "title": "Panel", "description": "Side"}, Text(nil, "Sheet body")),
+			Dialog(Props{"open": true, "title": "Rename", "description": "New name"}, Text(nil, "Dialog body")),
+			Drawer(Props{"open": true, "title": "Drawer"}, Text(nil, "Drawer body")),
+			CommandPalette(Props{"id": "palette", "open": true, "query": "n", "items": []CommandItem{{Value: "new", Label: "New"}, {Value: "near", Label: "Near", Group: "Go"}}}),
+			HoverCard(Props{"id": "hover", "open": true, "trigger": Text(nil, "Name")}, Text(nil, "Card")),
+			Menubar(Props{"id": "mb", "openMenu": "edit", "menus": []MenubarMenu{{Value: "file", Label: "File", Items: []MenubarItem{{Value: "open", Label: "Open"}}},
+				{Value: "edit", Label: "Edit", Items: []MenubarItem{{Value: "undo", Label: "Undo", Shortcut: "Ctrl+Z", Checked: &fixtureTrue}}}}}))
+	},
 }
+
+var fixtureTrue = true
 
 var fixtureLabeled = NewComponent(func(props Props) Component {
 	return func(Props) Child { return Text(nil, props["label"]) }
@@ -263,7 +501,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria", "layout"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria", "layout", "forms", "menus", "canvas", "scene", "overlays", "display", "advanced", "chat", "desktop", "misc"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

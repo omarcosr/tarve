@@ -150,7 +150,7 @@ func (a *App) Layout(ids ...string) (map[string]LayoutBox, error) {
 	if a.queued.Load() {
 		a.renderQueued()
 	}
-	ev, err := a.Request(S{"type": "layout", "ids": ids}, time.Second)
+	ev, err := a.requestSync(S{"type": "layout", "ids": ids}, time.Second)
 	if err != nil {
 		return nil, err
 	}

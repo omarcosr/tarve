@@ -10,28 +10,11 @@ import (
 // Native menus: tray icons and their menus, popup (context) menus, the native menu bar and the
 // Edit role, as the TypeScript API has them.
 
-// TrayMenuItem is an entry of a tray menu, popup menu or native menu bar. Separator draws a line;
-// Items makes a submenu; Accelerator is shown next to the label (the app handles the key). Radio
-// names the group of a radio item (consecutive radio items of one group are its choices; Checked
-// marks the chosen one). Role makes an Edit item run natively on the focused text field: one of
-// "undo", "redo", "cut", "copy", "paste", "delete", "selectAll", or "edit" for a whole Edit
-// submenu, with the system's labels and shortcuts unless Label or Accelerator are given; a role
-// item needs no ID (in a tray menu it runs in the app's first window). "&" in a label marks its
-// access key; "&&" is a literal "&".
-type TrayMenuItem struct {
-	ID, Label   string
-	Accelerator string
-	Radio       string
-	Role        string
-	Separator   bool
-	Checked     *bool
-	Disabled    bool
-	OnSelect    func()
-	Items       []TrayMenuItem
-}
+// TrayMenuItem is an entry of a tray menu: a MenuBarItem, whose ID a selectable item needs here.
+type TrayMenuItem = MenuBarItem
 
-// MenuItem is an entry of a popup menu or native menu bar (the same as a tray menu entry).
-type MenuItem = TrayMenuItem
+// MenuItem is an entry of a popup menu: a MenuBarItem.
+type MenuItem = MenuBarItem
 
 // TrayPointer is where a press on tray icon Tray was: the screen point in physical px, where the
 // system tells it (HasPoint).
@@ -106,31 +89,25 @@ var editRoles = map[string]bool{"edit": true, "undo": true, "redo": true, "cut":
 // and a duplicate ID.
 func convertMenu(items []TrayMenuItem, handlers map[string]func(), seen map[string]bool, kind string, each func(TrayMenuItem)) ([]any, error) {
 	generated := 0
-	return convertMenuItems(items, handlers, seen, kind, &generated, each)
+	prepared, err := convertMenuItems(items, handlers, seen, kind, &generated, each)
+	if err != nil {
+		return nil, err
+	}
+	return nativeMenu(prepared), nil
 }
 
-func convertMenuItems(items []TrayMenuItem, handlers map[string]func(), seen map[string]bool, kind string, generated *int, each func(TrayMenuItem)) ([]any, error) {
-	out := make([]any, len(items))
+func convertMenuItems(items []TrayMenuItem, handlers map[string]func(), seen map[string]bool, kind string, generated *int, each func(TrayMenuItem)) ([]TrayMenuItem, error) {
+	out := make([]TrayMenuItem, len(items))
 	for i, it := range items {
 		switch {
 		case it.Separator:
-			out[i] = S{"separator": true}
+			out[i] = it
 			continue
 		case it.Role != "":
 			if !editRoles[it.Role] {
 				return nil, fmt.Errorf("tarve: unknown %s menu item role %q", kind, it.Role)
 			}
-			m := S{"role": it.Role}
-			if it.Label != "" {
-				m["label"] = it.Label
-			}
-			if it.Accelerator != "" {
-				m["accelerator"] = it.Accelerator
-			}
-			if it.Disabled {
-				m["disabled"] = true
-			}
-			out[i] = m
+			out[i] = it
 			continue
 		}
 		if it.ID == "" && kind == "tray" {
@@ -141,11 +118,8 @@ func convertMenuItems(items []TrayMenuItem, handlers map[string]func(), seen map
 			if err != nil {
 				return nil, err
 			}
-			m := S{"label": it.Label, "items": submenu}
-			if it.Disabled {
-				m["disabled"] = true
-			}
-			out[i] = m
+			it.Items = submenu
+			out[i] = it
 			continue
 		}
 		if it.ID == "" {
@@ -162,20 +136,7 @@ func convertMenuItems(items []TrayMenuItem, handlers map[string]func(), seen map
 		if each != nil {
 			each(it)
 		}
-		m := S{"id": it.ID, "label": it.Label}
-		if it.Radio != "" {
-			m["radio"] = it.Radio
-		}
-		if it.Accelerator != "" {
-			m["accelerator"] = it.Accelerator
-		}
-		if it.Checked != nil {
-			m["checked"] = *it.Checked
-		}
-		if it.Disabled {
-			m["disabled"] = true
-		}
-		out[i] = m
+		out[i] = it
 	}
 	return out, nil
 }
@@ -427,31 +388,6 @@ func (a *App) PopupMenu(items []MenuItem, at *Point) (string, error) {
 		})
 	}
 	return id, nil
-}
-
-// MenuBar replaces the window's native menu bar (a Win32 menu on Windows, framed windows only;
-// other systems report an error); nil removes it. Top-level items with Items are its menus.
-// Choosing an item runs its OnSelect, and so does its Accelerator, registered as a hotkey
-// (RegisterHotkey, which panics on one it cannot read) unless the item is disabled.
-func (a *App) MenuBar(items []MenuItem) {
-	for _, remove := range a.menuHotkeys {
-		remove()
-	}
-	a.menuHotkeys = nil
-	a.menuHandlers = map[string]func(){}
-	if items == nil {
-		a.sendPublic(S{"type": "menuBar", "menu": nil})
-		return
-	}
-	menu, err := convertMenu(items, a.menuHandlers, map[string]bool{}, "menu bar", func(it TrayMenuItem) {
-		if it.OnSelect != nil && it.Accelerator != "" && !it.Disabled {
-			a.menuHotkeys = append(a.menuHotkeys, a.RegisterHotkey(it.Accelerator, it.OnSelect))
-		}
-	})
-	if err != nil {
-		panic(err.Error())
-	}
-	a.sendPublic(S{"type": "menuBar", "menu": menu})
 }
 
 // EditAction runs action ("undo", "redo", "cut", "copy", "paste", "delete", "selectAll") on the

@@ -26,10 +26,53 @@ its components: `Window`, `TitleBar` (glass too), `View`, `Row`, `Column`, `Pres
 `Button`, `Svg`/`Icon`, `Image`, `Input`, `TextArea`, `Slider`, `Checkbox`, `Switch`, `RadioGroup`,
 `Tabs`, `Accordion`, `Card`, `Badge`, `Separator`, `Progress`, `Link`, `Markdown`, `Code`, `Diff`, `Glass`,
 `Modal`, `Tooltip`, `DropdownMenu`, `VirtualList`, `<audio>` (with `controls`) and HTML elements through
-`E("div" | "p" | "h1" | "strong" | "a" | "img" …)`; plus the app API (tray icons with `ID`s, `Rect()` and right clicks,
-`PopupMenu`, the native `MenuBar`, Edit role menu items and `EditAction`, system media controls, app shortcuts while a window has focus,
-file dialogs, close requests, `scrollToItem`, and `app.Clipboard()`: text, HTML, images and file lists, sensitive writes and
-`OnChange`, as `app.clipboard` in TSX).
+`E("div" | "p" | "h1" | "strong" | "a" | "img" …)`; the overlays (`Popover`, `ContextMenu`, `Combobox`,
+`Command`, `CommandPalette`, `Flyout`, `Dialog`, `AlertDialog`, `Sheet`, `Drawer`, `HoverCard`, `Menubar`,
+`AppMenuBar`, `Toaster`/`ShowToast`), the form and display components (`Alert`, `AspectRatio`, `ButtonGroup`,
+`Empty`, `Label`, `Field`, `InputGroup`, `InputOTP`, `Item`, `Kbd`, `Toggle`, `ToggleGroup`, `Typography`,
+`Direction`, `Select`, `NativeSelect`, `Skeleton`, `Spinner`, `Avatar`, `Breadcrumb`, `Pagination`,
+`Calendar`, `DatePicker`, `Collapsible`, `Table`, `DataTable`, `Carousel`, `Chart`, `NavigationMenu`,
+`Resizable`, `Sidebar`, `Questionnaire`, `Attachment`, `Bubble`, `Marker`, `Message`, `MessageScroller`,
+`TreeView`, `DataGrid`, `Portal`, `ScrollArea`, `List`, `Overflow`, `AnimatePresence`), the `glass` prop of
+`Button`, `Input`, `Switch`, `Toggle`, `ToggleGroup` and `Select`, `<canvas>` with an HTML 2D context
+(`Canvas`, `App.Canvas(id)`, `Path2D`, `ImageData`), `<surface>` (`App.Surface`) and `<scene>`; plus the
+app API of `AppHandle` (windows: `OpenWindow`, bounds, opacity, AppBar, screens, focus and full screen;
+`RequestAnimationFrame`, `OnBack`, `Remount`, `Capture`, `Stats`/`Performance`, notifications, share,
+location, biometric authentication, dictation, keep-alive, secure store, `app.Clipboard()` (text, HTML,
+images and file lists, sensitive writes and `OnChange`, as `app.clipboard` in TSX), web sign-in,
+`OnOpenUrl`/`OnOpenFiles`, `MenuBar` (drawn or native), `TextField`, tray icons with `ID`s, `Rect()` and right
+clicks, `PopupMenu`, Edit role menu items and `EditAction`, system media controls, app shortcuts while a
+window has focus, file dialogs, close requests, `scrollToItem`), `Options.RememberWindow`, the crash log
+of a packaged app (`ReportFatalError`) and plugins (`DefinePlugin`, `Options.Plugins`, `App.Invoke`).
+
+Not in Go, and why:
+
+- `componentAdapters` and `bridge` (AppOptions): adapters turn other JavaScript frameworks' elements
+  into Tarve's, which a Go view has none of; `bridge` swaps the JavaScript transport (test bridges,
+  Bun on Android over a socket), while the Go host always binds the native library in its process.
+- `OffscreenCanvas`, `ImageBitmap` and `createImageBitmap`: canvas-module classes outside `AppHandle`,
+  its options and the components; a Go `CanvasContext` draws a mounted `<canvas>` or an `onDraw`
+  list, and `GetImageData` reads a mounted one.
+- A plugin's `ctx.loadLibrary()` without a path: its library comes from package.json `tarve.native` or
+  what `tarve build` embeds, npm packaging a Go module has not; `PluginContext.LoadLibrary` takes a
+  path, or one per `PluginTargets` entry. `loadPlugins`/`discoverPlugins` find npm packages.
+- `Circle`, `Ellipse`, `Line`, `Polyline`, `Polygon` and `SvgRect` are `SvgEl("circle", …)`,
+  `SvgEl("ellipse", …)` and so on.
+- `DevErrorOverlay`: TypeScript exports the dev error screen as a component that takes an
+  `AppErrorEvent`; a Go app reports errors as `OnError(source, err)`, and the host puts the same
+  overlay up itself in dev mode (`Options.Dev`, `TARVE_DEV=1`).
+- The visual inspector (`dev: { inspector: true }`, `TARVE_INSPECTOR=1`): a TypeScript window fed
+  by the TypeScript reconciler's component trace (component tree, props, render counts), which the
+  Go compiler does not record; `App.Inspect` returns native's snapshot of the nodes.
+
+`App.MenuBar(items)` draws the bar in the window, as `app.menuBar` does, Edit role items (`Role`)
+running `EditAction` and radio items (`Radio`) showing a dot; `MenuBarOptions{Native: true}` shows the
+system menu bar on Windows; elsewhere native reports an error, as it does for TypeScript.
+
+Source changes from earlier versions: `App.Stats` returns `AppStats` (the host's update phases in `JS`,
+native's snapshot in `Native`, as `app.stats()`) instead of native's map; `App.OnEvent` returns the func
+that removes the listener; `App.Debug` panics without `Options.Debug`, as `app.debug()` throws without
+`debug`.
 
 Props are named as in TSX, children follow JSX (one child, or a list):
 
@@ -63,9 +106,10 @@ does not), `app.PickMedia(…)` (the
 system photo picker's `content://` URIs) and `app.ReadContent(uri)`, each returning `DeviceResult`
 (`Supported` false, with `Error`, on Windows, Linux and macOS); `tarve.Viewport().SafeArea` and
 `.Insets` (system bars, display cutout, keyboard), which render a view that read them again when they
-move; and `app.OnOpenURL` (protocols and App Links), `app.OnOpenFiles` (`content://` documents,
+move; and `app.OnOpenUrl` (protocols and App Links), `app.OnOpenFiles` (`content://` documents,
 copied into the app's cache; `file://` ones are refused) and `app.OnShareReceived` (package.json
-`tarve.android.shareTargets`), the launch's own replayed to listeners added later. The APK declares
+`tarve.android.shareTargets`), the launch's own replayed to listeners added later (`OpenEvent.Initial`
+for links and files). The APK declares
 `VIBRATE` when a package of the app's module names `Vibrate` or `HapticFeedback`; list it in
 package.json `tarve.android.permissions` when another module vibrates for the app.
 `PickMedia` and `ReadContent` wait for the user: call them from a goroutine.

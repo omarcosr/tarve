@@ -49,6 +49,14 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			run(kind, f)
 		case func(PointerEvent):
 			run(kind, func() { f(pointerEvent(ev)) })
+		case func(*int):
+			// A scene entity's: a hit <instances> names its copy.
+			var index *int
+			if i, ok := num(ev["index"]); ok {
+				n := int(i)
+				index = &n
+			}
+			run(kind, func() { f(index) })
 		}
 	case "pointerDown", "pointerUp", "pointerCancel", "doubleClick":
 		if f, ok := h(pointerEventProps[kind]).(func(PointerEvent)); ok {
@@ -127,8 +135,27 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			run(kind, func() { f(items) })
 		}
 	case "size":
-		if f, ok := h("onSize").(func(Size)); ok {
+		switch f := h("onSize").(type) {
+		case func(Size):
 			run(kind, func() { f(Size{fnum(ev["width"]), fnum(ev["height"])}) })
+		case func(SizeEvent):
+			// The border box is the content box when native names none.
+			border := Size{fnum(ev["width"]), fnum(ev["height"])}
+			if w, ok := num(ev["borderWidth"]); ok {
+				border.Width = w
+			}
+			if h, ok := num(ev["borderHeight"]); ok {
+				border.Height = h
+			}
+			run(kind, func() { f(SizeEvent{Width: fnum(ev["width"]), Height: fnum(ev["height"]), BorderBox: border}) })
+		}
+	case "motionComplete":
+		property := str("property")
+		switch f := h("onTransitionEnd").(type) {
+		case func(TransitionEndEvent):
+			run(kind, func() { f(TransitionEndEvent{Property: property}) })
+		case func(string):
+			run(kind, func() { f(property) })
 		}
 	case "pointerMove":
 		if f, ok := h("onPointerMove").(func(Point)); ok {
@@ -154,8 +181,40 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			run(kind, func() { f(key) })
 		}
 	case "hover":
-		if f, ok := h("onHover").(func(bool)); ok {
+		switch f := h("onHover").(type) {
+		case func(bool):
 			run(kind, func() { f(ev["entered"] == true) })
+		case func(bool, *int):
+			var index *int
+			if i, ok := num(ev["index"]); ok {
+				n := int(i)
+				index = &n
+			}
+			run(kind, func() { f(ev["entered"] == true, index) })
+		}
+	case "longPress":
+		if f, ok := h("onLongPress").(func()); ok {
+			run(kind, f)
+		}
+	case "pinch":
+		if f, ok := h("onPinch").(func(PinchEvent)); ok {
+			e := PinchEvent{Phase: str("phase"), Scale: fnum(ev["scale"]), X: fnum(ev["x"]), Y: fnum(ev["y"])}
+			run(kind, func() { f(e) })
+		}
+	case "surface":
+		if f, ok := h("onSurface").(func(SurfaceEvent)); ok {
+			e := surfaceEvent(ev)
+			run(kind, func() { f(e) })
+		}
+	case "scene":
+		if ev["event"] == "loaded" {
+			if f, ok := h("onSceneLoad").(func(ModelLoadEvent)); ok {
+				e := ModelLoadEvent{Clips: stringItems(ev["clips"]), Vertices: int(fnum(ev["vertices"])), Triangles: int(fnum(ev["triangles"]))}
+				run("sceneLoad", func() { f(e) })
+			}
+		} else if f, ok := h("onSceneError").(func(ModelErrorEvent)); ok {
+			e := ModelErrorEvent{Message: str("message")}
+			run("sceneError", func() { f(e) })
 		}
 	case "key":
 		if f, ok := h("onKeyDown").(func(string)); ok {
@@ -206,9 +265,14 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			a.reportError("native", fmt.Errorf("Image '%s': %s", str("src"), str("message")))
 		}
 	}
-	if !succeeded {
+	switch {
+	case !succeeded && kind == "motionComplete":
+		// A notification, not a native edit to undo: what the handler changed before it panicked
+		// (an AnimatePresence exit finished) still renders.
+		a.Update()
+	case !succeeded:
 		a.restoreCommitted()
-	} else if handled || optimistic {
+	case handled || optimistic:
 		a.Update()
 	}
 }
@@ -239,14 +303,6 @@ func (a *App) SystemMedia(session *SystemMediaSession) {
 		s["duration"] = session.Duration
 	}
 	a.sendPublic(S{"type": "systemMedia", "session": s})
-}
-
-// Notify shows a system notification: a toast on Windows, org.freedesktop.Notifications on
-// Linux, the notification shade on Android (which asks for POST_NOTIFICATIONS the first time on
-// Android 13+). No tray icon is needed. A click brings the window forward and runs onClick.
-func (a *App) Notify(title, body string, onClick func()) {
-	// A title, a body and a handler are always valid options.
-	_ = a.NotifyWith(NotifyOptions{Title: title, Body: body, OnClick: onClick})
 }
 
 // CheckPermissions reports each runtime permission ("CAMERA" or "android.permission.CAMERA") as

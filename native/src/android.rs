@@ -8,7 +8,7 @@
 
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{BufRead, BufReader};
 use std::os::fd::FromRawFd;
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
@@ -17,6 +17,7 @@ use winit::platform::android::activity::AndroidApp;
 
 mod bun_host;
 pub(crate) mod file_dialog;
+mod go_dev;
 mod qjs;
 pub(crate) mod system_bars;
 
@@ -179,7 +180,7 @@ fn run_app(app: &AndroidApp) -> Result<(), String> {
     if let Some(executable) = bun_host::executable() {
         return bun_host::run(executable, app.internal_data_path());
     }
-    if let Some(main) = go_entry() {
+    if let Some(main) = go_entry(app)? {
         // SAFETY: `TarveAndroidMain` is the cgo export `tarve build --target android` adds
         // to the Go app's main package; it takes nothing and returns when main does.
         unsafe { main() };
@@ -191,30 +192,46 @@ fn run_app(app: &AndroidApp) -> Result<(), String> {
 unsafe extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
     fn pipe(fds: *mut i32) -> i32;
     fn dup2(old: i32, new: i32) -> i32;
 }
 
-/// A Go app ships as `libtarveapp.so` next to the runtime (`go build -buildmode=c-shared`).
-fn go_entry() -> Option<unsafe extern "C" fn()> {
+/// A Go app ships as `libtarveapp.so` next to the runtime (`go build -buildmode=c-shared`); a dev
+/// APK runs the one `tarve dev` pushed instead (`go_dev`), and fails when that one does not load.
+fn go_entry(app: &AndroidApp) -> Result<Option<unsafe extern "C" fn()>, String> {
     const RTLD_NOW: i32 = 2;
-    // SAFETY: dlopen/dlsym with NUL-terminated names; a missing library or symbol is null.
+    let pushed = go_dev::dev_library(app)?;
+    let library = pushed.as_deref().unwrap_or(c"libtarveapp.so");
+    // SAFETY: dlopen/dlsym with NUL-terminated names; a missing library or symbol is null, and
+    // dlerror's message is read before any other dl call.
     unsafe {
-        let handle = dlopen(c"libtarveapp.so".as_ptr(), RTLD_NOW);
+        let handle = dlopen(library.as_ptr(), RTLD_NOW);
         if handle.is_null() {
-            return None;
+            if pushed.is_none() {
+                return Ok(None);
+            }
+            let reason = dlerror();
+            return Err(if reason.is_null() {
+                "dev/libtarveapp.so did not load".into()
+            } else {
+                format!(
+                    "dev/libtarveapp.so: {}",
+                    CStr::from_ptr(reason).to_string_lossy()
+                )
+            });
         }
         let symbol = dlsym(handle, c"TarveAndroidMain".as_ptr());
         if symbol.is_null() {
-            log(
-                LOG_ERROR,
-                "tarve: libtarveapp.so has no TarveAndroidMain export",
-            );
-            return None;
+            return Err("libtarveapp.so has no TarveAndroidMain export".into());
         }
-        Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(
-            symbol,
-        ))
+        if pushed.is_some() {
+            log(LOG_INFO, "tarve dev: pushed Go app loaded");
+        }
+        Ok(Some(std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(),
+        >(symbol)))
     }
 }
 

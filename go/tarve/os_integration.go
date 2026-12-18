@@ -4,11 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"runtime"
-	"strconv"
-	"unicode/utf16"
 )
 
 // The taskbar button, message boxes and notification options, as @tarve/core's
@@ -193,65 +189,9 @@ func (a *App) MessageBox(o MessageBoxOptions) (MessageBoxResult, error) {
 	return result, nil
 }
 
-// NotifyOptions: ID names the notification (one is made up when empty); Image is an absolute
-// path of a picture shown with it; Silent shows it without a sound; a notification with the Tag
-// (and Group, Windows) of one still shown replaces it; Args comes back with its click
-// (OnNotificationClick), on Windows also when the click starts the app again after it exited.
-type NotifyOptions struct {
-	Title, Body string
-	OnClick     func()
-	ID          string
-	Image       string
-	Silent      bool
-	Tag, Group  string
-	Args        string
-}
-
 // NotificationClick is a click on a notification: its ID and Args.
 type NotificationClick struct {
 	ID, Args string
-}
-
-// NotifyWith shows a system notification with options (see Notify).
-func (a *App) NotifyWith(o NotifyOptions) error {
-	if o.Image != "" && !filepath.IsAbs(o.Image) {
-		return errors.New("tarve: a notification image must be an absolute path")
-	}
-	// UTF-16 units, as native counts them ("" is no tag: Go's zero value).
-	if len(utf16.Encode([]rune(o.Tag))) > 64 || len(utf16.Encode([]rune(o.Group))) > 64 {
-		return errors.New("tarve: a notification tag or group is at most 64 characters")
-	}
-	id := o.ID
-	if id == "" {
-		a.notifyCount++
-		id = "n" + strconv.Itoa(a.notifyCount)
-	}
-	a.lastNotify = o.OnClick
-	if o.OnClick != nil {
-		if a.notifyClicks == nil {
-			a.notifyClicks = map[string]func(){}
-		}
-		a.notifyClicks[id] = o.OnClick
-		// Unclicked notifications are dismissed eventually: drop the handler 100 notifications on.
-		delete(a.notifyClicks, "n"+strconv.Itoa(a.notifyCount-100))
-	}
-	command := S{"type": "notify", "title": o.Title, "body": o.Body, "id": id}
-	for key, value := range map[string]string{"image": o.Image, "tag": o.Tag, "group": o.Group, "args": o.Args} {
-		if value != "" {
-			command[key] = value
-		}
-	}
-	if o.Silent {
-		command["silent"] = true
-	}
-	// What Windows runs for a click once the app has exited: the app's executable.
-	if runtime.GOOS == "windows" {
-		if exe, err := os.Executable(); err == nil {
-			command["launch"] = []any{exe}
-		}
-	}
-	a.sendPublic(command)
-	return nil
 }
 
 // OnNotificationClick runs fn on every notification click, after its OnClick, with its ID and

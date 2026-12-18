@@ -40,7 +40,7 @@ func memory(app *tarve.App, out map[string]any, label string) {
 	if err != nil {
 		return
 	}
-	if m, ok := stats["memory"].(map[string]any); ok {
+	if m, ok := stats.Native["memory"].(map[string]any); ok {
 		if c, ok := m["current"].(map[string]any); ok {
 			out[label+"WorkingSetMb"], out[label+"PrivateMb"] = c["workingSetMb"], c["privateMb"]
 		}
@@ -143,7 +143,7 @@ func main() {
 		}
 		out["hostRenderMs"], out["hostDiffMs"], out["hostUpdateMs"] = percentiles(build), percentiles(diff), percentiles(total)
 		if stats, err := app.Stats(false); err == nil {
-			if phases, ok := stats["phases"].(map[string]any); ok {
+			if phases, ok := stats.Native["phases"].(map[string]any); ok {
 				for _, name := range []string{"apply", "layout", "paint", "present", "frame"} {
 					if p, ok := phases[name].(map[string]any); ok {
 						out[name+"Ms"] = []any{p["p50"], p["p95"], p["p99"]}

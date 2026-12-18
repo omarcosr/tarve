@@ -1,13 +1,33 @@
 package tarve
 
-var nativeKinds = set("window", "titlebar", "view", "row", "column", "text", "markdown", "code", "diff", "button", "image", "svg", "scroll", "input", "textarea", "pressable", "slider", "splitter", "video")
+var nativeKinds = set("window", "titlebar", "view", "row", "column", "text", "markdown", "code", "diff", "button", "image", "svg", "scroll", "input", "textarea", "pressable", "slider", "splitter", "video", "surface", "canvas",
+	"scene", "group", "camera", "light", "mesh", "model", "instances", "buffer", "texture", "compute")
 var interactiveKinds = set("button", "input", "textarea", "pressable", "slider", "splitter")
-var focusTargetKinds = set("view", "row", "column", "surface")
+var focusTargetKinds = set("view", "row", "column", "scroll", "surface")
+
+const (
+	notScene int8 = iota
+	sceneEntity
+	sceneRoot
+)
+
+// sceneKind is sceneRoot for <scene>, sceneEntity for what a scene holds (at any depth) and
+// notScene for the rest; a switch, as every node asks.
+func sceneKind(kind string) int8 {
+	switch kind {
+	case "scene":
+		return sceneRoot
+	case "group", "camera", "light", "mesh", "model", "instances", "buffer", "texture", "compute":
+		return sceneEntity
+	}
+	return notScene
+}
+
 var handlerProps = set("onClick", "onMarkdownLink", "onToggleFile", "onShowMore", "onLineClick", "onHighlight", "onContextMenu", "onOutsideClick", "onChange", "onSubmit",
 	"onPaste", "onValueChange", "onScroll", "onScrollPosition", "onVirtualListLayout", "onVirtualListScrollToItem", "onVirtualListFocus", "onEscape", "onKeyDown", "onBlur", "onFocus",
 	"onFocusEnter", "onFocusLeave", "onTypeAhead", "onCloseRequest", "onTransitionEnd", "onDragStart", "onDragMove", "onDragEnd", "onDragEnter", "onDragLeave", "onDrop", "onFileDragEnter", "onFileDragLeave", "onFileDrop", "onDataDragEnter", "onDataDragOver", "onDataDragLeave", "onDataDrop",
 	"onSize", "onPointerMove", "onPointerLeave", "onHover", "onError", "onPointerDown", "onPointerUp", "onPointerCancel", "onDoubleClick", "onWheel",
-	"onSelectionChange", "onAccessibleAction")
+	"onSelectionChange", "onAccessibleAction", "onLongPress", "onPinch", "onSurface", "onSceneLoad", "onSceneError")
 var inheritedFont = []string{"fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace", "wordBreak", "overflowWrap", "textIndent"}
 
 // inheritedFontSet is what a node passes to its descendants: the font, and CSS direction

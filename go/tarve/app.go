@@ -1,8 +1,10 @@
 package tarve
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -47,7 +50,44 @@ type Options struct {
 	Icon string
 	// OnError receives handler panics and native errors; nil logs them.
 	OnError func(source string, err error)
+	// Dev renders a runtime error (render, handler, listener, hotkey, lifecycle) as an in-window
+	// overlay until it is dismissed or Remount runs. Nil follows TARVE_DEV=1.
+	Dev *bool
+	// FrameOverlay shows the native frame-time graph (also TARVE_FRAME_OVERLAY=1); it never schedules frames.
+	FrameOverlay bool
+	// MaxFps caps animation frames per second (transitions, spin, keyframes); 0 keeps the default
+	// 60 and DisplayRefresh follows the display's refresh rate.
+	MaxFps float64
+	// MSAA is GPU antialiasing on Windows (D3D11): 0 (default), 2, 4 or 8 samples. TARVE_MSAA overrides it.
+	MSAA *int
+	// TextRendering is Windows' GPU text: "grayscale" (default) or "cleartype". TARVE_TEXT_RENDERING overrides it.
+	TextRendering string
+	// KeyboardEvents reports every key press and release to OnEvent as "keyboard" events.
+	KeyboardEvents bool
+	// PointerEvents reports every mouse press, release and wheel turn to OnEvent as "pointer" events.
+	PointerEvents bool
+	// MemoryTrimDelay (Windows, opt-in) trims the working set after this long without a frame; a
+	// negative value never trims. TARVE_TRIM overrides it.
+	MemoryTrimDelay *time.Duration
+	// FontFaces are font files the app ships (TTF/OTF/WOFF2), usable by family name in fontFamily.
+	FontFaces []string
+	// RememberWindow keeps the window's size, position and maximized state between runs under
+	// this key (<config dir>/window-state.json); "" does not.
+	RememberWindow string
+	// NoFatalDialog keeps only the crash log when the app ends with an error and has no terminal
+	// (FatalError).
+	NoFatalDialog bool
+	// Protocols are the URL schemes the app opens ("myapp" for myapp://…): what OnOpenUrl reports.
+	Protocols []string
+	// FileTypes are the file types the app opens: what OnOpenFiles reports.
+	FileTypes []FileTypeAssociation
+	// Plugins (DefinePlugin): each one's Setup runs once, before the window opens; App.Invoke
+	// calls their commands.
+	Plugins []*Plugin
 }
+
+// DisplayRefresh is the MaxFps (and SetMaxFps) that follows the display's refresh rate.
+const DisplayRefresh = -1
 
 // Size is a node's laid-out content size (onSize).
 type Size struct{ Width, Height float64 }
@@ -184,6 +224,8 @@ type App struct {
 	Timings    []UpdateTiming
 
 	queued atomic.Bool
+	// compiling: the view is compiling, on the app's goroutine (compileView).
+	compiling bool
 	// updatesSent counts the update commands renders sent: one answers a held input.
 	updatesSent int
 	posted      chan func()
@@ -193,28 +235,26 @@ type App struct {
 	closing     bool
 	// fatal is the error that ended the app (a native failure); Run returns it.
 	fatal error
+	// runner is the id of the goroutine in Run, 0 before Run starts.
+	runner atomic.Uint64
+	// nativeEnded closes when the pump sees native end: a wait for native's answer then returns,
+	// even one that holds up the app goroutine.
+	nativeEnded chan struct{}
 
-	reqMu   sync.Mutex
-	pending map[string]chan map[string]any
-	// nativeGone: native quit, and answers no request (failRequests).
-	nativeGone bool
+	// req holds the requests waiting for native's answer; a window opened with OpenWindow shares its opener's.
+	req *requestTable
 
-	hotkeys      map[string][]*hotkey
-	global       globalHotkeys
-	trays        map[string]*trayIcon
-	menuHandlers map[string]func()
-	menuHotkeys  []func()
-	mediaAction  func(action string, time *float64)
-	notifyClicks map[string]func()
-	lastNotify   func()
-	notifyCount  int
+	hotkeys     map[string][]*hotkey
+	global      globalHotkeys
+	trays       map[string]*trayIcon
+	mediaAction func(action string, time *float64)
 	// notifyListeners run on every notification click (OnNotificationClick).
 	notifyListeners []*func(NotificationClick)
 	// thumbnailHandlers are the OnClick of the thumbnail buttons by id; thumbnailListeners run
 	// on every click (OnThumbnailButton).
 	thumbnailHandlers  map[string]func()
 	thumbnailListeners []*func(string)
-	listeners          []func(map[string]any)
+	listeners          listenerList[func(map[string]any)]
 	// clipboardListeners are Clipboard.OnChange's, in order; native watches while there is one.
 	clipboardListeners []clipboardListener
 	clipboardNext      int
@@ -240,6 +280,35 @@ type App struct {
 	refList      []refEntry
 	attachedRefs map[string]any
 	elements     map[string]*Element
+
+	// host is the app whose Run drives this window (OpenWindow); nil for the first window.
+	host        *App
+	windowID    string
+	children    map[string]*App
+	windowCount int
+
+	window        windowState
+	frames        frameCallbacks
+	back          []*backEntry
+	backOrder     int
+	devError      *devError
+	opens         *openRequests
+	device        *deviceRequests
+	notes         notifications
+	menus         menuBarController
+	perf          performanceMonitor
+	jsStats       jsPhases
+	autoFocused   map[string]bool
+	surfaceMu     sync.Mutex
+	surfaces      map[string]uint64
+	canvases      map[string]*CanvasContext
+	changedCanvas map[string]bool
+	canvasFrame   int
+	rememberKey   string
+	// toastsOff stops the first window's re-render on ShowToast's changes.
+	toastsOff func()
+	// plugins are the first window's Options.Plugins; other windows use their opener's.
+	plugins *pluginHost
 }
 
 // CreateApp compiles the first view, opens the native window and starts the event pump.
@@ -247,10 +316,6 @@ type App struct {
 func CreateApp(view func() Child, options Options) (*App, error) {
 	trace("create")
 	// Load the library (and start the GPU device) while the first view compiles.
-	type loaded struct {
-		lib *library
-		err error
-	}
 	ch := make(chan loaded, 1)
 	go func() {
 		path, err := LibraryPath()
@@ -273,6 +338,12 @@ func CreateApp(view func() Child, options Options) (*App, error) {
 	}()
 	bridge := &lazyBridge[loaded]{arrive: ch, take: func(v loaded) (*library, error) { return v.lib, v.err }}
 	return startApp(view, options, bridge)
+}
+
+// loaded is the library the loading goroutine opened, or why it could not.
+type loaded struct {
+	lib *library
+	err error
 }
 
 func rendererFor(o Options) string {
@@ -326,19 +397,42 @@ func (b *lazyBridge[T]) systemContrast() map[string]any {
 }
 
 func newApp(view func() Child, options Options, bridge nativeBridge) *App {
-	return &App{bridge: bridge, view: view, options: options, scope: newRenderScope(), loadedMedia: map[string]*MediaRequest{}, edited: map[string]bool{},
+	a := &App{bridge: bridge, view: view, options: options, scope: newRenderScope(), loadedMedia: map[string]*MediaRequest{}, edited: map[string]bool{},
 		posted: make(chan func(), 1024), wake: make(chan struct{}, 1), events: make(chan map[string]any, 1024),
-		pending: map[string]chan map[string]any{}, hotkeys: map[string][]*hotkey{}, trays: map[string]*trayIcon{}, menuHandlers: map[string]func(){},
-		ready: make(chan struct{}), closed: make(chan struct{})}
+		req: &requestTable{pending: map[string]chan map[string]any{}}, hotkeys: map[string][]*hotkey{}, trays: map[string]*trayIcon{},
+		ready: make(chan struct{}), closed: make(chan struct{}), nativeEnded: make(chan struct{}), autoFocused: map[string]bool{}, device: newDeviceRequests()}
+	a.rememberKey = options.RememberWindow
+	a.scope.app = a
+	return a
 }
 
 func startApp(view func() Child, options Options, bridge nativeBridge) (*App, error) {
+	return startWindow(view, options, bridge, nil, "")
+}
+
+// startWindow opens the first window (host nil) or one more window of host's app (OpenWindow).
+func startWindow(view func() Child, options Options, bridge nativeBridge, host *App, id string) (*App, error) {
 	a := newApp(view, options, bridge)
-	// The system's look is asked for through this app's library, when something first reads it.
-	if asker, ok := bridge.(interface{ systemAppearance() map[string]any }); ok {
-		setSystemAppearanceSource(asker.systemAppearance)
+	if host != nil {
+		a.host, a.windowID, a.req = host, id, host.req
+		a.scope.styles = host.scope.styles
 	} else {
-		setSystemAppearanceSource(nil)
+		// The system's look is asked for through this app's library, when something first reads it.
+		if asker, ok := bridge.(interface{ systemAppearance() map[string]any }); ok {
+			setSystemAppearanceSource(asker.systemAppearance)
+		} else {
+			setSystemAppearanceSource(nil)
+		}
+		nameApp(options.AppIdentity)
+	}
+	a.opens = newOpenRequests(a)
+	if host == nil && len(options.Plugins) > 0 {
+		plugins, err := newPluginHost(a, options.Plugins)
+		if err != nil {
+			a.endLifecycle()
+			return nil, err
+		}
+		a.plugins = plugins
 	}
 	tree, err := a.compileView()
 	if err != nil {
@@ -349,12 +443,16 @@ func startApp(view func() Child, options Options, bridge nativeBridge) (*App, er
 	// The library loads, and reads the system's contrast settings, while the first view compiles:
 	// under more contrast or a forced palette the view compiles again, rather than the window's
 	// first "environment" event correcting its first frame.
-	if asker, ok := bridge.(interface{ systemContrast() map[string]any }); ok {
+	if asker, ok := bridge.(interface{ systemContrast() map[string]any }); ok && host == nil {
 		if contrast := asker.systemContrast(); contrast != nil && setSystemContrast(contrast) {
 			if tree, err = a.compileView(); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if a.rememberKey != "" {
+		tree.Window = applySavedState(tree.Window, windowStateStore().get(a.rememberKey))
+		tree.Document["window"] = tree.Window
 	}
 	a.committed, a.observed = tree, tree
 	a.zoom = 1
@@ -363,51 +461,149 @@ func startApp(view func() Child, options Options, bridge nativeBridge) (*App, er
 	}
 	doc := a.encodeDocument(tree)
 	trace("encoded")
-	err = bridge.start(doc, a.windowIcon)
+	fonts, err := a.fontFaces()
+	if err == nil {
+		err = startBridge(bridge, doc, a.windowIcon, fonts)
+	}
 	a.windowIcon = nil
 	if err != nil {
 		a.endLifecycle()
 		return nil, err
 	}
 	trace("started")
-	go a.pump()
-	a.syncMedia()
+	if host == nil {
+		go a.pump()
+		a.toastsOff = onToastsChange(a.Update)
+	}
+	a.syncMedia("")
 	a.commitLifecycle(tree.refs)
 	return a, nil
+}
+
+// fontFaces reads Options.FontFaces.
+func (a *App) fontFaces() ([][]byte, error) {
+	var fonts [][]byte
+	for _, path := range a.options.FontFaces {
+		bytes, err := os.ReadFile(nativeAssetPath(path))
+		if err != nil {
+			return nil, fmt.Errorf("tarve: font face %s: %w", path, err)
+		}
+		fonts = append(fonts, bytes)
+	}
+	return fonts, nil
+}
+
+// startBridge opens the window from doc, with the app's fonts put into native as byte handles
+// (the document's "fonts"), released once start has read them.
+func startBridge(bridge nativeBridge, doc, windowIcon []byte, fonts [][]byte) error {
+	if len(fonts) == 0 {
+		return bridge.start(doc, windowIcon)
+	}
+	handles := make([]uint32, 0, len(fonts))
+	defer func() {
+		for _, h := range handles {
+			bridge.releaseBytes(h)
+		}
+	}()
+	b := append(append([]byte(nil), doc[:len(doc)-1]...), `,"fonts":[`...)
+	for i, font := range fonts {
+		h, err := bridge.putBytes(font)
+		if err != nil {
+			return err
+		}
+		handles = append(handles, h)
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendUint(b, uint64(h), 10)
+	}
+	return bridge.start(append(b, "]}"...), windowIcon)
 }
 
 func (a *App) renderer() string { return rendererFor(a.options) }
 
 func (a *App) compileView() (tree *CompiledTree, err error) {
+	a.compiling = true
 	defer func() {
+		a.compiling = false
 		if r := recover(); r != nil {
 			err = fmt.Errorf("%v\n%s", r, debug.Stack())
 		}
 	}()
-	activeApp = a
+	if overlay := a.devOverlayTree(); overlay != nil {
+		return overlay, nil
+	}
 	appearance := appearanceEpoch()
+	// The drawn menu bar and the toasts go into the Window where the compiler reaches it, whatever
+	// kind of component the view's root is.
+	a.scope.windowChildren = nil
+	bar := a.menus.drawnBar(a)
+	var toasts []ToastItem
+	var toastPosition string
+	if a.host == nil {
+		toasts, toastPosition = shownToasts()
+	}
+	if bar != nil || len(toasts) > 0 {
+		a.scope.windowChildren = func(children []Child) []Child {
+			if bar != nil {
+				children = withMenuBar(children, bar)
+			}
+			if len(toasts) > 0 {
+				children = append(children, Toaster(Props{"id": ToasterID, "toasts": toasts, "position": toastPosition, "onDismiss": DismissToast}))
+			}
+			return children
+		}
+	}
 	tree = compileTree(a.view, a.options.Debug, a.renderer(), a.scope, !a.options.Headless, a.viewport, a.committed)
 	a.compiledAppearance = appearance
 	// It asked the system for its look for the first time, and that changed what the theme resolves to.
 	if appearanceEpoch() != appearance {
 		a.Update()
 	}
+	a.decorateDocument(tree)
+	return tree, nil
+}
+
+// decorateDocument adds the app's options to a compiled tree's document, as createApp does.
+func (a *App) decorateDocument(tree *CompiledTree) {
 	if a.options.CloseBehavior == "hide" {
 		tree.Root.set("closeIntercept", true)
 	}
 	if a.options.KeepRunning {
 		tree.Document["keepRunning"] = true
 	}
+	// Android Back closes the app unless the app intercepts it: it does while an overlay can close or OnBack listens.
+	if androidBack && tree.Root.F["closeIntercept"] != true && (len(a.back) > 0 || topEscape(tree) != "") {
+		tree.Root.set("closeIntercept", true)
+	}
 	for k, v := range a.identityDocument() {
 		tree.Document[k] = v
 	}
-	if a.options.LowPower {
-		tree.Document["msaa"], tree.Document["lowPower"] = 0, true
+	if a.options.MSAA != nil {
+		tree.Document["msaa"] = *a.options.MSAA
+	} else if a.options.LowPower {
+		tree.Document["msaa"] = 0
 	}
-	return tree, nil
+	if a.options.TextRendering != "" {
+		tree.Document["textRendering"] = a.options.TextRendering
+	}
+	if a.options.KeyboardEvents {
+		tree.Document["keyboardEvents"] = true
+	}
+	if a.options.PointerEvents {
+		tree.Document["pointerEvents"] = true
+	}
+	if d := a.options.MemoryTrimDelay; d != nil {
+		if *d < 0 {
+			tree.Document["memoryTrimDelay"] = -1
+		} else {
+			tree.Document["memoryTrimDelay"] = float64(*d) / float64(time.Millisecond)
+		}
+	}
+	if a.options.LowPower {
+		tree.Document["lowPower"] = true
+	}
 }
-
-var activeApp *App
 
 func (a *App) identityDocument() S {
 	if a.identity != nil {
@@ -504,7 +700,7 @@ func (a *App) pump() {
 		var err error
 		buf, data, err = a.bridge.wait(buf)
 		if err != nil {
-			a.failRequests()
+			close(a.nativeEnded)
 			a.events <- map[string]any{"type": "error", "message": err.Error(), "fatal": true}
 			a.events <- map[string]any{"type": "closed"}
 			close(a.events)
@@ -515,11 +711,7 @@ func (a *App) pump() {
 			continue
 		}
 		if id, ok := ev["requestId"].(string); ok {
-			a.reqMu.Lock()
-			ch := a.pending[id]
-			delete(a.pending, id)
-			a.reqMu.Unlock()
-			if ch != nil {
+			if ch := a.req.take(id); ch != nil {
 				ch <- ev
 				continue
 			}
@@ -534,36 +726,34 @@ func (a *App) pump() {
 				expired = nil
 			}
 		}
-		closed := ev["type"] == "closed" && ev["window"] == nil
-		if closed {
+		ended := ev["type"] == "closed" && ev["window"] == nil
+		if ended {
 			// Here, not on Run's goroutine: a handler waiting there for an answer would hold it.
-			a.failRequests()
+			close(a.nativeEnded)
 		}
 		a.events <- ev
-		if closed {
+		if ended {
 			close(a.events)
 			return
 		}
 	}
 }
 
-// failRequests fails the requests waiting for an answer, and every later one: native quit.
-func (a *App) failRequests() {
-	a.reqMu.Lock()
-	defer a.reqMu.Unlock()
-	a.nativeGone = true
-	for id, ch := range a.pending {
-		close(ch)
-		delete(a.pending, id)
+// loop is the app whose Run delivers this window's events, posts and renders.
+func (a *App) loop() *App {
+	if a.host != nil {
+		return a.host
 	}
+	return a
 }
 
 // Post runs fn on the app's goroutine (the one in Run). Safe from any goroutine.
 func (a *App) Post(fn func()) {
+	posted := a.loop().posted
 	select {
-	case a.posted <- fn:
+	case posted <- fn:
 	default:
-		go func() { a.posted <- fn }()
+		go func() { posted <- fn }()
 	}
 }
 
@@ -571,8 +761,28 @@ func (a *App) Post(fn func()) {
 func (a *App) Update() {
 	if a.queued.CompareAndSwap(false, true) {
 		select {
-		case a.wake <- struct{}{}:
+		case a.loop().wake <- struct{}{}:
 		default:
+		}
+	}
+}
+
+// Flush renders a queued Update now instead of after the current handler (app.flush()); called
+// while the view renders, it leaves the update to render right after that render.
+func (a *App) Flush() {
+	if a.queued.Load() {
+		a.renderQueued()
+	}
+}
+
+// renderPending renders the queued updates of this window and of those it opened.
+func (a *App) renderPending() {
+	if a.queued.Load() {
+		a.renderQueued()
+	}
+	for _, id := range sortedKeys(a.children) {
+		if child := a.children[id]; child != nil && child.queued.Load() {
+			child.renderQueued()
 		}
 	}
 }
@@ -580,8 +790,13 @@ func (a *App) Update() {
 // Run delivers events, posted functions and renders until the app quits, then joins the native thread
 // (and starts the program again after Relaunch). It returns the error that ended the app (a native
 // failure, a relaunch that could not start), nil after a normal close. Meanwhile Ctrl+C and SIGTERM
-// ask to quit as Quit does (OnQuitRequest may keep the app), and a second one exits at once.
+// ask to quit as Quit does (OnQuitRequest may keep the app), and a second one exits at once. A window
+// opened with OpenWindow runs in its opener's Run.
 func (a *App) Run() error {
+	if a.host != nil {
+		return errors.New("tarve: a window opened with OpenWindow runs in its opener's Run")
+	}
+	a.runner.Store(goroutineID())
 	defer a.quitOnSignal()()
 	for !a.ended {
 		select {
@@ -590,23 +805,27 @@ func (a *App) Run() error {
 				a.finishClosed()
 				continue
 			}
-			sent := a.updatesSent
-			a.dispatchNativeEvent(ev)
-			if a.queued.Load() {
-				a.renderQueued()
+			target := a
+			if id, ok := ev["window"].(string); ok && a.children[id] != nil {
+				target = a.children[id]
 			}
+			sent := target.updatesSent
+			a.dispatchNativeEvent(ev)
+			a.renderPending()
 			if ev["held"] == true {
-				a.answerHeldInput(sent)
+				target.answerHeldInput(sent)
 			}
 		case fn := <-a.posted:
 			a.invoke("posted", "", fn)
 		case <-a.wake:
 		}
-		if a.queued.Load() {
-			a.renderQueued()
-		}
+		a.renderPending()
 	}
-	return errors.Join(a.fatal, a.bridge.join(), a.relaunchAfterRun())
+	err := errors.Join(a.fatal, a.bridge.join(), a.relaunchAfterRun())
+	if a.fatal != nil {
+		a.reportFatal(a.fatal)
+	}
+	return err
 }
 
 // emptyPatch answers a held input that changed nothing (answerHeldInput); sent once at ready, it
@@ -785,7 +1004,16 @@ func (a *App) restoreCommitted() {
 }
 
 func (a *App) renderQueued() {
+	// Asked for while the view compiles (Flush, a request after the render or Layout from the view,
+	// a component or its first effect), the render waits for that one: the update stays queued
+	// and Run renders it next, and the call goes on with the window as it is.
+	if a.compiling {
+		return
+	}
 	a.queued.Store(false)
+	// The focus request of the handler behind this render: applied only if it commits, so a
+	// render that fails does not leave it for a later, unrelated commit.
+	requested := a.scope.takeFocusRequest()
 	if a.ended || a.closing || a.committed == nil {
 		return
 	}
@@ -809,6 +1037,8 @@ func (a *App) renderQueued() {
 	command := a.reconciliationCommand(a.observed, next)
 	// The diff is done: drop the link to the previous tree, or every tree would keep the last alive.
 	next.base, next.fresh, next.freshSet = nil, nil, nil
+	tShadow := time.Now()
+	rendered := a.observed
 	nextObserved := a.nativeShadow(next, a.observed)
 	t2 := time.Now()
 	t.Diff = t2.Sub(t1)
@@ -864,12 +1094,24 @@ func (a *App) renderQueued() {
 		a.sendInternal(command)
 	}
 	a.committed, a.observed = next, nextObserved
-	a.syncMedia()
+	if len(a.canvases) > 0 {
+		a.canvasesRendered(rendered, nextObserved, command)
+	}
+	a.syncMedia(requested)
 	a.Timings = append(a.Timings, t)
 	if len(a.Timings) > 600 {
 		a.Timings = a.Timings[len(a.Timings)-600:]
 	}
-	a.commitLifecycle(next.refs)
+	a.jsStats.mu.Lock()
+	a.jsStats.render.push(t.Render)
+	a.jsStats.diff.push(tShadow.Sub(t1))
+	a.jsStats.shadow.push(t2.Sub(tShadow))
+	a.jsStats.send.push(t.Send)
+	a.jsStats.update.push(time.Since(t0))
+	a.jsStats.mu.Unlock()
+	if !next.devOverlay {
+		a.commitLifecycle(next.refs)
+	}
 }
 
 var schemeURL = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]+://`)
@@ -897,7 +1139,28 @@ func (a *App) finishClosed() {
 	if a.ended {
 		return
 	}
+	// The app's other windows close with it.
+	for _, id := range sortedKeys(a.children) {
+		a.children[id].finishClosed()
+	}
 	a.ended, a.closing = true, true
+	a.req.closeAll(a)
+	if a.host != nil {
+		delete(a.host.children, a.windowID)
+	}
+	if a.rememberKey != "" {
+		windowStateStore().flush()
+	}
+	if a.toastsOff != nil {
+		a.toastsOff()
+	}
+	a.opens.dispose()
+	if a.plugins != nil {
+		a.plugins.finish()
+	}
+	a.device.dispose(a)
+	a.notes.dispose()
+	a.perf.dispose()
 	a.endLifecycle()
 	// A relaunch closes it once it started the program again (relaunchAfterRun).
 	if a.lifecycle.relaunching == nil {
@@ -905,38 +1168,118 @@ func (a *App) finishClosed() {
 	}
 }
 
+// requestTable holds the requests waiting for native's answer, by requestId, with the window that asked.
+type requestTable struct {
+	mu      sync.Mutex
+	pending map[string]chan map[string]any
+	owners  map[string]*App
+}
+
+func (t *requestTable) add(id string, owner *App) chan map[string]any {
+	ch := make(chan map[string]any, 1)
+	t.mu.Lock()
+	t.pending[id] = ch
+	if t.owners == nil {
+		t.owners = map[string]*App{}
+	}
+	t.owners[id] = owner
+	t.mu.Unlock()
+	return ch
+}
+
+func (t *requestTable) take(id string) chan map[string]any {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ch := t.pending[id]
+	delete(t.pending, id)
+	delete(t.owners, id)
+	return ch
+}
+
+// closeAll ends the waits of owner's requests (all of them for the first window): the window closed.
+func (t *requestTable) closeAll(owner *App) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id, ch := range t.pending {
+		if owner.host == nil || t.owners[id] == owner {
+			close(ch)
+			delete(t.pending, id)
+			delete(t.owners, id)
+		}
+	}
+}
+
 func fnum(v any) float64 { f, _ := num(v); return f }
 
 func (a *App) dispatchNativeEvent(ev map[string]any) {
-	activeApp = a
 	kind, _ := ev["type"].(string)
-	if _, ok := ev["window"]; ok {
+	// Events of the app's other windows go to their own App.
+	if id, ok := ev["window"].(string); ok {
+		if child := a.children[id]; child != nil {
+			own := make(map[string]any, len(ev))
+			for k, v := range ev {
+				if k != "window" {
+					own[k] = v
+				}
+			}
+			child.dispatchNativeEvent(own)
+		}
 		return
 	}
+	if a.perf.counting.Load() {
+		a.perf.count(kind)
+	}
 	switch kind {
+	case "frame":
+		a.runFrameCallbacks()
 	case "ready":
+		if handle, ok := ev["handle"].(string); ok && handle != "" {
+			a.window.handle = handle
+		}
 		a.readyOnce.Do(func() {
 			close(a.ready)
-			a.sendInternal(emptyPatch)
+			// Tells native this app answers every held input; the windows it opens share the native host.
+			if a.host == nil {
+				a.sendInternal(emptyPatch)
+			}
+			if a.options.MaxFps != 0 {
+				a.sendInternal(S{"type": "frameRate", "maxFps": maxFpsValue(a.options.MaxFps)})
+			}
+			if a.options.FrameOverlay || os.Getenv("TARVE_FRAME_OVERLAY") == "1" {
+				a.sendInternal(S{"type": "frameOverlay", "enabled": true})
+			}
+			if a.plugins != nil {
+				a.plugins.started()
+			}
 		})
+	case "windowFocus":
+		a.windowFocusEvent(ev)
+	case "fullscreen":
+		if on, _ := ev["fullscreen"].(bool); on != a.window.fullscreen {
+			a.window.fullscreen = on
+			for _, l := range a.window.fullscreenListeners.snapshot() {
+				a.invoke("fullscreen", "", func() { l(on) })
+			}
+		}
+	case "windowState":
+		if a.rememberKey != "" {
+			windowStateStore().set(a.rememberKey, savedWindowState{X: fnum(ev["x"]), Y: fnum(ev["y"]), Width: fnum(ev["width"]), Height: fnum(ev["height"]),
+				Maximized: ev["maximized"] == true, Physical: ev["physical"] == true})
+		}
+	case "background":
+		if !a.ended {
+			a.collectInBackground()
+		}
 	case "error":
 		a.nativeError(ev)
 	case "closed":
 		a.finishClosed()
 	case "escape":
-		if a.committed != nil {
-			for i := len(a.committed.HandlerOrder) - 1; i >= 0; i-- {
-				id := a.committed.HandlerOrder[i]
-				if h, ok := a.committed.Handlers[id]["onEscape"].(func()); ok {
-					if a.invoke("escape", id, h) {
-						a.Update()
-					}
-					break
-				}
-			}
-		}
+		a.escape(ev)
 	case "closeRequest":
-		a.closeRequest()
+		if !a.androidBack() {
+			a.closeRequest()
+		}
 	case "lastWindowClosed":
 		a.lastWindowClosed()
 	case "sessionEnd":
@@ -947,6 +1290,32 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		a.windowEvent(kind, ev)
 	case "clipboardChange":
 		a.clipboardChanged(ev)
+	case "menu":
+		id, _ := ev["id"].(string)
+		if h := a.menus.handlers[id]; h != nil && !a.ended && a.invoke("menu", id, h) {
+			a.Update()
+		}
+	case "surface":
+		a.trackSurface(ev)
+	case "pluginEvent":
+		if h := a.pluginHost(); h != nil {
+			channel, _ := ev["channel"].(string)
+			encoded, _ := ev["data"].(string)
+			data, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				a.reportError("plugin:event:"+channel, err)
+				break
+			}
+			h.event(channel, data)
+		}
+	case "position":
+		a.device.position(a, ev)
+	case "speech":
+		a.device.speech(a, ev)
+	case "open":
+		if a.opens.deliverEvent(ev) {
+			a.Update()
+		}
 	case "tray", "trayMenu", "trayAvailability", "notificationClick":
 		ran := false
 		run := func(name string, fn func()) {
@@ -957,13 +1326,8 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		if kind != "notificationClick" {
 			a.trayEvent(kind, ev, run)
 		} else {
-			// Each notification runs its own onClick; a click without an id (the Windows tray balloon) the newest.
-			handler := a.lastNotify
-			if id, ok := ev["id"].(string); ok {
-				handler = a.notifyClicks[id]
-				delete(a.notifyClicks, id)
-			}
-			run("notificationClick", handler)
+			id, _ := ev["id"].(string)
+			run("notificationClick", a.notes.click(id, ev["id"] != nil))
 			click := NotificationClick{}
 			click.ID, _ = ev["id"].(string)
 			click.Args, _ = ev["args"].(string)
@@ -979,14 +1343,9 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		if a.thumbnailButtonEvent(ev) {
 			a.Update()
 		}
-	case "menu":
-		id, _ := ev["id"].(string)
-		if h := a.menuHandlers[id]; h != nil && a.invoke("menu", id, h) {
-			a.Update()
-		}
 	case "power", "battery", "network", "memoryPressure", "locale", "screensChange":
 		a.systemEvent(ev)
-	case "open", "shareReceived":
+	case "shareReceived":
 		a.launchedEvent(ev)
 	case "systemMedia":
 		if a.mediaAction != nil {
@@ -1003,7 +1362,7 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 			id, _ := ev["id"].(string)
 			request = a.committed.Media[id]
 		}
-		if h := applyMediaEvent(ev, request); h != nil {
+		if h := applyMediaEvent(a.scope, ev, request); h != nil {
 			id, _ := ev["id"].(string)
 			a.invoke("media", id, h)
 		}
@@ -1035,13 +1394,20 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 	if a.viewportEvent(kind, ev) {
 		a.Update()
 	}
-	if id, ok := ev["id"].(string); ok && !a.ended && a.committed != nil && kind != "keyboard" && kind != "pointer" {
+	if id, ok := ev["id"].(string); ok && !a.ended && a.committed != nil && kind != "keyboard" && kind != "pointer" && kind != "notificationClick" {
 		a.elementEvent(kind, id, ev)
 	}
-	for _, l := range a.listeners {
-		l := l
+	for _, l := range a.listeners.snapshot() {
 		a.invoke("listener", "", func() { l(ev) })
 	}
+}
+
+// maxFpsValue is the frameRate command's maxFps: a rate, or null for DisplayRefresh.
+func maxFpsValue(fps float64) any {
+	if fps == DisplayRefresh {
+		return jsonNull{}
+	}
+	return fps
 }
 
 func (a *App) closeRequest() {
@@ -1099,57 +1465,175 @@ func (a *App) sendRequest(command S) (wait func(timeout time.Duration) (map[stri
 		return nil, errors.New("tarve: native window is closed")
 	}
 	id := requestID()
-	ch := make(chan map[string]any, 1)
-	a.reqMu.Lock()
-	if a.nativeGone {
-		a.reqMu.Unlock()
-		return nil, errors.New("tarve: native window closed")
-	}
-	a.pending[id] = ch
-	a.reqMu.Unlock()
+	ch := a.req.add(id, a)
 	command = merge(command, S{"requestId": id})
 	if err := a.bridge.send(appendValue(nil, command)); err != nil {
+		a.req.take(id)
 		return nil, err
 	}
 	return func(timeout time.Duration) (map[string]any, error) {
-		var timer <-chan time.Time
-		if timeout > 0 {
-			t := time.NewTimer(timeout)
-			defer t.Stop()
-			timer = t.C
-		}
-		select {
-		case ev, ok := <-ch:
-			if !ok {
-				return nil, errors.New("tarve: native window closed")
-			}
-			return ev, nil
-		case <-timer:
-			a.reqMu.Lock()
-			delete(a.pending, id)
-			a.reqMu.Unlock()
-			return nil, fmt.Errorf("tarve: native request timed out: %v", command["type"])
-		}
+		return a.awaitAnswer(id, ch, command["type"], timeoutAfter(timeout))
 	}, nil
 }
 
-// Inspect returns the native snapshot (frames, fps, nodes…).
+// timeoutAfter is the channel a wait of timeout ends on; nil, which never fires, for 0.
+func timeoutAfter(timeout time.Duration) <-chan time.Time {
+	if timeout <= 0 {
+		return nil
+	}
+	return time.After(timeout)
+}
+
+// awaitAnswer waits for the answer to request id until timer fires (nil: forever).
+func (a *App) awaitAnswer(id string, ch chan map[string]any, kind any, timer <-chan time.Time) (map[string]any, error) {
+	select {
+	case ev, ok := <-ch:
+		if !ok {
+			return nil, errors.New("tarve: native window closed")
+		}
+		return ev, nil
+	case <-a.loop().nativeEnded:
+		// An answer native sent before it ended is still taken.
+		select {
+		case ev, ok := <-ch:
+			if ok {
+				return ev, nil
+			}
+		default:
+		}
+		a.req.take(id)
+		return nil, errors.New("tarve: native window closed")
+	case <-timer:
+		a.req.take(id)
+		return nil, fmt.Errorf("tarve: native request timed out: %v", kind)
+	}
+}
+
+// requestSync is a synchronous native request (Layout, TextSelection, a TextField's Selection,
+// GetImageData), timed for Performance's SyncRequests; one native did not answer counts as timed out.
+func (a *App) requestSync(command S, timeout time.Duration) (map[string]any, error) {
+	started := time.Now()
+	ev, err := a.Request(command, timeout)
+	a.perf.timeSync(started, err == nil)
+	return ev, err
+}
+
+// goroutineID is the calling goroutine's id, from its stack trace's header ("goroutine 7 [running]:").
+func goroutineID() uint64 {
+	var buf [64]byte
+	header := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
+	if end := bytes.IndexByte(header, ' '); end > 0 {
+		header = header[:end]
+	}
+	id, _ := strconv.ParseUint(string(header), 10, 64)
+	return id
+}
+
+// requestAfterRender is Request after the render Update queued, as TypeScript's inspect, stats,
+// capture and advanceMotion await it. On the app goroutine (a handler or a posted func) the render
+// runs there and the answer comes in without it; from another goroutine the app goroutine renders
+// and sends. Before Run there is no render to wait for. It returns once native answers, the
+// timeout (0: none) passes, the app's goroutine busy included, or the app closes; at once with an
+// error when the app's goroutine waits for this one (two apps' views asking each other).
+func (a *App) requestAfterRender(command S, timeout time.Duration) (map[string]any, error) {
+	if a.ended {
+		return nil, errors.New("tarve: native window is closed")
+	}
+	loop, me := a.loop(), goroutineID()
+	runner := loop.runner.Load()
+	if runner == 0 || runner == me {
+		if runner != 0 {
+			a.renderPending()
+		}
+		return a.Request(command, timeout)
+	}
+	timer := timeoutAfter(timeout)
+	wait := crossWaits.begin(me, runner)
+	if wait == 0 {
+		return nil, fmt.Errorf("tarve: native request %v would never return: the app's goroutine is waiting for this one", command["type"])
+	}
+	id := requestID()
+	ch := a.req.add(id, a)
+	command = merge(command, S{"requestId": id})
+	sent := make(chan error, 1)
+	var abandoned atomic.Bool
+	a.Post(func() {
+		if abandoned.Load() {
+			return
+		}
+		a.renderPending()
+		err := errors.New("tarve: native window is closed")
+		if !a.ended {
+			err = a.bridge.send(appendValue(nil, command))
+		}
+		// From here this goroutine waits for native, not for the app's: the app may ask it.
+		crossWaits.end(me, wait)
+		sent <- err
+	})
+	var err error
+	select {
+	case err = <-sent:
+	case <-a.closed:
+		err = errors.New("tarve: native window closed")
+	case <-loop.nativeEnded:
+		// awaitAnswer takes an answer native sent before it ended.
+	case <-timer:
+		err = fmt.Errorf("tarve: native request timed out: %v", command["type"])
+	}
+	crossWaits.end(me, wait)
+	if err != nil {
+		abandoned.Store(true)
+		a.req.take(id)
+		return nil, err
+	}
+	return a.awaitAnswer(id, ch, command["type"], timer)
+}
+
+// crossWaits are the goroutines waiting in requestAfterRender for another app's goroutine, each
+// with the goroutine it waits for, until that one sent the request: a wait that would close a
+// cycle fails instead.
+var crossWaits = waitGraph{on: map[uint64]waitEdge{}}
+
+type waitGraph struct {
+	mu   sync.Mutex
+	on   map[uint64]waitEdge
+	last uint64
+}
+
+// waitEdge is a goroutine's wait: the goroutine it waits for, and the wait's token.
+type waitEdge struct{ other, token uint64 }
+
+// begin records that me waits for other and returns the wait's token; 0 when other waits for me,
+// directly or through others.
+func (g *waitGraph) begin(me, other uint64) uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for w := other; w != 0; w = g.on[w].other {
+		if w == me {
+			return 0
+		}
+	}
+	g.last++
+	g.on[me] = waitEdge{other, g.last}
+	return g.last
+}
+
+// end ends me's wait token; a later wait of me stays.
+func (g *waitGraph) end(me, token uint64) {
+	g.mu.Lock()
+	if g.on[me].token == token {
+		delete(g.on, me)
+	}
+	g.mu.Unlock()
+}
+
+// Inspect returns the native snapshot (frames, fps, nodes…), after a queued render.
 func (a *App) Inspect() (map[string]any, error) {
-	ev, err := a.Request(S{"type": "inspect"}, 10*time.Second)
+	ev, err := a.requestAfterRender(S{"type": "inspect"}, 10*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	s, _ := ev["snapshot"].(map[string]any)
-	return s, nil
-}
-
-// Stats returns native phase percentiles and memory.
-func (a *App) Stats(reset bool) (map[string]any, error) {
-	ev, err := a.Request(S{"type": "stats", "reset": reset}, 10*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	s, _ := ev["stats"].(map[string]any)
 	return s, nil
 }
 
@@ -1297,7 +1781,7 @@ func textOffset(value int, name string) int {
 
 // Selection reads the field's selection from native; ok is false while it does not have focus.
 func (f TextField) Selection() (selection TextSelection, ok bool) {
-	ev, err := f.app.Request(S{"type": "selection", "id": f.ID}, time.Second)
+	ev, err := f.app.requestSync(S{"type": "selection", "id": f.ID}, time.Second)
 	if err != nil {
 		return TextSelection{}, false
 	}
@@ -1306,6 +1790,24 @@ func (f TextField) Selection() (selection TextSelection, ok bool) {
 	}
 	direction, _ := ev["direction"].(string)
 	return TextSelection{Start: int(fnum(ev["start"])), End: int(fnum(ev["end"])), Direction: direction}, true
+}
+
+// SelectionStart is DOM selectionStart, read from native; ok is false while the field does not have focus.
+func (f TextField) SelectionStart() (start int, ok bool) {
+	s, ok := f.Selection()
+	return s.Start, ok
+}
+
+// SelectionEnd is DOM selectionEnd; equal to SelectionStart at a caret.
+func (f TextField) SelectionEnd() (end int, ok bool) {
+	s, ok := f.Selection()
+	return s.End, ok
+}
+
+// SelectionDirection is DOM selectionDirection: "backward" when the caret is at the start, "none" at a caret.
+func (f TextField) SelectionDirection() (direction string, ok bool) {
+	s, ok := f.Selection()
+	return s.Direction, ok
 }
 
 // SetSelectionRange selects start..end (clamped; a start past the end starts there), the caret
@@ -1369,11 +1871,16 @@ func (a *App) ScrollToItem(id string, index int, offset float64, smooth bool) {
 // Media drives the <audio> element with this id.
 func (a *App) Media(id string) MediaController { return MediaController{app: a, id: id} }
 
-// OnEvent adds a listener for every native event.
-func (a *App) OnEvent(listener func(map[string]any)) { a.listeners = append(a.listeners, listener) }
+// OnEvent adds a listener for every native event; the returned func removes it.
+func (a *App) OnEvent(listener func(map[string]any)) func() { return a.listeners.add(listener) }
 
-// Debug sends a diagnostic input/resize command (Options.Debug).
-func (a *App) Debug(command S) { a.sendPublic(command) }
+// Debug sends a diagnostic input/resize command; it needs Options.Debug.
+func (a *App) Debug(command S) {
+	if !a.options.Debug {
+		panic("tarve: enable Options.Debug to use diagnostic input/resize")
+	}
+	a.sendPublic(command)
+}
 
 var modifierAliases = map[string]string{"ctrl": "Ctrl", "control": "Ctrl", "alt": "Alt", "option": "Alt", "shift": "Shift",
 	"meta": "Meta", "cmd": "Meta", "command": "Meta", "super": "Meta", "win": "Meta", "windows": "Meta"}

@@ -250,27 +250,69 @@ func textOnly(c Child) bool {
 
 type buttonKey struct{ variant, size string }
 
-var buttonBases = map[buttonKey]S{}
+var buttonHeights = map[string]float64{"sm": 32, "default": 36, "lg": 40}
 
-func buttonBase(variant, size string) S {
-	k := buttonKey{variant, size}
-	if s, ok := buttonBases[k]; ok {
-		return s
+// buttonBases are the variants' styles at each size, made once: views on several goroutines read them.
+var buttonBases = func() map[buttonKey]S {
+	bases := map[buttonKey]S{}
+	for variant := range buttonVariants {
+		for size := range buttonHeights {
+			bases[buttonKey{variant, size}] = makeButtonBase(variant, size)
+		}
 	}
-	height := map[string]float64{"sm": 32, "default": 36, "lg": 40}[size]
-	s := merge(S{"height": height, "padding": S{"left": 14, "right": 14}, "radius": RadiusSm, "fontSize": 14, "lineHeight": LineHeight,
+	return bases
+}()
+
+func makeButtonBase(variant, size string) S {
+	return merge(S{"height": buttonHeights[size], "padding": S{"left": 14, "right": 14}, "radius": RadiusSm, "fontSize": 14, "lineHeight": LineHeight,
 		"fontWeight": 500, "userSelect": "none", "align": "center", "justify": "center",
 		"disabled": S{"background": T.Disabled, "foreground": T.DisabledForeground}, "shrink": 0}, buttonVariants[variant])
-	buttonBases[k] = s
-	return s
 }
 
-// Button props: variant (default, secondary, outline, ghost, destructive), size (sm, default, lg), disabled, control, onClick.
+func buttonBase(variant, size string) S {
+	if s, ok := buttonBases[buttonKey{variant, size}]; ok {
+		return s
+	}
+	return makeButtonBase(variant, size)
+}
+
+// glassButton is the variant's look as glass: plain glass, red-tinted for destructive, clear for ghost.
+func glassButton(g ControlGlass, variant string, height float64) S {
+	if g.Tint == "" && variant == "destructive" {
+		g.Tint = T.Destructive + "/85"
+	}
+	ghost := variant == "ghost" && g.Tint == ""
+	if ghost {
+		g.Variant = "clear"
+	}
+	out := glassControl(g, height/2, !ghost, true)
+	pad := math.Round(height * 0.45)
+	out["padding"], out["disabled"] = S{"left": pad, "right": pad}, S{"opacity": 0.45}
+	return out
+}
+
+// Button props: variant (default, secondary, outline, ghost, destructive), size (sm, default, lg), disabled, control,
+// glass (true, a variant or ControlGlass: a Liquid Glass capsule), onClick.
 func Button(p Props, kids ...Child) *VNode {
 	p = props(p, kids)
 	variant := orString(p["variant"], "default")
 	size := orString(p["size"], "default")
-	style := buttonBase(variant, size)
+	var style S
+	weight := 500.0
+	var g ControlGlass
+	glassy := false
+	if glass, given := p["glass"]; given {
+		g, glassy = resolveGlass(glass)
+		delete(p, "glass")
+	}
+	if glassy {
+		height := map[string]float64{"sm": 32, "default": 36, "lg": 40}[size]
+		weight = 600
+		style = merge(S{"height": height, "fontSize": 14, "lineHeight": LineHeight, "fontWeight": weight, "userSelect": "none",
+			"align": "center", "justify": "center", "shrink": 0}, glassButton(g, variant, height))
+	} else {
+		style = buttonBase(variant, size)
+	}
 	if s := styleOf(p); s != nil {
 		style = merge(style, s)
 	}
@@ -307,7 +349,14 @@ func Button(p Props, kids ...Child) *VNode {
 	if foreground == "" {
 		foreground = T.Foreground
 	}
-	rest["children"] = composedContent(p["children"], foreground)
+	fontSize := 14.0
+	if s, ok := num(style["fontSize"]); ok {
+		fontSize = s
+	}
+	if w, ok := num(style["fontWeight"]); ok {
+		weight = w
+	}
+	rest["children"] = composedContent(p["children"], foreground, fontSize, weight)
 	rest["control"] = control
 	rest["style"] = merge(S{"direction": "row", "gap": 8}, style)
 	v := jsx("pressable", rest)
@@ -338,14 +387,15 @@ func accessibleText(c Child) string {
 	return strings.Join(parts, " ")
 }
 
-func composedContent(c Child, foreground string) Child {
+// composedContent is a button's label in the button's ink and font (size, weight).
+func composedContent(c Child, foreground string, size, weight float64) Child {
 	switch v := c.(type) {
 	case nil, bool:
 		return c
 	case []Child:
 		out := make([]Child, len(v))
 		for i, x := range v {
-			out[i] = composedContent(x, foreground)
+			out[i] = composedContent(x, foreground, size, weight)
 		}
 		return out
 	case *VNode:
@@ -355,17 +405,17 @@ func composedContent(c Child, foreground string) Child {
 		if v.Type == "text" {
 			s := styleOf(v.Props)
 			p := copyProps(v.Props)
-			p["style"] = merge(S{"fontSize": 14, "lineHeight": LineHeight, "fontWeight": 500, "foreground": foreground}, s)
+			p["style"] = merge(S{"fontSize": size, "lineHeight": LineHeight, "fontWeight": weight, "foreground": foreground}, s)
 			return &VNode{Type: v.Type, Props: p, Key: v.Key, native: v.native}
 		}
 		if v.Props["children"] == nil {
 			return c
 		}
 		p := copyProps(v.Props)
-		p["children"] = composedContent(v.Props["children"], foreground)
+		p["children"] = composedContent(v.Props["children"], foreground, size, weight)
 		return &VNode{Type: v.Type, Props: p, Key: v.Key, native: v.native}
 	}
-	return Text(Props{"size": 14, "weight": 500, "color": foreground, "children": c})
+	return Text(Props{"size": size, "weight": weight, "color": foreground, "children": c})
 }
 
 // SvgElement is one element of an Svg: a tag and its attributes, in order. Without a Tag it is
@@ -552,7 +602,7 @@ func Input(p Props) *VNode {
 	}
 	rest := Props{}
 	for k, v := range p {
-		if k != "type" && k != "style" {
+		if k != "type" && k != "style" && k != "glass" {
 			rest[k] = v
 		}
 	}
@@ -566,6 +616,16 @@ func Input(p Props) *VNode {
 		base["minWidth"] = 120
 	}
 	inactiveSelection(base, style)
+	if g, ok := resolveGlass(p["glass"]); ok {
+		surface := g
+		surface.Tint = ""
+		caret := g.Tint
+		if caret == "" {
+			caret = "#007aff"
+		}
+		base = merge(base, glassControl(surface, 19, true, false), S{"padding": S{"left": 16, "right": 16},
+			"placeholderColor": glassWash(surface, 50), "caretColor": caret, "hover": S{}})
+	}
 	rest["style"] = merge(base, style)
 	return nativeJsx("input", rest)
 }

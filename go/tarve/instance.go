@@ -256,6 +256,7 @@ func RequestSingleInstance(options SingleInstanceOptions) (*SingleInstance, erro
 	deliver := func(next InstanceLaunch) {
 		next.URLs = urlsOf(next.Args, options.Schemes)
 		s.deliver(next)
+		deliverForwardedLaunch(next)
 	}
 	// A first instance that was just killed or is still quitting can leave its pipe or socket
 	// behind for a while: retry with a growing pause (about 10 s) instead of giving up early.

@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // NNode is a compiled native node (@tarve/protocol NativeNode).
@@ -56,6 +58,10 @@ type CompiledTree struct {
 	ownNodes bool
 	// refs are the nodes' "ref" props, in tree order.
 	refs []refEntry
+	// AutoFocus are the ids of the nodes rendered with autoFocus, in document order.
+	AutoFocus []string
+	// devOverlay: the dev error overlay, standing in for the view without removing it.
+	devOverlay bool
 }
 
 type memoEntry struct {
@@ -71,6 +77,8 @@ type memoEntry struct {
 	media    map[string]*MediaRequest
 	nested   []string
 	idSet    map[string]bool
+	// autoFocus are the subtree's autoFocus ids, restored when it is reused.
+	autoFocus []string
 	// breakpoint is the breakpoint, orientation and environment the subtree was styled for
 	// (viewportKey); "" when it reads none.
 	breakpoint string
@@ -81,7 +89,10 @@ type memoEntry struct {
 	refs        bool
 }
 
-// renderScope holds what outlives one render: memoized subtrees, component state and instances.
+// renderScope holds what outlives one render of a view: memoized subtrees, component state and
+// instances, style tables. No package variable points at the scope being rendered: the compiler
+// hands it to what it renders (a control's place, the media bar), and what reads it later (a
+// handler) took it then, so apps on different goroutines render at once and share no render state.
 type renderScope struct {
 	memos  map[string]*memoEntry
 	state  map[string]any
@@ -89,22 +100,42 @@ type renderScope struct {
 	epoch  int
 	// lastNodes and lastHandlers size the next render's maps.
 	lastNodes, lastHandlers int
+	// styles are the style caches kept between renders (tablesFor).
+	styles *styleTables
+	// compiling: a render of the scope is in progress.
+	compiling bool
+	// windowChildren edits the children of the view's Window as the compiler reaches it (the
+	// drawn menu bar, toasts); nil leaves them.
+	windowChildren func([]Child) []Child
+	// app is the app that renders the scope (nil for a test's); focusRequest is the id a
+	// component asked it to focus after its next commit (requestFocus), "" for none.
+	app          *App
+	focusRequest string
+	// mu guards state: the workers of a list compiled in parallel read it too.
+	mu sync.Mutex
 }
 
 func newRenderScope() *renderScope {
-	return &renderScope{memos: map[string]*memoEntry{}, state: map[string]any{}}
+	return &renderScope{memos: map[string]*memoEntry{}, state: map[string]any{}, styles: &styleTables{}}
 }
 
-var activeScope = newRenderScope()
-
-// scopedState is @tarve/core scopedState: one value per key in the current render scope.
-func scopedState[T any](key string, create func() T) T {
-	if v, ok := activeScope.state[key]; ok {
+// scopedState is @tarve/core scopedState: one value per key in a render scope.
+func scopedState[T any](scope *renderScope, key string, create func() T) T {
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	if v, ok := scope.state[key]; ok {
 		return v.(T)
 	}
 	v := create()
-	activeScope.state[key] = v
+	scope.state[key] = v
 	return v
+}
+
+// takeFocusRequest is the scope's pending focus request, now taken.
+func (s *renderScope) takeFocusRequest() string {
+	id := s.focusRequest
+	s.focusRequest = ""
+	return id
 }
 
 func (s *renderScope) invalidate(id string) {
@@ -146,20 +177,30 @@ type compiler struct {
 	// owners are the scope's component instances, once one renders; anyRefs: a node has a "ref".
 	owners  *ownerRegistry
 	anyRefs bool
+	// autoFocus are the ids of the nodes rendered with autoFocus, in document order.
+	autoFocus []string
+	// inScene: compiling inside a <scene>, where its entity kinds may be.
+	inScene bool
+	// onWorker: compiling part of a list on another goroutine (visitParallel); stop is set once a
+	// worker of that list leaves it, and the others stop at their next item.
+	onWorker bool
+	stop     *atomic.Bool
 }
 
 func compileTree(view func() Child, debug bool, renderer string, scope *renderScope, visible bool, viewport *Size, prev *CompiledTree) *CompiledTree {
 	if scope == nil {
 		scope = newRenderScope()
 	}
-	previous := activeScope
-	activeScope = scope
+	if scope.compiling {
+		panic("tarve: the view rendered again while it rendered")
+	}
+	scope.compiling = true
+	defer func() { scope.compiling = false }()
 	scope.epoch++
-	defer func() { activeScope = previous }()
 	n := scope.lastNodes
 	c := &compiler{debug: debug, visible: visible, scope: scope, handlers: make(map[string]Handlers, scope.lastHandlers), nodes: make(map[string]*NNode, n), media: map[string]*MediaRequest{}, theme: LightTheme, memoSeen: map[string]bool{},
 		idLog: make([]string, 0, n), width: -1, height: -1}
-	c.t = sharedFor(LightTheme)
+	c.t = scope.tablesFor(LightTheme)
 	c.font = c.intern(1, S{})
 	if prev != nil {
 		c.prev = prev.Nodes
@@ -233,11 +274,59 @@ func compileTree(view func() Child, debug bool, renderer string, scope *renderSc
 			}
 		}
 	}
-	tree := &CompiledTree{Document: doc, Root: root, Window: c.window, Handlers: c.handlers, HandlerOrder: c.order, Nodes: c.nodes, Media: c.media, UsesViewport: c.usesViewport, ReadsViewportSize: readsSize, Environment: environment, fresh: c.fresh, base: prev, refs: refs}
+	tree := &CompiledTree{Document: doc, Root: root, Window: c.window, Handlers: c.handlers, HandlerOrder: c.order, Nodes: c.nodes, Media: c.media, UsesViewport: c.usesViewport, ReadsViewportSize: readsSize, Environment: environment, fresh: c.fresh, base: prev, refs: refs, AutoFocus: c.autoFocus}
 	if readsSize {
 		tree.SafeArea = safeAreaKey()
 	}
 	return tree
+}
+
+// controlType is a built-in control the compiler renders where it reaches it, from its place.
+// render reads the element's props and never changes them: an element is a value, kept by the
+// app or shown in many places, and a list compiled in parallel renders it on several goroutines.
+// serial reports whether rendering one with these props calls the app's functions (a DataGrid
+// column's Render) or changes its scope's state; nil, never. A list compiled in parallel renders
+// the others on its workers.
+type controlType struct {
+	render func(Props, place) Child
+	serial func(Props) bool
+}
+
+func always(Props) bool { return true }
+
+// place is where the compiler renders a control: its path (React's useId: the id its root node
+// takes without one of its own), the font it inherits there and the render scope (its state, the
+// app its handlers focus in).
+type place struct {
+	path  string
+	font  *interned
+	scope *renderScope
+}
+
+// direction is the textDirection a control inherits at its place, or own when it sets one
+// (@tarve/core renderDirection).
+func (at place) direction(own any) string {
+	if own == nil && at.font != nil {
+		own = at.font.style["textDirection"]
+	}
+	if own == "rtl" {
+		return "rtl"
+	}
+	return "ltr"
+}
+
+// logicalArrow is what a left-to-right control means by key: under right-to-left, ArrowLeft and ArrowRight swap.
+func logicalArrow(key, direction string) string {
+	if direction == "ltr" {
+		return key
+	}
+	switch key {
+	case "ArrowLeft":
+		return "ArrowRight"
+	case "ArrowRight":
+		return "ArrowLeft"
+	}
+	return key
 }
 
 func (c *compiler) claim(id string) {
@@ -289,6 +378,7 @@ func (c *compiler) visitMemo(m *Memo, props Props, path, group string) []*NNode 
 		for id, r := range prev.media {
 			c.media[id] = r
 		}
+		c.autoFocus = append(c.autoFocus, prev.autoFocus...)
 		for _, p := range prev.nested {
 			c.seeMemo(p)
 		}
@@ -309,6 +399,7 @@ func (c *compiler) visitMemo(m *Memo, props Props, path, group string) []*NNode 
 	}
 	window := c.window
 	font, theme := c.font, c.theme
+	focusBefore := len(c.autoFocus)
 	outerViewport := c.usesViewport
 	c.usesViewport = false
 	c.memoDepth++
@@ -324,6 +415,9 @@ func (c *compiler) visitMemo(m *Memo, props Props, path, group string) []*NNode 
 	}
 	e := &memoEntry{memo: m, props: props, group: group, theme: theme, font: font, result: result,
 		handlers: map[string]Handlers{}, media: map[string]*MediaRequest{}}
+	if len(c.autoFocus) > focusBefore {
+		e.autoFocus = slices.Clone(c.autoFocus[focusBefore:])
+	}
 	if readViewport {
 		c.usesViewport = true
 		e.breakpoint = c.viewportKey(exact)
@@ -411,35 +505,75 @@ func (c *compiler) visit(child Child, path, group string, out []*NNode) []*NNode
 
 var inputLike = set("input", "textarea")
 
+// code is the type of an element that is no native kind, for the caller to run: the app's code (a
+// Memo, a component, a function, a boundary) or a control's. Every element the compiler runs is
+// taken from here, so a worker of a list compiled in parallel that reaches one only the render's
+// goroutine runs leaves the list to it (visitParallel).
+func (c *compiler) code(v *VNode) any {
+	if c.onWorker && !compilesOnWorker(v) {
+		panic(leaveWorker{})
+	}
+	return v.Type
+}
+
 func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*NNode {
 	pos := c.pos
 	c.pos = nil
-	switch t := child.Type.(type) {
-	case *Memo:
-		return append(out, c.visitMemo(t, child.Props, path, group)...)
-	case *ComponentType:
-		return c.visitOwned(t, child.Props, path, group, out)
-	case *boundaryType:
-		return c.visitBoundary(child.Props, path, group, out)
-	case Component:
-		return c.visit(t(child.Props), path, group, out)
-	case func(Props) Child:
-		return c.visit(t(child.Props), path, group, out)
-	case func(Props) *VNode:
-		return c.visit(t(child.Props), path, group, out)
-	}
-	kind, _ := child.Type.(string)
-	p := child.Props
-	if kind == fragmentType {
-		return c.visit(p["children"], path, group, out)
-	}
-	if !child.native && kind == "audio" {
-		id := str(p, "id")
-		if id == "" {
-			id = path
+	kind, isKind := child.Type.(string)
+	if !isKind {
+		switch t := c.code(child).(type) {
+		case *Memo:
+			return append(out, c.visitMemo(t, child.Props, path, group)...)
+		case *ComponentType:
+			return c.visitOwned(t, child.Props, path, group, out)
+		case *boundaryType:
+			return c.visitBoundary(child.Props, path, group, out)
+		case *controlType:
+			return c.visit(t.render(child.Props, place{path, c.font, c.scope}), path, group, out)
+		case Component:
+			return c.visit(t(child.Props), path, group, out)
+		case func(Props) Child:
+			return c.visit(t(child.Props), path, group, out)
+		case func(Props) *VNode:
+			return c.visit(t(child.Props), path, group, out)
 		}
-		c.media[id] = mediaRequest(p)
-		return c.visit(expandAudio(p, id), path, group, out)
+	}
+	p := child.Props
+	switch kind {
+	case fragmentType:
+		return c.visit(p["children"], path, group, out)
+	case "window", "audio", "video", "canvas", "surface":
+		// They compile on the render's goroutine (compilesOnWorker).
+		if c.onWorker {
+			panic(leaveWorker{})
+		}
+		if kind == "window" && c.window == nil && c.scope.windowChildren != nil {
+			var children []Child
+			switch raw := p["children"].(type) {
+			case nil:
+			case []Child:
+				children = append(children, raw...)
+			default:
+				children = []Child{raw}
+			}
+			p = copyProps(p)
+			p["children"] = c.scope.windowChildren(children)
+		}
+		if !child.native && kind == "audio" {
+			id := str(p, "id")
+			if id == "" {
+				id = path
+			}
+			c.media[id] = mediaRequest(p)
+			return c.visit(expandAudio(p, id, c.scope), path, group, out)
+		}
+		if !child.native && kind == "canvas" {
+			return c.visit(expandCanvas(p, path), path, group, out)
+		}
+	}
+	scene := sceneKind(kind)
+	if !child.native && scene != notScene {
+		return c.visit(expandScene(kind, p, path), path, group, out)
 	}
 	if !child.intrinsic {
 		pos = nil
@@ -456,6 +590,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	if !nativeKinds[kind] {
 		panic("tarve: unknown native component: " + kind)
 	}
+	if scene == sceneEntity && !c.inScene {
+		panic("tarve: <" + kind + "> must be inside a <scene>.")
+	}
 	// One pass over the props: a node has a few, and the compiler asks about thirty.
 	var (
 		id                                          string
@@ -465,7 +602,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		handlers                                    Handlers
 		fields                                      map[string]any
 		rovingTrue, notFocusable, focusableTrue     bool
-		keys                                        bool
+		keys, autoFocus, disabled                   bool
 		drop, fileDrop, size, pointer, closeHandle  bool
 		selection, focusWithin, typeAhead, dataDrop bool
 		hasDropTarget, hasFileDropTarget            bool
@@ -498,8 +635,33 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		case "focusable":
 			notFocusable, focusableTrue = v == false, v == true
 			setField(k, v)
+		case "autoFocus":
+			autoFocus = v == true
+		case "keepFocus":
+			if v == true {
+				setField(k, true)
+			}
+		case "native":
+			if v == true && kind == "surface" {
+				setField(k, true)
+			}
+		case "canvas":
+			if kind == "canvas" {
+				setField(k, v)
+			}
+		case "scene3d":
+			if scene != notScene {
+				setField(k, v)
+			}
+		case "src":
+			if kind == "model" {
+				setField(k, v)
+			}
+		case "disabled":
+			disabled = truthy(v)
+			setField(k, v)
 		case "language", "path", "showLineNumbers", "wordDiff", "maxLines", "highlight", "oldText", "newText", "svg",
-			"collapsedPaths", "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "virtualList", "disabled", "modal",
+			"collapsedPaths", "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "virtualList", "modal",
 			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "maxLength", "inert", "disableAutoDimming",
 			"inputMode", "enterKeyHint", "autoCapitalize", "paused", "layout":
 			setField(k, v)
@@ -559,6 +721,10 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					dataDrop = true
 				case "onSize":
 					size = true
+				case "onLongPress":
+					setField("longPress", true)
+				case "onPinch":
+					setField("pinch", true)
 				case "onPointerMove", "onPointerLeave":
 					pointer = true
 				case "onPointerDown", "onPointerUp", "onPointerCancel":
@@ -625,6 +791,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	isText := kind == "text" || kind == "button"
 	isRichLeaf := kind == "markdown" || kind == "code" || kind == "diff"
+	if autoFocus && interactiveKinds[kind] && !notFocusable && !disabled {
+		c.autoFocus = append(c.autoFocus, id)
+	}
 	focus := (interactiveKinds[kind] && !notFocusable) || role == "otpSlot"
 	custom := focus && (style["focus"] != nil || style["focusVisible"] != nil || role == "otpSlot")
 	var entry *resolvedEntry
@@ -659,11 +828,25 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		case []Child, []*VNode:
 			base = id
 		}
-		kids = c.visit(children, base, childGroup, nil)
+		if scene == sceneRoot {
+			outerScene := c.inScene
+			c.inScene = true
+			kids = c.visit(children, base, childGroup, nil)
+			c.inScene = outerScene
+		} else {
+			kids = c.visit(children, base, childGroup, nil)
+		}
 		c.font = parentFont
 	}
 	if kids == nil {
 		kids = noChildren
+	}
+	if scene != notScene {
+		for _, k := range kids {
+			if sceneKind(k.Kind) != sceneEntity {
+				panic("tarve: <" + k.Kind + "> cannot be inside a <" + kind + ">: a scene holds only <group>, <camera>, <light>, <mesh>, <model>, <instances>, <buffer>, <texture> and <compute>.")
+			}
+		}
 	}
 	node := &NNode{ID: id, Kind: kind, Style: resolved, Children: kids, style: shared, F: fields}
 	switch kind {
@@ -720,8 +903,17 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	if selection && inputLike[kind] {
 		node.set("reportSelection", true)
 	}
+	// focusable on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
+	// the app, and Enter/Space are no clicks.
+	focusTarget := focusableTrue && focusTargetKinds[kind]
+	if focusTarget {
+		node.set("focusTarget", true)
+		if autoFocus && !disabled {
+			c.autoFocus = append(c.autoFocus, id)
+		}
+	}
 	// As the TypeScript reconciler: keys reach onKeyDown from an input, a textarea or a focus target.
-	if keys && (kind == "input" || kind == "textarea" || focusableTrue && focusTargetKinds[kind]) {
+	if keys && (kind == "input" || kind == "textarea" || focusTarget) {
 		node.set("reportKeys", true)
 	}
 	if focusWithin {
@@ -763,7 +955,7 @@ func (c *compiler) windowOptions(p Props, style S) {
 	}
 	c.theme = chooseTheme(p["theme"])
 	setRenderedTheme(c.theme)
-	c.t = sharedFor(c.theme)
+	c.t = c.scope.tablesFor(c.theme)
 	c.font = c.intern(1, c.font.style)
 	width, height := numOr(p, "width", 1120), numOr(p, "height", 820)
 	title := str(p, "title")

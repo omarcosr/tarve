@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func sentOfType(t *testing.T, frames []string, kind string) []map[string]any {
+func framesOfType(t *testing.T, frames []string, kind string) []map[string]any {
 	t.Helper()
 	var out []map[string]any
 	for _, frame := range frames {
@@ -52,7 +52,7 @@ func answered[T any](t *testing.T, what string, call func() (T, error)) (T, erro
 	return r.value, r.err
 }
 
-func panics(f func()) (message string) {
+func panicMessage(f func()) (message string) {
 	defer func() { message, _ = recover().(string) }()
 	f()
 	return ""
@@ -99,7 +99,7 @@ func TestTrayIconsAreSeparateAndRouteTheirOwnEvents(t *testing.T) {
 		Menu:           []TrayMenuItem{{ID: "next", Label: "Next"}, {Role: "edit"}},
 	})
 	a.TrayIcon(TrayOptions{ID: "extra", OnClick: func() { log = append(log, "extra click") }}).Remove()
-	removed := sentOfType(t, bridge.sent, "tray")
+	removed := framesOfType(t, bridge.sent, "tray")
 	if last := removed[len(removed)-1]; last["id"] != "extra" || last["tray"] != nil {
 		t.Fatalf("removing the extra icon sends %v", last)
 	}
@@ -110,7 +110,7 @@ func TestTrayIconsAreSeparateAndRouteTheirOwnEvents(t *testing.T) {
 	if !reflect.DeepEqual(log, want) {
 		t.Fatalf("log %q\nwant %q", log, want)
 	}
-	trays := sentOfType(t, bridge.sent, "tray")
+	trays := framesOfType(t, bridge.sent, "tray")
 	if trays[0]["id"] != nil || trays[1]["id"] != "player" {
 		t.Fatalf("tray commands %v: the default icon goes without an id, the other with its own", trays)
 	}
@@ -150,7 +150,7 @@ func TestTrayKeepsItsShapeAndSendsTheIconOnlyWhenItChanges(t *testing.T) {
 	if shown != 2 {
 		t.Fatalf("OnClick and OnDoubleClick ran %d times, want 2", shown)
 	}
-	trays := sentOfType(t, bridge.sent, "tray")
+	trays := framesOfType(t, bridge.sent, "tray")
 	if len(bridge.put) != 1 || trays[0]["tray"].(map[string]any)["iconData"] == nil {
 		t.Fatalf("the first Tray sends the icon once: put %d, %v", len(bridge.put), trays[0])
 	}
@@ -246,7 +246,7 @@ func TestPopupMenuReturnsTheChosenItemAndRunsItsHandler(t *testing.T) {
 		t.Fatalf("a duplicate id = %v", err)
 	}
 	bridge.mu.Lock()
-	sent := sentOfType(t, bridge.sent, "popupMenu")
+	sent := framesOfType(t, bridge.sent, "popupMenu")
 	bridge.mu.Unlock()
 	if len(sent) != 3 {
 		t.Fatalf("%d popup menus sent, want the 3 answered", len(sent))
@@ -290,10 +290,10 @@ func TestTrayRectAnswersTheRectangleOrWhyNot(t *testing.T) {
 	}
 }
 
-// The native menu bar runs an item's OnSelect on its menu event and on its accelerator, as the
-// TypeScript menuBar does: a disabled item's accelerator does nothing, a replaced bar's hotkeys go,
-// and an accelerator that is not a shortcut or a duplicate id is refused. EditAction sends the
-// action and refuses an unknown one.
+// The native menu bar (MenuBarOptions{Native: true}) runs an item's OnSelect on its menu event and
+// on its accelerator, as the TypeScript menuBar does: a disabled item's accelerator does nothing, a
+// replaced bar's hotkeys go, and an accelerator that is not a shortcut or a duplicate id is refused.
+// EditAction sends the action and refuses an unknown one.
 func TestMenuBarItemsRunAndEditActionsGoToNative(t *testing.T) {
 	ran := 0
 	bridge := &recordingBridge{scriptedBridge: scriptedBridge{events: []string{
@@ -303,13 +303,14 @@ func TestMenuBarItemsRunAndEditActionsGoToNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bar := []MenuItem{{Label: "&File", Items: []MenuItem{
+	bar := []MenuBarItem{{Label: "&File", Items: []MenuBarItem{
 		{ID: "save", Label: "&Save", Accelerator: "ctrl+s", OnSelect: func() { ran++ }},
 		{ID: "off", Label: "Off", Accelerator: "Ctrl+D", Disabled: true, OnSelect: func() { ran += 100 }},
 		{Label: "Close"},
 	}}, {Role: "edit"}}
-	a.MenuBar(bar)
-	a.MenuBar(bar)
+	native := MenuBarOptions{Native: true}
+	a.MenuBar(bar, native)
+	a.MenuBar(bar, native)
 	if err := a.EditAction("paste"); err != nil {
 		t.Fatal(err)
 	}
@@ -322,20 +323,53 @@ func TestMenuBarItemsRunAndEditActionsGoToNative(t *testing.T) {
 	if ran != 2 {
 		t.Fatalf("Save ran %d times (or Off ran), want once from the menu and once from Ctrl+S", ran)
 	}
-	edits := sentOfType(t, bridge.sent, "editAction")
+	edits := framesOfType(t, bridge.sent, "editAction")
 	if len(edits) != 1 || edits[0]["action"] != "paste" {
 		t.Fatalf("edit actions sent %v", edits)
 	}
-	bars := sentOfType(t, bridge.sent, "menuBar")
+	bars := framesOfType(t, bridge.sent, "menuBar")
 	menu := bars[0]["menu"].([]any)
 	file := menu[0].(map[string]any)["items"].([]any)
 	if !reflect.DeepEqual(menu[1], map[string]any{"role": "edit"}) || file[2].(map[string]any)["id"] != "menu-1" {
 		t.Fatalf("menu bar %v: the Edit role goes as a role, an item without an id gets menu-1", menu)
 	}
-	if message := panics(func() { a.MenuBar([]MenuItem{{ID: "x", Label: "X", Accelerator: "Ctrl+", OnSelect: func() {}}}) }); message != "tarve: invalid hotkey: Ctrl+" {
+	// An app that has not ended refuses them (once it has, MenuBar does nothing, as app.menuBar).
+	b, err := startApp(func() Child { return Window(Props{"title": "m"}) }, Options{}, &recordingBridge{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if message := panicMessage(func() {
+		b.MenuBar([]MenuBarItem{{ID: "x", Label: "X", Accelerator: "Ctrl+", OnSelect: func() {}}}, native)
+	}); message != "tarve: invalid hotkey: Ctrl+" {
 		t.Fatalf("an accelerator that is not a shortcut: %q", message)
 	}
-	if message := panics(func() { a.MenuBar([]MenuItem{{ID: "a", Label: "A"}, {ID: "a", Label: "B"}}) }); message != "tarve: duplicate menu bar menu id a" {
+	if message := panicMessage(func() { b.MenuBar([]MenuBarItem{{ID: "a", Label: "A"}, {ID: "a", Label: "B"}}, native) }); message != `tarve: duplicate menu id "a"` {
 		t.Fatalf("a duplicate id: %q", message)
+	}
+}
+
+// A drawn menu bar shows an Edit role as an Edit menu whose items run the edit action on the
+// focused field from their menu event, without hotkeys of their own, as the TypeScript menuBar
+// draws it; the bar's other accelerators stay hotkeys.
+func TestDrawnMenuBarRunsEditRolesWithoutTheirHotkeys(t *testing.T) {
+	quit := 0
+	bridge := &recordingBridge{scriptedBridge: scriptedBridge{events: []string{
+		// menu-5 is Paste: Undo, Redo, Cut, Copy and Paste get menu-1… in order.
+		`{"type":"ready"}`, `{"type":"menu","id":"menu-5"}`, `{"type":"shortcut","shortcut":"Ctrl+V"}`, `{"type":"shortcut","shortcut":"Ctrl+Q"}`, `{"type":"closed"}`,
+	}}}
+	a, err := startApp(func() Child { return Window(Props{"title": "m"}) }, Options{}, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.MenuBar([]MenuBarItem{{Label: "&File", Items: []MenuBarItem{{ID: "quit", Label: "Quit", Accelerator: "Ctrl+Q", OnSelect: func() { quit++ }}}}, {Role: "edit"}})
+	if err := a.Run(); err != nil {
+		t.Fatal(err)
+	}
+	edits := framesOfType(t, bridge.sent, "editAction")
+	if quit != 1 || len(edits) != 1 || edits[0]["action"] != "paste" {
+		t.Fatalf("Quit ran %d times, edit actions %v; want Quit once and one paste", quit, edits)
+	}
+	if bars := framesOfType(t, bridge.sent, "menuBar"); len(bars) != 0 {
+		t.Fatalf("a drawn bar sent %v", bars)
 	}
 }

@@ -16,6 +16,8 @@ type library struct {
 	bytesPut, bytesRelease                  uintptr
 	// prewarm, appearance and contrast are optional (0 in older libraries).
 	prewarm, appearance, contrast uintptr
+	// The direct calls of <surface> producers and canvas text measuring (0 when absent).
+	surfacePresent, glMakeCurrent, glProcAddress, glBegin, glEnd, measureText uintptr
 }
 
 func openLibrary(path string) (*library, error) {
@@ -39,7 +41,29 @@ func openLibrary(path string) (*library, error) {
 	l.prewarm, _ = dlsym(handle, "tarve_prewarm")
 	l.appearance, _ = dlsym(handle, "tarve_system_appearance")
 	l.contrast, _ = dlsym(handle, "tarve_contrast")
+	l.surfacePresent, _ = dlsym(handle, "tarve_surface_present")
+	l.glMakeCurrent, _ = dlsym(handle, "tarve_surface_gl_make_current")
+	l.glProcAddress, _ = dlsym(handle, "tarve_surface_gl_proc_address_fn")
+	l.glBegin, _ = dlsym(handle, "tarve_surface_gl_begin")
+	l.glEnd, _ = dlsym(handle, "tarve_surface_gl_end")
+	l.measureText, _ = dlsym(handle, "tarve_canvas_measure_text")
 	return l, nil
+}
+
+// nativeLibrary is the library an app's bridge loaded; nil for a bridge without one (tests).
+func nativeLibrary(b nativeBridge) *library {
+	switch v := b.(type) {
+	case *lazyBridge[loaded]:
+		if v.load() != nil {
+			return nil
+		}
+		return v.lib
+	case libBridge:
+		return v.lib
+	case windowBridge:
+		return nativeLibrary(v.parent)
+	}
+	return nil
 }
 
 // systemAppearance is tarve_system_appearance's answer (the system's colour scheme, accent colour

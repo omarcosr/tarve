@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Derived node styles, node reuse and the parallel compile of long lists.
@@ -123,6 +124,9 @@ func keySegment(key any) string {
 func (c *compiler) visitRange(v []Child, lo, hi, firstEl, elements int, path, group string, out []*NNode) []*NNode {
 	seenEl := firstEl
 	for i := lo; i < hi; i++ {
+		if c.onWorker && c.stop.Load() {
+			panic(leaveWorker{})
+		}
 		item := v[i]
 		primitive := isPrimitive(item)
 		if primitive && i > 0 && isPrimitive(v[i-1]) {
@@ -162,8 +166,31 @@ const parallelMin = 256
 
 var workers = runtime.GOMAXPROCS(0)
 
-// parallelSafe: the subtrees hold only elements, no Memo or Component (user code that may share
-// state) and no window or media; they compile the same on any goroutine.
+// compilesOnWorker: the element compiles the same on any goroutine. A Memo, a Component or a
+// boundary runs the app's code and keeps state in the scope; a window, media and a canvas (its
+// onDraw) belong to the render's goroutine; a control does when it runs the app's code with these
+// props.
+func compilesOnWorker(v *VNode) bool {
+	switch t := v.Type.(type) {
+	case string:
+		switch t {
+		case "window", "audio", "video", "canvas", "surface":
+			return false
+		}
+		return true
+	case *controlType:
+		return t.serial == nil || !t.serial(v.Props)
+	}
+	return false
+}
+
+// leaveWorker is the panic of a worker that reached an element only the render's goroutine
+// compiles, or whose list another worker left: the list compiles there instead.
+type leaveWorker struct{}
+
+// parallelSafe: every element of the subtrees, those a control is given included, compiles on a
+// worker. What a control makes from other props (a ToggleGroup item's Content) shows once it
+// renders: a worker that reaches one it must not compile leaves the list to the render's goroutine.
 func parallelSafe(list []Child) bool {
 	var ok func(Child) bool
 	ok = func(c Child) bool {
@@ -177,18 +204,33 @@ func parallelSafe(list []Child) bool {
 				}
 			}
 			return true
+		case []*VNode:
+			for _, x := range v {
+				if !ok(x) {
+					return false
+				}
+			}
+			return true
 		case *VNode:
 			if v == nil {
 				return true
 			}
-			switch v.Type {
-			case "window", "audio", "video":
+			if !compilesOnWorker(v) {
 				return false
 			}
-			if _, isString := v.Type.(string); !isString {
-				return false
+			if _, isControl := v.Type.(*controlType); !isControl {
+				return ok(v.Props["children"])
 			}
-			return ok(v.Props["children"])
+			// The elements it is given (children, a trigger, a separator) compile inside it.
+			for _, prop := range v.Props {
+				switch prop.(type) {
+				case *VNode, []Child, []*VNode:
+					if !ok(prop) {
+						return false
+					}
+				}
+			}
+			return true
 		}
 		_, isNum := num(c)
 		return isNum
@@ -196,11 +238,11 @@ func parallelSafe(list []Child) bool {
 	return ok(list)
 }
 
-func (c *compiler) worker() *compiler {
+func (c *compiler) worker(stop *atomic.Bool) *compiler {
 	return &compiler{debug: c.debug, visible: c.visible, scope: c.scope, handlers: map[string]Handlers{}, nodes: map[string]*NNode{},
 		media: map[string]*MediaRequest{}, window: c.window, theme: c.theme, font: c.font, memoSeen: map[string]bool{},
 		width: c.width, height: c.height, t: newTables(c.theme), base: c.t, memoDepth: c.memoDepth, focusRing: c.focusRing, initialFont: c.initialFont, prev: c.prev,
-		owners: c.owners}
+		owners: c.owners, inScene: c.inScene, onWorker: true, stop: stop}
 }
 
 func (c *compiler) visitParallel(v []Child, path, group string, out []*NNode) []*NNode {
@@ -217,19 +259,38 @@ func (c *compiler) visitParallel(v []Child, path, group string, out []*NNode) []
 	parts := make([]*compiler, n)
 	results := make([][]*NNode, n)
 	panics := make([]any, n)
+	// A list inside a worker's part shares its flag: leaving it leaves the outer list.
+	stop := c.stop
+	if stop == nil {
+		stop = new(atomic.Bool)
+	}
 	var wg sync.WaitGroup
 	for w := 0; w < n; w++ {
 		lo, hi := len(v)*w/n, len(v)*(w+1)/n
-		wc := c.worker()
+		wc := c.worker(stop)
 		parts[w] = wc
 		wg.Add(1)
 		go func(w, lo, hi int) {
 			defer wg.Done()
-			defer func() { panics[w] = recover() }()
+			defer func() {
+				p := recover()
+				if _, left := p.(leaveWorker); left {
+					stop.Store(true)
+				}
+				panics[w] = p
+			}()
 			results[w] = wc.visitRange(v, lo, hi, before[lo], before[len(v)], path, group, make([]*NNode, 0, hi-lo))
 		}(w, lo, hi)
 	}
 	wg.Wait()
+	for _, p := range panics {
+		if _, left := p.(leaveWorker); left {
+			if c.onWorker {
+				panic(leaveWorker{})
+			}
+			return c.visitRange(v, 0, len(v), 0, before[len(v)], path, group, out)
+		}
+	}
 	for _, p := range panics {
 		if p != nil {
 			panic(p)
@@ -258,6 +319,7 @@ func (c *compiler) visitParallel(v []Child, path, group string, out []*NNode) []
 			c.handlers[id] = h
 		}
 		c.order = append(c.order, wc.order...)
+		c.autoFocus = append(c.autoFocus, wc.autoFocus...)
 		if c.memoDepth > 0 {
 			c.idLog = append(c.idLog, wc.idLog...)
 		}

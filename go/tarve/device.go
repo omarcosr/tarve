@@ -98,17 +98,6 @@ func deviceResult(ev map[string]any) DeviceResult {
 	return r
 }
 
-func (a *App) deviceRequest(command S, timeout time.Duration) (map[string]any, error) {
-	ev, err := a.Request(command, timeout)
-	if err != nil {
-		return nil, err
-	}
-	if ev["type"] != command["type"] {
-		return nil, fmt.Errorf("tarve: unexpected native %v response", command["type"])
-	}
-	return ev, nil
-}
-
 // Vibrate plays pattern on Android's vibrator: milliseconds, vibrating and pausing in turn,
 // fractions rounded up (one value vibrates that long; none, or zeros, stop it). It needs no
 // permission prompt: the APK declares VIBRATE when a package of the app's module names Vibrate
@@ -247,22 +236,19 @@ func (a *App) ReadContent(uri string) (ReadContentResult, error) {
 	return result, nil
 }
 
-// launchedContent are the listeners of the links, files and shared content the app is asked to
-// open, and the launch's own events (replayed to listeners added later). Listeners are added
-// from any goroutine; events and replays run on the app's.
+// launchedContent are the listeners of the content other apps share with this one, and the
+// launch's own shares (replayed to listeners added later). Listeners are added from any
+// goroutine; events and replays run on the app's.
 type launchedContent struct {
 	mu        sync.Mutex
 	listeners []launchListener
 	next      int
-	// launch are the events the app was launched with, in order.
+	// launch are the shares the app was launched with, in order.
 	launch []map[string]any
 }
 
 type launchListener struct {
-	id int
-	// onOpenURL, onOpenFiles or onShareReceived: the one this listener set.
-	url   func(string, bool)
-	files func([]string, bool)
+	id    int
 	share func(SharedContent, bool)
 }
 
@@ -299,27 +285,16 @@ func (a *App) listen(l launchListener) func() {
 	}
 }
 
-// OnOpenURL calls fn on the app's goroutine with each link Android asks the app to open (a
-// VIEW intent: its protocols and App Links), initial for the one it was launched with, which
-// also reaches listeners added later, once. It returns the unsubscribe function.
-func (a *App) OnOpenURL(fn func(url string, initial bool)) func() {
-	return a.listen(launchListener{url: fn})
-}
-
-// OnOpenFiles calls fn with the files Android asks the app to open (copied into its cache),
-// like OnOpenURL.
-func (a *App) OnOpenFiles(fn func(files []string, initial bool)) func() {
-	return a.listen(launchListener{files: fn})
-}
-
-// OnShareReceived calls fn with the content other apps share with this one through Android's
-// share sheet (the MIME types of package.json tarve.android.shareTargets), like OnOpenURL.
+// OnShareReceived calls fn on the app's goroutine with the content other apps share with this one
+// through Android's share sheet (the MIME types of package.json tarve.android.shareTargets),
+// initial for the share it was launched with, which also reaches listeners added later, once. It
+// returns the unsubscribe function.
 func (a *App) OnShareReceived(fn func(content SharedContent, initial bool)) func() {
 	return a.listen(launchListener{share: fn})
 }
 
-// launchedEvent delivers a native "open" or "shareReceived" event to every listener; the
-// launch's own is kept for listeners added later.
+// launchedEvent delivers a native "shareReceived" event to every listener; the launch's own is
+// kept for listeners added later.
 func (a *App) launchedEvent(ev map[string]any) {
 	a.launched.mu.Lock()
 	if ev["initial"] == true {
@@ -333,38 +308,17 @@ func (a *App) launchedEvent(ev map[string]any) {
 func (a *App) deliverLaunched(ev map[string]any, listeners []launchListener) {
 	initial := ev["initial"] == true
 	ran := false
-	run := func(name string, fn func()) {
-		if a.invoke(name, "", fn) {
+	content := SharedContent{Files: stringItems(ev["files"])}
+	content.MimeType, _ = ev["mimeType"].(string)
+	content.Text, _ = ev["text"].(string)
+	content.Subject, _ = ev["subject"].(string)
+	for _, l := range listeners {
+		if a.invoke("shareReceived", "", func() {
+			shared := content
+			shared.Files = slices.Clone(content.Files)
+			l.share(shared, initial)
+		}) {
 			ran = true
-		}
-	}
-	files := stringItems(ev["files"])
-	if ev["type"] == "open" {
-		for _, url := range stringItems(ev["urls"]) {
-			for _, l := range listeners {
-				if l.url != nil {
-					run("open", func() { l.url(url, initial) })
-				}
-			}
-		}
-		for _, l := range listeners {
-			if l.files != nil && len(files) > 0 {
-				run("open", func() { l.files(slices.Clone(files), initial) })
-			}
-		}
-	} else {
-		content := SharedContent{Files: files}
-		content.MimeType, _ = ev["mimeType"].(string)
-		content.Text, _ = ev["text"].(string)
-		content.Subject, _ = ev["subject"].(string)
-		for _, l := range listeners {
-			if l.share != nil {
-				run("shareReceived", func() {
-					shared := content
-					shared.Files = slices.Clone(content.Files)
-					l.share(shared, initial)
-				})
-			}
 		}
 	}
 	if ran {

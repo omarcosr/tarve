@@ -65,10 +65,10 @@ func upperBoundPrefix(prefix []float64, offset float64) int {
 	return min(low, len(prefix)-2)
 }
 
-var filling bool
-
-func viewportStyle(style S, height float64) S {
-	if filling {
+// viewportStyle is the list's own style: its height, or filling its parent (fill) at the height it
+// was last measured.
+func viewportStyle(style S, height float64, fill bool) S {
+	if fill {
 		return merge(S{"flex": 1, "minHeight": 0}, style)
 	}
 	return merge(style, S{"height": height, "shrink": 0})
@@ -83,21 +83,28 @@ func viewportStyle(style S, height float64) S {
 // moves it to the next item, mounted or not, whose name (typeAheadLabel; "" skips the item, a
 // disabled one) starts with the text, as TypeAheadMatch finds it; itemFocusId names the node in an
 // item that takes focus.
-func VirtualList(p Props) *VNode {
-	if p["height"] == nil {
+func VirtualList(p Props) *VNode { return jsx(virtualListType, p) }
+
+// VirtualList renders where the compiler reaches it, from what its scope keeps (the measured
+// height, a variable list's item heights); it calls the app's renderItem as it renders.
+var virtualListType = &controlType{render: virtualList, serial: always}
+
+func virtualList(p Props, at place) Child {
+	fill := p["height"] == nil
+	if fill {
 		id := str(p, "id")
 		if id == "" {
 			panic("tarve: VirtualList without a height needs an id to remember its measured height")
 		}
-		heights := scopedState("tarve.filledHeights", func() map[string]float64 { return map[string]float64{} })
+		heights := scopedState(at.scope, "tarve.filledHeights", func() map[string]float64 { return map[string]float64{} })
 		h, ok := heights[id]
 		if !ok {
 			h = fillEstimate
 		}
 		onSize, _ := p["onSize"].(func(Size))
-		q := copyProps(p)
-		q["height"] = h
-		q["onSize"] = func(size Size) {
+		p = copyProps(p)
+		p["height"] = h
+		p["onSize"] = func(size Size) {
 			if size.Height > 0 {
 				heights[id] = size.Height
 			}
@@ -105,14 +112,11 @@ func VirtualList(p Props) *VNode {
 				onSize(size)
 			}
 		}
-		filling = true
-		defer func() { filling = false }()
-		return VirtualList(q)
 	}
 	if p["estimatedItemHeight"] != nil {
-		return variableVirtualList(p)
+		return variableVirtualList(p, at.scope, fill)
 	}
-	return fixedVirtualList(p)
+	return fixedVirtualList(p, at.scope, fill)
 }
 
 func listRest(p Props) Props {
@@ -132,13 +136,13 @@ func listRest(p Props) Props {
 // them): focus goes to the next item the text names, after reveal mounted it when the list has not.
 // The item with focus is a mounted one: those from start to end, or retained (-1 for none), which
 // the list keeps mounted out of its window.
-func listTypeAhead(p Props, count, start, end, retained int, reveal func(int)) func(TypeAheadEvent) {
+func listTypeAhead(scope *renderScope, p Props, count, start, end, retained int, reveal func(int)) func(TypeAheadEvent) {
 	label, _ := p["typeAheadLabel"].(func(int) string)
 	focusID, _ := p["itemFocusId"].(func(int) string)
 	if label == nil || focusID == nil {
 		return nil
 	}
-	app := activeApp
+	focus := focusLater(scope)
 	return func(e TypeAheadEvent) {
 		from := -1
 		if retained >= 0 && focusID(retained) == e.Target {
@@ -154,11 +158,7 @@ func listTypeAhead(p Props, count, start, end, retained int, reveal func(int)) f
 			return
 		}
 		reveal(next)
-		if app != nil {
-			// After the render that mounts the item.
-			app.Update()
-			app.Focus(focusID(next))
-		}
+		focus(focusID(next))
 	}
 }
 
@@ -172,7 +172,7 @@ func overscanOf(p Props) int {
 	return 2
 }
 
-func fixedVirtualList(p Props) *VNode {
+func fixedVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 	count := int(numOr(p, "count", 0))
 	itemHeight, height, offset := numOr(p, "itemHeight", 0), numOr(p, "height", fillEstimate), numOr(p, "offset", 0)
 	overscan := overscanOf(p)
@@ -215,7 +215,7 @@ func fixedVirtualList(p Props) *VNode {
 	q["onScroll"] = p["onScroll"]
 	// An item out of view scrolls in, as focus would scroll it: the least that shows it, which the
 	// offset the owner keeps takes before the item is focused.
-	if onTypeAhead := listTypeAhead(p, count, start, end, -1, func(index int) {
+	if onTypeAhead := listTypeAhead(scope, p, count, start, end, -1, func(index int) {
 		top := float64(index) * itemHeight
 		next := math.Min(math.Max(scroll, headerHeight+top+itemHeight-height), top)
 		if onScroll, ok := p["onScroll"].(func(float64, float64, ScrollInfo)); ok && next != scroll {
@@ -225,13 +225,12 @@ func fixedVirtualList(p Props) *VNode {
 		q["onTypeAhead"] = onTypeAhead
 	}
 	q["control"] = S{"role": "virtualList", "value": scroll}
-	q["style"] = viewportStyle(styleOf(p), height)
+	q["style"] = viewportStyle(styleOf(p), height, fill)
 	q["children"] = Column(Props{"style": S{"width": "100%"}, "children": children})
 	return Scroll(q)
 }
 
-func (s *variableListStore) state(id string) *variableListState {
-	epoch := activeScope.epoch
+func (s *variableListStore) state(id string, epoch int) *variableListState {
 	if epoch > s.lastSweep {
 		for k, st := range s.states {
 			if st.lastSeenEpoch < epoch-1 {
@@ -249,7 +248,7 @@ func (s *variableListStore) state(id string) *variableListState {
 	return st
 }
 
-func variableVirtualList(p Props) *VNode {
+func variableVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 	id := str(p, "id")
 	if id == "" {
 		panic("tarve: variable VirtualList requires a stable id")
@@ -276,8 +275,8 @@ func variableVirtualList(p Props) *VNode {
 	if len(unique) != count {
 		panic("tarve: variable VirtualList requires unique keyForItem values")
 	}
-	store := scopedState("tarve.variableLists", func() *variableListStore { return &variableListStore{states: map[string]*variableListState{}} })
-	st := store.state(id)
+	store := scopedState(scope, "tarve.variableLists", func() *variableListStore { return &variableListStore{states: map[string]*variableListState{}} })
+	st := store.state(id, scope.epoch)
 	for k := range st.heights {
 		if _, ok := unique[k]; !ok {
 			delete(st.heights, k)
@@ -430,7 +429,7 @@ func variableVirtualList(p Props) *VNode {
 	}
 	q["onVirtualListScrollToItem"] = scrollToItem
 	// An item out of view scrolls to the top, as scrollToItem does, in the render that focuses it.
-	if onTypeAhead := listTypeAhead(p, count, start, end, retained, func(index int) {
+	if onTypeAhead := listTypeAhead(scope, p, count, start, end, retained, func(index int) {
 		if index < first || index >= last {
 			scrollToItem(index, 0, false)
 		}
@@ -446,7 +445,7 @@ func variableVirtualList(p Props) *VNode {
 	}
 	q["control"] = S{"role": "virtualList", "value": scroll}
 	q["virtualList"] = vl
-	q["style"] = viewportStyle(styleOf(p), height)
+	q["style"] = viewportStyle(styleOf(p), height, fill)
 	q["children"] = Column(Props{"style": S{"width": "100%"}, "children": children})
 	return Scroll(q)
 }

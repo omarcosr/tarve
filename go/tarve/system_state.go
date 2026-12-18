@@ -74,15 +74,6 @@ type SystemLocale struct {
 	Error                                    string
 }
 
-// ScreenInfo is a monitor in physical screen px; WorkArea leaves out the taskbar and docked bars.
-type ScreenInfo struct {
-	Name                string
-	X, Y, Width, Height float64
-	WorkArea            struct{ X, Y, Width, Height float64 }
-	Scale               float64
-	Primary             bool
-}
-
 // StartAtLoginOptions names the entry and what it runs. ID is the Windows Run value (the one the
 // setup writes, named by the app id) or the Linux autostart file <ID>.desktop (the name the
 // packages give the desktop entry); default Options.AppIdentity.ID, else on Windows what the setup
@@ -217,21 +208,6 @@ func systemValue(ev map[string]any) (string, any) {
 		return "locale", state
 	}
 	return "", nil
-}
-
-func screenList(v any) []ScreenInfo {
-	list, _ := v.([]any)
-	out := make([]ScreenInfo, 0, len(list))
-	for _, item := range list {
-		m, _ := asMap(item)
-		s := ScreenInfo{X: fnum(m["x"]), Y: fnum(m["y"]), Width: fnum(m["width"]), Height: fnum(m["height"]), Scale: fnum(m["scale"]), Primary: m["primary"] == true}
-		s.Name, _ = m["name"].(string)
-		if w, ok := asMap(m["workArea"]); ok {
-			s.WorkArea.X, s.WorkArea.Y, s.WorkArea.Width, s.WorkArea.Height = fnum(w["x"]), fnum(w["y"]), fnum(w["width"]), fnum(w["height"])
-		}
-		out = append(out, s)
-	}
-	return out
 }
 
 // subscribe adds a topic listener; a new one of a topic already followed gets its last state.
@@ -459,15 +435,6 @@ func (a *App) OnLocaleChange(fn func(SystemLocale)) func() {
 // compositor's outputs (Wayland) only while a listener is subscribed; macOS never calls it.
 func (a *App) OnScreensChange(fn func([]ScreenInfo)) func() {
 	return a.subscribe("screens", func(v any) { fn(v.([]ScreenInfo)) })
-}
-
-// Screens reads every monitor.
-func (a *App) Screens() ([]ScreenInfo, error) {
-	ev, err := a.Request(S{"type": "screens"}, 10*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	return screenList(ev["screens"]), nil
 }
 
 // setupAppID is the id the Windows setup registers an app named name under (its Run value) when

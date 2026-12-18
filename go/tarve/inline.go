@@ -132,22 +132,27 @@ func (c *compiler) collectInline(child Child, style S, id string, textID string,
 		if v == nil {
 			return
 		}
-		switch t := v.Type.(type) {
-		case *Memo:
-			c.collectInline(t.Render(v.Props), style, id, textID, runs, out)
-			return
-		case Component:
-			c.collectInline(t(v.Props), style, id, textID, runs, out)
-			return
-		case func(Props) Child:
-			c.collectInline(t(v.Props), style, id, textID, runs, out)
-			return
-		case func(Props) *VNode:
-			c.collectInline(t(v.Props), style, id, textID, runs, out)
-			return
+		kind, isKind := v.Type.(string)
+		if !isKind {
+			switch t := c.code(v).(type) {
+			case *Memo:
+				c.collectInline(t.Render(v.Props), style, id, textID, runs, out)
+				return
+			case *controlType:
+				c.collectInline(t.render(v.Props, place{id, c.font, c.scope}), style, id, textID, runs, out)
+				return
+			case Component:
+				c.collectInline(t(v.Props), style, id, textID, runs, out)
+				return
+			case func(Props) Child:
+				c.collectInline(t(v.Props), style, id, textID, runs, out)
+				return
+			case func(Props) *VNode:
+				c.collectInline(t(v.Props), style, id, textID, runs, out)
+				return
+			}
 		}
 		p := v.Props
-		kind, _ := v.Type.(string)
 		switch kind {
 		case fragmentType:
 			c.collectInline(p["children"], style, id, textID, runs, out)

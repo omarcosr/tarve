@@ -47,46 +47,141 @@ func Checkbox(p Props) *VNode {
 	return Pressable(q)
 }
 
-// Switch props: checked, label, disabled, onCheckedChange(bool), style.
-func Switch(p Props) *VNode {
-	checked, label, disabled := p["checked"] == true, str(p, "label"), p["disabled"]
+// Switch props: checked, label, disabled, onCheckedChange(bool), glass (the iOS 26 switch: a wide
+// track, green or the glass's tint when on, under a glass knob), style.
+func Switch(p Props) *VNode { return jsx(switchType, p) }
+
+// Switch renders where the compiler reaches it, so it has its own direction.
+var switchType = &controlType{render: switchControl}
+
+func switchControl(p Props, here place) Child {
+	given, label, disabled := p["checked"], str(p, "label"), p["disabled"]
+	checked := given == true
 	onChange, _ := p["onCheckedChange"].(func(bool))
 	style := styleOf(p)
-	track := T.Border
-	if truthy(disabled) {
-		track = T.Disabled
-	} else if checked {
-		track = T.Primary
+	if g, ok := resolveGlass(p["glass"]); ok {
+		surface := g
+		surface.Tint = ""
+		ink, _ := style["foreground"].(string)
+		if ink == "" {
+			ink = glassInk(surface)
+		}
+		track := glassWash(surface, 16)
+		if checked {
+			track = orString(g.Tint, "#34c759")
+		}
+		side, at := "left", 2
+		if here.direction(style["textDirection"]) == "rtl" {
+			side = "right"
+		}
+		if checked {
+			at = 22
+		}
+		q, _ := switchRest(p, true)
+		q["disabled"], q["control"] = disabled, S{"role": "switch", "label": label, "checked": given}
+		q["onClick"] = func() {
+			if onChange != nil {
+				onChange(!checked)
+			}
+		}
+		q["style"] = merge(S{"direction": "row", "align": "center", "justify": "between", "gap": 12, "minHeight": 32, "background": "#00000000",
+			"disabled": S{"opacity": 0.45}}, style)
+		q["children"] = []Child{
+			Text(Props{"color": ink, "children": label}),
+			View(Props{"style": S{"position": "relative", "width": 54, "height": 26, "shrink": 0, "radius": 13, "background": track,
+				"transition": S{"background": S{"duration": 240, "easing": "easeOut"}}},
+				"children": View(Props{"style": S{"position": "absolute", "top": 2, side: at, "width": 30, "height": 22, "radius": 11,
+					"background": "#fffffff2", "glass": S{"blur": 0.5, "saturate": 1, "refraction": 10, "highlight": 1, "magnify": 0.12},
+					"boxShadow":  []any{S{"y": 2, "blur": 6, "color": "#00000033"}, S{"y": 0, "blur": 1, "color": "#0000001a"}},
+					"transition": S{side: S{"duration": 300, "easing": "easeOut"}}}})}),
+		}
+		return Pressable(q)
 	}
-	left, thumb := 2, T.SliderThumb
-	if checked {
-		left = 18
-	}
-	// On the checked track (Primary) the thumb takes PrimaryForeground: the dark theme's primary is
-	// near-white, the same as its thumb.
-	if checked && !truthy(disabled) {
-		thumb = T.PrimaryForeground
-	}
+	part := &switchParts[b2i(checked)][b2i(truthy(disabled))]
 	color := foregroundOr(style, T.Foreground)
 	if truthy(disabled) {
 		color = T.DisabledForeground
 	}
-	q := without(p, "checked", "label", "onCheckedChange", "style")
-	q["disabled"], q["control"] = disabled, S{"role": "switch", "label": label, "checked": checked}
+	q, shorthand := switchRest(p, false)
+	q["disabled"], q["control"] = disabled, S{"role": "switch", "label": label, "checked": given}
 	q["onClick"] = func() {
 		if onChange != nil {
 			onChange(!checked)
 		}
 	}
-	q["style"] = merge(S{"direction": "row", "align": "center", "gap": 9, "minHeight": 28}, style)
 	q["children"] = []Child{
-		View(Props{"style": S{"position": "relative", "width": 36, "height": 20, "shrink": 0, "radius": 10, "background": track},
-			// The thumb sits at the track's start when off: its right edge right-to-left.
-			"children": View(Props{"style": S{"position": "absolute", "top": 2, "insetInlineStart": left, "width": 16, "height": 16, "radius": 8, "background": thumb}})}),
+		&VNode{Type: "view", Props: Props{"style": part.track, "children": &VNode{Type: "view", Props: Props{"style": part.thumb}}}},
 		Text(Props{"color": color, "children": label}),
 	}
+	if style == nil && !shorthand {
+		q["style"] = switchPressable
+		return &VNode{Type: "pressable", Props: q}
+	}
+	q["style"] = merge(switchStyle, style)
 	return Pressable(q)
 }
+
+// switchRest is what a Switch passes on to its Pressable: a copy of p without the props it reads
+// (glass too when it is one), with room for those it adds; shorthand reports one of the style
+// shorthands Pressable folds (container's). p is the element's, never written.
+func switchRest(p Props, glass bool) (Props, bool) {
+	q := make(Props, len(p)+3)
+	shorthand := false
+	for k, v := range p {
+		switch k {
+		case "checked", "label", "onCheckedChange", "style":
+			continue
+		case "glass":
+			if glass {
+				continue
+			}
+		case "gap", "padding", "flex", "align", "justify":
+			shorthand = true
+		}
+		q[k] = v
+	}
+	return q, shorthand
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// A plain Switch's styles, made once (by checked, then disabled): views on several goroutines read
+// them, and the nodes it renders share them (no app code sees those).
+var (
+	switchStyle = S{"direction": "row", "align": "center", "gap": 9, "minHeight": 28}
+	// switchPressable is what Pressable makes of switchStyle.
+	switchPressable = Pressable(Props{"style": switchStyle}).Props["style"].(S)
+	switchParts     = func() (parts [2][2]struct{ track, thumb S }) {
+		for c, checked := range []bool{false, true} {
+			for d, disabled := range []bool{false, true} {
+				track := T.Border
+				if disabled {
+					track = T.Disabled
+				} else if checked {
+					track = T.Primary
+				}
+				left, thumb := 2, T.SliderThumb
+				if checked {
+					left = 18
+				}
+				// On the checked track (Primary) the thumb takes PrimaryForeground: the dark theme's
+				// primary is near-white, the same as its thumb.
+				if checked && !disabled {
+					thumb = T.PrimaryForeground
+				}
+				parts[c][d].track = S{"position": "relative", "width": 36, "height": 20, "shrink": 0, "radius": 10, "background": track}
+				// The thumb sits at the track's start when off: its right edge right-to-left.
+				parts[c][d].thumb = S{"position": "absolute", "top": 2, "insetInlineStart": left, "width": 16, "height": 16, "radius": 8, "background": thumb}
+			}
+		}
+		return parts
+	}()
+)
 
 // RadioOption is one choice of a RadioGroup.
 type RadioOption struct {

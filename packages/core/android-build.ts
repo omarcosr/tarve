@@ -52,10 +52,12 @@ export interface AndroidBuildOptions extends Omit<BuildOptions, "target" | "runt
   bundletool?: string;
   /** Deep-link schemes (`myapp` for `myapp://…`) the activity opens, beside package.json `tarve.protocols`. */
   protocols?: string[];
-  /** `tarve dev`: the APK runs the bundle pushed to <external files>/dev/app.js when there is one (assets/tarve/dev marks it). */
+  /** `tarve dev`: the APK runs the bundle (a Go app: the libtarveapp.so) pushed to <external files>/dev/ when there is one (assets/tarve/dev marks it). */
   dev?: boolean;
   /** The JS bundle, already built (`tarve dev` bundles first); bundled here when absent. */
   bundled?: AndroidBundle;
+  /** A Go app's libtarveapp.so by ABI, already built (`tarve dev` builds the device's first); built here for the other ABIs. */
+  goLibraries?: Partial<Record<AndroidAbi, string>>;
   /** Plugin libraries to pack, as `bundled` registered them (androidPluginNatives); planned here when absent. */
   pluginNatives?: { abi: string; embed: PluginNativeEmbed }[];
 }
@@ -422,15 +424,33 @@ export function writeAndroidResources(resources: string, config: Pick<AndroidCon
   }
 }
 
-function isGoApp(entrypoint: string): boolean {
+export function isGoApp(entrypoint: string): boolean {
   const path = resolve(entrypoint);
   if (path.endsWith(".go")) return true;
   return existsSync(path) && statSync(path).isDirectory() && readdirSync(path).some(name => name.endsWith(".go"));
 }
 
+/** A Go app's main package directory: the entry, or the .go file's. */
+export function goPackageDirectory(entrypoint: string): string {
+  const path = resolve(entrypoint);
+  return path.endsWith(".go") ? dirname(path) : path;
+}
+
+/** The go command's target for an ABI. */
+export function goTarget(abi: AndroidAbi): { GOOS: string; GOARCH: string; CGO_ENABLED: string } {
+  return { GOOS: "android", GOARCH: abi === "arm64-v8a" ? "arm64" : "amd64", CGO_ENABLED: "1" };
+}
+
+/** A Go app's APK entries: its libtarveapp.so per ABI and, in a dev APK, the marker that makes it load a pushed one instead. */
+export function goAppEntries(libraries: Partial<Record<AndroidAbi, string>>, dev: boolean | undefined): ZipEntry[] {
+  const entries = Object.entries(libraries).map(([abi, library]) => zipEntry(`lib/${abi}/libtarveapp.so`, readFileSync(library!), false));
+  if (dev) entries.push(zipEntry("assets/tarve/dev", new Uint8Array(), false));
+  return entries;
+}
+
 /** The Go app as libtarveapp.so: its main package plus an exported TarveAndroidMain that runs main(). */
-function buildGo(entrypoint: string, abi: AndroidAbi, output: string, temporary: string): void {
-  const directory = resolve(entrypoint).endsWith(".go") ? dirname(resolve(entrypoint)) : resolve(entrypoint);
+export function buildGo(entrypoint: string, abi: AndroidAbi, output: string, temporary: string): void {
+  const directory = goPackageDirectory(entrypoint);
   const ndk = androidNdk();
   const host = windows ? "windows-x86_64" : process.platform === "darwin" ? "darwin-x86_64" : "linux-x86_64";
   const clang = join(ndk, "toolchains", "llvm", "prebuilt", host, "bin", exe("clang"));
@@ -457,9 +477,7 @@ function buildGo(entrypoint: string, abi: AndroidAbi, output: string, temporary:
     stdio: ["ignore", "inherit", "inherit"],
     env: {
       ...process.env,
-      GOOS: "android",
-      GOARCH: abi === "arm64-v8a" ? "arm64" : "amd64",
-      CGO_ENABLED: "1",
+      ...goTarget(abi),
       CC: `"${clang}" --target=${triple}${MIN_SDK}`,
       CGO_LDFLAGS: "-Wl,-soname,libtarveapp.so",
     },
@@ -679,12 +697,17 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
   try {
     const entries: ZipEntry[] = [];
     if (go) {
+      const goLibraries: Partial<Record<AndroidAbi, string>> = {};
       for (const abi of abis) {
-        const library = join(temporary, abi, "libtarveapp.so");
-        mkdirSync(dirname(library), { recursive: true });
-        buildGo(options.entrypoint, abi, library, temporary);
-        entries.push(zipEntry(`lib/${abi}/libtarveapp.so`, readFileSync(library), false));
+        let library = options.goLibraries?.[abi];
+        if (!library) {
+          library = join(temporary, abi, "libtarveapp.so");
+          mkdirSync(dirname(library), { recursive: true });
+          buildGo(options.entrypoint, abi, library, temporary);
+        }
+        goLibraries[abi] = library;
       }
+      entries.push(...goAppEntries(goLibraries, options.dev));
     } else if (bun) {
       for (const abi of abis) {
         const executable = join(temporary, abi, "libtarvebun.so");
