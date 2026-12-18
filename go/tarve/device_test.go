@@ -156,18 +156,26 @@ func TestOpenAndShareEventsReachTheirListenersAndTheLaunchIsReplayed(t *testing.
 	if v := next(); v != (opened{"https://example.com/items/7", true}) {
 		t.Fatalf("first %v", v)
 	}
-	stopFirst := a.OnShareReceived(func(SharedContent, bool) { got <- "share" })
+	type shared struct {
+		content SharedContent
+		event   ShareReceivedEvent
+	}
+	stopFirst := a.OnShareReceived(func(_ SharedContent, e ShareReceivedEvent) { got <- e })
 	bridge.events <- `{"type":"shareReceived","mimeType":"text/plain","text":"hello","subject":"Hi","files":[],"initial":true}`
-	if v := next(); v != "share" {
+	if v := next(); v != (ShareReceivedEvent{Initial: true}) {
 		t.Fatalf("share %v", v)
 	}
 	stopFirst()
 	// Added after the launch's link and share came: each once.
 	a.OnOpenUrl(func(url string, _ OpenEvent) { got <- "late " + url })
-	stop := a.OnShareReceived(func(content SharedContent, initial bool) { got <- content })
+	stop := a.OnShareReceived(func(content SharedContent, e ShareReceivedEvent) { got <- shared{content, e} })
 	seen := []any{next(), next()}
-	if !reflect.DeepEqual(seen, []any{"late https://example.com/items/7", SharedContent{MimeType: "text/plain", Text: "hello", Subject: "Hi", Files: []string{}}}) {
+	if !reflect.DeepEqual(seen, []any{"late https://example.com/items/7", shared{SharedContent{MimeType: "text/plain", Text: "hello", Subject: "Hi", Files: []string{}}, ShareReceivedEvent{Initial: true}}}) {
 		t.Fatalf("replayed %v", seen)
+	}
+	bridge.events <- `{"type":"shareReceived","mimeType":"image/*","files":["/c/b.jpg"],"initial":false}`
+	if v := next(); !reflect.DeepEqual(v, shared{SharedContent{MimeType: "image/*", Files: []string{"/c/b.jpg"}}, ShareReceivedEvent{}}) {
+		t.Fatalf("share while running %v", v)
 	}
 	type openedFiles struct {
 		files   []string

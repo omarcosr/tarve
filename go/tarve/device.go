@@ -91,6 +91,12 @@ type SharedContent struct {
 	Files                   []string
 }
 
+// ShareReceivedEvent says where shared content came from: Initial when the app was launched with
+// the share, false while it was running.
+type ShareReceivedEvent struct {
+	Initial bool
+}
+
 func deviceResult(ev map[string]any) DeviceResult {
 	r := DeviceResult{}
 	r.Supported, _ = ev["supported"].(bool)
@@ -249,7 +255,7 @@ type launchedContent struct {
 
 type launchListener struct {
 	id    int
-	share func(SharedContent, bool)
+	share func(SharedContent, ShareReceivedEvent)
 }
 
 func (a *App) listening(id int) bool {
@@ -287,9 +293,9 @@ func (a *App) listen(l launchListener) func() {
 
 // OnShareReceived calls fn on the app's goroutine with the content other apps share with this one
 // through Android's share sheet (the MIME types of package.json tarve.android.shareTargets),
-// initial for the share it was launched with, which also reaches listeners added later, once. It
-// returns the unsubscribe function.
-func (a *App) OnShareReceived(fn func(content SharedContent, initial bool)) func() {
+// event.Initial for the share it was launched with, which also reaches listeners added later,
+// once. It returns the unsubscribe function.
+func (a *App) OnShareReceived(fn func(content SharedContent, event ShareReceivedEvent)) func() {
 	return a.listen(launchListener{share: fn})
 }
 
@@ -306,7 +312,7 @@ func (a *App) launchedEvent(ev map[string]any) {
 }
 
 func (a *App) deliverLaunched(ev map[string]any, listeners []launchListener) {
-	initial := ev["initial"] == true
+	event := ShareReceivedEvent{Initial: ev["initial"] == true}
 	ran := false
 	content := SharedContent{Files: stringItems(ev["files"])}
 	content.MimeType, _ = ev["mimeType"].(string)
@@ -316,7 +322,7 @@ func (a *App) deliverLaunched(ev map[string]any, listeners []launchListener) {
 		if a.invoke("shareReceived", "", func() {
 			shared := content
 			shared.Files = slices.Clone(content.Files)
-			l.share(shared, initial)
+			l.share(shared, event)
 		}) {
 			ran = true
 		}

@@ -109,7 +109,7 @@ system photo picker's `content://` URIs) and `app.ReadContent(uri)`, each return
 move; and `app.OnOpenUrl` (protocols and App Links), `app.OnOpenFiles` (`content://` documents,
 copied into the app's cache; `file://` ones are refused) and `app.OnShareReceived` (package.json
 `tarve.android.shareTargets`), the launch's own replayed to listeners added later (`OpenEvent.Initial`
-for links and files). The APK declares
+for links and files, `ShareReceivedEvent.Initial` for shares, as `{ initial }` in TSX). The APK declares
 `VIBRATE` when a package of the app's module names `Vibrate` or `HapticFeedback`; list it in
 package.json `tarve.android.permissions` when another module vibrates for the app.
 `PickMedia` and `ReadContent` wait for the user: call them from a goroutine.

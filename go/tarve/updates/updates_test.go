@@ -470,7 +470,9 @@ func TestWatchdogScriptAndArgumentsAreTheOnesUpdatesTsWrites(t *testing.T) {
 	inputFile, script := filepath.Join(dir, "input.json"), filepath.Join(dir, "watchdog.ts")
 	os.WriteFile(inputFile, data, 0o644)
 	root, _ := filepath.Abs("../../..")
-	source := func(name string) string { return filepath.ToSlash(filepath.Join(root, "packages", "core", "src", name)) }
+	source := func(name string) string {
+		return filepath.ToSlash(filepath.Join(root, "packages", "core", "src", name))
+	}
 	os.WriteFile(script, []byte(fmt.Sprintf(`import { readFileSync } from "node:fs";
 import { watchdogScript } from %q;
 import { windowsCommandLine } from %q;
