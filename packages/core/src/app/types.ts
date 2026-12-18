@@ -18,6 +18,7 @@ import { type TarvePlugin } from "../plugins";
 import { type OpenFilesListener, type OpenUrlListener } from "./open-requests";
 import { type KeepAlive, type KeepAliveOptions, type SecureStore, type AuthenticateOptions, type AuthenticateResult, type PositionOptions, type PositionResult, type ShareOptions, type ShareResult, type SpeechOptions, type SpeechSession } from "./device";
 import type { BatteryStatus, KeepAwakeHold, KeepAwakeOptions, MemoryPressure, NetworkStatus, PowerChange, PowerState, StartAtLoginOptions, StartAtLoginResult, SystemLocale } from "./system-state";
+import type { FileIconOptions, FileIconResult, FileResult, StandardDirectoriesResult } from "./files";
 import type { FileTypeAssociation } from "../associations";
 import type { AppPerformance } from "./performance";
 import type { ScrollIntoViewOptions } from "../refs";
@@ -222,6 +223,10 @@ export interface AppOptions {
    * the host executable (bun.exe, node.exe) or "Unknown app". `icon` is an .ico/.png path.
    * The app never writes a Start menu shortcut itself; the installer (`tarve package --format setup`) does,
    * and the media flyout takes the app's name from that shortcut.
+   * `id` also names the app's folders (`appConfigDirectory()`, `standardDirectories()`'s
+   * `appConfig`, `appData`, `appCache`). Tarve moves its own files there (window state,
+   * `secureStore`, crash logs) from the folder named after the package; the app moves its own
+   * from `appConfigDirectory(<package.json tarve.appId or name>)` itself, and that folder stays.
    */
   appIdentity?: { id: string; name: string; icon?: string };
   /**
@@ -863,8 +868,46 @@ export interface AppHandle {
    * `{ supported: false }` on desktops, which never suspend a running app.
    */
   keepAlive(options?: KeepAliveOptions): KeepAlive;
-  /** Secrets sealed with a key only this app on this device can use: Android Keystore, Windows DPAPI. */
+  /** Secrets only this app on this device can open: Android Keystore, Windows DPAPI, the Linux keyring (Secret Service). */
   readonly secureStore: SecureStore;
+  /**
+   * Opens the file manager on the folder holding `path`, `path` selected: Explorer
+   * (`SHOpenFolderAndSelectItems`); on Linux the file manager on the session bus
+   * (`org.freedesktop.FileManager1`), else `xdg-open` on the folder. An absolute `path` may be
+   * written either way (`C:/a/../b.txt`); a `\\?\` path names the file exactly as written, and
+   * one the Shell has no other name for (`\\?\C:\d\report.`) is an `error`. `/x` names no drive on
+   * Windows and is refused. `{ supported: false }` on macOS, Android and headless. The file
+   * services share four native threads, and their timeouts (30 s, two minutes for
+   * `moveToTrash`) count the wait for one: calls stuck on an offline network drive can make
+   * the next ones time out.
+   */
+  showInFolder(path: string): Promise<FileResult>;
+  /**
+   * Moves `path` (a file or a folder) to the trash: the Recycle Bin, undoable from Explorer, with
+   * no prompt; the FreeDesktop trash on Linux. Never deletes for good: where the drive has no
+   * Recycle Bin (a network share, a `subst` drive), its bin is turned off or smaller than `path`
+   * (its size limit, a policy), `path` stays and `error` says "no Recycle Bin for this drive".
+   * `{ supported: false }` on macOS, Android and headless.
+   */
+  moveToTrash(path: string): Promise<FileResult>;
+  /**
+   * The icon of a file (`{ path }`) or of a file type (`{ extension: "pdf" }`), `size` px square
+   * (default 32), as premultiplied RGBA for `<Image src={icon}>`: the Shell's icon on Windows, the
+   * icon theme's for the MIME type on Linux. `{ supported: false }` on macOS, Android and headless.
+   */
+  fileIcon(options: FileIconOptions): Promise<FileIconResult>;
+  /**
+   * The user's directories: home, temp, documents, downloads, desktop, pictures, music, videos
+   * (KNOWNFOLDERID on Windows, xdg-user-dirs on Linux; a folder the system has none set for is
+   * absent, but for the desktop on Linux, `~/Desktop` then), the bases of settings, data and
+   * caches, and the app's own `appConfig`, `appData` and `appCache` under them, named by
+   * `appIdentity.id`, else package.json `tarve.appId`, its name or the script's name: the
+   * folder of `appConfigDirectory()` and of Tarve's own files (window state, `secureStore`,
+   * crash logs), which move there from the package's folder when `appIdentity.id` names another
+   * (the app's own files there stay: see `appIdentity`). `{ supported: false }` on macOS, Android
+   * and headless.
+   */
+  standardDirectories(): Promise<StandardDirectoriesResult>;
   /**
    * The system clipboard (see `AppClipboard`): the activity's ClipboardManager on Android, the OS
    * clipboard on desktops. Reads resolve `undefined` when it holds none of that kind; requests

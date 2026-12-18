@@ -212,10 +212,10 @@ fn opaque_extent((width, _, bytes): &(u32, u32, Vec<u8>)) -> u32 {
 }
 
 /// COM on this thread for the Shell call; left as found when the thread already chose a model.
-struct ComScope(bool);
+pub(crate) struct ComScope(bool);
 
 impl ComScope {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         Self(result.is_ok() && result != RPC_E_CHANGED_MODE)
     }

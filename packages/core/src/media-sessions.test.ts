@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { nativePath } from "./bridge/runtime";
-import { controlSystemMediaSession, onSystemMediaSessionsChange, readMediaSessions, sendMediaSessionAction, systemMediaSessions, type ExternalMediaSession } from "./media-sessions";
+import { controlSystemMediaSession, onSystemMediaSessionsChange, readAnswer, readMediaSessions, systemMediaSessions, type ExternalMediaSession } from "./media-sessions";
 
 const hasNative = (() => { try { nativePath(); return true; } catch { return false; } })();
 
 // The native calls themselves are covered by native/src/media_sessions.rs; here a stand-in
 // library checks the buffer protocol and the argument handling around them.
-function fakeLibrary(sessions: ExternalMediaSession[], control: (action: number, appId: string) => number = () => 0) {
+function fakeLibrary(sessions: ExternalMediaSession[]) {
   const json = new TextEncoder().encode(JSON.stringify(sessions));
   const calls: string[] = [];
   const library = {
@@ -16,9 +16,6 @@ function fakeLibrary(sessions: ExternalMediaSession[], control: (action: number,
         if (capacity < json.length) return -json.length;
         buffer.set(json);
         return json.length;
-      },
-      tarve_media_session_control(action: number, id: Uint8Array, length: number): number {
-        return control(action, new TextDecoder().decode(id.subarray(0, length)));
       },
       tarve_last_error(buffer: Uint8Array): number {
         const message = new TextEncoder().encode("COM failed");
@@ -44,13 +41,31 @@ describe("system media sessions", () => {
     expect(small.calls).toHaveLength(1);
   });
 
-  test("actions reach the app's session by id and code; a native error is thrown with its message", () => {
-    const seen: string[] = [];
-    const { library } = fakeLibrary([], (action, appId) => { seen.push(`${action} ${appId}`); return appId === "Known" ? 1 : appId === "Broken" ? -1 : 0; });
-    expect(sendMediaSessionAction(library, "Known", "next")).toBe(true);
-    expect(sendMediaSessionAction(library, "Other", "pause")).toBe(false);
-    expect(() => sendMediaSessionAction(library, "Broken", "play")).toThrow("controlSystemMediaSession: COM failed");
-    expect(seen).toEqual(["3 Known", "1 Other", "0 Broken"]);
+  test("a request's answer is read whole by its id; a failed one throws", () => {
+    const answers = new Map([[7, new TextEncoder().encode(JSON.stringify([session(0), session(1)]))], [8, new TextEncoder().encode("true")]]);
+    const asked: string[] = [];
+    const symbols = {
+      tarve_media_sessions_request: () => -1,
+      tarve_media_sessions_answer(id: number, buffer: Uint8Array | null, capacity: number): number {
+        asked.push(`${id} ${capacity}`);
+        const answer = answers.get(id);
+        if (!answer) return -1;
+        if (capacity < answer.length) return -answer.length;
+        buffer!.set(answer);
+        return answer.length;
+      },
+    };
+    const failed = () => new Error("systemMediaSessions: no answer");
+    expect(JSON.parse(readAnswer(symbols as never, 7, failed))).toEqual([session(0), session(1)]);
+    expect(readAnswer(symbols as never, 8, failed)).toBe("true");
+    expect(() => readAnswer(symbols as never, 9, failed)).toThrow("systemMediaSessions: no answer");
+    expect(asked).toEqual([`7 ${256 * 1024}`, `8 ${256 * 1024}`, `9 ${256 * 1024}`]);
+  });
+
+  test.skipIf(!["win32", "linux"].includes(process.platform) || !hasNative)("listing and controlling are answered from a native thread", async () => {
+    const [listed, controlled] = await Promise.all([systemMediaSessions(), controlSystemMediaSession("Tarve.NoSuchApp.MediaSessionTest", "toggle")]);
+    expect(Array.isArray(listed)).toBe(true);
+    expect(controlled).toBe(false);
   });
 
   test("an unknown action or empty app id is rejected", async () => {
@@ -58,7 +73,7 @@ describe("system media sessions", () => {
     await expect(controlSystemMediaSession("", "play")).rejects.toThrow(TypeError);
   });
 
-  test.skipIf(process.platform !== "win32" || !hasNative)("onSystemMediaSessionsChange delivers the kept list, which systemMediaSessions then reads, until the last listener leaves", async () => {
+  test.skipIf(!["win32", "linux"].includes(process.platform) || !hasNative)("onSystemMediaSessionsChange delivers the kept list, which systemMediaSessions then reads, until the last listener leaves", async () => {
     const first: ExternalMediaSession[][] = [];
     const second: ExternalMediaSession[][] = [];
     const stopFirst = onSystemMediaSessionsChange(sessions => first.push(sessions));
@@ -81,7 +96,7 @@ describe("system media sessions", () => {
     expect(again.length).toBeGreaterThan(0);
   });
 
-  test.skipIf(process.platform === "win32")("other platforms have no sessions to read or control", async () => {
+  test.skipIf(["win32", "linux"].includes(process.platform))("macOS and Android have no sessions to read or control", async () => {
     expect(await systemMediaSessions()).toEqual([]);
     expect(await controlSystemMediaSession("App", "play")).toBe(false);
   });

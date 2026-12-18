@@ -47,7 +47,7 @@ import { PhaseSamples } from "./app/stats";
 import { DevErrorOverlay } from "./dev-overlay";
 import { iconBytes, iconFileForShell, runtimeAppMetadata } from "./app-metadata";
 export { render } from "./app/render";
-import { applySavedState, windowStateStore } from "./window-state";
+import { applySavedState, useAppIdentity, windowStateStore } from "./window-state";
 import { nativeAssetPath } from "./embedded-assets";
 import { readAutomation, runAutomation } from "./app/automation";
 import { createInspector, INSPECTOR_SLOT, type Inspector } from "./devtools/inspector";
@@ -124,6 +124,7 @@ import { createAppLifecycle, type AppLifecycle, type Relauncher } from "./app/qu
 import { createOpenRequests } from "./app/open-requests";
 import { createDeviceRequests, type DeviceRequests } from "./app/device";
 import { createSystemState } from "./app/system-state";
+import { createFileRequests } from "./app/files";
 import { createNotifications } from "./app/notifications";
 import { createGlobalHotkeys } from "./app/global-hotkeys";
 export type { GlobalHotkeyErrorCode, GlobalHotkeyOptions, GlobalHotkeyResult } from "./app/global-hotkeys";
@@ -191,6 +192,7 @@ function asError(value: unknown): Error {
 }
 
 export function createApp(view: () => VNode, options: AppOptions = {}): AppHandle {
+  useAppIdentity(options.appIdentity?.id);
   const automation = options.bridge || automationClaimed ? undefined : readAutomation();
   if (automation) {
     automationClaimed = true;
@@ -561,6 +563,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     report: (error, event) => reportError(error, { source: "listener", event }),
   });
   void closed.then(() => system.dispose());
+  const files = createFileRequests({ request: (command, timeoutMs) => requests.request(command, timeoutMs) });
   const notifications = createNotifications({ send: command => { if (!ended) sendPublic(command); }, permissions: (action, names) => requests.permissions(action, names) });
   const globalHotkeys = createGlobalHotkeys({
     // A register waits for the user on a Wayland desktop's dialog: no timeout. An unregister never
@@ -1982,6 +1985,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       };
     },
     get secureStore() { return device.secureStore; },
+    showInFolder: path => files.showInFolder(path),
+    moveToTrash: path => files.moveToTrash(path),
+    fileIcon: iconOptions => files.fileIcon(iconOptions),
+    standardDirectories: () => files.standardDirectories(),
     moveToBackground(): void {
       if (!ended) sendPublic({ type: "window", action: "minimize" });
     },

@@ -922,6 +922,18 @@ describe("@tarve/headless", () => {
     });
   });
 
+  test("the file services answer at once that headless has none, instead of waiting for an answer", async () => {
+    const app = await createHeadlessApp(() => <Window width={100} height={100} />);
+    try {
+      expect(await app.showInFolder("a.txt")).toEqual({ supported: false, error: "showInFolder is not available headless" });
+      expect(await app.moveToTrash("a.txt")).toEqual({ supported: false, error: "moveToTrash is not available headless" });
+      expect(await app.fileIcon({ extension: "pdf" })).toEqual({ supported: false, error: "fileIcon is not available headless" });
+      expect(await app.standardDirectories()).toEqual({ supported: false, error: "standardDirectories is not available headless" });
+    } finally {
+      app.close();
+    }
+  });
+
   test("form controls inside a paragraph lie in its lines, wrap with them and take focus and clicks", async () => {
     const errors: string[] = [];
     let clicks = 0;

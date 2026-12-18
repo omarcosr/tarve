@@ -1507,6 +1507,11 @@ impl EventSink {
     pub(crate) fn bytes_value(&self, bytes: &[u8]) -> serde_json::Value {
         crate::byte_handles::event_value(bytes, self.events.byte_handles())
     }
+
+    /// The host takes event bytes by handle.
+    pub(crate) fn byte_handles(&self) -> bool {
+        self.events.byte_handles()
+    }
 }
 
 /// Wakes the event loop with a command for one window: worker threads (remote
@@ -2257,6 +2262,8 @@ impl App {
             gpu_check_pending: false,
             #[cfg(target_os = "windows")]
             system_media: None,
+            #[cfg(target_os = "linux")]
+            media_player: None,
             #[cfg(any(
                 target_os = "windows",
                 target_os = "linux",
@@ -2590,6 +2597,9 @@ struct App {
     gpu_check_pending: bool,
     #[cfg(target_os = "windows")]
     system_media: Option<crate::smtc::SystemMedia>,
+    /// The app's MPRIS player while it has a media session.
+    #[cfg(target_os = "linux")]
+    media_player: Option<crate::mpris::Player>,
     #[cfg(any(
         target_os = "windows",
         target_os = "linux",
@@ -5983,7 +5993,31 @@ impl ApplicationHandler<Command> for App {
                 }
                 #[cfg(target_os = "android")]
                 crate::android::media::set_session(session);
-                #[cfg(not(any(target_os = "windows", target_os = "android")))]
+                #[cfg(target_os = "linux")]
+                match session {
+                    Some(session) if session.title.trim().is_empty() => self
+                        .events
+                        .push(error("system media: the title must not be empty")),
+                    Some(session) => {
+                        if self.media_player.is_none() {
+                            match self.start_media_player() {
+                                Ok(player) => self.media_player = Some(player),
+                                Err(message) => {
+                                    self.events.push(error(format!("system media: {message}")))
+                                }
+                            }
+                        }
+                        if let Some(player) = &self.media_player {
+                            player.update(session);
+                        }
+                    }
+                    None => self.media_player = None,
+                }
+                #[cfg(not(any(
+                    target_os = "windows",
+                    target_os = "android",
+                    target_os = "linux"
+                )))]
                 let _ = session;
             }
             Command::SystemMediaEvent { action, time } => {
@@ -6356,10 +6390,9 @@ impl ApplicationHandler<Command> for App {
             Command::Speech(request) => self.speech(request),
             Command::Authenticate(request) => self.authenticate(request),
             Command::KeepAlive(request) => self.events.push(crate::device::keep_alive(&request)),
-            Command::SecureStore(request) => self.events.push(crate::device::secure_store(
-                &request,
-                self.events.events.byte_handles(),
-            )),
+            Command::SecureStore(request) => {
+                crate::device::secure_store_request(request, self.events.clone())
+            }
             Command::Clipboard(request) => self.clipboard_request(request),
             Command::ClipboardWatch { watching } => self.watch_clipboard(watching),
             Command::GlobalHotkey(request) => {
@@ -6406,6 +6439,16 @@ impl ApplicationHandler<Command> for App {
                 self.system.watch(&topics, &self.events, &wake, wayland);
             }
             Command::SystemState(request) => self.system.state(request, &self.events),
+            Command::ShowInFolder(request) => {
+                crate::files::show_in_folder(request, self.events.clone())
+            }
+            Command::MoveToTrash(request) => {
+                crate::files::move_to_trash(request, self.events.clone())
+            }
+            Command::FileIcon(request) => crate::files::file_icon(request, self.events.clone()),
+            Command::StandardDirectories { request_id } => {
+                crate::files::standard_directories(request_id, self.events.clone())
+            }
             Command::FileDialog(crate::protocol::requests::FileDialog {
                 mode,
                 options,

@@ -213,9 +213,20 @@ async-channel = "2.5"
 # Two zbus message streams as one, in the order the connection received them (global hotkeys'
 # portal signals and its owner's changes); zbus already builds it.
 ordered-stream = "0.2"
-# The locale's formats (newlocale/nl_langinfo_l), PSI triggers and poll (src/system_state/linux.rs);
-# in the tree already.
+# The locale's formats (newlocale/nl_langinfo_l), PSI triggers and poll (src/system_state/linux.rs),
+# and the trash (src/files/trash.rs): the user id of `.Trash-$uid` and the local time of its info
+# files; in the tree already (winit and zbus).
 libc = "0.2"
+# secureStore's session with the Secret Service (src/device/secret_service.rs), libsecret's
+# dh-ietf1024-sha256-aes128-cbc-pkcs7: the Diffie-Hellman (num-bigint, already in the tree through
+# rodio), its HKDF-SHA256 and AES-128-CBC.
+num-bigint = "0.4"
+sha2 = "0.10"
+# `zeroize`: the AES round keys are wiped when the cipher is dropped.
+aes = { version = "0.8", features = ["zeroize"] }
+cbc = { version = "0.1", features = ["alloc"] }
+# Wipes its keys after use (no dependencies; already in the tree through rustls).
+zeroize = "1"
 # This library is dlopen'd: mimalloc's default initial-exec TLS took glibc's small static TLS
 # surplus, so Mesa's EGL/GL drivers (static TLS too) failed to load afterwards in the same
 # process (libglvnd then has no vendor: no GL for `<surface>` producers such as libmpv).

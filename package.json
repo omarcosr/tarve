@@ -169,6 +169,7 @@
     "smoke:windows": "bun run build:native && bun scripts/smoke-windows.tsx",
     "smoke:file-drop": "bun run build:native && bun scripts/smoke-file-drop.tsx",
     "smoke:clipboard": "bun run build:native && bun scripts/smoke-clipboard.tsx",
+    "smoke:files": "bun run build:native && bun scripts/smoke-files.tsx",
     "smoke:single-instance": "bun run build:native && bun scripts/smoke-single-instance.tsx",
     "smoke:window-state": "bun run build:native && bun scripts/smoke-window-state.tsx",
     "smoke:window-os": "bun run build:native && bun scripts/smoke-window-os.tsx",

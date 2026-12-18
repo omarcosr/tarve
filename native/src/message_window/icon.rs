@@ -16,6 +16,11 @@ pub(crate) const MAX_SIDE: i32 = 128;
 /// `icon` as straight-alpha RGBA, top row first: (width, height, bytes). None when the handle is
 /// not an icon (any more) or a side is over [`MAX_SIDE`].
 pub(crate) fn rgba(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+    rgba_within(icon, MAX_SIDE)
+}
+
+/// [`rgba`] for icons up to `max_side` px a side.
+pub(crate) fn rgba_within(icon: HICON, max_side: i32) -> Option<(u32, u32, Vec<u8>)> {
     if icon.is_null() {
         return None;
     }
@@ -25,7 +30,7 @@ pub(crate) fn rgba(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     // SAFETY: the bitmaps GetIconInfo made for this call, deleted below.
-    let pixels = unsafe { read(info.hbmMask, info.hbmColor) };
+    let pixels = unsafe { read(info.hbmMask, info.hbmColor, max_side) };
     unsafe {
         if !info.hbmMask.is_null() {
             DeleteObject(info.hbmMask);
@@ -40,7 +45,7 @@ pub(crate) fn rgba(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
 /// # Safety
 /// `mask` and `color` are an icon's bitmaps (`color` null for a monochrome icon, whose mask then
 /// holds the AND mask above the XOR image).
-unsafe fn read(mask: HBITMAP, color: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+unsafe fn read(mask: HBITMAP, color: HBITMAP, max_side: i32) -> Option<(u32, u32, Vec<u8>)> {
     let source = if color.is_null() { mask } else { color };
     if source.is_null() {
         return None;
@@ -59,7 +64,7 @@ unsafe fn read(mask: HBITMAP, color: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     } else {
         bitmap.bmHeight
     };
-    if described == 0 || width <= 0 || height <= 0 || width > MAX_SIDE || height > MAX_SIDE {
+    if described == 0 || width <= 0 || height <= 0 || width > max_side || height > max_side {
         return None;
     }
     let dc = unsafe { GetDC(ptr::null_mut()) };

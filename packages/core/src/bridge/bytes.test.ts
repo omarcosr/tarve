@@ -139,10 +139,12 @@ describe("bytes of events", () => {
     const pixels = handles.put(pattern(16));
     const secret = handles.put(pattern(3));
     const copied = handles.put(pattern(4));
+    const icon = handles.put(pattern(4));
     const events: unknown[] = [
       { type: "paste", id: "input", image: { width: 2, height: 2, rgba: { handle: pixels, length: 16 } } },
       { type: "secureStore", requestId: "r", supported: true, data: { handle: secret, length: 3 } },
       { type: "clipboard", requestId: "c", supported: true, image: { width: 1, height: 1, rgba: { handle: copied, length: 4 } } },
+      { type: "fileIcon", requestId: "i", supported: true, width: 1, height: 1, rgba: { handle: icon, length: 4 } },
       { type: "paste", id: "input", image: { width: 1, height: 1, rgba: "AQIDBA==" } },
       { type: "pointerMove", id: "x", x: 1, y: 2 },
     ];
@@ -165,6 +167,7 @@ describe("bytes of events", () => {
       { type: "paste", id: "input", image: { width: 2, height: 2, rgba: pattern(16) } },
       { type: "secureStore", requestId: "r", supported: true, data: pattern(3) },
       { type: "clipboard", requestId: "c", supported: true, image: { width: 1, height: 1, rgba: pattern(4) } },
+      { type: "fileIcon", requestId: "i", supported: true, width: 1, height: 1, rgba: pattern(4) },
       { type: "paste", id: "input", image: { width: 1, height: 1, rgba: "AQIDBA==" } },
       { type: "pointerMove", id: "x", x: 1, y: 2 },
     ] as never);

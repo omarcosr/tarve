@@ -20,7 +20,8 @@ export type { KeepAlive, KeepAliveOptions, KeepAliveResult, SecureStore, SecureS
 
 const ACTIVE_APP_KEY = Symbol.for("tarve.activeApp");
 
-function activeApp(): AppHandle {
+/** The app rendering or handling an event, else the last created. */
+export function activeApp(): AppHandle {
   const app = (globalThis as Record<symbol, AppHandle | undefined>)[ACTIVE_APP_KEY];
   if (!app) throw new Error("No Tarve app is running: create one with createApp before calling device APIs");
   return app;
@@ -74,7 +75,7 @@ export const clipboard: AppClipboard = {
   onChange: listener => activeApp().clipboard.onChange(listener),
 };
 
-/** Secrets only this app on this device can open: Android Keystore, Windows DPAPI. */
+/** Secrets only this app on this device can open: Android Keystore, Windows DPAPI, the Linux keyring (Secret Service). */
 export const secureStore: SecureStore = {
   seal: (alias, data) => activeApp().secureStore.seal(alias, data),
   open: alias => activeApp().secureStore.open(alias),

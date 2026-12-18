@@ -2569,6 +2569,13 @@ pub enum Command {
     #[cfg(target_os = "linux")]
     #[serde(skip)]
     ScreensChanged,
+    ShowInFolder(requests::FilePath),
+    MoveToTrash(requests::FilePath),
+    FileIcon(requests::FileIcon),
+    StandardDirectories {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     /// The app's answer to a `wheel` event: whether its handler took the turn
     /// (`preventDefault`); the turn scrolls once every `wheel` event of it is answered and
     /// none took it.

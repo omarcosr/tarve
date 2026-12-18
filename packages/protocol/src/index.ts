@@ -1047,8 +1047,13 @@ export type NativeCommand =
   | { type: "authenticate"; requestId: string; reason: string }
   /** Android: keep the process running in the background (a foreground service and its notification) while `active`; answered by `keepAlive`. */
   | { type: "keepAlive"; requestId: string; active: boolean; title?: string; text?: string }
-  /** Seal `data` with a key only this app and device can use, open what was sealed, or delete the key; answered by `secureStore`. */
-  | { type: "secureStore"; requestId: string; action: "seal" | "open" | "delete"; alias: string; data?: NativeByteData }
+  /**
+   * Seal `data` with a key only this app and device can use, open what was sealed, or delete the key; answered by `secureStore`.
+   * `file` (Linux only): where the app keeps the sealed bytes (absolute), which the keyring files its item under. `keep`
+   * (Linux, once a seal's bytes are written or failed to be): the keyring keeps only the item `data` (the bytes the file
+   * holds now; none: no file) names; `delete` takes those bytes too, for the item they name.
+   */
+  | { type: "secureStore"; requestId: string; action: "seal" | "open" | "keep" | "delete"; alias: string; data?: NativeByteData; file?: string }
   /**
    * The system clipboard: `read` one `format` (`text` when absent), or `write` it in place of what
    * the clipboard held: `text`; `html` with `text` as its plain-text alternative; `image`; `files`
@@ -1075,6 +1080,14 @@ export type NativeCommand =
   | { type: "systemWatch"; topics: SystemTopic[] }
   /** One topic's state now, answered by that topic's event with the same `requestId`. */
   | { type: "systemState"; requestId: string; topic: Exclude<SystemTopic, "memory" | "screens"> }
+  /** Opens the file manager on the folder holding `path` (absolute), `path` selected; answered by `showInFolder`. */
+  | { type: "showInFolder"; requestId: string; path: string }
+  /** Moves `path` (absolute) to the trash (the Recycle Bin, undoable from Explorer; never deleted for good: a drive without a bin is an `error`); answered by `moveToTrash`. */
+  | { type: "moveToTrash"; requestId: string; path: string }
+  /** The icon of the file at `path` (absolute) or of files of type `extension`, `size` px square (1-256, default 32); answered by `fileIcon`. */
+  | { type: "fileIcon"; requestId: string; path?: string; extension?: string; size?: number }
+  /** The user's standard directories; answered by `standardDirectories`. */
+  | { type: "standardDirectories"; requestId: string }
   /** The app's answer to each `wheel` event: `consumed` when its handler called `preventDefault()`. The turn scrolls once all its events are answered and none consumed it. */
   | { type: "wheelResult"; seq: number; consumed: boolean }
   /** The app's answer to a `context` event with a `seq`: `prevented` when its handler called `preventDefault()`, which keeps the built-in edit menu shut. */
@@ -1472,6 +1485,11 @@ type NativeEventBody =
   /** Memory is low (`low`), or no longer is: Windows' memory resource notifications, Linux's memory pressure (PSI) or available memory. */
   | ({ type: "memoryPressure"; low: boolean } & NativeSystemSupport)
   | ({ type: "locale"; requestId?: string } & NativeSystemLocale)
+  | { type: "showInFolder"; requestId: string; supported: boolean; error?: string }
+  | { type: "moveToTrash"; requestId: string; supported: boolean; error?: string }
+  /** `rgba`: premultiplied RGBA pixels, `width` x `height` (the `size` asked for). */
+  | { type: "fileIcon"; requestId: string; supported: boolean; rgba?: NativeEventBytes; width?: number; height?: number; error?: string }
+  | { type: "standardDirectories"; requestId: string; supported: boolean; directories?: NativeStandardDirectories; error?: string }
   /** A plugin's native library called `tarve_plugin_emit` (`data`: base64). */
   | { type: "pluginEvent"; channel: string; data: string }
   /** Links and files the OS asked the app to open (Android VIEW intents); `initial` for the launch's own. */
@@ -1495,4 +1513,15 @@ export type AuthErrorCode = "unsupported" | "not-enrolled" | "canceled" | "faile
 export type GlobalHotkeyErrorCode = "unsupported" | "conflict" | "denied" | "invalid" | "failed";
 /** Why a dictation ended without text: no recogniser here, no microphone permission, silence, no connection to the service, it is busy, a microphone fault, or none available. */
 export type SpeechErrorCode = "unsupported" | "denied" | "no-speech" | "network" | "busy" | "audio" | "unavailable";
+/**
+ * The user's directories as the system names them: the user folders (KNOWNFOLDERID on Windows,
+ * xdg-user-dirs on Linux; absent where none is set, but for `desktop` on Linux, which is
+ * `~/Desktop` then) and the bases of settings (`config`), data and
+ * caches (%APPDATA% and %LOCALAPPDATA%; `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`).
+ */
+export interface NativeStandardDirectories {
+  home: string; temp: string;
+  documents?: string; downloads?: string; desktop?: string; pictures?: string; music?: string; videos?: string;
+  config: string; data: string; cache: string;
+}
 export interface NativeSystemMediaSession { title: string; artist?: string; album?: string; artwork?: string; playing: boolean; duration?: number; position?: number; canSeek?: boolean; canNext?: boolean; canPrevious?: boolean; }

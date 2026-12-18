@@ -83,6 +83,35 @@ impl App {
         }
     }
 
+    /// The app's MPRIS player (crate::mpris), named by its identity, else its title; its
+    /// controls come back as `systemMedia` actions, and why it could not start as an error.
+    #[cfg(target_os = "linux")]
+    pub(super) fn start_media_player(&self) -> Result<crate::mpris::Player, String> {
+        let identity = self.document.app_identity.as_ref();
+        let title = &self.document.window.title;
+        let name = crate::mpris::bus_name(
+            identity.map_or(title.as_str(), |identity| identity.id.as_str()),
+            std::process::id(),
+        );
+        let proxy = std::sync::Mutex::new(self.event_proxy.clone());
+        let events = self.events.clone();
+        crate::mpris::Player::new(
+            name,
+            identity.map_or_else(|| title.clone(), |identity| identity.name.clone()),
+            identity
+                .map(|identity| identity.id.clone())
+                .unwrap_or_default(),
+            std::sync::Arc::new(move |action, time| {
+                let proxy = proxy.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = proxy.send_event(Command::SystemMediaEvent {
+                    action: action.into(),
+                    time,
+                });
+            }),
+            move |message| events.push(error(message)),
+        )
+    }
+
     /// The system share sheet (crate::device): answered once it is shown, or with
     /// `supported: false` where the platform has none.
     pub(super) fn share(&mut self, request: crate::protocol::requests::Share) {

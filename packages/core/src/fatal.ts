@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { nativePath } from "#tarve/runtime";
 import { runtimeAppMetadata, type RuntimeAppMetadata } from "./app-metadata";
 import { openLibrary } from "./bridge/binding";
-import { appConfigDirectory } from "./window-state";
+import { tarveFile } from "./window-state";
 import { runtimeHost } from "./host";
 
 let reported = false;
@@ -21,7 +21,7 @@ export function reportFatalError(error: Error, options: { dialog?: boolean } = {
   const now = new Date();
   let log: string | undefined;
   try {
-    const directory = join(appConfigDirectory(), "logs");
+    const directory = tarveFile("logs");
     mkdirSync(directory, { recursive: true });
     log = join(directory, `crash-${now.toISOString().replace(/[:.]/g, "-")}.log`);
     writeFileSync(log, crashReport(error, metadata, now));

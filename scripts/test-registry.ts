@@ -107,6 +107,8 @@ export const SCENARIOS: Scenario[] = [
   bun("window-os", "scripts/smoke-window-os.tsx", ["window", "os-input"], { foreground: true, script: "smoke:window-os" }),
   bun("file-drop", "scripts/smoke-file-drop.tsx", ["window", "input", "os-input"], { platforms: WIN, foreground: true, script: "smoke:file-drop" }),
   bun("clipboard", "scripts/smoke-clipboard.tsx", ["runtime", "clipboard"], { platforms: WIN, script: "smoke:clipboard" }),
+  // Explorer, the Recycle Bin and a subst drive; on Linux the FreeDesktop trash. macOS has no file services.
+  bun("files", "scripts/smoke-files.tsx", ["files", "window"], { platforms: ["win32", "linux"], script: "smoke:files" }),
   // Checks the primary window is brought to the front, which a background window never is.
   bun("single-instance", "scripts/smoke-single-instance.tsx", ["window", "runtime"], { env: ON_SCREEN, script: "smoke:single-instance" }),
   bun("fatal-dialog", "scripts/smoke-fatal-dialog.ts", ["window", "runtime", "slow"], { ...plain, script: "smoke:fatal-dialog" }),

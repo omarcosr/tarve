@@ -3,9 +3,11 @@
 //!
 //! `secureStore` encrypts bytes with a key only this app, on this device, can use: an AES-GCM
 //! key in the Android Keystore (`tarve.secure.<alias>`, it never leaves the secure hardware) or
-//! DPAPI on Windows (bound to the signed-in user, the alias as entropy). The sealed bytes go back
-//! to the caller, which keeps them (packages/core/src/app/device.ts writes them under the app's
-//! config directory). macOS (Keychain) and Linux (libsecret) answer `supported: false`.
+//! DPAPI on Windows (bound to the signed-in user, the alias as entropy). On Linux the secret
+//! itself goes to the user's keyring through the Secret Service (device/secret_service.rs) and the
+//! sealed bytes only name its item. The sealed bytes go back to the caller, which keeps them
+//! (packages/core/src/app/device.ts writes them under the app's config directory). macOS
+//! (Keychain) answers `supported: false`.
 //!
 //! `keepAlive` starts, updates or ends Android's `dev.tarve.TarveKeepAlive` foreground service.
 //! Desktops never suspend a running app: there it answers `supported: false` and nothing is
@@ -39,10 +41,13 @@ pub(crate) fn keep_alive(request: &KeepAlive) -> Value {
 }
 
 #[derive(Debug, PartialEq)]
-enum Failure {
-    Unsupported,
+pub(super) enum Failure {
+    /// The platform has no secure storage (why, for the `error`).
+    Unsupported(String),
     Failed(String),
 }
+
+const UNSUPPORTED: &str = "secure storage is not available on this platform";
 
 /// A name the platforms accept as a key alias and the app as a file name.
 pub(crate) fn valid_alias(alias: &str) -> bool {
@@ -53,16 +58,38 @@ pub(crate) fn valid_alias(alias: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+/// Answers a `secureStore` request (`seal`, `open`, `delete`, and on Linux `keep` after a seal's
+/// bytes are written) through `events`. The Linux keyring may ask the user (to unlock it, or to
+/// make one): there the answer comes from a thread of its own.
+pub(crate) fn secure_store_request(request: SecureStore, events: crate::runtime::EventSink) {
+    #[cfg(target_os = "linux")]
+    if !super::fake::enabled() {
+        let id = request.request_id.clone();
+        let sink = events.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tarve-secret-service".into())
+            .spawn(move || sink.push(secure_store(&request, sink.byte_handles())));
+        if let Err(error) = spawned {
+            events.push(
+                json!({"type":"secureStore", "requestId":id, "supported":true,
+                "error":format!("secureStore could not start a thread: {error}")}),
+            );
+        }
+        return;
+    }
+    events.push(secure_store(&request, events.byte_handles()));
+}
+
 /// Answers a `secureStore` request: `data` for `seal` and `open` (a byte handle where the host
 /// takes them, `handles`, else base64), none for `delete`.
-pub(crate) fn secure_store(request: &SecureStore, handles: bool) -> Value {
+fn secure_store(request: &SecureStore, handles: bool) -> Value {
     let mut event = json!({"type":"secureStore", "requestId":request.request_id, "supported":true});
     match run(request) {
         Ok(Some(bytes)) => event["data"] = crate::byte_handles::event_value(&bytes, handles),
         Ok(None) => {}
-        Err(Failure::Unsupported) => {
+        Err(Failure::Unsupported(message)) => {
             event["supported"] = json!(false);
-            event["error"] = json!("secure storage is not available on this platform");
+            event["error"] = json!(message);
         }
         Err(Failure::Failed(message)) => event["error"] = json!(message),
     }
@@ -75,14 +102,15 @@ fn run(request: &SecureStore) -> Result<Option<Vec<u8>>, Failure> {
             "secureStore alias must be 1-64 letters, digits, '.', '_' or '-'".into(),
         ));
     }
+    // `keep` and `delete` carry the sealed bytes the app's file holds, which name the Linux
+    // keyring's item (secret_service.rs).
     let data = match request.action.as_str() {
-        "seal" | "open" => match &request.data {
+        "seal" | "open" | "keep" | "delete" => match &request.data {
             Some(data) => data.bytes().map_err(|error| {
                 Failure::Failed(format!("secureStore data is not base64: {error}"))
             })?,
             None => Bytes::Decoded(Vec::new()),
         },
-        "delete" => Bytes::Decoded(Vec::new()),
         other => {
             return Err(Failure::Failed(format!(
                 "unknown secureStore action {other}"
@@ -92,7 +120,12 @@ fn run(request: &SecureStore) -> Result<Option<Vec<u8>>, Failure> {
     if super::fake::enabled() {
         return fake(&request.action, &request.alias, &data);
     }
-    platform(&request.action, &request.alias, &data)
+    platform(
+        &request.action,
+        &request.alias,
+        request.file.as_deref(),
+        &data,
+    )
 }
 
 const FAKE_TAG: &[u8] = b"tarve-fake-seal:";
@@ -102,7 +135,7 @@ const FAKE_TAG: &[u8] = b"tarve-fake-seal:";
 /// answers as a platform without secure storage.
 fn fake(action: &str, alias: &str, data: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
     if alias == "unsupported" {
-        return Err(Failure::Unsupported);
+        return Err(Failure::Unsupported(UNSUPPORTED.into()));
     }
     let mask = |bytes: &[u8]| bytes.iter().map(|byte| byte ^ 0x5a).collect::<Vec<u8>>();
     let prefix = [FAKE_TAG, alias.as_bytes(), b":"].concat();
@@ -119,30 +152,62 @@ fn fake(action: &str, alias: &str, data: &[u8]) -> Result<Option<Vec<u8>>, Failu
 }
 
 #[cfg(target_os = "android")]
-fn platform(action: &str, alias: &str, data: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
+fn platform(
+    action: &str,
+    alias: &str,
+    _file: Option<&str>,
+    data: &[u8],
+) -> Result<Option<Vec<u8>>, Failure> {
     let key = format!("tarve.secure.{alias}");
     match action {
         "seal" => crate::android::device::seal(&key, data).map(Some),
         "open" => crate::android::device::open(&key, data).map(Some),
+        // The sealed bytes are all a seal leaves: nothing earlier to clear.
+        "keep" => Ok(None),
         _ => crate::android::device::forget(&key).map(|()| None),
     }
     .map_err(Failure::Failed)
 }
 
 #[cfg(target_os = "windows")]
-fn platform(action: &str, alias: &str, data: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
+fn platform(
+    action: &str,
+    alias: &str,
+    _file: Option<&str>,
+    data: &[u8],
+) -> Result<Option<Vec<u8>>, Failure> {
     match action {
         "seal" => dpapi::call(alias, data, true).map(Some),
         "open" => dpapi::call(alias, data, false).map(Some),
-        // DPAPI keeps no per-alias key: forgetting is the caller dropping the sealed bytes.
+        // DPAPI keeps no per-alias key: the sealed bytes are all there is, which the caller keeps
+        // (`keep`) or drops (`delete`).
         _ => Ok(None),
     }
     .map_err(Failure::Failed)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "windows")))]
-fn platform(_action: &str, _alias: &str, _data: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
-    Err(Failure::Unsupported)
+/// The keyring files the secret under the sealed file's path.
+#[cfg(target_os = "linux")]
+fn platform(
+    action: &str,
+    alias: &str,
+    file: Option<&str>,
+    data: &[u8],
+) -> Result<Option<Vec<u8>>, Failure> {
+    let file = file.filter(|file| file.starts_with('/')).ok_or_else(|| {
+        Failure::Failed("secureStore needs the sealed file's absolute path".into())
+    })?;
+    super::secret_service::call(action, alias, file, data)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "windows", target_os = "linux")))]
+fn platform(
+    _action: &str,
+    _alias: &str,
+    _file: Option<&str>,
+    _data: &[u8],
+) -> Result<Option<Vec<u8>>, Failure> {
+    Err(Failure::Unsupported(UNSUPPORTED.into()))
 }
 
 /// CryptProtectData / CryptUnprotectData (crypt32), declared here so the `windows` crates need
@@ -259,6 +324,7 @@ mod tests {
             action: action.into(),
             alias: alias.into(),
             data: data.map(|data| Payload::Base64(STANDARD.encode(data))),
+            file: None,
         }
     }
 
@@ -314,7 +380,10 @@ mod tests {
             Err(Failure::Failed(_))
         ));
         assert_eq!(fake("delete", "a", &[]), Ok(None));
-        assert_eq!(fake("seal", "unsupported", b"x"), Err(Failure::Unsupported));
+        assert_eq!(
+            fake("seal", "unsupported", b"x"),
+            Err(Failure::Unsupported(UNSUPPORTED.into()))
+        );
     }
 
     #[test]
@@ -357,6 +426,7 @@ mod tests {
                 action: action.into(),
                 alias: "termio.test".into(),
                 data: Some(Payload::Shared(crate::byte_handles::get(handle).unwrap())),
+                file: None,
             };
             crate::byte_handles::release(handle);
             let event = secure_store(&request, true);

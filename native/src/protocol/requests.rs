@@ -114,7 +114,8 @@ pub struct KeepAlive {
 
 /// `secureStore`: `seal` encrypts `data` (base64 or a byte handle) with a key only this app and
 /// device can use, `open` decrypts what `seal` made, `delete` drops the key. Answered by a
-/// `secureStore` event.
+/// `secureStore` event. `file` is where the caller keeps the sealed bytes (an absolute path): the
+/// Linux keyring files its item under it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecureStore {
@@ -123,6 +124,38 @@ pub struct SecureStore {
     pub alias: String,
     #[serde(default)]
     pub data: Option<crate::byte_handles::Payload>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub file: Option<String>,
+}
+
+/// `showInFolder(path)` and `moveToTrash(path)`: an absolute path; answered by a `showInFolder`
+/// or `moveToTrash` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub struct FilePath {
+    pub request_id: String,
+    pub path: String,
+}
+
+/// `fileIcon(...)`: the icon of the file at `path` (absolute) or of the file type `extension`,
+/// `size` px square; answered by a `fileIcon` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub struct FileIcon {
+    pub request_id: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+    #[serde(default = "default_icon_size")]
+    pub size: u32,
+}
+
+fn default_icon_size() -> u32 {
+    32
 }
 
 /// `app.clipboard`: `read` one `format` (`text` when absent) of the system clipboard, or `write`

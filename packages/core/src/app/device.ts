@@ -2,9 +2,10 @@
 // check. Where a platform has none the answer is `{ supported: false }`, never an exception.
 import { isAbsolute, resolve, join } from "node:path";
 import type { AuthErrorCode, GeoErrorCode, GeoPosition, NativeCommand, NativeEvent, PermissionState, SpeechErrorCode } from "../protocol";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { appConfigDirectory } from "../window-state";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tarveFile } from "../window-state";
 import { eventBytes, NativeBytes } from "../bridge/bytes";
+import { writeFileDurably } from "../embedded-assets";
 
 export type { AuthErrorCode, GeoErrorCode, GeoPosition, SpeechErrorCode } from "../protocol";
 
@@ -87,14 +88,20 @@ export interface KeepAlive {
   release(): Promise<void>;
 }
 
-/** `supported: false` where the platform has no secure storage (macOS and Linux for now). */
+/**
+ * `supported: false` where the platform has no secure storage: macOS, and a Linux session with no
+ * Secret Service (GNOME Keyring, KWallet, KeePassXC) on its bus.
+ */
 export interface SecureStoreResult { supported: boolean; error?: string }
 /** `data` is what `seal` stored under the alias; absent when nothing is (or on `error`). */
 export interface SecureStoreOpenResult extends SecureStoreResult { data?: Uint8Array }
 /**
  * Secrets sealed with a key only this app on this device can use (Android Keystore, Windows
- * DPAPI): a copied data folder cannot be opened elsewhere. Aliases are 1-64 letters, digits,
- * `.`, `_` or `-`. Pair it with `authenticate()` to ask for a fingerprint before `open`.
+ * DPAPI), or kept in the user's keyring (Linux Secret Service, which may ask to unlock it): a
+ * copied data folder cannot be opened elsewhere. Aliases are 1-64 letters, digits, `.`, `_` or
+ * `-`. Pair it with `authenticate()` to ask for a fingerprint before `open`. Seals and deletes of
+ * one alias take turns, and `open` waits for the one running, within one process: seal an alias
+ * from a single process of the app.
  */
 export interface SecureStore {
   seal(alias: string, data: Uint8Array | string): Promise<SecureStoreResult>;
@@ -172,30 +179,77 @@ export function createDeviceRequests({ request, permissions, send, report, secur
     return { supported: event.supported, ...event.error ? { error: event.error } : {} };
   }
 
-  const sealedPath = (alias: string) => join(secureDirectory ?? join(appConfigDirectory(), "secure-store"), `${alias}.sealed`);
-  async function store(action: "seal" | "open" | "delete", alias: string, data?: Uint8Array) {
-    const command = { type: "secureStore", requestId: crypto.randomUUID(), action, alias, ...data ? { data: new NativeBytes(data, undefined, true) } : {} } as const;
-    return result<Extract<NativeEvent, { type: "secureStore" }>>(await request(command, 30_000), "secureStore");
+  const sealedPath = (alias: string) => join(secureDirectory ?? tarveFile("secure-store"), `${alias}.sealed`);
+  const linux = process.platform === "linux";
+  async function store(action: "seal" | "open" | "keep" | "delete", alias: string, data?: Uint8Array) {
+    // The Linux keyring files its item under the sealed file's path, and may ask the user to
+    // unlock it: no timeout on the user there (native answers once the prompt is answered or the
+    // service leaves the bus).
+    const command = { type: "secureStore", requestId: crypto.randomUUID(), action, alias, ...linux ? { file: sealedPath(alias) } : {}, ...data ? { data: new NativeBytes(data, undefined, true) } : {} } as const;
+    return result<Extract<NativeEvent, { type: "secureStore" }>>(await request(command, linux ? null : 30_000), "secureStore");
   }
   const outcome = (event: { supported: boolean; error?: string }): SecureStoreResult => ({ supported: event.supported, ...event.error ? { error: event.error } : {} });
+  // One seal, open or delete of an alias at a time: on Linux a seal or delete leaves the keyring
+  // with only the item its file names, which would remove the item an overlapping one uses.
+  // Turns are taken within this process only: two processes of the app sealing one alias at once
+  // may leave the file naming an item the other removed.
+  const queued = new Map<string, Promise<unknown>>();
+  function inTurn<T>(alias: string, run: () => Promise<T>): Promise<T> {
+    const turn = (queued.get(alias) ?? Promise.resolve()).then(run, run);
+    const settled = turn.then(() => {}, () => {});
+    queued.set(alias, settled);
+    void settled.then(() => { if (queued.get(alias) === settled) queued.delete(alias); });
+    return turn;
+  }
+  const held = (path: string) => existsSync(path) ? new Uint8Array(readFileSync(path)) : new Uint8Array();
   const secureStore: SecureStore = {
     async seal(alias, data) {
       checkAlias(alias);
       if (typeof data !== "string" && !(data instanceof Uint8Array)) throw new TypeError("secureStore.seal data must be a string or a Uint8Array");
-      const event = await store("seal", alias, typeof data === "string" ? new TextEncoder().encode(data) : data);
-      if (event.data === undefined || event.error) return outcome(event);
-      const path = sealedPath(alias);
-      mkdirSync(join(path, ".."), { recursive: true });
-      writeFileSync(`${path}.tmp`, eventBytes(event.data));
-      renameSync(`${path}.tmp`, path);
-      return outcome(event);
+      const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+      return inTurn(alias, async () => {
+        const event = await store("seal", alias, bytes);
+        if (event.data === undefined || event.error) return outcome(event);
+        const path = sealedPath(alias);
+        const sealed = eventBytes(event.data);
+        if (!linux) {
+          mkdirSync(join(path, ".."), { recursive: true });
+          writeFileSync(`${path}.tmp`, sealed);
+          renameSync(`${path}.tmp`, path);
+          return outcome(event);
+        }
+        // The keyring keeps the earlier secret until the file names the new one, on disk.
+        try {
+          mkdirSync(join(path, ".."), { recursive: true });
+          rmSync(`${path}.tmp`, { force: true });
+          writeFileDurably(`${path}.tmp`, sealed);
+          renameSync(`${path}.tmp`, path);
+        } catch (error) {
+          // The file still names the earlier secret (or none): the new item goes.
+          const before = held(path);
+          await store("keep", alias, before.length ? before : undefined);
+          throw error;
+        }
+        // The rename on disk before the earlier item goes: a power cut must not bring back a
+        // file naming a removed item. Unsynced, both stay (the next seal's keep drops the earlier).
+        try {
+          const folder = openSync(join(path, ".."), "r");
+          try { fsyncSync(folder); } finally { closeSync(folder); }
+        } catch (error) {
+          return { supported: true, error: `the secret is sealed, but the earlier one stays in the keyring: ${error instanceof Error ? error.message : String(error)}` };
+        }
+        const kept = await store("keep", alias, sealed);
+        return kept.error ? { supported: true, error: `the secret is sealed, but the earlier one stays in the keyring: ${kept.error}` } : outcome(event);
+      });
     },
     async open(alias) {
       checkAlias(alias);
-      const path = sealedPath(alias);
-      if (!existsSync(path)) return { supported: true };
-      const event = await store("open", alias, new Uint8Array(readFileSync(path)));
-      return { ...outcome(event), ...event.data !== undefined && !event.error ? { data: eventBytes(event.data) } : {} };
+      return inTurn(alias, async () => {
+        const path = sealedPath(alias);
+        if (!existsSync(path)) return { supported: true };
+        const event = await store("open", alias, new Uint8Array(readFileSync(path)));
+        return { ...outcome(event), ...event.data !== undefined && !event.error ? { data: eventBytes(event.data) } : {} };
+      });
     },
     has(alias) {
       checkAlias(alias);
@@ -203,8 +257,13 @@ export function createDeviceRequests({ request, permissions, send, report, secur
     },
     async delete(alias) {
       checkAlias(alias);
-      rmSync(sealedPath(alias), { force: true });
-      return outcome(await store("delete", alias));
+      return inTurn(alias, async () => {
+        const path = sealedPath(alias);
+        // The Linux keyring's item is the one the file names, wherever the file was when sealed.
+        const sealed = linux ? held(path) : undefined;
+        rmSync(path, { force: true });
+        return outcome(await store("delete", alias, sealed?.length ? sealed : undefined));
+      });
     },
   };
 

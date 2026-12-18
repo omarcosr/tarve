@@ -18,7 +18,7 @@ export function assertNativeAbiVersion(actual: number): void {
 const keepOpen: unknown[] = [];
 
 
-type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_events" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_bytes_put(bytes: Uint8Array, length: number): number; tarve_bytes_take(handle: number, out: Uint8Array, capacity: number): number; tarve_bytes_release(handle: number): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_wait_event_ready?(timeoutMs: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_media_session_control?(action: number, appId: Uint8Array, length: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number; tarve_system_appearance?(out: Uint8Array, capacity: number): number; tarve_contrast?(out: Uint8Array, capacity: number): number; tarve_send_sets?: SendSets };
+type NativeSymbols = Record<"tarve_start" | "tarve_send" | "tarve_event_pipe_name" | "tarve_poll_events" | "tarve_open_external" | "tarve_last_error", (buffer: Uint8Array, length: number) => number> & { tarve_abi_version(): number; tarve_join(): number; tarve_bytes_put(bytes: Uint8Array, length: number): number; tarve_bytes_take(handle: number, out: Uint8Array, capacity: number): number; tarve_bytes_release(handle: number): number; tarve_allow_foreground(pid: number): number; tarve_prewarm?(renderer: number): number; tarve_wait_event_ready?(timeoutMs: number): number; tarve_media_sessions?(out: Uint8Array, capacity: number): number; tarve_fatal_dialog?(title: Uint8Array, titleLength: number, message: Uint8Array, messageLength: number): number; tarve_system_appearance?(out: Uint8Array, capacity: number): number; tarve_contrast?(out: Uint8Array, capacity: number): number; tarve_send_sets?: SendSets };
 
 /**
  * Android's QuickJS host only (android/prelude.ts): sends a `NodeSetsCommand`'s lists, read off
@@ -208,7 +208,6 @@ export function openLibrary(path: string): NativeLibrary {
     tarve_prewarm: { args: ["u32"], returns: "i32" },
     tarve_wait_event_ready: { args: ["u32"], returns: "i32" },
     tarve_media_sessions: { args: ["buffer", "u32"], returns: "i32" },
-    tarve_media_session_control: { args: ["u32", "buffer", "u32"], returns: "i32" },
     tarve_fatal_dialog: { args: ["buffer", "u32", "buffer", "u32"], returns: "i32" },
     tarve_system_appearance: { args: ["buffer", "u32"], returns: "i32" },
     tarve_contrast: { args: ["buffer", "u32"], returns: "i32" },

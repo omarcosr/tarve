@@ -265,6 +265,12 @@ export class HeadlessBridge implements NativeBridge {
       // No taskbar headless: setThumbnailButtons reports `supported: false` without sending this.
       case "thumbnailButtons":
         return;
+      case "showInFolder":
+      case "moveToTrash":
+      case "fileIcon":
+      case "standardDirectories":
+        this.emitSoon({ type: command.type, requestId: command.requestId, supported: false, error: `${command.type} is not available headless` } as NativeEvent);
+        return;
       case "announce":
         this.announced.push({ text: command.text, politeness: command.politeness ?? "polite" });
         return;

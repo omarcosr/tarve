@@ -1,8 +1,13 @@
-//! Other apps' media sessions (Windows `GlobalSystemMediaTransportControlsSessionManager`):
-//! what each one plays and its play/pause/next/previous controls. Elsewhere there are none.
-//! Reached from JavaScript through `tarve_media_sessions` / `tarve_media_session_control`
-//! (bridge/entry_points.rs) as `systemMediaSessions()` / `controlSystemMediaSession()`.
+//! Other apps' media sessions (Windows `GlobalSystemMediaTransportControlsSessionManager`, the
+//! MPRIS players on Linux's session bus, `media_sessions/mpris.rs`): what each one plays and its
+//! play/pause/next/previous controls. Elsewhere there are none.
+//! Reached from JavaScript through `tarve_media_sessions_request` / `tarve_media_sessions_answer`
+//! and `tarve_media_sessions_watch` (bridge/entry_points/media_sessions.rs) as
+//! `systemMediaSessions()`, `controlSystemMediaSession()` and `onSystemMediaSessionsChange()`.
 use serde::Serialize;
+
+#[cfg(target_os = "linux")]
+mod mpris;
 
 /// One app's media session, as `ExternalMediaSession` in packages/core/src/media-sessions.ts.
 #[derive(Debug, Clone, Serialize)]
@@ -24,7 +29,7 @@ pub(crate) struct ExternalMediaSession {
     /// Seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    /// The session Windows routes media keys to.
+    /// The session Windows routes media keys to (Linux names none: always false there).
     pub current: bool,
 }
 
@@ -53,22 +58,24 @@ impl MediaAction {
 }
 
 /// The largest thumbnail read; a bigger one is left out.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 const MAX_ARTWORK_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Every app's media session, the current one marked. Empty off Windows.
+/// Every app's media session, the current one marked. Empty off Windows and Linux.
 pub(crate) fn sessions() -> Result<Vec<ExternalMediaSession>, String> {
     #[cfg(target_os = "windows")]
     return in_apartment(windows_impl::sessions);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    return mpris::sessions();
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     Ok(Vec::new())
 }
 
 /// The session list as JSON: while watched ([`watch`]), the list the last change left, read
-/// without asking Windows again; otherwise a fresh read.
+/// without asking the system again; otherwise a fresh read.
 pub(crate) fn sessions_json() -> Result<Vec<u8>, String> {
-    #[cfg(target_os = "windows")]
-    if let Some(snapshot) = watcher::snapshot() {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if let Some(snapshot) = kept::snapshot() {
         return Ok(snapshot);
     }
     serde_json::to_vec(&sessions()?).map_err(|error| error.to_string())
@@ -77,14 +84,16 @@ pub(crate) fn sessions_json() -> Result<Vec<u8>, String> {
 /// Starts following every session's changes (sessions coming and going, the current one, what
 /// plays, play state, timeline) on a thread of its own, keeping the list up to date; each change
 /// calls `callback` (a C function taking the list's version, u64: a threadsafe callback). Already
-/// watching: only the callback changes. Windows only.
+/// watching: only the callback changes. Windows and Linux.
 pub(crate) fn watch(callback: u64) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     return watcher::start(callback);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    return mpris::start(callback);
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = callback;
-        Err("media sessions can only be watched on Windows".into())
+        Err("media sessions can only be watched on Windows and Linux".into())
     }
 }
 
@@ -92,20 +101,81 @@ pub(crate) fn watch(callback: u64) -> Result<(), String> {
 pub(crate) fn unwatch() {
     #[cfg(target_os = "windows")]
     watcher::stop();
+    #[cfg(target_os = "linux")]
+    mpris::stop();
 }
 
 /// Runs `action` on the first session of `app_id`: whether the app accepted it (false when no
-/// session has that id, and always off Windows).
+/// session has that id, and always off Windows and Linux).
 #[cfg(target_os = "windows")]
 pub(crate) fn control(app_id: &str, action: MediaAction) -> Result<bool, String> {
     let app_id = app_id.to_owned();
     in_apartment(move || windows_impl::control(&app_id, action))
 }
 
-/// No media sessions to control off Windows.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub(crate) fn control(app_id: &str, action: MediaAction) -> Result<bool, String> {
+    mpris::control(app_id, action)
+}
+
+/// No media sessions to control off Windows and Linux.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub(crate) fn control(_: &str, _: MediaAction) -> Result<bool, String> {
     Ok(false)
+}
+
+/// Listing and controlling the sessions for JavaScript, off its thread: another app that does
+/// not answer (an MPRIS player holds a call for D-Bus's 25 s) holds no frame. A few threads take
+/// the requests in turn; each answer waits here, by id, until taken.
+pub(crate) mod requests {
+    use crate::files::Pool;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    type Answer = Result<Vec<u8>, String>;
+
+    static ANSWERS: Mutex<BTreeMap<u32, Answer>> = Mutex::new(BTreeMap::new());
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static POOL: Pool = Pool::new("tarve-media-sessions-request", 4);
+
+    /// Runs `work` on the pool, then posts the request's id, which this returns at once (1 to
+    /// i32::MAX), to `callback` (a threadsafe callback taking a u64) as a reply: queued however
+    /// many calls wait, so its promise always settles.
+    pub(crate) fn begin(
+        work: impl FnOnce() -> Answer + Send + 'static,
+        callback: u64,
+    ) -> Result<u32, String> {
+        let slot = crate::threadsafe::slot_of(callback)
+            .ok_or("media sessions: the callback is not a threadsafe callback")?;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed) % i32::MAX as u32 + 1;
+        POOL.run(Box::new(move || {
+            let answer = work();
+            ANSWERS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id, answer);
+            crate::threadsafe::post_reply(slot, [u64::from(id), 0, 0, 0, 0, 0]);
+        }))
+        .map_err(|error| format!("media sessions: could not start a thread: {error}"))?;
+        Ok(id)
+    }
+
+    /// Request `id`'s answer, taken (None while it runs, or when there is no such request).
+    pub(crate) fn take(id: u32) -> Option<Answer> {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id)
+    }
+
+    /// Keeps `bytes` as request `id`'s answer again (one the caller's buffer could not hold).
+    pub(crate) fn keep(id: u32, bytes: Vec<u8>) {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, Ok(bytes));
+    }
 }
 
 /// Runs `work` on a thread of its own in the multithreaded apartment: the caller's thread (the
@@ -289,16 +359,16 @@ mod windows_impl {
 /// new ones, so a timeline or play-state change costs a few synchronous getters.
 #[cfg(target_os = "windows")]
 mod watcher {
+    use super::kept::{self, MAX_DELAY, QUIET};
     use super::windows_impl::{self, Properties};
     use std::{
         collections::HashMap,
         sync::{
             Mutex,
-            atomic::{AtomicU64, Ordering},
             mpsc::{self, Receiver, RecvTimeoutError, Sender},
         },
         thread::JoinHandle,
-        time::{Duration, Instant},
+        time::Instant,
     };
     use windows::Foundation::TypedEventHandler;
     use windows::Media::Control::{
@@ -319,17 +389,6 @@ mod watcher {
     }
 
     static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
-    static SNAPSHOT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-    static CALLBACK: AtomicU64 = AtomicU64::new(0);
-    static VERSION: AtomicU64 = AtomicU64::new(0);
-    /// Events closer than this are one change.
-    const QUIET: Duration = Duration::from_millis(40);
-    /// A steady stream of events still publishes this often.
-    const MAX_DELAY: Duration = Duration::from_millis(250);
-
-    pub(super) fn snapshot() -> Option<Vec<u8>> {
-        SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
 
     #[expect(
         clippy::significant_drop_tightening,
@@ -338,7 +397,7 @@ mod watcher {
     )]
     pub(super) fn start(callback: u64) -> Result<(), String> {
         let mut watch = WATCH.lock().unwrap_or_else(|p| p.into_inner());
-        CALLBACK.store(callback, Ordering::Release);
+        kept::set_callback(callback);
         if watch.is_some() {
             return Ok(());
         }
@@ -356,12 +415,12 @@ mod watcher {
             }
             Ok(Err(message)) => {
                 let _ = thread.join();
-                CALLBACK.store(0, Ordering::Release);
+                kept::set_callback(0);
                 Err(format!("media sessions: {message}"))
             }
             Err(_) => {
                 let _ = thread.join();
-                CALLBACK.store(0, Ordering::Release);
+                kept::set_callback(0);
                 Err("media sessions: the watch thread ended".into())
             }
         }
@@ -369,12 +428,12 @@ mod watcher {
 
     pub(super) fn stop() {
         let watch = WATCH.lock().unwrap_or_else(|p| p.into_inner()).take();
-        CALLBACK.store(0, Ordering::Release);
+        kept::set_callback(0);
         if let Some(watch) = watch {
             let _ = watch.events.send(Event::Stop);
             let _ = watch.thread.join();
         }
-        *SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        kept::clear();
     }
 
     struct Watched {
@@ -560,25 +619,58 @@ mod watcher {
                     list.push(session);
                 }
             }
-            let Ok(json) = serde_json::to_vec(&list) else {
+            kept::publish(&list);
+        }
+    }
+}
+
+/// The list a watch keeps up to date (Windows and Linux) and the callback told of its changes.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod kept {
+    use super::ExternalMediaSession;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SNAPSHOT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    static CALLBACK: AtomicU64 = AtomicU64::new(0);
+    static VERSION: AtomicU64 = AtomicU64::new(0);
+    /// Events closer than this are one change.
+    pub(super) const QUIET: Duration = Duration::from_millis(40);
+    /// A steady stream of events still publishes this often.
+    pub(super) const MAX_DELAY: Duration = Duration::from_millis(250);
+
+    pub(super) fn snapshot() -> Option<Vec<u8>> {
+        SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(super) fn set_callback(callback: u64) {
+        CALLBACK.store(callback, Ordering::Release);
+    }
+
+    pub(super) fn clear() {
+        *SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Keeps `list`; when it differs from the kept one, calls the callback with its version.
+    pub(super) fn publish(list: &[ExternalMediaSession]) {
+        let Ok(json) = serde_json::to_vec(list) else {
+            return;
+        };
+        {
+            let mut snapshot = SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner());
+            if snapshot.as_ref() == Some(&json) {
                 return;
-            };
-            {
-                let mut snapshot = SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner());
-                if snapshot.as_ref() == Some(&json) {
-                    return;
-                }
-                *snapshot = Some(json);
             }
-            let version = VERSION.fetch_add(1, Ordering::AcqRel) + 1;
-            let callback = CALLBACK.load(Ordering::Acquire);
-            if callback != 0 {
-                // SAFETY: the caller of `watch` handed a C function taking a u64 (a threadsafe
-                // callback, which stays safe to call after it was closed).
-                let call: extern "C" fn(u64) -> u64 =
-                    unsafe { std::mem::transmute(callback as usize) };
-                call(version);
-            }
+            *snapshot = Some(json);
+        }
+        let version = VERSION.fetch_add(1, Ordering::AcqRel) + 1;
+        let callback = CALLBACK.load(Ordering::Acquire);
+        if callback != 0 {
+            // SAFETY: the caller of `watch` handed a C function taking a u64 (a threadsafe
+            // callback, which stays safe to call after it was closed).
+            let call: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(callback as usize) };
+            call(version);
         }
     }
 }
@@ -608,7 +700,7 @@ mod tests {
         // Watching again only swaps the callback.
         watch(changed as extern "C" fn(u64) -> u64 as usize as u64).unwrap();
         unwatch();
-        assert!(watcher::snapshot().is_none());
+        assert!(kept::snapshot().is_none());
         unwatch();
     }
 
@@ -629,6 +721,81 @@ mod tests {
             control("Tarve.NoSuchApp.MediaSessionTest", MediaAction::Toggle),
             Ok(false)
         );
+    }
+
+    /// A request answers its id at once and its work later, off the caller's thread: a session
+    /// that does not answer holds no caller. Its end reaches JavaScript even when the
+    /// threadsafe queue is full, and requests share a few threads.
+    #[test]
+    fn requests_answer_off_the_callers_thread() {
+        use crate::threadsafe::{self, ARGS, RECORD_HEADER};
+        let _turn = threadsafe::test_turn();
+        let callback = threadsafe::create(7101, 0, u32::MAX, 0).unwrap();
+        let slot = threadsafe::slot_of(callback).unwrap();
+        // The queue full of other calls JavaScript has not taken yet.
+        while threadsafe::post(slot, [0; ARGS], &[]) {}
+        threadsafe::take_dropped();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(held));
+        let (ran, threads) = std::sync::mpsc::channel();
+        let ids: Vec<u32> = (0..12)
+            .map(|_| {
+                let (held, ran) = (held.clone(), ran.clone());
+                requests::begin(
+                    move || {
+                        ran.send(std::thread::current().id()).unwrap();
+                        held.lock().unwrap().recv().unwrap();
+                        Ok(b"[]".to_vec())
+                    },
+                    callback,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(ids.iter().all(|id| *id >= 1));
+        assert!(requests::take(ids[0]).is_none(), "still running");
+        for _ in &ids {
+            release.send(()).unwrap();
+        }
+        let threads: std::collections::HashSet<_> = ids
+            .iter()
+            .map(|_| {
+                threads
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("every request runs")
+            })
+            .collect();
+        assert!(threads.len() <= 4, "{} threads", threads.len());
+        // Every id is posted, after the calls already queued.
+        let mut posted = Vec::new();
+        let mut out = vec![0u8; 1024 * 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while posted.len() < ids.len() {
+            assert!(std::time::Instant::now() < deadline, "posted {posted:?}");
+            let written = threadsafe::poll(&mut out).unwrap();
+            let mut at = 0;
+            while at < written {
+                let id = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+                let copied = u32::from_le_bytes(out[at + 4..at + 8].try_into().unwrap());
+                let first = u64::from_le_bytes(out[at + 8..at + 16].try_into().unwrap());
+                if id == 7101 && first != 0 {
+                    posted.push(first as u32);
+                }
+                at += RECORD_HEADER + (copied & !0x8000_0000) as usize;
+            }
+            if written == 0 {
+                std::thread::yield_now();
+            }
+        }
+        assert!(threadsafe::close(callback));
+        posted.sort_unstable();
+        let mut expected = ids.clone();
+        expected.sort_unstable();
+        assert_eq!(posted, expected);
+        for id in ids {
+            assert_eq!(requests::take(id), Some(Ok(b"[]".to_vec())));
+            assert_eq!(requests::take(id), None, "taken once");
+        }
     }
 
     #[test]

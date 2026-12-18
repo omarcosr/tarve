@@ -116,9 +116,9 @@ if (process.platform === "win32") {
   results["BSTR and VARIANT copies"] = copied.map(args => show(args));
 }
 
-// Media session events (Windows): the first list arrives, systemMediaSessions reads the same one,
-// and the last unsubscribe lets the process exit.
-if (process.platform === "win32") {
+// Media session events (Windows, Linux's MPRIS players): the first list arrives,
+// systemMediaSessions reads the same one, and the last unsubscribe lets the process exit.
+if (process.platform === "win32" || process.platform === "linux") {
   const lists: unknown[] = [];
   const stop = onSystemMediaSessionsChange(sessions => lists.push(sessions));
   await until(() => lists.length > 0);

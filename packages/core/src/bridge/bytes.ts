@@ -113,8 +113,8 @@ export function eventBytes(value: string | Uint8Array): Uint8Array {
 
 /**
  * Takes the bytes native left under a handle for `event` (a pasted, dropped or clipboard image,
- * secureStore data, a canvas's pixels) into the field the handle stood in, so no event leaves its
- * handle behind.
+ * secureStore data, a canvas's pixels, a file icon) into the field the handle stood in, so no
+ * event leaves its handle behind.
  */
 export function takeEventBytes(event: { type: string }, bytes: ByteHandles): void {
   if (event.type === "paste" || event.type === "dataDrop" || event.type === "clipboard") {
@@ -123,7 +123,7 @@ export function takeEventBytes(event: { type: string }, bytes: ByteHandles): voi
   } else if (event.type === "secureStore") {
     const answer = event as { data?: unknown };
     if (isRef(answer.data)) answer.data = bytes.take(answer.data.handle, answer.data.length);
-  } else if (event.type === "canvasPixels") {
+  } else if (event.type === "canvasPixels" || event.type === "fileIcon") {
     const answer = event as { rgba?: unknown };
     if (isRef(answer.rgba)) answer.rgba = bytes.take(answer.rgba.handle, answer.rgba.length);
   }

@@ -390,6 +390,14 @@ let tab = "general", dark = false, size = "m", open = false;
   state now, then changes; check `state.supported` first. Nothing is watched while no one listens. One-off
   reads: `powerState()`, `battery()`, `network()`, `locale()`. `Intl` is not changed: pass
   `locale.formatLocale` / `hour12` to `Intl` where the user's formats matter.
+- Files (Windows and Linux; `{ supported: false }` on macOS, Android and headless, a failure is
+  `error`): `showInFolder(path)`, `moveToTrash(path)` (Recycle Bin / FreeDesktop trash; never
+  deletes for good: a drive without a bin answers `error`),
+  `fileIcon({ path } | { extension, size })` → `icon` for `<Image src={icon}>`,
+  `standardDirectories()` → home, temp, documents, downloads, desktop, pictures, music, videos,
+  config, data, cache, appConfig, appData, appCache. Also on `AppHandle`.
+- `secureStore` keeps secrets in the Linux keyring (Secret Service) as well; `systemMedia` is an
+  MPRIS player on Linux, and `systemMediaSessions()` lists the MPRIS players there.
 - Errors: `createApp(App, { onError(event) {} })` receives render/handler/listener failures.
 
 ## Theming

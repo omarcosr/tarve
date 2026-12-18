@@ -12,7 +12,7 @@
 //! the table value after the timeout, never a deadlock. The window may have a parent and a tree
 //! of child windows made on its thread (message_window/tree.rs), each answering from the table.
 mod forward;
-mod icon;
+pub(crate) mod icon;
 mod payload;
 mod tree;
 use crate::threadsafe;

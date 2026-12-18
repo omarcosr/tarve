@@ -44,6 +44,8 @@ mod d3d11;
 mod d3d11_backdrop;
 #[cfg(target_os = "windows")]
 mod d3d11_overlay;
+#[cfg(target_os = "linux")]
+mod dbus;
 #[cfg(target_os = "windows")]
 mod desktop_widget;
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,6 +64,8 @@ mod event;
 mod exe_icon;
 #[cfg(not(target_arch = "wasm32"))]
 mod fatal_dialog;
+#[cfg(not(target_arch = "wasm32"))]
+mod files;
 #[cfg(not(target_arch = "wasm32"))]
 mod foreign_call;
 mod glass;
@@ -92,6 +96,8 @@ mod menu_bar;
 mod message_box;
 #[cfg(target_os = "windows")]
 mod message_window;
+#[cfg(target_os = "linux")]
+mod mpris;
 #[cfg(not(target_arch = "wasm32"))]
 mod notification;
 mod paint;

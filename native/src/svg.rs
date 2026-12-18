@@ -184,7 +184,7 @@ impl CompiledSvg {
 
 /// usvg's options for an SVG, each set here: built without text, it reads none of its font
 /// settings.
-fn options(resources: &Resources) -> usvg::Options<'static> {
+pub(crate) fn options(resources: &Resources) -> usvg::Options<'static> {
     usvg::Options {
         resources_dir: match resources {
             Resources::Dir(dir) => Some(dir.clone()),
