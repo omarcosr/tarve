@@ -23,7 +23,7 @@ const CORE = /^(?:@tarve\/core(?:-internal)?|tarve)(?:\/.*)?$/;
 const NAMESPACE = /^https?:\/\/www\.w3\.org\//;
 
 /** The app's code with @tarve/core left external, so only what the app itself uses is scanned. */
-async function appSource(entrypoint: string): Promise<string> {
+export async function appSource(entrypoint: string): Promise<string> {
   const { build } = await import("esbuild");
   const external: Plugin = {
     name: "tarve-native-features",

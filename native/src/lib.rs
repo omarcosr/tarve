@@ -68,6 +68,8 @@ mod fatal_dialog;
 mod files;
 #[cfg(not(target_arch = "wasm32"))]
 mod foreign_call;
+#[cfg(any(target_os = "android", test))]
+mod fs_watch;
 mod glass;
 // macOS and Android hold no system-wide hotkeys: the registry and the keys it reads are unused.
 #[cfg(not(target_arch = "wasm32"))]
@@ -166,6 +168,8 @@ mod window_ext;
 // Browser build: the same tree, layout, text and CPU paint, driven from JavaScript.
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(any(target_os = "android", test))]
+mod websocket;
 #[cfg(target_os = "linux")]
 mod x11_state;
 #[cfg(any(target_os = "linux", test))]

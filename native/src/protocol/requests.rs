@@ -246,6 +246,84 @@ pub struct SystemState {
     pub topic: String,
 }
 
+/// `vibrate(pattern)`: the vibrator plays `pattern` (milliseconds, vibrating and pausing in
+/// turn, starting with a vibration; empty stops it); answered by a `vibrate` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Vibrate {
+    pub request_id: String,
+    #[serde(default)]
+    pub pattern: Vec<f64>,
+}
+
+/// `hapticFeedback(feedback)`: a system haptic (Android `HapticFeedbackConstants`) as the user's
+/// settings allow; answered by a `hapticFeedback` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HapticFeedback {
+    pub request_id: String,
+    pub feedback: String,
+}
+
+/// `lockOrientation(lock)` / `unlockOrientation()` (`lock` absent); answered by an
+/// `orientation` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Orientation {
+    pub request_id: String,
+    #[serde(default)]
+    pub lock: Option<String>,
+}
+
+/// `setSystemBars(...)`: what changes of the status and navigation bars (absent: unchanged);
+/// answered by a `systemBars` event.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemBars {
+    pub request_id: String,
+    #[serde(default)]
+    pub status_bar: Option<bool>,
+    #[serde(default)]
+    pub navigation_bar: Option<bool>,
+    /// `"default"` or `"immersiveSticky"`.
+    #[serde(default)]
+    pub behavior: Option<String>,
+    /// `"auto"`, `"light"` or `"dark"`.
+    #[serde(default)]
+    pub icons: Option<String>,
+    #[serde(default)]
+    pub edge_to_edge: Option<bool>,
+}
+
+/// `pickMedia(...)`: the system photo picker; answered by a `pickMedia` event with the
+/// `content://` URIs picked (none when canceled).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickMedia {
+    pub request_id: String,
+    /// `"image"`, `"video"` or `"imageAndVideo"`.
+    #[serde(default = "image_and_video")]
+    pub media: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
+    pub max: Option<u32>,
+}
+
+fn image_and_video() -> String {
+    "imageAndVideo".into()
+}
+
+/// `readContent(uri)`: a `content://` URI's bytes; answered by a `readContent` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadContent {
+    pub request_id: String,
+    pub uri: String,
+}
+
 /// Android: a sign-in page in the system WebView; answered by a `webSignIn` event.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

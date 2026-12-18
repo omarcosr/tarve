@@ -88,7 +88,11 @@ public final class TarveFilePicker extends Activity {
     }
 
     private void answer(String[] paths, String error) {
-        if (!answered && requestId != null) nativeResult(requestId, paths, error);
+        try {
+            if (!answered && requestId != null) nativeResult(requestId, paths, error);
+        } catch (UnsatisfiedLinkError gone) {
+            // The process died while the dialog was open: this one, re-created, has no runtime to answer.
+        }
         answered = true;
         finish();
     }

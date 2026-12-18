@@ -110,6 +110,16 @@ pub(crate) fn event_value(bytes: &[u8], handles: bool) -> serde_json::Value {
     }
 }
 
+/// `event_value` for bytes already shared: the handle holds them as they are, no copy.
+pub(crate) fn event_shared(bytes: Arc<[u8]>, handles: bool) -> serde_json::Value {
+    if handles {
+        let length = bytes.len();
+        serde_json::json!({"handle": put(bytes), "length": length})
+    } else {
+        serde_json::Value::String(STANDARD.encode(&bytes))
+    }
+}
+
 /// Bytes a command or document carries: base64 text (JSON, the Go host), or the handle a host put
 /// them under, read as the bytes it holds.
 #[derive(Clone)]
@@ -290,5 +300,18 @@ mod tests {
         let handle = u32::try_from(value["handle"].as_u64().unwrap()).unwrap();
         assert_eq!(&*take(handle, 3).unwrap(), &[1, 2, 3]);
         assert!(!release(handle));
+    }
+
+    #[test]
+    fn shared_event_bytes_reach_the_host_without_a_copy() {
+        let bytes: Arc<[u8]> = Arc::from(&[7u8, 8][..]);
+        assert_eq!(
+            event_shared(bytes.clone(), false),
+            serde_json::json!("Bwg=")
+        );
+        let value = event_shared(bytes.clone(), true);
+        assert_eq!(value["length"], serde_json::json!(2));
+        let handle = u32::try_from(value["handle"].as_u64().unwrap()).unwrap();
+        assert!(Arc::ptr_eq(&take(handle, 2).unwrap(), &bytes));
     }
 }

@@ -15,8 +15,12 @@
 //! - `recognizeSpeech`: `start` answers "ready", a "level" and, with `partialResults`, the
 //!   partials of `SPEECH`; `stop` answers "end" then the result `SPEECH`; `cancel` answers
 //!   nothing.
+//! - `vibrate`, `hapticFeedback` (performed), `lockOrientation`/`unlockOrientation` and
+//!   `setSystemBars`: done, once the request itself is valid.
+//! - `pickMedia`: the first of `MEDIA` that match the media or MIME type (all of them, up to
+//!   `max`, when `multiple`); `readContent` of one of them: `fake media <uri>`.
 use super::{authenticate_event, location_event, position_json, speech_event};
-use crate::protocol::requests::{Authenticate, Location, Share, Speech};
+use crate::protocol::requests::{Authenticate, Location, PickMedia, Share, Speech};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -197,6 +201,44 @@ fn watches<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
     f(guard.get_or_insert_with(HashSet::new))
 }
 
+/// What the fake photo picker shows.
+pub(crate) const MEDIA: [&str; 5] = [
+    "content://dev.tarve.fake/media/image/1",
+    "content://dev.tarve.fake/media/image/2",
+    "content://dev.tarve.fake/media/image/3",
+    "content://dev.tarve.fake/media/video/1",
+    "content://dev.tarve.fake/media/video/2",
+];
+
+pub(super) fn pick_media(request: &PickMedia) -> Value {
+    let kind = match (request.mime_type.as_deref(), request.media.as_str()) {
+        (Some(mime), _) => mime.split('/').next().unwrap_or_default(),
+        (None, "image") => "image",
+        (None, "video") => "video",
+        _ => "",
+    };
+    let count = if request.multiple {
+        request.max.map_or(usize::MAX, |max| max as usize)
+    } else {
+        1
+    };
+    let uris: Vec<String> = MEDIA
+        .iter()
+        .filter(|uri| uri.contains(&format!("/media/{kind}")))
+        .take(count)
+        .map(|uri| uri.to_string())
+        .collect();
+    super::mobile::pick_media_event(&request.request_id, &uris, None, true)
+}
+
+pub(super) fn read_content(uri: &str) -> Result<Vec<u8>, String> {
+    if MEDIA.contains(&uri) {
+        Ok(format!("fake media {uri}").into_bytes())
+    } else {
+        Err(format!("ENOENT: no fake content at {uri}"))
+    }
+}
+
 pub(super) fn authenticate(request: &Authenticate) -> Value {
     let code = AUTH_CODES
         .into_iter()
@@ -366,6 +408,35 @@ mod tests {
             events.borrow().is_empty(),
             "a canceled session answers nothing"
         );
+    }
+
+    #[test]
+    fn the_photo_picker_picks_by_media_and_count_and_its_uris_read() {
+        let pick = |json: Value| {
+            let request: PickMedia = serde_json::from_value(json).unwrap();
+            pick_media(&request)["uris"].clone()
+        };
+        assert_eq!(
+            pick(json!({"requestId":"p"})),
+            json!(["content://dev.tarve.fake/media/image/1"])
+        );
+        assert_eq!(
+            pick(json!({"requestId":"p", "media":"video", "multiple":true})),
+            json!(MEDIA[3..])
+        );
+        assert_eq!(
+            pick(json!({"requestId":"p", "media":"image", "multiple":true, "max":2})),
+            json!(MEDIA[..2])
+        );
+        assert_eq!(
+            pick(json!({"requestId":"p", "media":"image", "mimeType":"video/mp4"})),
+            json!([MEDIA[3]])
+        );
+        assert_eq!(
+            read_content(MEDIA[0]),
+            Ok(format!("fake media {}", MEDIA[0]).into_bytes())
+        );
+        assert!(read_content("content://dev.tarve.fake/media/image/9").is_err());
     }
 
     #[test]

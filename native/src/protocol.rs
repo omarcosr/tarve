@@ -2368,6 +2368,11 @@ pub enum Command {
     /// A `<video>` engine has news (an event, a picture): poll the videos.
     #[serde(skip)]
     VideoWake,
+    /// The activity's UI thread handed over insets, keyboard text or edits
+    /// (`crate::android::wake_loop`): the turn's `about_to_wait` takes them.
+    #[cfg(target_os = "android")]
+    #[serde(skip)]
+    AndroidWake,
     /// `<surface>`: `attach` shows the swap chain at `swapChain` (an `IDXGISwapChain*` of this
     /// process, in decimal or 0x hex) in the element, as `ISwapChainPanelNative::SetSwapChain`;
     /// `detach` stops showing it.
@@ -2576,6 +2581,12 @@ pub enum Command {
         #[serde(rename = "requestId")]
         request_id: String,
     },
+    Vibrate(requests::Vibrate),
+    HapticFeedback(requests::HapticFeedback),
+    Orientation(requests::Orientation),
+    SystemBars(requests::SystemBars),
+    PickMedia(requests::PickMedia),
+    ReadContent(requests::ReadContent),
     /// The app's answer to a `wheel` event: whether its handler took the turn
     /// (`preventDefault`); the turn scrolls once every `wheel` event of it is answered and
     /// none took it.

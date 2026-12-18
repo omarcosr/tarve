@@ -1,7 +1,7 @@
 import type { AppBarEdge, AttentionKind, EditMenuAction, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, setEnvironment, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
+import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, safeAreaKey, setEnvironment, setSafeArea, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
 import { applyMediaEvent, quietMediaEvent, type MediaController } from "./media-element";
 import { BunFfiBridge, type NativeBridge } from "./bridge";
 import { NativeBytes, eventBytes } from "./bridge/bytes";
@@ -122,6 +122,7 @@ import { createPluginHost, type PluginHost } from "./plugins";
 import { quitOnSignal } from "./app/shutdown";
 import { createAppLifecycle, type AppLifecycle, type Relauncher } from "./app/quit";
 import { createOpenRequests } from "./app/open-requests";
+import { createShareReceiver } from "./app/share-received";
 import { createDeviceRequests, type DeviceRequests } from "./app/device";
 import { createSystemState } from "./app/system-state";
 import { createFileRequests } from "./app/files";
@@ -307,6 +308,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     // `viewport()` read the size: the root reports it, and any change re-renders.
     if (tracked.readSize) { tree.usesViewport = true; tree.readsViewportSize = true; tree.document.root.reportSize = true; }
     if (tracked.readEnvironment) tree.environment = environmentKey();
+    if (tracked.readSafeArea) tree.safeArea = safeAreaKey();
     appWindow = tree.document.window;
     if (options.closeBehavior === "hide") tree.document.root.closeIntercept = true;
     // Android Back closes the app unless JS intercepts it: it does while an overlay can close or onBack listens.
@@ -411,6 +413,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   const joined = new Promise<void>((resolve) => { resolveJoined = resolve; });
   const opens = createOpenRequests({ protocols: options.protocols, fileTypes: options.fileTypes, report: error => reportError(error, { source: "listener", event: "open" }) });
   void closed.then(() => opens.dispose({ appClosed: !childWindowBridges.has(bridge) }));
+  const shares = createShareReceiver(error => reportError(error, { source: "listener", event: "shareReceived" }));
+  void closed.then(() => shares.dispose());
   // Share, location and biometrics: created with the bridge's requests (below).
   let device!: DeviceRequests;
   void closed.then(() => { device?.dispose(); notifications.dispose(); perf.dispose(); });
@@ -1395,6 +1399,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (!ended) system.dispatch(event);
     if (!ended && event.type === "open") opens.deliver(event, event.initial);
     if (!ended && event.type === "clipboardChange") clipboard.changed(event);
+    if (!ended && event.type === "shareReceived") shares.deliver(event);
+    if (event.type === "safeArea" && setSafeArea(event) && !ended && committed?.safeArea !== undefined && committed.safeArea !== safeAreaKey()) update();
 
     if (event.type === "environment" || event.type === "systemAppearance") {
       const changed = event.type === "environment" ? setEnvironment(event) : setSystemAppearance(event);
@@ -1969,6 +1975,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     authenticate: authOptions => device.authenticate(authOptions),
     recognizeSpeech: speechOptions => device.recognizeSpeech(speechOptions),
     keepAlive: keepAliveOptions => device.keepAlive(keepAliveOptions),
+    onShareReceived: listener => shares.onShareReceived(listener),
+    vibrate: pattern => device.vibrate(pattern),
+    hapticFeedback: feedback => device.hapticFeedback(feedback),
+    lockOrientation: lock => device.lockOrientation(lock),
+    unlockOrientation: () => device.unlockOrientation(),
+    setSystemBars: barsOptions => device.setSystemBars(barsOptions),
+    pickMedia: pickOptions => device.pickMedia(pickOptions),
+    readContent: uri => device.readContent(uri),
     clipboard: clipboard.api,
     onBack(handler, backOptions = {}) {
       if (typeof handler !== "function") throw new TypeError("onBack needs a function");

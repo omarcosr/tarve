@@ -38,8 +38,23 @@ func TestViewportReadsTheRenderSizeAndMarksTheTree(t *testing.T) {
 		t.Fatalf("tree flags: size %v viewport %v environment %q", tree.ReadsViewportSize, tree.UsesViewport, tree.Environment)
 	}
 	plain := compileTree(func() Child { return Window(Props{"title": "v"}) }, false, "auto", nil, true, &Size{411, 860}, nil)
-	if plain.ReadsViewportSize || plain.Environment != "" {
+	if plain.ReadsViewportSize || plain.Environment != "" || plain.SafeArea != "" {
 		t.Fatal("a view that reads nothing is not marked")
+	}
+	// A safe area change renders again a view that read Viewport(), once; never one that read nothing.
+	defer setSafeArea(map[string]any{})
+	area := func(top float64) map[string]any {
+		return map[string]any{"type": "safeArea", "safeArea": map[string]any{"top": top}, "systemBars": map[string]any{"top": top}}
+	}
+	reader, other := &App{committed: tree}, &App{committed: plain}
+	if !reader.viewportEvent("safeArea", area(24)) {
+		t.Fatal("a view that read Viewport() does not render again when the safe area changes")
+	}
+	if reader.viewportEvent("safeArea", area(24)) {
+		t.Fatal("an unchanged safe area renders again")
+	}
+	if other.viewportEvent("safeArea", area(48)) {
+		t.Fatal("a view that read nothing renders again when the safe area changes")
 	}
 }
 

@@ -5,7 +5,7 @@ export type { CheckboxProps, SwitchProps, RadioOption, RadioGroupProps, SliderPr
 export { VirtualList } from "./virtual-list";
 export { viewport, systemAppearance, onSystemAppearanceChange } from "./viewport";
 export { logicalArrow, renderDirection } from "./render-scope";
-export type { Viewport, ViewportOrientation, ViewportPointer, ColorScheme, SystemAppearance } from "./viewport";
+export type { Viewport, ViewportOrientation, ViewportPointer, ViewportInsets, EdgeInsets, ColorScheme, SystemAppearance } from "./viewport";
 export { markPure, memo, shallowEqual, template } from "./memo";
 export { Signal, Computed, batch, computed, effect, isSignal, onCleanup, signal, untrack, type Bindable } from "./signal";
 export { ErrorBoundary, component, expose, onMount } from "./lifecycle";
@@ -53,10 +53,10 @@ export type { Update, UpdateArtifact, UpdatePack, UpdateManifest, SignedUpdateMa
 export type { AppErrorEvent, AppErrorSource, AppHandle, AppJsStats, AppOptions, AppPerformance, AppStats, SyncRequestStats, TextFieldHandle, WindowFocusChange, WindowChange, FocusOptions, AnnounceOptions, GlobalHotkeyErrorCode, GlobalHotkeyOptions, GlobalHotkeyResult, MenuBarItem, MenuBarOptions, MenuRoleItem, NotifyOptions, NotifyResult, NotificationPlace, OpenEvent, OpenFilesListener, OpenUrlListener, OpenWindowOptions, PopupMenuOptions, QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent, SystemMediaSession, TrayAvailability, TrayHandle, TrayIconRect, TrayMenuItem, TrayOptions, TrayPointerEvent } from "./app";
 export type { WebSignInOptions } from "./app/requests";
 export { textField } from "./text-field";
-export { share, getCurrentPosition, watchPosition, authenticate, recognizeSpeech, keepAlive, moveToBackground, secureStore, clipboard } from "./device";
+export { share, getCurrentPosition, watchPosition, authenticate, recognizeSpeech, keepAlive, moveToBackground, secureStore, clipboard, onShareReceived, vibrate, hapticFeedback, lockOrientation, unlockOrientation, setSystemBars, pickMedia, readContent } from "./device";
 export type { AppClipboard, ClipboardChange, ClipboardHtmlOptions, ClipboardImage, ClipboardWriteOptions, DragOutData, DragOutOptions, DragOutResult, NotificationClick, TaskbarResult, TaskbarProgressState, AttentionKind, MessageBoxKind, MessageBoxOptions, MessageBoxResult } from "./app/types";
 export type { JumpList, JumpListCategory, JumpListItem, JumpListResult, JumpListTask, ThumbnailButton } from "./app/jump-list";
-export type { KeepAlive, KeepAliveOptions, KeepAliveResult, SecureStore, SecureStoreResult, SecureStoreOpenResult, AuthenticateOptions, AuthenticateResult, AuthErrorCode, GeoErrorCode, GeoPosition, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechErrorCode, SpeechOptions, SpeechResult, SpeechSession } from "./device";
+export type { KeepAlive, KeepAliveOptions, KeepAliveResult, SecureStore, SecureStoreResult, SecureStoreOpenResult, AuthenticateOptions, AuthenticateResult, AuthErrorCode, GeoErrorCode, GeoPosition, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechErrorCode, SpeechOptions, SpeechResult, SpeechSession, DeviceResult, HapticFeedbackKind, HapticFeedbackResult, OrientationLock, PickMediaOptions, PickMediaResult, ReadContentResult, SystemBarsOptions, SharedContent, ShareReceivedEvent, ShareReceivedListener } from "./device";
 export type { BatteryStatus, KeepAwakeHold, KeepAwakeOptions, KeepAwakeResult, MemoryPressure, NetworkStatus, PowerChange, PowerState, StartAtLoginOptions, StartAtLoginResult, SystemLocale, SystemTopic, SystemUnsupported } from "./app/system-state";
 export { definePlugin, isTarvePlugin, loadPlugins, PLUGIN_API_VERSION, PLUGIN_TARGETS } from "./plugins";
 export type { NativeLibrarySource, PluginClient, PluginCommand, PluginCommands, PluginContext, PluginDefinition, PluginRequest, PluginRequestOptions, TarvePlugin } from "./plugins";

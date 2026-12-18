@@ -19,9 +19,7 @@ fn queue(session: jint, edit: Edit) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push((session as u32, edit));
-    if let Some(app) = super::app() {
-        app.create_waker().wake();
-    }
+    super::wake_loop();
 }
 
 fn string(env: &mut JNIEnv, text: &JString) -> Option<String> {

@@ -45,6 +45,8 @@ type CompiledTree struct {
 	ReadsViewportSize bool
 	// Environment is the environment key the render read (viewport.go), "" when it read none.
 	Environment string
+	// SafeArea is the safe area key Viewport() gave the render, "" when it read none.
+	SafeArea string
 	// fresh are the nodes not reused from base, the tree this one was compiled against.
 	fresh    []*NNode
 	freshSet map[*NNode]bool
@@ -231,7 +233,11 @@ func compileTree(view func() Child, debug bool, renderer string, scope *renderSc
 			}
 		}
 	}
-	return &CompiledTree{Document: doc, Root: root, Window: c.window, Handlers: c.handlers, HandlerOrder: c.order, Nodes: c.nodes, Media: c.media, UsesViewport: c.usesViewport, ReadsViewportSize: readsSize, Environment: environment, fresh: c.fresh, base: prev, refs: refs}
+	tree := &CompiledTree{Document: doc, Root: root, Window: c.window, Handlers: c.handlers, HandlerOrder: c.order, Nodes: c.nodes, Media: c.media, UsesViewport: c.usesViewport, ReadsViewportSize: readsSize, Environment: environment, fresh: c.fresh, base: prev, refs: refs}
+	if readsSize {
+		tree.SafeArea = safeAreaKey()
+	}
+	return tree
 }
 
 func (c *compiler) claim(id string) {

@@ -3,10 +3,11 @@ import { resolve } from "node:path";
 import type { NativeCommand, NativeEvent, PermissionState, SceneDocument } from "./protocol";
 import { createApp } from "./app";
 import type { NativeBridge } from "./bridge";
-import { Window } from "./components";
-import { authenticate, clipboard, getCurrentPosition, keepAlive, moveToBackground, secureStore, share, watchPosition } from "./device";
+import { View, Window } from "./components";
+import { authenticate, clipboard, getCurrentPosition, hapticFeedback, keepAlive, lockOrientation, moveToBackground, onShareReceived, pickMedia, readContent, secureStore, setSystemBars, share, unlockOrientation, vibrate, watchPosition, type SharedContent } from "./device";
 import type { OpenEvent } from "./app/open-requests";
 import { NativeBytes, rawBytePayloads } from "./bridge/bytes";
+import { viewport } from "./viewport";
 
 /** Answers `permissions` with `permission`; everything else waits for the test. */
 class DeviceBridge implements NativeBridge {
@@ -287,6 +288,130 @@ describe("device services", () => {
     expect(watches().at(-1)).toEqual({ type: "clipboardWatch", watching: true });
     expect(() => app.clipboard.onChange(1 as never)).toThrow(TypeError);
     app.close();
+  });
+
+  test("vibrate, hapticFeedback, orientation and system bars send their requests and resolve with the answer", async () => {
+    const bridge = new DeviceBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const answer = <T extends NativeCommand["type"]>(type: T, extra: Record<string, unknown> = {}) =>
+      bridge.emit({ type, requestId: (bridge.last(type) as { requestId: string }).requestId, supported: true, ...extra } as NativeEvent);
+
+    const buzzed = vibrate([200, 100, 200]);
+    await tick();
+    expect(bridge.last("vibrate").pattern).toEqual([200, 100, 200]);
+    answer("vibrate");
+    expect(await buzzed).toEqual({ supported: true });
+    const single = app.vibrate(50);
+    await tick();
+    expect(bridge.last("vibrate").pattern).toEqual([50]);
+    // A desktop: no vibrator to drive, said so.
+    bridge.emit({ type: "vibrate", requestId: bridge.last("vibrate").requestId, supported: false, error: "vibrate is available on Android only" });
+    expect(await single).toEqual({ supported: false, error: "vibrate is available on Android only" });
+    await expect(app.vibrate([-1])).rejects.toThrow(RangeError);
+
+    const felt = hapticFeedback("confirm");
+    await tick();
+    expect(bridge.last("hapticFeedback").feedback).toBe("confirm");
+    answer("hapticFeedback", { performed: true });
+    expect(await felt).toEqual({ supported: true, performed: true });
+    await expect(app.hapticFeedback("buzz" as never)).rejects.toThrow(TypeError);
+
+    const locked = lockOrientation("landscape");
+    await tick();
+    expect(bridge.last("orientation").lock).toBe("landscape");
+    answer("orientation");
+    expect(await locked).toEqual({ supported: true });
+    const unlocked = unlockOrientation();
+    await tick();
+    expect("lock" in bridge.last("orientation")).toBe(false);
+    answer("orientation");
+    expect(await unlocked).toEqual({ supported: true });
+    await expect(app.lockOrientation("sideways" as never)).rejects.toThrow(TypeError);
+
+    const bars = setSystemBars({ statusBar: false, navigationBar: false, behavior: "immersiveSticky", icons: "light", edgeToEdge: true });
+    await tick();
+    const command = bridge.last("systemBars");
+    expect(command).toEqual({ type: "systemBars", requestId: command.requestId, statusBar: false, navigationBar: false, behavior: "immersiveSticky", icons: "light", edgeToEdge: true });
+    answer("systemBars");
+    expect(await bars).toEqual({ supported: true });
+    await expect(app.setSystemBars({ icons: "blue" as never })).rejects.toThrow(TypeError);
+    app.close();
+  });
+
+  test("pickMedia resolves with the picked content URIs, which readContent reads", async () => {
+    const bridge = new DeviceBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const picked = pickMedia({ media: "image", multiple: true, max: 3 });
+    await tick();
+    const command = bridge.last("pickMedia");
+    expect(command).toEqual({ type: "pickMedia", requestId: command.requestId, media: "image", multiple: true, max: 3 });
+    const uris = ["content://media/picker/0/com.android.providers.media.photopicker/media/31"];
+    bridge.emit({ type: "pickMedia", requestId: command.requestId, supported: true, uris });
+    expect(await picked).toEqual({ supported: true, uris });
+    const dismissed = app.pickMedia();
+    await tick();
+    expect(bridge.last("pickMedia")).toMatchObject({ media: "imageAndVideo", multiple: false });
+    bridge.emit({ type: "pickMedia", requestId: bridge.last("pickMedia").requestId, supported: true, uris: [] });
+    expect(await dismissed).toEqual({ supported: true, uris: [] });
+    await expect(app.pickMedia({ mimeType: "application/pdf" })).rejects.toThrow(TypeError);
+    await expect(app.pickMedia({ max: 0 })).rejects.toThrow(RangeError);
+
+    const read = readContent(uris[0]!);
+    await tick();
+    expect(bridge.last("readContent").uri).toBe(uris[0]);
+    bridge.emit({ type: "readContent", requestId: bridge.last("readContent").requestId, supported: true, data: Buffer.from("JPEG").toString("base64") });
+    const content = await read;
+    expect([content.supported, new TextDecoder().decode(content.data)]).toEqual([true, "JPEG"]);
+    await expect(app.readContent("/sdcard/a.jpg")).rejects.toThrow(TypeError);
+    app.close();
+  });
+
+  test("content shared to the app reaches onShareReceived, the launch's own replayed to later listeners", async () => {
+    const bridge = new DeviceBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const early: [SharedContent, boolean][] = [];
+    app.onShareReceived((content, event) => early.push([content, event.initial]));
+    await tick();
+    bridge.emit({ type: "shareReceived", mimeType: "text/plain", text: "https://tarve.dev", subject: "Look", files: [], initial: true });
+    expect(early).toEqual([[{ mimeType: "text/plain", text: "https://tarve.dev", subject: "Look", files: [] }, true]]);
+    const late: SharedContent[] = [];
+    onShareReceived(content => late.push(content));
+    await tick();
+    expect(late).toEqual([{ mimeType: "text/plain", text: "https://tarve.dev", subject: "Look", files: [] }]);
+    bridge.emit({ type: "shareReceived", mimeType: "image/*", files: ["/data/cache/opened/1/a.jpg", "/data/cache/opened/2/b.png"], initial: false });
+    expect(early.at(-1)).toEqual([{ mimeType: "image/*", files: ["/data/cache/opened/1/a.jpg", "/data/cache/opened/2/b.png"] }, false]);
+    expect(late).toHaveLength(2);
+    app.close();
+  });
+
+  test("a safeArea event re-renders the views that read viewport().safeArea", async () => {
+    const bridge = new DeviceBridge();
+    let renders = 0;
+    const app = createApp(() => {
+      renders++;
+      const { safeArea } = viewport();
+      return <Window><View id="content" style={{ padding: { top: safeArea.top, bottom: safeArea.bottom } }} /></Window>;
+    }, { bridge });
+    await app.ready;
+    await tick();
+    const before = renders;
+    const edges = (top: number, bottom: number) => ({ top, right: 0, bottom, left: 0 });
+    try {
+      bridge.emit({ type: "safeArea", safeArea: edges(24, 320), systemBars: edges(24, 16), displayCutout: edges(0, 0), keyboard: edges(0, 320) });
+      await tick();
+      expect(renders).toBe(before + 1);
+      expect(viewport().insets.keyboard.bottom).toBe(320);
+      // The same insets again change nothing.
+      bridge.emit({ type: "safeArea", safeArea: edges(24, 320), systemBars: edges(24, 16), displayCutout: edges(0, 0), keyboard: edges(0, 320) });
+      await tick();
+      expect(renders).toBe(before + 1);
+    } finally {
+      bridge.emit({ type: "safeArea", safeArea: edges(0, 0), systemBars: edges(0, 0), displayCutout: edges(0, 0), keyboard: edges(0, 0) });
+      app.close();
+    }
   });
 
   test("Android open events reach onOpenUrl / onOpenFiles, the launch's own replayed to later listeners", async () => {

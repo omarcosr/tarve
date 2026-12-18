@@ -55,6 +55,21 @@ as in TypeScript; a container's `onTypeAhead` takes `func(TypeAheadEvent)` for y
 Handlers, renders and `Post`ed functions run on the goroutine in `app.Run()`; network work runs in
 goroutines that `app.Post` their results back.
 
+On Android (`tarve build <package> --target android`) the phone services follow @tarve/core:
+`app.Vibrate(200, 100, 200)`, `app.HapticFeedback("confirm")`, `app.LockOrientation("landscape")` /
+`app.UnlockOrientation()`, `app.SetSystemBars(tarve.SystemBarsOptions{…})` (the bars show the app's
+own pixels on every Android version, so pick `Icons` that read on them: `"light"` over a light app
+does not), `app.PickMedia(…)` (the
+system photo picker's `content://` URIs) and `app.ReadContent(uri)`, each returning `DeviceResult`
+(`Supported` false, with `Error`, on Windows, Linux and macOS); `tarve.Viewport().SafeArea` and
+`.Insets` (system bars, display cutout, keyboard), which render a view that read them again when they
+move; and `app.OnOpenURL` (protocols and App Links), `app.OnOpenFiles` (`content://` documents,
+copied into the app's cache; `file://` ones are refused) and `app.OnShareReceived` (package.json
+`tarve.android.shareTargets`), the launch's own replayed to listeners added later. The APK declares
+`VIBRATE` when a package of the app's module names `Vibrate` or `HapticFeedback`; list it in
+package.json `tarve.android.permissions` when another module vibrates for the app.
+`PickMedia` and `ReadContent` wait for the user: call them from a goroutine.
+
 Components with an instance, refs and error boundaries follow @tarve/core: `NewComponent(setup)`
 runs `setup(props)` once per instance (keyed items by key) and the `Component` it returns on every
 render; in setup, `OnMount(func() func())`, `OnCleanup`, `Effect` and `Expose(props["ref"], handle)`

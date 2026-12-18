@@ -20,6 +20,7 @@ import { bundleAndroidJs, type AndroidBundle } from "./android-bundle";
 import { androidPluginNatives, pluginNativeRuntimeLines, type PluginNativeEmbed } from "./plugins-build";
 import { androidFileIntentFilters, androidIntentFilters, type FileTypeAssociation } from "./src/associations";
 import { resolveAppAssociations } from "./associations-config";
+import { appSource } from "./native-features";
 import { type ZipEntry, readZip, zipEntry, writeZip } from "./android-zip";
 export { crc32, readZip, writeZip, zipEntry, type ZipEntry } from "./android-zip";
 import { MIN_SDK, windows, exe, androidSdk, buildTools, platformJar, androidNdk, jdk, androidPackageName, androidVersionCode, escapeXml } from "./android-sdk";
@@ -64,9 +65,10 @@ export type AndroidRuntime = "quickjs" | "bun";
 
 /**
  * What every Tarve APK declares: network, background playback, notifications (app.notify, the
- * media notification) and `authenticate()` (USE_BIOMETRIC: granted at install, no prompt).
+ * media notification) and `authenticate()` (USE_BIOMETRIC, granted at install, no prompt).
  * Location is not here: an app that calls getCurrentPosition adds ACCESS_FINE_LOCATION /
- * ACCESS_COARSE_LOCATION (package.json `tarve.android.permissions`).
+ * ACCESS_COARSE_LOCATION (package.json `tarve.android.permissions`). VIBRATE comes with haptics
+ * ({@link usesHaptics}).
  */
 export const DEFAULT_ANDROID_PERMISSIONS = [
   "android.permission.INTERNET",
@@ -77,6 +79,37 @@ export const DEFAULT_ANDROID_PERMISSIONS = [
   "android.permission.USE_BIOMETRIC",
 ] as const;
 
+/**
+ * Whether the app's own code (`go`: its Go module's, {@link goSource}; else the JS app's with
+ * @tarve/core left out) names `vibrate`/`hapticFeedback` (`Vibrate`/`HapticFeedback`), called,
+ * imported under another name or passed along: its APK then declares VIBRATE (granted at
+ * install, no prompt). An app that vibrates only through a plugin or another Go module lists it
+ * in package.json `tarve.android.permissions`.
+ */
+export function usesHaptics(source: string, go: boolean): boolean {
+  return (go ? /\b(?:Vibrate|HapticFeedback)\b/ : /\b(?:vibrate|hapticFeedback)\b/).test(source);
+}
+
+/**
+ * A Go app's own sources: the .go files, as an Android build takes them, of every package of
+ * its module that its main package builds with.
+ */
+export function goSource(entrypoint: string): string {
+  const path = resolve(entrypoint);
+  const directory = path.endsWith(".go") ? dirname(path) : path;
+  // A line a package: its directory and files, tab-separated; empty for one of another module.
+  const listing = execFileSync("go", ["list", "-deps", "-f", "{{if .Module}}{{if .Module.Main}}{{.Dir}}{{range .GoFiles}}\t{{.}}{{end}}{{range .CgoFiles}}\t{{.}}{{end}}{{end}}{{end}}", "."], {
+    cwd: directory,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, GOOS: "android", GOARCH: "arm64", CGO_ENABLED: "1" },
+  });
+  return listing.split("\n").flatMap(line => {
+    const [packageDirectory, ...files] = line.trim() ? line.trimEnd().split("\t") : [];
+    return files.map(file => readFileSync(join(packageDirectory!, file), "utf8"));
+  }).join("\n");
+}
+
 /** `CAMERA` → `android.permission.CAMERA`; a name with a dot (`com.example.READ`) is kept. */
 export function androidPermissionName(name: string): string {
   const trimmed = name.trim();
@@ -84,11 +117,42 @@ export function androidPermissionName(name: string): string {
   return trimmed.includes(".") ? trimmed : `android.permission.${trimmed}`;
 }
 
+/** An adaptive launcher icon (Android 8+): `foreground` and `monochrome` (Android 13 themed icons) are .png layers (108 dp, the middle 66 dp always shown); `background` a .png or a `#rrggbb` colour. */
+export interface AndroidAdaptiveIcon { foreground: string; background: string; monochrome?: string }
+/** The launch splash screen (the SplashScreen API, Android 12+; the background colour alone before): `background` a `#rrggbb` colour, `icon` a .png (288 dp, inside a 192 dp circle). */
+export interface AndroidSplash { background: string; icon?: string }
+/** An App Link: `https://<host>[/<path prefix>]` the app opens instead of the browser, verified through the host's `/.well-known/assetlinks.json` (`autoVerify`). */
+export interface AndroidAppLink { scheme: "https" | "http"; host: string; pathPrefix?: string }
+
+export interface AndroidConfig {
+  permissions: string[];
+  notificationIcon?: string;
+  cleartextTraffic?: boolean;
+  appLinks?: AndroidAppLink[];
+  adaptiveIcon?: AndroidAdaptiveIcon;
+  splash?: AndroidSplash;
+  /** MIME types (`text/plain`, `image/*`) the app takes from Android's share sheet (`app.onShareReceived`). */
+  shareTargets?: string[];
+}
+
+const COLOR = /^#[0-9a-f]{6}$/i;
+const MIME = /^[a-z*][\w.+-]*\/[\w.+*-]+$/i;
+
+/** `https://example.com/items` as an App Link; throws on anything else. */
+export function androidAppLink(url: string, where = "appLinks"): AndroidAppLink {
+  const match = typeof url === "string" ? /^(https?):\/\/(\*\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(\/[^?#\s]*)?$/i.exec(url.trim()) : null;
+  if (!match) throw new TypeError(`package.json ${where}: ${JSON.stringify(url)} is not an https://host[/path] App Link`);
+  const path = match[4] && match[4] !== "/" ? match[4] : undefined;
+  return { scheme: match[1]!.toLowerCase() as "https" | "http", host: `${match[2] ?? ""}${match[3]!.toLowerCase()}`, ...path ? { pathPrefix: path } : {} };
+}
+
 /**
  * package.json `tarve.android` (and `tarve.apps["<entry>"].android` for one entry of a
- * multi-app package): `{ "permissions": ["CAMERA", "RECORD_AUDIO"], "notificationIcon": "bell.png" }`.
+ * multi-app package): `{ "permissions": ["CAMERA", "RECORD_AUDIO"], "notificationIcon": "bell.png",
+ * "appLinks": ["https://example.com/items"], "adaptiveIcon": { "foreground": "fg.png", "background": "#1e293b",
+ * "monochrome": "mono.png" }, "splash": { "background": "#1e293b", "icon": "splash.png" }, "shareTargets": ["text/plain", "image/*"] }`.
  */
-export function androidConfig(entrypoint: string): { permissions: string[]; notificationIcon?: string; cleartextTraffic?: boolean } {
+export function androidConfig(entrypoint: string): AndroidConfig {
   const entry = resolve(entrypoint);
   for (let directory = dirname(entry); ; directory = dirname(directory)) {
     const path = join(directory, "package.json");
@@ -98,9 +162,23 @@ export function androidConfig(entrypoint: string): { permissions: string[]; noti
       const permissions: string[] = [];
       let notificationIcon: string | undefined;
       let cleartextTraffic: boolean | undefined;
+      let appLinks: AndroidAppLink[] | undefined;
+      let adaptiveIcon: AndroidAdaptiveIcon | undefined;
+      let splash: AndroidSplash | undefined;
+      let shareTargets: string[] | undefined;
+      const png = (value: unknown, name: string): string => {
+        if (typeof value !== "string" || !value.toLowerCase().endsWith(".png")) throw new TypeError(`package.json ${name} must be a .png path`);
+        const file = resolve(directory, value);
+        if (!existsSync(file)) throw new Error(`package.json ${name}: ${file} not found`);
+        return file;
+      };
+      const color = (value: unknown, name: string): string => {
+        if (typeof value !== "string" || !COLOR.test(value)) throw new TypeError(`package.json ${name} must be a #rrggbb colour`);
+        return value.toLowerCase();
+      };
       for (const [where, android] of [["tarve.android", tarve?.android], [`tarve.apps["${key}"].android`, (tarve?.apps?.[key] ?? tarve?.apps?.["./" + key])?.android]] as const) {
         if (android === undefined) continue;
-        const { permissions: list, notificationIcon: icon, cleartextTraffic: cleartext } = android as { permissions?: unknown; notificationIcon?: unknown; cleartextTraffic?: unknown };
+        const { permissions: list, notificationIcon: icon, cleartextTraffic: cleartext, appLinks: links, adaptiveIcon: adaptive, splash: splashScreen, shareTargets: targets } = android as Record<string, unknown>;
         if (cleartext !== undefined) {
           if (typeof cleartext !== "boolean") throw new TypeError(`package.json ${where}.cleartextTraffic must be a boolean`);
           cleartextTraffic = cleartext;
@@ -112,11 +190,63 @@ export function androidConfig(entrypoint: string): { permissions: string[]; noti
           notificationIcon = resolve(directory, icon);
           if (!existsSync(notificationIcon)) throw new Error(`Notification icon not found: ${notificationIcon}`);
         }
+        if (links !== undefined) {
+          if (!Array.isArray(links)) throw new TypeError(`package.json ${where}.appLinks must be an array of https:// URLs`);
+          appLinks = links.map(link => androidAppLink(link as string, `${where}.appLinks`));
+        }
+        if (adaptive !== undefined) {
+          const { foreground, background, monochrome } = (adaptive ?? {}) as Record<string, unknown>;
+          adaptiveIcon = {
+            foreground: png(foreground, `${where}.adaptiveIcon.foreground`),
+            background: typeof background === "string" && background.startsWith("#") ? color(background, `${where}.adaptiveIcon.background`) : png(background, `${where}.adaptiveIcon.background`),
+            ...monochrome !== undefined ? { monochrome: png(monochrome, `${where}.adaptiveIcon.monochrome`) } : {},
+          };
+        }
+        if (splashScreen !== undefined) {
+          const { background, icon: splashIcon } = (splashScreen ?? {}) as Record<string, unknown>;
+          splash = { background: color(background, `${where}.splash.background`), ...splashIcon !== undefined ? { icon: png(splashIcon, `${where}.splash.icon`) } : {} };
+        }
+        if (targets !== undefined) {
+          if (!Array.isArray(targets) || targets.some(target => typeof target !== "string" || !MIME.test(target))) throw new TypeError(`package.json ${where}.shareTargets must be MIME types such as "text/plain" or "image/*"`);
+          shareTargets = [...new Set(targets as string[])];
+        }
       }
-      return { permissions, ...notificationIcon ? { notificationIcon } : {}, ...cleartextTraffic ? { cleartextTraffic } : {} };
+      return {
+        permissions, ...notificationIcon ? { notificationIcon } : {}, ...cleartextTraffic ? { cleartextTraffic } : {},
+        ...appLinks?.length ? { appLinks } : {}, ...adaptiveIcon ? { adaptiveIcon } : {}, ...splash ? { splash } : {}, ...shareTargets?.length ? { shareTargets } : {},
+      };
     }
     if (dirname(directory) === directory) return { permissions: [] };
   }
+}
+
+/** One verified VIEW intent-filter per scheme and host (`autoVerify`: Android checks the host's assetlinks.json at install). */
+export function androidAppLinkFilters(links: readonly AndroidAppLink[] = [], indent = "      "): string {
+  const hosts = new Map<string, AndroidAppLink[]>();
+  for (const link of links) hosts.set(`${link.scheme}://${link.host}`, [...hosts.get(`${link.scheme}://${link.host}`) ?? [], link]);
+  return [...hosts.values()].map(group => [
+    `${indent}<intent-filter android:autoVerify="true">`,
+    `${indent}  <action android:name="android.intent.action.VIEW"/>`,
+    `${indent}  <category android:name="android.intent.category.DEFAULT"/>`,
+    `${indent}  <category android:name="android.intent.category.BROWSABLE"/>`,
+    `${indent}  <data android:scheme="${group[0]!.scheme}"/>`,
+    `${indent}  <data android:host="${escapeXml(group[0]!.host)}"/>`,
+    // A host without a path opens every path; otherwise each prefix it lists.
+    ...group.some(link => !link.pathPrefix) ? [] : group.map(link => `${indent}  <data android:pathPrefix="${escapeXml(link.pathPrefix!)}"/>`),
+    `${indent}</intent-filter>`,
+  ].join("\n") + "\n").join("");
+}
+
+/** SEND and SEND_MULTIPLE intent-filters for the MIME types the app takes from the share sheet. */
+export function androidShareFilters(types: readonly string[] = [], indent = "      "): string {
+  if (!types.length) return "";
+  return ["android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE"].map(action => [
+    `${indent}<intent-filter>`,
+    `${indent}  <action android:name="${action}"/>`,
+    `${indent}  <category android:name="android.intent.category.DEFAULT"/>`,
+    ...types.map(type => `${indent}  <data android:mimeType="${escapeXml(type)}"/>`),
+    `${indent}</intent-filter>`,
+  ].join("\n") + "\n").join("");
 }
 
 /** The default notification small icon: a bell (Material Icons, Apache-2.0), white on transparent. */
@@ -137,8 +267,17 @@ export function abisOf(target: AndroidTarget = "android"): AndroidAbi[] {
   return target === "android-arm64" ? ["arm64-v8a"] : target === "android-x64" ? ["x86_64"] : [...ANDROID_ABIS];
 }
 
-export function androidManifest(options: { packageName: string; label: string; versionCode: number; versionName: string; icon: boolean; permissions?: readonly string[]; cleartextTraffic?: boolean; bundle?: boolean; extractNativeLibs?: boolean; protocols?: readonly string[]; fileTypes?: readonly FileTypeAssociation[] }): string {
-  const permissions = [...new Set([...DEFAULT_ANDROID_PERMISSIONS, ...(options.permissions ?? []).map(androidPermissionName)])];
+export function androidManifest(options: {
+  packageName: string; label: string; versionCode: number; versionName: string; icon: boolean; permissions?: readonly string[]; cleartextTraffic?: boolean; bundle?: boolean;
+  extractNativeLibs?: boolean; protocols?: readonly string[]; fileTypes?: readonly FileTypeAssociation[]; appLinks?: readonly AndroidAppLink[]; shareTargets?: readonly string[];
+  /** `tarve dev`: the APK is debuggable (`run-as`, a debugger, profilers); a release build never is. */
+  debuggable?: boolean;
+  /** The app vibrates ({@link usesHaptics}): VIBRATE. */
+  haptics?: boolean;
+}): string {
+  const permissions = [...new Set([
+    ...DEFAULT_ANDROID_PERMISSIONS, ...options.haptics ? ["android.permission.VIBRATE"] : [], ...(options.permissions ?? []).map(androidPermissionName),
+  ])];
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="${options.packageName}"
@@ -150,7 +289,8 @@ ${permissions.map(name => `  <uses-permission android:name="${escapeXml(name)}"/
   <application
       android:label="${escapeXml(options.label)}"${options.icon ? `
       android:icon="@mipmap/ic_launcher"` : ""}
-      android:hasCode="true"${options.cleartextTraffic ? `
+      android:hasCode="true"${options.debuggable ? `
+      android:debuggable="true"` : ""}${options.cleartextTraffic ? `
       android:usesCleartextTraffic="true"` : ""}${options.bundle ? "" : `
       android:extractNativeLibs="${options.extractNativeLibs ? "true" : "false"}"`}>
     <activity
@@ -165,7 +305,7 @@ ${permissions.map(name => `  <uses-permission android:name="${escapeXml(name)}"/
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
-${androidIntentFilters(options.protocols)}${androidFileIntentFilters(options.fileTypes)}    </activity>
+${androidIntentFilters(options.protocols)}${androidAppLinkFilters(options.appLinks)}${androidFileIntentFilters(options.fileTypes)}${androidShareFilters(options.shareTargets)}    </activity>
     <activity android:name="dev.tarve.TarveWebSignIn" android:exported="false" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|density|fontScale|uiMode"/>
     <activity android:name="dev.tarve.TarveFilePicker" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar"
@@ -191,16 +331,15 @@ ${androidIntentFilters(options.protocols)}${androidFileIntentFilters(options.fil
 }
 
 /**
- * The activity's theme: no action bar, and opaque black system bars with light icons. The
- * runtime lays the UI out between the bars, and their icons cannot follow the app's own
- * colors (that needs the UI thread, which a code-free NativeActivity APK has no hook on),
- * so they stay readable over any app.
+ * The activity's theme: no action bar, and black system bars with light icons until the app
+ * draws: then the app's background is behind them (TarveActivity makes them transparent from
+ * Android 11) and TarveSystemBars picks icons that read on it.
  */
-export function androidTheme(): string {
+export function androidTheme(splash?: AndroidSplash): string {
   return `<?xml version="1.0" encoding="utf-8"?>
 <resources>
   <style name="TarveTheme" parent="@android:style/Theme.Material.NoActionBar">
-    <item name="android:windowBackground">@android:color/black</item>
+    <item name="android:windowBackground">${splash ? "@color/tarve_splash_background" : "@android:color/black"}</item>
     <item name="android:statusBarColor">@android:color/black</item>
     <item name="android:navigationBarColor">@android:color/black</item>
     <item name="android:windowLightStatusBar">false</item>
@@ -208,6 +347,79 @@ export function androidTheme(): string {
   </style>
 </resources>
 `;
+}
+
+/**
+ * The theme on Android 12+ (values-v31) with a configured splash: the SplashScreen API's
+ * background and icon, shown from the launch until the app's first frame.
+ */
+export function androidSplashTheme(splash: AndroidSplash): string {
+  return `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <style name="TarveTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:windowBackground">@color/tarve_splash_background</item>
+    <item name="android:statusBarColor">@android:color/black</item>
+    <item name="android:navigationBarColor">@android:color/black</item>
+    <item name="android:windowLightStatusBar">false</item>
+    <item name="android:windowLightNavigationBar">false</item>
+    <item name="android:windowSplashScreenBackground">@color/tarve_splash_background</item>${splash.icon ? `
+    <item name="android:windowSplashScreenAnimatedIcon">@drawable/tarve_splash_icon</item>` : ""}
+  </style>
+</resources>
+`;
+}
+
+/** The colours the resources name: the splash background and an adaptive icon's background colour. */
+export function androidColors(config: Pick<AndroidConfig, "adaptiveIcon" | "splash">): string | undefined {
+  const colors = [
+    ...config.splash ? [["tarve_splash_background", config.splash.background]] : [],
+    ...config.adaptiveIcon?.background.startsWith("#") ? [["tarve_icon_background", config.adaptiveIcon.background]] : [],
+  ];
+  if (!colors.length) return undefined;
+  return `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+${colors.map(([name, value]) => `  <color name="${name}">${value!.toUpperCase().replace("#", "#FF")}</color>`).join("\n")}
+</resources>
+`;
+}
+
+/** mipmap-anydpi-v26/ic_launcher.xml: the adaptive icon's layers (drawable-nodpi/tarve_icon_*.png, or the background colour). */
+export function androidAdaptiveIcon(icon: AndroidAdaptiveIcon): string {
+  const background = icon.background.startsWith("#") ? "@color/tarve_icon_background" : "@drawable/tarve_icon_background";
+  return `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+  <background android:drawable="${background}"/>
+  <foreground android:drawable="@drawable/tarve_icon_foreground"/>${icon.monochrome ? `
+  <monochrome android:drawable="@drawable/tarve_icon_monochrome"/>` : ""}
+</adaptive-icon>
+`;
+}
+
+/**
+ * The APK's resources besides the notification icon: the theme (with the splash on Android 12+),
+ * the colours it names, and the launcher icon: the app icon as a bitmap and, configured, the
+ * adaptive icon over it (Android 8+, every device Tarve runs on).
+ */
+export function writeAndroidResources(resources: string, config: Pick<AndroidConfig, "adaptiveIcon" | "splash">, png: Uint8Array | undefined): void {
+  const write = (directory: string, name: string, data: string | Uint8Array) => {
+    mkdirSync(join(resources, directory), { recursive: true });
+    writeFileSync(join(resources, directory, name), data);
+  };
+  write("values", "styles.xml", androidTheme(config.splash));
+  const colors = androidColors(config);
+  if (colors) write("values", "colors.xml", colors);
+  if (config.splash) {
+    write("values-v31", "styles.xml", androidSplashTheme(config.splash));
+    if (config.splash.icon) write("drawable-nodpi", "tarve_splash_icon.png", readFileSync(config.splash.icon));
+  }
+  if (png) write("mipmap", "ic_launcher.png", png);
+  const adaptive = config.adaptiveIcon;
+  if (adaptive) {
+    write("mipmap-anydpi-v26", "ic_launcher.xml", androidAdaptiveIcon(adaptive));
+    write("drawable-nodpi", "tarve_icon_foreground.png", readFileSync(adaptive.foreground));
+    if (!adaptive.background.startsWith("#")) write("drawable-nodpi", "tarve_icon_background.png", readFileSync(adaptive.background));
+    if (adaptive.monochrome) write("drawable-nodpi", "tarve_icon_monochrome.png", readFileSync(adaptive.monochrome));
+  }
 }
 
 function isGoApp(entrypoint: string): boolean {
@@ -501,21 +713,20 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
       label: metadata.name,
       versionCode: androidVersionCode(metadata.version),
       versionName: metadata.version ?? "1.0",
-      icon: !!images?.png,
+      icon: !!images?.png || !!config.adaptiveIcon,
       permissions,
       cleartextTraffic: config.cleartextTraffic,
       bundle,
       extractNativeLibs: bun,
+      appLinks: config.appLinks,
+      shareTargets: config.shareTargets,
+      debuggable: options.dev,
+      haptics: usesHaptics(go ? goSource(options.entrypoint) : await appSource(options.entrypoint), go),
       ...(({ protocols, fileTypes }) => ({ protocols, fileTypes }))(resolveAppAssociations(options.entrypoint, { protocols: options.protocols })),
     }));
     const aapt2 = join(tools, exe("aapt2"));
     const resources = join(temporary, "res");
-    mkdirSync(join(resources, "values"), { recursive: true });
-    writeFileSync(join(resources, "values", "styles.xml"), androidTheme());
-    if (images?.png) {
-      mkdirSync(join(resources, "mipmap"), { recursive: true });
-      writeFileSync(join(resources, "mipmap", "ic_launcher.png"), images.png);
-    }
+    writeAndroidResources(resources, config, images?.png);
     // The status bar draws a notification's small icon from its alpha only: a colored launcher
     // icon would be a white square, so notifications get a white-on-transparent one.
     mkdirSync(join(resources, "drawable"), { recursive: true });

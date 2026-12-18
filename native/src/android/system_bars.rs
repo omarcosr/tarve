@@ -1,21 +1,48 @@
 //! The system bar icons follow the window's background (`dev.tarve.TarveSystemBars`): dark
-//! icons over a light app, light icons over a dark one.
+//! icons over a light app, light icons over a dark one, unless the app chose them
+//! (`setSystemBars({ icons })`; `crate::device::system_bar_look`).
 
 use super::with_env;
 use jni::objects::{JClass, JValue};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-/// 0 unset, 1 light background, 2 dark background.
+/// What the bars show: 0 unset, 1 light, 2 dark.
 static APPLIED: AtomicU8 = AtomicU8::new(0);
+/// The window's background (RGBA), opaque black until the first frame.
+static BACKGROUND: AtomicU32 = AtomicU32::new(0x0000_00ff);
+/// What the app chose: 0 follow the background, 1 light icons, 2 dark icons.
+static ICONS: AtomicU8 = AtomicU8::new(0);
 
 /// Sets the bars for a window background (`#rrggbb[aa]`); a call with the same answer is free.
 pub(crate) fn follow_background(background: &str) {
-    let light = is_light(background);
+    let rgba = crate::tree::color(background).to_rgba8();
+    BACKGROUND.store(
+        u32::from_be_bytes([rgba.r, rgba.g, rgba.b, rgba.a]),
+        Ordering::Relaxed,
+    );
+    let _ = apply();
+}
+
+/// The app's choice of icons: 1 light (for a dark background), 2 dark, 0 back to following
+/// the background.
+pub(crate) fn set_icons(icons: u8) -> Result<(), String> {
+    ICONS.store(icons, Ordering::Relaxed);
+    apply()
+}
+
+fn apply() -> Result<(), String> {
+    let background = BACKGROUND.load(Ordering::Relaxed).to_be_bytes();
+    let light = crate::device::system_bar_look(background, ICONS.load(Ordering::Relaxed));
     let state = if light { 1 } else { 2 };
     if APPLIED.swap(state, Ordering::Relaxed) == state {
-        return;
+        return Ok(());
     }
-    let result = with_env(|env, activity| {
+    set_bars(light).inspect_err(|_| APPLIED.store(0, Ordering::Relaxed))
+}
+
+/// Light bars (dark icons) or dark ones (light icons).
+fn set_bars(light: bool) -> Result<(), String> {
+    with_env(|env, activity| {
         let loader = env
             .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
             .l()?;
@@ -30,29 +57,10 @@ pub(crate) fn follow_background(background: &str) {
             .l()?;
         env.call_static_method(
             JClass::from(class),
-            "setLight",
+            "setIcons",
             "(Landroid/app/Activity;Z)V",
             &[JValue::Object(activity), JValue::Bool(u8::from(light))],
         )?;
         Ok(())
-    });
-    if result.is_err() {
-        APPLIED.store(0, Ordering::Relaxed);
-    }
-}
-
-/// Relative luminance above the middle grey: dark icons read on it.
-fn is_light(background: &str) -> bool {
-    let color = crate::tree::color(background).to_rgba8();
-    let channel = |c: u8| {
-        let c = f32::from(c) / 255.0;
-        if c <= 0.039_28 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let luminance =
-        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
-    color.a > 0 && luminance > 0.4
+    })
 }

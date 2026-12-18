@@ -54,6 +54,24 @@ export interface AndroidHost {
   random(size: number): Uint8Array;
   /** Resolved through `__tarveFetchDone(id, …)`; headers are flattened name/value pairs. */
   fetch(id: number, method: string, url: string, headers: string[], body?: Uint8Array): void;
+
+  /**
+   * A WebSocket connection (native/src/websocket.rs): its events come through
+   * `__tarveWebSocketEvent(id, …)`, ending with "close". Headers are flattened name/value pairs.
+   */
+  wsOpen(id: number, url: string, protocols: string[], headers: string[]): void;
+  /** False once the connection is not open. */
+  wsSend(id: number, text: boolean, data: Uint8Array): boolean;
+  /** `opening`: the app closed before "open" arrived, which fails the connection. */
+  wsClose(id: number, opening: boolean, code?: number, reason?: string): void;
+  /** Message bytes queued and not yet sent. */
+  wsBuffered(id: number): number;
+
+  /** Starts an inotify watch (native/src/fs_watch.rs); throws like readFile ("ENOENT: …"). Changes come through `__tarveWatchEvent(id, eventType, filename)`. */
+  watch(id: number, path: string, recursive: boolean, persistent: boolean): void;
+  /** Whether the watch keeps the app running (`ref()`/`unref()`). */
+  watchRef(id: number, referenced: boolean): void;
+  unwatch(id: number): void;
 }
 
 declare const __tarveHost: AndroidHost;

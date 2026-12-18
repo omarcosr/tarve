@@ -124,6 +124,19 @@ impl App {
         self.events.push(event);
     }
 
+    /// `setSystemBars` (crate::device). Laying out edge to edge (or no longer) moves the UI at once.
+    pub(super) fn system_bars(&mut self, request: &crate::protocol::requests::SystemBars) {
+        let event = crate::device::system_bars(request);
+        if event["supported"] == json!(true)
+            && request.edge_to_edge.is_some()
+            && let Some(window) = &self.window
+        {
+            self.tree.dirty.layout = true;
+            request_frame(window);
+        }
+        self.events.push(event);
+    }
+
     /// `getCurrentPosition` / `watchPosition` (crate::device); answers arrive later.
     pub(super) fn location(&mut self, request: crate::protocol::requests::Location) {
         crate::device::location(request, self.events.clone());

@@ -3,12 +3,19 @@
 //! `android/device.rs` (Java in packages/core/android/java), Windows through WinRT (DataTransfer
 //! share UI, `Geolocator`, Windows Hello). Elsewhere each request answers `supported: false`.
 //! `TARVE_DEVICE=fake` swaps every platform for the deterministic `fake` provider (tests, CI).
+//! The phone services (vibration, haptics, orientation, system bars, photo picker) are in `mobile`.
 mod fake;
+mod mobile;
 #[cfg(target_os = "linux")]
 mod secret_service;
 mod secure;
 mod speech;
 
+#[cfg(target_os = "android")]
+pub(crate) use mobile::{covered, pick_media_event, safe_area_event, system_bar_look};
+pub(crate) use mobile::{
+    haptic_feedback, orientation, pick_media, read_content, system_bars, vibrate,
+};
 pub(crate) use secure::{keep_alive, secure_store_request};
 pub(crate) use speech::{speech, speech_event};
 

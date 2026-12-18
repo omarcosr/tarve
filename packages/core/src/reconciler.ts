@@ -23,7 +23,7 @@ import { DIV_SHORTHANDS, expandIntrinsic, innerSectioning, noteCompiledNodes, SE
 import { compileSceneNode, SCENE_ENTITY_KINDS, SCENE_KINDS } from "./scene";
 import { sameValue } from "./reconciler/diff";
 import { ARIA_PROPS, setAria } from "./reconciler/aria";
-import { environmentKey, initialViewport, setViewportHook } from "./viewport";
+import { environmentKey, initialViewport, safeAreaKey, setViewportHook } from "./viewport";
 import { BREAKPOINTS, foldsAt, foldVariants, logicalSide, type Position, type VariantContext } from "./reconciler/variants";
 
 const isPrimitive = (child: Child): child is string | number => typeof child === "string" || typeof child === "number";
@@ -91,6 +91,8 @@ export interface CompiledTree {
   readsViewportSize?: boolean;
   /** The environment key the render read (viewport.ts), when it read one: a change re-renders. */
   environment?: string;
+  /** The safe area `viewport()` gave the render (`safeAreaKey`), when it read one: a change re-renders. */
+  safeArea?: string;
   /** Ids of controls rendered with `autoFocus`: the app focuses each once, when it first appears. */
   autoFocus?: string[];
   /** The handlers of each node that has a `ref` (it, and the instance it renders in). */
@@ -676,7 +678,7 @@ export function compileTree(
     const width = viewportWidth(), height = viewportHeight();
     let passed = 0;
     for (let index = 0; index < BREAKPOINTS.length; index++) if (width >= BREAKPOINTS[index]![1]) passed++;
-    return `${passed}|${height > width ? "p" : "l"}|${environmentKey()}${exact ? `|${width}x${height}` : ""}`;
+    return `${passed}|${height > width ? "p" : "l"}|${environmentKey()}${exact ? `|${width}x${height}|${safeAreaKey()}` : ""}`;
   };
   // The theme focus ring most interactive nodes use, built once per theme; resolveThemeStyle copies it.
   let focusRingTheme: ThemeDefinition | undefined, focusRing: Record<string, unknown> = {};

@@ -2,6 +2,7 @@ package tarve
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"runtime"
@@ -13,7 +14,8 @@ import (
 
 // ViewportInfo is the window and system the UI renders for, as @tarve/core viewport():
 // the content size and orientation, the pointer (a finger or a mouse), the system text
-// size and whether to animate. Reading it in a view renders the view again when it changes.
+// size, whether to animate, and what covers the window's edges. Reading it in a view renders
+// the view again when it changes.
 type ViewportInfo struct {
 	Width, Height float64
 	// Orientation is "portrait" (height above width) or "landscape".
@@ -24,6 +26,63 @@ type ViewportInfo struct {
 	FontScale float64
 	// ReducedMotion: the system asks for no animation; the runtime already skips transitions.
 	ReducedMotion bool
+	// SafeArea is what covers each edge of the window (px): on Android the system bars, the
+	// display cutout and the keyboard, each side's largest. The layout keeps the UI inside it,
+	// unless SetSystemBars(SystemBarsOptions{EdgeToEdge: …}) lays it out under them, for the app
+	// to keep clear of this. Zero on desktops, whose windows nothing covers.
+	SafeArea EdgeInsets
+	// Insets are the parts of SafeArea.
+	Insets ViewportInsets
+}
+
+// EdgeInsets is how far something covers each edge of the window, in px.
+type EdgeInsets struct{ Top, Right, Bottom, Left float64 }
+
+// ViewportInsets are what covers the window's edges, each part on its own.
+type ViewportInsets struct {
+	// SystemBars are the status and navigation bars (zero while hidden).
+	SystemBars EdgeInsets
+	// DisplayCutout is the camera cutout or notch.
+	DisplayCutout EdgeInsets
+	// Keyboard is the soft keyboard (IME), while it is up.
+	Keyboard EdgeInsets
+}
+
+// safeArea is what covers the window (Android "safeArea" events); zero until one came.
+var safeArea struct {
+	area   EdgeInsets
+	insets ViewportInsets
+}
+
+func edgeInsets(v any) EdgeInsets {
+	m, _ := v.(map[string]any)
+	side := func(k string) float64 {
+		if f, ok := num(m[k]); ok && f > 0 && !math.IsInf(f, 0) {
+			return f
+		}
+		return 0
+	}
+	return EdgeInsets{Top: side("top"), Right: side("right"), Bottom: side("bottom"), Left: side("left")}
+}
+
+// setSafeArea applies a native "safeArea" event; true when it changed.
+func setSafeArea(ev map[string]any) bool {
+	environmentMu.Lock()
+	defer environmentMu.Unlock()
+	area := edgeInsets(ev["safeArea"])
+	insets := ViewportInsets{SystemBars: edgeInsets(ev["systemBars"]), DisplayCutout: edgeInsets(ev["displayCutout"]), Keyboard: edgeInsets(ev["keyboard"])}
+	if area == safeArea.area && insets == safeArea.insets {
+		return false
+	}
+	safeArea.area, safeArea.insets = area, insets
+	return true
+}
+
+// safeAreaKey changes whenever the safe area does: views that read Viewport() render again.
+func safeAreaKey() string {
+	environmentMu.Lock()
+	defer environmentMu.Unlock()
+	return fmt.Sprintf("%v|%v", safeArea.area, safeArea.insets)
 }
 
 type viewportEnvironment struct {
@@ -109,7 +168,7 @@ func Viewport() ViewportInfo {
 		orientation = "portrait"
 	}
 	return ViewportInfo{Width: size.Width, Height: size.Height, Orientation: orientation, Pointer: environment.pointer,
-		FontScale: environment.fontScale, ReducedMotion: environment.reducedMotion}
+		FontScale: environment.fontScale, ReducedMotion: environment.reducedMotion, SafeArea: safeArea.area, Insets: safeArea.insets}
 }
 
 // readEnvironment is the environment the variants fold against, noting the read.
@@ -432,14 +491,17 @@ func (c *compiler) viewportKey(exact bool) string {
 	}
 	key := fmt.Sprintf("%d|%s|%s", breakpointOf(w), orientation, environmentKey())
 	if exact {
-		key += fmt.Sprintf("|%vx%v", w, h)
+		key += fmt.Sprintf("|%vx%v|%s", w, h, safeAreaKey())
 	}
 	return key
 }
 
-// viewportEvent applies "environment" and "systemAppearance" events and the root's "size" events;
-// true when the committed view read what changed and renders again.
+// viewportEvent applies "environment", "systemAppearance" and "safeArea" events and the root's
+// "size" events; true when the committed view read what changed and renders again.
 func (a *App) viewportEvent(kind string, ev map[string]any) bool {
+	if kind == "safeArea" {
+		return setSafeArea(ev) && !a.ended && a.committed != nil && a.committed.SafeArea != "" && a.committed.SafeArea != safeAreaKey()
+	}
 	if kind == "environment" || kind == "systemAppearance" {
 		var changed bool
 		if kind == "environment" {

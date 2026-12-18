@@ -1,9 +1,11 @@
 package dev.tarve;
 
+import android.app.Activity;
 import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Color;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
@@ -15,7 +17,9 @@ import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -32,16 +36,21 @@ import java.util.List;
  * system asks the app to open. The launch's VIEW intent (onCreate) and every later one
  * (onNewIntent: the activity is singleTask) go to the runtime as `open` events
  * (native/src/android/open_intent.rs), which become `app.onOpenUrl` / `app.onOpenFiles`. A
- * `content://` or `file://` document is copied into the app's cache and its path reported.
+ * `content://` document is copied into the app's cache and its path reported.
  * Opens that arrive before the runtime started wait here until it calls {@link #attach}.
- * The window's insets (system bars, display cutout, keyboard) go to the runtime too
- * (native/src/android/insets.rs): edge-to-edge, the native content rect no longer excludes them.
+ * Content shared to the app (SEND and SEND_MULTIPLE: text, links, images, files), when the app
+ * declared share targets, goes the same way as `shareReceived` events, its streams copied into
+ * the cache like opened documents.
+ * From Android 11 the window draws under the bars and the display cutout, which are
+ * transparent, and its insets (system bars, display cutout, keyboard) go to the runtime
+ * (native/src/android/insets.rs): the native content rect no longer excludes them.
  * A text field with keyboard hints (inputMode, enterKeyHint…) types through {@link EditorView}
  * (native/src/android/editor.rs).
  */
 public class TarveActivity extends NativeActivity {
     static native void nativeOpen(String[] urls, String[] files, boolean initial);
-    static native void nativeInsets(int left, int top, int right, int bottom);
+    static native void nativeShared(String type, String text, String subject, String[] files, boolean initial);
+    static native void nativeInsets(int[] insets);
     static native void nativeText(String text);
     static native void nativeCompose(int session, String text);
     static native void nativeCommit(int session, String text);
@@ -57,12 +66,30 @@ public class TarveActivity extends NativeActivity {
     private static final Object lock = new Object();
     private static boolean attached;
     private static final List<Object[]> pending = new ArrayList<Object[]>();
+    /**
+     * The activity was resumed in this process. Until then a new intent is the one the process
+     * started for: a killed app's activity, restored from Recents, takes its link or share in
+     * onNewIntent, and that is the launch's.
+     */
+    private static boolean resumed;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        drawUnderBars();
         watchInsets();
         // A re-created activity already reported its intent.
         if (state == null) open(getIntent(), true);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+    }
+
+    /** `pickMedia`: the picker's grants belong to this activity, so they last while the app runs. */
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (request == TarveMediaPicker.REQUEST) TarveMediaPicker.result(result, data);
+        else super.onActivityResult(request, result, data);
     }
 
     /**
@@ -103,11 +130,17 @@ public class TarveActivity extends NativeActivity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        open(intent, false);
+        open(intent, !resumed);
     }
 
     private void open(Intent intent, final boolean initial) {
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        if (intent == null) return;
+        if (Intent.ACTION_SEND.equals(intent.getAction()) || Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+            if (shareTarget(intent)) shared(intent, initial);
+            else Log.w("tarve", "ignored a share of " + intent.getType() + ": package.json tarve.android.shareTargets does not take it");
+            return;
+        }
+        if (!Intent.ACTION_VIEW.equals(intent.getAction())) return;
         final Uri uri = intent.getData();
         if (uri == null) return;
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
@@ -128,6 +161,56 @@ public class TarveActivity extends NativeActivity {
         }, "tarve-open").start();
     }
 
+    /**
+     * Whether the app declared a share target (package.json `shareTargets`) for the share's
+     * action and type: the activity is exported, so an explicit intent reaches it without
+     * matching any filter.
+     */
+    private boolean shareTarget(Intent intent) {
+        if (intent.getType() == null) return false;
+        Intent probe = new Intent(intent.getAction()).setType(intent.getType()).setPackage(getPackageName());
+        return !getPackageManager().queryIntentActivities(probe, 0).isEmpty();
+    }
+
+    /** What another app shared: its text and subject, and each stream copied into the cache (off the UI thread). */
+    @SuppressWarnings("deprecation")
+    private void shared(Intent intent, final boolean initial) {
+        final String type = intent.getType() == null ? "" : intent.getType();
+        CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        final String body = text == null ? null : text.toString();
+        final String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        final List<Uri> streams = new ArrayList<Uri>();
+        if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+            ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (list != null) streams.addAll(list);
+        } else {
+            Uri stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (stream != null) streams.add(stream);
+        }
+        // Some apps put the streams only in the clip data.
+        if (streams.isEmpty() && intent.getClipData() != null) {
+            for (int i = 0; i < intent.getClipData().getItemCount(); i++) {
+                Uri uri = intent.getClipData().getItemAt(i).getUri();
+                if (uri != null) streams.add(uri);
+            }
+        }
+        final Context context = getApplicationContext();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                List<String> files = new ArrayList<String>();
+                for (Uri uri : streams) {
+                    try {
+                        files.add(copyIn(context, uri));
+                    } catch (Exception error) {
+                        Log.w("tarve", "could not read shared " + uri + ": " + error);
+                    }
+                }
+                if (body == null && subject == null && files.isEmpty()) return;
+                deliverShared(type, body, subject, files.toArray(new String[0]), initial);
+            }
+        }, "tarve-shared").start();
+    }
+
     private static void deliver(String[] urls, String[] files, boolean initial) {
         synchronized (lock) {
             if (!attached) {
@@ -138,7 +221,17 @@ public class TarveActivity extends NativeActivity {
         try { nativeOpen(urls, files, initial); } catch (UnsatisfiedLinkError ignored) { }
     }
 
-    /** Called by the runtime once `nativeOpen` is registered and the app can take events. */
+    private static void deliverShared(String type, String text, String subject, String[] files, boolean initial) {
+        synchronized (lock) {
+            if (!attached) {
+                pending.add(new Object[] { type, text, subject, files, initial });
+                return;
+            }
+        }
+        try { nativeShared(type, text, subject, files, initial); } catch (UnsatisfiedLinkError ignored) { }
+    }
+
+    /** Called by the runtime once `nativeOpen` and `nativeShared` are registered and the app can take events. */
     static void attach() {
         List<Object[]> queued;
         synchronized (lock) {
@@ -146,7 +239,10 @@ public class TarveActivity extends NativeActivity {
             queued = new ArrayList<Object[]>(pending);
             pending.clear();
         }
-        for (Object[] open : queued) nativeOpen((String[]) open[0], (String[]) open[1], (Boolean) open[2]);
+        for (Object[] open : queued) {
+            if (open.length == 3) nativeOpen((String[]) open[0], (String[]) open[1], (Boolean) open[2]);
+            else nativeShared((String) open[0], (String) open[1], (String) open[2], (String[]) open[3], (Boolean) open[4]);
+        }
     }
 
     /** Before API 30 the content rect already excludes the bars and the keyboard (no edge-to-edge). */
@@ -154,14 +250,45 @@ public class TarveActivity extends NativeActivity {
         if (Build.VERSION.SDK_INT < 30) return;
         getWindow().getDecorView().setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override public WindowInsets onApplyWindowInsets(View view, WindowInsets windowInsets) {
-                Insets covered = windowInsets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                Insets bars = windowInsets.getInsets(WindowInsets.Type.systemBars());
+                Insets cutout = windowInsets.getInsets(WindowInsets.Type.displayCutout());
+                Insets ime = windowInsets.getInsets(WindowInsets.Type.ime());
                 synchronized (insetsLock) {
-                    insets = new int[] { covered.left, covered.top, covered.right, covered.bottom };
+                    insets = new int[] {
+                        bars.left, bars.top, bars.right, bars.bottom,
+                        cutout.left, cutout.top, cutout.right, cutout.bottom,
+                        ime.left, ime.top, ime.right, ime.bottom,
+                    };
                     if (insetsAttached) sendInsets();
                 }
                 return view.onApplyWindowInsets(windowInsets);
             }
         });
+    }
+
+    /**
+     * From Android 11 the window draws under transparent bars and into the display cutout, as
+     * Android 15 has every app targeting API 35 do: the app's background shows behind the bars,
+     * so icons that follow it read, and the runtime lays out inside the insets it hears.
+     */
+    private void drawUnderBars() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        Window window = getWindow();
+        window.setDecorFitsSystemWindows(false);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        WindowManager.LayoutParams attributes = window.getAttributes();
+        attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        window.setAttributes(attributes);
+    }
+
+    /**
+     * `setSystemBars({ edgeToEdge: true })`: from Android 11 the window already draws under the
+     * bars and the cutout ({@link #drawUnderBars}). False before, whose insets this activity
+     * does not read.
+     */
+    static boolean edgeToEdge(Activity activity) {
+        return Build.VERSION.SDK_INT >= 30;
     }
 
     /** Called by the runtime once `nativeInsets` is registered: the insets so far, then every change. */
@@ -174,7 +301,7 @@ public class TarveActivity extends NativeActivity {
 
     private static void sendInsets() {
         if (insets == null) return;
-        try { nativeInsets(insets[0], insets[1], insets[2], insets[3]); } catch (UnsatisfiedLinkError ignored) { }
+        try { nativeInsets(insets); } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /**
@@ -330,9 +457,13 @@ public class TarveActivity extends NativeActivity {
         }
     }
 
-    /** A document's bytes in the app's cache (`opened/<hash>/<display name>`), as a path the app can read. */
+    /**
+     * A `content://` document's bytes in the app's cache (`opened/<hash>/<display name>`), as a
+     * path the app can read. A `file://` one is refused: its path could name the app's own
+     * private files, and no app can hand out a file:// URI since Android 7.
+     */
     static String copyIn(Context context, Uri uri) throws Exception {
-        if ("file".equals(uri.getScheme()) && uri.getPath() != null && new File(uri.getPath()).canRead()) return uri.getPath();
+        if (!"content".equals(uri.getScheme())) throw new java.io.IOException("only content:// documents are taken, not " + uri.getScheme() + "://");
         File directory = new File(context.getCacheDir(), "opened/" + Integer.toHexString(uri.toString().hashCode()));
         directory.mkdirs();
         String name = displayName(context, uri);

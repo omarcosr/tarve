@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_ANDROID_PERMISSIONS, abisOf, androidConfig, androidManifest, androidPackageName, androidPermissionName, androidVersionCode, appBundleModule, crc32, readZip, writeZip, zipEntry } from "./android-build";
+import { DEFAULT_ANDROID_PERMISSIONS, abisOf, androidAppLink, androidConfig, androidManifest, androidPackageName, androidPermissionName, androidVersionCode, appBundleModule, crc32, goSource, readZip, usesHaptics, writeAndroidResources, writeZip, zipEntry } from "./android-build";
 
 describe("Android APK metadata", () => {
   test("package names come from the app id, else the name", () => {
@@ -62,7 +62,7 @@ describe("Android APK metadata", () => {
       expect(androidConfig(join(directory, "a.tsx")).permissions).toEqual(["CAMERA"]);
       expect(androidConfig(join(directory, "b.tsx")).permissions).toEqual(["CAMERA", "RECORD_AUDIO"]);
       writeFileSync(join(directory, "package.json"), JSON.stringify({ tarve: { android: { permissions: "CAMERA" } } }));
-      expect(() => androidConfig(join(directory, "a.tsx"))).toThrow(TypeError);
+      expect(() => androidConfig(join(directory, "a.tsx"))).toThrow("package.json tarve.android.permissions must be an array of strings");
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -75,6 +75,115 @@ describe("Android APK metadata", () => {
     expect(activity).toContain('<data android:mimeType="text/markdown"/>');
     expect(activity).toContain('<data android:pathPattern=".*\\\\.tarvenote"/>');
     expect(activity.match(/<data android:scheme="content"\/>/g)).toHaveLength(2);
+  });
+
+  test("App Links are verified VIEW filters per host, share targets SEND filters, and only a dev APK is debuggable", () => {
+    const links = ["https://example.com/items", "https://example.com/users", "https://*.example.org", "http://old.example.net/"].map(link => androidAppLink(link));
+    expect(links).toEqual([
+      { scheme: "https", host: "example.com", pathPrefix: "/items" }, { scheme: "https", host: "example.com", pathPrefix: "/users" },
+      { scheme: "https", host: "*.example.org" }, { scheme: "http", host: "old.example.net" },
+    ]);
+    for (const bad of ["example.com", "myapp://x", "https://example.com?x=1", "https://localhost/"]) expect(() => androidAppLink(bad)).toThrow(TypeError);
+    const manifest = androidManifest({ packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false, appLinks: links, shareTargets: ["text/plain", "image/*"] });
+    const filters = [...manifest.matchAll(/<intent-filter[^>]*>[\s\S]*?<\/intent-filter>/g)].map(match => match[0]);
+    const verified = filters.filter(filter => filter.includes('android:autoVerify="true"'));
+    expect(verified).toHaveLength(3);
+    expect(verified[0]).toContain('<data android:host="example.com"/>');
+    expect(verified[0]!.match(/android:pathPrefix="([^"]+)"/g)).toEqual(['android:pathPrefix="/items"', 'android:pathPrefix="/users"']);
+    expect(verified[1]).toContain('<data android:host="*.example.org"/>');
+    expect(verified[1]).not.toContain("pathPrefix");
+    for (const filter of verified) expect(filter).toContain('<category android:name="android.intent.category.BROWSABLE"/>');
+    const sends = filters.filter(filter => filter.includes("android.intent.action.SEND"));
+    expect(sends.map(filter => /action android:name="([^"]+)"/.exec(filter)![1])).toEqual(["android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE"]);
+    for (const filter of sends) expect(filter).toContain('<data android:mimeType="image/*"/>');
+    expect(manifest).not.toContain("android:debuggable");
+    expect(androidManifest({ packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false, debuggable: true })).toContain('android:debuggable="true"');
+  });
+
+  test("only an app that vibrates declares VIBRATE", () => {
+    const vibrate = '<uses-permission android:name="android.permission.VIBRATE"/>';
+    expect(androidManifest({ packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false })).not.toContain(vibrate);
+    expect(androidManifest({ packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false, haptics: true })).toContain(vibrate);
+    expect(usesHaptics('import { vibrate } from "@tarve/core";\nvibrate([80, 60]);', false)).toBe(true);
+    expect(usesHaptics('await app.hapticFeedback("confirm");', false)).toBe(true);
+    expect(usesHaptics('app.share({ text: "hi" }); const vibrated = false;', false)).toBe(false);
+    expect(usesHaptics('import { vibrate as buzz } from "@tarve/core";\nbuzz([80]);', false)).toBe(true);
+    expect(usesHaptics("const { hapticFeedback: tap } = app;\ntap(\"confirm\");", false)).toBe(true);
+    expect(usesHaptics("a.Vibrate(200, 100)", true)).toBe(true);
+    expect(usesHaptics("a.HapticFeedback(\"confirm\")", true)).toBe(true);
+    expect(usesHaptics("buzz := a.Vibrate\nbuzz(80)", true)).toBe(true);
+    expect(usesHaptics("a.Share(tarve.ShareOptions{})", true)).toBe(false);
+  });
+
+  test("a Go app's haptics count from any package of its module the app builds with", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tarve-android-go-haptics-"));
+    try {
+      writeFileSync(join(directory, "go.mod"), "module example.com/buzzer\n\ngo 1.25.0\n");
+      writeFileSync(join(directory, "main.go"), 'package main\n\nimport "example.com/buzzer/feel"\n\nfunc main() { feel.Tap() }\n');
+      mkdirSync(join(directory, "feel"));
+      writeFileSync(join(directory, "feel", "feel.go"), "package feel\n\ntype device struct{}\n\nfunc (device) Vibrate(pattern ...float64) {}\n\n// Tap vibrates once.\nfunc Tap() { device{}.Vibrate(80) }\n");
+      mkdirSync(join(directory, "unused"));
+      writeFileSync(join(directory, "unused", "unused.go"), "package unused\n\nfunc HapticFeedback() {}\n");
+      const source = goSource(directory);
+      expect(source).toContain("device{}.Vibrate(80)");
+      expect(source).not.toContain("func HapticFeedback()");
+      expect(usesHaptics(source, true)).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("package.json adaptive icon, splash, App Links and share targets become resources and filters", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tarve-android-resources-"));
+    try {
+      for (const name of ["fg.png", "mono.png", "bg.png", "splash.png"]) writeFileSync(join(directory, name), new Uint8Array([0x89, 0x50, 0x4e, 0x47, name.length]));
+      writeFileSync(join(directory, "package.json"), JSON.stringify({ tarve: { android: {
+        appLinks: ["https://example.com/items"], shareTargets: ["text/plain", "image/*", "text/plain"],
+        adaptiveIcon: { foreground: "fg.png", background: "#1E293B", monochrome: "mono.png" },
+        splash: { background: "#0f172a", icon: "splash.png" },
+      } } }));
+      const config = androidConfig(join(directory, "app.tsx"));
+      expect(config).toEqual({
+        permissions: [], appLinks: [{ scheme: "https", host: "example.com", pathPrefix: "/items" }], shareTargets: ["text/plain", "image/*"],
+        adaptiveIcon: { foreground: join(directory, "fg.png"), background: "#1e293b", monochrome: join(directory, "mono.png") },
+        splash: { background: "#0f172a", icon: join(directory, "splash.png") },
+      });
+      const resources = join(directory, "res");
+      writeAndroidResources(resources, config, new Uint8Array([1]));
+      const read = (path: string) => readFileSync(join(resources, path), "utf8");
+      expect(read("mipmap-anydpi-v26/ic_launcher.xml")).toContain('<background android:drawable="@color/tarve_icon_background"/>');
+      expect(read("mipmap-anydpi-v26/ic_launcher.xml")).toContain('<monochrome android:drawable="@drawable/tarve_icon_monochrome"/>');
+      expect([...readFileSync(join(resources, "drawable-nodpi/tarve_icon_foreground.png"))]).toEqual([0x89, 0x50, 0x4e, 0x47, 6]);
+      expect(existsSync(join(resources, "mipmap/ic_launcher.png"))).toBe(true);
+      expect(read("values/colors.xml")).toContain('<color name="tarve_icon_background">#FF1E293B</color>');
+      expect(read("values/colors.xml")).toContain('<color name="tarve_splash_background">#FF0F172A</color>');
+      expect(read("values/styles.xml")).toContain('<item name="android:windowBackground">@color/tarve_splash_background</item>');
+      expect(read("values-v31/styles.xml")).toContain('<item name="android:windowSplashScreenAnimatedIcon">@drawable/tarve_splash_icon</item>');
+      expect(read("values-v31/styles.xml")).toContain('<item name="android:windowSplashScreenBackground">@color/tarve_splash_background</item>');
+      // An image background, and no splash: the theme stays black and v31 keeps the system's own.
+      const plain = join(directory, "plain");
+      writeAndroidResources(plain, { adaptiveIcon: { foreground: join(directory, "fg.png"), background: join(directory, "bg.png") } }, undefined);
+      expect(readFileSync(join(plain, "mipmap-anydpi-v26/ic_launcher.xml"), "utf8")).toContain('<background android:drawable="@drawable/tarve_icon_background"/>');
+      expect(existsSync(join(plain, "values-v31"))).toBe(false);
+      expect(existsSync(join(plain, "values/colors.xml"))).toBe(false);
+      expect(readFileSync(join(plain, "values/styles.xml"), "utf8")).toContain("@android:color/black");
+
+      const malformed: [Record<string, unknown>, string][] = [
+        [{ splash: { background: "navy" } }, "tarve.android.splash.background must be a #rrggbb colour"],
+        [{ adaptiveIcon: { foreground: "missing.png", background: "#000000" } }, "tarve.android.adaptiveIcon.foreground: "],
+        [{ adaptiveIcon: { foreground: "fg.png", background: "#000000", monochrome: "mono.jpg" } }, "tarve.android.adaptiveIcon.monochrome must be a .png path"],
+        [{ shareTargets: ["text"] }, "tarve.android.shareTargets must be MIME types"],
+        [{ appLinks: ["ftp://x.y"] }, "tarve.android.appLinks: \"ftp://x.y\" is not an https://host[/path] App Link"],
+        [{ cleartextTraffic: "yes" }, "tarve.android.cleartextTraffic must be a boolean"],
+        [{ notificationIcon: "bell.svg" }, "tarve.android.notificationIcon must be a .png path"],
+      ];
+      for (const [android, message] of malformed) {
+        writeFileSync(join(directory, "package.json"), JSON.stringify({ tarve: { android } }));
+        expect(() => androidConfig(join(directory, "app.tsx"))).toThrow(`package.json ${message}`);
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   test("an App Bundle module moves the manifest and dex", () => {

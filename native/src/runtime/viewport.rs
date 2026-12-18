@@ -3,7 +3,7 @@ use super::*;
 
 /// The area the UI is laid out in (logical pixels), published to the tree as its viewport:
 /// the whole window, except on Android, where the status and navigation bars, the display
-/// cutout and the keyboard cover the rest of the activity's surface. Edge-to-edge (API 35)
+/// cutout and the keyboard cover the rest of the activity's surface. Edge-to-edge (Android 11+)
 /// the content rect is the whole window and the window insets (`android::insets`) say what
 /// covers it; before, the content rect excludes the bars and the keyboard (`adjustResize`).
 /// Logical px here are the display's scaled by the content `zoom`.

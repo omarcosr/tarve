@@ -126,6 +126,69 @@ await app.closed;
 process.exit(0);
 `;
 
+const phoneEntry = (core: string) => `import { createApp, hapticFeedback, lockOrientation, pickMedia, readContent, setSystemBars, unlockOrientation, vibrate, Window } from "${core}/index.ts";
+import { jsx } from "${core}/jsx-runtime.ts";
+const app = createApp(() => jsx(Window, {}), { headless: true, renderer: "cpu" });
+await app.ready;
+const result: Record<string, unknown> = {};
+result.vibrate = await vibrate([100, 50, 100]);
+result.stop = await vibrate(0);
+result.haptic = await hapticFeedback("confirm");
+result.lock = await lockOrientation("portrait");
+result.unlock = await unlockOrientation();
+result.bars = await setSystemBars({ statusBar: false, navigationBar: false, behavior: "immersiveSticky", icons: "dark", edgeToEdge: true });
+result.picked = await pickMedia({ media: "image", multiple: true, max: 2 });
+result.video = await pickMedia({ media: "video" });
+const uris = (result.picked as { uris?: string[] }).uris ?? [];
+const read = uris.length ? await readContent(uris[0]) : await readContent("content://media/external/images/media/1");
+result.read = { ...read, data: read.data && new TextDecoder().decode(read.data) };
+result.missing = { ...await readContent("content://dev.tarve.fake/media/image/9") };
+console.log("RESULT " + JSON.stringify(result));
+app.close();
+await app.closed;
+process.exit(0);
+`;
+
+// The phone services through the native library: the fake provider's answers, and a desktop's own
+// (the system provider): each says it is unsupported, with why.
+test.skipIf(!hasNative).each(["fake", "system"])("TARVE_DEVICE=%s: vibrate, haptics, orientation, system bars and the photo picker answer through the native library", async provider => {
+  const work = join(root, "work");
+  mkdirSync(work, { recursive: true });
+  const directory = mkdtempSync(join(work, "device-phone-"));
+  try {
+    const file = join(directory, "device-phone.ts");
+    writeFileSync(file, phoneEntry(resolve(import.meta.dirname).replaceAll("\\", "/")));
+    const child = Bun.spawn([process.execPath, file], { cwd: root, env: { ...process.env, TARVE_DEVICE: provider }, stdout: "pipe", stderr: "pipe" });
+    const timer = setTimeout(() => child.kill(), 30_000);
+    const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    clearTimeout(timer);
+    const line = output.split("\n").find(text => text.startsWith("RESULT "));
+    expect(line, errors).toBeDefined();
+    const result = JSON.parse(line!.slice(7));
+    if (provider === "fake") {
+      const done = { supported: true };
+      expect(result).toEqual({
+        vibrate: done, stop: done, haptic: { supported: true, performed: true }, lock: done, unlock: done, bars: done,
+        picked: { supported: true, uris: ["content://dev.tarve.fake/media/image/1", "content://dev.tarve.fake/media/image/2"] },
+        video: { supported: true, uris: ["content://dev.tarve.fake/media/video/1"] },
+        read: { supported: true, data: "fake media content://dev.tarve.fake/media/image/1" },
+        missing: { supported: true, error: "ENOENT: no fake content at content://dev.tarve.fake/media/image/9" },
+      });
+      return;
+    }
+    const unsupported = (what: string) => ({ supported: false, error: `${what} is available on Android only` });
+    expect(result).toEqual({
+      vibrate: unsupported("vibrate"), stop: unsupported("vibrate"),
+      haptic: { ...unsupported("hapticFeedback"), performed: false },
+      lock: unsupported("lockOrientation"), unlock: unsupported("lockOrientation"), bars: unsupported("setSystemBars"),
+      picked: { ...unsupported("pickMedia"), uris: [] }, video: { ...unsupported("pickMedia"), uris: [] },
+      read: unsupported("readContent"), missing: unsupported("readContent"),
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
 // Frames carry secureStore's bytes by byte handle; TARVE_WIRE=json as base64 both ways.
 test.skipIf(!hasNative).each(["frames", "json"])("TARVE_DEVICE=fake: keepAlive holds and secureStore seals to the app's config directory (%s)", async wire => {
   const work = join(root, "work");

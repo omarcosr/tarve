@@ -15,6 +15,33 @@ import { androidFfi } from "./ffi";
 const globals = globalThis as Record<string, any>;
 
 globals.Buffer = Buffer;
+
+// WebSocket, Blob and their events: websocket.ts runs the first time the app reads one, so an app
+// that never does pays nothing at startup. Assigning one replaces it, as with any global.
+type WebSocketModule = typeof import("./websocket");
+let webSocketModule: WebSocketModule | undefined;
+const webSocketGlobals: Record<string, (module: WebSocketModule) => unknown> = {
+  WebSocket: module => module.WebSocket,
+  Blob: module => module.TarveBlob,
+  MessageEvent: module => module.MessageEvent,
+  CloseEvent: module => module.CloseEvent,
+  ErrorEvent: module => module.ErrorEvent,
+};
+for (const [name, pick] of Object.entries(webSocketGlobals)) {
+  if (name in globals) continue;
+  const settle = (value: unknown) => Object.defineProperty(globals, name, { value, writable: true, configurable: true, enumerable: false });
+  Object.defineProperty(globals, name, {
+    configurable: true,
+    enumerable: false,
+    get() {
+      webSocketModule ??= require("./websocket") as WebSocketModule;
+      const value = pick(webSocketModule);
+      settle(value);
+      return value;
+    },
+    set: settle,
+  });
+}
 // txiki.js modules shared with this runtime (intl.ts) read the environment through tjs.
 globals.tjs = { env: globals.process.env };
 globals.__tarveDirname = host.filesDir;

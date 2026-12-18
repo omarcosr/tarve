@@ -229,6 +229,8 @@ type App struct {
 	zoomListeners []*func(float64)
 	// system is what the app follows of the system's state, and its keep-awake holds.
 	system systemState
+	// launched holds the open and share events the app was launched with, for listeners added later.
+	launched launchedContent
 
 	ready, closed chan struct{}
 	readyOnce     sync.Once
@@ -984,6 +986,8 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		}
 	case "power", "battery", "network", "memoryPressure", "locale", "screensChange":
 		a.systemEvent(ev)
+	case "open", "shareReceived":
+		a.launchedEvent(ev)
 	case "systemMedia":
 		if a.mediaAction != nil {
 			action, _ := ev["action"].(string)

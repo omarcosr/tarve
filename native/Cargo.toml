@@ -22,7 +22,8 @@ syntax = ["tarve-syntax/highlight"]
 # <Markdown>: CommonMark + GFM parsing.
 markdown = ["dep:comrak"]
 # https:// images and media: ureq over rustls, through the system's proxy settings; certificates the
-# bundled roots do not know are checked against the system's store (src/net.rs).
+# bundled roots do not know are checked against the system's store (src/net.rs). On Android also
+# the JS app's `wss:` WebSockets.
 net = ["dep:ureq", "dep:rustls", "dep:webpki-roots", "dep:rustls-platform-verifier"]
 # <audio> and <video> sound: rodio decoders and the WASAPI/ALSA output.
 media = ["dep:rodio", "dep:tarve-downmix", "dep:tarve-stretch"]
@@ -130,8 +131,11 @@ ndk = "0.9"
 # The JS app's engine: QuickJS-ng, the engine of txiki.js (src/android/qjs.rs).
 # disable-assertions: NDEBUG, so the interpreter's hot paths skip QuickJS's internal asserts.
 rquickjs = { version = "0.14", default-features = false, features = ["disable-assertions"] }
-# node:crypto createHash for the QuickJS app.
+# node:crypto createHash for the QuickJS app; the WebSocket handshake's accept key (src/websocket.rs).
 sha1 = "0.10"
+# The JS app's `wss:` WebSockets (src/websocket.rs): the rustls and roots ureq already builds.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 sha2 = "0.10"
 # crypto.subtle (Ed25519 verify, AES-GCM): the ring rustls already builds (src/android/qjs/subtle.rs).
 ring = "0.17"
@@ -184,6 +188,12 @@ accesskit_winit = { version = "=0.34.0", default-features = false, features = ["
 # src/net/tests.rs: a certificate authority made for each run, trusted by no real store.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rcgen = "0.14"
+
+# src/websocket.rs, an Android module, runs its tests on every desktop.
+[dev-dependencies]
+sha1 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+webpki-roots = "1"
 
 # tests/softbuffer_dc_thread.rs lists the process's threads.
 [target.'cfg(windows)'.dev-dependencies]

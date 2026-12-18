@@ -1,13 +1,65 @@
-// Device services with the same shape on every OS: the share sheet, location and the biometric
-// check. Where a platform has none the answer is `{ supported: false }`, never an exception.
+// Device services with the same shape on every OS: the share sheet, location, the biometric
+// check, and the phone's vibrator, haptics, orientation lock, system bars and photo picker.
+// Where a platform has none the answer is `{ supported: false }`, never an exception.
 import { isAbsolute, resolve, join } from "node:path";
-import type { AuthErrorCode, GeoErrorCode, GeoPosition, NativeCommand, NativeEvent, PermissionState, SpeechErrorCode } from "../protocol";
+import type { AuthErrorCode, GeoErrorCode, GeoPosition, HapticFeedbackKind, NativeCommand, NativeEvent, OrientationLock, PermissionState, SpeechErrorCode } from "../protocol";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tarveFile } from "../window-state";
 import { eventBytes, NativeBytes } from "../bridge/bytes";
 import { writeFileDurably } from "../embedded-assets";
 
-export type { AuthErrorCode, GeoErrorCode, GeoPosition, SpeechErrorCode } from "../protocol";
+export type { AuthErrorCode, GeoErrorCode, GeoPosition, HapticFeedbackKind, OrientationLock, SpeechErrorCode } from "../protocol";
+
+/** What a phone service answered: `supported: false` where the platform has none (every desktop); `error` when it could not. */
+export interface DeviceResult { supported: boolean; error?: string }
+/** `performed`: false when the user's settings (or the device) left the haptic out. */
+export interface HapticFeedbackResult extends DeviceResult { performed: boolean }
+
+export interface SystemBarsOptions {
+  /** Shows (`true`) or hides (`false`) the status bar; unchanged when absent. */
+  statusBar?: boolean;
+  /** Shows or hides the navigation bar (buttons or gesture handle); unchanged when absent. */
+  navigationBar?: boolean;
+  /**
+   * How hidden bars come back: `"default"`, a swipe from the edge brings them back for good;
+   * `"immersiveSticky"`, the swipe shows them over the app for a moment.
+   */
+  behavior?: "default" | "immersiveSticky";
+  /**
+   * The bars' icons: `"light"` (for a dark app), `"dark"` (for a light one), or `"auto"`,
+   * following the window's background (the default). The bars have no colour of their own: they
+   * show what the app draws under them, on every Android version, so pick icons that read on it
+   * (`"light"` icons over a light app do not).
+   */
+  icons?: "auto" | "light" | "dark";
+  /**
+   * Lays the UI out under the bars, the display cutout and the keyboard too (the whole window),
+   * keeping clear of them is then the app's, with `viewport().safeArea`; `false` lays it out
+   * inside them again (the default). Android 11+.
+   */
+  edgeToEdge?: boolean;
+}
+
+export interface PickMediaOptions {
+  /** What the picker shows: images, videos, or both (the default). */
+  media?: "image" | "video" | "imageAndVideo";
+  /** One image or video type only (`image/gif`), instead of `media`. */
+  mimeType?: string;
+  /** Several items (up to `max`, else the system's limit); one by default. */
+  multiple?: boolean;
+  max?: number;
+}
+/** `uris`: the `content://` URIs picked (empty when dismissed), readable with `node:fs` on Android's QuickJS engine and `app.readContent`. */
+export interface PickMediaResult extends DeviceResult { uris: string[] }
+/** `data`: the content's bytes. */
+export interface ReadContentResult extends DeviceResult { data?: Uint8Array }
+
+const HAPTIC_FEEDBACK: readonly HapticFeedbackKind[] = [
+  "longPress", "virtualKey", "keyboardTap", "clockTick", "contextClick", "keyboardRelease", "virtualKeyRelease", "textHandleMove",
+  "gestureStart", "gestureEnd", "confirm", "reject", "toggleOn", "toggleOff", "gestureThresholdActivate", "gestureThresholdDeactivate",
+  "dragStart", "segmentTick", "segmentFrequentTick",
+];
+const ORIENTATIONS: readonly OrientationLock[] = ["any", "natural", "portrait", "landscape", "portrait-primary", "portrait-secondary", "landscape-primary", "landscape-secondary"];
 
 export interface ShareOptions {
   /** The sheet's title and the message subject. */
@@ -120,6 +172,13 @@ export interface DeviceRequests {
   recognizeSpeech(options?: SpeechOptions): SpeechSession;
   keepAlive(options?: KeepAliveOptions): KeepAlive;
   readonly secureStore: SecureStore;
+  vibrate(pattern: number | readonly number[]): Promise<DeviceResult>;
+  hapticFeedback(feedback: HapticFeedbackKind): Promise<HapticFeedbackResult>;
+  lockOrientation(lock: OrientationLock): Promise<DeviceResult>;
+  unlockOrientation(): Promise<DeviceResult>;
+  setSystemBars(options: SystemBarsOptions): Promise<DeviceResult>;
+  pickMedia(options?: PickMediaOptions): Promise<PickMediaResult>;
+  readContent(uri: string): Promise<ReadContentResult>;
   /** Routes a `speech` event to its session. */
   speech(event: NativeEvent): void;
   /** Routes a `position` event to its watch. */
@@ -286,8 +345,68 @@ export function createDeviceRequests({ request, permissions, send, report, secur
     ...event.error ? { error: event.error } : {},
   });
 
+  const answered = (event: { supported: boolean; error?: string }): DeviceResult => ({ supported: event.supported, ...event.error ? { error: event.error } : {} });
+  async function ask<T extends NativeEvent["type"]>(command: NativeCommand & { type: T; requestId: string }, timeoutMs: number | null): Promise<Extract<NativeEvent, { type: T }>> {
+    return result<{ type: T }>(await request(command, timeoutMs), command.type) as Extract<NativeEvent, { type: T }>;
+  }
+
   return {
     secureStore,
+
+    async vibrate(pattern) {
+      const list = typeof pattern === "number" ? [pattern] : pattern;
+      if (!Array.isArray(list) || list.some(ms => typeof ms !== "number" || !Number.isFinite(ms) || ms < 0)) throw new RangeError("vibrate pattern must be milliseconds >= 0");
+      return answered(await ask({ type: "vibrate", requestId: crypto.randomUUID(), pattern: [...list] }, 10_000));
+    },
+
+    async hapticFeedback(feedback) {
+      if (!HAPTIC_FEEDBACK.includes(feedback)) throw new TypeError(`Unknown haptic feedback: ${String(feedback)}`);
+      const event = await ask({ type: "hapticFeedback", requestId: crypto.randomUUID(), feedback }, 10_000);
+      return { ...answered(event), performed: event.performed };
+    },
+
+    async lockOrientation(lock) {
+      if (!ORIENTATIONS.includes(lock)) throw new TypeError(`Unknown orientation lock: ${String(lock)}`);
+      return answered(await ask({ type: "orientation", requestId: crypto.randomUUID(), lock }, 10_000));
+    },
+
+    async unlockOrientation() {
+      return answered(await ask({ type: "orientation", requestId: crypto.randomUUID() }, 10_000));
+    },
+
+    async setSystemBars(options) {
+      if (typeof options !== "object" || options === null) throw new TypeError("setSystemBars needs options");
+      const { statusBar, navigationBar, behavior, icons, edgeToEdge } = options;
+      for (const [name, value] of [["statusBar", statusBar], ["navigationBar", navigationBar], ["edgeToEdge", edgeToEdge]] as const) {
+        if (value !== undefined && typeof value !== "boolean") throw new TypeError(`setSystemBars ${name} must be a boolean`);
+      }
+      if (behavior !== undefined && behavior !== "default" && behavior !== "immersiveSticky") throw new TypeError(`Unknown system bars behavior: ${String(behavior)}`);
+      if (icons !== undefined && icons !== "auto" && icons !== "light" && icons !== "dark") throw new TypeError(`Unknown system bar icons: ${String(icons)}`);
+      return answered(await ask({
+        type: "systemBars", requestId: crypto.randomUUID(),
+        ...statusBar !== undefined ? { statusBar } : {}, ...navigationBar !== undefined ? { navigationBar } : {},
+        ...behavior !== undefined ? { behavior } : {}, ...icons !== undefined ? { icons } : {}, ...edgeToEdge !== undefined ? { edgeToEdge } : {},
+      }, 10_000));
+    },
+
+    async pickMedia(options = {}) {
+      const media = options.media ?? "imageAndVideo";
+      if (media !== "image" && media !== "video" && media !== "imageAndVideo") throw new TypeError(`Unknown media: ${String(media)}`);
+      if (options.mimeType !== undefined && (typeof options.mimeType !== "string" || !/^(image|video)\/[\w.+*-]+$/.test(options.mimeType))) throw new TypeError("pickMedia mimeType must be an image/… or video/… type");
+      if (options.max !== undefined && (!Number.isInteger(options.max) || options.max < 1)) throw new RangeError("pickMedia max must be a whole number >= 1");
+      // The user picks at their own pace: no timeout.
+      const event = await ask({
+        type: "pickMedia", requestId: crypto.randomUUID(), media, multiple: !!options.multiple,
+        ...options.mimeType !== undefined ? { mimeType: options.mimeType } : {}, ...options.max !== undefined ? { max: options.max } : {},
+      }, null);
+      return { ...answered(event), uris: event.uris };
+    },
+
+    async readContent(uri) {
+      if (typeof uri !== "string" || !uri.startsWith("content://")) throw new TypeError("readContent needs a content:// URI");
+      const event = await ask({ type: "readContent", requestId: crypto.randomUUID(), uri }, null);
+      return { ...answered(event), ...event.data !== undefined && !event.error ? { data: eventBytes(event.data) } : {} };
+    },
 
     keepAlive(options = {}) {
       const hold = {};

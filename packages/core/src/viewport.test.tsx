@@ -3,7 +3,7 @@ import { Column, View, Window } from "./components";
 import { memo } from "./memo";
 import { compileTree } from "./reconciler";
 import { tw } from "./tailwind";
-import { environmentKey, setEnvironment, trackViewport, viewport } from "./viewport";
+import { environmentKey, setEnvironment, setSafeArea, trackViewport, viewport } from "./viewport";
 
 const desktop = { fontScale: 1, reducedMotion: false, pointer: "fine" as const };
 afterEach(() => setEnvironment(desktop));
@@ -53,8 +53,12 @@ describe("viewport", () => {
   test("viewport() reports the size, shape and environment, and what a render read", () => {
     setEnvironment({ fontScale: 1.3, reducedMotion: false, pointer: "coarse" });
     const read = trackViewport({ width: 411, height: 860 }, () => viewport());
-    expect(read.value).toEqual({ width: 411, height: 860, orientation: "portrait", pointer: "coarse", fontScale: 1.3, reducedMotion: false });
-    expect(read.readSize && read.readEnvironment).toBe(true);
+    const none = { top: 0, right: 0, bottom: 0, left: 0 };
+    expect(read.value).toEqual({
+      width: 411, height: 860, orientation: "portrait", pointer: "coarse", fontScale: 1.3, reducedMotion: false,
+      safeArea: none, insets: { systemBars: none, displayCutout: none, keyboard: none },
+    });
+    expect(read.readSize && read.readEnvironment && read.readSafeArea).toBe(true);
     expect(trackViewport({ width: 1, height: 1 }, () => 0).readSize).toBe(false);
     expect(environmentKey()).toBe("1.3|false|coarse|false||");
   });
@@ -70,6 +74,52 @@ describe("viewport", () => {
     expect(renders).toBe(1);
     expect(view(420).nodes.get("size")!.style.width).toBe(210);
     expect(renders).toBe(2);
+  });
+
+  // Before any other safe area of the run: the one an app starts with.
+  test("the all-zero safe area Android reports while nothing covers the window renders nothing again", () => {
+    let renders = 0;
+    const Padded = memo(() => { renders++; return <View id="padded" style={{ padding: { top: viewport().safeArea.top } }} />; });
+    const scope = {};
+    const view = () => trackViewport({ width: 400, height: 800 }, () =>
+      compileTree(<Window><Padded /></Window>, false, "auto", [], scope, true, { width: 400, height: 800 }));
+    view();
+    const none = { top: 0, right: 0, bottom: 0, left: 0 };
+    setSafeArea({ safeArea: none, systemBars: none, displayCutout: none, keyboard: none });
+    view();
+    expect(renders).toBe(1);
+  });
+
+  test("the safe area Android reports reaches viewport(), and a memoized subtree that read it recompiles when it changes", () => {
+    const area = (top: number, bottom: number) => ({
+      safeArea: { top, right: 0, bottom, left: 0 }, systemBars: { top: 24, right: 0, bottom: 16, left: 0 },
+      displayCutout: { top, right: 0, bottom: 0, left: 0 }, keyboard: { top: 0, right: 0, bottom, left: 0 },
+    });
+    try {
+      setSafeArea(area(30, 16));
+      expect(viewport().safeArea).toEqual({ top: 30, right: 0, bottom: 16, left: 0 });
+      expect(viewport().insets.systemBars).toEqual({ top: 24, right: 0, bottom: 16, left: 0 });
+      let renders = 0;
+      const Padded = memo(() => { renders++; return <View id="padded" style={{ padding: { top: viewport().safeArea.top, bottom: viewport().safeArea.bottom } }} />; });
+      const scope = {};
+      const view = () => trackViewport({ width: 400, height: 800 }, () =>
+        compileTree(<Window><Padded /></Window>, false, "auto", [], scope, true, { width: 400, height: 800 }));
+      const first = view();
+      expect(first.readSafeArea).toBe(true);
+      expect(first.value.nodes.get("padded")!.style.padding).toMatchObject({ top: 30, bottom: 16 });
+      view();
+      expect(renders).toBe(1);
+      // The same insets again: nothing renders again.
+      setSafeArea(area(30, 16));
+      view();
+      expect(renders).toBe(1);
+      // The keyboard came up: same window size, a deeper bottom inset.
+      setSafeArea(area(30, 320));
+      expect(view().value.nodes.get("padded")!.style.padding).toMatchObject({ top: 30, bottom: 320 });
+      expect(renders).toBe(2);
+    } finally {
+      setSafeArea({});
+    }
   });
 
   test("Tailwind's orientation, pointer and motion variants", () => {

@@ -16,7 +16,8 @@ import type { ComponentAdapter } from "../component-adapter";
 import { type DevOptions } from "../devtools/inspector";
 import { type TarvePlugin } from "../plugins";
 import { type OpenFilesListener, type OpenUrlListener } from "./open-requests";
-import { type KeepAlive, type KeepAliveOptions, type SecureStore, type AuthenticateOptions, type AuthenticateResult, type PositionOptions, type PositionResult, type ShareOptions, type ShareResult, type SpeechOptions, type SpeechSession } from "./device";
+import { type KeepAlive, type KeepAliveOptions, type SecureStore, type AuthenticateOptions, type AuthenticateResult, type PositionOptions, type PositionResult, type ShareOptions, type ShareResult, type SpeechOptions, type SpeechSession, type DeviceResult, type HapticFeedbackKind, type HapticFeedbackResult, type OrientationLock, type PickMediaOptions, type PickMediaResult, type ReadContentResult, type SystemBarsOptions } from "./device";
+import { type ShareReceivedListener } from "./share-received";
 import type { BatteryStatus, KeepAwakeHold, KeepAwakeOptions, MemoryPressure, NetworkStatus, PowerChange, PowerState, StartAtLoginOptions, StartAtLoginResult, SystemLocale } from "./system-state";
 import type { FileIconOptions, FileIconResult, FileResult, StandardDirectoriesResult } from "./files";
 import type { FileTypeAssociation } from "../associations";
@@ -868,6 +869,26 @@ export interface AppHandle {
    * `{ supported: false }` on desktops, which never suspend a running app.
    */
   keepAlive(options?: KeepAliveOptions): KeepAlive;
+  /**
+   * Content other apps share with this one through Android's share sheet (text, links, images,
+   * files of package.json `tarve.android.shareTargets`), the launch's own right after this call.
+   * Nothing on desktops, which offer no share target.
+   */
+  onShareReceived(listener: ShareReceivedListener): () => void;
+  /** Android: the vibrator plays `pattern` (ms, vibrating and pausing in turn, fractions rounded up; `0` or `[]` stops it). `{ supported: false }` on desktops and devices without a vibrator. */
+  vibrate(pattern: number | readonly number[]): Promise<DeviceResult>;
+  /** Android: a system haptic (`HapticFeedbackConstants`) as the user's settings allow. `{ supported: false }` on desktops. */
+  hapticFeedback(feedback: HapticFeedbackKind): Promise<HapticFeedbackResult>;
+  /** Android: locks the screen to an orientation (the Screen Orientation API's lock types). `{ supported: false }` on desktops. */
+  lockOrientation(lock: OrientationLock): Promise<DeviceResult>;
+  /** Android: lets the screen follow the device and the user's rotation setting again. */
+  unlockOrientation(): Promise<DeviceResult>;
+  /** Android: shows or hides the status and navigation bars (immersive sticky too), picks their icons, and lays the UI out under them. `{ supported: false }` on desktops. */
+  setSystemBars(options: SystemBarsOptions): Promise<DeviceResult>;
+  /** Android: the system photo picker; resolves with the `content://` URIs picked (none when dismissed). `{ supported: false }` on desktops. */
+  pickMedia(options?: PickMediaOptions): Promise<PickMediaResult>;
+  /** Android: a `content://` URI's bytes (on the QuickJS engine `node:fs` reads them too). `{ supported: false }` on desktops. */
+  readContent(uri: string): Promise<ReadContentResult>;
   /** Secrets only this app on this device can open: Android Keystore, Windows DPAPI, the Linux keyring (Secret Service). */
   readonly secureStore: SecureStore;
   /**

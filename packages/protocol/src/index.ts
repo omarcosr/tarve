@@ -1088,6 +1088,18 @@ export type NativeCommand =
   | { type: "fileIcon"; requestId: string; path?: string; extension?: string; size?: number }
   /** The user's standard directories; answered by `standardDirectories`. */
   | { type: "standardDirectories"; requestId: string }
+  /** Android: the vibrator plays `pattern` (ms, vibrating and pausing in turn; empty stops it); answered by `vibrate`. */
+  | { type: "vibrate"; requestId: string; pattern: number[] }
+  /** Android: a system haptic (`HapticFeedbackConstants`) as the user's settings allow; answered by `hapticFeedback`. */
+  | { type: "hapticFeedback"; requestId: string; feedback: HapticFeedbackKind }
+  /** Android: lock the screen to `lock`, or (no `lock`) let it rotate again; answered by `orientation`. */
+  | { type: "orientation"; requestId: string; lock?: OrientationLock }
+  /** Android: show or hide the status and navigation bars, their behavior and icons, and lay the UI out under them (`edgeToEdge`); absent fields stay. Answered by `systemBars`. */
+  | { type: "systemBars"; requestId: string; statusBar?: boolean; navigationBar?: boolean; behavior?: "default" | "immersiveSticky"; icons?: "auto" | "light" | "dark"; edgeToEdge?: boolean }
+  /** Android: the system photo picker; answered by `pickMedia` with the `content://` URIs picked. */
+  | { type: "pickMedia"; requestId: string; media: "image" | "video" | "imageAndVideo"; mimeType?: string; multiple: boolean; max?: number }
+  /** Android: a `content://` URI's bytes; answered by `readContent`. */
+  | { type: "readContent"; requestId: string; uri: string }
   /** The app's answer to each `wheel` event: `consumed` when its handler called `preventDefault()`. The turn scrolls once all its events are answered and none consumed it. */
   | { type: "wheelResult"; seq: number; consumed: boolean }
   /** The app's answer to a `context` event with a `seq`: `prevented` when its handler called `preventDefault()`, which keeps the built-in edit menu shut. */
@@ -1494,6 +1506,18 @@ type NativeEventBody =
   | { type: "pluginEvent"; channel: string; data: string }
   /** Links and files the OS asked the app to open (Android VIEW intents); `initial` for the launch's own. */
   | { type: "open"; urls: string[]; files: string[]; initial: boolean }
+  /** Android: content another app shared (SEND, SEND_MULTIPLE): its text and subject, and its streams copied into the cache (`files`); `initial` for the launch's own. */
+  | { type: "shareReceived"; mimeType: string; text?: string; subject?: string; files: string[]; initial: boolean }
+  /** Android: what covers the window (CSS px): the system bars, the display cutout and the keyboard, and each side's largest (`safeArea`). Sent when they change. */
+  | { type: "safeArea"; safeArea: EdgeInsets; systemBars: EdgeInsets; displayCutout: EdgeInsets; keyboard: EdgeInsets }
+  | { type: "vibrate"; requestId: string; supported: boolean; error?: string }
+  /** `performed`: false when the user's settings (or the device) left it out. */
+  | { type: "hapticFeedback"; requestId: string; supported: boolean; performed: boolean; error?: string }
+  | { type: "orientation"; requestId: string; supported: boolean; error?: string }
+  | { type: "systemBars"; requestId: string; supported: boolean; error?: string }
+  /** `uris`: what was picked, none when the picker was dismissed. */
+  | { type: "pickMedia"; requestId: string; supported: boolean; uris: string[]; error?: string }
+  | { type: "readContent"; requestId: string; supported: boolean; data?: NativeEventBytes; error?: string }
   | { type: "frame"; frames: number };
 /** A runtime permission's state: "prompt" until the user has answered Android's dialog; always "granted" on desktops. */
 export type PermissionState = "granted" | "prompt" | "denied";
@@ -1524,4 +1548,13 @@ export interface NativeStandardDirectories {
   documents?: string; downloads?: string; desktop?: string; pictures?: string; music?: string; videos?: string;
   config: string; data: string; cache: string;
 }
+/** How far something covers each edge of the window, in CSS px. */
+export interface EdgeInsets { top: number; right: number; bottom: number; left: number }
+/** Android's `HapticFeedbackConstants`, by name; those newer than the device play nothing (`performed: false`). */
+export type HapticFeedbackKind =
+  | "longPress" | "virtualKey" | "keyboardTap" | "clockTick" | "contextClick" | "keyboardRelease" | "virtualKeyRelease" | "textHandleMove"
+  | "gestureStart" | "gestureEnd" | "confirm" | "reject" | "toggleOn" | "toggleOff" | "gestureThresholdActivate" | "gestureThresholdDeactivate"
+  | "dragStart" | "segmentTick" | "segmentFrequentTick";
+/** The Screen Orientation API's lock types: `portrait`/`landscape` follow the sensor within the orientation, the `-primary`/`-secondary` ones are fixed, `natural` is the device's own and `any` every one. */
+export type OrientationLock = "any" | "natural" | "portrait" | "landscape" | "portrait-primary" | "portrait-secondary" | "landscape-primary" | "landscape-secondary";
 export interface NativeSystemMediaSession { title: string; artist?: string; album?: string; artwork?: string; playing: boolean; duration?: number; position?: number; canSeek?: boolean; canNext?: boolean; canPrevious?: boolean; }

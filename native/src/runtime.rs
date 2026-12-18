@@ -2363,6 +2363,8 @@ pub fn run(
             events.push(crate::protocol::error(message));
         }
     }
+    #[cfg(target_os = "android")]
+    crate::android::set_event_loop(event_proxy.clone());
     ready
         .send(Ok(event_proxy.clone()))
         .map_err(|e| e.to_string())?;
@@ -5905,6 +5907,8 @@ impl ApplicationHandler<Command> for App {
                 self.tick_videos(event_loop);
                 self.sync_control_flow(event_loop);
             }
+            #[cfg(target_os = "android")]
+            Command::AndroidWake => {}
             Command::DragWake => self.sync_system_drag(),
             Command::StartDrag {
                 request_id,
@@ -6450,6 +6454,27 @@ impl ApplicationHandler<Command> for App {
             Command::FileIcon(request) => crate::files::file_icon(request, self.events.clone()),
             Command::StandardDirectories { request_id } => {
                 crate::files::standard_directories(request_id, self.events.clone())
+            }
+            Command::Vibrate(request) => self.events.push(crate::device::vibrate(&request)),
+            Command::HapticFeedback(request) => {
+                self.events.push(crate::device::haptic_feedback(&request));
+            }
+            Command::Orientation(request) => {
+                self.events.push(crate::device::orientation(&request));
+            }
+            Command::SystemBars(request) => self.system_bars(&request),
+            Command::PickMedia(request) => crate::device::pick_media(request, self.events.clone()),
+            Command::ReadContent(request) => {
+                // A document can be a video of hundreds of MB: frames and input go on meanwhile.
+                let events = self.events.clone();
+                let handles = self.events.events.byte_handles();
+                let id = request.request_id.clone();
+                let read = std::thread::Builder::new()
+                    .name("tarve-read-content".into())
+                    .spawn(move || events.push(crate::device::read_content(&request, handles)));
+                if let Err(error) = read {
+                    self.events.push(json!({"type":"readContent", "requestId":id, "supported":true, "error":format!("could not start reading: {error}")}));
+                }
             }
             Command::FileDialog(crate::protocol::requests::FileDialog {
                 mode,

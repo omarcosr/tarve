@@ -398,6 +398,24 @@ let tab = "general", dark = false, size = "m", open = false;
   config, data, cache, appConfig, appData, appCache. Also on `AppHandle`.
 - `secureStore` keeps secrets in the Linux keyring (Secret Service) as well; `systemMedia` is an
   MPRIS player on Linux, and `systemMediaSessions()` lists the MPRIS players there.
+- Android (`AppHandle`; each resolves `{ supported: false, error }` on Windows, Linux and macOS):
+  `vibrate([ms…])`, `hapticFeedback("confirm")` (`{ performed }`), `lockOrientation("portrait")` /
+  `unlockOrientation()`, `setSystemBars({ statusBar, navigationBar, behavior: "immersiveSticky", icons,
+  edgeToEdge })` (the bars show the app's own pixels on every Android version: pick `icons` that read
+  on them, `"light"` over a light app does not), `pickMedia({ media, multiple, max })` → `content://` URIs readable while the app runs
+  (`readFileSync` reads them on the QuickJS engine only, not `--runtime bun`; `readContent(uri)` on every
+  engine), `onShareReceived((content, { initial }) => …)` (package.json `tarve.android.shareTargets`; none
+  declared, shares are ignored; files are cache copies of `content://` streams), `onOpenUrl` for
+  `tarve.android.appLinks`; `onOpenFiles` gets cache copies of `content://` documents (`file://` ones
+  are refused). The APK declares `VIBRATE` only when the app's code (a Go app's module) names
+  `vibrate`/`hapticFeedback`; add `VIBRATE` to package.json `tarve.android.permissions` when a plugin
+  or another Go module vibrates (without it `vibrate` answers `{ supported: false }`). `viewport().safeArea` /
+  `.insets` (system bars, cutout, keyboard) re-render the views that read them. Package.json
+  `tarve.android.adaptiveIcon` / `splash` set the launcher icon and splash screen. On the QuickJS engine
+  `WebSocket` and `fs.watch` behave as in Bun/Node, except that `WebSocket` follows no redirects, uses
+  no proxy, offers no `permessage-deflate`, trusts only the bundled webpki roots for `wss:` (not user or
+  enterprise CAs), fails a message over 100 MiB with close code 1009 and stops reading while unhandled
+  messages hold more than that; a `Host` header replaces the URL's, `Sec-WebSocket-*` headers throw.
 - Errors: `createApp(App, { onError(event) {} })` receives render/handler/listener failures.
 
 ## Theming

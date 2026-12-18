@@ -32,6 +32,27 @@ pub(crate) fn app() -> Option<AndroidApp> {
     APP.get().cloned()
 }
 
+static EVENT_LOOP: Mutex<Option<winit::event_loop::EventLoopProxy<crate::protocol::Command>>> =
+    Mutex::new(None);
+
+/// The runtime's event loop, once it exists: `wake_loop` reaches it.
+pub(crate) fn set_event_loop(proxy: winit::event_loop::EventLoopProxy<crate::protocol::Command>) {
+    *EVENT_LOOP.lock().unwrap_or_else(|p| p.into_inner()) = Some(proxy);
+}
+
+/// Has the event loop run a turn, whose `about_to_wait` takes what the activity's UI thread
+/// handed over (insets, keyboard text and edits). winit's Android loop ignores a bare looper
+/// wake-up (`AndroidApp::create_waker`) with no event or redraw pending.
+pub(crate) fn wake_loop() {
+    if let Some(proxy) = EVENT_LOOP
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+    {
+        let _ = proxy.send_event(crate::protocol::Command::AndroidWake);
+    }
+}
+
 /// Runs `job` on the android_main thread: winit polls the activity's looper there.
 pub(crate) fn run_on_main(job: impl FnOnce() + Send + 'static) -> Result<(), String> {
     MAIN.get()
@@ -563,14 +584,17 @@ pub(crate) fn wait_host(seen: &mut u64, timeout: Duration) -> bool {
     true
 }
 
+pub(crate) mod content;
 pub(crate) mod device;
 pub(crate) mod editor;
 pub(crate) mod insets;
 pub(crate) mod keys;
 pub(crate) mod media;
+pub(crate) mod media_picker;
 pub(crate) mod notification;
 pub(crate) mod open_intent;
 pub(crate) mod permissions;
+pub(crate) mod system_ui;
 pub(crate) mod web_sign_in;
 
 pub(crate) mod cpu_surface;

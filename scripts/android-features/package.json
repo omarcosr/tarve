@@ -1,0 +1,16 @@
+{
+  "name": "tarve-android-features-smoke",
+  "private": true,
+  "tarve": {
+    "android": {
+      "appLinks": ["https://links.tarve-smoke.example.com/items"],
+      "shareTargets": ["text/plain", "image/*"],
+      "adaptiveIcon": {
+        "foreground": "../../examples/fps/icon.png",
+        "background": "#1e293b",
+        "monochrome": "../../examples/pulse/icon.png"
+      },
+      "splash": { "background": "#0f172a", "icon": "../../examples/motion/icon.png" }
+    }
+  }
+}

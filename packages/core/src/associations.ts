@@ -428,10 +428,11 @@ export function androidIntentFilters(protocols: readonly string[] = [], indent =
 }
 
 /**
- * Android VIEW intent-filters for documents (`content://`, `file://`) of `fileTypes`: by MIME
- * type when the type declares one (what file managers and mail apps send), otherwise by the
- * name's extension (`pathPattern`, which only matches when the URI ends in the file name).
- * The runtime copies the document into the app's cache and reports that path to `onOpenFiles`.
+ * Android VIEW intent-filters for `content://` documents of `fileTypes` (apps hand out no
+ * `file://` URIs since Android 7, and the runtime takes none): by MIME type when the type
+ * declares one (what file managers and mail apps send), otherwise by the name's extension
+ * (`pathPattern`, which only matches when the URI ends in the file name). The runtime copies
+ * the document into the app's cache and reports that path to `onOpenFiles`.
  */
 export function androidFileIntentFilters(fileTypes: readonly FileTypeAssociation[] = [], indent = "      "): string {
   return fileTypes.map(type => {
@@ -444,7 +445,6 @@ export function androidFileIntentFilters(fileTypes: readonly FileTypeAssociation
       `${indent}  <action android:name="android.intent.action.VIEW"/>`,
       `${indent}  <category android:name="android.intent.category.DEFAULT"/>`,
       `${indent}  <data android:scheme="content"/>`,
-      `${indent}  <data android:scheme="file"/>`,
       ...match,
       `${indent}</intent-filter>`,
     ].join("\n") + "\n";

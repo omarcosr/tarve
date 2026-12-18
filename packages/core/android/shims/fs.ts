@@ -1,6 +1,11 @@
-/** Synchronous node:fs on Android, over the host's file calls (native/src/android/qjs.rs). */
+/**
+ * Synchronous node:fs on Android, over the host's file calls (native/src/android/qjs.rs), and
+ * `watch` over inotify (native/src/fs_watch.rs). `content://` URIs (the photo picker's) read as
+ * files: `readFileSync`, `statSync`, `existsSync` and `copyFileSync` take them.
+ */
 import { Buffer } from "../../txiki/shims/buffer";
-import { host, hostCall } from "../host";
+import { EventEmitter } from "../../txiki/shims/events";
+import { host, hostCall, nodeError } from "../host";
 
 type Encoding = BufferEncoding | { encoding?: BufferEncoding | null; flag?: string; recursive?: boolean; withFileTypes?: boolean } | null | undefined;
 
@@ -152,8 +157,82 @@ export function fsyncSync(_fd: number): void {
 
 export const constants = { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 };
 
+export interface WatchOptions {
+  /** Keep the app running while watching (default true), as `ref()`/`unref()` change later. */
+  persistent?: boolean;
+  /** Also the directories under it; filenames are then relative paths. */
+  recursive?: boolean;
+  /** `"buffer"` reports filenames as Buffers. */
+  encoding?: BufferEncoding | "buffer";
+  signal?: AbortSignal;
+}
+export type WatchFilename = string | Buffer | null;
+export type WatchListener = (eventType: "rename" | "change", filename: WatchFilename) => void;
+
+const watchers = new Map<number, FSWatcher>();
+let nextWatcher = 1;
+
+/** What `watch` returns: `change` (eventType, filename), `close` and `error` events, as Node's. */
+export class FSWatcher extends EventEmitter {
+  #id: number | undefined;
+  readonly #encoding: string;
+  constructor(id: number, encoding: string) {
+    super();
+    this.#id = id;
+    this.#encoding = encoding;
+  }
+  close(): void {
+    const id = this.#id;
+    if (id === undefined) return;
+    this.#id = undefined;
+    watchers.delete(id);
+    host.unwatch(id);
+    queueMicrotask(() => this.emit("close"));
+  }
+  ref(): this {
+    if (this.#id !== undefined) host.watchRef(this.#id, true);
+    return this;
+  }
+  unref(): this {
+    if (this.#id !== undefined) host.watchRef(this.#id, false);
+    return this;
+  }
+  /** A change native reported (`__tarveWatchEvent`). */
+  report(eventType: string, filename: string | null): void {
+    const name = filename === null ? null : this.#encoding === "buffer" ? Buffer.from(filename) : filename;
+    this.emit("change", eventType, name);
+  }
+}
+
+/** node:fs `watch`: inotify, reported as Node and Bun report it on Linux ("rename" or "change", and the entry's name). */
+export function watch(filename: string | URL, options?: WatchOptions | BufferEncoding | "buffer" | WatchListener, listener?: WatchListener): FSWatcher {
+  if (typeof options === "function") {
+    listener = options;
+    options = undefined;
+  }
+  const settings: WatchOptions = typeof options === "string" ? { encoding: options } : options ?? {};
+  const path = filename instanceof URL ? decodeURIComponent(filename.pathname) : String(filename);
+  const id = nextWatcher++;
+  const watcher = new FSWatcher(id, settings.encoding ?? "utf8");
+  try {
+    host.watch(id, path, !!settings.recursive, settings.persistent !== false);
+  } catch (error) {
+    throw Object.assign(nodeError(error), { syscall: "watch", path, filename: path });
+  }
+  watchers.set(id, watcher);
+  if (listener) watcher.on("change", listener);
+  const signal = settings.signal;
+  if (signal?.aborted) watcher.close();
+  else signal?.addEventListener("abort", () => watcher.close());
+  return watcher;
+}
+
+(globalThis as Record<string, unknown>).__tarveWatchEvent = (id: number, eventType: string, filename: string | null) => {
+  watchers.get(id)?.report(eventType, filename);
+};
+
 export default {
-  accessSync, appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync,
+  accessSync, appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, FSWatcher, fsyncSync, lstatSync, mkdirSync,
   mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync,
-  unlinkSync, writeFileSync, writeSync,
+  unlinkSync, watch, writeFileSync, writeSync,
 };

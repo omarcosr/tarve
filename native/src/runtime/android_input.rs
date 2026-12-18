@@ -99,6 +99,12 @@ impl App {
                 self.tree.dirty.full_paint = true;
                 window.request_redraw();
             }
+            // What the bars, the cutout and the keyboard cover, for `viewport().safeArea`.
+            if self.is_main
+                && let Some(event) = crate::android::insets::safe_area_event(window.scale_factor())
+            {
+                self.emit(vec![event]);
+            }
         }
     }
 }

@@ -14,9 +14,11 @@
  */
 import type { AppHandle } from "./app";
 import type { AppClipboard } from "./app/types";
-import type { KeepAlive, KeepAliveOptions, SecureStore, AuthenticateOptions, AuthenticateResult, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechOptions, SpeechSession } from "./app/device";
+import type { KeepAlive, KeepAliveOptions, SecureStore, AuthenticateOptions, AuthenticateResult, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechOptions, SpeechSession, DeviceResult, HapticFeedbackKind, HapticFeedbackResult, OrientationLock, PickMediaOptions, PickMediaResult, ReadContentResult, SystemBarsOptions } from "./app/device";
+import type { ShareReceivedListener } from "./app/share-received";
 
-export type { KeepAlive, KeepAliveOptions, KeepAliveResult, SecureStore, SecureStoreResult, SecureStoreOpenResult, AuthenticateOptions, AuthenticateResult, AuthErrorCode, GeoErrorCode, GeoPosition, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechErrorCode, SpeechOptions, SpeechResult, SpeechSession } from "./app/device";
+export type { KeepAlive, KeepAliveOptions, KeepAliveResult, SecureStore, SecureStoreResult, SecureStoreOpenResult, AuthenticateOptions, AuthenticateResult, AuthErrorCode, GeoErrorCode, GeoPosition, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechErrorCode, SpeechOptions, SpeechResult, SpeechSession, DeviceResult, HapticFeedbackKind, HapticFeedbackResult, OrientationLock, PickMediaOptions, PickMediaResult, ReadContentResult, SystemBarsOptions } from "./app/device";
+export type { SharedContent, ShareReceivedEvent, ShareReceivedListener } from "./app/share-received";
 
 const ACTIVE_APP_KEY = Symbol.for("tarve.activeApp");
 
@@ -55,6 +57,46 @@ export async function authenticate(options: AuthenticateOptions): Promise<Authen
 /** Keeps the app running in the background while held (Android: a foreground service and its notification). */
 export function keepAlive(options?: KeepAliveOptions): KeepAlive {
   return activeApp().keepAlive(options);
+}
+
+/** Content other apps share with this one (Android's share sheet), through the running app. */
+export function onShareReceived(listener: ShareReceivedListener): () => void {
+  return activeApp().onShareReceived(listener);
+}
+
+/** Android's vibrator plays `pattern` (ms, vibrating and pausing in turn). */
+export async function vibrate(pattern: number | readonly number[]): Promise<DeviceResult> {
+  return activeApp().vibrate(pattern);
+}
+
+/** A system haptic (Android `HapticFeedbackConstants`). */
+export async function hapticFeedback(feedback: HapticFeedbackKind): Promise<HapticFeedbackResult> {
+  return activeApp().hapticFeedback(feedback);
+}
+
+/** Locks the screen to an orientation (Android). */
+export async function lockOrientation(lock: OrientationLock): Promise<DeviceResult> {
+  return activeApp().lockOrientation(lock);
+}
+
+/** Lets the screen rotate with the device again (Android). */
+export async function unlockOrientation(): Promise<DeviceResult> {
+  return activeApp().unlockOrientation();
+}
+
+/** The status and navigation bars: shown, hidden, immersive sticky, their icons, and edge-to-edge layout (Android). */
+export async function setSystemBars(options: SystemBarsOptions): Promise<DeviceResult> {
+  return activeApp().setSystemBars(options);
+}
+
+/** The system photo picker (Android): the `content://` URIs picked. */
+export async function pickMedia(options?: PickMediaOptions): Promise<PickMediaResult> {
+  return activeApp().pickMedia(options);
+}
+
+/** A `content://` URI's bytes (Android). */
+export async function readContent(uri: string): Promise<ReadContentResult> {
+  return activeApp().readContent(uri);
 }
 
 /** Sends the app to the background (Android), else minimizes its window. */

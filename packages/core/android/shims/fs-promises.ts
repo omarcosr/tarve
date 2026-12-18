@@ -25,4 +25,56 @@ export const access = (path: string) => later(() => fs.accessSync(path));
 export const readdir = (path: string, options?: Parameters<typeof fs.readdirSync>[1]) => later(() => fs.readdirSync(path, options));
 export const realpath = (path: string) => later(() => fs.realpathSync(path));
 
-export default { access, appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile };
+function abortError(reason: unknown): Error {
+  return Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR", cause: reason });
+}
+
+export interface WatchOptions extends fs.WatchOptions {
+  /** Changes held for a consumer that has not taken them (default 2048), as Node's. */
+  maxQueue?: number;
+  /** A change past `maxQueue`: `"ignore"` drops it with a warning (the default), `"error"` makes the next iteration throw ERR_FS_WATCH_QUEUE_OVERFLOW, as Node's code reads the option. */
+  overflow?: "ignore" | "error";
+}
+
+/** node:fs/promises `watch`: the changes of `fs.watch` as `{ eventType, filename }`, until `signal` aborts (an AbortError) or the loop stops. */
+export async function* watch(filename: string | URL, options: WatchOptions = {}): AsyncGenerator<{ eventType: "rename" | "change"; filename: fs.WatchFilename }> {
+  const { signal, maxQueue = 2048, overflow = "ignore" } = options;
+  if (typeof maxQueue !== "number") throw Object.assign(new TypeError(`The "options.maxQueue" property must be of type number. Received ${typeof maxQueue}`), { code: "ERR_INVALID_ARG_TYPE" });
+  if (!Number.isInteger(maxQueue)) throw Object.assign(new RangeError(`The value of "options.maxQueue" is out of range. It must be an integer. Received ${maxQueue}`), { code: "ERR_OUT_OF_RANGE" });
+  if (overflow !== "ignore" && overflow !== "error") {
+    throw Object.assign(new TypeError(`The property 'options.overflow' must be one of: 'ignore', 'error'. Received ${String(overflow)}`), { code: "ERR_INVALID_ARG_VALUE" });
+  }
+  if (signal?.aborted) throw abortError(signal.reason);
+  const queue: ({ eventType: "rename" | "change"; filename: fs.WatchFilename } | Error)[] = [];
+  let wake: (() => void) | undefined;
+  const watcher = fs.watch(filename, { persistent: options.persistent, recursive: options.recursive, encoding: options.encoding }, (eventType, name) => {
+    if (queue.length < maxQueue) queue.push({ eventType, filename: name });
+    else if (overflow === "error") {
+      queue.length = 0;
+      queue.push(Object.assign(new Error(`fs.watch() queued more than ${maxQueue} events`), { code: "ERR_FS_WATCH_QUEUE_OVERFLOW" }));
+    } else {
+      process.emitWarning("fs.watch maxQueue exceeded");
+      return;
+    }
+    wake?.();
+  });
+  const onAbort = () => wake?.();
+  signal?.addEventListener("abort", onAbort);
+  try {
+    for (;;) {
+      while (queue.length) {
+        const item = queue.shift()!;
+        if (item instanceof Error) throw item;
+        yield item;
+      }
+      if (signal?.aborted) throw abortError(signal.reason);
+      await new Promise<void>(resolve => { wake = resolve; });
+      wake = undefined;
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    watcher.close();
+  }
+}
+
+export default { access, appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat, unlink, watch, writeFile };

@@ -29,6 +29,8 @@ mod dev;
 mod fetch;
 mod ffi;
 mod subtle;
+mod watch;
+mod websocket;
 #[allow(unused_imports)]
 pub(crate) use bytecode::*;
 
@@ -123,6 +125,8 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
     loop {
         run_jobs(&runtime);
         deliver_fetches(&context);
+        websocket::deliver(&context);
+        watch::deliver(&context);
         run_jobs(&runtime);
         let mut next = tick(&context, true);
         // Timers ran jobs (an `await` resuming); a timer one of them set must be in the wait
@@ -152,8 +156,11 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
         if state.closed.get() {
             closed_at.get_or_insert_with(Instant::now);
         }
-        let idle =
-            next.is_none() && IN_FLIGHT.load(Ordering::Acquire) == 0 && !runtime.is_job_pending();
+        let idle = next.is_none()
+            && IN_FLIGHT.load(Ordering::Acquire) == 0
+            && !runtime.is_job_pending()
+            && !websocket::alive()
+            && !watch::alive();
         if idle && (state.closed.get() || (module_settled && !state.started.get())) {
             break;
         }
@@ -376,16 +383,21 @@ fn install<'js>(
         })?,
     )?;
 
-    // Synchronous files (node:fs), as Bun and Node.js offer them.
+    // Synchronous files (node:fs), as Bun and Node.js offer them; `content://` URIs (the photo
+    // picker's) read through the ContentResolver.
     host.set(
         "readFile",
-        Function::new(
-            ctx.clone(),
-            |ctx: Ctx<'js>, path: String| match std::fs::read(&path) {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| {
+            let read = if crate::android::content::is_content(&path) {
+                crate::android::content::read(&path)
+            } else {
+                std::fs::read(&path)
+            };
+            match read {
                 Ok(bytes) => TypedArray::<u8>::new(ctx, bytes),
                 Err(error) => Err(io_error(&ctx, "open", &path, error)),
-            },
-        )?,
+            }
+        })?,
     )?;
     host.set(
         "writeFile",
@@ -407,6 +419,10 @@ fn install<'js>(
     host.set(
         "stat",
         Function::new(ctx.clone(), |path: String| {
+            if crate::android::content::is_content(&path) {
+                let size = crate::android::content::size(&path).ok()?;
+                return Some(vec![1.0, size as f64, 0.0]);
+            }
             let metadata = std::fs::metadata(&path).ok()?;
             let kind = if metadata.is_file() {
                 1.0
@@ -446,9 +462,12 @@ fn install<'js>(
     host.set(
         "copyFile",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, from: String, to: String| {
-            std::fs::copy(&from, &to)
-                .map(|_| ())
-                .map_err(|error| io_error(&ctx, "copyfile", &from, error))
+            let copied = if crate::android::content::is_content(&from) {
+                crate::android::content::read(&from).and_then(|bytes| std::fs::write(&to, bytes))
+            } else {
+                std::fs::copy(&from, &to).map(|_| ())
+            };
+            copied.map_err(|error| io_error(&ctx, "copyfile", &from, error))
         })?,
     )?;
     host.set(
@@ -560,6 +579,9 @@ fn install<'js>(
             },
         )?,
     )?;
+
+    websocket::install(ctx, &host)?;
+    watch::install(ctx, &host)?;
 
     // Plugins' native libraries (ctx.loadLibrary), and the function they report events through.
     ffi::install(ctx, &host)?;
