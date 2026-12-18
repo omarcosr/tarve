@@ -10,7 +10,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { discoverPlugins } from "./src/plugins/discovery";
+import { discoverPlugins, type PluginAndroidManifest } from "./src/plugins/discovery";
 import { pluginTargetForBuild, type PluginTarget } from "./src/plugins/targets";
 
 export interface PluginNativeEmbed {
@@ -117,6 +117,22 @@ export function pluginNativeRuntimeLines(embeds: readonly PluginNativeEmbed[], l
     }
   });
   return lines;
+}
+
+/**
+ * What the app's plugins add to its Android manifest (their package.json `tarve.android`):
+ * permissions, and elements for `<manifest>` and `<application>`, each kept once.
+ */
+export function androidPluginManifest(entrypoint: string): PluginAndroidManifest {
+  const { plugins, problems } = discoverPlugins({ root: dirname(resolve(entrypoint)) });
+  if (problems.length) throw new Error(`Tarve plugins: ${problems.map(problem => `${problem.package}: ${problem.message}`).join("; ")}`);
+  const merged: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
+  for (const plugin of plugins) {
+    for (const key of ["permissions", "manifest", "application"] as const) {
+      for (const item of plugin.android[key]) if (!merged[key].includes(item)) merged[key].push(item);
+    }
+  }
+  return merged;
 }
 
 /** File names the APK's lib/<abi>/ already uses for Tarve itself. */

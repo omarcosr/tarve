@@ -47,7 +47,15 @@ bunx tarve run app.tsx        # run once (npx tarve … under Node.js)
 bunx tarve dev app.tsx        # hot reload into the same window; --inspect opens the inspector
 bunx tarve build app.tsx --outfile dist/App.exe   # standalone executable, no Rust needed
 bunx tarve snapshot app.tsx   # run, save app.png, close (see "Verify your work")
+bunx tarve doctor             # what is missing or misconfigured, with fixes; --target to add android etc.; exit 0 ok, 2 warnings, 3 errors (1: bad arguments)
 ```
+
+Distribution: `tarve package` (`--format deb,rpm,tar,zip,msix,setup`; Windows signing from
+`"tarve": { "windows": { "sign": { "certificate", "passwordEnv" } } }`, never a password in the file),
+`tarve release` (signed `latest.json`, `--delta-from` for binary diffs) and, in the app,
+`checkForUpdate` → `downloadUpdate` → `installUpdate(file, { rollback: true })` with `confirmUpdate()`
+called once the new version works (else it is rolled back; only the process on trial confirms, and
+`installUpdate` throws while another instance's update is on trial).
 
 App name, icon and publisher go in `package.json` under `"tarve": { "name", "icon", "publisher", "appId" }`.
 

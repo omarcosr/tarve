@@ -156,6 +156,53 @@ and the program ends when `main` returns. A second signal exits at once with 128
 Ctrl+C or, on Windows, Ctrl+Break), also after a handler kept the app; one within 100 ms of the first
 is a copy of it (npm passing Ctrl+C on), not a second.
 
+## Updates
+
+A Go app updates itself from the same signed `latest.json` `tarve release` writes, as @tarve/core's
+updater does, through the package `github.com/omarcosr/tarve/go/tarve/updates` (an app that does
+not import it links none of it and runs nothing of it at startup):
+`CheckForUpdate(CheckForUpdateOptions{URL, PublicKey, CurrentVersion})` verifies the
+Ed25519 signature and returns the newer release for `UpdatePlatform()`, `DownloadUpdate` rebuilds
+it from a binary delta of the installed executable (`tarve release --delta-from`) when there is one
+and falls back to the whole file when the delta is missing or its result fails the SHA-256 check,
+and `InstallUpdate(file, InstallUpdateOptions{Rollback: true})` swaps the executable and restarts
+through a watchdog (PowerShell on Windows, `/bin/sh` on Linux) that, when the new version exits
+with an error, cannot start or does not call `ConfirmUpdate()` within `RollbackTimeout` (30 s by
+default, whole milliseconds), stops it and every process it started (a job object on Windows; on
+Linux a user systemd scope, else its process group), ends every other process of the same user
+still running it (on Windows those started before the restore began), and puts the previous
+version back; the failed build is then not offered again. A process of another user, or one the
+watchdog may not open, it neither sees nor ends; while putting the previous version back fails (on
+Windows such a process or a handle without delete sharing keeps the file; on Linux the rename
+itself fails), the watchdog keeps its lock and heartbeat and tries again. The trial files and the
+watchdog script are the ones @tarve/core writes, byte for byte, with the same rules: only the
+process on trial confirms (the package takes `TARVE_UPDATE_TRIAL` out of the environment when it
+loads), no install or cleanup touches a pending trial, one watchdog holds a trial
+(`<exe>.update-lock`, checked with a shared lock), a start while it runs hands its arguments to it
+and exits with 0, and the watchdog starts it once the trial is decided with the watchdog's
+environment, without a console or standard streams, not elevated, its exit code unseen (a launch
+handed to a watchdog that is stopped starts with the next one, or goes with a trial that ends), and
+a trial whose watchdog is gone is picked up by the next start with that start's arguments, or ended
+with a message on stderr when no watchdog can start. With no trial pending that check is a file lookup
+when the package loads (Windows and Linux), but importing the package also initialises `net/http`,
+`crypto/tls` and `os/exec`: package initialisation took 3.3 ms instead of 1.3 ms (mean of 60
+starts on Windows) in an app that imports it.
+Go executables carry no version of their own, so pass `CurrentVersion`. Rollback returns an error
+on macOS, on Linux without `flock` and `setsid`, and on Windows where PowerShell is in Constrained
+Language mode. `go test ./tarve/updates` releases with the TypeScript `tarve release` (through bun)
+and updates, falls back and rolls back against it.
+
+```go
+import "github.com/omarcosr/tarve/go/tarve/updates"
+
+updates.ConfirmUpdate()
+if update, err := updates.CheckForUpdate(updates.CheckForUpdateOptions{URL: url, PublicKey: key, CurrentVersion: "1.2.0"}); err == nil && update != nil {
+	if file, err := updates.DownloadUpdate(update, updates.DownloadUpdateOptions{}); err == nil {
+		err = updates.InstallUpdate(file, updates.InstallUpdateOptions{Rollback: true}) // exits on success
+	}
+}
+```
+
 `go test ./...` renders the counter and `go/parity/fixtures.tsx` views in Go and in TypeScript
 (`go/parity/dump.tsx`, through bun) over their states and handler sequences and requires identical
 native documents.

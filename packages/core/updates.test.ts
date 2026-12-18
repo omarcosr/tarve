@@ -1,12 +1,19 @@
-import { expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createHash, createPrivateKey, sign as edSign } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SignRunner } from "./windows-sign";
+import { gzipSync } from "node:zlib";
 import {
-  assertUpdateUrl, checkForUpdate, compareVersions, downloadUpdate, installUpdate, isValidVersion, updatePlatform,
+  assertUpdateUrl, checkForUpdate, cleanupUpdate, compareVersions, confirmUpdate, copyDurably, downloadUpdate, installUpdate, isValidVersion, updatePlatform,
   validateUpdateManifest, verifyUpdateManifest, type Update,
 } from "./src/updates";
+import { applyUpdateDelta } from "./src/update-delta";
+import { holdUpdateFiles, releaseUpdateFiles, updateFiles } from "./src/update-trial";
+import { createUpdateDelta } from "./update-delta-build";
 import { generateUpdateKeys, release, signUpdateManifest, updatePublicKey } from "./updates-build";
 
 const keys = generateUpdateKeys();
@@ -179,6 +186,261 @@ test("release validates its inputs before writing anything", () => {
   expect(platforms["linux-x64"]!.url).toBe("https://cdn.test/v1/Rel-1.0.0-linux-x64");
 });
 
+/** Deterministic bytes (an LCG), so the shared parts of two builds are not runs a compressor folds away. */
+function noise(length: number, seed: number): Buffer {
+  const out = Buffer.alloc(length);
+  for (let index = 0, state = seed; index < length; index++) {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    out[index] = state >>> 24;
+  }
+  return out;
+}
+
+/** Two builds: the second inserts code near the start, changes a block in the middle and grows at the end. */
+function builds() {
+  const runtime = noise(300_000, 1);
+  const older = Buffer.concat([native("v1"), runtime.subarray(0, 100_000), noise(2_000, 2), runtime.subarray(100_000)]);
+  const newer = Buffer.concat([native("v2"), noise(700, 3), runtime.subarray(0, 100_000), noise(2_000, 4), runtime.subarray(100_000), noise(5_000, 5)]);
+  return { older, newer };
+}
+
+test("a delta rebuilds the new build from the old one byte for byte and is a fraction of its size", async () => {
+  const { older, newer } = builds();
+  const delta = createUpdateDelta(older, newer);
+  expect(delta.length).toBeLessThan(newer.length / 20);
+  const base = join(dir, "delta-base"), output = join(dir, "delta-rebuilt"), file = join(dir, "delta-file");
+  writeFileSync(base, older);
+  writeFileSync(file, delta);
+  expect(await applyUpdateDelta(base, file, output, newer.length)).toBe(sha(newer));
+  expect(readFileSync(output).equals(newer)).toBe(true);
+  // A delta that reads past the end of a shorter installed file is refused.
+  writeFileSync(base, older.subarray(0, 1000));
+  await expect(applyUpdateDelta(base, file, output, newer.length)).rejects.toThrow("past the installed executable");
+});
+
+/** Unsigned LEB128, as deltas write numbers. */
+function leb(value: number): number[] {
+  const out: number[] = [];
+  do {
+    const byte = value % 128;
+    value = Math.floor(value / 128);
+    out.push(value ? byte | 0x80 : byte);
+  } while (value);
+  return out;
+}
+
+test("malformed deltas are refused, and none writes more than the release's executable size", async () => {
+  const base = join(dir, "malformed-base"), delta = join(dir, "malformed.delta"), output = join(dir, "malformed-out");
+  writeFileSync(base, Buffer.alloc(100, 7));
+  const craft = (target: number, ops: number[][], magic = "TARVEDLT", tail: number[] = []) =>
+    gzipSync(Buffer.from([...Buffer.from(magic), 1, ...leb(target), ...ops.flat(), ...tail]));
+  const copy = (offset: number, length: number) => [1, ...leb(offset), ...leb(length)];
+  const add = (bytes: number[]) => [2, ...leb(bytes.length), ...bytes];
+  const apply = (bytes: Uint8Array, size = 10) => {
+    writeFileSync(delta, bytes);
+    return applyUpdateDelta(base, delta, output, size);
+  };
+  expect(await apply(craft(10, [copy(0, 6), add([1, 2, 3, 4]), [0]]))).toBe(sha(Buffer.from([7, 7, 7, 7, 7, 7, 1, 2, 3, 4])));
+  // The size comes from the signed manifest, not from the delta.
+  await expect(apply(craft(10, [copy(0, 10), [0]]), 9)).rejects.toThrow("builds 10 bytes, the release's executable has 9");
+  await expect(apply(craft(10, [copy(0, 10), [0]], "TARVEDLX"))).rejects.toThrow("Not a Tarve update delta");
+  await expect(apply(craft(10, [copy(0, 0), copy(0, 10), [0]]))).rejects.toThrow("no length");
+  await expect(apply(craft(10, [add(new Array(11).fill(1)), [0]]))).rejects.toThrow("writes past");
+  await expect(apply(craft(10, [copy(0, 6), copy(0, 6), [0]]))).rejects.toThrow("writes past");
+  await expect(apply(craft(10, [copy(95, 10), [0]]))).rejects.toThrow("reads past");
+  await expect(apply(craft(10, [copy(2 ** 52, 10), [0]]))).rejects.toThrow("reads past");
+  await expect(apply(craft(10, [[1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], [0]]))).rejects.toThrow("invalid number");
+  await expect(apply(craft(10, [[9], [0]]))).rejects.toThrow("unknown operation 9");
+  await expect(apply(craft(10, [copy(0, 10)]))).rejects.toThrow("truncated");
+  await expect(apply(craft(10, [copy(0, 5), [0]]))).rejects.toThrow("incomplete");
+  await expect(apply(craft(10, [copy(0, 10), [0]], "TARVEDLT", [5]))).rejects.toThrow("after its end");
+  await expect(apply(Buffer.from("not gzip at all"))).rejects.toThrow("not valid gzip");
+  // 1-byte copies, each number padded to 8 bytes: 17 bytes unpacked per byte written, refused
+  // once past twice the size and 1 MiB.
+  const padded = [1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0];
+  const bomb = gzipSync(Buffer.concat([Buffer.from([...Buffer.from("TARVEDLT"), 1, ...leb(128 << 10)]), Buffer.from(new Array(128 << 10).fill(padded).flat())]));
+  await expect(apply(bomb, 128 << 10)).rejects.toThrow("more than its target size allows");
+  // 64 MiB of zeros in 64 KiB: refused after its first chunk, not unpacked whole.
+  const started = Date.now();
+  await expect(apply(gzipSync(Buffer.concat([Buffer.from([...Buffer.from("TARVEDLT"), 1, 10, 2, 10]), Buffer.alloc(64 << 20)])))).rejects.toThrow();
+  expect(Date.now() - started).toBeLessThan(5_000);
+});
+
+describe("delta updates", () => {
+  const { older, newer } = builds();
+  const app = join(dir, "Delta.bin"), installed = join(dir, "delta-installed.bin"), earlier = join(dir, "delta-earlier.bin");
+  writeFileSync(app, newer);
+  writeFileSync(earlier, older);
+  writeFileSync(installed, older);
+  const out = join(dir, "delta-out");
+  const path = release({ version: "2.0.0", artifacts: [`${host}=${app}`], deltas: [`${host}=${earlier}`], privateKey: keys.privateKey, outDir: out, name: "Delta" });
+  const artifact = `Delta-2.0.0-${host}.bin`;
+  const { platforms } = verifyUpdateManifest(JSON.parse(readFileSync(path, "utf8")), keys.publicKey);
+  const deltaFile = platforms[host]!.deltas![0]!.url;
+  const files = () => ({ "latest.json": readFileSync(path, "utf8"), [artifact]: readFileSync(join(out, artifact)), [deltaFile]: readFileSync(join(out, deltaFile)) });
+  /** fetch over `served`, recording the files asked for. */
+  const recording = (served: Record<string, string | Uint8Array>) => {
+    const asked: string[] = [];
+    const inner = serve(served);
+    return { asked, fetch: (async (input: string | URL | Request) => { asked.push(decodeURIComponent(new URL(String(input)).pathname.split("/").pop()!)); return inner(input as string); }) as typeof fetch };
+  };
+  const options = { url: URL_, publicKey: keys.publicKey, currentVersion: "1.0.0", name: "Delta", executable: installed };
+
+  test("release lists a delta per earlier build, keyed by its SHA-256", () => {
+    expect(platforms[host]!.deltas).toEqual([{ from: sha(older), url: deltaFile, sha256: sha(readFileSync(join(out, deltaFile))), size: readFileSync(join(out, deltaFile)).length }]);
+    expect(platforms[host]!.deltas![0]!.size).toBeLessThan(newer.length / 20);
+  });
+
+  test("downloadUpdate takes the delta for the installed build and checks the result", async () => {
+    const { asked, fetch } = recording(files());
+    const update = (await checkForUpdate({ ...options, fetch }))!;
+    const file = await downloadUpdate(update, { path: join(dir, "delta-dl"), executable: installed, fetch });
+    expect(asked).toEqual(["latest.json", deltaFile]);
+    expect(readFileSync(file).equals(newer)).toBe(true);
+  });
+
+  test("a tampered delta, or none for the installed build, falls back to the whole executable", async () => {
+    const tampered = recording({ ...files(), [deltaFile]: Buffer.from(readFileSync(join(out, deltaFile))).fill(7, 40, 60) });
+    const update = (await checkForUpdate({ ...options, fetch: tampered.fetch }))!;
+    const file = await downloadUpdate(update, { path: join(dir, "delta-dl2"), executable: installed, fetch: tampered.fetch });
+    expect(tampered.asked).toEqual(["latest.json", deltaFile, artifact]);
+    expect(readFileSync(file).equals(newer)).toBe(true);
+    expect(existsSync(`${file}.delta`)).toBe(false);
+
+    const other = join(dir, "delta-other.bin");
+    writeFileSync(other, native("another build"));
+    const plain = recording(files());
+    await downloadUpdate(update, { path: join(dir, "delta-dl3"), executable: other, fetch: plain.fetch });
+    expect(plain.asked).toEqual([artifact]);
+    const off = recording(files());
+    await downloadUpdate(update, { path: join(dir, "delta-dl4"), executable: installed, fetch: off.fetch, delta: false });
+    expect(off.asked).toEqual([artifact]);
+  });
+
+  test("every build rolled back on this machine is not offered again", async () => {
+    // A later rollback of another build keeps the earlier ones on the list.
+    writeFileSync(`${installed}.update-bad`, `${sha(newer)}\n${sha(older)}\n`);
+    try {
+      expect(await checkForUpdate({ ...options, fetch: serve(files()) })).toBeNull();
+    } finally {
+      rmSync(`${installed}.update-bad`);
+    }
+    expect((await checkForUpdate({ ...options, fetch: serve(files()) }))?.version).toBe("2.0.0");
+  });
+
+  test("release refuses deltas it cannot make", () => {
+    const base = { version: "2.0.0", artifacts: [`${host}=${app}`], privateKey: keys.privateKey, outDir: join(dir, "delta-bad") };
+    expect(() => release({ ...base, deltas: ["darwin-arm64=" + earlier] })).toThrow("not supported for darwin-arm64");
+    expect(() => release({ ...base, deltas: [`plan9-x64=${earlier}`] })).toThrow("no --artifact plan9-x64");
+    expect(() => release({ ...base, deltas: [`${host}=${app}`] })).toThrow("same build");
+    expect(() => release({ ...base, deltas: [earlier] })).toThrow("platform=path");
+  });
+});
+
+test("installUpdate's rollback needs a restart and a valid trial time", () => {
+  const installed = join(dir, "Trial.exe");
+  writeFileSync(installed, native("old"));
+  const file = join(dir, "trial-new.bin");
+  writeFileSync(file, native("new"));
+  expect(() => installUpdate(file, { executable: installed, restart: false, rollback: true })).toThrow("restart");
+  expect(() => installUpdate(file, { executable: installed, rollback: { timeoutMs: -1 } })).toThrow("timeoutMs");
+  expect(() => installUpdate(file, { executable: installed, rollback: { timeoutMs: 0.5 } })).toThrow("timeoutMs");
+  expect(readFileSync(installed)).toEqual(native("old"));
+});
+
+test("while an update is on trial, another start neither installs, confirms nor cleans up over it", () => {
+  const installed = join(dir, "OnTrial.exe");
+  writeFileSync(installed, native("trial build"));
+  const files = updateFiles(installed);
+  writeFileSync(files.old, native("previous build"));
+  writeFileSync(files.trial, `${sha(native("trial build"))}\n`);
+  writeFileSync(files.alive, "");
+  const file = join(dir, "another.bin");
+  writeFileSync(file, native("another build"));
+  expect(() => installUpdate(file, { executable: installed, rollback: true })).toThrow("on trial");
+  expect(() => installUpdate(file, { executable: installed, restart: false })).toThrow("on trial");
+  // This process was not started on trial.
+  expect(confirmUpdate()).toBe(false);
+  cleanupUpdate(installed);
+  expect(readFileSync(installed)).toEqual(native("trial build"));
+  expect(readFileSync(files.old)).toEqual(native("previous build"));
+  expect(readFileSync(files.trial, "utf8")).toBe(`${sha(native("trial build"))}\n`);
+  expect(readFileSync(file)).toEqual(native("another build"));
+  // Once the trial is decided, the previous build goes with the next cleanup.
+  rmSync(files.trial);
+  cleanupUpdate(installed);
+  expect(existsSync(files.old)).toBe(false);
+});
+
+test.skipIf(process.platform !== "win32" && process.platform !== "linux")("a plain install holds the update files while it swaps, as a rollback install and a cleanup do, and lets go after", () => {
+  const installed = join(dir, "Held.exe");
+  writeFileSync(installed, native("running build"));
+  const files = updateFiles(installed);
+  const file = join(dir, "held.bin");
+  writeFileSync(file, native("next build"));
+  // Another instance in the middle of a plain install: a rollback install, a plain one and a cleanup keep off.
+  writeFileSync(files.old, native("what that install keeps"));
+  holdUpdateFiles(installed, "install\n");
+  expect(() => installUpdate(file, { executable: installed, rollback: true })).toThrow("being installed");
+  expect(() => installUpdate(file, { executable: installed, restart: false })).toThrow("being installed");
+  cleanupUpdate(installed);
+  expect(readFileSync(files.old)).toEqual(native("what that install keeps"));
+  expect(readFileSync(installed)).toEqual(native("running build"));
+  releaseUpdateFiles(installed);
+  installUpdate(file, { executable: installed, restart: false });
+  expect(readFileSync(installed)).toEqual(native("next build"));
+  for (const path of [files.trial, files.alive]) expect(existsSync(path)).toBe(false);
+});
+
+test("an install's copy beats as it starts and at least every 2 s plus a write and a flush, however slow each write", () => {
+  const from = join(dir, "copy-from"), to = join(dir, "copy-to"), alive = join(dir, "copy-alive");
+  const data = new Uint8Array(4 << 20).fill(7);
+  writeFileSync(from, data);
+  // The heartbeat as old as it may be when an install starts copying.
+  writeFileSync(alive, "");
+  const stale = new Date(Date.now() - 60_000);
+  utimesSync(alive, stale, stale);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  let oldest = 0;
+  const note = () => { oldest = Math.max(oldest, Date.now() - statSync(alive).mtimeMs); };
+  // A disk that takes 1.1 s for each 1 MiB write and 0.1 s for each flush.
+  const write = fs.writeSync, sync = fs.fsyncSync;
+  const writes = spyOn(fs, "writeSync").mockImplementation(((fd: number, buffer: Uint8Array, offset?: number, length?: number) => {
+    Atomics.wait(pause, 0, 0, 1100);
+    note();
+    return write(fd, buffer, offset, length);
+  }) as typeof fs.writeSync);
+  const syncs = spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+    Atomics.wait(pause, 0, 0, 100);
+    note();
+    sync(fd);
+  });
+  try {
+    copyDurably(from, to, alive);
+  } finally {
+    writes.mockRestore();
+    syncs.mockRestore();
+  }
+  note();
+  expect(oldest).toBeLessThan(2000 + 1100 + 100 + 500);
+  expect(readFileSync(to).equals(data)).toBe(true);
+}, 30_000);
+
+test("only the process on trial confirms it: the marker leaves its environment at startup", () => {
+  const marker = join(dir, "child.update-healthy");
+  const script = join(dir, "trial-child.ts");
+  writeFileSync(script, [
+    `import ${JSON.stringify(join(import.meta.dir, "src", "update-boot.ts"))};`,
+    `import { spawnSync } from "node:child_process";`,
+    `import { confirmUpdate } from ${JSON.stringify(join(import.meta.dir, "src", "updates.ts"))};`,
+    `const child = spawnSync(process.execPath, ["-e", "console.log(JSON.stringify(process.env.TARVE_UPDATE_TRIAL ?? null))"], { encoding: "utf8" });`,
+    `console.log(child.stdout.trim(), confirmUpdate(), confirmUpdate());`,
+  ].join("\n"));
+  const result = spawnSync(process.execPath, [script], { encoding: "utf8", env: { ...process.env, TARVE_UPDATE_TRIAL: marker } });
+  expect(result.stdout.trim()).toBe("null true false");
+  expect(readFileSync(marker, "utf8")).toBe(String(result.pid));
+});
+
 test("release signs Windows artifacts before hashing and checks the signer did its job", () => {
   const app = join(dir, "Signed.exe"), linux = join(dir, "Signed");
   writeFileSync(app, PE("unsigned"));
@@ -202,4 +464,37 @@ test("release signs Windows artifacts before hashing and checks the signer did i
   expect(() => release({ ...base, sign: `"${process.execPath}" -e "process.exit(3)"` })).toThrow("exit 3");
   expect(() => release({ ...base, sign: script("noop.ts", "") })).toThrow("unchanged");
   expect(() => release({ ...base, sign: script("break.ts", 'import { writeFileSync } from "node:fs"; writeFileSync(process.argv[2]!, "broken");') })).toThrow("no longer an executable");
+  // A failed signing leaves no unsigned copy under the release name.
+  expect(existsSync(join(out, "Signed-2.0.0-win32-x64.exe"))).toBe(false);
+});
+
+test("release signs Windows artifacts with package.json tarve.windows.sign, as tarve package does", () => {
+  const project = join(dir, "sign-project");
+  mkdirSync(join(project, "dist"), { recursive: true });
+  writeFileSync(join(project, "cert.pfx"), "x");
+  writeFileSync(join(project, "osslsigncode"), "");
+  writeFileSync(join(project, "package.json"), JSON.stringify({ name: "p", version: "2.0.0", tarve: { windows: { sign: { certificate: "cert.pfx", tool: "./osslsigncode" } } } }));
+  const app = join(project, "dist", "App.exe");
+  writeFileSync(app, PE("unsigned"));
+  const signed: string[] = [];
+  const signRunner: SignRunner = (_command, args) => {
+    const input = args[args.indexOf("-in") + 1]!;
+    signed.push(input);
+    if (input.includes("fail")) throw new Error("osslsigncode failed (exit 1): no timestamp");
+    writeFileSync(args[args.indexOf("-out") + 1]!, readFileSync(input, "utf8") + "+sig");
+  };
+  const out = join(project, "updates");
+  const manifestPath = release({ version: "2.0.0", artifacts: [`win32-x64=${app}`], privateKey: keys.privateKey, outDir: out, signRunner });
+  const { platforms } = verifyUpdateManifest(JSON.parse(readFileSync(manifestPath, "utf8")), keys.publicKey);
+  expect(signed).toHaveLength(1);
+  expect(readFileSync(join(out, "App-2.0.0-win32-x64.exe"), "utf8")).toBe(PE("unsigned+sig"));
+  expect(platforms["win32-x64"]!.sha256).toBe(sha(readFileSync(join(out, "App-2.0.0-win32-x64.exe"))));
+  expect(readFileSync(app, "utf8")).toBe(PE("unsigned"));
+  // windowsSign: false opts out; a failing signer leaves nothing under the release name.
+  release({ version: "2.0.0", artifacts: [`win32-x64=${app}`], privateKey: keys.privateKey, outDir: join(project, "plain"), signRunner, windowsSign: false });
+  expect(readFileSync(join(project, "plain", "App-2.0.0-win32-x64.exe"), "utf8")).toBe(PE("unsigned"));
+  const failing = join(project, "dist", "fail.exe");
+  writeFileSync(failing, PE("unsigned"));
+  expect(() => release({ version: "2.0.0", artifacts: [`win32-x64=${failing}`], privateKey: keys.privateKey, outDir: out, signRunner })).toThrow("no timestamp");
+  expect(existsSync(join(out, "fail-2.0.0-win32-x64.exe"))).toBe(false);
 });

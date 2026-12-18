@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativePath } from "#tarve/runtime";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
-import { prebundleForBun } from "./bun-prebundle";
+import { prebundleForBun, updateBootModules } from "./bun-prebundle";
 import { windowsVersionText } from "./windows-version";
 import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
 import { bundleExecutableName, macAppPath, macosConfig, writeMacAppBundle, type MacosConfig } from "./macos-bundle";
@@ -216,7 +216,7 @@ export async function build(options: BuildOptions): Promise<string> {
     // esbuild bundles the app with keepNames (bun-prebundle.ts); Bun minifies and embeds the bundle.
     const bundle = await prebundleForBun({
       entry: packHost ? (await import("./pack-build")).writeHostEntry(packDirectory, entrypoint, packHost) : entrypoint,
-      appEntrypoint: entrypoint, directory: packDirectory, define, compileJsx: options.compileJsx,
+      appEntrypoint: entrypoint, directory: packDirectory, define, compileJsx: options.compileJsx, updateBoot: updateBootModules(config.platform),
     });
     const trim = options.trim === true && bunBuildSupports("--trim");
     const aot = options.aot === true && bunBuildSupports("--aot");

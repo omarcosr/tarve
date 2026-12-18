@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib";
 import type { Plugin } from "esbuild";
 import { nativePath } from "#tarve/runtime";
 import { metadataOverrides, type BuildOptions } from "./build";
+import { bundlesUpdateApi, updateBootModules } from "./bun-prebundle";
 import { frameworkPlugins } from "./framework-plugins";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { hostBuildTarget, targetConfig } from "./targets";
@@ -81,6 +82,7 @@ export async function buildTxiki(options: TxikiBuildOptions, packHost?: PackHost
     const { bundle, assets } = await bundleQuickJs(options, {
       label: "txiki.js",
       prelude: join(root, "txiki/prelude.ts"),
+      boot: updateBootModules(config.platform),
       runtimeModule: join(root, "txiki/runtime.ts"),
       shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
       tjs: "external",
@@ -133,6 +135,8 @@ export interface QuickJsFlavor {
   label: string;
   /** First module of the bundle; none for an app pack, which runs after its executable's prelude. */
   prelude?: string;
+  /** Modules after the prelude and before the app when the bundle holds the update API: updateBootModules. */
+  boot?: string[];
   runtimeModule: string;
   /** Source appended to `#tarve/runtime` (the registration of plugins' native libraries). */
   runtimeExtra?: string;
@@ -227,10 +231,14 @@ export async function bundleQuickJs(
     },
   };
   const entry = join(temporary, "entry.ts");
-  writeFileSync(entry, [
+  // The boot goes in only once the bundle shows it holds the update API (bundlesUpdateApi).
+  let boot: readonly string[] = [];
+  const writeEntry = () => writeFileSync(entry, [
     ...flavor.prelude ? [`import ${JSON.stringify(flavor.prelude)};`] : [],
+    ...boot.map(module => `import ${JSON.stringify(module)};`),
     `import ${JSON.stringify(main)};`,
   ].join("\n"));
+  writeEntry();
   const bundle = join(temporary, "app.js");
   const { build: esbuild } = await import("esbuild");
   const frameworks = await frameworkPlugins(options.entrypoint);
@@ -254,12 +262,17 @@ export async function bundleQuickJs(
       "import.meta.dirname": "globalThis.__tarveDirname",
     },
     plugins: [runtime, ...frameworks],
-    metafile: !!process.env.TARVE_TXIKI_DEBUG,
+    metafile: true,
   });
   // A name a shim lacks is a build error; record it, then bundle again with a placeholder for it.
   for (let attempt = 0; ; attempt++) {
     try {
       const result = await bundleApp();
+      if (!boot.length && flavor.boot?.length && bundlesUpdateApi(result.metafile)) {
+        boot = flavor.boot;
+        writeEntry();
+        continue;
+      }
       if (process.env.TARVE_TXIKI_DEBUG) writeFileSync(`${process.env.TARVE_TXIKI_DEBUG}.meta.json`, JSON.stringify(result.metafile));
       break;
     } catch (error) {

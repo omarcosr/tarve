@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativePath } from "#tarve/runtime";
+import { bundleWithUpdateBoot, updateBootModules } from "./bun-prebundle";
 import { fileImportAttributes } from "./esbuild-file-imports";
 import { frameworkPlugins } from "./framework-plugins";
 import { hostBuildTarget, targetConfig } from "./targets";
@@ -66,8 +67,10 @@ export async function buildNode(options: NodeBuildOptions, packHost?: PackHostCo
     // Build-time tools load lazily and stay external, so an app that imports
     // @tarve/core/build (e.g. Studio) still starts inside a Node single executable.
     const { build: bundle } = await import("esbuild");
-    const result = await bundle({
-      entryPoints: [packHost ? (await import("./pack-build")).writeHostEntry(temporary, options.entrypoint, packHost) : resolve(options.entrypoint)],
+    const entryPoint = packHost ? (await import("./pack-build")).writeHostEntry(temporary, options.entrypoint, packHost) : resolve(options.entrypoint);
+    const frameworks = await frameworkPlugins(options.entrypoint);
+    const result = await bundleWithUpdateBoot(updateBootModules(config.platform), inject => bundle({
+      entryPoints: [entryPoint],
       outfile: join(temporary, "app.mjs"),
       bundle: true,
       platform: "node",
@@ -78,8 +81,9 @@ export async function buildNode(options: NodeBuildOptions, packHost?: PackHostCo
       loader: { ".png": "file", ".jpg": "file", ".jpeg": "file", ".webp": "file", ".gif": "file", ".svg": "file" },
       metafile: true,
       define,
+      inject,
       external: ["esbuild"],
-      plugins: [fileImportAttributes, ...await frameworkPlugins(options.entrypoint), {
+      plugins: [fileImportAttributes, ...frameworks, {
         name: "tarve-node-runtime",
         setup(build) {
           if (options.compileJsx) {
@@ -111,7 +115,7 @@ export async function buildNode(options: NodeBuildOptions, packHost?: PackHostCo
           }));
         },
       }],
-    });
+    }));
     const assets: Record<string, string> = { [config.nativeName]: seaPath(library) };
     for (const [path, output] of Object.entries(result.metafile.outputs)) {
       if (!output.entryPoint) assets[relative(temporary, resolve(path)).replaceAll("\\", "/")] = seaPath(resolve(path));

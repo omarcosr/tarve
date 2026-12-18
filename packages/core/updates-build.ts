@@ -8,6 +8,8 @@ import { notarizeMacApp, runCommand, signMacApp, type CommandRunner, type MacSig
 import { machOKind } from "./src/macho";
 import { assertUpdateUrl, isValidPlatform, isValidVersion, looksExecutable, verifyUpdateManifest, type SignedUpdateManifest, type UpdateManifest } from "./src/updates";
 import { PACK_EXTENSION, inspectPack } from "./src/pack";
+import { createUpdateDelta } from "./update-delta-build";
+import { moveOver, signWindowsFile, windowsSignConfig, type SignRunner, type WindowsSignOptions } from "./windows-sign";
 
 export interface UpdateKeys {
   /** Base64 raw Ed25519 public key: pass to checkForUpdate. */
@@ -67,11 +69,18 @@ export interface ReleaseOptions {
   name?: string;
   notes?: string;
   /**
-   * Authenticode command run on each Windows artifact (the copy in `outDir`) before it is hashed, e.g.
-   * `signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 {file}`. `{file}` is the quoted
-   * path; without it the path is appended.
+   * Authenticode command run on each Windows artifact (a copy, before it is hashed and put in
+   * `outDir`), e.g. `signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 {file}`.
+   * `{file}` is the quoted path; without it the path is appended. Takes the place of `windowsSign`.
    */
   sign?: string;
+  /**
+   * Authenticode signing of each Windows artifact, as `tarve package` signs (default: package.json
+   * `tarve.windows.sign` above the artifact); false leaves them as they are.
+   */
+  windowsSign?: WindowsSignOptions | false;
+  /** Runs signtool/osslsigncode; for tests. */
+  signRunner?: SignRunner;
   /**
    * macOS: sign each `darwin-*` .app artifact (codesign --deep --options runtime) and, when set,
    * notarize and staple it, before it is zipped and hashed. Only on a Mac (see macos-sign.ts).
@@ -79,6 +88,12 @@ export interface ReleaseOptions {
   macSign?: MacSignOptions;
   /** Runs codesign/xcrun; for tests. */
   macRunner?: CommandRunner;
+  /**
+   * `platform=path` of earlier builds users have installed (the executables an earlier release
+   * listed): each gets a binary diff to this release's artifact, which apps download instead of the
+   * whole executable. Not for `darwin-*` (macOS updates replace the whole bundle).
+   */
+  deltas?: string[];
 }
 
 /**
@@ -158,6 +173,16 @@ export function release(options: ReleaseOptions): string {
     if (seen.has(platform)) throw new Error(`Platform ${platform} is listed twice`);
     seen.add(platform);
   }
+  const bases = (options.deltas ?? []).map(pair => {
+    const at = pair.indexOf("=");
+    if (at <= 0) throw new Error(`Expected --delta-from platform=path, got ${pair}`);
+    const platform = pair.slice(0, at), source = resolve(pair.slice(at + 1));
+    if (platform.startsWith("darwin-")) throw new Error(`Delta updates are not supported for ${platform}: macOS updates replace the whole .app bundle`);
+    if (!seen.has(platform)) throw new Error(`--delta-from ${platform} has no --artifact ${platform}=… in this release`);
+    if (!existsSync(source) || !statSync(source).isFile()) throw new Error(`Earlier build not found: ${source}`);
+    if (!looksExecutable(readFileSync(source).subarray(0, 4), platform)) throw new Error(`${source} is not a ${platform} executable`);
+    return { platform, source };
+  });
   const outDir = resolve(options.outDir ?? "dist/updates");
   mkdirSync(outDir, { recursive: true });
   const url = (file: string) => options.baseUrl ? options.baseUrl.replace(/\/?$/, "/") + encodeURIComponent(file) : encodeURIComponent(file);
@@ -169,21 +194,47 @@ export function release(options: ReleaseOptions): string {
     const file = `${stem}-${options.version}-${platform}${extension}`;
     const target = join(outDir, file);
     if (resolve(target) === source) throw new Error(`Artifact ${source} is already in --out; build it elsewhere`);
+    const windowsSign = platform.startsWith("win32-") && !options.sign && options.windowsSign !== false ? options.windowsSign ?? windowsSignConfig(source) : undefined;
     if (platform.startsWith("darwin-")) releaseMacArtifact(source, target, options);
-    else copyFileSync(source, target);
-    if (options.sign && platform.startsWith("win32-")) {
-      const before = createHash("sha256").update(readFileSync(target)).digest("hex");
-      signFile(options.sign, target);
-      if (createHash("sha256").update(readFileSync(target)).digest("hex") === before) {
-        throw new Error(`The sign command left ${file} unchanged: it was not signed`);
+    else if (platform.startsWith("win32-") && (options.sign || windowsSign)) {
+      // Signed beside the release under the same name, then moved in: a failed signing leaves nothing under it.
+      rmSync(target, { force: true });
+      const staging = mkdtempSync(join(outDir, ".signing-"));
+      try {
+        const staged = join(staging, file);
+        copyFileSync(source, staged);
+        if (options.sign) {
+          const before = createHash("sha256").update(readFileSync(staged)).digest("hex");
+          signFile(options.sign, staged);
+          if (createHash("sha256").update(readFileSync(staged)).digest("hex") === before) {
+            throw new Error(`The sign command left ${file} unchanged: it was not signed`);
+          }
+        } else {
+          signWindowsFile(staged, windowsSign!, options.signRunner);
+        }
+        if (!looksExecutable(readFileSync(staged).subarray(0, 4), platform)) throw new Error(`The sign command broke ${file}: it is no longer an executable`);
+        moveOver(staged, target);
+      } finally {
+        rmSync(staging, { recursive: true, force: true });
       }
-    }
+    } else copyFileSync(source, target);
     const bytes = readFileSync(target);
     if (!looksExecutable(bytes.subarray(0, 4), platform)) throw new Error(`The sign command broke ${file}: it is no longer an executable`);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const deltas = bases.filter(base => base.platform === platform).map(base => {
+      const earlier = new Uint8Array(readFileSync(base.source));
+      const from = createHash("sha256").update(earlier).digest("hex");
+      if (from === sha256) throw new Error(`--delta-from ${base.source} is the same build as ${file}`);
+      const delta = createUpdateDelta(earlier, new Uint8Array(bytes));
+      const name = `${stem}-${options.version}-${platform}-from-${from.slice(0, 12)}.delta`;
+      writeFileSync(join(outDir, name), delta);
+      return { from, url: url(name), sha256: createHash("sha256").update(delta).digest("hex"), size: delta.length };
+    });
     platforms[platform] = {
       url: url(file),
-      sha256: createHash("sha256").update(bytes).digest("hex"),
+      sha256,
       size: bytes.length,
+      ...(deltas.length ? { deltas } : {}),
     };
   }
   const packs = releasePacks(options.packs ?? [], key, options, outDir, url);

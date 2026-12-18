@@ -17,7 +17,7 @@ import { metadataOverrides, type BuildOptions } from "./build";
 import { buildMetadata } from "./package-metadata";
 import { cacheRoot } from "./node-target";
 import { bundleAndroidJs, type AndroidBundle } from "./android-bundle";
-import { androidPluginNatives, pluginNativeRuntimeLines, type PluginNativeEmbed } from "./plugins-build";
+import { androidPluginManifest, androidPluginNatives, pluginNativeRuntimeLines, type PluginNativeEmbed } from "./plugins-build";
 import { androidFileIntentFilters, androidIntentFilters, type FileTypeAssociation } from "./src/associations";
 import { resolveAppAssociations } from "./associations-config";
 import { appSource } from "./native-features";
@@ -269,9 +269,14 @@ export function abisOf(target: AndroidTarget = "android"): AndroidAbi[] {
   return target === "android-arm64" ? ["arm64-v8a"] : target === "android-x64" ? ["x86_64"] : [...ANDROID_ABIS];
 }
 
+/**
+ * The APK's AndroidManifest.xml. `manifestEntries` (elements inside `<manifest>`) and
+ * `applicationEntries` (inside `<application>`) come from plugins (`androidPluginManifest`).
+ */
 export function androidManifest(options: {
   packageName: string; label: string; versionCode: number; versionName: string; icon: boolean; permissions?: readonly string[]; cleartextTraffic?: boolean; bundle?: boolean;
   extractNativeLibs?: boolean; protocols?: readonly string[]; fileTypes?: readonly FileTypeAssociation[]; appLinks?: readonly AndroidAppLink[]; shareTargets?: readonly string[];
+  manifestEntries?: readonly string[]; applicationEntries?: readonly string[];
   /** `tarve dev`: the APK is debuggable (`run-as`, a debugger, profilers); a release build never is. */
   debuggable?: boolean;
   /** The app vibrates ({@link usesHaptics}): VIBRATE. */
@@ -280,6 +285,7 @@ export function androidManifest(options: {
   const permissions = [...new Set([
     ...DEFAULT_ANDROID_PERMISSIONS, ...options.haptics ? ["android.permission.VIBRATE"] : [], ...(options.permissions ?? []).map(androidPermissionName),
   ])];
+  const entries = (list: readonly string[] | undefined, indent: string) => (list ?? []).map(entry => `${indent}${entry}\n`).join("");
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="${options.packageName}"
@@ -288,7 +294,7 @@ export function androidManifest(options: {
   <uses-sdk android:minSdkVersion="${MIN_SDK}" android:targetSdkVersion="${TARGET_SDK}"/>
   <queries><intent><action android:name="android.speech.RecognitionService"/></intent></queries>
 ${permissions.map(name => `  <uses-permission android:name="${escapeXml(name)}"/>`).join("\n")}
-  <application
+${entries(options.manifestEntries, "  ")}  <application
       android:label="${escapeXml(options.label)}"${options.icon ? `
       android:icon="@mipmap/ic_launcher"` : ""}
       android:hasCode="true"${options.debuggable ? `
@@ -327,7 +333,7 @@ ${androidIntentFilters(options.protocols)}${androidAppLinkFilters(options.appLin
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keeps the app's open network sessions running in the background"/>
     </service>
     <provider android:name="dev.tarve.TarveFileProvider" android:authorities="${options.packageName}.tarve.files" android:exported="false" android:grantUriPermissions="true"/>
-  </application>
+${entries(options.applicationEntries, "    ")}  </application>
 </manifest>
 `;
 }
@@ -692,6 +698,7 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
 
   // Go apps load no JavaScript plugins.
   const pluginNatives = go ? [] : options.pluginNatives ?? androidPluginNatives(options.entrypoint, abis);
+  const pluginManifest = go ? undefined : androidPluginManifest(options.entrypoint);
   const plugins = pluginNatives.map(planned => planned.embed);
   const temporary = mkdtempSync(join(tmpdir(), "tarve-android-build-"));
   try {
@@ -737,7 +744,9 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
       versionCode: androidVersionCode(metadata.version),
       versionName: metadata.version ?? "1.0",
       icon: !!images?.png || !!config.adaptiveIcon,
-      permissions,
+      permissions: [...permissions, ...pluginManifest?.permissions ?? []],
+      manifestEntries: pluginManifest?.manifest,
+      applicationEntries: pluginManifest?.application,
       cleartextTraffic: config.cleartextTraffic,
       bundle,
       extractNativeLibs: bun,

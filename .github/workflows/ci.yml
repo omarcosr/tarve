@@ -222,8 +222,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
+      # rpm, rpmlint and osslsigncode: the RPM and Authenticode signing tests run against the real tools.
       - name: Install Linux native and virtual display dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi rpm rpmlint osslsigncode
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -364,6 +365,11 @@ jobs:
           $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
           if (-not $tests) { throw "no native test executables" }
           foreach ($test in $tests) { Copy-Item $warp (Split-Path $test) -Force; "WARP -> $(Split-Path $test)" }
+
+      # The gate's unit tests (bun run test) include windows-sign.test.ts, whose signtool and makeappx
+      # tests skip without the Windows SDK: fail here instead, so they run.
+      - name: Windows SDK signing tools
+        run: bun -e "const { findSignTool } = await import('./packages/core/windows-sign.ts'); const { findMakeAppx } = await import('./packages/core/package-installer.ts'); const tools = [findSignTool(), findMakeAppx()]; console.log(tools.join('\n')); if (!/signtool\.exe$/i.test(tools[0] ?? '') || !tools[1]) process.exit(1);"
 
       # Packaging needs the Linux runtime; it runs in windows-x64-package so this
       # gate does not wait for the Linux build.

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_ANDROID_PERMISSIONS, abisOf, androidAppLink, androidConfig, androidManifest, androidPackageName, androidPermissionName, androidVersionCode, appBundleModule, crc32, goAppEntries, goSource, readZip, usesHaptics, writeAndroidResources, writeZip, zipEntry } from "./android-build";
+import { androidPluginManifest } from "./plugins-build";
 
 describe("Android APK metadata", () => {
   test("package names come from the app id, else the name", () => {
@@ -63,6 +64,72 @@ describe("Android APK metadata", () => {
       expect(androidConfig(join(directory, "b.tsx")).permissions).toEqual(["CAMERA", "RECORD_AUDIO"]);
       writeFileSync(join(directory, "package.json"), JSON.stringify({ tarve: { android: { permissions: "CAMERA" } } }));
       expect(() => androidConfig(join(directory, "a.tsx"))).toThrow("package.json tarve.android.permissions must be an array of strings");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("plugins add permissions and manifest entries, merged once into the app's manifest", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tarve-android-plugins-"));
+    const plugin = (name: string, android: object) => {
+      mkdirSync(join(directory, "node_modules", name), { recursive: true });
+      writeFileSync(join(directory, "node_modules", name, "package.json"), JSON.stringify({ name, version: "1.0.0", tarve: { plugin: "./index.js", android } }));
+    };
+    try {
+      writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "app", dependencies: { "scanner": "1", "nfc": "1" }, tarve: { android: { permissions: ["CAMERA"] } } }));
+      plugin("scanner", {
+        permissions: ["CAMERA", "VIBRATE"],
+        manifest: ['<uses-feature android:name="android.hardware.camera" android:required="false"/>'],
+        application: ['<meta-data android:name="com.scanner.KEY" android:value="abc"/>'],
+      });
+      plugin("nfc", {
+        permissions: ["NFC"],
+        manifest: ['<uses-feature android:name="android.hardware.camera" android:required="false"/>', '<uses-feature android:name="android.hardware.nfc"/>'],
+      });
+      const app = join(directory, "app.tsx");
+      const merged = androidPluginManifest(app);
+      expect(merged).toEqual({
+        permissions: ["CAMERA", "VIBRATE", "NFC"],
+        manifest: ['<uses-feature android:name="android.hardware.camera" android:required="false"/>', '<uses-feature android:name="android.hardware.nfc"/>'],
+        application: ['<meta-data android:name="com.scanner.KEY" android:value="abc"/>'],
+      });
+      const manifest = androidManifest({
+        packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false,
+        permissions: [...androidConfig(app).permissions, ...merged.permissions], manifestEntries: merged.manifest, applicationEntries: merged.application,
+      });
+      const declared = [...manifest.matchAll(/<uses-permission android:name="([^"]+)"/g)].map(match => match[1]);
+      expect(declared).toEqual([...DEFAULT_ANDROID_PERMISSIONS, "android.permission.CAMERA", "android.permission.VIBRATE", "android.permission.NFC"]);
+      const application = manifest.slice(manifest.indexOf("<application"), manifest.indexOf("</application>"));
+      const outside = manifest.slice(0, manifest.indexOf("<application")) + manifest.slice(manifest.indexOf("</application>"));
+      expect(outside.match(/<uses-feature android:name="android.hardware.camera"/g)).toHaveLength(1);
+      expect(outside).toContain('<uses-feature android:name="android.hardware.nfc"/>');
+      expect(application).toContain('<meta-data android:name="com.scanner.KEY" android:value="abc"/>');
+      expect(application).not.toContain("uses-feature");
+
+      plugin("nfc", { manifest: ["uses-feature android:name=x"] });
+      expect(() => androidPluginManifest(app)).toThrow("one well-formed XML element");
+      // Entries that would comment out, close or add to the elements around them once merged.
+      for (const entry of [
+        '<uses-feature/><!--<x/>',
+        '<y/>--><application android:debuggable="true"></application>',
+        '<uses-feature android:name="a"/><uses-feature android:name="b"/>',
+        '<meta-data android:name="a"/></application><application android:debuggable="true">',
+        '<meta-data android:value="<x/>"/>',
+        '<service android:name="s"><![CDATA[</service>]]></service>',
+        '<?xml-stylesheet href="x"?>',
+        '<!DOCTYPE x>',
+        '<service android:name="s"><intent-filter></service>',
+        '<uses-feature android:name="a" android:name="b"/>',
+        '<uses-feature android:name="&xxe;"/>',
+        '<uses-feature android:name="a"/> trailing',
+      ]) {
+        plugin("nfc", { manifest: [entry] });
+        expect(() => androidPluginManifest(app)).toThrow("one well-formed XML element");
+      }
+      plugin("nfc", { application: ['<service android:name="s" android:exported="false">\n  <intent-filter><action android:name="a.b&amp;c"/></intent-filter>\n  text &#x41;\n</service>'] });
+      expect(androidPluginManifest(app).application).toContain('<service android:name="s" android:exported="false">\n  <intent-filter><action android:name="a.b&amp;c"/></intent-filter>\n  text &#x41;\n</service>');
+      plugin("nfc", { permissions: "NFC" });
+      expect(() => androidPluginManifest(app)).toThrow("array of strings");
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

@@ -26,8 +26,9 @@ function usage(target?: BuildTarget): string {
     "       tarve skill [--outfile .claude/skills/tarve/SKILL.md]",
     "       tarve keygen",
     "       tarve pack <app.tsx> --version 1.2.1 [--runtime bun|node|txiki] [--target ...]",
-    "       tarve release --version 1.2.0 --artifact win32-x64=dist/App.exe [--pack dist/App.tarve] [...]",
-    "       tarve package <dist/App | dist/App.app | app.tsx> --format deb|tar|zip|msix|app-zip|setup [options]",
+    "       tarve release --version 1.2.0 --artifact win32-x64=dist/App.exe [--delta-from win32-x64=old/App.exe] [--pack dist/App.tarve] [...]",
+    "       tarve package <dist/App | dist/App.app | app.tsx> --format deb|rpm|tar|zip|msix|app-zip|setup [options]",
+    "       tarve doctor [app.tsx] [--target windows-x64,linux-x64,android]",
     "",
     "  run      run the app",
     "  dev      run with hot reload into the same window (--inspect: open the visual inspector window);",
@@ -40,7 +41,10 @@ function usage(target?: BuildTarget): string {
     `  keygen   create an update signing key pair (writes ${KEY_FILE}, prints the public key)`,
     "  pack     build a signed, encrypted app pack (.tarve): the app's code and files, without the runtime",
     "  release  copy built executables and packs to --out and write the signed latest.json",
-    "  package  wrap a built executable (or build app.tsx first) into a .deb, .tar.gz, portable .zip, MSIX, zipped .app or Windows installer (setup)",
+    "  package  wrap a built executable (or build app.tsx first) into a .deb, .rpm, .tar.gz, portable .zip, MSIX, zipped .app or Windows installer (setup)",
+    "  doctor   check toolchains, the native library, Android SDK/NDK, signing and the project's configuration;",
+    "           --target: what this machine builds (default: the host's target); exit code 0 when fine,",
+    "           2 with warnings, 3 with errors (1: doctor itself failed, e.g. a bad argument)",
     "",
     "Options:",
     "  --runtime bun|node|txiki        defaults to the runtime that launched tarve; txiki: build only",
@@ -67,15 +71,22 @@ function usage(target?: BuildTarget): string {
     "  --target-executable path        build (node): target OS Node binary for offline cross-builds",
     "  --packs                         build: the executable also runs app packs (tarve pack) newer than the app it embeds",
     "  --artifact platform=path        release: repeatable, platform is <os>-<arch> (win32-x64, linux-x64, darwin-arm64=dist/App.app)",
+    "  --delta-from platform=path      release: repeatable, an earlier build users have installed; apps download a binary diff",
+    "                                  from it instead of the whole executable (not for darwin-*)",
     "  --pack dist/App.tarve           release: repeatable app pack; executables built with --packs download it instead",
     `  --key ${KEY_FILE}          release, pack, build --packs: private key file or base64 (default: TARVE_UPDATE_PRIVATE_KEY, then ./${KEY_FILE})`,
     "  --public-key base64             release: verify the signed manifest before writing it",
     "  --out dist/updates              release: output directory; keygen: where the key goes",
     "  --base-url https://host/path/   release: artifact URL prefix (default: relative to latest.json)",
     "  --notes text                    release: release notes",
-    "  --format deb,tar,zip,msix,app-zip,setup package: comma separated (default: deb,tar for Linux, zip for Windows, app-zip for macOS); --out: output directory",
+    "  --format deb,rpm,tar,zip,msix,app-zip,setup package: comma separated (default: deb,tar for Linux, zip for Windows, app-zip for macOS); --out: output directory",
     "                                  setup: a Windows installer that is a Tarve app (wizard, Apps & features entry, shortcuts; package.json tarve.installer)",
-    "  --categories Utility;Office     package: freedesktop menu categories (deb, tar)",
+    "  --categories Utility;Office     package: freedesktop menu categories (deb, rpm, tar)",
+    "  --depends \"libasound2t64 | libasound2\"  package (deb): repeatable Depends relation, beside package.json tarve.linux.depends",
+    "  --requires alsa-lib             package (rpm): repeatable Requires, beside package.json tarve.linux.requires",
+    "  --certificate cert.pfx          package, release (Windows): Authenticode-sign the executable, MSIX and installer, and release's",
+    "                                  Windows artifacts (default: package.json tarve.windows.sign); --password-env NAME: the variable",
+    "                                  holding its password (passed on stdin, never on a command line); --timestamp-url URL",
     "  --entry src/app.tsx             package (a built executable): the app whose package.json \"tarve\" fields apply",
     "  --protocol myapp                package, build (android): repeatable deep-link scheme (myapp://…), beside package.json tarve.protocols",
     "  --file-type ext=Name            package: repeatable file association, beside package.json tarve.fileTypes",
@@ -133,6 +144,8 @@ async function main(): Promise<number> {
       categories: { type: "string" }, entry: { type: "string" }, protocol: { type: "string", multiple: true }, "file-type": { type: "string", multiple: true },
       inspect: { type: "boolean" }, packs: { type: "boolean" }, pack: { type: "string", multiple: true }, device: { type: "string" },
       script: { type: "string" }, tree: { type: "string" }, keep: { type: "boolean" },
+      "delta-from": { type: "string", multiple: true }, depends: { type: "string", multiple: true }, requires: { type: "string", multiple: true },
+      certificate: { type: "string" }, "password-env": { type: "string" }, "timestamp-url": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -143,6 +156,14 @@ async function main(): Promise<number> {
   }
   if (command === "keygen") return keygen(values.out);
   if (command === "skill") return skill(values.outfile);
+  if (command === "doctor") {
+    if (positionals.length > 2) throw new Error("Expected: tarve doctor [app.tsx] [--target windows-x64,linux-x64,android]");
+    const { doctor, doctorExitCode, formatDoctor } = await import("./doctor");
+    const targets = values.target?.split(",").map(target => target.trim()).filter(Boolean);
+    const checks = doctor({ entry: entrypoint, ...(targets ? { targets } : {}) });
+    console.log(formatDoctor(checks));
+    return doctorExitCode(checks);
+  }
   if (command === "release") {
     if (!values.version) throw new Error("tarve release needs --version.");
     const privateKey = updateKey(values.key, "tarve release");
@@ -153,10 +174,16 @@ async function main(): Promise<number> {
     const macSign = artifacts.some(pair => pair.startsWith("darwin-"))
       ? macSignOptions({ identity: macOnly ? values.sign : undefined, entitlements: values.entitlements, notarize: values.notarize, notaryProfile: values["notary-profile"] })
       : undefined;
+    // Without a --sign command, Windows artifacts are signed as tarve package signs them: package.json
+    // tarve.windows.sign of this project (or the artifact's), or the --certificate flags.
+    const { windowsSignConfig } = await import("./windows-sign");
+    const signFlags = { certificate: values.certificate, passwordEnv: values["password-env"], timestampUrl: values["timestamp-url"] };
+    const windowsSign = windowsSignConfig(process.cwd(), signFlags);
     console.log(release({
       version: values.version, artifacts, packs: values.pack, privateKey, publicKey: values["public-key"],
       outDir: values.out, baseUrl: values["base-url"], name: values.name, notes: values.notes,
-      sign: values.sign ?? process.env.TARVE_SIGN_COMMAND, macSign,
+      sign: values.sign ?? process.env.TARVE_SIGN_COMMAND, macSign, deltas: values["delta-from"],
+      ...(windowsSign ? { windowsSign } : {}),
     }));
     return 0;
   }
@@ -288,7 +315,7 @@ type CliValues = Readonly<Record<string, string | boolean | string[] | undefined
 
 /** `tarve package <executable | app.tsx>`: builds first when given source (one build per target OS), then packages. */
 async function packageCommand(input: string | undefined, count: number, values: CliValues): Promise<number> {
-  if (!input || count !== 2) throw new Error("Expected: tarve package <dist/App | dist/App.app | app.tsx> --format deb|tar|zip|msix|app-zip|setup. Use --help for options.");
+  if (!input || count !== 2) throw new Error("Expected: tarve package <dist/App | dist/App.app | app.tsx> --format deb|rpm|tar|zip|msix|app-zip|setup. Use --help for options.");
   const { packageApp, packageFormatPlatform, parsePackageFormats } = await import("./package-installer");
   const { parseFileTypeFlag } = await import("./associations-config");
   const list = (key: string) => Array.isArray(values[key]) ? values[key] as string[] : [];
@@ -309,10 +336,15 @@ async function packageCommand(input: string | undefined, count: number, values: 
     if (artifact.note) console.log(`  ${artifact.note}`);
   };
   const emit = async (executable: string, targetFormats: typeof formats) => {
+    const entrypoint = source ? input : string("entry");
+    const signFlags = { certificate: string("certificate"), passwordEnv: string("password-env"), timestampUrl: string("timestamp-url") };
+    const { windowsSignConfig } = await import("./windows-sign");
     const common = {
       executable, outDir: string("out"), ...metadata,
-      entrypoint: source ? input : string("entry"), categories: string("categories"),
+      entrypoint, categories: string("categories"),
       protocols: list("protocol"), fileTypes: list("file-type").map(parseFileTypeFlag),
+      depends: list("depends"), requires: list("requires"),
+      ...(Object.values(signFlags).some(value => value !== undefined) ? { sign: windowsSignConfig(entrypoint ?? executable, signFlags) } : {}),
     };
     const plain = targetFormats?.filter(format => format !== "setup");
     if (plain === undefined || plain.length) for (const artifact of packageApp({ ...common, format: plain })) print(artifact);

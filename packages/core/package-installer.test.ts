@@ -200,6 +200,27 @@ describe("tarve package", () => {
     expect(entries[1]!.mode & 0o777).toBe(0o755);
   });
 
+  test("the .deb declares Depends from package.json and --depends, and refuses malformed relations", () => {
+    const app = project("depends-app");
+    const manifest = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
+    manifest.tarve.linux = { depends: ["libasound2t64 | libasound2", "libc6 (>= 2.31)"] };
+    writeFileSync(join(app, "package.json"), JSON.stringify(manifest));
+    const exe = join(app, "dist", "AcmeNotes");
+    writeFileSync(exe, elf());
+    const control = (path: string) => decoder.decode(readTar(new Uint8Array(gunzipSync(readAr(new Uint8Array(readFileSync(path)))[1]!.data))).find(entry => entry.path === "./control")!.data);
+    const [deb] = packageApp({ executable: exe, format: "deb", depends: ["libmpv2", "libc6 (>= 2.31)"], mtime: MTIME });
+    expect(control(deb!.path)).toContain("Depends: libasound2t64 | libasound2, libc6 (>= 2.31), libmpv2\n");
+    expect(control(packageApp({ executable: linuxExe, format: "deb", outDir: join(linux, "nodeps"), mtime: MTIME })[0]!.path)).not.toContain("Depends:");
+    expect(() => packageApp({ executable: exe, format: "deb", depends: ["libc6 >= 2.31"] })).toThrow("Invalid Debian dependency");
+    const accepted = ["libc6 (>= 1:2.31-0ubuntu9.9)", "libfoo:any", "libbar:amd64 (<< 2.0~rc1+dfsg-1)", "libbaz (=1.0)"];
+    expect(control(packageApp({ executable: exe, format: "deb", depends: accepted, outDir: join(app, "accepted"), mtime: MTIME })[0]!.path))
+      .toContain(`Depends: libasound2t64 | libasound2, libc6 (>= 2.31), ${accepted.join(", ")}\n`);
+    // What dpkg would refuse, or what would break out of the Depends field.
+    for (const refused of ["libc6\n(>= 2.31)", "libc6 (>= 2.31,evil)", "libc6 (>= <2)", "libc6 (>= 2.31)\nPre-Depends: evil", "libc6 (>= 2.31-)", "libc6 (> 2.31)", "libc6, libmpv2", "libc6 (>= a1)", "libc6 [amd64]", "Libc6"]) {
+      expect(() => packageApp({ executable: exe, format: "deb", depends: [refused] })).toThrow("Invalid Debian dependency");
+    }
+  });
+
   test("defaults to deb + tar for Linux and zip for Windows", () => {
     expect(packageApp({ executable: linuxExe, outDir: join(linux, "defaults"), mtime: MTIME }).map(item => item.format)).toEqual(["deb", "tar"]);
     expect(packageApp({ executable: windowsExe, outDir: join(windows, "defaults"), mtime: MTIME }).map(item => item.format)).toEqual(["zip"]);
@@ -245,8 +266,10 @@ describe("tarve package", () => {
   test("rejects a format for the wrong OS and invalid values", () => {
     expect(() => packageApp({ executable: windowsExe, format: "deb" })).toThrow(/Linux executable/);
     expect(() => packageApp({ executable: linuxExe, format: "msix" })).toThrow(/Windows executable/);
-    expect(() => parsePackageFormats("deb,rpm")).toThrow(/rpm/);
+    expect(() => parsePackageFormats("deb,appimage")).toThrow(/appimage/);
     expect(parsePackageFormats("deb, zip,deb")).toEqual(["deb", "zip"]);
+    expect(parsePackageFormats("rpm")).toEqual(["rpm"]);
+    expect(() => packageApp({ executable: windowsExe, format: "rpm" })).toThrow(/Linux executable/);
     expect(msixVersion("1.2.3-beta.1")).toBe("1.2.3.0");
     expect(() => msixVersion("1.70000")).toThrow();
     expect(debianPackageName("My Cool_App!")).toBe("my-cool-app");
@@ -268,5 +291,8 @@ describe("tarve package", () => {
     expect(list(deb)).toEqual(["debian-binary", "control.tar.gz", "data.tar.gz"]);
     expect(list(join(linux, "out", "acme-notes-1.2.3-linux-x64.tar.gz"))).toContain("acme-notes-1.2.3/install.sh");
     expect(list(join(windows, "dist", "Acme-Notes-1.2.3-windows-x64.zip"))).toContain("Acme-Notes-1.2.3/AcmeNotes.exe");
+    // libarchive reads an RPM's payload.
+    const [rpm] = packageApp({ executable: linuxExe, format: "rpm", outDir: join(linux, "bsdtar"), mtime: MTIME });
+    expect(list(rpm!.path)).toContain("./usr/lib/acme-notes/AcmeNotes");
   });
 });

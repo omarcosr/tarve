@@ -4,7 +4,8 @@
 //   "tarve": {
 //     "tarvePluginApi": 1,
 //     "plugin": "./dist/plugin.js",
-//     "native": { "win32-x64": "./native/hello.dll", "linux-x64": "./native/libhello.so" }
+//     "native": { "win32-x64": "./native/hello.dll", "linux-x64": "./native/libhello.so" },
+//     "android": { "permissions": ["CAMERA"], "application": ["<meta-data android:name=\"…\" android:value=\"…\"/>"] }
 //   }
 //
 // Used by `tarve build` (to embed the target's libraries), by `ctx.loadLibrary()` without
@@ -29,6 +30,96 @@ export interface PluginManifest {
   entry: string;
   /** Absolute library path per target (`tarve.native`). */
   native: Partial<Record<PluginTarget, string>>;
+  /** What the plugin adds to an APK's manifest (`tarve.android`). */
+  android: PluginAndroidManifest;
+}
+
+/**
+ * `tarve.android` of a plugin: `{ "permissions": ["CAMERA"], "manifest": ["<uses-feature …/>"],
+ * "application": ["<meta-data …/>"] }`. `manifest` entries go inside `<manifest>`, `application`
+ * entries inside `<application>`; `tarve build --target android` merges them into the app's.
+ */
+export interface PluginAndroidManifest {
+  permissions: string[];
+  manifest: string[];
+  application: string[];
+}
+
+const XML_NAME = /[A-Za-z_][\w.:-]*/y;
+const XML_SPACE = /[ \t\r\n]*/y;
+const XML_REFERENCE = /&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9A-Fa-f]+);/y;
+
+/**
+ * Whether `text` is exactly one well-formed XML element (`<tag …/>` or `<tag …>…</tag>`, with
+ * nested elements, text and character references), as a plugin contributes to the Android
+ * manifest. No comments, CDATA, processing instructions or declarations, and nothing before or
+ * after it: those could hide or close the elements around it once merged.
+ */
+export function isSingleXmlElement(text: string): boolean {
+  let at = 0;
+  const take = (pattern: RegExp): string | undefined => {
+    pattern.lastIndex = at;
+    const match = pattern.exec(text);
+    if (match) at = pattern.lastIndex;
+    return match?.[0];
+  };
+  const element = (depth: number): boolean => {
+    if (depth > 32 || text[at] !== "<") return false;
+    at++;
+    const name = take(XML_NAME);
+    if (!name) return false;
+    const attributes = new Set<string>();
+    for (;;) {
+      const spaced = take(XML_SPACE)!.length > 0;
+      if (text.startsWith("/>", at)) { at += 2; return true; }
+      if (text[at] === ">") { at++; break; }
+      const attribute = spaced ? take(XML_NAME) : undefined;
+      if (!attribute || attributes.has(attribute)) return false;
+      attributes.add(attribute);
+      take(XML_SPACE);
+      if (text[at] !== "=") return false;
+      at++;
+      take(XML_SPACE);
+      const quote = text[at];
+      if (quote !== '"' && quote !== "'") return false;
+      for (at++; text[at] !== quote; ) {
+        if (at >= text.length || text[at] === "<") return false;
+        if (text[at] === "&") { if (!take(XML_REFERENCE)) return false; } else at++;
+      }
+      at++;
+    }
+    for (;;) {
+      if (at >= text.length || text.startsWith("]]>", at)) return false;
+      if (text.startsWith("</", at)) {
+        at += 2;
+        if (take(XML_NAME) !== name) return false;
+        take(XML_SPACE);
+        return text[at++] === ">";
+      }
+      if (text[at] === "<") { if (!element(depth + 1)) return false; }
+      else if (text[at] === "&") { if (!take(XML_REFERENCE)) return false; }
+      else at++;
+    }
+  };
+  return element(0) && at === text.length;
+}
+
+function readAndroid(value: unknown, name: string): PluginAndroidManifest {
+  const android: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
+  if (value === undefined) return android;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${name}: tarve.android must be an object`);
+  for (const key of ["permissions", "manifest", "application"] as const) {
+    const list = (value as Record<string, unknown>)[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || list.some(item => typeof item !== "string" || !item.trim())) throw new TypeError(`${name}: tarve.android.${key} must be an array of strings`);
+    for (const item of list as string[]) {
+      if (key !== "permissions" && !isSingleXmlElement(item.trim())) {
+        throw new TypeError(`${name}: tarve.android.${key} entries must each be exactly one well-formed XML element (no comments, CDATA or processing instructions), got ${JSON.stringify(item)}`);
+      }
+      android[key].push(item.trim());
+    }
+  }
+  return android;
 }
 
 export interface DiscoveryProblem {
@@ -117,6 +208,7 @@ export function readPluginManifest(directory: string, pkg: PackageJson | undefin
     apiVersion,
     entry: resolve(directory, tarve.plugin),
     native,
+    android: readAndroid(tarve.android, name),
   };
 }
 

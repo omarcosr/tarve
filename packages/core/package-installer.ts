@@ -1,5 +1,5 @@
 // `tarve package`: wraps a built Tarve executable (`tarve build`) into installers and
-// portable archives without external tools: a Debian package (.deb), a Linux .tar.gz with a
+// portable archives without external tools: a Debian package (.deb), an RPM package, a Linux .tar.gz with a
 // desktop entry and a per-user install script, a Windows portable .zip, an MSIX layout
 // (packed into .msix when makeappx is available), a zipped macOS .app (`app-zip`) and, through
 // setup-build.ts, a Windows installer that is itself a Tarve app (`setup`). A Go executable
@@ -12,19 +12,24 @@ import { basename, dirname, join, resolve } from "node:path";
 import { nativePath } from "#tarve/runtime";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { appIconImages, resolveAppMetadata, type AppMetadata } from "./package-metadata";
-import { createAr, createTarGz, createZip, type ArchiveEntry } from "./archive-formats";
+import { archiveTime, createAr, createTarGz, createZip, type ArchiveEntry } from "./archive-formats";
 import { decodePng, encodePng, resizeSquare } from "./src/png";
 import { macAppZipEntries, readMacAppBundle } from "./macos-bundle";
 import { machOArch } from "./src/macho";
 import { customFileTypes, desktopMimeTypes, fileTypeMime, mimeIconName, msixExtensions, normalizeExtension, sharedMimeInfo, type FileTypeAssociation } from "./src/associations";
 import { resolveAppAssociations, type AppAssociations } from "./associations-config";
 import { desktopActions, resolveDesktopActions, type DesktopAction } from "./desktop-actions";
+import { createRpm, type RpmFile } from "./rpm-format";
+import { findPackageRoot } from "./src/plugins/discovery";
+import { discardAfter, moveOver, signWindowsFile, signedWindowsBytes, windowsSignConfig, type SignRunner, type WindowsSignOptions } from "./windows-sign";
 
 export { createAr, createTar, createTarGz, createZip, crc32, type ArchiveEntry } from "./archive-formats";
+export { createRpm, type RpmFile, type RpmPackage } from "./rpm-format";
 export { packageSetup, setupManifest, type SetupPackageOptions } from "./setup-build";
+export { findSignTool, signWindowsFile, windowsSignConfig, type WindowsSignOptions } from "./windows-sign";
 export type { InstallerConfig, SetupManifest } from "./setup/manifest";
 
-export const PACKAGE_FORMATS = ["deb", "tar", "zip", "msix", "app-zip", "setup"] as const;
+export const PACKAGE_FORMATS = ["deb", "rpm", "tar", "zip", "msix", "app-zip", "setup"] as const;
 export type PackageFormat = typeof PACKAGE_FORMATS[number];
 
 export interface PackageOptions {
@@ -60,6 +65,17 @@ export interface PackageOptions {
   startAtLogin?: boolean;
   /** A Go executable's native runtime (default: the one `tarve build` embeds for the target: this host's for its own OS, the Tarve package's native/<platform>/ for another). */
   nativeLibrary?: string;
+  /** Debian `Depends` relations (e.g. `libasound2t64 | libasound2`), after package.json `tarve.linux.depends`. */
+  depends?: readonly string[];
+  /** RPM `Requires` (e.g. `alsa-lib`, `glibc >= 2.31`), after package.json `tarve.linux.requires`. */
+  requires?: readonly string[];
+  /**
+   * Authenticode signing of a Windows executable (and a Go app's runtime) before it is packed, and of
+   * the .msix (default: package.json `tarve.windows.sign`); false leaves them unsigned.
+   */
+  sign?: WindowsSignOptions | false;
+  /** Runs signtool/osslsigncode; for tests. */
+  signRunner?: SignRunner;
 }
 
 export interface PackageArtifact {
@@ -92,9 +108,9 @@ export function parsePackageFormats(value: string | undefined): PackageFormat[] 
   return [...new Set(formats)] as PackageFormat[];
 }
 
-/** The OS a package format installs on: deb/tar are Linux, zip/msix/setup Windows, app-zip macOS. */
+/** The OS a package format installs on: deb/rpm/tar are Linux, zip/msix/setup Windows, app-zip macOS. */
 export function packageFormatPlatform(format: PackageFormat): "linux" | "win32" | "darwin" {
-  return format === "deb" || format === "tar" ? "linux" : format === "app-zip" ? "darwin" : "win32";
+  return format === "deb" || format === "rpm" || format === "tar" ? "linux" : format === "app-zip" ? "darwin" : "win32";
 }
 
 /** Reads the executable header: ELF (Linux), PE (Windows) or Mach-O (macOS, also a .app bundle's main executable) and its machine. */
@@ -164,6 +180,61 @@ function debianVersion(version: string): string {
   return normalized;
 }
 
+/** RPM versions take no `-` (it separates the release): 1.2.3-beta.1 becomes 1.2.3~beta.1, which sorts before 1.2.3. */
+function rpmVersion(version: string): string {
+  const normalized = version.replace(/^v/, "").replace(/\+.*$/, "").replace(/-/g, "~");
+  if (!/^[0-9][A-Za-z0-9.~_]*$/.test(normalized)) throw new Error(`Version ${version} is not a valid RPM version (it must start with a digit).`);
+  return normalized;
+}
+
+// What dpkg accepts in a binary package's Depends: a package name, an optional :arch qualifier and
+// an optional version restriction whose version is [epoch:]upstream[-revision], upstream starting
+// with a digit. Spaces and tabs only between them.
+const DEBIAN_RELATION = /^[a-z0-9][a-z0-9+.-]+(?::[a-z0-9][a-z0-9-]*)?(?:[ \t]*\([ \t]*(?:<<|<=|=|>=|>>)[ \t]*(?:\d+:)?\d(?:[A-Za-z0-9.+~-]*[A-Za-z0-9.+~])?[ \t]*\))?$/;
+
+interface LinuxPackageConfig {
+  depends: string[];
+  requires: string[];
+  license?: string;
+  homepage?: string;
+}
+
+/**
+ * package.json `tarve.linux`: `{ "depends": ["libasound2t64 | libasound2"], "requires": ["alsa-lib"] }`
+ * (Debian relations for the .deb, RPM capabilities for the .rpm), and its `license` and `homepage`.
+ */
+function linuxPackageConfig(entrypoint: string): LinuxPackageConfig {
+  const root = findPackageRoot(entrypoint);
+  if (!root) return { depends: [], requires: [] };
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { license?: unknown; homepage?: unknown; tarve?: { linux?: unknown } };
+  const linux = manifest.tarve?.linux as Record<string, unknown> | undefined;
+  if (linux !== undefined && (!linux || typeof linux !== "object" || Array.isArray(linux))) throw new TypeError("package.json tarve.linux must be an object");
+  const list = (key: "depends" | "requires") => {
+    const value = linux?.[key];
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || value.some(item => typeof item !== "string" || !item.trim())) throw new TypeError(`package.json tarve.linux.${key} must be an array of strings`);
+    return value.map(item => (item as string).trim());
+  };
+  return {
+    depends: list("depends"), requires: list("requires"),
+    ...(typeof manifest.license === "string" && manifest.license.trim() ? { license: manifest.license.trim() } : {}),
+    ...(typeof manifest.homepage === "string" && /^https?:\/\//.test(manifest.homepage) ? { homepage: manifest.homepage } : {}),
+  };
+}
+
+/** Debian `Depends` relations, each alternative checked (`libasound2t64 | libasound2 (>= 1.0)`). */
+function debianDepends(relations: readonly string[]): string[] {
+  const trim = (text: string) => text.replace(/^[ \t]+|[ \t]+$/g, "");
+  for (const relation of relations) {
+    for (const alternative of relation.split("|")) {
+      if (!DEBIAN_RELATION.test(trim(alternative))) {
+        throw new TypeError(`Invalid Debian dependency ${JSON.stringify(relation)}: expected "package", "package (>= version)" (version: [epoch:]upstream[-revision], starting with a digit) or alternatives joined by "|"`);
+      }
+    }
+  }
+  return [...new Set(relations.map(relation => relation.split("|").map(trim).join(" | ")))];
+}
+
 /** MSIX versions are four numbers (0-65535): 1.2.3-beta becomes 1.2.3.0. */
 export function msixVersion(version: string): string {
   const numbers = version.replace(/^v/, "").split(/[-+]/)[0]!.split(".").map(part => Number.parseInt(part, 10));
@@ -224,6 +295,9 @@ interface Context {
   tasks: DesktopAction[];
   /** Files that go beside the executable: a Go app's native runtime. */
   beside: { name: string; data: Uint8Array }[];
+  linux: LinuxPackageConfig;
+  /** Windows: signs the .msix makeappx packs (the executable is signed already). */
+  sign?: WindowsSignOptions;
 }
 
 const encoder = new TextEncoder();
@@ -300,12 +374,14 @@ function packageDeb(context: Context): PackageArtifact {
   const installedSize = Math.ceil(files.reduce((total, file) => total + (file.data?.length ?? 0), 0) / 1024);
   const maintainer = context.options.maintainer ?? context.metadata.publisher ?? "Unknown <unknown@localhost>";
   const summary = (context.metadata.description ?? context.metadata.name).split(/\r?\n/)[0]!;
+  const depends = debianDepends([...context.linux.depends, ...context.options.depends ?? []]);
   const control = [
     `Package: ${pkg}`,
     `Version: ${version}`,
     `Architecture: ${arch}`,
     `Maintainer: ${maintainer.replace(/\r?\n/g, " ")}`,
     `Installed-Size: ${installedSize}`,
+    ...(depends.length ? [`Depends: ${depends.join(", ")}`] : []),
     "Section: utils",
     "Priority: optional",
     `Description: ${summary}`,
@@ -313,14 +389,7 @@ function packageDeb(context: Context): PackageArtifact {
     "",
   ].join("\n");
   const md5sums = files.map(file => `${createHash("md5").update(file.data!).digest("hex")}  ${file.path.slice(2)}\n`).join("");
-  const refresh = [
-    "#!/bin/sh",
-    "set -e",
-    "command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true",
-    "command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true",
-    ...(declaresMime ? ["command -v update-mime-database >/dev/null 2>&1 && update-mime-database /usr/share/mime || true"] : []),
-    "",
-  ].join("\n");
+  const refresh = `#!/bin/sh\nset -e\n${refreshCommands(declaresMime)}`;
   const controlTar = createTarGz([
     { path: "./", type: "directory" },
     { path: "./control", data: encoder.encode(control) },
@@ -336,6 +405,62 @@ function packageDeb(context: Context): PackageArtifact {
   const path = join(context.outDir, `${pkg}_${version}_${arch}.deb`);
   writeFileSync(path, deb);
   return { format: "deb", path, note: `install: sudo apt install ./${basename(path)}` };
+}
+
+/** What a system package runs after it is installed or removed: refresh the menu, icon and MIME caches. */
+function refreshCommands(declaresMime: boolean): string {
+  return [
+    "command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true",
+    "command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true",
+    ...(declaresMime ? ["command -v update-mime-database >/dev/null 2>&1 && update-mime-database /usr/share/mime || true"] : []),
+    "",
+  ].join("\n");
+}
+
+/**
+ * RPM package (Fedora, RHEL, openSUSE): /usr/lib/<pkg>/<exe> (Fedora and openSUSE keep packages out
+ * of /opt) with a Go app's runtime beside it, a relative /usr/bin/<pkg> symlink, desktop entry,
+ * hicolor icon and MIME types; `Requires` from package.json `tarve.linux.requires` and `requires`.
+ */
+function packageRpm(context: Context): PackageArtifact {
+  if (context.info.platform !== "linux") throw new Error("--format rpm needs a Linux executable (tarve build --target linux-x64).");
+  const { exe, pkg, wmClass, iconId } = linuxIds(context);
+  const version = rpmVersion(requireVersion(context.metadata, "rpm"));
+  const arch = context.info.arch === "arm64" ? "aarch64" : "x86_64";
+  const share = linuxAssociationFiles(context, iconId);
+  const files: RpmFile[] = [
+    { path: `/usr/lib/${pkg}`, type: "directory" },
+    { path: `/usr/lib/${pkg}/${exe}`, type: "file", data: context.bytes, mode: 0o755 },
+    ...context.beside.map(file => ({ path: `/usr/lib/${pkg}/${file.name}`, type: "file" as const, data: file.data })),
+    { path: `/usr/bin/${pkg}`, type: "symlink", target: `../lib/${pkg}/${exe}` },
+    { path: `/usr/share/applications/${iconId}.desktop`, type: "file", data: encoder.encode(desktopEntry({
+      name: context.metadata.name, comment: context.metadata.description, exec: `/usr/bin/${pkg} %U`,
+      icon: context.icon ? iconId : undefined, wmClass, categories: context.options.categories, mimeTypes: linuxMimeTypes(context),
+      actions: desktopActions(context.tasks, `/usr/bin/${pkg}`),
+    })) },
+    ...(context.icon ? [{ path: `/usr/share/icons/hicolor/${context.icon.size}x${context.icon.size}/apps/${iconId}.png`, type: "file" as const, data: context.icon.png }] : []),
+    ...share.map(file => ({ path: `/usr/share/${file.path}`, type: "file" as const, data: file.data! })),
+  ];
+  const refresh = refreshCommands(share.some(file => file.path.startsWith("mime/")));
+  const time = archiveTime(context.options.mtime);
+  const packager = context.options.maintainer ?? context.metadata.publisher;
+  const rpm = createRpm({
+    name: pkg, version, release: "1", arch,
+    summary: (context.metadata.description ?? context.metadata.name).split(/\r?\n/)[0]!,
+    description: `${context.metadata.name} (a Tarve application)${context.metadata.copyright ? `, ${context.metadata.copyright.replace(/\r?\n/g, " ")}` : ""}.`,
+    license: context.linux.license ?? "LicenseRef-Proprietary",
+    group: `Applications/${categoryList(context.options.categories).split(";")[0]}`,
+    url: context.linux.homepage,
+    vendor: context.metadata.publisher,
+    packager,
+    requires: [...new Set([...context.linux.requires, ...context.options.requires ?? []])],
+    files, postin: refresh, postun: refresh,
+    changelog: { time, name: `${(packager ?? context.metadata.name).replace(/\r?\n/g, " ")} - ${version}-1`, text: `- ${context.metadata.name} ${version}` },
+    time,
+  });
+  const path = join(context.outDir, `${pkg}-${version}-1.${arch}.rpm`);
+  writeFileSync(path, rpm);
+  return { format: "rpm", path, note: `install: sudo dnf install ./${basename(path)}` };
 }
 
 /** Linux .tar.gz: the executable (a Go app's runtime beside it), desktop entry, icon and install.sh (per-user, ~/.local). */
@@ -523,7 +648,7 @@ function packageMsix(context: Context): PackageArtifact {
     displayName: metadata.name, description: metadata.description ?? metadata.name, executable: exe, applicationId,
     protocols: context.associations.protocols, fileTypes, startupTask: context.associations.startAtLogin,
   }));
-  const signing = `sign with: signtool sign /fd SHA256 /a /f cert.pfx /p <password> <file>.msix (the certificate subject must be exactly ${publisher})`;
+  const signing = `sign it with a certificate whose subject is exactly ${publisher}: set package.json tarve.windows.sign (or --certificate) and package again`;
   const makeappx = findMakeAppx(context.options.makeappx);
   if (!makeappx) {
     return {
@@ -532,11 +657,19 @@ function packageMsix(context: Context): PackageArtifact {
     };
   }
   const path = join(context.outDir, `${root}-${context.info.arch}.msix`);
-  const result = spawnSync(makeappx, ["pack", "/o", "/d", folder, "/p", path], { encoding: "utf8" });
-  if (result.error || result.status !== 0) {
-    throw new Error(`makeappx failed (${makeappx}): ${result.error?.message ?? (result.stdout + result.stderr).trim()}`);
+  // Packed and signed under another name: a failed signing leaves nothing under the release name.
+  rmSync(path, { force: true });
+  const packed = context.sign ? join(context.outDir, `${root}-${context.info.arch}.unsigned.msix`) : path;
+  const result = spawnSync(makeappx, ["pack", "/o", "/d", folder, "/p", packed], { encoding: "utf8" });
+  if (result.error || result.status !== 0) discardAfter(new Error(`makeappx failed (${makeappx}): ${result.error?.message ?? (result.stdout + result.stderr).trim()}`), packed);
+  if (!context.sign) return { format: "msix", path, packed: true, note: `unsigned; ${signing}` };
+  try {
+    signWindowsFile(packed, context.sign, context.options.signRunner);
+    moveOver(packed, path);
+  } catch (error) {
+    discardAfter(error, packed);
   }
-  return { format: "msix", path, packed: true, note: `unsigned; ${signing}` };
+  return { format: "msix", path, packed: true, note: `signed with ${basename(context.sign.certificate)} (its subject must be exactly ${publisher})` };
 }
 
 /**
@@ -561,7 +694,13 @@ function pngSize(png: Uint8Array): number {
 }
 
 /** The formats that ship a Go app's native runtime beside its executable (setup: packageSetup). */
-const RUNTIME_FORMATS = new Set<PackageFormat>(["deb", "tar", "zip", "msix"]);
+const RUNTIME_FORMATS = new Set<PackageFormat>(["deb", "rpm", "tar", "zip", "msix"]);
+
+/** The signing settings for a Windows executable: `options.sign`, else package.json `tarve.windows.sign`; undefined for other platforms or `sign: false`. */
+export function resolveWindowsSign(info: ExecutableInfo, options: Pick<PackageOptions, "sign" | "entrypoint" | "executable">): WindowsSignOptions | undefined {
+  if (info.platform !== "win32" || options.sign === false) return undefined;
+  return options.sign ?? windowsSignConfig(options.entrypoint ?? options.executable);
+}
 
 /** Packages a built executable into each requested format; returns the written files. */
 export function packageApp(options: PackageOptions): PackageArtifact[] {
@@ -580,17 +719,26 @@ export function packageApp(options: PackageOptions): PackageArtifact[] {
   const outDir = resolve(options.outDir ?? dirname(executable));
   mkdirSync(outDir, { recursive: true });
   const png = metadata.icon ? appIconImages(metadata.icon).png : undefined;
-  const bytes = new Uint8Array(readFileSync(bundle?.executable ?? executable));
+  const sign = resolveWindowsSign(info, options);
+  let bytes: Uint8Array = new Uint8Array(readFileSync(bundle?.executable ?? executable));
   const runtime = formats.some(format => RUNTIME_FORMATS.has(format)) ? goNativeRuntime(bytes, info, options.nativeLibrary) : undefined;
+  let beside: Context["beside"] = runtime ? [{ name: runtime.name, data: new Uint8Array(readFileSync(runtime.path)) }] : [];
+  // Signed copies: the built executable stays as it was.
+  if (sign) {
+    bytes = signedWindowsBytes(bytes, basename(executable), sign, options.signRunner);
+    beside = beside.map(file => ({ name: file.name, data: signedWindowsBytes(file.data, file.name, sign, options.signRunner) }));
+  }
   const context: Context = {
     executable, bytes, info, metadata, outDir, options,
     icon: png ? { png, size: pngSize(png) } : undefined,
     associations: resolveAppAssociations(options.entrypoint ?? executable, { protocols: options.protocols ? [...options.protocols] : undefined, fileTypes: options.fileTypes ? [...options.fileTypes] : undefined, startAtLogin: options.startAtLogin }),
     tasks: resolveDesktopActions(options.entrypoint ?? executable),
-    beside: runtime ? [{ name: runtime.name, data: new Uint8Array(readFileSync(runtime.path)) }] : [],
+    beside,
+    linux: info.platform === "linux" ? linuxPackageConfig(options.entrypoint ?? executable) : { depends: [], requires: [] },
+    sign,
   };
   const writers: Record<PackageFormat, (context: Context) => PackageArtifact> = {
-    deb: packageDeb, tar: packageTar, zip: packageZip, msix: packageMsix, "app-zip": packageAppZip,
+    deb: packageDeb, rpm: packageRpm, tar: packageTar, zip: packageZip, msix: packageMsix, "app-zip": packageAppZip,
     setup: () => { throw new Error("--format setup builds an installer app: use packageSetup (@tarve/core/package) or tarve package --format setup."); },
   };
   return formats.map(format => writers[format](context));

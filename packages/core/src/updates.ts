@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, chmodSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, createWriteStream, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { runtimeAppMetadata } from "./app-metadata";
 import { MACHO_MAGICS, ZIP_MAGIC, isZip, machOKind } from "./macho";
@@ -8,14 +8,27 @@ import { compareVersions, isValidVersion } from "./version";
 import { PACK_EXTENSION, inspectPack, isPack, packCompatible, PackHeader, importPackPublicKey } from "./pack";
 import { openPackFile, packFile, packHost, packMarker, packMismatch } from "./pack-host";
 import { syncInstallRecord } from "./install-record";
+import { applyUpdateDelta, sha256File, sha256FileSync } from "./update-delta";
+import { writeFileDurably } from "./embedded-assets";
+import { assertNoTrial, clearTrialMarker, holdUpdateFiles, launchWatchdog, releaseUpdateFiles, replaceFileDurably, shellString, syncDirectory, syncFileAsync, trialMarker, updateFiles } from "./update-trial";
 
 export { compareVersions, isValidVersion };
+
+/** A binary diff from an earlier build (`from`, the SHA-256 of that executable) to the artifact it belongs to. */
+export interface UpdateDelta {
+  from: string;
+  url: string;
+  sha256: string;
+  size: number;
+}
 
 /** One downloadable build of a release, keyed by `<platform>-<arch>` (e.g. `win32-x64`). */
 export interface UpdateArtifact {
   url: string;
   sha256: string;
   size: number;
+  /** Diffs from earlier builds (`tarve release --delta-from`); `downloadUpdate` takes the one for the installed executable. */
+  deltas?: UpdateDelta[];
 }
 
 /** An app pack of a release (`tarve pack`), for executables built with `tarve build --packs`. */
@@ -66,14 +79,25 @@ export interface CheckForUpdateOptions {
   name?: string;
   /** Accept plain HTTP from hosts other than localhost (the manifest is still signed). */
   allowInsecure?: boolean;
+  /** The installed executable (its rolled-back builds are skipped); defaults to `process.execPath`. */
+  executable?: string;
   fetch?: typeof fetch;
   signal?: AbortSignal;
 }
 
 export interface DownloadUpdateOptions {
+  /** Bytes of what is being downloaded: the delta, or the whole executable. */
   onProgress?: (received: number, total: number) => void;
   /** Where to write the download; defaults to next to the executable, so install is a rename. */
   path?: string;
+  /**
+   * Rebuild the executable from a delta of the release when one starts from the installed
+   * executable (default true). The result must match the release's SHA-256; any failure falls
+   * back to downloading the whole executable.
+   */
+  delta?: boolean;
+  /** The installed executable a delta applies to; defaults to `process.execPath`. */
+  executable?: string;
   allowInsecure?: boolean;
   fetch?: typeof fetch;
   signal?: AbortSignal;
@@ -85,11 +109,23 @@ export interface InstallUpdateOptions {
   /** Start the new version and exit this process (default true). */
   restart?: boolean;
   args?: string[];
+  /**
+   * Keep the running version as `<exe>.old` and restore it when the new one exits with an error
+   * or does not call `confirmUpdate()` within `timeoutMs` (default 30000) of starting; that build
+   * is then skipped by `checkForUpdate`. A watchdog process (Windows PowerShell, not under a
+   * Constrained Language policy, on Windows; /bin/sh on Linux) swaps the new version in once this
+   * process exited, starts it and does the restore; after a restart or with the watchdog killed,
+   * the next start of the app starts the watchdog again. Needs `restart`. Not supported for macOS
+   * app bundles (throws); app packs always roll back on their own.
+   */
+  rollback?: boolean | { timeoutMs?: number };
 }
 
 /** DER prefix of an Ed25519 SubjectPublicKeyInfo; the raw 32-byte key follows. */
 const SPKI_ED25519 = "302a300506032b6570032100";
-const MAX_MANIFEST_BYTES = 1 << 20;
+// 1 MiB, as a literal: esbuild keeps an unused `1 << 20` in every bundle of @tarve/core, and with it
+// this module, whose text then changes the names the minifier gives the whole bundle.
+const MAX_MANIFEST_BYTES = 1_048_576;
 const PLATFORM = /^[a-z0-9]+-[a-z0-9]+$/;
 
 export function updatePlatform(): string {
@@ -128,6 +164,13 @@ function validateArtifact(value: unknown, at: string, pack: boolean): void {
   if (typeof a.url !== "string" || !a.url) invalid(`${at}.url`);
   if (typeof a.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(a.sha256)) invalid(`${at}.sha256`);
   if (typeof a.size !== "number" || !Number.isSafeInteger(a.size) || a.size <= 0) invalid(`${at}.size`);
+  if (!pack && a.deltas !== undefined) {
+    if (!Array.isArray(a.deltas)) invalid(`${at}.deltas`);
+    a.deltas.forEach((delta: unknown, index: number) => {
+      validateArtifact(delta, `${at}.deltas[${index}]`, false);
+      if (typeof (delta as { from?: unknown }).from !== "string" || !/^[0-9a-f]{64}$/.test((delta as { from: string }).from)) invalid(`${at}.deltas[${index}].from`);
+    });
+  }
   if (!pack) return;
   if (typeof a.compat !== "string" || !/^[0-9a-f]{64}$/.test(a.compat)) invalid(`${at}.compat`);
   if (!Array.isArray(a.features) || !a.features.every(feature => typeof feature === "string")) invalid(`${at}.features`);
@@ -201,7 +244,8 @@ async function verifyManifest(signed: SignedUpdateManifest, publicKey: string): 
 
 /** Fetches and verifies the manifest; resolves the newer release for this platform, or null. */
 export async function checkForUpdate(options: CheckForUpdateOptions): Promise<Update | null> {
-  cleanupUpdate();
+  const executable = options.executable ?? process.execPath;
+  cleanupUpdate(executable);
   const metadata = runtimeAppMetadata();
   const currentVersion = options.currentVersion ?? metadata.version;
   if (!currentVersion) throw new Error("checkForUpdate needs currentVersion (or a version set at tarve build)");
@@ -232,12 +276,31 @@ export async function checkForUpdate(options: CheckForUpdateOptions): Promise<Up
     && !existsSync(packMarker(host!.directory, manifest.version, "bad"));
   const artifact = usePack ? pack : manifest.platforms[platform];
   if (!artifact) return null;
-  const url = new URL(artifact.url, response.url || options.url).href;
+  // A build that failed its first start here and was rolled back (installUpdate's rollback) is not offered again.
+  if (!usePack && failedBuilds(executable).has(artifact.sha256.toLowerCase())) return null;
+  const base = response.url || options.url;
+  const url = new URL(artifact.url, base).href;
   assertUpdateUrl(url, options.allowInsecure);
+  const deltas = usePack ? undefined : artifact.deltas?.map(delta => {
+    const resolved = { ...delta, url: new URL(delta.url, base).href };
+    assertUpdateUrl(resolved.url, options.allowInsecure);
+    return resolved;
+  });
   return {
     kind: usePack ? "pack" : "executable", url, sha256: artifact.sha256, size: artifact.size,
+    ...(deltas?.length ? { deltas } : {}),
     version: manifest.version, currentVersion, notes: manifest.notes, pubDate: manifest.pubDate, platform,
   };
+}
+
+/** The SHA-256s of the builds rollbacks restored this executable from (`<exe>.update-bad`, one per line). */
+function failedBuilds(executable: string): Set<string> {
+  try {
+    const lines = readFileSync(updateFiles(executable).bad, "utf8").split("\n").map(line => line.trim().toLowerCase());
+    return new Set(lines.filter(line => /^[0-9a-f]{64}$/.test(line)));
+  } catch {
+    return new Set();
+  }
 }
 
 /**
@@ -344,15 +407,55 @@ export async function downloadUpdate(update: Update, options: DownloadUpdateOpti
     : bundle
       ? join(dirname(bundle), `.${basename(bundle)}.${update.version}.download`)
       : join(dirname(process.execPath), `.${basename(process.execPath)}.${update.version}.download`));
-  const response = await (options.fetch ?? fetch)(update.url, { signal: options.signal });
+  if (update.kind === "executable" && !bundle && update.deltas?.length && options.delta !== false) {
+    const built = await downloadDelta(update, path, options).catch(() => undefined);
+    if (built) return built;
+  }
+  await fetchVerified(update.url, path, update.size, update.sha256, host ? 0o644 : 0o755, options);
+  if (host ? !isPack(head(path, 8)) : !looksExecutable(head(path, 4), update.platform)) {
+    rmSync(path, { force: true });
+    throw new Error(`Update download is not ${host ? "an app pack" : `a ${update.platform} executable`}`);
+  }
+  return path;
+}
+
+/**
+ * The executable rebuilt at `path` from the release's delta for the installed one, checked
+ * against the release's SHA-256; undefined when no delta starts from it or it is not smaller.
+ * Throws (and leaves nothing behind) when the delta is bad: the caller downloads the whole file.
+ */
+async function downloadDelta(update: Update, path: string, options: DownloadUpdateOptions): Promise<string | undefined> {
+  const base = options.executable ?? process.execPath;
+  const from = await sha256File(base);
+  const delta = update.deltas!.find(candidate => candidate.from === from && candidate.size < update.size);
+  if (!delta) return undefined;
+  assertUpdateUrl(delta.url, options.allowInsecure);
+  const download = `${path}.delta`;
+  try {
+    await fetchVerified(delta.url, download, delta.size, delta.sha256, 0o644, options);
+    const built = await applyUpdateDelta(base, download, path, update.size);
+    if (built !== update.sha256.toLowerCase()) throw new Error("The executable rebuilt from the delta failed its SHA-256 check");
+    if (!looksExecutable(head(path, 4), update.platform)) throw new Error(`The rebuilt update is not a ${update.platform} executable`);
+    return path;
+  } catch (error) {
+    rmSync(path, { force: true });
+    throw error;
+  } finally {
+    rmSync(download, { force: true });
+  }
+}
+
+/** Streams `url` to `path`, checking its length and SHA-256; removes the file when they are wrong. */
+async function fetchVerified(url: string, path: string, size: number, sha256: string, mode: number, options: DownloadUpdateOptions): Promise<void> {
+  const response = await (options.fetch ?? fetch)(url, { signal: options.signal });
   if (!response.ok || !response.body) throw new Error(`Update download failed: HTTP ${response.status}`);
   const length = response.headers.get("content-length");
-  if (length !== null && !response.headers.get("content-encoding") && Number(length) !== update.size) {
+  if (length !== null && !response.headers.get("content-encoding") && Number(length) !== size) {
     await response.body.cancel();
-    throw new Error(`Update download is ${length} bytes, the manifest says ${update.size}`);
+    throw new Error(`Update download is ${length} bytes, the manifest says ${size}`);
   }
   const hash = createHash("sha256");
-  const out = createWriteStream(path, { mode: host ? 0o644 : 0o755 });
+  const out = createWriteStream(path, { mode });
   let received = 0;
   try {
     const reader = response.body.getReader();
@@ -360,26 +463,24 @@ export async function downloadUpdate(update: Update, options: DownloadUpdateOpti
       const { done, value } = await reader.read();
       if (done) break;
       received += value.byteLength;
-      if (received > update.size) {
+      if (received > size) {
         await reader.cancel();
         throw new Error("Update download is larger than the manifest says");
       }
       hash.update(value);
       if (!out.write(value)) await new Promise(resolve => out.once("drain", resolve));
-      options.onProgress?.(received, update.size);
+      options.onProgress?.(received, size);
     }
     await new Promise<void>((resolve, reject) => out.end((error?: Error | null) => error ? reject(error) : resolve()));
-    if (received !== update.size) throw new Error("Update download is incomplete");
-    if (hash.digest("hex") !== update.sha256.toLowerCase()) throw new Error("Update download failed its SHA-256 check");
-    if (host ? !isPack(head(path, 8)) : !looksExecutable(head(path, 4), update.platform)) {
-      throw new Error(`Update download is not ${host ? "an app pack" : `a ${update.platform} executable`}`);
-    }
+    if (received !== size) throw new Error("Update download is incomplete");
+    if (hash.digest("hex") !== sha256.toLowerCase()) throw new Error("Update download failed its SHA-256 check");
+    // On disk before anything renames it into place.
+    await syncFileAsync(path);
   } catch (error) {
     out.destroy();
     rmSync(path, { force: true });
     throw error;
   }
-  return path;
 }
 
 const RUNTIMES = /^(bun|node|tjs|txiki)(\.exe)?$/i;
@@ -412,17 +513,59 @@ export function canInstallUpdate(update: Update | string = process.execPath): bo
   }
 }
 
-/** Renames, or copies then renames when `from` is on another drive. */
-function move(from: string, to: string): void {
+/**
+ * Copies `from` to the new file `to`, flushed to disk. With `alive` (the heartbeat of the install
+ * holding the update files) it rewrites the heartbeat as it starts and after each flush, flushing
+ * every 4 MiB or once 2 s have passed since the last beat, whichever comes first, and at the end.
+ * The heartbeat is then never older than about 2 s plus the time the disk takes to write 4 MiB:
+ * within WATCHDOG_STALE_MS (10 s) on a disk writing at least 0.6 MB/s (4 MiB in 7 s), so that a slow
+ * copy (no hard links on FAT32 or exFAT, another drive) does not make the install look abandoned to
+ * a start. On a slower disk it can.
+ */
+export function copyDurably(from: string, to: string, alive?: string): void {
+  const source = openSync(from, "r");
+  try {
+    const target = openSync(to, "w", statSync(from).mode & 0o777);
+    try {
+      const chunk = new Uint8Array(1 << 20);
+      let beat = 0, unflushed = 0;
+      const beatNow = (): void => {
+        if (!alive) return;
+        writeFileSync(alive, "");
+        beat = Date.now();
+      };
+      beatNow();
+      for (let read; (read = readSync(source, chunk, 0, chunk.length, null)) > 0;) {
+        for (let written = 0; written < read;) written += writeSync(target, chunk, written, read - written);
+        unflushed += read;
+        if (alive && (unflushed >= 4_194_304 || Date.now() - beat >= 2000)) {
+          fsyncSync(target);
+          unflushed = 0;
+          beatNow();
+        }
+      }
+      fsyncSync(target);
+      beatNow();
+    } finally {
+      closeSync(target);
+    }
+  } finally {
+    closeSync(source);
+  }
+}
+
+/** Renames, or copies (flushed to disk, keeping `alive` fresh: copyDurably) then renames when `from` is on another drive. */
+function move(from: string, to: string, alive?: string): void {
   try {
     renameSync(from, to);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
     const staged = `${to}.${process.pid}.staged`;
-    copyFileSync(from, staged);
+    copyDurably(from, staged, alive);
     renameSync(staged, to);
     rmSync(from, { force: true });
   }
+  syncDirectory(dirname(to));
 }
 
 /**
@@ -436,6 +579,8 @@ export function installUpdate(file: string, options: InstallUpdateOptions = {}):
   if (isPack(head(file, 8))) return installPack(file, options);
   if (!looksExecutable(head(file, 4), updatePlatform())) throw new Error(`${file} is not an executable for ${updatePlatform()}`);
   if (!canInstallUpdate(executable)) throw new Error(`Cannot write ${executable}: update it with the installer or package manager that installed it`);
+  assertNoTrial(executable);
+  if (options.rollback) return installWithRollback(file, executable, options);
   const plan = process.platform === "darwin" ? planMacBundleUpdate(executable) : undefined;
   if (plan) {
     // A signed bundle seals its executable: replace the whole .app, never just Contents/MacOS/<exe>.
@@ -447,30 +592,393 @@ export function installUpdate(file: string, options: InstallUpdateOptions = {}):
   }
   if (isZip(head(file, 4))) throw new Error(`${file} is a zipped app bundle; only an executable inside a .app can install it`);
   const old = executable + ".old";
-  rmSync(old, { force: true });
-  if (process.platform === "win32") {
-    renameSync(executable, old);
-    try {
-      move(file, executable);
-    } catch (error) {
-      renameSync(old, executable);
-      throw error;
+  // Under the same hold as a rollback install: neither removes the other's `<exe>.old`.
+  const held = process.platform === "win32" || process.platform === "linux";
+  const alive = held ? updateFiles(executable).alive : undefined;
+  if (held) holdUpdateFiles(executable, "install\n");
+  try {
+    rmSync(old, { force: true });
+    if (process.platform === "win32") {
+      renameSync(executable, old);
+      try {
+        move(file, executable, alive);
+      } catch (error) {
+        renameSync(old, executable);
+        throw error;
+      }
+    } else {
+      move(file, executable, alive);
+      chmodSync(executable, 0o755);
     }
-  } else {
-    move(file, executable);
-    chmodSync(executable, 0o755);
+  } finally {
+    if (held) releaseUpdateFiles(executable);
   }
   if (options.restart === false) return;
   spawn(executable, options.args ?? process.argv.slice(2), { detached: true, stdio: "ignore" }).unref();
   process.exit(0);
 }
 
-/** Removes what a finished update left behind (`<exe>.old`). Safe to call at any time. */
-export function cleanupUpdate(executable = process.execPath): void {
-  const old = executable + ".old";
+const DEFAULT_TRIAL_MS = 30_000;
+
+/** A PowerShell single-quoted string literal (PowerShell also reads the typographic quotes as quotes). */
+function powershellString(value: string): string {
+  return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
+}
+
+/**
+ * The rollback watchdog of `executable` for the build with SHA-256 `sha256` (go/tarve/updates
+ * writes the same one), saved beside it and run by Windows PowerShell or /bin/sh once the process
+ * that started it (TARVE_UPDATE_PARENT: the install, or a start that found it gone) exits, with
+ * the app's arguments and working directory from that process (TARVE_UPDATE_ARGUMENTS on Windows,
+ * the script's own arguments on Linux; TARVE_UPDATE_DIRECTORY). It holds `<exe>.update-lock` for
+ * its whole life, so a second watchdog of the trial does not run: it hands its launch to the first,
+ * as a start of the app beside it does (`<exe>.update-launch-<pid>-<random>`: the working directory
+ * and the arguments, as a Windows command line or as shell words). Once the trial is decided it
+ * closes: the heartbeat goes first (a start from then on runs by itself), then its own launch and
+ * every launch handed to it start (one a watchdog cut short had taken, too), then the trial's files
+ * and the record last, so that a launch it was handed never outlives the record: should it be cut
+ * short, the next start finds the record and starts a watchdog that starts them. One that finds the
+ * trial done starts the app, and one that finds another build's record ends that trial and starts
+ * the app. Every step leaves a runnable executable and a record the next run can finish from:
+ * 1. With `<exe>.update-new` there, it renames it over the executable in one step (write-through
+ *    on Windows, flushed on Linux); the previous build stays as `<exe>.old`, a hard link (or copy)
+ *    made before. Without it, it checks that the build on trial is the one in place, unconfirmed.
+ * 2. Unless that build failed here before, it starts it with TARVE_UPDATE_TRIAL naming
+ *    `<exe>.update-healthy` and TARVE_UPDATE_WATCHED holding its SHA-256, which what it starts
+ *    inherits (on Windows suspended until it is in a job object; on Linux in a transient systemd
+ *    scope of the user's when there is a user manager, else in a session and process group of its
+ *    own), while rewriting `<exe>.update-alive` every second. Kept when it writes its own process
+ *    id there (confirmUpdate) or exits with 0 within the trial time.
+ * 3. Otherwise it stops the job, scope or process group with everything in it, appends the build's
+ *    SHA-256 to `<exe>.update-bad` (flushed), ends every other process of this user's still running
+ *    that build (on Windows those started before the restore began: a later start hands itself to
+ *    it), and renames `<exe>.old` back over the executable in one step. While that fails (on
+ *    Windows a process it cannot end or see, or a handle that does not share deleting, keeps the
+ *    file; on Linux renaming itself fails) it keeps the lock and its heartbeat and tries again;
+ *    then it closes, starting the previous version.
+ */
+export function watchdogScript(executable: string, sha256: string, timeoutMs: number): string {
+  if (process.platform === "win32") {
+    const q = powershellString;
+    return [
+      "$ErrorActionPreference = 'Stop'",
+      `$exe = ${q(executable)}; $sha = ${q(sha256)}; $timeoutMs = ${timeoutMs}`,
+      "$old = $exe + '.old'; $fresh = $exe + '.update-new'; $trial = $exe + '.update-trial'; $alive = $exe + '.update-alive'",
+      "$lock = $exe + '.update-lock'; $watchdog = $exe + '.update-watchdog'; $healthy = $exe + '.update-healthy'; $bad = $exe + '.update-bad'",
+      "$parent = [int]$env:TARVE_UPDATE_PARENT; $arguments = [string]$env:TARVE_UPDATE_ARGUMENTS; $directory = [string]$env:TARVE_UPDATE_DIRECTORY",
+      "Remove-Item Env:\\TARVE_UPDATE_PARENT, Env:\\TARVE_UPDATE_SCRIPT, Env:\\TARVE_UPDATE_TRIAL, Env:\\TARVE_UPDATE_WATCHED, Env:\\TARVE_UPDATE_ARGUMENTS, Env:\\TARVE_UPDATE_DIRECTORY -ErrorAction SilentlyContinue",
+      "$folder = [IO.Path]::GetDirectoryName($exe); $requests = $exe + '.update-launch-'",
+      "if (-not $directory -or -not (Test-Path -LiteralPath $directory)) { $directory = $folder }",
+      "# This launch, for the watchdog holding the lock to start once the trial is decided: handed while that one holds the lock and has not",
+      "# begun to close (its heartbeat is still there), else taken back unless it took it first; false when not handed. A name of its own:",
+      "# Windows reuses process ids.",
+      "function Request-Launch {",
+      "  $request = $requests + $PID + '-' + [Guid]::NewGuid().ToString('N')",
+      "  $text = [Text.Encoding]::UTF8.GetBytes($directory + \"`n\" + $arguments)",
+      "  $stream = [IO.File]::Open($request + '.tmp', 'CreateNew', 'Write', 'None'); try { $stream.Write($text, 0, $text.Length) } finally { $stream.Dispose() }",
+      "  [IO.File]::Move($request + '.tmp', $request)",
+      "  $busy = $false; try { [IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'ReadWrite').Dispose() } catch { $busy = $true }",
+      "  if ($busy -and (Test-Path -LiteralPath $alive)) { return $true }",
+      "  try { [IO.File]::Move($request, $request + '.tmp') } catch { return $true }",
+      "  [IO.File]::Delete($request + '.tmp'); return $false",
+      "}",
+      "# One watchdog per trial: this handle keeps every other one out until the trial is decided; another one hands its launch to this one.",
+      "$held = $null",
+      "while (-not $held) { try { $held = [IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'None') } catch { if (Request-Launch) { exit 0 }; Start-Sleep -Milliseconds 100 } }",
+      "$type = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'TarveUpdateWatchdog'), 'Run').DefineDynamicModule('TarveUpdateWatchdog').DefineType('TarveUpdateWatchdog', 'Public, Class')",
+      "function Import-Native([string]$name, [Type]$returns, [Type[]]$parameters) {",
+      "  $method = $type.DefinePInvokeMethod($name, 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', $returns, $parameters, 'Winapi', 'Unicode')",
+      "  $method.SetImplementationFlags('PreserveSig')",
+      "}",
+      "Import-Native 'MoveFileExW' ([bool]) @([string], [string], [int])",
+      "Import-Native 'CreateJobObjectW' ([IntPtr]) @([IntPtr], [IntPtr])",
+      "Import-Native 'AssignProcessToJobObject' ([bool]) @([IntPtr], [IntPtr])",
+      "Import-Native 'TerminateJobObject' ([bool]) @([IntPtr], [int])",
+      "Import-Native 'CreateProcessW' ([bool]) @([string], [Text.StringBuilder], [IntPtr], [IntPtr], [bool], [int], [IntPtr], [string], [IntPtr], [IntPtr])",
+      "Import-Native 'ResumeThread' ([int]) @([IntPtr])",
+      "Import-Native 'CloseHandle' ([bool]) @([IntPtr])",
+      "Import-Native 'TerminateProcess' ([bool]) @([IntPtr], [int])",
+      "$native = $type.CreateType()",
+      "function Touch { try { [IO.File]::WriteAllText($alive, '') } catch {} }",
+      // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH: one rename, on disk when it returns; retried while the target still runs.
+      "function Move-Atomically([string]$from, [string]$to) {",
+      "  for ($i = 0; $i -lt 100; $i++) { if ($native::MoveFileExW($from, $to, 9)) { return $true }; Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { Touch } }",
+      "  return $false",
+      "}",
+      "function Start-Kept([string]$with = $arguments, [string]$in = $directory) {",
+      "  $info = New-Object Diagnostics.ProcessStartInfo $exe",
+      "  $info.Arguments = $with; $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.WorkingDirectory = $in",
+      "  try { $null = [Diagnostics.Process]::Start($info) } catch {}",
+      "}",
+      "# Starts every launch handed here, one a watchdog cut short had taken too: taken by a rename, started, then deleted (should this",
+      "# watchdog be cut short between the two, the next one starts it again).",
+      "function Serve {",
+      "  foreach ($request in [IO.Directory]::GetFiles($folder, [IO.Path]::GetFileName($requests) + '*')) {",
+      "    if (-not $request.StartsWith($requests, [StringComparison]::OrdinalIgnoreCase) -or $request.EndsWith('.tmp')) { continue }",
+      "    $taken = $request; if (-not $request.EndsWith('.taken')) { $taken = $request + '.taken'; try { [IO.File]::Move($request, $taken) } catch { continue } }",
+      "    try { $text = [IO.File]::ReadAllText($taken) } catch { continue }",
+      "    $cut = $text.IndexOf(\"`n\")",
+      "    if ($cut -ge 0) { $in = $text.Substring(0, $cut); if (-not $in -or -not (Test-Path -LiteralPath $in)) { $in = $folder }; Start-Kept $text.Substring($cut + 1) $in }",
+      "    Remove-Item -LiteralPath $taken -Force -ErrorAction SilentlyContinue",
+      "  }",
+      "}",
+      "# Ends every process of this user's that runs the failed build and started before the restore began (the app on trial, or one",
+      "# running it outside the job; no copy of the previous version can run from the executable's path once the swap succeeded): a start",
+      "# since then hands itself here and exits. One of another user's, or one it may not open, it neither sees nor ends.",
+      "function End-Instances { foreach ($process in Get-Process) { try { if ($process.Path -eq $exe -and $process.StartTime -lt $since) { $process.Kill(); $null = $process.WaitForExit(10000) } } catch {} } }",
+      "# The trial is decided. The heartbeat goes first, so that a start from now on runs by itself; then this launch (unless the app on trial",
+      "# was it) and every launch handed here start, the trial's files go and the record last; the lock goes with this process.",
+      "function Close([string[]]$also = @(), [switch]$started) {",
+      "  Remove-Item -LiteralPath $alive -Force -ErrorAction SilentlyContinue",
+      "  if (-not $started) { Start-Kept }",
+      "  Serve",
+      "  Remove-Item -LiteralPath (@($healthy, $watchdog) + $also) -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $trial -Force -ErrorAction SilentlyContinue",
+      "}",
+      "function Confirmed { try { return [IO.File]::ReadAllText($healthy).Trim() -eq [string]$app.Id } catch { return $false } }",
+      "Touch",
+      "for ($i = 0; $i -lt 300 -and (Get-Process -Id $parent -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { Touch } }",
+      "if (-not (Test-Path -LiteralPath $trial)) { Remove-Item -LiteralPath $alive -Force -ErrorAction SilentlyContinue; Start-Kept; Serve; exit 0 }",
+      "if ([IO.File]::ReadAllText($trial).Trim().ToLowerInvariant() -ne $sha) { Close @($fresh); exit 0 }",
+      "if (Test-Path -LiteralPath $fresh) {",
+      "  if (-not (Move-Atomically $fresh $exe)) {",
+      "    # Another copy of the previous version still runs it: the update is dropped, that version stays.",
+      "    Close @($fresh, $old); exit 1",
+      "  }",
+      "} elseif ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha -or (Test-Path -LiteralPath $healthy)) {",
+      "  # Rolled back already, or confirmed while no watchdog ran: nothing is left to decide.",
+      "  Close; exit 0",
+      "}",
+      "$app = $null; $job = [IntPtr]::Zero",
+      "$failedBefore = (Test-Path -LiteralPath $bad) -and ([IO.File]::ReadAllLines($bad) -contains $sha)",
+      "if (-not $failedBefore) {",
+      "  Remove-Item -LiteralPath $healthy -Force -ErrorAction SilentlyContinue",
+      "  $job = $native::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)",
+      "  # Started suspended and put in the job before it runs: the job holds the app and every process it starts, and ending the job ends them all;",
+      "  # what it starts inherits TARVE_UPDATE_WATCHED and so carries on in the job instead of handing itself to this watchdog.",
+      "  $memory = [Runtime.InteropServices.Marshal]; $startup = $memory::AllocHGlobal(128); $created = $memory::AllocHGlobal(32); $process = [IntPtr]::Zero",
+      "  try {",
+      "    $memory::Copy((New-Object byte[] 128), 0, $startup, 128); $memory::WriteInt32($startup, 0, $(if ([IntPtr]::Size -eq 8) { 104 } else { 68 }))",
+      "    $line = New-Object Text.StringBuilder ('\"' + $exe + '\"' + $(if ($arguments) { ' ' + $arguments } else { '' }))",
+      "    $env:TARVE_UPDATE_TRIAL = $healthy; $env:TARVE_UPDATE_WATCHED = $sha",
+      "    try { $ok = $native::CreateProcessW($exe, $line, [IntPtr]::Zero, [IntPtr]::Zero, $false, 0x08000004, [IntPtr]::Zero, $directory, $startup, $created) } finally { Remove-Item Env:\\TARVE_UPDATE_TRIAL, Env:\\TARVE_UPDATE_WATCHED -ErrorAction SilentlyContinue }",
+      "    if ($ok) {",
+      "      $process = $memory::ReadIntPtr($created, 0); $thread = $memory::ReadIntPtr($created, [IntPtr]::Size)",
+      "      if ($job -eq [IntPtr]::Zero -or -not $native::AssignProcessToJobObject($job, $process)) { $job = [IntPtr]::Zero }",
+      "      $app = [Diagnostics.Process]::GetProcessById($memory::ReadInt32($created, 2 * [IntPtr]::Size))",
+      "      $null = $native::ResumeThread($thread); $null = $native::CloseHandle($thread)",
+      "    }",
+      "  } catch {",
+      "    if ($process -ne [IntPtr]::Zero) { $null = $native::TerminateProcess($process, 1) }",
+      "    $app = $null",
+      "  } finally { $memory::FreeHGlobal($startup); $memory::FreeHGlobal($created) }",
+      "  if ($app) {",
+      "    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)",
+      "    for ($i = 0; -not (Confirmed) -and -not $app.HasExited -and [DateTime]::UtcNow -lt $deadline; $i++) { Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { Touch } }",
+      "    if ((Confirmed) -or ($app.HasExited -and $app.ExitCode -eq 0)) { Close -started; exit 0 }",
+      "  }",
+      "}",
+      "if ($app) {",
+      "  if ($job -ne [IntPtr]::Zero) { $null = $native::TerminateJobObject($job, 1) } elseif (-not $app.HasExited) { try { $app.Kill() } catch {} }",
+      "  $null = $app.WaitForExit(10000)",
+      "}",
+      "if (-not $failedBefore) {",
+      "  # Recorded first: should the restore be cut short, the next start rolls back at once.",
+      "  $stream = New-Object IO.FileStream($bad, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read, 4096, [IO.FileOptions]::WriteThrough)",
+      "  try { $line = [Text.Encoding]::ASCII.GetBytes($sha + \"`n\"); $stream.Write($line, 0, $line.Length); $stream.Flush($true) } finally { $stream.Dispose() }",
+      "}",
+      "# The previous build goes back however long it takes: while a process this watchdog cannot end or see, or a handle that does not",
+      "# share deleting (a scanner's), keeps it out, the watchdog keeps the lock and its heartbeat and tries again; this launch and every",
+      "# launch handed here start once it is back.",
+      "if (Test-Path -LiteralPath $old) { $since = [DateTime]::Now; End-Instances; while (-not (Move-Atomically $old $exe)) { Touch; End-Instances } }",
+      "Close",
+      "",
+    ].join("\n");
+  }
+  const s = shellString;
+  return [
+    `exe=${s(executable)} sha=${s(sha256)} limit=${Math.ceil(timeoutMs / 100)}`,
+    'old="$exe.old" fresh="$exe.update-new" trial="$exe.update-trial" alive="$exe.update-alive"',
+    'lock="$exe.update-lock" watchdog="$exe.update-watchdog" healthy="$exe.update-healthy" bad="$exe.update-bad"',
+    'folder=$(dirname -- "$exe") parent=$TARVE_UPDATE_PARENT directory=$TARVE_UPDATE_DIRECTORY requests="$exe.update-launch-"',
+    "unset TARVE_UPDATE_PARENT TARVE_UPDATE_SCRIPT TARVE_UPDATE_TRIAL TARVE_UPDATE_WATCHED TARVE_UPDATE_DIRECTORY",
+    '[ -n "$directory" ] && [ -d "$directory" ] || directory=$folder',
+    'quote() { rest=$1 q="\'"; printf "\'"; while :; do case $rest in *"$q"*) printf \'%s\' "${rest%%"$q"*}\'\\\'\'"; rest=${rest#*"$q"};; *) printf \'%s\' "$rest"; break;; esac; done; printf "\'"; }',
+    "# This launch, for the watchdog holding the lock to start once the trial is decided: handed while that one holds the lock and has not",
+    "# begun to close (its heartbeat is still there), else taken back unless it took it first; fails when not handed. A name of its own.",
+    "request_launch() {",
+    "  request=\"$requests$$-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \\n')\"",
+    "  (set -C; { printf 'directory='; quote \"$directory\"; printf '\\nset --'; for argument in \"$@\"; do printf ' '; quote \"$argument\"; done; printf '\\n'; } > \"$request.tmp\") && mv -f -- \"$request.tmp\" \"$request\" || return 1",
+    '  if ! flock -n -s "$lock" true && [ -e "$alive" ]; then return 0; fi',
+    '  mv -- "$request" "$request.tmp" 2>/dev/null || return 0',
+    '  rm -f -- "$request.tmp"; return 1',
+    "}",
+    "# One watchdog per trial: the lock on descriptor 9 keeps every other one out until the trial is decided (what it starts does not",
+    "# inherit it); another one hands its launch to this one.",
+    'exec 9>>"$lock"',
+    'until flock -n 9; do request_launch "$@" && exit 0; sleep 0.1; done',
+    'flush() { sync -- "$@" 2>/dev/null || sync; }',
+    'touch_alive() { : > "$alive"; }',
+    // A process its parent has not reaped yet (a zombie) is gone too.
+    `running() { kill -0 "$1" 2>/dev/null && [ "$(sed -n 's/^.*) \\(.\\).*/\\1/p' "/proc/$1/stat" 2>/dev/null)" != Z ]; }`,
+    "# The trial is decided. The heartbeat goes first (rm -f -- \"$alive\"), so that a start from now on runs by itself; then this launch",
+    "# (unless the app on trial was it) and every launch handed here start (serve), the trial's files go and the record last (finish);",
+    "# the lock goes with this process.",
+    'finish() { rm -f -- "$healthy" "$watchdog" "$@"; flush "$folder"; rm -f -- "$trial"; flush "$folder"; }',
+    'start_kept() { (cd -- "$directory" && exec "$exe" "$@" 9>&-) </dev/null >/dev/null 2>&1 & }',
+    "# Starts every launch handed here, one a watchdog cut short had taken too: taken by a rename, started, then deleted (should this",
+    "# watchdog be cut short between the two, the next one starts it again).",
+    "serve() {",
+    '  for request in "$requests"*; do',
+    '    case $request in *.tmp) continue;; *.taken) taken=$request;; *) taken="$request.taken"; mv -- "$request" "$taken" 2>/dev/null || continue;; esac',
+    '    (directory=; . "$taken"; [ -n "$directory" ] && [ -d "$directory" ] || directory=$folder; start_kept "$@")',
+    '    rm -f -- "$taken"',
+    "  done",
+    "}",
+    "# Ends every process of this user's still running the failed build (the app on trial, or one running it outside the scope; a copy of",
+    "# the previous version shows its executable as deleted once the swap replaced it). One of another user's it neither sees nor ends.",
+    'end_instances() { for process in /proc/[0-9]*; do [ "$(readlink "$process/exe" 2>/dev/null)" = "$exe" ] && kill -KILL "${process#/proc/}" 2>/dev/null; done; }',
+    'confirmed() { [ -n "$pid" ] && [ "$(cat -- "$healthy" 2>/dev/null)" = "$pid" ]; }',
+    "touch_alive",
+    'n=0; while [ -n "$parent" ] && running "$parent" && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); [ $((n % 10)) -eq 0 ] && touch_alive; done',
+    '[ -f "$trial" ] || { rm -f -- "$alive"; start_kept "$@"; serve; exit 0; }',
+    "[ \"$(tr -d ' \\r\\n' < \"$trial\")\" = \"$sha\" ] || { rm -f -- \"$alive\"; start_kept \"$@\"; serve; finish \"$fresh\"; exit 0; }",
+    'if [ -e "$fresh" ]; then',
+    "  # Another copy of the previous version cannot hold it here (Linux replaces a running file): a failed rename drops the update.",
+    '  if ! mv -f -- "$fresh" "$exe"; then rm -f -- "$alive"; start_kept "$@"; serve; finish "$fresh" "$old"; exit 1; fi',
+    '  flush "$folder"',
+    "elif [ \"$(sha256sum -- \"$exe\" | cut -d ' ' -f 1)\" != \"$sha\" ] || [ -e \"$healthy\" ]; then",
+    "  # Rolled back already, or confirmed while no watchdog ran: nothing is left to decide.",
+    '  rm -f -- "$alive"; start_kept "$@"; serve; finish; exit 0',
+    "fi",
+    "pid= scope=",
+    'if ! grep -qx -- "$sha" "$bad" 2>/dev/null; then',
+    '  rm -f -- "$healthy"',
+    "  # A transient scope of the user's systemd holds the app and everything it starts, setsid or not; without one, setsid gives",
+    "  # it a session and process group of its own. Both exec in place: $! is the app. What it starts inherits TARVE_UPDATE_WATCHED",
+    "  # and so carries on beside it instead of handing itself to this watchdog.",
+    '  systemd-run --user --scope --quiet --collect true </dev/null >/dev/null 2>&1 9>&- && scope="tarve-update-$$"',
+    "  group=; command -v setsid >/dev/null 2>&1 && group=setsid",
+    "  (",
+    '    cd -- "$directory" 2>/dev/null; export TARVE_UPDATE_TRIAL="$healthy" TARVE_UPDATE_WATCHED="$sha"',
+    '    [ -z "$scope" ] || exec systemd-run --user --scope --quiet --collect --unit="$scope" -- $group "$exe" "$@" 9>&-',
+    '    exec $group "$exe" "$@" 9>&-',
+    "  ) </dev/null >/dev/null 2>&1 &",
+    "  pid=$!",
+    '  n=0; while ! confirmed && running "$pid" && [ $n -lt "$limit" ]; do sleep 0.1; n=$((n+1)); [ $((n % 10)) -eq 0 ] && touch_alive; done',
+    '  if confirmed; then rm -f -- "$alive"; serve; finish; exit 0; fi',
+    '  if ! running "$pid" && wait "$pid"; then rm -f -- "$alive"; serve; finish; exit 0; fi',
+    "fi",
+    'if [ -n "$pid" ]; then',
+    '  [ -z "$scope" ] || systemctl --user kill --signal=SIGKILL "$scope.scope" 2>/dev/null',
+    '  kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null',
+    "fi",
+    "# Recorded first: should the restore be cut short, the next start rolls back at once.",
+    "grep -qx -- \"$sha\" \"$bad\" 2>/dev/null || { printf '%s\\n' \"$sha\" >> \"$bad\"; flush \"$bad\"; }",
+    "# A process running the failed build cannot keep the previous one out here; while renaming fails (permissions, a read-only or",
+    "# failing disk), the watchdog keeps the lock and its heartbeat and tries again every second; this launch and every launch handed here",
+    "# start once it is back.",
+    'if [ -e "$old" ]; then end_instances; until mv -f -- "$old" "$exe"; do touch_alive; sleep 1; done; flush "$folder"; fi',
+    'rm -f -- "$alive"; start_kept "$@"; serve; finish',
+    "",
+  ].join("\n");
+}
+
+/**
+ * installUpdate with `rollback`: records the build on trial (the record also holds the update's
+ * files, holdUpdateFiles), puts its watchdog script in place, keeps the running executable as
+ * `<exe>.old` (a hard link, or a copy) and stages the new one as `<exe>.update-new`, all flushed
+ * to disk, then starts the watchdog (watchdogScript) for when this process exits. Should any step
+ * fail, the trial is undone and the error thrown; should the process be cut short, the next start
+ * finishes the trial or ends it (update-trial.ts).
+ */
+function installWithRollback(file: string, executable: string, options: InstallUpdateOptions): void {
+  const timeoutMs = typeof options.rollback === "object" ? options.rollback.timeoutMs ?? DEFAULT_TRIAL_MS : DEFAULT_TRIAL_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new TypeError(`Invalid rollback timeoutMs: ${timeoutMs}`);
+  if (options.restart === false) throw new Error("installUpdate's rollback starts the new version itself: it cannot be combined with restart: false");
+  if (process.platform !== "win32" && process.platform !== "linux") {
+    throw new Error(`Update rollback is not supported on ${process.platform}: install without rollback (macOS bundles are swapped whole).`);
+  }
+  const files = updateFiles(executable);
+  const sha256 = sha256FileSync(file);
+  // Ready before the record, so that the record never names a build without its watchdog script.
+  const script = `${files.watchdog}.${process.pid}.tmp`;
+  rmSync(script, { force: true });
+  writeFileDurably(script, new TextEncoder().encode(watchdogScript(executable, sha256, timeoutMs)));
   try {
-    if (existsSync(old) && statSync(old).isFile()) rmSync(old, { force: true });
-  } catch {}
+    holdUpdateFiles(executable, `${sha256}\n`);
+  } catch (error) {
+    rmSync(script, { force: true });
+    throw error;
+  }
+  let staged = false;
+  try {
+    renameSync(script, files.watchdog);
+    syncDirectory(dirname(executable));
+    // What a finished update left.
+    for (const path of [files.fresh, files.healthy, files.old]) rmSync(path, { force: true });
+    try {
+      linkSync(executable, files.old);
+    } catch {
+      copyDurably(executable, `${files.old}.tmp`, files.alive);
+      renameSync(`${files.old}.tmp`, files.old);
+    }
+    move(file, files.fresh, files.alive);
+    staged = true;
+    if (process.platform !== "win32") chmodSync(files.fresh, 0o755);
+    launchWatchdog(executable, options.args ?? process.argv.slice(2), process.cwd());
+  } catch (error) {
+    rmSync(files.trial, { force: true });
+    try {
+      if (staged) renameSync(files.fresh, file);
+    } catch {}
+    for (const path of [files.fresh, files.watchdog, script, files.old, `${files.old}.tmp`, files.alive]) rmSync(path, { force: true });
+    throw error;
+  }
+  process.exit(0);
+}
+
+/**
+ * Confirms that this version started fine after an update installed with `rollback`, so the
+ * watchdog keeps it instead of restoring the previous one; true when this start was on trial.
+ * Only the process the watchdog started can confirm (the variable naming the marker is taken out
+ * of its environment at startup, so its children cannot); any other start returns false and
+ * leaves the trial alone. Call it once the app works (its window is up, it reached its server).
+ * Safe to call on every start.
+ */
+export function confirmUpdate(): boolean {
+  const marker = trialMarker();
+  if (!marker) return false;
+  clearTrialMarker();
+  replaceFileDurably(marker, String(process.pid));
+  return true;
+}
+
+/**
+ * Removes what a finished update left behind (`<exe>.old`). Safe to call at any time: while an
+ * update is on trial or being installed its files stay, and on Windows and Linux they are removed
+ * under the same hold an install takes (holdUpdateFiles), so no install loses its `<exe>.old`.
+ */
+export function cleanupUpdate(executable = process.execPath): void {
+  const files = updateFiles(executable);
+  const leftovers = [files.old, files.fresh, files.watchdog].filter(path => {
+    try {
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  });
+  if (leftovers.length && !existsSync(files.trial)) {
+    const hold = process.platform === "win32" || process.platform === "linux";
+    let held = false;
+    try {
+      if (hold) holdUpdateFiles(executable, "cleanup\n");
+      held = hold;
+      for (const path of leftovers) rmSync(path, { force: true });
+    } catch {
+    } finally {
+      if (held) releaseUpdateFiles(executable);
+    }
+  }
   const bundle = macBundleOf(executable);
   try {
     if (bundle && existsSync(`${bundle}.old`) && statSync(`${bundle}.old`).isDirectory()) rmSync(`${bundle}.old`, { recursive: true, force: true });

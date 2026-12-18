@@ -4,13 +4,14 @@
 // `<App>-Setup-<version>-win32-x64.exe`. No Inno Setup, NSIS or WiX: it builds from any OS the
 // package builds from. The installed app is removed by a copy of the same executable
 // (`Uninstall.exe --uninstall`), registered under Apps & features.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { resolveAppAssociations } from "./associations-config";
 import { appIconImages, resolveAppMetadata, type AppMetadata } from "./package-metadata";
-import { executableInfo, goNativeRuntime, type PackageArtifact, type PackageOptions } from "./package-installer";
+import { executableInfo, goNativeRuntime, resolveWindowsSign, type PackageArtifact, type PackageOptions } from "./package-installer";
+import { discard, discardAfter, moveOver, signWindowsFile, signedWindowsBytes } from "./windows-sign";
 import { installFolderName, parseInstallerConfig, type SetupManifest } from "./setup/manifest";
 import type { BuildOptions } from "./build";
 import { addOverlay } from "./src/exe-overlay";
@@ -32,6 +33,8 @@ export interface SetupPackageOptions extends PackageOptions {
   trim?: boolean;
   /** Where the installer's own window chrome and texts take their colour (`#RRGGBB`); default the Tarve theme. */
   accent?: string;
+  /** Builds the wizard (default: tarve build); for tests. */
+  buildApp?: (options: BuildOptions) => Promise<string>;
 }
 
 /** The nearest package.json above `path`, parsed; undefined without one. */
@@ -130,15 +133,29 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
     name: options.name, version: options.version, description: options.description, publisher: options.publisher,
     copyright: options.copyright, icon: options.icon, appId: options.appId,
   });
-  const app = readFileSync(executable);
-  const runtime = goNativeRuntime(app, info, options.nativeLibrary);
-  const beside = runtime ? [runtime] : [];
-  const manifest = setupManifest(executable, metadata, options, beside);
+  const sign = resolveWindowsSign(info, options);
+  if (sign && options.runtime === "txiki") {
+    throw new Error("A txiki.js installer cannot carry an Authenticode signature (its bytecode trailer must end the file): build the installer with --runtime bun or node to sign it, or leave signing off.");
+  }
   const outDir = resolve(options.outDir ?? dirname(executable));
   mkdirSync(outDir, { recursive: true });
   const outfile = join(outDir, setupFileName(metadata, info.arch));
+  // Nothing is left under the release name unless the whole installer, signed when asked, is.
+  rmSync(outfile, { force: true });
   const staging = mkdtempSync(join(tmpdir(), "tarve-setup-build-"));
+  let artifact: PackageArtifact;
   try {
+    // The app is signed before it is embedded, the installer once the app rides in it.
+    const app = sign ? signedWindowsBytes(readFileSync(executable), basename(executable), sign, options.signRunner) : readFileSync(executable);
+    const runtime = goNativeRuntime(app, info, options.nativeLibrary);
+    const beside = (runtime ? [runtime] : []).map(file => {
+      if (!sign) return file;
+      // The manifest records the size of each file the installer splits off: the signed one's.
+      const path = join(staging, file.name);
+      writeFileSync(path, signedWindowsBytes(readFileSync(file.path), file.name, sign, options.signRunner));
+      return { name: file.name, path };
+    });
+    const manifest = setupManifest(executable, metadata, options, beside);
     let icon: string | undefined;
     if (metadata.icon) {
       icon = join(staging, "icon.png");
@@ -148,7 +165,7 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
     const { build, bunBuildSupports } = await import("./build");
     const buildOptions: BuildOptions = {
       entrypoint: entry,
-      outfile,
+      outfile: join(staging, basename(outfile)),
       target: "windows-x64",
       name: `${metadata.name} Setup`,
       version: metadata.version,
@@ -163,16 +180,27 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
       smol: options.smol,
       trim: options.trim ?? ((options.runtime ?? "bun") === "bun" && runtimeHost().kind === "bun" && bunBuildSupports("--trim")),
     };
-    const built = await build(buildOptions);
+    const built = await (options.buildApp ?? build)(buildOptions);
     // The app rides as an overlay after the wizard's own runtime image; the installed
     // Uninstall.exe is the wizard alone (writeWithoutOverlay), not a second copy of the app.
     writeFileSync(built, addOverlay(new Uint8Array(readFileSync(built)), gzipSync(Buffer.concat([app, ...beside.map(file => readFileSync(file.path))]), { level: 9 })));
-    return {
+    if (sign) signWindowsFile(built, sign, options.signRunner);
+    const partial = `${outfile}.partial`;
+    try {
+      copyFileSync(built, partial);
+      moveOver(partial, outfile);
+    } catch (error) {
+      discardAfter(error, partial);
+    }
+    artifact = {
       format: "setup",
-      path: built,
-      note: `installs per user into %LOCALAPPDATA%\\Programs\\${manifest.directory}; silent: ${basename(built)} /S [--dir=…]; sign it like the app (signtool)`,
+      path: outfile,
+      // Uninstall.exe is the wizard with the app cut off, which cuts the signature off with it.
+      note: `installs per user into %LOCALAPPDATA%\\Programs\\${manifest.directory}; silent: ${basename(outfile)} /S [--dir=…]; ${sign ? `the installer and the app are signed with ${basename(sign.certificate)} (the Uninstall.exe it installs is not)` : "unsigned: set package.json tarve.windows.sign (or --certificate) to sign the installer and the app"}`,
     };
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
+  } catch (error) {
+    discardAfter(error, staging);
   }
+  discard(staging);
+  return artifact;
 }
