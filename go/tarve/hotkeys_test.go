@@ -32,6 +32,22 @@ func TestHotkeysWaitWhileAModalIsOpenUnlessWhileModal(t *testing.T) {
 	}
 }
 
+// Keys are named as native names them: ß and ᾳ, whose upper case is not one character, keep theirs.
+func TestHotkeysNameTheirKeysAsNativeDoes(t *testing.T) {
+	ran := runShortcuts(t, []string{
+		`{"type":"shortcut","shortcut":"Ctrl+ß"}`,
+		`{"type":"shortcut","shortcut":"Ctrl+ᾳ"}`,
+		`{"type":"shortcut","shortcut":"Ctrl+I"}`,
+	}, func(a *App, ran map[string]int) {
+		a.RegisterHotkey("ctrl+ß", func() { ran["ß"]++ })
+		a.RegisterHotkey("ctrl+ᾳ", func() { ran["ᾳ"]++ })
+		a.RegisterHotkey("ctrl+i", func() { ran["i"]++ })
+	})
+	if ran["ß"] != 1 || ran["ᾳ"] != 1 || ran["i"] != 1 {
+		t.Fatalf("runs %v, want each hotkey once", ran)
+	}
+}
+
 func TestHotkeysMatchTheLayoutKeyBeforeTheUSKey(t *testing.T) {
 	cyrillicL := `{"type":"shortcut","shortcut":"Ctrl+Д","fallback":"Ctrl+L"}`
 	ran := runShortcuts(t, []string{cyrillicL}, func(a *App, ran map[string]int) {

@@ -65,6 +65,10 @@ mod fatal_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 mod foreign_call;
 mod glass;
+// macOS and Android hold no system-wide hotkeys: the registry and the keys it reads are unused.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+mod global_hotkeys;
 #[cfg(target_os = "windows")]
 mod gpu_timer;
 mod image_loader;

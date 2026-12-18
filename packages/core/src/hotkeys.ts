@@ -20,12 +20,20 @@ const namedAliases = new Map<string, string>([
   ["insert", "Insert"],
 ]);
 
+/**
+ * A key character in upper case whatever the host's locale (a Turkish `i` is `I`), kept as it is
+ * where its upper case is not one character (`ß`, not `SS`): native's key names and Go's agree.
+ */
+function upperKey(value: string): string {
+  const upper = value.toUpperCase();
+  return [...upper].length === 1 ? upper : value;
+}
+
 function normalizeKey(value: string): string {
-  const lower = value.toLocaleLowerCase();
-  const named = namedAliases.get(lower);
+  const named = namedAliases.get(value.toLowerCase());
   if (named) return named;
   if (/^f(?:[1-9]|1\d|2[0-4])$/i.test(value)) return value.toUpperCase();
-  if ([...value].length === 1) return value.toLocaleUpperCase();
+  if ([...value].length === 1) return upperKey(value);
   throw new TypeError(`Unsupported hotkey key: ${value}`);
 }
 
@@ -37,7 +45,7 @@ export function normalizeHotkey(shortcut: string): string {
   for (const raw of shortcut.split("+")) {
     const part = raw.trim();
     if (!part) throw new TypeError(`Invalid hotkey: ${shortcut}`);
-    const modifier = modifierAliases.get(part.toLocaleLowerCase());
+    const modifier = modifierAliases.get(part.toLowerCase());
     if (modifier) {
       if (modifiers.has(modifier)) throw new TypeError(`Duplicate hotkey modifier: ${modifier}`);
       modifiers.add(modifier);

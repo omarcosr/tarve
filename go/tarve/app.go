@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
@@ -199,6 +200,7 @@ type App struct {
 	nativeGone bool
 
 	hotkeys      map[string][]*hotkey
+	global       globalHotkeys
 	tray         *TrayOptions
 	trayHandlers map[string]func()
 	trayIconSent string
@@ -990,6 +992,11 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		if succeeded {
 			a.Update()
 		}
+	case "globalHotkeyPress":
+		name, _ := ev["accelerator"].(string)
+		if h := a.global.handler(name); h != nil && a.invoke("hotkey", name, h) {
+			a.Update()
+		}
 	}
 	if a.viewportEvent(kind, ev) {
 		a.Update()
@@ -1044,6 +1051,16 @@ func requestID() string {
 
 // Request sends a command with a fresh requestId and waits for the answer (timeout 0 waits forever).
 func (a *App) Request(command S, timeout time.Duration) (map[string]any, error) {
+	wait, err := a.sendRequest(command)
+	if err != nil {
+		return nil, err
+	}
+	return wait(timeout)
+}
+
+// sendRequest sends a command with a fresh requestId; wait returns its answer (timeout 0 waits
+// forever).
+func (a *App) sendRequest(command S) (wait func(timeout time.Duration) (map[string]any, error), err error) {
 	if a.ended {
 		return nil, errors.New("tarve: native window is closed")
 	}
@@ -1060,24 +1077,26 @@ func (a *App) Request(command S, timeout time.Duration) (map[string]any, error) 
 	if err := a.bridge.send(appendValue(nil, command)); err != nil {
 		return nil, err
 	}
-	var timer <-chan time.Time
-	if timeout > 0 {
-		t := time.NewTimer(timeout)
-		defer t.Stop()
-		timer = t.C
-	}
-	select {
-	case ev, ok := <-ch:
-		if !ok {
-			return nil, errors.New("tarve: native window closed")
+	return func(timeout time.Duration) (map[string]any, error) {
+		var timer <-chan time.Time
+		if timeout > 0 {
+			t := time.NewTimer(timeout)
+			defer t.Stop()
+			timer = t.C
 		}
-		return ev, nil
-	case <-timer:
-		a.reqMu.Lock()
-		delete(a.pending, id)
-		a.reqMu.Unlock()
-		return nil, fmt.Errorf("tarve: native request timed out: %v", command["type"])
-	}
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return nil, errors.New("tarve: native window closed")
+			}
+			return ev, nil
+		case <-timer:
+			a.reqMu.Lock()
+			delete(a.pending, id)
+			a.reqMu.Unlock()
+			return nil, fmt.Errorf("tarve: native request timed out: %v", command["type"])
+		}
+	}, nil
 }
 
 // Inspect returns the native snapshot (frames, fps, nodes…).
@@ -1330,6 +1349,15 @@ var namedKeys = map[string]string{"esc": "Escape", "escape": "Escape", "return":
 	"right": "ArrowRight", "arrowright": "ArrowRight", "insert": "Insert"}
 var functionKey = regexp.MustCompile(`(?i)^f([1-9]|1\d|2[0-4])$`)
 
+// upperKey is a key character in upper case, as native names keys: unicode.ToUpper, but a title-case
+// letter is no key's upper case (ᾳ's upper case is the two characters ΑΙ), so ᾳ stays ᾳ.
+func upperKey(r rune) rune {
+	if upper := unicode.ToUpper(r); !unicode.IsTitle(upper) || upper == r {
+		return upper
+	}
+	return r
+}
+
 // NormalizeHotkey is @tarve/core normalizeHotkey: "ctrl+s" → "Ctrl+S".
 func NormalizeHotkey(shortcut string) string {
 	mods := map[string]bool{}
@@ -1353,8 +1381,8 @@ func NormalizeHotkey(shortcut string) string {
 			key = n
 		} else if functionKey.MatchString(part) {
 			key = strings.ToUpper(part)
-		} else if len([]rune(part)) == 1 {
-			key = strings.ToUpper(part)
+		} else if r := []rune(part); len(r) == 1 {
+			key = string(upperKey(r[0]))
 		} else {
 			panic("tarve: unsupported hotkey key: " + part)
 		}

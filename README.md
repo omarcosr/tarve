@@ -24,7 +24,7 @@ Tarve turns a TSX tree into a retained native interface. It does not use a brows
 - The standard Canvas 2D API on a bitmap, the same pixels on every renderer, with `OffscreenCanvas`, `ImageBitmap` and `createImageBitmap`, checked against Chromium's canvas.
 - Fixed-height, measured variable-height, and externally windowed `VirtualList` modes.
 - Accessibility through AccessKit: UI Automation on Windows, AT-SPI on Linux and TalkBack on Android; the system text size and reduced-motion setting apply natively.
-- App keyboard shortcuts (`app.registerHotkey`, while a Tarve window has focus), native file dialogs, custom title bars, window positioning, and standalone Windows/Linux builds.
+- App keyboard shortcuts (`app.registerHotkey`, while a Tarve window has focus), system-wide hotkeys (`app.registerGlobalHotkey`: Windows, Linux X11, and Wayland through the desktop portal), native file dialogs, custom title bars, window positioning, and standalone Windows/Linux builds.
 - Event-driven Bun/native bridge with no continuous idle polling: an idle window presents zero frames.
 - Development mode with in-window runtime error overlay, same-window remount under `bun --hot`, and a native frame-time graph.
 
@@ -805,7 +805,7 @@ const target = await app.saveFileDialog({
 unregisterSave();
 ```
 
-Hotkeys fire only while a window of the app has focus, never system-wide, and not for a key the focused text field takes. A key that runs a hotkey does nothing else (a `"Space"` hotkey does not also scroll or click), as `preventDefault` on a browser's keydown.
+Hotkeys fire only while a window of the app has focus (system-wide hotkeys are [global hotkeys](#global-hotkeys)), and not for a key the focused text field takes. A key that runs a hotkey does nothing else (a `"Space"` hotkey does not also scroll or click), as `preventDefault` on a browser's keydown.
 
 - **Keyboard layouts:** a hotkey matches the key the active layout types first, then the US key at the same place, as GTK and Qt do. On a Russian layout `Ctrl+С` runs a `"Ctrl+С"` hotkey if one is registered, else `"Ctrl+C"`; `Ctrl+Б` runs `"Ctrl+,"`. On a non-Latin layout, a letter key that types punctuation means its US key: Hebrew's `/` on Q runs `"Ctrl+Q"`. Latin layouts keep their own keys: AZERTY's `,` on M is `"Ctrl+,"`. A character typed through AltGr is its own key, so German AltGr+M (`µ`) never runs an `"M"` hotkey. Linux does not report the active layout, so there the US key is used only for letters of a non-Latin script, not for punctuation.
 - **Modals:** while a `Modal`, `AlertDialog`, modal `Sheet` or `CommandPalette` is open, hotkeys wait for it to close. The modal's fields keep their editing keys, and Escape still closes it, even with an `"Escape"` hotkey registered, unless that hotkey runs while a modal is open. Pass `{ whileModal: true }` for a hotkey that must also run then, such as the one that toggles a palette:
@@ -815,6 +815,31 @@ app.registerHotkey("Ctrl+K", () => { paletteOpen = !paletteOpen; }, { whileModal
 ```
 
 In Go: `app.RegisterHotkey("Ctrl+K", toggle, tarve.HotkeyOptions{WhileModal: true})`.
+
+### Global hotkeys
+
+`app.registerGlobalHotkey` runs a handler system-wide: whichever app has focus, and while the app's windows are hidden (a tray app with `closeBehavior: "hide"` or `headless`). It resolves once the system answers, with whether the hotkey holds its keys:
+
+```tsx
+const result = await app.registerGlobalHotkey("Ctrl+Alt+K", () => togglePalette(), { description: "Show the palette" });
+if (!result.registered) console.warn(`Ctrl+Alt+K: ${result.code}: ${result.error}`);
+
+await app.unregisterGlobalHotkey("Ctrl+Alt+K");
+await app.unregisterAllGlobalHotkeys();
+```
+
+The result is `{ accelerator, supported, registered, code?, error?, trigger? }`. `code` says why a hotkey is not registered: `conflict` (another app holds the keys, or this app registered the same accelerator, or one meaning the same keys, already: a second registration never replaces the first), `unsupported` (`supported: false`: macOS, Android, a Linux session without a display, a Wayland desktop whose portal has no GlobalShortcuts), `denied` (turned down in the Wayland dialog), `invalid` (no key of this keyboard types it) or `failed`. A malformed accelerator rejects with a `TypeError`. A press runs the handler once, however long the keys are held; a handler that throws reaches `onError` with `source: "hotkey"`.
+
+| Platform | Registered through | Notes |
+| --- | --- | --- |
+| Windows | `RegisterHotKey` on a thread of its own | `MOD_NOREPEAT`; keys another app registered are a `conflict`. |
+| Linux X11 | `XGrabKey` on the root window of every screen | Grabbed in every state of Caps Lock, Num Lock and Scroll Lock; a grab another client holds (`BadAccess`) in any of them is a `conflict`, and nothing stays grabbed. |
+| Linux Wayland | The XDG desktop portal's GlobalShortcuts | The desktop shows a dialog where the user confirms the keys (`description` names the hotkey there), may pick others (`trigger` is what it bound, as the desktop names it) or turns it down (`denied`); it remembers the choice for the app's id (`appIdentity`). Each hotkey is a portal session of its own, closed on unregister; the desktop may bind other keys to it later, or close its session, which unregisters it. A portal that restarts takes its sessions along: their hotkeys are unregistered (registering them again asks the new portal), and a register whose dialog it was showing answers `failed`. The register waits for the user as long as the dialog is open, but an unregister never waits for it: unregistering a hotkey whose dialog is open answers its register with `failed`. Any other wait for the portal fails the call (`failed`) after 25 s, and the next register asks the portal again. Without the portal interface (wlroots compositors without a GlobalShortcuts backend, older desktops) every register is `unsupported`. |
+| macOS, Android | — | `supported: false`, `code: "unsupported"`. macOS is not a shipped target. |
+
+The accelerator is `registerHotkey`'s (`normalizeHotkey`), and its key is found as app hotkeys find theirs: the key the active layout types the character with, the US key at its place for a Latin letter on a non-Latin layout, and on a non-Latin layout the US key for punctuation and digits. A character on a key's Shift level adds Shift (`"Ctrl+?"` is Ctrl+Shift+/ on a US layout). A character no key types (`invalid`) or one typed only through AltGr is not a key. Two accelerators meaning the same keys (`"Ctrl+?"` and `"Ctrl+Shift+/"` on a US layout, `"Ctrl+Alt+L"` and `"Ctrl+Alt+Д"` with a Russian second layout, or two the Wayland desktop bound to the same keys) are one hotkey: the second is a `conflict`, already registered by this app. On X11 a hotkey follows changes of the keyboard mapping (`setxkbmap`, `xmodmap`): its key and modifiers are found again and grabbed anew, and one the new mapping has no key for holds none until a later change gives it one. On Windows the hotkey keeps the virtual key found when it was registered; on Wayland the desktop resolves the keys itself.
+
+In Go: `result, err := app.RegisterGlobalHotkey("Ctrl+Alt+K", toggle, tarve.GlobalHotkeyOptions{Description: "Show the palette"})` returns the same `GlobalHotkeyResult` (`err` only for a malformed accelerator or a closed app); it waits for the system's answer, on Wayland for the user, so call it from a goroutine. `app.UnregisterGlobalHotkey(accelerator)` and `app.UnregisterAllGlobalHotkeys()`.
 
 Other `AppHandle` APIs include `update`, `close`, `focus`, `scrollToItem`, event listeners, debug inspection, and deterministic screen capture.
 

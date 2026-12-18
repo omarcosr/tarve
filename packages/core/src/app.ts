@@ -123,6 +123,8 @@ import { createAppLifecycle, type AppLifecycle, type Relauncher } from "./app/qu
 import { createOpenRequests } from "./app/open-requests";
 import { createDeviceRequests, type DeviceRequests } from "./app/device";
 import { createNotifications } from "./app/notifications";
+import { createGlobalHotkeys } from "./app/global-hotkeys";
+export type { GlobalHotkeyErrorCode, GlobalHotkeyOptions, GlobalHotkeyResult } from "./app/global-hotkeys";
 export type { OpenEvent, OpenFilesListener, OpenUrlListener } from "./app/open-requests";
 
 /** Per app: settles once its window closed, native joined and its plugins' onClosed cleanup ran. */
@@ -545,6 +547,20 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     report: (error, event) => reportError(error, { source: "listener", event }),
   });
   const notifications = createNotifications({ send: command => { if (!ended) sendPublic(command); }, permissions: (action, names) => requests.permissions(action, names) });
+  const globalHotkeys = createGlobalHotkeys({
+    // A register waits for the user on a Wayland desktop's dialog: no timeout. An unregister never
+    // waits for one.
+    request: command => requests.request(command, command.action === "register" ? null : undefined),
+    run: (accelerator, handler) => {
+      try {
+        noteHandlerResult(handler() as unknown);
+        return true;
+      } catch (error) {
+        reportError(error, { source: "hotkey", event: accelerator });
+        return false;
+      }
+    },
+  });
   const trays = createTrayController(appIcon, command => { if (!ended) sendPublic(command); });
   const menus = createMenuBarController({
     send: command => { if (!ended) sendPublic(command); },
@@ -1337,6 +1353,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       }
     }
 
+    if (!ended && event.type === "globalHotkeyPress" && globalHotkeys.press(event)) update();
+
     requests.settle(event);
     if (!ended && (event.type === "position" || event.type === "speech")) device[event.type](event);
     if (!ended && event.type === "open") opens.deliver(event, event.initial);
@@ -1835,6 +1853,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         tellNativeHotkey(canonical, was);
       };
     },
+    registerGlobalHotkey: (accelerator, handler, hotkeyOptions) => globalHotkeys.register(accelerator, handler, hotkeyOptions),
+    unregisterGlobalHotkey: accelerator => globalHotkeys.unregister(accelerator),
+    unregisterAllGlobalHotkeys: () => globalHotkeys.unregisterAll(),
     openFileDialog: async dialogOptions => (await requests.fileDialog("openFile", dialogOptions))[0],
     openFilesDialog: dialogOptions => requests.fileDialog("openFiles", dialogOptions),
     openFolderDialog: async dialogOptions => (await requests.fileDialog("openFolder", dialogOptions))[0],

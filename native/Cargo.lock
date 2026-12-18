@@ -6032,6 +6032,7 @@ dependencies = [
  "notify-rust",
  "objc2 0.5.2",
  "objc2 0.6.5",
+ "ordered-stream",
  "parley",
  "png",
  "pollster",
@@ -6072,6 +6073,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "x11rb",
+ "xkeysym",
  "zbus",
 ]
 

@@ -269,6 +269,15 @@ jobs:
         run: |
           dbus-run-session -- bash -c 'python3 scripts/fake-notification-server.py & sleep 1; xvfb-run -a -s "-screen 0 1280x800x24" bun run smoke:tray'
 
+      # Real X11 global hotkey grabs on an Xvfb server of their own, pressed through XTEST.
+      - name: X11 global hotkey tests
+        run: bash scripts/test-linux-hotkeys.sh
+
+      # The appearance settings and Wayland global hotkeys against fake XDG desktop portals, on a
+      # private session bus of their own.
+      - name: XDG desktop portal tests
+        run: bash scripts/test-linux-portal.sh
+
       - name: Upload smoke captures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -325,6 +325,15 @@ let tab = "general", dark = false, size = "m", open = false;
   registered with `{ whileModal: true }` (a palette's own toggle: `registerHotkey("Ctrl+K", toggle, { whileModal: true })`).
   A key with a hotkey runs it instead of its own action (a `Space` hotkey does not also scroll or click), as
   `preventDefault` on a browser's keydown; Escape still closes an open modal unless its hotkey is `whileModal`.
+  System-wide hotkeys: `await app.registerGlobalHotkey("Ctrl+Alt+K", fn, { description? })` fires whichever app has
+  focus and while the app's windows are hidden; it resolves `{ accelerator, supported, registered, code?, error?, trigger? }`
+  (`code: "conflict"` when another app holds the keys or this app registered them already, under any accelerator
+  meaning the same keys; `"unsupported"` on macOS, Android and a Wayland desktop whose portal lacks GlobalShortcuts;
+  `"denied"` when the Wayland dialog is turned down). `app.unregisterGlobalHotkey(accelerator)`,
+  `app.unregisterAllGlobalHotkeys()`, which never wait for an open Wayland dialog. Windows `RegisterHotKey`, X11
+  `XGrabKey` on every screen, Wayland the XDG GlobalShortcuts portal (the user confirms the keys; `trigger` is what it
+  bound; the desktop closing its session or a portal restart unregisters it). Keys resolve through the active layout
+  as app hotkeys do; on X11 they follow keyboard mapping changes.
 - Interactivity: `disabled` on a `View`/`Row`/`Column`/`<div>`/`<fieldset>` disables every control inside
   (no presses, hover, Tab or activation; read as disabled; dimmed unless `disableAutoDimming`); `inert` on any
   element also hides it from screen readers, search and copy without changing its look.

@@ -1005,6 +1005,11 @@ export type NativeCommand =
   | { type: "secureStore"; requestId: string; action: "seal" | "open" | "delete"; alias: string; data?: NativeByteData }
   /** The system clipboard's text: `read` it or `write` `text`; answered by `clipboard`. */
   | { type: "clipboard"; requestId: string; action: "read" | "write"; text?: string }
+  /**
+   * System-wide hotkeys: `register` `accelerator` (`normalizeHotkey`'s canonical form), `unregister` it, or
+   * `unregisterAll`; answered by `globalHotkey`. `description` says what it does, in the Wayland portal's dialog.
+   */
+  | { type: "globalHotkey"; requestId: string; action: "register" | "unregister" | "unregisterAll"; accelerator?: string; description?: string }
   /** The app's answer to each `wheel` event: `consumed` when its handler called `preventDefault()`. The turn scrolls once all its events are answered and none consumed it. */
   | { type: "wheelResult"; seq: number; consumed: boolean }
   /** The app's answer to a `context` event with a `seq`: `prevented` when its handler called `preventDefault()`, which keeps the built-in edit menu shut. */
@@ -1328,6 +1333,14 @@ type NativeEventBody =
   | { type: "secureStore"; requestId: string; supported: boolean; data?: NativeEventBytes; error?: string }
   /** `text`: what `read` found (absent when the clipboard holds no text). */
   | { type: "clipboard"; requestId: string; supported: boolean; text?: string; error?: string }
+  /**
+   * A `globalHotkey` command's answer: `registered` once a `register` holds its keys, else `code` and `error`
+   * say why (`supported: false` where there are no system-wide hotkeys). `trigger`: the keys a Wayland
+   * desktop bound it to, as the desktop names them.
+   */
+  | { type: "globalHotkey"; requestId: string; supported: boolean; registered: boolean; code?: GlobalHotkeyErrorCode; error?: string; trigger?: string }
+  /** A registered global hotkey was pressed, whichever app had focus. */
+  | { type: "globalHotkeyPress"; accelerator: string }
   /** A plugin's native library called `tarve_plugin_emit` (`data`: base64). */
   | { type: "pluginEvent"; channel: string; data: string }
   /** Links and files the OS asked the app to open (Android VIEW intents); `initial` for the launch's own. */
@@ -1343,6 +1356,12 @@ export interface GeoPosition {
 }
 export type GeoErrorCode = "unsupported" | "denied" | "unavailable" | "timeout";
 export type AuthErrorCode = "unsupported" | "not-enrolled" | "canceled" | "failed" | "lockout" | "busy";
+/**
+ * Why a global hotkey is not registered: no system-wide hotkeys here (macOS, Android, no display, a Wayland portal
+ * without GlobalShortcuts), another app holds its keys or this app registered it already, the user turned it down
+ * in the Wayland portal's dialog, its key is on no key of this keyboard, or another failure.
+ */
+export type GlobalHotkeyErrorCode = "unsupported" | "conflict" | "denied" | "invalid" | "failed";
 /** Why a dictation ended without text: no recogniser here, no microphone permission, silence, no connection to the service, it is busy, a microphone fault, or none available. */
 export type SpeechErrorCode = "unsupported" | "denied" | "no-speech" | "network" | "busy" | "audio" | "unavailable";
 export interface NativeSystemMediaSession { title: string; artist?: string; album?: string; artwork?: string; playing: boolean; duration?: number; position?: number; canSeek?: boolean; canNext?: boolean; canPrevious?: boolean; }

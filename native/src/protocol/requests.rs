@@ -136,6 +136,21 @@ pub struct Clipboard {
     pub text: Option<String>,
 }
 
+/// `registerGlobalHotkey` (`action: "register"`), `unregisterGlobalHotkey` (`"unregister"`) and
+/// `unregisterAllGlobalHotkeys` (`"unregisterAll"`): system-wide hotkeys (src/global_hotkeys.rs),
+/// named by their canonical `accelerator`. `description` says what one does, for the Wayland
+/// portal's dialog. Answered by a `globalHotkey` event.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalHotkey {
+    pub request_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub accelerator: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// Android: a sign-in page in the system WebView; answered by a `webSignIn` event.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

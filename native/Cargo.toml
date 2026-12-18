@@ -180,6 +180,10 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_ToolHe
 async-channel = "2.5"
 futures-lite = "2.6"
 
+# The X11 global hotkey tests press keys through XTEST (src/global_hotkeys/tests.rs).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13.2", default-features = false, features = ["xtest"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit = { version = "=0.25.0", features = ["serde"] }
 # AT-SPI over D-Bus (pure Rust zbus); no system libraries required.
@@ -188,8 +192,11 @@ rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal",
 # System tray (StatusNotifierItem + dbusmenu) and notifications (src/notification.rs) over the same zbus/async-io stack.
 ksni = { version = "=0.3.6", default-features = false, features = ["blocking", "async-io"] }
 notify-rust = { version = "=4.18.1", default-features = false, features = ["z"] }
-# EWMH window state (below, skip taskbar, sticky) for desktop widgets; winit already links it.
+# EWMH window state (below, skip taskbar, sticky) for desktop widgets and the X11 global hotkey
+# grabs (src/global_hotkeys/x11.rs); winit already links it.
 x11rb = { version = "0.13.2", default-features = false }
+# Keysyms and the characters they type, for global hotkeys (already in the tree through winit).
+xkeysym = "0.2.1"
 # The XDG desktop portal's appearance settings (src/system_appearance.rs), over the zbus/async-io
 # stack accesskit and the tray already build.
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
@@ -198,6 +205,9 @@ futures-lite = "2.6"
 # What tells logind's follower (src/session_end.rs) that the app started or stopped listening;
 # already in the tree through accesskit_unix.
 async-channel = "2.5"
+# Two zbus message streams as one, in the order the connection received them (global hotkeys'
+# portal signals and its owner's changes); zbus already builds it.
+ordered-stream = "0.2"
 # This library is dlopen'd: mimalloc's default initial-exec TLS took glibc's small static TLS
 # surplus, so Mesa's EGL/GL drivers (static TLS too) failed to load afterwards in the same
 # process (libglvnd then has no vendor: no GL for `<surface>` producers such as libmpv).

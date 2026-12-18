@@ -467,6 +467,14 @@ fn file_dialog_protocol_and_hotkey_names_are_explicit() {
         shortcut_name(&Key::Named(NamedKey::F2), ModifiersState::empty()).as_deref(),
         Some("F2")
     );
+    // A character whose upper case is not one character keeps its own name, as normalizeHotkey
+    // writes it.
+    for (typed, name) in [("ß", "Ctrl+ß"), ("ᾳ", "Ctrl+ᾳ"), ("д", "Ctrl+Д")] {
+        assert_eq!(
+            shortcut_name(&Key::Character(typed.into()), ModifiersState::CONTROL).as_deref(),
+            Some(name)
+        );
+    }
 
     // In a text field, typing and caret keys are the field's; chords and F-keys stay hotkeys.
     let none = ModifiersState::empty();

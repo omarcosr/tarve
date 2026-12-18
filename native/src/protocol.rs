@@ -2482,6 +2482,7 @@ pub enum Command {
     KeepAlive(requests::KeepAlive),
     SecureStore(requests::SecureStore),
     Clipboard(requests::Clipboard),
+    GlobalHotkey(requests::GlobalHotkey),
     /// The app's answer to a `wheel` event: whether its handler took the turn
     /// (`preventDefault`); the turn scrolls once every `wheel` event of it is answered and
     /// none took it.

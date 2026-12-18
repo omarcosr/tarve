@@ -76,15 +76,21 @@ fn run_file_dialog(
     Err("Native file dialogs are not supported on this platform".into())
 }
 
+/// A character key's name is its upper case, or the character itself where that is not one
+/// character (`ß`, not `SS`), as `normalizeHotkey` writes it.
 fn shortcut_key_name(key: &Key) -> Option<String> {
     match key {
         Key::Character(value) => {
-            let value = value.as_str();
-            if value.chars().count() == 1 {
-                Some(value.to_uppercase())
-            } else {
-                None
-            }
+            let mut chars = value.chars();
+            let ch = chars.next().filter(|_| chars.next().is_none())?;
+            let mut upper = ch.to_uppercase();
+            Some(
+                match (upper.next(), upper.next()) {
+                    (Some(upper), None) => upper,
+                    _ => ch,
+                }
+                .to_string(),
+            )
         }
         Key::Named(named) => Some(
             match named {
@@ -160,7 +166,7 @@ mod input_hold_tests;
 mod input_latency;
 #[cfg(any(target_os = "windows", target_os = "android"))]
 mod keyboard;
-mod keyboard_layout;
+pub(crate) mod keyboard_layout;
 mod long_press;
 mod notifications;
 mod os_window;
@@ -334,7 +340,7 @@ pub(crate) fn shortcut_key(
 }
 
 /// What the US layout types on a key, without Shift and with it.
-const US_KEYS: [(KeyCode, char, char); 47] = [
+pub(crate) const US_KEYS: [(KeyCode, char, char); 47] = [
     (KeyCode::KeyA, 'a', 'A'),
     (KeyCode::KeyB, 'b', 'B'),
     (KeyCode::KeyC, 'c', 'C'),
@@ -2159,6 +2165,7 @@ impl App {
             close_request_pending: false,
             event_proxy,
             tray: None,
+            global_hotkeys: None,
             media: Default::default(),
             videos,
             surfaces,
@@ -2439,6 +2446,8 @@ struct App {
     close_request_pending: bool,
     event_proxy: EventLoopProxy<Command>,
     tray: Option<crate::tray::Tray>,
+    /// System-wide hotkeys, from the app's first `globalHotkey` request.
+    global_hotkeys: Option<crate::global_hotkeys::GlobalHotkeys>,
     media: crate::media::Media,
     /// `<video>` elements: the platform decoder and the pictures it hands the tree.
     videos: crate::video::Videos,
@@ -6108,6 +6117,22 @@ impl ApplicationHandler<Command> for App {
                 self.events.events.byte_handles(),
             )),
             Command::Clipboard(request) => self.events.push(clipboard::request(&request)),
+            Command::GlobalHotkey(request) => {
+                let events = self.events.clone();
+                let app_id = self
+                    .document
+                    .app_identity
+                    .as_ref()
+                    .map(|identity| identity.id.clone());
+                self.global_hotkeys
+                    .get_or_insert_with(|| {
+                        crate::global_hotkeys::GlobalHotkeys::new(
+                            Arc::new(move |event| events.push(event)),
+                            app_id,
+                        )
+                    })
+                    .request(request);
+            }
             Command::FileDialog(crate::protocol::requests::FileDialog {
                 mode,
                 options,

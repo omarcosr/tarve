@@ -168,6 +168,7 @@
     "smoke:window-state": "bun run build:native && bun scripts/smoke-window-state.tsx",
     "smoke:window-os": "bun run build:native && bun scripts/smoke-window-os.tsx",
     "smoke:menu-bar": "bun run build:native && bun scripts/smoke-menu-bar.tsx",
+    "smoke:global-hotkeys": "bun run build:native && bun scripts/smoke-global-hotkeys.tsx",
     "test:css-layout": "bun run build:native && bun run setup:examples && bun scripts/css-layout-parity.ts check",
     "smoke:text": "bun run build:native && bun run setup:examples && bun scripts/smoke-text.tsx",
     "smoke:html": "bun run build:native && bun run setup:examples && bun scripts/smoke-html.tsx",

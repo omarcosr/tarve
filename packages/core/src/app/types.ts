@@ -6,6 +6,7 @@ import { type SurfaceController } from "../surface";
 import { type CanvasController } from "../canvas";
 import { type NativeBridge } from "../bridge";
 import { type HotkeyHandler, type HotkeyOptions } from "../hotkeys";
+import { type GlobalHotkeyOptions, type GlobalHotkeyResult } from "./global-hotkeys";
 import { type VNode } from "../jsx-runtime";
 import { type WebSignInOptions } from "./requests";
 import { type TrayHandle, type TrayOptions } from "./tray";
@@ -468,6 +469,18 @@ export interface AppHandle {
    * Not while a modal is open, unless `whileModal`. On a non-Latin layout a key also means the US key at its place.
    */
   registerHotkey(shortcut: string, handler: HotkeyHandler, options?: HotkeyOptions): () => void;
+  /**
+   * Runs `handler` on `accelerator` system-wide: whichever app has focus, and while this app's windows are hidden.
+   * Resolves once the system answers: `registered`, else `code` and `error` say why (`conflict`: another app holds
+   * the keys or this app registered it already; `unsupported`: macOS, Android, a Wayland desktop whose portal has
+   * no GlobalShortcuts). The key is the one the active layout types the accelerator's character with, as for
+   * `registerHotkey`. On Wayland the desktop asks the user to confirm the keys first (`description` names the hotkey there).
+   */
+  registerGlobalHotkey(accelerator: string, handler: HotkeyHandler, options?: GlobalHotkeyOptions): Promise<GlobalHotkeyResult>;
+  /** Lets the keys of a global hotkey go: its handler runs no more. */
+  unregisterGlobalHotkey(accelerator: string): Promise<void>;
+  /** Lets every global hotkey of the app go. */
+  unregisterAllGlobalHotkeys(): Promise<void>;
   show(): void;
   hide(): void;
   minimize(): void;

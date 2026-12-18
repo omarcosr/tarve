@@ -3,7 +3,7 @@
 //! does not tell it: winit gives Linux (X11, Wayland) no layout.
 
 #[cfg(target_os = "windows")]
-pub(super) fn latin() -> Option<bool> {
+pub(crate) fn latin() -> Option<bool> {
     use std::cell::Cell;
     use std::ffi::c_void;
     #[link(name = "user32")]
