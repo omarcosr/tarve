@@ -28,7 +28,8 @@ its components: `Window`, `TitleBar` (glass too), `View`, `Row`, `Column`, `Pres
 `Modal`, `Tooltip`, `DropdownMenu`, `VirtualList`, `<audio>` (with `controls`) and HTML elements through
 `E("div" | "p" | "h1" | "strong" | "a" | "img" …)`; plus the app API (tray icons with `ID`s, `Rect()` and right clicks,
 `PopupMenu`, the native `MenuBar`, Edit role menu items and `EditAction`, system media controls, app shortcuts while a window has focus,
-file dialogs, close requests, `scrollToItem`).
+file dialogs, close requests, `scrollToItem`, and `app.Clipboard()`: text, HTML, images and file lists, sensitive writes and
+`OnChange`, as `app.clipboard` in TSX).
 
 Props are named as in TSX, children follow JSX (one child, or a list):
 

@@ -61,10 +61,17 @@ export function moveToBackground(): void {
   activeApp().moveToBackground();
 }
 
-/** The system clipboard's text, through the running app (`app.clipboard`). */
+/** The system clipboard, through the running app (`app.clipboard`). */
 export const clipboard: AppClipboard = {
   readText: () => activeApp().clipboard.readText(),
-  writeText: text => activeApp().clipboard.writeText(text),
+  writeText: (text, options) => activeApp().clipboard.writeText(text, options),
+  readHtml: () => activeApp().clipboard.readHtml(),
+  writeHtml: (html, options) => activeApp().clipboard.writeHtml(html, options),
+  readImage: () => activeApp().clipboard.readImage(),
+  writeImage: (image, options) => activeApp().clipboard.writeImage(image, options),
+  readFiles: () => activeApp().clipboard.readFiles(),
+  writeFiles: (paths, options) => activeApp().clipboard.writeFiles(paths, options),
+  onChange: listener => activeApp().clipboard.onChange(listener),
 };
 
 /** Secrets only this app on this device can open: Android Keystore, Windows DPAPI. */

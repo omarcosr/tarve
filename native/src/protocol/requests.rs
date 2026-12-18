@@ -125,15 +125,28 @@ pub struct SecureStore {
     pub data: Option<crate::byte_handles::Payload>,
 }
 
-/// `clipboard.readText()` / `writeText(text)`: the system clipboard's text (arboard on desktops,
-/// the activity's ClipboardManager on Android); answered by a `clipboard` event.
+/// `app.clipboard`: `read` one `format` (`text` when absent) of the system clipboard, or `write`
+/// it in place of what the clipboard held: `text`; `html`, with `text` as its plain-text
+/// alternative; `image`; `files` (paths). `sensitive` keeps the write out of clipboard history,
+/// cloud sync and clipboard managers. arboard on desktops, the activity's ClipboardManager on
+/// Android (text only); answered by a `clipboard` event.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clipboard {
     pub request_id: String,
     pub action: String,
     #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub image: Option<Box<crate::protocol::ImageSource>>,
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    #[serde(default)]
+    pub sensitive: bool,
 }
 
 /// `registerGlobalHotkey` (`action: "register"`), `unregisterGlobalHotkey` (`"unregister"`) and

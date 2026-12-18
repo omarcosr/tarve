@@ -1,5 +1,5 @@
 import type { DropEffect, NativeCommand, NativeDragData, NativeImageSource } from "../protocol";
-import { serializeImageSource, type ImageSource } from "../components/image";
+import { serializeImageSource, type ImageSource, type SerializedImageSource } from "../components/image";
 
 /** What a drag from another app carries, as tests and `app.startDrag` give it. */
 export interface DragDataInput { text?: string; urls?: readonly string[]; paths?: readonly string[]; image?: Exclude<ImageSource, string> }
@@ -14,10 +14,10 @@ export function systemDragInput(action: "dragOver" | "drop" | "dragLeave", point
   return { type: "input", action, x: point.x, y: point.y, data: nativeDragData(data), ...(effects ? { effects: [...effects] } : {}) };
 }
 
-/** An image given by bytes or pixels (no path or URL: the data is what is dragged). */
-export function imageOnly(source: Exclude<ImageSource, string>, name: string): NativeImageSource {
+/** An image given by bytes or pixels (no path or URL: the data is what is dragged), as `serialize` makes it. */
+export function imageOnly(source: Exclude<ImageSource, string>, name: string, serialize: (source: ImageSource) => SerializedImageSource = serializeImageSource): NativeImageSource {
   if (typeof source === "string") throw new TypeError(`${name} takes image bytes or { width, height, rgba }, not a path`);
-  const serialized = serializeImageSource(source);
+  const serialized = serialize(source);
   if (!("image" in serialized)) throw new TypeError(`${name} takes image bytes or { width, height, rgba }`);
   return serialized.image;
 }

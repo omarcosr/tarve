@@ -151,6 +151,8 @@ mod accessibility_actions;
 mod accessibility_sync;
 mod activation;
 mod clipboard;
+#[cfg(not(target_os = "android"))]
+pub(crate) use clipboard::release as release_clipboard;
 mod cursor;
 #[cfg(target_os = "windows")]
 mod edit_menu;
@@ -2125,6 +2127,7 @@ impl App {
             file_drag: FileDrag::default(),
             drag_link: None,
             os: os_window::WindowOs::new(document.window.zoom),
+            clipboard_watch: None,
             window_state: None,
             restored_bounds: None,
             #[cfg(target_os = "windows")]
@@ -2383,6 +2386,8 @@ struct App {
     /// What the window keeps of its OS features past winit's: zoom, `windowChange` events,
     /// owner, modal windows over it, popup (`os_window`).
     os: os_window::WindowOs,
+    /// This window's `clipboardChange` events, while the app watches (`clipboardWatch`).
+    clipboard_watch: Option<clipboard::Watch>,
     /// The last `windowState` reported (`reportWindowState`), and the restored
     /// bounds a maximized window goes back to.
     window_state: Option<serde_json::Value>,
@@ -6313,7 +6318,8 @@ impl ApplicationHandler<Command> for App {
                 &request,
                 self.events.events.byte_handles(),
             )),
-            Command::Clipboard(request) => self.events.push(clipboard::request(&request)),
+            Command::Clipboard(request) => self.clipboard_request(request),
+            Command::ClipboardWatch { watching } => self.watch_clipboard(watching),
             Command::GlobalHotkey(request) => {
                 let events = self.events.clone();
                 let app_id = self

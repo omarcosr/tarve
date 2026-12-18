@@ -37,9 +37,66 @@ export type AppErrorSource =
   /** An error nothing caught: process "uncaughtException" (event) or "unhandledRejection". */
   | "process";
 
+/** An image read from the clipboard: straight (not premultiplied) RGBA rows. */
+export interface ClipboardImage {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+}
+
+export interface ClipboardWriteOptions {
+  /**
+   * A secret (a password, a token): kept out of clipboard history, cloud sync and clipboard
+   * managers. Windows adds ExcludeClipboardContentFromMonitorProcessing, and
+   * CanIncludeInClipboardHistory and CanUploadToCloudClipboard set to 0; Linux adds
+   * x-kde-passwordManagerHint. The write rejects on macOS and Android, which Tarve does not mark.
+   */
+  sensitive?: boolean;
+}
+
+export interface ClipboardHtmlOptions extends ClipboardWriteOptions {
+  /** The plain text apps without HTML paste; when absent or empty they find no text. */
+  text?: string;
+}
+
+/** What `clipboard.onChange` listeners get: a change, or why watching could not start or stopped (it then stopped). */
+export type ClipboardChange = { supported: true } | { supported: false; error: string };
+
+/**
+ * The system clipboard. Each write replaces what the clipboard held; each read resolves
+ * `undefined` when it holds none of that kind. Text works on Windows, Linux, macOS and Android;
+ * HTML, images, files, `sensitive` and `onChange` on Windows and Linux (X11, and Wayland through
+ * XWayland), and they reject (`onChange`: `{ supported: false }`) on macOS and Android. Reads take
+ * what a paste takes, and reject past it: an image of at most 16384 pixels a side and 64 MiB of
+ * RGBA, at most 4096 files, and on X11 at most 64 MiB from the app that copied.
+ */
 export interface AppClipboard {
   readText(): Promise<string | undefined>;
-  writeText(text: string): Promise<void>;
+  writeText(text: string, options?: ClipboardWriteOptions): Promise<void>;
+  /** The HTML fragment a copy carried (Windows CF_HTML without its header, Linux text/html). */
+  readHtml(): Promise<string | undefined>;
+  /** HTML (Windows CF_HTML, Linux text/html), with `options.text` as its plain-text alternative. */
+  writeHtml(html: string, options?: ClipboardHtmlOptions): Promise<void>;
+  /** A copied image (Windows PNG, else the bitmap; Linux image/png). */
+  readImage(): Promise<ClipboardImage | undefined>;
+  /** Image bytes (PNG, JPEG, WebP…) or `{ width, height, rgba }`, offered as PNG (and a bitmap on Windows). */
+  writeImage(image: Exclude<ImageSource, string>, options?: ClipboardWriteOptions): Promise<void>;
+  /**
+   * Copied files and folders (Windows CF_HDROP, Linux text/uri-list or x-special/gnome-copied-files;
+   * `file://localhost/` URIs are local, those naming another host are left out). A list with a
+   * path that is not valid Unicode, which a string cannot hold, rejects.
+   */
+  readFiles(): Promise<string[] | undefined>;
+  /** Files and folders to paste in a file manager (CF_HDROP; text/uri-list and x-special/gnome-copied-files); each must exist. */
+  writeFiles(paths: readonly string[], options?: ClipboardWriteOptions): Promise<void>;
+  /**
+   * Calls `listener` each time the clipboard's content changes, by a copy in any app (this one
+   * included), until the returned function is called. Watching costs nothing while no listener
+   * is added. Where it cannot watch, or once watching stops (its X11 connection broke), each
+   * listener gets `{ supported: false, error }` once and is removed; `onChange` again watches
+   * anew. Each call adds a listener, the same function too.
+   */
+  onChange(listener: (change: ClipboardChange) => void): () => void;
 }
 
 /** What `app.startDrag` drags out to other apps: any of text, URLs, file paths and an image. */
@@ -744,9 +801,9 @@ export interface AppHandle {
   /** Secrets sealed with a key only this app on this device can use: Android Keystore, Windows DPAPI. */
   readonly secureStore: SecureStore;
   /**
-   * The system clipboard's text: the activity's ClipboardManager on Android, the OS clipboard on
-   * desktops. `readText` resolves `undefined` when it holds no text; both reject when the clipboard
-   * cannot be reached (a Linux session without a display server).
+   * The system clipboard (see `AppClipboard`): the activity's ClipboardManager on Android, the OS
+   * clipboard on desktops. Reads resolve `undefined` when it holds none of that kind; requests
+   * reject when the clipboard cannot be reached (a Linux session without a display server).
    */
   readonly clipboard: AppClipboard;
   /** Sends the app to the background (Android: the task goes behind the launcher), else minimizes the window. */

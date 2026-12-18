@@ -110,7 +110,7 @@ wgpu = { version = "30", default-features = false, optional = true }
 
 # Clipboard on desktops; Android reads and writes it through the activity (runtime/android.rs).
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # The CPU renderer rasterizes a frame's strips on helper threads (`cpu_render_settings`).
 vello_cpu = { version = "=0.4.0", default-features = false, features = ["multithreading"] }
 # CPU glass shades its surfaces on rayon's kept threads (already in the tree through vello_cpu).
@@ -191,9 +191,10 @@ accesskit_winit = { version = "=0.34.0", default-features = false, features = ["
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "pollster"] }
 # System tray (StatusNotifierItem + dbusmenu) over the same zbus/async-io stack.
 ksni = { version = "=0.3.6", default-features = false, features = ["blocking", "async-io"] }
-# EWMH window state (below, skip taskbar, sticky) for desktop widgets and the X11 global hotkey
-# grabs (src/global_hotkeys/x11.rs); winit already links it.
-x11rb = { version = "0.13.2", default-features = false }
+# EWMH window state (below, skip taskbar, sticky) for desktop widgets, the X11 global hotkey
+# grabs (src/global_hotkeys/x11.rs) and clipboard change notifications (XFixes); winit already
+# links it with XFixes.
+x11rb = { version = "0.13.2", default-features = false, features = ["xfixes"] }
 # Keysyms and the characters they type, for global hotkeys (already in the tree through winit).
 xkeysym = "0.2.1"
 # The XDG desktop portal's appearance settings (src/system_appearance.rs), notifications
@@ -292,6 +293,19 @@ vello_shaders = { path = "vendor/vello_shaders" }
 # (vendor/softbuffer/src/backends/win32.rs, "Tarve patch"): a window handed from the CPU renderer
 # of its first frames to the GPU no longer keeps that thread.
 softbuffer = { path = "vendor/softbuffer" }
+# arboard 3.7.0 (whose text/uri-list is CRLF) with: the file list offered as GNOME's
+# x-special/gnome-copied-files too and read from either (upstream master, unreleased), and
+# file://localhost and non-UTF-8 paths read; reads held to Tarve's paste limits (64 MiB, images
+# 16384 px a side and 64 MiB of RGBA) and failing with TooLarge past them; on X11, data above the
+# maximum request size served incrementally (INCR; a transfer stalled for 5 s ends), every
+# request answered, a write returning once the X server made the app the owner, and
+# Clipboard::hand_over (the clipboard-manager handover, at the app's exit, whatever other
+# Clipboards live, once per content); on Windows, clipboard-win 5.4.3 (bounds-checked HTML), an
+# image read taking its header on top of the RGBA limit, images encoded and decoded with the
+# clipboard closed, an image honouring the history and cloud exclusions, HTML without a plain-text
+# alternative and a file list replacing what the clipboard held, and reading HTML from a
+# clipboard without it finding none (vendor/arboard/src, "Tarve patch").
+arboard = { path = "vendor/arboard" }
 
 [[example]]
 name = "qjs_host"

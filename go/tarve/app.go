@@ -215,6 +215,9 @@ type App struct {
 	thumbnailHandlers  map[string]func()
 	thumbnailListeners []*func(string)
 	listeners          []func(map[string]any)
+	// clipboardListeners are Clipboard.OnChange's, in order; native watches while there is one.
+	clipboardListeners []clipboardListener
+	clipboardNext      int
 
 	// lifecycle holds the quit, session end, last window and relaunch handlers (quit.go).
 	lifecycle appLifecycle
@@ -938,6 +941,8 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		a.sessionEnd(reason, expired)
 	case "windowChange", "zoom":
 		a.windowEvent(kind, ev)
+	case "clipboardChange":
+		a.clipboardChanged(ev)
 	case "tray", "trayMenu", "trayAvailability", "notificationClick":
 		ran := false
 		run := func(name string, fn func()) {

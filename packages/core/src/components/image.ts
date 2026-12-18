@@ -172,7 +172,8 @@ export function serializeImageSource(source: ImageSource): SerializedImageSource
   return serializeImageSourceNow(source);
 }
 
-function serializeImageSourceNow(source: ImageSource): SerializedImageSource {
+/** A source serialized as it is now, never from or into `serializedSources`. */
+export function serializeImageSourceNow(source: ImageSource): SerializedImageSource {
   if (typeof source === "string") {
     if (source.startsWith("data:")) return serializeImageSourceNow(dataUrlSource(source));
     // http(s) URLs pass through as paths; the native side fetches them lazily.

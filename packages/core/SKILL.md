@@ -370,6 +370,14 @@ let tab = "general", dark = false, size = "m", open = false;
   etc. that run on the focused field (a tray menu's: in the app's first window); `app.editAction("paste")`
   does the same from a button. `&` in a label marks the access key; `&&` is a literal `&`. Don't change the
   tray menu's items in `onRightClick` (Linux hosts showing it lose the click); labels and `checked` may change.
+- Clipboard (`app.clipboard`): `readText`/`writeText`, `readHtml`/`writeHtml(html, { text })`,
+  `readImage` (`{ width, height, rgba }`)/`writeImage(bytes | { width, height, rgba })`, `readFiles`/`writeFiles(paths)`;
+  writes take `{ sensitive: true }` (kept out of clipboard history, cloud sync and clipboard managers), reads resolve
+  `undefined` when the clipboard holds none of that kind, and reject past a paste's limits (16384 px a side, 64 MiB,
+  4096 files) or on a path that is not valid Unicode. `onChange(listener)` returns its remover, adds a listener per
+  call, and watches only while a listener is added. HTML, images, files, `sensitive` and `onChange` work on Windows and
+  Linux (Wayland through XWayland); on macOS and Android they reject, and `onChange` reports
+  `{ supported: false, error }` (also when watching stops; listeners are then removed).
 - Errors: `createApp(App, { onError(event) {} })` receives render/handler/listener failures.
 
 ## Theming

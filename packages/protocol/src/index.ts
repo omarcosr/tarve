@@ -687,6 +687,8 @@ export type SelectMode = "select" | "start" | "end" | "preserve";
 export type DropEffect = "copy" | "move" | "link" | "none";
 /** What a drag between apps carries before it is dropped. */
 export type DragDataType = "text" | "urls" | "files" | "image";
+/** A kind of content the `clipboard` command reads or writes. */
+export type ClipboardFormat = "text" | "html" | "image" | "files";
 /** What a drag between apps carries: text, URLs, file paths and an image. */
 export interface NativeDragData {
   text?: string;
@@ -1047,8 +1049,16 @@ export type NativeCommand =
   | { type: "keepAlive"; requestId: string; active: boolean; title?: string; text?: string }
   /** Seal `data` with a key only this app and device can use, open what was sealed, or delete the key; answered by `secureStore`. */
   | { type: "secureStore"; requestId: string; action: "seal" | "open" | "delete"; alias: string; data?: NativeByteData }
-  /** The system clipboard's text: `read` it or `write` `text`; answered by `clipboard`. */
-  | { type: "clipboard"; requestId: string; action: "read" | "write"; text?: string }
+  /**
+   * The system clipboard: `read` one `format` (`text` when absent), or `write` it in place of what
+   * the clipboard held: `text`; `html` with `text` as its plain-text alternative; `image`; `files`
+   * (paths of existing files and folders). `sensitive` keeps the write out of clipboard history,
+   * cloud sync and clipboard managers. Answered by `clipboard`.
+   */
+  | { type: "clipboard"; requestId: string; action: "read"; format?: ClipboardFormat }
+  | { type: "clipboard"; requestId: string; action: "write"; format?: ClipboardFormat; text?: string; html?: string; image?: NativeImageSource; files?: string[]; sensitive?: boolean }
+  /** Starts (`watching`) or stops this window's `clipboardChange` events. */
+  | { type: "clipboardWatch"; watching: boolean }
   /**
    * System-wide hotkeys: `register` `accelerator` (`normalizeHotkey`'s canonical form), `unregister` it, or
    * `unregisterAll`; answered by `globalHotkey`. `description` says what it does, in the Wayland portal's dialog.
@@ -1401,8 +1411,10 @@ type NativeEventBody =
   | { type: "keepAlive"; requestId: string; supported: boolean; error?: string }
   /** `data`: the sealed bytes for "seal", the plain ones for "open". */
   | { type: "secureStore"; requestId: string; supported: boolean; data?: NativeEventBytes; error?: string }
-  /** `text`: what `read` found (absent when the clipboard holds no text). */
-  | { type: "clipboard"; requestId: string; supported: boolean; text?: string; error?: string }
+  /** What `read` found, in the field of its format (absent when the clipboard holds none); `image` is straight RGBA. */
+  | { type: "clipboard"; requestId: string; supported: boolean; text?: string; html?: string; image?: { width: number; height: number; rgba: NativeEventBytes }; files?: string[]; error?: string }
+  /** The system clipboard changed (a copy in this app or another), while `clipboardWatch` is on; `supported: false` with `error` once when watching could not start. */
+  | { type: "clipboardChange"; supported: boolean; error?: string }
   /**
    * A `globalHotkey` command's answer: `registered` once a `register` holds its keys, else `code` and `error`
    * say why (`supported: false` where there are no system-wide hotkeys). `trigger`: the keys a Wayland

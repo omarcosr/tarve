@@ -2551,6 +2551,10 @@ pub enum Command {
     SecureStore(requests::SecureStore),
     Clipboard(requests::Clipboard),
     GlobalHotkey(requests::GlobalHotkey),
+    /// `clipboard.onChange`: this window's `clipboardChange` events start (`watching`) or stop.
+    ClipboardWatch {
+        watching: bool,
+    },
     /// The app's answer to a `wheel` event: whether its handler took the turn
     /// (`preventDefault`); the turn scrolls once every `wheel` event of it is answered and
     /// none took it.

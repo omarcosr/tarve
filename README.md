@@ -96,7 +96,7 @@ bunx tarve snapshot app.tsx # run, save the first settled frame as app.png, clos
 | `@tarve/router` | Stack and tab navigation with typed params (`route("/users/:id", …)`), `<RouterView>`, `<TabBar>`, `<Link to>` |
 | `@tarve/test` | Testing Library–style `render`, queries, `fireEvent`, `waitFor` and PNG snapshots over `@tarve/headless` |
 
-App-level additions: `app.onOpenUrl` / `app.onOpenFiles` with `protocols` / `fileTypes` (deep links and file associations), `app.share`, `app.getCurrentPosition` and `app.authenticate` (Android and Windows), `app.recognizeSpeech` (Android dictation with partial results and the microphone level; `{ supported: false }` on desktops for now), `app.secureStore` (secrets sealed with Android Keystore or Windows DPAPI), `app.keepAlive` (an Android foreground service while held; `{ supported: false }` on desktops), `app.moveToBackground` (Android sends the task behind the launcher; desktops minimize the window), and `definePlugin` (see [Plugins](#plugins)). For tests and CI, `TARVE_DEVICE=fake` in the app's environment makes the native library answer the device services deterministically (no share UI, location source or biometric prompt; same on Bun, Node and txiki; details in `packages/core/src/device.ts`).
+App-level additions: `app.onOpenUrl` / `app.onOpenFiles` with `protocols` / `fileTypes` (deep links and file associations), `app.share`, `app.getCurrentPosition` and `app.authenticate` (Android and Windows), `app.recognizeSpeech` (Android dictation with partial results and the microphone level; `{ supported: false }` on desktops for now), `app.secureStore` (secrets sealed with Android Keystore or Windows DPAPI), `app.keepAlive` (an Android foreground service while held; `{ supported: false }` on desktops), `app.moveToBackground` (Android sends the task behind the launcher; desktops minimize the window), `app.clipboard` HTML, images, files, sensitive writes and `onChange` (Windows and Linux; see [Clipboard](#clipboard)), and `definePlugin` (see [Plugins](#plugins)). For tests and CI, `TARVE_DEVICE=fake` in the app's environment makes the native library answer the device services deterministically (no share UI, location source or biometric prompt; same on Bun, Node and txiki; details in `packages/core/src/device.ts`).
 
 ## Build a standalone executable
 
@@ -890,6 +890,38 @@ const player = app.tray({
 | Android | `supported: false` | `supported: false` | rejects: not supported | error |
 
 Go: `handle := app.TrayIcon(tarve.TrayOptions{ID, Icon, Tooltip, Menu, OnClick, OnDoubleClick func(), OnClickAt, OnDoubleClickAt, OnRightClick func(tarve.TrayPointer), OnMenu, OnAvailability})` with `handle.Update`, `Remove`, `Availability` and `Rect()` (`app.Tray(options)` shows one without a handle); `app.PopupMenu(items, &tarve.Point{X, Y})` (from a goroutine; `nil` opens at the pointer), `app.MenuBar(items)` (the native one; accelerators are hotkeys, as in `app.menuBar`) and `app.EditAction("paste")`. `tarve.TrayMenuItem` (`tarve.MenuItem`) takes `Accelerator`, `Radio` (the group), `Role`, `Checked`, `Disabled`, `Separator` and `Items`.
+
+### Clipboard
+
+`app.clipboard` (also exported as `clipboard`) reads and writes the system clipboard. Each write replaces what the clipboard held, each read resolves `undefined` when the clipboard holds none of that kind, and a call rejects when the clipboard cannot be reached or the platform cannot do it.
+
+```ts
+await app.clipboard.writeHtml("<b>Total</b>: 42", { text: "Total: 42" });
+await app.clipboard.writeImage({ width, height, rgba }); // or PNG/JPEG/WebP bytes
+await app.clipboard.writeFiles(["C:\\reports\\q3.pdf"]);
+await app.clipboard.writeText(token, { sensitive: true });
+const files = await app.clipboard.readFiles(); // string[] | undefined
+const stop = app.clipboard.onChange(change => {
+  if (!change.supported) console.warn(change.error);
+});
+```
+
+| | Windows | Linux X11 | Linux Wayland | macOS, Android |
+| --- | --- | --- | --- | --- |
+| `readText` / `writeText` | `CF_UNICODETEXT` | `UTF8_STRING` | through XWayland | yes |
+| `readHtml` / `writeHtml` | `CF_HTML` (the fragment, without its header), with `text` as `CF_UNICODETEXT` | `text/html`, with `text` | through XWayland | rejects: unsupported |
+| `readImage` / `writeImage` | PNG and `CF_DIBV5` (reads PNG, else the bitmap) | `image/png` | through XWayland | rejects: unsupported |
+| `readFiles` / `writeFiles` | `CF_HDROP` | `text/uri-list` and `x-special/gnome-copied-files` | through XWayland | rejects: unsupported |
+| `{ sensitive: true }` | `ExcludeClipboardContentFromMonitorProcessing`, and `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` set to 0 | `x-kde-passwordManagerHint: secret` | through XWayland | rejects: unsupported |
+| `onChange` | `AddClipboardFormatListener` | XFixes selection notifications on `CLIPBOARD` | XFixes through XWayland | `{ supported: false }` |
+
+A read image is `{ width, height, rgba }` with straight (not premultiplied) RGBA rows; `writeImage` takes the same or encoded bytes. `writeFiles` rejects a path that does not exist. `writeHtml` without `text` leaves no plain text on the clipboard, so apps that cannot paste HTML paste nothing. A sensitive write stays out of Windows' clipboard history (Win+V), its cloud sync and clipboard monitors, and out of Klipper and other Linux clipboard managers that honour KDE's hint.
+
+`onChange` calls its listener each time the clipboard's content changes, by a copy in any app, this one included; it returns the function that removes the listener. Native watches only while a listener is added, on a thread of its own, so an app that does not listen pays nothing. On Wayland it sees the changes the compositor mirrors from the Wayland clipboard to XWayland's (when it does so depends on the compositor); without XWayland, or on macOS and Android, the listener gets `{ supported: false, error }` once and is removed, and a later `onChange` tries again; so do all listeners when watching stops (its X11 connection broke). Each `onChange` call adds a listener, the same function twice too, as Go's `OnChange`. Reads and writes run on a clipboard thread of their own, in order, so an X11 owner that is slow to answer never holds up the window. On Windows that thread lasts while requests wait. On X11 the app serves what it wrote, so after a write the thread keeps the clipboard: what the app wrote stays pasteable while it runs, a sensitive write too, and when the app closes (its window closed, `close()`, a first stop signal or a native error) it goes to the clipboard manager, a sensitive write excepted, so it outlives the app where a clipboard manager runs and is gone where none does. A process that ends without closing (`process.exit`, `os.Exit`, a second signal, a kill) hands nothing over, as any X11 app. Another X11 app pastes what the app wrote however large, in `INCR` pieces past the server's request size; one that takes no piece for 5 seconds gets no more.
+
+Reads take what a paste into a field takes and reject past it: an image of at most 16384 pixels a side and 64 MiB of RGBA (checked before it is decoded), at most 4096 files, and on X11 at most 64 MiB from the app that copied. A file list on Linux is `file://` URIs: `file://localhost/` is local, a URI naming another host is left out, and a path that is not valid Unicode (which a string cannot hold) makes `readFiles` reject.
+
+Go apps use `app.Clipboard()`: `ReadText`, `WriteText`, `ReadHTML`, `WriteHTML(html, text)`, `ReadImage`, `WriteImage`, `WriteEncodedImage`, `ReadFiles`, `WriteFiles`, each taking `tarve.ClipboardOptions{Sensitive: true}`, and `OnChange(func(tarve.ClipboardChange))`, which returns its remover. They block until native answers, so call them off the app's goroutine where that matters, and `OnChange` on it.
 
 ### Notifications
 

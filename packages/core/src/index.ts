@@ -54,7 +54,7 @@ export type { AppErrorEvent, AppErrorSource, AppHandle, AppJsStats, AppOptions, 
 export type { WebSignInOptions } from "./app/requests";
 export { textField } from "./text-field";
 export { share, getCurrentPosition, watchPosition, authenticate, recognizeSpeech, keepAlive, moveToBackground, secureStore, clipboard } from "./device";
-export type { AppClipboard, DragOutData, DragOutOptions, DragOutResult, NotificationClick, TaskbarResult, TaskbarProgressState, AttentionKind, MessageBoxKind, MessageBoxOptions, MessageBoxResult } from "./app/types";
+export type { AppClipboard, ClipboardChange, ClipboardHtmlOptions, ClipboardImage, ClipboardWriteOptions, DragOutData, DragOutOptions, DragOutResult, NotificationClick, TaskbarResult, TaskbarProgressState, AttentionKind, MessageBoxKind, MessageBoxOptions, MessageBoxResult } from "./app/types";
 export type { JumpList, JumpListCategory, JumpListItem, JumpListResult, JumpListTask, ThumbnailButton } from "./app/jump-list";
 export type { KeepAlive, KeepAliveOptions, KeepAliveResult, SecureStore, SecureStoreResult, SecureStoreOpenResult, AuthenticateOptions, AuthenticateResult, AuthErrorCode, GeoErrorCode, GeoPosition, PositionOptions, PositionResult, ShareOptions, ShareResult, SpeechErrorCode, SpeechOptions, SpeechResult, SpeechSession } from "./device";
 export { definePlugin, isTarvePlugin, loadPlugins, PLUGIN_API_VERSION, PLUGIN_TARGETS } from "./plugins";

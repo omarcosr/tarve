@@ -791,6 +791,9 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
                 Err(_) => out.push(protocol::fatal_error("Native window thread panicked")),
                 _ => {}
             }
+            // After the loop however it ended, a panic included.
+            #[cfg(not(target_os = "android"))]
+            runtime::release_clipboard();
             out.push(serde_json::json!({"type":"closed"}));
         };
         // Android: the activity's looper belongs to the android_main thread, so the

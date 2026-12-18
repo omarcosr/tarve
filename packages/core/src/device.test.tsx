@@ -6,6 +6,7 @@ import type { NativeBridge } from "./bridge";
 import { Window } from "./components";
 import { authenticate, clipboard, getCurrentPosition, keepAlive, moveToBackground, secureStore, share, watchPosition } from "./device";
 import type { OpenEvent } from "./app/open-requests";
+import { NativeBytes, rawBytePayloads } from "./bridge/bytes";
 
 /** Answers `permissions` with `permission`; everything else waits for the test. */
 class DeviceBridge implements NativeBridge {
@@ -157,7 +158,7 @@ describe("device services", () => {
     const written = clipboard.writeText("ls -la");
     await tick();
     const write = bridge.last("clipboard");
-    expect([write.action, write.text]).toEqual(["write", "ls -la"]);
+    expect(write).toEqual({ type: "clipboard", requestId: write.requestId, action: "write", format: "text", text: "ls -la" });
     bridge.emit({ type: "clipboard", requestId: write.requestId, supported: true });
     await written;
     const read = app.clipboard.readText();
@@ -173,6 +174,118 @@ describe("device services", () => {
     bridge.emit({ type: "clipboard", requestId: bridge.last("clipboard").requestId, supported: false, error: "no display" });
     await expect(failed).rejects.toThrow("no display");
     await expect(app.clipboard.writeText(1 as never)).rejects.toThrow(TypeError);
+    app.close();
+  });
+
+  test("clipboard writes and reads HTML, images and files, and marks sensitive writes", async () => {
+    const bridge = new DeviceBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    /** Runs `call`, answers its `clipboard` request with `answer`, and resolves with what it resolved. */
+    const answered = async <T,>(call: () => Promise<T>, answer: Omit<Extract<NativeEvent, { type: "clipboard" }>, "type" | "requestId" | "supported"> = {}) => {
+      const done = call();
+      await tick();
+      const command = bridge.last("clipboard");
+      bridge.emit({ type: "clipboard", requestId: command.requestId, supported: true, ...answer });
+      return { command, result: await done };
+    };
+    const html = await answered(() => app.clipboard.writeHtml("<b>hi</b>", { text: "hi", sensitive: true }));
+    expect(html.command).toEqual({ type: "clipboard", requestId: html.command.requestId, action: "write", format: "html", html: "<b>hi</b>", text: "hi", sensitive: true });
+    // No plain-text alternative, and not sensitive: neither field is sent.
+    const bare = await answered(() => clipboard.writeHtml("<i>x</i>", { text: "" }));
+    expect(bare.command).toEqual({ type: "clipboard", requestId: bare.command.requestId, action: "write", format: "html", html: "<i>x</i>" });
+    const readHtml = await answered(() => app.clipboard.readHtml(), { html: "<b>hi</b>" });
+    expect(readHtml.command).toEqual({ type: "clipboard", requestId: readHtml.command.requestId, action: "read", format: "html" });
+    expect(readHtml.result).toBe("<b>hi</b>");
+    expect((await answered(() => app.clipboard.readHtml())).result).toBeUndefined();
+
+    const pixels = new Uint8Array([1, 2, 3, 4]);
+    const image = await answered(() => app.clipboard.writeImage({ width: 1, height: 1, rgba: pixels }));
+    const sentImage = (image.command as Extract<NativeCommand, { type: "clipboard"; action: "write" }>).image;
+    expect([image.command.format, sentImage?.kind, sentImage?.kind === "rgba" && [sentImage.width, sentImage.height]]).toEqual(["image", "rgba", [1, 1]]);
+    await expect(app.clipboard.writeImage("photo.png" as never)).rejects.toThrow(TypeError);
+    // Pixels changed in place after a write are written as they are at the next one.
+    const changing = { width: 1, height: 1, rgba: new Uint8Array([1, 2, 3, 4]) };
+    const sentPixels = (write: { command: NativeCommand }) => {
+      const data = (write.command as Extract<NativeCommand, { type: "clipboard"; action: "write" }>).image?.data;
+      return data instanceof NativeBytes ? [...data.bytes] : data;
+    };
+    const before = sentPixels(await answered(() => app.clipboard.writeImage(changing)));
+    changing.rgba[0] = 9;
+    const after = sentPixels(await answered(() => app.clipboard.writeImage(changing)));
+    expect([before, after]).toEqual(rawBytePayloads() ? [[1, 2, 3, 4], [9, 2, 3, 4]] : ["AQIDBA==", "CQIDBA=="]);
+    const readImage = await answered(() => clipboard.readImage(), { image: { width: 1, height: 1, rgba: "AQIDBA==" } });
+    expect(readImage.result).toEqual({ width: 1, height: 1, rgba: pixels });
+
+    const files = await answered(() => app.clipboard.writeFiles(["/a/one.txt", "/a/two"], { sensitive: true }));
+    expect(files.command).toEqual({ type: "clipboard", requestId: files.command.requestId, action: "write", format: "files", files: ["/a/one.txt", "/a/two"], sensitive: true });
+    await expect(app.clipboard.writeFiles([])).rejects.toThrow(TypeError);
+    expect((await answered(() => app.clipboard.readFiles(), { files: ["/a/one.txt"] })).result).toEqual(["/a/one.txt"]);
+    expect((await answered(() => app.clipboard.readFiles())).result).toBeUndefined();
+
+    const secret = await answered(() => app.clipboard.writeText("hunter2", { sensitive: true }));
+    expect(secret.command).toEqual({ type: "clipboard", requestId: secret.command.requestId, action: "write", format: "text", text: "hunter2", sensitive: true });
+    // macOS and Android: the platform refuses, and the call rejects with its reason.
+    const refused = app.clipboard.readImage();
+    await tick();
+    bridge.emit({ type: "clipboard", requestId: bridge.last("clipboard").requestId, supported: false, error: "the image clipboard is not supported on macOS" });
+    await expect(refused).rejects.toThrow("the image clipboard is not supported on macOS");
+    const failed = app.clipboard.writeFiles(["/gone"]);
+    await tick();
+    bridge.emit({ type: "clipboard", requestId: bridge.last("clipboard").requestId, supported: true, error: "cannot copy /gone: not found" });
+    await expect(failed).rejects.toThrow("cannot copy /gone");
+    app.close();
+  });
+
+  test("clipboard.onChange watches only while a listener is added, and reports when watching cannot start", async () => {
+    const bridge = new DeviceBridge();
+    const errors: string[] = [];
+    const app = createApp(() => <Window />, { bridge, onError: event => errors.push(`${event.source}:${event.error.message}`) });
+    await app.ready;
+    const watches = () => bridge.commands.filter(command => command.type === "clipboardWatch");
+    expect(watches()).toEqual([]);
+    const heard: string[] = [];
+    const stopFirst = app.clipboard.onChange(change => heard.push(`first ${change.supported}`));
+    const stopSecond = clipboard.onChange(() => { heard.push("second"); throw new Error("listener failed"); });
+    expect(watches()).toEqual([{ type: "clipboardWatch", watching: true }]);
+    bridge.emit({ type: "clipboardChange", supported: true });
+    expect(heard).toEqual(["first true", "second"]);
+    expect(errors).toEqual(["listener:listener failed"]);
+    stopFirst();
+    expect(watches()).toHaveLength(1);
+    stopSecond();
+    stopSecond();
+    expect(watches()).toEqual([{ type: "clipboardWatch", watching: true }, { type: "clipboardWatch", watching: false }]);
+    bridge.emit({ type: "clipboardChange", supported: true });
+    expect(heard).toHaveLength(2);
+
+    // The same listener added twice is two listeners, as Go's OnChange: each removal takes one.
+    const twice: string[] = [];
+    const listener = () => twice.push("change");
+    const stopOne = app.clipboard.onChange(listener);
+    const stopTwo = app.clipboard.onChange(listener);
+    bridge.emit({ type: "clipboardChange", supported: true });
+    expect(twice).toEqual(["change", "change"]);
+    stopOne();
+    expect(watches()).toHaveLength(3);
+    bridge.emit({ type: "clipboardChange", supported: true });
+    expect(twice).toHaveLength(3);
+    stopTwo();
+    expect(watches().at(-1)).toEqual({ type: "clipboardWatch", watching: false });
+
+    // Watching cannot start (macOS, Android, no display): the listener hears why once, and is gone.
+    const changes: unknown[] = [];
+    const stop = app.clipboard.onChange(change => changes.push(change));
+    expect(watches()).toHaveLength(5);
+    bridge.emit({ type: "clipboardChange", supported: false, error: "watching the clipboard is not supported on macOS" });
+    bridge.emit({ type: "clipboardChange", supported: true });
+    expect(changes).toEqual([{ supported: false, error: "watching the clipboard is not supported on macOS" }]);
+    stop();
+    expect(watches()).toHaveLength(5);
+    // The next listener asks again.
+    app.clipboard.onChange(() => {});
+    expect(watches().at(-1)).toEqual({ type: "clipboardWatch", watching: true });
+    expect(() => app.clipboard.onChange(1 as never)).toThrow(TypeError);
     app.close();
   });
 

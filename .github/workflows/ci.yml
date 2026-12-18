@@ -257,6 +257,11 @@ jobs:
             echo "::endgroup::"
           done
 
+      # The app's X11 clipboard with other X clients: one pasting each write, and a clipboard
+      # manager the app's exit hands writes to.
+      - name: X11 clipboard tests
+        run: xvfb-run -a cargo test --manifest-path native/Cargo.toml --lib runtime::clipboard::tests::x11 -- --ignored
+
       # A real StatusNotifierItem + dbusmenu on a private session bus, driven the way
       # a panel host drives it, with a fake notification server that clicks.
       # Tests that need the native library the smokes above built (they skip without it).

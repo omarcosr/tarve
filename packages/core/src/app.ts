@@ -20,6 +20,7 @@ import { surfaceController, trackSurfaceHandles, type SurfaceController } from "
 import { CanvasRenderingContext2D, canvasFiles, canvasListSize, type CanvasController } from "./canvas";
 import { flatNode, sameCanvas } from "./reconciler/diff";
 import { createNativeRequests } from "./app/requests";
+import { createClipboard } from "./app/clipboard";
 import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, shadowNode, windowOptionCommands, type ShadowTree } from "./app/shadow";
 import { createTrayController, type TrayHandle, type TrayOptions } from "./app/tray";
 import { createMenuBarController, prepareMenu, toNative as toNativeMenu, withMenuBar, type MenuBarItem, type MenuBarOptions } from "./app/menu-bar";
@@ -541,13 +542,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     reportError,
     closedError: () => (ended ? terminalError ?? new Error("Native window is closed") : undefined),
   });
-  /** The system clipboard's text (native/src/runtime/clipboard.rs); rejects when it is unreachable. */
-  async function clipboardRequest(action: "read" | "write", text?: string): Promise<string | undefined> {
-    const event = await requests.request({ type: "clipboard", requestId: crypto.randomUUID(), action, ...(text !== undefined ? { text } : {}) });
-    if (event.type !== "clipboard") throw reportError(new Error("Unexpected native clipboard response"), { source: "request", event: "clipboard" });
-    if (!event.supported || event.error) throw new Error(`clipboard ${action}: ${event.error ?? "not supported"}`);
-    return event.text;
-  }
+  const clipboard = createClipboard({
+    request: command => requests.request(command),
+    send: command => { if (!ended) sendPublic(command); },
+    report: error => { reportError(error, { source: "listener", event: "clipboardChange" }); },
+    unexpected: () => reportError(new Error("Unexpected native clipboard response"), { source: "request", event: "clipboard" }),
+  });
   device = createDeviceRequests({
     request: (command, timeoutMs) => requests.request(command, timeoutMs),
     permissions: (action, names) => requests.permissions(action, names),
@@ -1383,6 +1383,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     requests.settle(event);
     if (!ended && (event.type === "position" || event.type === "speech")) device[event.type](event);
     if (!ended && event.type === "open") opens.deliver(event, event.initial);
+    if (!ended && event.type === "clipboardChange") clipboard.changed(event);
 
     if (event.type === "environment" || event.type === "systemAppearance") {
       const changed = event.type === "environment" ? setEnvironment(event) : setSystemAppearance(event);
@@ -1942,13 +1943,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     authenticate: authOptions => device.authenticate(authOptions),
     recognizeSpeech: speechOptions => device.recognizeSpeech(speechOptions),
     keepAlive: keepAliveOptions => device.keepAlive(keepAliveOptions),
-    clipboard: {
-      readText: () => clipboardRequest("read"),
-      async writeText(text: string): Promise<void> {
-        if (typeof text !== "string") throw new TypeError("clipboard.writeText takes a string");
-        await clipboardRequest("write", text);
-      },
-    },
+    clipboard: clipboard.api,
     onBack(handler, backOptions = {}) {
       if (typeof handler !== "function") throw new TypeError("onBack needs a function");
       const priority = backOptions.priority ?? 0;
