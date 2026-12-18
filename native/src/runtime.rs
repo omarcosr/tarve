@@ -2124,6 +2124,8 @@ impl App {
             ..document.root.clone()
         });
         tree.set_clipboard_probe(clipboard::has_text);
+        #[cfg(feature = "net")]
+        tree.set_remote_image_hook(crate::net::prefetch);
         tree.set_color_scheme(document.window.color_scheme.dark());
         let remote_images = remote_image::image_workers(&tree, &command_proxy);
         let rich_wake = std::sync::Mutex::new(command_proxy.clone());

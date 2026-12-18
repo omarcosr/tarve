@@ -21,8 +21,9 @@ vello-gpu = ["vello/wgpu", "vello/wgpu_default"]
 syntax = ["tarve-syntax/highlight"]
 # <Markdown>: CommonMark + GFM parsing.
 markdown = ["dep:comrak"]
-# https:// images and media: ureq over rustls.
-net = ["dep:ureq"]
+# https:// images and media: ureq over rustls, through the system's proxy settings; certificates the
+# bundled roots do not know are checked against the system's store (src/net.rs).
+net = ["dep:ureq", "dep:rustls", "dep:webpki-roots", "dep:rustls-platform-verifier"]
 # <audio> and <video> sound: rodio decoders and the WASAPI/ALSA output.
 media = ["dep:rodio", "dep:tarve-downmix", "dep:tarve-stretch"]
 # <scene> 3D content (src/scene3d.rs): Bevy renders it, on Vello's own wgpu device when there is one.
@@ -92,8 +93,12 @@ rodio = { workspace = true, features = ["playback", "mp3", "wav", "flac", "vorbi
 # Surround folded to stereo (the Windows video reader) and pitch-preserving playback rate.
 tarve-downmix = { workspace = true, optional = true }
 tarve-stretch = { workspace = true, optional = true }
-# <audio src="https://…">: range-request streaming over rustls (no system TLS library).
-ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+# <audio src="https://…">: range-request streaming over rustls (no system TLS library). SOCKS: the
+# proxies system settings and PAC scripts name. 3.5.2: a proxy URL's credentials are percent-decoded.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "socks-proxy"], optional = true }
+# The TLS link of the HTTP connections (src/net/tls.rs): the rustls and roots ureq already builds.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 # <scene>: Bevy's renderer, PBR, glTF, animation and mesh picking; no windowing, input, audio, UI or text.
 bevy = { version = "=0.20.1", default-features = false, optional = true, features = [
   # Bevy's crates register their reflected types only through this: a glTF's scene spawns by
@@ -159,7 +164,10 @@ accesskit_winit = { version = "=0.34.0", default-features = false, features = ["
 lyon_tessellation = "=1.0.22"
 rfd = { version = "=0.17.2", default-features = false, features = ["common-controls-v6"] }
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Foundation", "Media", "Media_Control", "Win32_Media_MediaFoundation", "Win32_Graphics_DirectComposition", "Storage_Streams", "Win32_System_WinRT", "Win32_System_WinRT_Composition", "System", "UI", "UI_Composition", "UI_Composition_Desktop", "Foundation_Numerics", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_Storage_EnhancedStorage", "UI_Notifications", "Win32_UI_Notifications", "Data_Xml_Dom", "ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation_Collections", "Security_Credentials_UI", "Storage", "Networking_Connectivity", "ApplicationModel"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_ApplicationInstallationAndServicing", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_Packaging_Appx", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_ApplicationInstallationAndServicing", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_Packaging_Appx", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Certificates the bundled roots do not know: CryptoAPI's chain engine over the user's and the
+# machine's stores, enterprise roots included (src/net/tls.rs).
+rustls-platform-verifier = { version = "0.7", optional = true }
 
 # Drag and drop with other apps (src/runtime/system_drag/macos.rs): AppKit by message, on the
 # objc2 winit already links. The appearance (dark mode, accent colour, increase contrast) from
@@ -172,6 +180,10 @@ objc2_06 = { package = "objc2", version = "0.6" }
 # asked of a disabled node on to the app.
 accesskit = { version = "=0.25.0", features = ["serde"] }
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
+
+# src/net/tests.rs: a certificate authority made for each run, trusted by no real store.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = "0.14"
 
 # tests/softbuffer_dc_thread.rs lists the process's threads.
 [target.'cfg(windows)'.dev-dependencies]
@@ -227,6 +239,8 @@ aes = { version = "0.8", features = ["zeroize"] }
 cbc = { version = "0.1", features = ["alloc"] }
 # Wipes its keys after use (no dependencies; already in the tree through rustls).
 zeroize = "1"
+# Certificates the bundled roots do not know: the system's CA bundle (src/net/tls.rs).
+rustls-platform-verifier = { version = "0.7", optional = true }
 # This library is dlopen'd: mimalloc's default initial-exec TLS took glibc's small static TLS
 # surplus, so Mesa's EGL/GL drivers (static TLS too) failed to load afterwards in the same
 # process (libglvnd then has no vendor: no GL for `<surface>` producers such as libmpv).

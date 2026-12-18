@@ -98,6 +98,8 @@ mod message_box;
 mod message_window;
 #[cfg(target_os = "linux")]
 mod mpris;
+#[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
+mod net;
 #[cfg(not(target_arch = "wasm32"))]
 mod notification;
 mod paint;

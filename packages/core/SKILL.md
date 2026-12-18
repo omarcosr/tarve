@@ -490,7 +490,10 @@ import logo from "./logo.png" with { type: "file" };   // typed by "@tarve/core/
 ```
 
 `Image` also takes data URLs, encoded bytes and raw RGBA (`{ rgba, width, height, cacheKey }`). URLs load
-lazily off the UI thread and show `placeholderBackground` until decoded. Animated GIF, APNG and WebP
+lazily off the UI thread and show `placeholderBackground` until decoded. Image and media downloads go
+through the system proxy (env `HTTPS_PROXY`/`NO_PROXY` first; Windows WPAD/PAC/manual settings; Linux
+the desktop portal's resolver) and trust the system's certificate store besides the bundled roots;
+macOS and Android: environment proxy and bundled roots only (system proxy and store unsupported). Animated GIF, APNG and WebP
 play (frame delays, loop count) while on screen and their window can be seen (not hidden, minimized
 or, on Windows, macOS and X11, covered), resuming where they stopped; `paused` holds the frame shown,
 and reduced motion shows the first animation frame. SVG (an `Image` or `<Svg>` with

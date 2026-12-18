@@ -371,6 +371,15 @@ impl Tree {
         self.image_loader.set_notify(notify);
     }
 
+    /// How the host hears of each remote image source an update gives a node, before a paint
+    /// asks for it (`net::prefetch` looks up its proxy meanwhile); none: nothing. Not of the
+    /// sources nodes hold already: the first document's images are asked about when painted,
+    /// so nothing is looked up before the first frame.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
+    pub(crate) fn set_remote_image_hook(&mut self, hook: fn(&str)) {
+        self.remote_image_named = hook;
+    }
+
     /// Takes what the image workers finished. True when an image on screen changed.
     pub(crate) fn collect_decoded_images(&mut self) -> bool {
         let done = self.image_loader.take_done();

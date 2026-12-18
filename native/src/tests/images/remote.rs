@@ -303,3 +303,49 @@ fn failed_remote_images_retry_when_shown_again_and_schemes_ignore_case() {
         "shown again, it is fetched again"
     );
 }
+
+/// The runtime looks up a source's proxy (`net::prefetch`) while layout and paint run, but not
+/// the first document's before its first frame: those are asked about when painted.
+#[cfg(feature = "net")]
+#[test]
+fn the_host_hears_of_a_remote_source_before_a_paint_asks_for_it() {
+    static NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn named(src: &str) {
+        NAMED.lock().unwrap().push(src.to_string());
+    }
+    let image = |id: &str, src: &str| {
+        let mut image = node(id, "image", json!({"width":16}), vec![]);
+        image.extra_mut().src = src.into();
+        image
+    };
+    let (first, second) = (
+        "https://example.com/first.png",
+        "https://example.com/second.png",
+    );
+    let mut tree = Tree::new(root(vec![image("first", first)]));
+    tree.set_remote_image_hook(named);
+    tree.compute(100.0, 100.0).unwrap();
+    tree.scene(1.0);
+    assert!(
+        NAMED.lock().unwrap().is_empty(),
+        "nothing is looked up before the first frame"
+    );
+    assert_eq!(
+        remote_urls(&mut tree),
+        [first],
+        "the first document's image is fetched once painted"
+    );
+    tree.update(root(vec![image("first", first), image("second", second)]));
+    assert_eq!(
+        *NAMED.lock().unwrap(),
+        [second],
+        "a new source, before a paint"
+    );
+    tree.finish_remote_image(second.into(), Err("HTTP 404".into()));
+    tree.update(root(vec![
+        image("first", first),
+        image("second", second),
+        image("again", second),
+    ]));
+    assert_eq!(*NAMED.lock().unwrap(), [second], "not a source that failed");
+}

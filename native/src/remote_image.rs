@@ -16,11 +16,11 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build()
-            .into()
+        crate::net::agent(|config| {
+            config
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_global(Some(Duration::from_secs(60)))
+        })
     })
 }
 

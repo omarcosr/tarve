@@ -2213,6 +2213,8 @@ pub struct Tree {
     remote_last: Vec<RemoteJob>,
     /// Remote images the paint running drew without pixels, in the order drawn.
     remote_painted: Vec<RemoteJob>,
+    /// Told each remote image source a node takes up: the host readies its connection.
+    remote_image_named: fn(&str),
     /// Shell icon frames sized for how an `.exe`/`.dll`/`.lnk` image is drawn, per source.
     #[cfg(target_os = "windows")]
     icon_frames: HashMap<String, Vec<IconFrame>>,
@@ -3347,6 +3349,7 @@ impl Tree {
             remote_wanted: None,
             remote_last: Vec::new(),
             remote_painted: Vec::new(),
+            remote_image_named: |_| {},
             #[cfg(target_os = "windows")]
             icon_frames: HashMap::default(),
             image_last_used: HashMap::default(),
@@ -4290,14 +4293,16 @@ impl Tree {
                         }
                     }
                 }
-            } else if is_remote_image(&node)
-                && (previous.is_none() || source_changed)
-                && self.remote_images.get(&node.extra().src) == Some(&RemoteImageState::Failed)
-            {
-                // Failed before (another node, an earlier mount): it is not fetched again.
-                self.pending_layout_events.push(json_event!({
-                    "type":"imageError", "id":node.id, "src":node.extra().src, "message":"image failed to load"
-                }));
+            } else if is_remote_image(&node) && (previous.is_none() || source_changed) {
+                if self.remote_images.get(&node.extra().src) == Some(&RemoteImageState::Failed) {
+                    // Failed before (another node, an earlier mount): it is not fetched again.
+                    self.pending_layout_events.push(json_event!({
+                        "type":"imageError", "id":node.id, "src":node.extra().src, "message":"image failed to load"
+                    }));
+                } else if !self.images.contains_key(&key) {
+                    // Fetched once painted.
+                    (self.remote_image_named)(&node.extra().src);
+                }
             }
         }
         if node.kind == "svg" {
