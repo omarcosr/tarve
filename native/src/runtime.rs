@@ -164,6 +164,7 @@ pub(crate) mod hotkeys;
 #[cfg(test)]
 mod input_hold_tests;
 mod input_latency;
+mod jump_lists;
 #[cfg(any(target_os = "windows", target_os = "android"))]
 mod keyboard;
 pub(crate) mod keyboard_layout;
@@ -1836,6 +1837,7 @@ impl Host {
     /// earliest wake-up any window needs.
     fn settle(&mut self, event_loop: &ActiveEventLoop) {
         if self.main.exit_requested {
+            crate::message_box::close_all();
             for window in std::iter::once(&self.main)
                 .chain(self.others.iter().map(|(_, app)| app))
                 .filter_map(|app| app.window.as_deref())
@@ -2166,6 +2168,8 @@ impl App {
             event_proxy,
             tray: None,
             global_hotkeys: None,
+            taskbar: Default::default(),
+            thumbnail_buttons: Vec::new(),
             media: Default::default(),
             videos,
             surfaces,
@@ -2223,9 +2227,7 @@ pub fn run(
             // Without an identity the taskbar would match the window to any Start menu
             // shortcut of the same executable (bun.exe for every `bun app.tsx`) and show
             // that shortcut's icon; an id of its own keeps the window's icon.
-            None => crate::smtc::set_process_app_id(&crate::smtc::default_app_id(
-                &document.window.title,
-            )),
+            None => crate::smtc::set_process_app_id(&crate::smtc::default_app_id(&document.launch)),
         };
         if let Err(message) = registered {
             events.push(crate::protocol::error(format!("app identity: {message}")));
@@ -2280,6 +2282,20 @@ pub fn run(
     // then fits it to the desktop icon grid; elsewhere there is no grid to read.
     crate::stats::trace("eventLoop");
     let event_proxy = event_loop.create_proxy();
+    // Started by a click on a notification of an earlier run: Windows hands the click to the
+    // activator, which must be there before it gives up.
+    #[cfg(target_os = "windows")]
+    if crate::notification::launched_by_click() {
+        let listening = crate::notification::app_id(
+            document.app_identity.as_ref(),
+            &notifications::app_name(&document),
+            &document.launch,
+        )
+        .and_then(|app_id| crate::notification::listen_for_clicks(&app_id, event_proxy.clone()));
+        if let Err(message) = listening {
+            events.push(crate::protocol::error(message));
+        }
+    }
     ready
         .send(Ok(event_proxy.clone()))
         .map_err(|e| e.to_string())?;
@@ -2319,6 +2335,7 @@ pub fn run(
     // The app is gone: a session's end no longer waits for it.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     crate::session_end::watch(None, "");
+    crate::message_box::close_all();
     ran.map_err(|e| e.to_string())?;
     let app = host.main;
     if let Some(error) = app.fatal {
@@ -2448,6 +2465,10 @@ struct App {
     tray: Option<crate::tray::Tray>,
     /// System-wide hotkeys, from the app's first `globalHotkey` request.
     global_hotkeys: Option<crate::global_hotkeys::GlobalHotkeys>,
+    /// What the window's taskbar button shows (crate::taskbar).
+    taskbar: crate::taskbar::Button,
+    /// The window's thumbnail toolbar buttons (crate::thumb_bar).
+    thumbnail_buttons: Vec<crate::protocol::jump_list::ThumbnailButton>,
     media: crate::media::Media,
     /// `<video>` elements: the platform decoder and the pictures it hands the tree.
     videos: crate::video::Videos,
@@ -5147,6 +5168,12 @@ impl ApplicationHandler<Command> for App {
                                 .push(error(format!("window opacity: {message}")));
                         }
                         self.apply_window_features(&window);
+                        if !self.taskbar.is_default() {
+                            self.apply_taskbar();
+                        }
+                        if !self.thumbnail_buttons.is_empty() {
+                            self.apply_thumbnail_buttons();
+                        }
                         if let Err(error) = self.prepare() {
                             self.handle_render_error(event_loop, error);
                             return;
@@ -5783,6 +5810,25 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Notify(request) => self.notify(request),
             Command::ScheduleNotification(request) => self.schedule_notification(request),
+            Command::TaskbarProgress { state, value } => {
+                self.taskbar.set_progress(state, value);
+                self.apply_taskbar();
+            }
+            Command::TaskbarBadge { count, description } => {
+                self.taskbar.set_badge(count, description);
+                self.apply_taskbar();
+            }
+            Command::RequestAttention { kind } => {
+                if let Some(window) = &self.window
+                    && let Err(message) = crate::taskbar::request_attention(window, kind)
+                {
+                    self.events
+                        .push(error(format!("requestAttention: {message}")));
+                }
+            }
+            Command::MessageBox(request) => self.message_box(request),
+            Command::JumpList(list) => self.jump_list(list),
+            Command::ThumbnailButtons { buttons } => self.set_thumbnail_buttons(buttons),
             Command::ImagesReady => self.images_ready(),
             #[cfg(target_os = "linux")]
             Command::PrimaryText { id, text } => {

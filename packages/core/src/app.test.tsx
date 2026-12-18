@@ -13,6 +13,7 @@ import type { ComponentAdapter } from "./component-adapter";
 import type { VNode } from "./jsx-runtime";
 import { AnimatePresence } from "./motion";
 import { darkTheme, lightTheme } from "./theme";
+import { launchCommand } from "./associations";
 
 class FakeBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -98,6 +99,113 @@ describe("controlled native reconciliation", () => {
     const dark = createApp(() => <Window theme={darkTheme}><Text>x</Text></Window>, { bridge: opened });
     await dark.ready;
     expect(opened.document?.window.colorScheme).toBe("dark");
+  });
+
+  test("taskbar progress, badge and attention reach the window and report support", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window><Text>x</Text></Window>, { bridge });
+    await app.ready;
+    bridge.commands.length = 0;
+    const supported = { supported: process.platform === "win32" || process.platform === "linux" };
+    expect(app.setTaskbarProgress(0.25)).toEqual(supported);
+    app.setTaskbarProgress(1.4, { state: "paused" });
+    app.setTaskbarProgress(0, { state: "indeterminate" });
+    app.setTaskbarProgress(null);
+    expect(app.setBadge(3, { description: "3 unread" })).toEqual(supported);
+    app.setBadge(0);
+    app.setBadge(null);
+    expect(app.requestAttention()).toEqual(supported);
+    app.requestAttention("informational");
+    app.requestAttention(null);
+    expect(() => app.setTaskbarProgress(Number.NaN)).toThrow(RangeError);
+    expect(() => app.setTaskbarProgress(0.5, { state: "busy" as never })).toThrow(RangeError);
+    expect(() => app.setBadge(1.5)).toThrow(RangeError);
+    expect(() => app.setBadge(-1)).toThrow(RangeError);
+    expect(() => app.requestAttention("loud" as never)).toThrow(RangeError);
+    expect(bridge.commands).toEqual([
+      { type: "taskbarProgress", state: "normal", value: 0.25 },
+      { type: "taskbarProgress", state: "paused", value: 1 },
+      { type: "taskbarProgress", state: "indeterminate", value: 0 },
+      { type: "taskbarProgress", state: "none" },
+      { type: "taskbarBadge", count: 3, description: "3 unread" },
+      { type: "taskbarBadge", count: null },
+      { type: "taskbarBadge", count: null },
+      { type: "requestAttention", kind: "critical" },
+      { type: "requestAttention", kind: "informational" },
+      { type: "requestAttention", kind: null },
+    ]);
+    app.close();
+  });
+
+  test("message boxes send their options and resolve with the button and checkbox", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window><Text>x</Text></Window>, { bridge });
+    await app.ready;
+    const answer = app.messageBox({
+      title: "Save", message: "Save changes?", detail: "They are lost otherwise.",
+      buttons: ["Save", "Don't save", "Cancel"], defaultId: 0, cancelId: 2, kind: "question",
+      checkbox: { label: "Always" },
+    });
+    const command = bridge.commands.at(-1) as Extract<NativeCommand, { type: "messageBox" }>;
+    expect(command).toEqual({
+      type: "messageBox", requestId: command.requestId, title: "Save", message: "Save changes?", detail: "They are lost otherwise.",
+      buttons: ["Save", "Don't save", "Cancel"], defaultId: 0, cancelId: 2, kind: "question", checkbox: { label: "Always", checked: false },
+    });
+    bridge.emit({ type: "messageBox", requestId: command.requestId, supported: true, button: 1, checked: true });
+    expect(await answer).toEqual({ button: 1, checked: true, supported: true });
+    const plain = app.messageBox({ message: "Done" });
+    const plainCommand = bridge.commands.at(-1) as Extract<NativeCommand, { type: "messageBox" }>;
+    expect(plainCommand).toEqual({ type: "messageBox", requestId: plainCommand.requestId, message: "Done", buttons: ["OK"] });
+    bridge.emit({ type: "messageBox", requestId: plainCommand.requestId, supported: false, button: -1, checked: false });
+    expect(await plain).toEqual({ button: -1, checked: false, supported: false });
+    const failing = app.messageBox({ message: "x" });
+    const failingCommand = bridge.commands.at(-1) as Extract<NativeCommand, { type: "messageBox" }>;
+    bridge.emit({ type: "messageBox", requestId: failingCommand.requestId, supported: true, button: -1, checked: false, error: "message boxes on Linux need zenity" });
+    await expect(failing).rejects.toThrow("zenity");
+    expect(() => app.messageBox({ message: "" })).toThrow(TypeError);
+    expect(() => app.messageBox({ message: "x", buttons: [] })).toThrow(TypeError);
+    expect(() => app.messageBox({ message: "x", buttons: ["A"], cancelId: 1 })).toThrow(RangeError);
+    expect(() => app.messageBox({ message: "x", kind: "fancy" as never })).toThrow(RangeError);
+    app.close();
+  });
+
+  test("an app without appIdentity hands Windows the script it runs, which names the app", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window><Text>x</Text></Window>, { bridge });
+    await app.ready;
+    expect(bridge.document?.launch).toEqual(process.platform === "win32" ? launchCommand() : undefined);
+    app.close();
+    const named = new FakeBridge();
+    const identified = createApp(() => <Window><Text>x</Text></Window>, { bridge: named, appIdentity: { id: "Acme.Notes", name: "Notes" } });
+    await identified.ready;
+    expect(named.document?.launch).toBeUndefined();
+    identified.close();
+  });
+
+  test("notification options and clicks reach onNotificationClick with id and args", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window><Text>x</Text></Window>, { bridge });
+    await app.ready;
+    const image = process.platform === "win32" ? "C:\\pics\\a.png" : "/pics/a.png";
+    app.notify({ title: "Chat", body: "Hi", id: "m1", image, silent: true, tag: "chat", group: "inbox", args: "room=7" });
+    const launch = process.platform === "win32" ? { launch: launchCommand() } : {};
+    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Chat", body: "Hi", id: "m1", image, silent: true, tag: "chat", group: "inbox", args: "room=7", ...launch });
+    expect(() => app.notify({ title: "x", image: "relative.png" })).toThrow(TypeError);
+    expect(() => app.notify({ title: "x", tag: "" })).toThrow(TypeError);
+    expect(() => app.notify({ title: "x", group: "g".repeat(65) })).toThrow(TypeError);
+    // The rules native and the Go host apply: UTF-16 units, and a drive or share on Windows.
+    expect(() => app.notify({ title: "x", tag: "😀".repeat(33) })).toThrow(TypeError);
+    expect(() => app.notify({ title: "x", tag: "😀".repeat(32) })).not.toThrow();
+    if (process.platform === "win32") expect(() => app.notify({ title: "x", image: "\\pics\\a.png" })).toThrow(TypeError);
+    const clicks: unknown[] = [];
+    const stop = app.onNotificationClick(click => clicks.push(click));
+    // A click from an earlier run (Windows): no onClick here, but listeners get its id and args.
+    bridge.emit({ type: "notificationClick", id: "m0", args: "room=3" });
+    bridge.emit({ type: "notificationClick", id: "m1", args: "room=7" });
+    stop();
+    bridge.emit({ type: "notificationClick", id: "m2" });
+    expect(clicks).toEqual([{ id: "m0", args: "room=3" }, { id: "m1", args: "room=7" }]);
+    app.close();
   });
 
   test("window focus, native handle, bounds, opacity, AppBar and screens", async () => {
@@ -542,10 +650,12 @@ describe("controlled native reconciliation", () => {
     expect((bridge.commands.at(-1) as { tray: { tooltip: string } }).tray.tooltip).toBe("2 new");
     let clicked = 0;
     let other = 0;
+    // Windows starts the app for a click after it exited with this command line.
+    const launch = process.platform === "win32" ? { launch: launchCommand() } : {};
     app.notify({ title: "Hi", onClick: () => clicked++ });
-    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Hi", body: "", id: "n1" });
+    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Hi", body: "", id: "n1", ...launch });
     app.notify({ title: "Other", body: "b", onClick: () => other++ });
-    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Other", body: "b", id: "n2" });
+    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Other", body: "b", id: "n2", ...launch });
     // Each notification's click runs its own onClick; a click without an id runs the newest.
     bridge.emit({ type: "notificationClick", id: "n1" });
     expect([clicked, other]).toEqual([1, 0]);

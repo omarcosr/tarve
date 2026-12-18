@@ -1,4 +1,4 @@
-import type { AppBarEdge, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
+import type { AppBarEdge, AttentionKind, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, setEnvironment, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
@@ -125,6 +125,9 @@ import { createDeviceRequests, type DeviceRequests } from "./app/device";
 import { createNotifications } from "./app/notifications";
 import { createGlobalHotkeys } from "./app/global-hotkeys";
 export type { GlobalHotkeyErrorCode, GlobalHotkeyOptions, GlobalHotkeyResult } from "./app/global-hotkeys";
+import { createThumbnailButtons, jumpListCommand, jumpListResult, thumbnailButtonsSupported, type JumpList, type JumpListResult, type ThumbnailButton } from "./app/jump-list";
+import { launchCommand } from "./associations";
+export type { JumpList, JumpListCategory, JumpListItem, JumpListResult, JumpListTask, ThumbnailButton } from "./app/jump-list";
 export type { OpenEvent, OpenFilesListener, OpenUrlListener } from "./app/open-requests";
 
 /** Per app: settles once its window closed, native joined and its plugins' onClosed cleanup ran. */
@@ -137,13 +140,16 @@ export function appFinished(app: AppHandle): Promise<void> {
 let automationClaimed = false;
 
 export type { TrayAvailability, TrayMenuItem, TrayOptions, TrayHandle } from "./app/tray";
-export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, FocusOptions, AnnounceOptions } from "./app/types";
+export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, NotificationClick, TaskbarResult, MessageBoxOptions, MessageBoxResult, FocusOptions, AnnounceOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent } from "./app/quit";
 export type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
 import type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
-import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions } from "./app/types";
+import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, TaskbarResult } from "./app/types";
+const TASKBAR_PROGRESS_STATES = ["normal", "indeterminate", "error", "paused"] as const;
+/** Where the taskbar button methods do something: Windows and Linux (crate::taskbar). */
+const taskbarSupported = (): boolean => process.platform === "win32" || process.platform === "linux";
 import { nativeDragData, imageOnly } from "./app/drag-data";
 const DEV_OVERLAY_SOURCES = new Set<AppErrorSource>(["render", "event-handler", "listener", "hotkey", "lifecycle", "process"]);
 // <input type="file"> and <audio controls> reach the app that is rendering or
@@ -238,10 +244,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   const overlayScope = {};
   let appWindow: CompiledTree["document"]["window"] | undefined;
   // Read once: the window is created from the first document only.
-  let identityDocument: Pick<CompiledTree["document"], "windowIcon" | "appIdentity"> | undefined;
+  let identityDocument: Pick<CompiledTree["document"], "windowIcon" | "appIdentity" | "launch"> | undefined;
   /** The app's own icon: `createApp({ icon })`, else package.json `tarve.icon`. */
   const appIcon = (): string | undefined => options.icon ?? runtimeAppMetadata().icon;
-  function appIdentityDocument(): Pick<CompiledTree["document"], "windowIcon" | "appIdentity"> {
+  function appIdentityDocument(): Pick<CompiledTree["document"], "windowIcon" | "appIdentity" | "launch"> {
     if (identityDocument) return identityDocument;
     const metadata = runtimeAppMetadata();
     const icon = appIcon();
@@ -251,6 +257,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     identityDocument = {
       ...(icon ? { windowIcon: new NativeBytes(iconBytes(icon), undefined, true) } : {}),
       ...(identity ? { appIdentity: { id: identity.id, name: identity.name, ...(shellIcon ? { icon: shellIcon } : {}) } } : {}),
+      // Without an identity, Windows names the app by its script (`process.argv[1]`), not by bun.exe.
+      ...(!identity && process.platform === "win32" ? { launch: launchCommand() } : {}),
     };
     return identityDocument;
   }
@@ -562,6 +570,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
   });
   const trays = createTrayController(appIcon, command => { if (!ended) sendPublic(command); });
+  const thumbnails = createThumbnailButtons(command => { if (!ended) sendPublic(command); }, () => !options.bridge?.headless && thumbnailButtonsSupported());
   const menus = createMenuBarController({
     send: command => { if (!ended) sendPublic(command); },
     registerHotkey: (shortcut, handler) => app.registerHotkey(shortcut, handler),
@@ -1311,13 +1320,28 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       };
       let ran: boolean;
       if (event.type !== "notificationClick") ran = trays.dispatch(event, run);
-      else ran = run("notificationClick", notifications.click(event.id));
+      else {
+        ran = run("notificationClick", notifications.click(event.id));
+        const click = { ...event.id !== undefined ? { id: event.id } : {}, ...event.args !== undefined ? { args: event.args } : {} };
+        for (const listener of notifications.listeners()) {
+          try { listener(click); ran = true; } catch (error) { reportError(error, { source: "listener", event: "notificationClick" }); }
+        }
+      }
       if (ran) update();
     }
 
     if (!ended && event.type === "menu") {
       const handler = menus.handler(event.id);
       if (handler && invokeHandler("menu", event.id, handler)) update();
+    }
+
+    if (!ended && event.type === "thumbnailButton") {
+      const handler = thumbnails.handler(event.id);
+      let ran = !!handler && invokeHandler("thumbnailButton", event.id, handler);
+      for (const listener of thumbnails.listeners()) {
+        try { listener(event.id); ran = true; } catch (error) { reportError(error, { source: "listener", event: "thumbnailButton" }); }
+      }
+      if (ran) update();
     }
 
     if (!ended && event.type === "systemMedia" && systemMediaAction) {
@@ -1759,6 +1783,25 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (overlap !== undefined && !(typeof overlap === "number" && Number.isFinite(overlap) && overlap >= 0)) throw new RangeError("appBar overlap must be a number of 0 or more");
       if (!ended) sendPublic({ type: "appBar", edge, ...(size !== undefined ? { size } : {}), ...(overlap !== undefined ? { overlap } : {}) });
     },
+    setTaskbarProgress(progress: number | null, progressOptions: { state?: TaskbarProgressState } = {}): TaskbarResult {
+      const { state = "normal" } = progressOptions;
+      if (!(TASKBAR_PROGRESS_STATES as readonly unknown[]).includes(state)) throw new RangeError(`setTaskbarProgress state must be one of ${TASKBAR_PROGRESS_STATES.join(", ")}`);
+      if (progress !== null && !(typeof progress === "number" && Number.isFinite(progress))) throw new RangeError("setTaskbarProgress takes a number from 0 to 1 or null");
+      if (!ended) sendPublic(progress === null ? { type: "taskbarProgress", state: "none" } : { type: "taskbarProgress", state, value: Math.min(1, Math.max(0, progress)) });
+      return { supported: taskbarSupported() };
+    },
+    setBadge(count: number | null, badgeOptions: { description?: string } = {}): TaskbarResult {
+      if (count !== null && !(Number.isInteger(count) && count >= 0 && count <= 0x7fff_ffff)) throw new RangeError("setBadge takes a whole number of 0 or more, or null");
+      const { description } = badgeOptions;
+      if (description !== undefined && typeof description !== "string") throw new TypeError("setBadge description must be a string");
+      if (!ended) sendPublic({ type: "taskbarBadge", count: count || null, ...(description ? { description } : {}) });
+      return { supported: taskbarSupported() };
+    },
+    requestAttention(kind: AttentionKind | null = "critical"): TaskbarResult {
+      if (kind !== null && kind !== "informational" && kind !== "critical") throw new RangeError(`requestAttention takes "informational", "critical" or null`);
+      if (!ended) sendPublic({ type: "requestAttention", kind });
+      return { supported: taskbarSupported() };
+    },
     async screens(): Promise<{ screens: ScreenInfo[]; cursor: { x: number; y: number } | null }> {
       const event = await requests.request({ type: "screens", requestId: crypto.randomUUID() });
       if (event.type !== "screens") throw reportError(new Error("Unexpected native response"), { source: "request", event: "screens" });
@@ -1806,6 +1849,16 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     notify: options => notifications.notify(options),
     cancelNotification: id => notifications.cancel(id),
+    onNotificationClick: listener => notifications.listen(listener),
+    messageBox: boxOptions => requests.messageBox(boxOptions),
+    async setJumpList(list: JumpList | null): Promise<JumpListResult> {
+      const event = await requests.request(jumpListCommand(list, crypto.randomUUID()));
+      if (event.type !== "jumpList") throw reportError(new Error("Unexpected native jump list response"), { source: "request", event: "jumpList" });
+      if (event.error) throw reportError(new Error(event.error), { source: "request", event: "jumpList" });
+      return jumpListResult(list, event);
+    },
+    setThumbnailButtons: (buttons: readonly ThumbnailButton[]): TaskbarResult => thumbnails.set(buttons),
+    onThumbnailButton: (listener: (id: string) => void) => thumbnails.listen(listener),
     checkPermissions: names => requests.permissions("check", names),
     requestPermissions: names => requests.permissions("request", names),
     media(id: string): MediaController {

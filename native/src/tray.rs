@@ -81,6 +81,8 @@ pub fn decode_icon(bytes: &[u8]) -> Result<image::RgbaImage, String> {
 
 #[cfg(target_os = "windows")]
 pub use windows_impl::Tray;
+#[cfg(target_os = "windows")]
+pub(crate) use windows_impl::sized_icon;
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
@@ -236,12 +238,14 @@ mod windows_impl {
 
     fn load_icon(bytes: &[u8]) -> Result<HICON, String> {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
-        let rgba = image::imageops::resize(
-            &decode_icon(bytes)?,
-            size,
-            size,
-            image::imageops::FilterType::Lanczos3,
-        );
+        sized_icon(&decode_icon(bytes)?, size)
+            .ok_or_else(|| "tray icon: CreateIconIndirect failed".into())
+    }
+
+    /// `image` as a `size`² icon; `None` when Windows cannot make it.
+    pub(crate) fn sized_icon(image: &image::RgbaImage, size: u32) -> Option<HICON> {
+        let rgba =
+            image::imageops::resize(image, size, size, image::imageops::FilterType::Lanczos3);
         let mut bgra = rgba.into_raw();
         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
@@ -260,11 +264,7 @@ mod windows_impl {
             let icon = CreateIconIndirect(&info);
             DeleteObject(color as _);
             DeleteObject(mask as _);
-            if icon.is_null() {
-                Err("tray icon: CreateIconIndirect failed".into())
-            } else {
-                Ok(icon)
-            }
+            (!icon.is_null()).then_some(icon)
         }
     }
 
@@ -315,6 +315,7 @@ mod windows_impl {
                     return Err("could not create the tray owner window".into());
                 }
                 let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+                crate::window_ext::allow_shell_message(self.hwnd, taskbar_created);
                 let proxy = self.proxy.clone();
                 SHARED.with(|shared| {
                     *shared.borrow_mut() = Some(Shared {

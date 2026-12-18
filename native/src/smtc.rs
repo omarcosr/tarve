@@ -17,20 +17,49 @@ use winit::event_loop::EventLoopProxy;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-/// The AppUserModelID an app without `appIdentity` runs under: `Tarve.<name>`, so the taskbar
-/// groups it (and takes its icon) by its own id instead of by its executable.
-pub(crate) fn default_app_id(name: &str) -> String {
-    let name: String = name
-        .trim()
+/// The AppUserModelID an app without `appIdentity` runs under, so the taskbar groups it (and
+/// takes its icon) by its own id instead of by its executable (bun.exe for every `bun app.tsx`):
+/// `Tarve.<name>.<hash>`, made from `launch`, the command jump lists and notification clicks
+/// start it with (TS `launchCommand`: the executable, and the absolute script a JavaScript
+/// runtime runs, `process.argv[1]`, after `run` for txiki.js; this executable when empty, as for a
+/// Go app): the script's (else the executable's) file name, and a hash of the case-folded paths.
+/// The window title plays no part, so a title change or two apps of the same title keep their
+/// ids.
+pub(crate) fn default_app_id(launch: &[String]) -> String {
+    let executable = launch.first().map_or_else(
+        || std::env::current_exe().unwrap_or_default(),
+        std::path::PathBuf::from,
+    );
+    let executable = executable.as_path();
+    let script = launch
+        .get(1..)
+        .and_then(<[String]>::last)
+        .map(std::path::Path::new);
+    let named = script.unwrap_or(executable);
+    let name: String = named
+        .file_stem()
+        .map(|stem| stem.to_string_lossy())
+        .unwrap_or_default()
         .chars()
-        .take(100)
+        .take(64)
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    if name.is_empty() {
-        "Tarve.App".into()
-    } else {
-        format!("Tarve.{name}")
-    }
+    let key = std::iter::once(executable)
+        .chain(script)
+        .map(|path| {
+            std::path::absolute(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let name = if name.is_empty() { "App".into() } else { name };
+    format!("Tarve.{name}.{hash:016x}")
 }
 
 /// Claims `id` as this process's AppUserModelID; must run before the first window is created.
@@ -362,9 +391,46 @@ mod tests {
     }
 
     #[test]
-    fn apps_without_identity_get_their_own_id() {
-        assert_eq!(default_app_id("Rádio Eterna"), "Tarve.R_dio_Eterna");
-        assert_eq!(default_app_id("  "), "Tarve.App");
-        assert!(valid_app_id(&default_app_id(&"x".repeat(500))));
+    fn apps_without_identity_get_an_id_from_what_starts_them() {
+        let launch = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let id = default_app_id(&launch(&[r"C:\tools\bun.exe", r"C:\work\Rádio\app.tsx"]));
+        assert!(id.starts_with("Tarve.app.") && valid_app_id(&id), "{id}");
+        // The same script however its path is cased.
+        assert_eq!(
+            id,
+            default_app_id(&launch(&[r"C:\TOOLS\bun.exe", r"C:\WORK\RÁDIO\app.tsx"]))
+        );
+        // Another script, or another folder's: another app.
+        assert_ne!(
+            id,
+            default_app_id(&launch(&[r"C:\tools\bun.exe", r"C:\work\Rádio\other.tsx"]))
+        );
+        assert_ne!(
+            id,
+            default_app_id(&launch(&[r"C:\tools\bun.exe", r"C:\elsewhere\app.tsx"]))
+        );
+        // txiki.js runs the script after `run`.
+        let txiki = default_app_id(&launch(&[r"C:\tools\tjs.exe", "run", r"C:\work\app.js"]));
+        assert!(txiki.starts_with("Tarve.app."), "{txiki}");
+        assert_eq!(
+            txiki,
+            default_app_id(&launch(&[r"C:\tools\tjs.exe", r"C:\work\app.js"]))
+        );
+        // A compiled app is its executable.
+        let compiled = default_app_id(&launch(&[r"C:\Apps\Rádio Eterna.exe"]));
+        assert!(
+            compiled.starts_with("Tarve.R_dio_Eterna.") && valid_app_id(&compiled),
+            "{compiled}"
+        );
+        let long = default_app_id(&[format!(r"C:\{}", "x".repeat(500))]);
+        assert!(valid_app_id(&long), "{long}");
+        // No command (a Go app): this executable.
+        assert_eq!(
+            default_app_id(&[]),
+            default_app_id(&[std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()])
+        );
     }
 }

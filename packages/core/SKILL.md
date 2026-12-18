@@ -350,7 +350,15 @@ let tab = "general", dark = false, size = "m", open = false;
   keys from scrolling.
 - Layout: `onSize({ width, height })`, `Scroll` `onScroll(offset, max)`; `app.layout(ids)` reads boxes.
 - Desktop (`AppHandle`): `openFileDialog({ title, filters })`, `openFilesDialog`, `openFolderDialog`,
-  `saveFileDialog({ fileName })`, `notify({ title, body, onClick })`, `clipboard`, `tray`, `close()`.
+  `saveFileDialog({ fileName })`, `notify({ title, body, onClick, image, silent, tag, args })`,
+  `onNotificationClick(({ id, args }) => …)` (Windows: also for a click after a restart), `clipboard`, `tray`, `close()`.
+- Taskbar and dialogs (Windows, Linux; `{ supported: false }` elsewhere): `setTaskbarProgress(0.4, { state })`,
+  `setBadge(3)`, `requestAttention()`, `await messageBox({ message, detail, buttons, defaultId, cancelId, kind, checkbox })`
+  → `{ button, checked, supported }`. Linux taskbar calls need `appIdentity`; Linux message boxes use zenity.
+- Jump list and thumbnail buttons (Windows; `{ supported: false }` elsewhere): `await setJumpList({ tasks: [{ title, args }],
+  categories: [{ title, items }], recent })` → `{ supported, removed, categoriesHidden? }` (categories hidden when the user turned off recent items; items restart the app with `args`; `null` removes it);
+  `setThumbnailButtons([{ id, tooltip, icon, onClick }])` (≤ 7), `onThumbnailButton(id => …)`. Linux: package.json
+  `tarve.jumpList.tasks` become the `.desktop` actions of `tarve package` (deb, tar).
 - Errors: `createApp(App, { onError(event) {} })` receives render/handler/listener failures.
 
 ## Theming

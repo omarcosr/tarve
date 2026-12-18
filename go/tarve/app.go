@@ -209,7 +209,13 @@ type App struct {
 	notifyClicks map[string]func()
 	lastNotify   func()
 	notifyCount  int
-	listeners    []func(map[string]any)
+	// notifyListeners run on every notification click (OnNotificationClick).
+	notifyListeners []*func(NotificationClick)
+	// thumbnailHandlers are the OnClick of the thumbnail buttons by id; thumbnailListeners run
+	// on every click (OnThumbnailButton).
+	thumbnailHandlers  map[string]func()
+	thumbnailListeners []*func(string)
+	listeners          []func(map[string]any)
 
 	// lifecycle holds the quit, session end, last window and relaunch handlers (quit.go).
 	lifecycle appLifecycle
@@ -950,8 +956,19 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 				delete(a.notifyClicks, id)
 			}
 			run("notificationClick", handler)
+			click := NotificationClick{}
+			click.ID, _ = ev["id"].(string)
+			click.Args, _ = ev["args"].(string)
+			for _, listener := range append([]*func(NotificationClick){}, a.notifyListeners...) {
+				l := *listener
+				run("notificationClick", func() { l(click) })
+			}
 		}
 		if ran {
+			a.Update()
+		}
+	case "thumbnailButton":
+		if a.thumbnailButtonEvent(ev) {
 			a.Update()
 		}
 	case "systemMedia":

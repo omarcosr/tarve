@@ -1209,3 +1209,17 @@ describe("app lifecycle headless", () => {
     await app.closed;
   });
 });
+
+test("headless has no jump list or thumbnail toolbar: answered unsupported, no errors", async () => {
+  const app = await createHeadlessApp(() => <Window width={100} height={40}><Text>x</Text></Window>);
+  const errors: string[] = [];
+  app.onEvent((event) => { if (event.type === "error") errors.push(event.message); });
+  try {
+    expect(await app.setJumpList({ tasks: [{ title: "New window", args: ["--new"] }] })).toEqual({ supported: false, removed: [] });
+    expect(app.setThumbnailButtons([{ id: "play", tooltip: "Play" }])).toEqual({ supported: false });
+    await app.settle();
+    expect(errors).toEqual([]);
+  } finally {
+    app.close();
+  }
+});

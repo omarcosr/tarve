@@ -12,7 +12,10 @@ describe("single instance", () => {
     expect(quote("C:\\Program Files\\app.exe")).toBe('"C:\\Program Files\\app.exe"');
     expect(quote('say "hi"')).toBe('"say \\"hi\\""');
     expect(quote("C:\\dir\\")).toBe('"C:\\dir\\\\"');
-    expect(desktopQuote('/opt/my app/$x "y" 100%')).toBe('"/opt/my app/\\$x \\"y\\" 100%%"');
+    // The desktop entry spec: `$` inside quotes is `\$` for Exec, `\\$` in the key file.
+    expect(desktopQuote('/opt/my app/$x "y" 100%')).toBe('"/opt/my app/\\\\$x \\\\"y\\\\" 100%%"');
+    // A line break stays on the key file's line, as its `\n`/`\r` escapes.
+    expect(desktopQuote("a\nb\r\nc")).toBe('"a\\nb\\r\\nc"');
   });
 
   test("a first instance's answer gives its pid only when it is one", () => {

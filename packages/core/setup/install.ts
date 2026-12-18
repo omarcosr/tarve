@@ -37,6 +37,8 @@ export interface SetupSystem {
   run(executable: string, args: readonly string[], options?: { cwd?: string }): Promise<number | null>;
   /** Starts `executable` with `args` and lets it live on after the installer. */
   launch(executable: string, args: readonly string[], options?: { cwd?: string }): void;
+  /** Deletes the jump list of the AppUserModelID `appId` (`ICustomDestinationList::DeleteList`). */
+  deleteJumpList(appId: string): void;
 }
 
 /** Where the installer reports progress: a step (a text key) and how far along (0–1). */
@@ -73,7 +75,34 @@ export function defaultSystem(): SetupSystem {
     launch(executable, args, options) {
       spawn(executable, args as string[], { cwd: options?.cwd, detached: true, stdio: "ignore" }).unref();
     },
+    deleteJumpList(appId) {
+      // COM from a script: Windows PowerShell compiles the interface's declaration (the
+      // methods before DeleteList only hold their vtable slots).
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; [ComImport, Guid("6332DEBF-87B5-4670-90C0-5E57B408A49E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface ICustomDestinationList { void SetAppID(IntPtr a); void BeginList(IntPtr a, IntPtr b, IntPtr c); void AppendCategory(IntPtr a, IntPtr b); void AppendKnownCategory(int a); void AddUserTasks(IntPtr a); void CommitList(); void GetRemovedDestinations(IntPtr a, IntPtr b); void DeleteList([MarshalAs(UnmanagedType.LPWStr)] string appId); void AbortList(); } public static class JumpList { public static void Delete(string appId) { ((ICustomDestinationList)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("77F10CF0-3DB5-4966-B520-B7C54FD35ED6")))).DeleteList(appId); } }'`,
+        `[JumpList]::Delete('${appId.replaceAll("'", "''")}')`,
+      ].join("; ");
+      const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true });
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error(`deleting the jump list failed: ${(result.stderr || result.stdout).trim()}`);
+    },
   };
+}
+
+/**
+ * What the app wrote about itself while it ran, under its AppUserModelID: its jump list, and its
+ * notification activator (the COM class `CustomActivator` names, which starts the app for a click
+ * on a notification after it exited) with the rest of `HKCU\Software\Classes\AppUserModelId\<id>`.
+ */
+function removeShellRecords(system: SetupSystem, appId: string): void {
+  const key = `HKCU\\Software\\Classes\\AppUserModelId\\${appId}`;
+  const query = system.reg(["query", key, "/v", "CustomActivator"]);
+  const activator = query.status === 0 ? /CustomActivator\s+REG_SZ\s+(\{[0-9A-Fa-f-]{36}\})/.exec(query.output)?.[1] : undefined;
+  if (activator) regDelete(system, `HKCU\\Software\\Classes\\CLSID\\${activator}`);
+  regDelete(system, key);
+  // The list is the shell's cache of links into the removed app: removing it is best effort.
+  try { system.deleteJumpList(appId); } catch { /* no jump list, or COM unavailable */ }
 }
 
 function expandEnvironment(value: string, env: SetupSystem["env"]): string {
@@ -365,8 +394,8 @@ export function installedDirectory(manifest: SetupManifest, system: SetupSystem)
 
 /**
  * Removes the app: the before-uninstall hook and the options' undo commands, then startup,
- * deep links, file types and the Apps & features entry, shortcuts and files. The folder goes
- * when nothing else is in it.
+ * deep links, file types, the Apps & features entry, the app's jump list and notification
+ * activator, shortcuts and files. The folder goes when nothing else is in it.
  */
 export async function uninstall(manifest: SetupManifest, directory: string, system: SetupSystem, progress: SetupProgress = () => {}): Promise<void> {
   const paths = setupPaths(manifest, resolve(directory), system);
@@ -382,6 +411,7 @@ export async function uninstall(manifest: SetupManifest, directory: string, syst
   for (const scheme of manifest.protocols) regRun(system, protocolUnregistryCommands(scheme), false);
   for (const type of manifest.fileTypes) regRun(system, fileTypeUnregistryCommands(type, fileTypeProgId(manifest.appId, type.ext)), false);
   regDelete(system, paths.uninstallKey);
+  removeShellRecords(system, manifest.appId);
   progress("stepShortcuts", 0.6);
   rmSync(paths.startMenuShortcut, { force: true });
   if (paths.desktopShortcut) rmSync(paths.desktopShortcut, { force: true });

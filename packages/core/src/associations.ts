@@ -142,16 +142,29 @@ export function quote(part: string): string {
   return `"${part.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
-/** A desktop entry `Exec` argument: quoted, with `"`, `\``, `$` and `\\` escaped, `%` doubled. */
+/**
+ * A desktop entry `Exec` argument: quoted, with `"`, `\``, `$` and `\\` escaped and `%` doubled, then each
+ * backslash doubled again for the key file's string escapes, which are undone first (`$` is written `\\$`);
+ * a line break is written as the key file's `\n`/`\r`, as a raw one would end the key file's line.
+ */
 export function desktopQuote(part: string): string {
-  return `"${part.replace(/(["\`$\\])/g, "\\$1").replace(/%/g, "%%")}"`;
+  return `"${part.replace(/(["\`$\\])/g, "\\$1").replace(/%/g, "%%")}"`
+    .replace(/\\/g, "\\\\")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r");
 }
 
 const RUNTIMES = /^(bun|node|tjs|txiki)(\.exe)?$/i;
 
-/** This executable (and its script when a runtime runs one): what the system should launch. */
-export function launchCommand(): string[] {
-  return RUNTIMES.test(basename(process.execPath)) ? [process.execPath, process.argv[1] ?? ""] : [process.execPath];
+/**
+ * This executable (and its script, absolute, when a runtime runs one): what the system should launch.
+ * txiki.js runs a script as `tjs run <script>` (txiki/prelude.ts leaves `run` out of `process.argv`).
+ */
+export function launchCommand(execPath = process.execPath, argv: readonly string[] = process.argv): string[] {
+  const runtime = RUNTIMES.exec(basename(execPath))?.[1]?.toLowerCase();
+  if (!runtime) return [execPath];
+  const script = argv[1] ? resolve(argv[1]) : "";
+  return runtime === "tjs" || runtime === "txiki" ? [execPath, "run", script] : [execPath, script];
 }
 
 // ---- Windows registry (HKCU\Software\Classes) ------------------------------------

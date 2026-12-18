@@ -43,6 +43,8 @@ export interface NativeBridge {
    * once the app finished: after `join`. Throws when it cannot. Optional: without it there is no relaunch.
    */
   relaunch?(cwd: string): void;
+  /** No system window behind the bridge (`@tarve/headless`): no taskbar thumbnail toolbar either. */
+  readonly headless?: boolean;
 }
 
 export interface BunFfiBridgeOptions {

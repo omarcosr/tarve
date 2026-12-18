@@ -41,6 +41,7 @@ interface FakeSystem extends SetupSystem {
   runs: { executable: string; args: string[] }[];
   launches: { executable: string; args: string[] }[];
   exitCodes: Record<string, number>;
+  jumpListsDeleted: string[];
 }
 
 function fakeSystem(name: string): FakeSystem {
@@ -52,7 +53,7 @@ function fakeSystem(name: string): FakeSystem {
   writeFileSync(self, "SETUP");
   const registry = new Map<string, Map<string, string>>();
   const system: FakeSystem = {
-    registry, runs: [], launches: [], exitCodes: {},
+    registry, runs: [], launches: [], exitCodes: {}, jumpListsDeleted: [],
     env: { LOCALAPPDATA: join(home, "AppData", "Local"), APPDATA: join(home, "AppData", "Roaming"), USERPROFILE: home },
     self,
     reg(args) {
@@ -73,7 +74,13 @@ function fakeSystem(name: string): FakeSystem {
       if (verb === "query" && key === "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders") {
         return { status: 0, output: "\r\n" + key + "\r\n    Desktop    REG_EXPAND_SZ    %USERPROFILE%\\Área de Trabalho\r\n" };
       }
+      if (verb === "query" && rest[0] === "/v" && registry.get(key!)?.has(rest[1]!)) {
+        return { status: 0, output: `\r\n${key}\r\n    ${rest[1]}    REG_SZ    ${registry.get(key!)!.get(rest[1]!)}\r\n\r\n` };
+      }
       return { status: 1, output: "" };
+    },
+    deleteJumpList(appId) {
+      system.jumpListsDeleted.push(appId);
     },
     async run(executable, args) {
       system.runs.push({ executable, args: [...args] });
@@ -186,6 +193,10 @@ describe.skipIf(!windows)("install and uninstall", () => {
     mkdirSync(packs, { recursive: true });
     writeFileSync(join(packs, "1.2.4.tarve"), "pack");
     writeFileSync(join(system.env.LOCALAPPDATA!, "Acme.Notes", "settings.json"), "{}");
+    // What the app wrote as it ran: its notification activator under its AppUserModelID.
+    const activator = "{0A1B2C3D-4E5F-5A6B-8C7D-8E9FA0B1C2D3}";
+    system.registry.set("HKCU\\Software\\Classes\\AppUserModelId\\Acme.Notes", new Map([["DisplayName", "Acme Notes"], ["CustomActivator", activator]]));
+    system.registry.set(`HKCU\\Software\\Classes\\CLSID\\${activator}`, new Map([["", ""]]));
     // Uninstall from the install folder: the hook, the option's undo, then everything goes.
     const uninstallSystem: FakeSystem = { ...system, self: paths.uninstaller };
     expect(installedDirectory(m, uninstallSystem)).toBe(choices.directory);
@@ -196,6 +207,9 @@ describe.skipIf(!windows)("install and uninstall", () => {
     expect(existsSync(paths.startMenuShortcut)).toBe(false);
     expect(existsSync(paths.desktopShortcut!)).toBe(false);
     expect(system.registry.has(paths.uninstallKey)).toBe(false);
+    expect(system.registry.has("HKCU\\Software\\Classes\\AppUserModelId\\Acme.Notes")).toBe(false);
+    expect(system.registry.has(`HKCU\\Software\\Classes\\CLSID\\${activator}`)).toBe(false);
+    expect(system.jumpListsDeleted).toEqual(["Acme.Notes"]);
     expect(system.registry.get("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")!.has("Acme.Notes")).toBe(false);
     expect(system.registry.has("HKCU\\Software\\Classes\\acmenotes")).toBe(false);
     // Packs go; the app's own data beside them stays.

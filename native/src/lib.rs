@@ -74,6 +74,8 @@ mod gpu_timer;
 mod image_loader;
 #[cfg(target_os = "windows")]
 mod input_scope;
+#[cfg(not(target_arch = "wasm32"))]
+mod jump_list;
 #[cfg(any(target_os = "windows", target_os = "android", test))]
 mod keyboard_hints;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
@@ -85,6 +87,8 @@ mod media;
 mod media_sessions;
 #[cfg(not(target_arch = "wasm32"))]
 mod menu_bar;
+#[cfg(not(target_arch = "wasm32"))]
+mod message_box;
 #[cfg(target_os = "windows")]
 mod message_window;
 #[cfg(not(target_arch = "wasm32"))]
@@ -132,11 +136,15 @@ use tarve_syntax as syntax;
 // The browser build reads only the contrast settings (`environment`); the rest serves windows.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod system_appearance;
+#[cfg(not(target_arch = "wasm32"))]
+mod taskbar;
 #[cfg(test)]
 mod tests;
 mod text;
 #[cfg(not(target_arch = "wasm32"))]
 mod threadsafe;
+#[cfg(not(target_arch = "wasm32"))]
+mod thumb_bar;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(target_os = "android", allow(unused_imports))]
 mod tray;

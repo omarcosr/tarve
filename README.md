@@ -870,11 +870,91 @@ app.notify({ title: "Export finished", body: "report.pdf is ready", onClick: () 
 
 | Platform | Shown through | Notes |
 | --- | --- | --- |
-| Windows | a toast (`ToastNotificationManager`) | under `appIdentity` (or package.json `tarve.appId`); without one, Tarve registers `Tarve.<window title>` for the current user so the toast shows the app's name |
+| Windows | a toast (`ToastNotificationManager`) | under `appIdentity` (or package.json `tarve.appId`); without one, the app runs under `Tarve.<file name>.<hash>`, made from its executable (and its script under `bun`/`node`/`tjs`), which Tarve registers for the current user with the app's name; the window title plays no part, so renaming the window keeps the id and two apps of the same title do not share one |
 | Linux | `org.freedesktop.Notifications` | any notification daemon (GNOME, KDE, dunst, mako…) |
 | Android | the notification shade (`dev.tarve.TarveNotifications`) | asks for `POST_NOTIFICATIONS` the first time on Android 13+; notifications sent while the prompt is open show once it is allowed and are dropped if the user denies it |
 
-Clicking a notification brings the window forward and runs that notification's `onClick` (each notification keeps its own). If the user turned the app's notifications off, nothing shows and no error is raised, the same on every platform. On Windows, a toast that cannot be shown falls back to the tray balloon when `app.tray` is active. Go apps call `app.Notify(title, body, onClick)`. On Android the small icon is a white bell; set package.json `tarve.android.notificationIcon` to a white-on-transparent PNG to replace it.
+Clicking a notification brings the window forward and runs that notification's `onClick` (each notification keeps its own). If the user turned the app's notifications off, nothing shows and no error is raised, the same on every platform. On Windows, a toast that cannot be shown falls back to the tray balloon when `app.tray` is active. Go apps call `app.Notify(title, body, onClick)`, or `app.NotifyWith(tarve.NotifyOptions{...})` for the options below. On Android the small icon is a white bell; set package.json `tarve.android.notificationIcon` to a white-on-transparent PNG to replace it.
+
+```ts
+app.notify({ title: "Ana", body: "See you at 8", id: "msg-41", image: "C:\\app\\avatars\\ana.png", silent: true, tag: "chat-ana", args: "chat=ana" });
+app.onNotificationClick(({ id, args }) => openChat(args));
+```
+
+| Option | Windows | Linux | Android |
+| --- | --- | --- | --- |
+| `image` (absolute path) | the toast's app logo | the `image-path` hint | not shown |
+| `silent` | `<audio silent>` | the `suppress-sound` hint | not applied |
+| `tag` | replaces the toast with the same tag (and `group`) | replaces the notification of the same tag still shown (`replaces_id`; the app shows its notifications in order on one connection, so one right after another replaces it too); once the server closed it, the next one is new | not applied |
+| `group` | the toast group the tag is unique in | not applied (servers group by app) | not applied |
+| `args` | comes back with the click, also after a restart | comes back with the click while the app runs | not applied |
+
+`app.onNotificationClick(listener)` runs for every click after the notification's `onClick`, with its `id` and `args`. **Clicks after the app exited:** on Windows the app's AppUserModelID gets a COM activator (`CustomActivator`, HKCU) whose command is the app's own command line (the executable, plus the script under `bun`/`node`/`tjs`) with `--tarve-notification-activated` (COM adds `-Embedding`; the started app sees both in its arguments); a click on a toast left by an earlier run starts the app that way, and that run's `onNotificationClick` gets the toast's `id` and `args` (register the listener right after `createApp`; COM starts it in `C:\Windows\System32`, so it must not depend on the working directory: a `.tsx` entry run by `bun` needs its `@jsxImportSource` pragma, since `tsconfig.json` is not found from there). While the app runs, clicks on toasts of earlier runs reach the running app once it has shown a notification itself; before that, Windows starts a second process (with `requestSingleInstance`, that one hands its arguments to the first and the click's `id`/`args` are not delivered). An activator another program registered under the same id (an installed copy, while the app runs from source with the same `appIdentity`) is kept while that program exists: the run reports it as an error event once, and its toasts' clicks after it exits start the installed copy. The Windows installer (`tarve package --format setup`) removes the activator, the app's AppUserModelID entry and its jump list on uninstall; a run from source leaves its entries under `HKCU\Software\Classes\CLSID` and `...\AppUserModelId` (they point at the script; delete them by hand when done). If the activator cannot be registered, the toast still shows and its click reaches the app while it runs (reported once). On Linux, notification servers send `ActionInvoked` only to the D-Bus connection that showed the notification, so a click after the app exited is not delivered (the server only closes the notification). Android already opens the app for a tap and raises the click with its `id`. Go: `app.OnNotificationClick(func(tarve.NotificationClick))`.
+
+### Taskbar button
+
+```ts
+app.setTaskbarProgress(0.4);                          // 40 %; { state: "paused" | "error" | "indeterminate" }
+app.setTaskbarProgress(null);                         // removes it
+app.setBadge(3, { description: "3 unread messages" }); // null or 0 removes it
+app.requestAttention();                               // "critical" (default) or "informational"; null stops
+```
+
+| | Windows | Linux | macOS, Android, browser |
+| --- | --- | --- | --- |
+| `setTaskbarProgress` | `ITaskbarList3` (normal, indeterminate, error, paused) | Unity LauncherEntry `progress` (KDE Plasma, Dash to Dock/Panel, Plank); one bar kind: `error` and `paused` show as normal, `indeterminate` shows none | unsupported |
+| `setBadge` | an overlay icon with the count (`99+` past 99); `description` is what screen readers read | LauncherEntry `count` | unsupported |
+| `requestAttention` | `FlashWindowEx`: `informational` flashes the taskbar button, `critical` the title bar too, until the window is focused | X11 urgency hint; Wayland xdg-activation request | unsupported |
+
+Each returns `{ supported }`: `false` on macOS, Android and the browser, where nothing happens. The state belongs to the window the handle is for (`app.openWindow` windows have their own) and comes back when Explorer restarts. On Linux the LauncherEntry names the app's desktop entry, so the app needs `appIdentity` (its `id` is the `.desktop` file name, as `tarve package` writes it); without it the calls raise an error event. Docks that do not read LauncherEntry (GNOME's own dash) show nothing. `requestAttention` does nothing while the window is the active one. Go: `app.SetTaskbarProgress(v, tarve.ProgressPaused)`, `app.ClearTaskbarProgress()`, `app.SetBadge(n, description)`, `app.RequestAttention(tarve.AttentionCritical)`.
+
+### Jump lists and thumbnail buttons
+
+```ts
+const { removed } = await app.setJumpList({
+  tasks: [{ title: "New window", args: ["--new-window"] }, { separator: true }, { title: "Settings", args: ["--settings"] }],
+  categories: [{ title: "Projects", items: projects.map(p => ({ title: p.name, args: ["--open", p.path] })) }],
+  recent: true,                                       // the shell's recent documents (frequent: true too)
+});
+app.setThumbnailButtons([
+  { id: "prev", tooltip: "Previous", icon: "prev.png" },
+  { id: "play", tooltip: "Play", icon: "play.png", onClick: () => player.toggle() },
+]);
+app.onThumbnailButton(id => console.log("clicked", id));
+```
+
+| | Windows | Linux | macOS, Android, headless |
+| --- | --- | --- | --- |
+| `setJumpList` | `ICustomDestinationList`: the right-click menu of the taskbar button and Start entry; each item starts the app (its executable, plus the script under `bun`/`node`, `run` and the script under `tjs`) with its `args` | `{ supported: false }`: declare tasks in package.json `tarve.jumpList.tasks` instead; `tarve package` writes them as the desktop entry's actions (deb, tar) | `{ supported: false }` |
+| `setThumbnailButtons` | `ITaskbarList3` thumbnail toolbar, up to 7 buttons | `{ supported: false }` | `{ supported: false }` |
+
+**Jump lists.** The list belongs to the app's AppUserModelID (any of its windows may set it), stays after the app exits until replaced (`null` removes it), and the Windows installer removes it on uninstall. Lists set without waiting for each other are written in the order they were set, so the last one stays. Items start a new process with the args in `process.argv` (with `requestSingleInstance`, it hands them to the running one). Custom categories show while Windows' "Show recently opened items in Start, Jump Lists and File Explorer" setting is on; with it off Windows hides every category, so the list is written with the tasks only and the result has `categoriesHidden: true`. The user can remove a category item: the next `setJumpList` leaves it out and lists it in `removed` (keep it out from then on). `recent`/`frequent` show the documents Windows recorded for the app (files opened through its file types or the file dialogs).
+
+```json
+{ "tarve": { "jumpList": { "tasks": [{ "title": "New window", "args": ["--new-window"] }] } } }
+```
+
+On Linux these become `Actions=` with a `[Desktop Action taskN]` group each in the `.desktop` file of `tarve package --format deb` and `--format tar` (Tarve builds no rpm or AppImage); launchers and docks that read desktop actions (GNOME, KDE, Plank) show them on right-click.
+
+**Thumbnail buttons.** A click runs the button's `onClick`, then the `onThumbnailButton` listeners. Buttons may change any time, their number included (`[]` removes them); `disabled`, `hidden`, `dismissOnClick` (closes the thumbnail) and `noBackground` set their look, `icon` is a PNG/JPEG/WebP/ICO path or data URL drawn at the small icon size. They are added again when Explorer restarts. The call returns `{ supported }`, `false` off Windows where nothing is sent. Go: `app.SetJumpList(&tarve.JumpList{...})` (blocks for the answer: call it from a goroutine), `app.SetThumbnailButtons([]tarve.ThumbnailButton{...})`, `app.OnThumbnailButton(func(id string))`.
+
+### Message boxes
+
+```ts
+const { button, checked } = await app.messageBox({
+  title: "Unsaved changes", message: "Save the changes to report.md?", detail: "They are lost otherwise.",
+  buttons: ["Save", "Don't save", "Cancel"], defaultId: 0, cancelId: 2, kind: "warning",
+  checkbox: { label: "Don't ask again" },
+});
+```
+
+A native message box modal to the window. `button` is the index of the button pressed; Escape or the close button answers `cancelId` (-1 without one). `kind` picks the icon (`none`, `info`, `warning`, `error`, `question`); `title` defaults to the app's name.
+
+- **Windows:** a task dialog (`TaskDialogIndirect`): `message` is its main instruction, `detail` the text under it, the checkbox its verification checkbox. It runs on a thread of its own, so while it is open the app's other windows keep drawing, animating and taking input, and the app's commands keep applying; boxes over different windows are answered independently, and a second box over the same window opens once the first is answered. Boxes still open when the app exits are closed (answered as dismissed). ComCtl32 v6 is loaded under an activation context at the first message box, so it works from `bun.exe`, `node.exe` and `tjs.exe`, which have no v6 manifest.
+- **Linux:** zenity (installed with GNOME and most desktops; without it the call rejects saying so), attached to the window on X11 by zenity before 4 (`--attach`, which zenity 4 ignores; on Wayland it is a separate window) and closed when the app exits. Texts show as written. The default button is zenity's OK button and the cancel button its Cancel one, the other buttons follow as extra buttons; for a `question` without `cancelId` every button is shown in order. With a checkbox the box is a zenity check list: its state comes back with the default button, other buttons answer the checkbox's initial state; a check list always has a Cancel button, which is the app's `cancelId` button, else its last button other than the default (a one-button box keeps zenity's Cancel, which answers as a dismissal). zenity's exit status answers: what it prints on stderr (GTK warnings, notes on ignored options) is not an error; an exit other than OK, a button, a dismissal or a timeout rejects with its status and stderr.
+- **macOS, Android, headless:** nothing is shown; it resolves `{ supported: false, button: cancelId ?? -1 }`.
+
+Go: `app.MessageBox(tarve.MessageBoxOptions{...})` blocks until answered: call it from a goroutine.
 
 `app.checkPermissions(names)` and `app.requestPermissions(names)` handle runtime permissions (see [Android](#android)); on Windows and Linux they report every name as `"granted"`.
 

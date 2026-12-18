@@ -158,8 +158,8 @@ accesskit = { version = "=0.25.0", features = ["serde"] }
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
 lyon_tessellation = "=1.0.22"
 rfd = { version = "=0.17.2", default-features = false, features = ["common-controls-v6"] }
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Foundation", "Media", "Media_Control", "Win32_Media_MediaFoundation", "Win32_Graphics_DirectComposition", "Storage_Streams", "Win32_System_WinRT", "Win32_System_WinRT_Composition", "System", "UI", "UI_Composition", "UI_Composition_Desktop", "Foundation_Numerics", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_Storage_EnhancedStorage", "UI_Notifications", "Data_Xml_Dom", "ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation_Collections", "Security_Credentials_UI", "Storage"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Console", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Foundation", "Media", "Media_Control", "Win32_Media_MediaFoundation", "Win32_Graphics_DirectComposition", "Storage_Streams", "Win32_System_WinRT", "Win32_System_WinRT_Composition", "System", "UI", "UI_Composition", "UI_Composition_Desktop", "Foundation_Numerics", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_Storage_EnhancedStorage", "UI_Notifications", "Win32_UI_Notifications", "Data_Xml_Dom", "ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation_Collections", "Security_Credentials_UI", "Storage"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_ApplicationInstallationAndServicing", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Console", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Drag and drop with other apps (src/runtime/system_drag/macos.rs): AppKit by message, on the
 # objc2 winit already links. The appearance (dark mode, accent colour, increase contrast) from
@@ -189,16 +189,16 @@ accesskit = { version = "=0.25.0", features = ["serde"] }
 # AT-SPI over D-Bus (pure Rust zbus); no system libraries required.
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06", "accesskit_unix", "async-io"] }
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "pollster"] }
-# System tray (StatusNotifierItem + dbusmenu) and notifications (src/notification.rs) over the same zbus/async-io stack.
+# System tray (StatusNotifierItem + dbusmenu) over the same zbus/async-io stack.
 ksni = { version = "=0.3.6", default-features = false, features = ["blocking", "async-io"] }
-notify-rust = { version = "=4.18.1", default-features = false, features = ["z"] }
 # EWMH window state (below, skip taskbar, sticky) for desktop widgets and the X11 global hotkey
 # grabs (src/global_hotkeys/x11.rs); winit already links it.
 x11rb = { version = "0.13.2", default-features = false }
 # Keysyms and the characters they type, for global hotkeys (already in the tree through winit).
 xkeysym = "0.2.1"
-# The XDG desktop portal's appearance settings (src/system_appearance.rs), over the zbus/async-io
-# stack accesskit and the tray already build.
+# The XDG desktop portal's appearance settings (src/system_appearance.rs), notifications
+# (src/notification.rs) and the LauncherEntry (src/taskbar.rs), over the zbus/async-io stack
+# accesskit and the tray already build.
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 async-io = "2.6"
 futures-lite = "2.6"

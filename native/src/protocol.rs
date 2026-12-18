@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(crate) mod jump_list;
 pub(crate) mod notifications;
 pub(crate) mod requests;
 pub use requests::FileDialogOptions;
@@ -11,6 +12,7 @@ mod errors;
 pub(crate) mod schema;
 mod style_table;
 mod style_validation;
+pub(crate) mod taskbar;
 pub mod text_hints;
 #[cfg(test)]
 mod validate_tests;
@@ -1829,6 +1831,11 @@ pub struct Document {
     #[serde(default, rename = "appIdentity")]
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub app_identity: Option<AppIdentity>,
+    /// The app's command (TS `launchCommand`, Windows): an app without `appIdentity` takes its
+    /// AppUserModelID from it (crate::smtc::default_app_id).
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub launch: Vec<String>,
     /// Window and taskbar icon: PNG, ICO, JPEG or WebP bytes (base64 or a byte handle).
     #[serde(default, rename = "windowIcon")]
     pub window_icon: Option<Payload>,
@@ -2277,6 +2284,31 @@ pub enum Command {
         time: Option<f64>,
     },
     Notify(notifications::Notify),
+    /// The taskbar button's progress (crate::taskbar): `value` 0–1.
+    TaskbarProgress {
+        state: taskbar::ProgressState,
+        #[serde(default)]
+        value: Option<f64>,
+    },
+    /// A count on the taskbar button; `None` or 0 removes it.
+    TaskbarBadge {
+        #[serde(default)]
+        count: Option<u32>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Asks for the user's attention until the window is focused; `None` stops asking.
+    RequestAttention {
+        #[serde(default)]
+        kind: Option<taskbar::AttentionKind>,
+    },
+    MessageBox(taskbar::MessageBox),
+    /// The app's jump list (crate::jump_list); answered by `jumpList`.
+    JumpList(jump_list::JumpList),
+    /// The window's thumbnail toolbar (crate::thumb_bar); clicks raise `thumbnailButton`.
+    ThumbnailButtons {
+        buttons: Vec<jump_list::ThumbnailButton>,
+    },
     Media {
         id: String,
         action: String,

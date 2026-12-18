@@ -62,6 +62,7 @@ const MEDIA: Record<string, string> = {
  * `createApp({ bridge })`; `inspect`, `debug` input, `advanceMotion` and `capture` all work.
  */
 export class HeadlessBridge implements NativeBridge {
+  readonly headless = true;
   private tree?: WebTreeHandle;
   private onEvent?: (event: NativeEvent) => void;
   private flushQueued = false;
@@ -254,6 +255,15 @@ export class HeadlessBridge implements NativeBridge {
         return;
       case "fileDialog":
         this.emitSoon({ type: "fileDialog", requestId: command.requestId, paths: [], error: "File dialogs are not available headless" });
+        return;
+      case "messageBox":
+        this.emitSoon({ type: "messageBox", requestId: command.requestId, supported: false, button: command.cancelId ?? -1, checked: !!command.checkbox?.checked });
+        return;
+      case "jumpList":
+        this.emitSoon({ type: "jumpList", requestId: command.requestId, supported: false });
+        return;
+      // No taskbar headless: setThumbnailButtons reports `supported: false` without sending this.
+      case "thumbnailButtons":
         return;
       case "announce":
         this.announced.push({ text: command.text, politeness: command.politeness ?? "polite" });

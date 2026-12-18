@@ -18,6 +18,7 @@ import { macAppZipEntries, readMacAppBundle } from "./macos-bundle";
 import { machOArch } from "./src/macho";
 import { customFileTypes, desktopMimeTypes, fileTypeMime, mimeIconName, msixExtensions, normalizeExtension, sharedMimeInfo, type FileTypeAssociation } from "./src/associations";
 import { resolveAppAssociations, type AppAssociations } from "./associations-config";
+import { desktopActions, resolveDesktopActions, type DesktopAction } from "./desktop-actions";
 
 export { createAr, createTar, createTarGz, createZip, crc32, type ArchiveEntry } from "./archive-formats";
 export { packageSetup, setupManifest, type SetupPackageOptions } from "./setup-build";
@@ -186,8 +187,9 @@ function categoryList(categories: PackageOptions["categories"]): string {
   return (list.length ? list : ["Utility"]).join(";") + ";";
 }
 
-/** A freedesktop .desktop entry. */
-export function desktopEntry(fields: { name: string; exec: string; icon?: string; comment?: string; wmClass: string; categories?: PackageOptions["categories"]; mimeTypes?: string }): string {
+/** A freedesktop .desktop entry; `actions` are its jump-list tasks (`[Desktop Action <id>]`). */
+export function desktopEntry(fields: { name: string; exec: string; icon?: string; comment?: string; wmClass: string; categories?: PackageOptions["categories"]; mimeTypes?: string; actions?: readonly { id: string; name: string; exec: string }[] }): string {
+  const actions = fields.actions ?? [];
   return [
     "[Desktop Entry]",
     "Type=Application",
@@ -198,7 +200,9 @@ export function desktopEntry(fields: { name: string; exec: string; icon?: string
     `StartupWMClass=${fields.wmClass}`,
     `Categories=${categoryList(fields.categories)}`,
     ...(fields.mimeTypes ? [`MimeType=${fields.mimeTypes}`] : []),
+    ...(actions.length ? [`Actions=${actions.map(action => `${action.id};`).join("")}`] : []),
     "Terminal=false",
+    ...actions.flatMap(action => ["", `[Desktop Action ${action.id}]`, `Name=${desktopValue(action.name)}`, `Exec=${action.exec}`]),
     "",
   ].join("\n");
 }
@@ -214,6 +218,8 @@ interface Context {
   icon?: { png: Uint8Array; size: number };
   /** Deep links and file types the app opens. */
   associations: AppAssociations;
+  /** Jump-list tasks, the Linux desktop entry's actions. */
+  tasks: DesktopAction[];
   /** Files that go beside the executable: a Go app's native runtime. */
   beside: { name: string; data: Uint8Array }[];
 }
@@ -281,6 +287,7 @@ function packageDeb(context: Context): PackageArtifact {
     { path: `./usr/share/applications/${iconId}.desktop`, data: encoder.encode(desktopEntry({
       name: context.metadata.name, comment: context.metadata.description, exec: `/usr/bin/${pkg} %U`,
       icon: context.icon ? iconId : undefined, wmClass, categories: context.options.categories, mimeTypes: linuxMimeTypes(context),
+      actions: desktopActions(context.tasks, `/usr/bin/${pkg}`),
     })) },
     ...(context.icon ? [{ path: `./usr/share/icons/hicolor/${context.icon.size}x${context.icon.size}/apps/${iconId}.png`, data: context.icon.png }] : []),
     ...linuxAssociationFiles(context, iconId).map(file => ({ ...file, path: `./usr/share/${file.path}` })),
@@ -361,7 +368,8 @@ function packageTar(context: Context): PackageArtifact {
     ...(iconPath ? [`cp "$here/${iconId}.png" "$data/${iconPath}"`] : []),
     ...associations.map(file => `cp "$here/share/${file.path}" "$data/${file.path}"`),
     ...(mimeXml ? ['command -v update-mime-database >/dev/null 2>&1 && update-mime-database "$data/mime" || true'] : []),
-    `sed "s|^Exec=.*|Exec=\\"$app/${exe.replaceAll('"', "").replaceAll("|", "")}\\" %U|" "$here/${iconId}.desktop" > "$data/applications/${iconId}.desktop"`,
+    // Every Exec (the app's and its actions') runs the installed executable, keeping its arguments.
+    `sed "s|^Exec=[^ ]*|Exec=\\"$app/${exe.replaceAll('"', "").replaceAll("|", "")}\\"|" "$here/${iconId}.desktop" > "$data/applications/${iconId}.desktop"`,
     'command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$data/applications" || true',
     `echo "Installed to $app (run: ${pkg})"`,
     "",
@@ -374,6 +382,7 @@ function packageTar(context: Context): PackageArtifact {
       { path: `${root}/${iconId}.desktop`, data: encoder.encode(desktopEntry({
         name: context.metadata.name, comment: context.metadata.description, exec: `${pkg} %U`,
         icon: context.icon ? iconId : undefined, wmClass, categories: context.options.categories, mimeTypes: linuxMimeTypes(context),
+        actions: desktopActions(context.tasks, pkg),
       })) },
       ...(context.icon ? [{ path: `${root}/${iconId}.png`, data: context.icon.png }] : []),
       ...associations.map(file => ({ ...file, path: `${root}/share/${file.path}` })),
@@ -558,6 +567,7 @@ export function packageApp(options: PackageOptions): PackageArtifact[] {
     executable, bytes, info, metadata, outDir, options,
     icon: png ? { png, size: pngSize(png) } : undefined,
     associations: resolveAppAssociations(options.entrypoint ?? executable, { protocols: options.protocols ? [...options.protocols] : undefined, fileTypes: options.fileTypes ? [...options.fileTypes] : undefined }),
+    tasks: resolveDesktopActions(options.entrypoint ?? executable),
     beside: runtime ? [{ name: runtime.name, data: new Uint8Array(readFileSync(runtime.path)) }] : [],
   };
   const writers: Record<PackageFormat, (context: Context) => PackageArtifact> = {

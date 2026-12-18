@@ -808,6 +808,12 @@ export type WindowChrome = "system" | "roundSmall" | "none";
  */
 export type WindowActivation = "normal" | "never" | "whileEditing";
 export type AppBarEdge = "top" | "bottom" | "left" | "right";
+export type TaskbarProgressState = "normal" | "indeterminate" | "error" | "paused";
+export type AttentionKind = "informational" | "critical";
+export type MessageBoxKind = "none" | "info" | "warning" | "error" | "question";
+/** A jump list link (the app's command line plus `args`), or a separator between tasks. */
+export interface NativeJumpListItem { separator?: boolean; title?: string; args?: string[]; description?: string; /** `.ico`, `.exe` or `.dll` path. */ icon?: string; iconIndex?: number }
+export interface NativeThumbnailButton { id: string; tooltip?: string; /** PNG/JPEG/WebP/ICO bytes. */ iconData?: NativeByteData; disabled?: boolean; hidden?: boolean; dismissOnClick?: boolean; noBackground?: boolean }
 /** A monitor, in physical screen px; `workArea` leaves out the taskbar and docked AppBars. */
 export interface ScreenInfo {
   name?: string; x: number; y: number; width: number; height: number;
@@ -835,6 +841,8 @@ export interface SceneDocument {
   fonts?: NativeByteData[];
   /** Windows app identity (AppUserModelID): names the app in media controls and notifications. */
   appIdentity?: { id: string; name: string; icon?: string };
+  /** The app's command (`launchCommand()`, Windows): an app without `appIdentity` takes its AppUserModelID from it. */
+  launch?: string[];
   /** Window and taskbar icon: PNG, ICO, JPEG or WebP bytes. */
   windowIcon?: NativeByteData;
   /** The host takes the bytes of events (a pasted image, secureStore data) by handle (`tarve_bytes_take`), not as base64. */
@@ -939,8 +947,27 @@ export type NativeCommand =
    */
   | { type: "hotkey"; shortcut: string; registered: boolean; whileModal?: boolean }
   | { type: "systemMedia"; session: NativeSystemMediaSession | null }
-  /** A system notification; its `notificationClick` carries the same `id`. */
-  | { type: "notify"; title: string; body: string; id?: string }
+  /**
+   * A system notification; its `notificationClick` carries the same `id` and `args`. `image` is an absolute path,
+   * `tag` (and `group`, Windows) replaces a notification still shown, `launch` (Windows) is the app's command line,
+   * which starts it for a click after it exited.
+   */
+  | { type: "notify"; title: string; body: string; id?: string; image?: string; silent?: boolean; tag?: string; group?: string; args?: string; launch?: string[] }
+  /** The taskbar button's progress: `value` 0–1 (`normal`, `error`, `paused`); `none` removes it. */
+  | { type: "taskbarProgress"; state: "none" | TaskbarProgressState; value?: number }
+  /** A count on the taskbar button (Windows overlay icon, Linux LauncherEntry); null or 0 removes it. */
+  | { type: "taskbarBadge"; count: number | null; description?: string }
+  /** Flashes the taskbar button (Windows) or sets the urgency hint (X11, Wayland activation) until the window is focused; null stops. */
+  | { type: "requestAttention"; kind: AttentionKind | null }
+  /** A native message box modal to the window; answered by `messageBox`. */
+  | { type: "messageBox"; requestId: string; title?: string; message: string; detail?: string; buttons: string[]; defaultId?: number; cancelId?: number; kind?: MessageBoxKind; checkbox?: { label: string; checked?: boolean } }
+  /**
+   * The app's jump list (Windows), replacing the last one; nothing in it removes it. Each item starts `launch` (the
+   * app's command line) with its `args`. Answered by `jumpList`.
+   */
+  | { type: "jumpList"; requestId: string; launch: string[]; tasks?: NativeJumpListItem[]; categories?: { title: string; items: NativeJumpListItem[] }[]; known?: ("recent" | "frequent")[] }
+  /** The window's thumbnail toolbar (Windows, at most 7 buttons); a click raises `thumbnailButton`. */
+  | { type: "thumbnailButtons"; buttons: NativeThumbnailButton[] }
   | { type: "media"; id: string; action: "load" | "unload" | "play" | "pause" | "seek" | "set" | "rate" | "audioTrack" | "textTrack"; /** The `audioTracks` id with the `audioTrack` action. */ track?: number; src?: string; time?: number; volume?: number; muted?: boolean; loop?: boolean; /** `playbackRate` with the `rate` action: the sound keeps its pitch. */ rate?: number; /** `"video"` on a load: the platform video decoder plays it. */ kind?: "video" }
   /** `<surface>`: show (`attach`) a composition `IDXGISwapChain*` of this process (decimal or 0x hex) in it, or stop (`detach`). */
   | { type: "surface"; id: string; action: "attach"; swapChain: string }
@@ -1189,7 +1216,9 @@ type NativeEventBody =
   | { type: "trayMenu"; id: string }
   /** Whether the tray icon can be seen: after the first `tray` command and on every change (a tray host starting or stopping). */
   | { type: "trayAvailability"; supported: boolean; available: boolean; reason?: string }
-  | { type: "notificationClick"; id?: string }
+  | { type: "notificationClick"; id?: string; args?: string }
+  /** A click on the thumbnail toolbar button `button` (its id). */
+  | { type: "thumbnailButton"; id: string }
   /** Windows "Transparency effects" changed while the window has a `mica`, `acrylic` or `blur` backdrop. */
   | { type: "transparencyEffects"; enabled: boolean }
   | { type: "media"; id: string; event: "loadedmetadata" | "canplay" | "waiting" | "progress" | "audiotracks" | "texttracks" | "cuechange" | "play" | "pause" | "timeupdate" | "seeking" | "seeked" | "ended" | "error"; time?: number; duration?: number | null; paused?: boolean; message?: string; code?: MediaErrorCode; /** End (s) of the buffered range holding the current time. */ buffered?: number; /** `loadedmetadata`: the served file's name (after redirects). */ filename?: string; /** `audiotracks`: the media's audio streams; `playable: false` has no decoder here. */ audioTracks?: { id: number; label: string; language: string; enabled: boolean; codec?: string; playable?: boolean }[]; /** `texttracks`: subtitle streams in the file. */ textTracks?: { id: number; label: string; language: string; enabled: boolean }[]; /** `cuechange`: the subtitle text shown now. */ cueText?: string; videoWidth?: number; videoHeight?: number }
@@ -1319,6 +1348,13 @@ type NativeEventBody =
   | { type: "motionComplete"; id: string; property: MotionProperty }
   | { type: "motionAdvanced"; requestId: string; milliseconds: number; activeMotions: number; error?: string }
   | { type: "fileDialog"; requestId: string; paths: string[]; error?: string }
+  /** The button pressed (its index; the cancel button's, or -1, when dismissed) and the checkbox's state; `supported: false` where there is no message box. */
+  | { type: "messageBox"; requestId: string; supported: boolean; button: number; checked: boolean; error?: string }
+  /**
+   * The jump list was written (`supported: false` where there is none); `removed` lists the category items the user removed, left out.
+   * `categoriesHidden`: the categories were left out because the user turned off recently opened items (Windows hides them all then).
+   */
+  | { type: "jumpList"; requestId: string; supported: boolean; removed?: { title: string; args: string[] }[]; categoriesHidden?: boolean; error?: string }
   | { type: "webSignIn"; requestId: string; cookie?: string | null; error?: string }
   | { type: "permissions"; requestId: string; results: Record<string, PermissionState>; error?: string }
   | { type: "share"; requestId: string; supported: boolean; error?: string }

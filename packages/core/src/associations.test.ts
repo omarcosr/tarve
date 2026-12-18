@@ -3,11 +3,23 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   androidIntentFilters, desktopMimeTypes, fileUrlPath, fileTypeMime, fileTypeProgId, fileTypeRegistryCommands, fileTypeUnregistryCommands,
-  msixExtensions, normalizeExtension, normalizeScheme, parseOpenArgs, protocolRegistryCommands, protocolUnregistryCommands, sharedMimeInfo,
+  launchCommand, msixExtensions, normalizeExtension, normalizeScheme, parseOpenArgs, protocolRegistryCommands, protocolUnregistryCommands, sharedMimeInfo,
 } from "./associations";
 import { createOpenRequests, type OpenEvent } from "./app/open-requests";
 
 const note = { ext: ".TarveNote", name: "Tarve note" };
+
+describe("launchCommand", () => {
+  test("starts the app again: the executable, and a runtime's script made absolute (txiki.js with `run`)", () => {
+    const bun = join(resolve("/"), "tools", "bun.exe");
+    expect(launchCommand(bun, [bun, "app.tsx", "--flag"])).toEqual([bun, resolve("app.tsx")]);
+    expect(launchCommand("/usr/bin/node", ["/usr/bin/node", resolve("/srv/app.js")])).toEqual(["/usr/bin/node", resolve("/srv/app.js")]);
+    // txiki/prelude.ts reads `tjs run app.js` as [tjs, "app.js"].
+    expect(launchCommand("/opt/tjs", ["/opt/tjs", "dist/app.js"])).toEqual(["/opt/tjs", "run", resolve("dist/app.js")]);
+    // A compiled app (txiki.js, Bun or Go) is its executable.
+    expect(launchCommand("/opt/Notes", ["/opt/Notes", "/opt/Notes", "a.md"])).toEqual(["/opt/Notes"]);
+  });
+});
 
 describe("deep links and file types", () => {
   test("file URLs become paths without node:url (the Android runtime has none)", () => {

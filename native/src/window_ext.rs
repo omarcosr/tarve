@@ -218,6 +218,7 @@ fn set_app_bar(
             rect: [0; 4],
             shell,
         });
+        allow_shell_message(hwnd, taskbar_created());
         unsafe { SetWindowSubclass(hwnd, Some(app_bar_proc), APP_BAR_SUBCLASS, 0) };
     }
     if let Some(bar) = app_bars().iter_mut().find(|bar| bar.hwnd == hwnd as usize) {
@@ -463,6 +464,15 @@ unsafe extern "system" fn app_bar_proc(
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Lets the shell's `message` (`TaskbarCreated`, `TaskbarButtonCreated`, a thumbnail button's
+/// `WM_COMMAND`) through to `hwnd` when the app runs elevated: User Interface Privilege Isolation
+/// drops the messages Explorer, at a lower integrity level, sends a window of a higher one.
+#[cfg(target_os = "windows")]
+pub(crate) fn allow_shell_message(hwnd: windows_sys::Win32::Foundation::HWND, message: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, MSGFLT_ALLOW};
+    unsafe { ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, std::ptr::null_mut()) };
 }
 
 /// The message Explorer broadcasts to top-level windows when its taskbar is (re)created.

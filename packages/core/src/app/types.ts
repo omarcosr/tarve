@@ -1,5 +1,5 @@
 import type { ImageSource } from "../components/image";
-import type { AppBarEdge, DropEffect, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
+import type { AppBarEdge, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
 import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
@@ -10,6 +10,7 @@ import { type GlobalHotkeyOptions, type GlobalHotkeyResult } from "./global-hotk
 import { type VNode } from "../jsx-runtime";
 import { type WebSignInOptions } from "./requests";
 import { type TrayHandle, type TrayOptions } from "./tray";
+import type { JumpList, JumpListResult, ThumbnailButton } from "./jump-list";
 import { type MenuBarItem, type MenuBarOptions } from "./menu-bar";
 import type { ComponentAdapter } from "../component-adapter";
 import { type DevOptions } from "../devtools/inspector";
@@ -208,6 +209,48 @@ export interface NotifyOptions {
    * time") to fire in the background; the app asks for them. `{ supported: false }` on desktops.
    */
   place?: NotificationPlace;
+  /** An absolute path of a picture shown with it (Windows: the toast's logo; Linux: the `image-path` hint). */
+  image?: string;
+  /** Shown without a sound. */
+  silent?: boolean;
+  /** Replaces the notification still shown with the same `tag` (and `group`, Windows) instead of adding one. */
+  tag?: string;
+  /** Windows: the toast group `tag` is unique within. */
+  group?: string;
+  /**
+   * Text handed back with the click (`onNotificationClick`). On Windows a click after the app exited starts
+   * it and delivers this notification's `id` and `args` to the new run.
+   */
+  args?: string;
+}
+/** A click on a notification (`onNotificationClick`): its `id` and `args`. */
+export interface NotificationClick { id?: string; args?: string }
+export type { TaskbarProgressState, AttentionKind, MessageBoxKind } from "../protocol";
+/** `supported: false` where the platform has no taskbar button (macOS, Android, the browser). */
+export interface TaskbarResult { supported: boolean }
+export interface MessageBoxOptions {
+  /** The window title; the app's name by default. */
+  title?: string;
+  message: string;
+  /** Text under the message. */
+  detail?: string;
+  /** Button labels, in order; `["OK"]` by default. */
+  buttons?: readonly string[];
+  /** The button Enter presses (index); the first by default. */
+  defaultId?: number;
+  /** The button a dismissal (Escape, the close button) answers (index); -1 when unset. */
+  cancelId?: number;
+  kind?: MessageBoxKind;
+  /** A checkbox under the message. */
+  checkbox?: { label: string; checked?: boolean };
+}
+export interface MessageBoxResult {
+  /** The index of the button pressed: `cancelId` (or -1) when dismissed. */
+  button: number;
+  /** The checkbox's state when it closed. */
+  checked: boolean;
+  /** False where there is no native message box (macOS, Android, headless): nothing was shown. */
+  supported: boolean;
 }
 export interface NotificationPlace {
   latitude: number;
@@ -549,6 +592,23 @@ export interface AppHandle {
    * Reaches Explorer's taskbar even when the app hosts a `Shell_TrayWnd` of its own.
    */
   appBar(edge: AppBarEdge | null, options?: { size?: number; overlap?: number }): void;
+  /**
+   * The progress the window's taskbar button shows, 0–1; `null` removes it. `state`: `normal` (default),
+   * `indeterminate`, `error`, `paused`. Windows: ITaskbarList3. Linux: the Unity LauncherEntry (KDE Plasma,
+   * Dash to Dock, Plank), which needs `appIdentity` and has one bar kind (`indeterminate` shows none).
+   */
+  setTaskbarProgress(progress: number | null, options?: { state?: TaskbarProgressState }): TaskbarResult;
+  /**
+   * A count on the taskbar button; `null` or 0 removes it. Windows: an overlay icon (`99+` past 99),
+   * `description` read by screen readers. Linux: the LauncherEntry count (needs `appIdentity`).
+   */
+  setBadge(count: number | null, options?: { description?: string }): TaskbarResult;
+  /**
+   * Asks for the user's attention until the window is focused: Windows flashes the taskbar button
+   * (`critical`, the default, also the title bar), X11 sets the urgency hint, Wayland asks for activation.
+   * `null` stops; nothing happens while the window is active.
+   */
+  requestAttention(kind?: AttentionKind | null): TaskbarResult;
   /** Every monitor (physical px, work area, scale, primary) and the pointer's screen position (`null` where unknown, e.g. Wayland). */
   screens(): Promise<{ screens: ScreenInfo[]; cursor: { x: number; y: number } | null }>;
   /** The monitor the window is on (most of it), as `screens()` lists it; `undefined` where unknown (Wayland, no window yet). */
@@ -583,6 +643,31 @@ export interface AppHandle {
   notify(options: NotifyOptions): NotifyResult;
   /** Drops a notification `notify({ id, at | place })` armed and has not shown yet. */
   cancelNotification(id: string): void;
+  /**
+   * Every notification click, after its `onClick`: its `id` and `args`. On Windows this includes a click on a
+   * notification of an earlier run, which starts the app; call it right after `createApp` to receive that one.
+   */
+  onNotificationClick(listener: (click: NotificationClick) => void): () => void;
+  /**
+   * A native message box modal to the window (Windows: a task dialog; Linux: zenity). Resolves with the
+   * button pressed and the checkbox's state once it closes.
+   */
+  messageBox(options: MessageBoxOptions): Promise<MessageBoxResult>;
+  /**
+   * Windows: the app's jump list (right-click on the taskbar button or Start entry), replacing the last one;
+   * `null` removes it. Each item starts the app again with its `args`. It stays after the app exits until
+   * replaced, and the Windows installer removes it on uninstall. `supported: false` elsewhere; on Linux
+   * declare tasks in package.json `tarve.jumpList.tasks`, which `tarve package` (deb, tar) writes as the
+   * desktop entry's actions.
+   */
+  setJumpList(list: JumpList | null): Promise<JumpListResult>;
+  /**
+   * Windows: up to 7 buttons under the taskbar thumbnail of the window, replacing the last ones (`[]`
+   * removes them). A click runs the button's `onClick` and the `onThumbnailButton` listeners.
+   */
+  setThumbnailButtons(buttons: readonly ThumbnailButton[]): TaskbarResult;
+  /** Every thumbnail toolbar button click, after its `onClick`, with the button's id. */
+  onThumbnailButton(listener: (id: string) => void): () => void;
   /** Runtime permission states by name (`CAMERA` or `android.permission.CAMERA`); every name is "granted" on desktops. */
   checkPermissions(names: readonly string[]): Promise<Record<string, PermissionState>>;
   /**

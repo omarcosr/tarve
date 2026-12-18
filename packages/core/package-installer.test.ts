@@ -130,6 +130,67 @@ describe("tarve package", () => {
     expect(decoder.decode(install.data)).toContain('ln -sf "$app/"\'AcmeNotes\' "$bin/acme-notes"');
   });
 
+  test("writes package.json jump-list tasks as desktop entry actions that start the app with their args (deb, tar)", () => {
+    const tasks = project("tasks-app");
+    const pkg = JSON.parse(readFileSync(join(tasks, "package.json"), "utf8"));
+    const tricky = '$HOME "q" `x` C:\\new 100%\nline2';
+    pkg.tarve.jumpList = { tasks: [{ title: "New window", args: ["--new"] }, { title: "Open 100% \"draft\"", args: ["--open", "a b", tricky] }] };
+    writeFileSync(join(tasks, "package.json"), JSON.stringify(pkg));
+    const executable = join(tasks, "dist", "AcmeNotes");
+    writeFileSync(executable, elf());
+    const [deb, tar] = packageApp({ executable, format: ["deb", "tar"], mtime: MTIME });
+    const data = readTar(new Uint8Array(gunzipSync(readAr(new Uint8Array(readFileSync(deb!.path)))[2]!.data)));
+    const debEntry = decoder.decode(data.find(entry => entry.path === "./usr/share/applications/Acme.Notes.desktop")!.data);
+    expect(debEntry).toContain("Exec=/usr/bin/acme-notes %U\nIcon=Acme.Notes\n");
+    expect(debEntry).toContain("Actions=task1;task2;\n");
+    expect(debEntry).toContain("\n[Desktop Action task1]\nName=New window\nExec=/usr/bin/acme-notes \"--new\"\n");
+    // Exec quoting (desktop entry spec): `"`, `` ` ``, `$` and `\` escaped inside quotes and `%` doubled, then
+    // every backslash doubled for the key file's string escapes: `$` is `\\$`, a backslash `\\\\`.
+    const trickyExec = '"\\\\$HOME \\\\"q\\\\" \\\\`x\\\\` C:\\\\\\\\new 100%%\\nline2"';
+    expect(debEntry).toContain(`\n[Desktop Action task2]\nName=Open 100% "draft"\nExec=/usr/bin/acme-notes "--open" "a b" ${trickyExec}\n`);
+    if (process.platform === "linux") {
+      // GLib reads the entry as desktops do: the key file's string, its field codes, then shell quoting.
+      const glib = spawnSync("python3", ["-c", [
+        "import json, sys",
+        "from gi.repository import GLib",
+        "data = sys.stdin.read(); entry = GLib.KeyFile()",
+        "entry.load_from_data(data, len(data.encode()), GLib.KeyFileFlags.NONE)",
+        "parsed = GLib.shell_parse_argv(entry.get_string('Desktop Action task2', 'Exec').replace('%%', '%'))",
+        "print(json.dumps(parsed[1] if isinstance(parsed, tuple) else parsed))",
+      ].join("\n")], { input: debEntry, encoding: "utf8" });
+      expect(glib.stderr).toBe("");
+      expect(JSON.parse(glib.stdout)).toEqual(["/usr/bin/acme-notes", "--open", "a b", tricky]);
+    }
+    // The actions follow the main group.
+    expect(debEntry.indexOf("[Desktop Action")).toBeGreaterThan(debEntry.indexOf("Terminal=false"));
+    const entries = readTar(new Uint8Array(gunzipSync(readFileSync(tar!.path))));
+    const tarEntry = decoder.decode(entries.find(entry => entry.path.endsWith("Acme.Notes.desktop"))!.data);
+    expect(tarEntry).toContain("Exec=acme-notes %U\n");
+    expect(tarEntry).toContain(`[Desktop Action task2]\nName=Open 100% "draft"\nExec=acme-notes "--open" "a b" ${trickyExec}\n`);
+    // install.sh points every Exec at the installed executable and keeps what follows it.
+    const install = decoder.decode(entries.find(entry => entry.path.endsWith("install.sh"))!.data);
+    expect(install).toContain(`sed "s|^Exec=[^ ]*|Exec=\\"$app/AcmeNotes\\"|"`);
+    if (process.platform === "linux") {
+      const sed = spawnSync("sed", ["s|^Exec=[^ ]*|Exec=\"/home/u/.local/opt/acme-notes/AcmeNotes\"|"], { input: tarEntry, encoding: "utf8" });
+      expect(sed.stdout).toContain("Exec=\"/home/u/.local/opt/acme-notes/AcmeNotes\" %U\n");
+      expect(sed.stdout).toContain(`Exec="/home/u/.local/opt/acme-notes/AcmeNotes" "--open" "a b" ${trickyExec}\n`);
+    }
+    // No tasks, no actions.
+    const plain = packageApp({ executable: linuxExe, format: "deb", outDir: join(linux, "plain"), mtime: MTIME })[0]!;
+    const plainData = readTar(new Uint8Array(gunzipSync(readAr(new Uint8Array(readFileSync(plain.path)))[2]!.data)));
+    expect(decoder.decode(plainData.find(entry => entry.path.endsWith(".desktop"))!.data)).not.toContain("Actions=");
+  });
+
+  test("rejects jump-list tasks without a title", () => {
+    const bad = project("bad-tasks-app");
+    const pkg = JSON.parse(readFileSync(join(bad, "package.json"), "utf8"));
+    pkg.tarve.jumpList = { tasks: [{ args: ["--new"] }] };
+    writeFileSync(join(bad, "package.json"), JSON.stringify(pkg));
+    const executable = join(bad, "dist", "AcmeNotes");
+    writeFileSync(executable, elf());
+    expect(() => packageApp({ executable, format: "deb", mtime: MTIME })).toThrow(/tarve\.jumpList\.tasks\[0\] needs a "title"/);
+  });
+
   test("writes a portable .zip whose files inflate back to the executable", () => {
     const [artifact] = packageApp({ executable: windowsExe, format: "zip", mtime: MTIME });
     expect(artifact!.path).toBe(join(windows, "dist", "Acme-Notes-1.2.3-windows-x64.zip"));

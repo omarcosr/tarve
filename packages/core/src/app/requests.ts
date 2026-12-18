@@ -1,4 +1,30 @@
 import type { FileDialogOptions, NativeCommand, NativeEvent, PermissionState } from "../protocol";
+import type { MessageBoxOptions, MessageBoxResult } from "./types";
+
+const MESSAGE_BOX_KINDS = ["none", "info", "warning", "error", "question"];
+
+/** The `messageBox` command for `options`, validated. */
+export function messageBoxCommand(options: MessageBoxOptions, requestId: string): Extract<NativeCommand, { type: "messageBox" }> {
+  const { title, message, detail, buttons = ["OK"], defaultId, cancelId, kind, checkbox } = options;
+  if (typeof message !== "string" || !message) throw new TypeError("messageBox requires a message");
+  if (!Array.isArray(buttons) || buttons.length < 1 || buttons.length > 16 || buttons.some(label => typeof label !== "string" || !label)) {
+    throw new TypeError("messageBox buttons must be 1-16 non-empty labels");
+  }
+  for (const [name, index] of [["defaultId", defaultId], ["cancelId", cancelId]] as const) {
+    if (index !== undefined && !(Number.isInteger(index) && index >= 0 && index < buttons.length)) throw new RangeError(`messageBox ${name} must be the index of a button`);
+  }
+  if (kind !== undefined && !MESSAGE_BOX_KINDS.includes(kind)) throw new RangeError(`messageBox kind must be one of ${MESSAGE_BOX_KINDS.join(", ")}`);
+  if (checkbox !== undefined && (typeof checkbox.label !== "string" || !checkbox.label)) throw new TypeError("messageBox checkbox needs a label");
+  return {
+    type: "messageBox", requestId, message, buttons: [...buttons],
+    ...title ? { title } : {},
+    ...detail ? { detail } : {},
+    ...defaultId !== undefined ? { defaultId } : {},
+    ...cancelId !== undefined ? { cancelId } : {},
+    ...kind !== undefined ? { kind } : {},
+    ...checkbox ? { checkbox: { label: checkbox.label, checked: !!checkbox.checked } } : {},
+  };
+}
 
 export type RequestSource = "request" | "file-dialog";
 export type FileDialogMode = "openFile" | "openFiles" | "openFolder" | "saveFile";
@@ -7,6 +33,7 @@ export interface NativeRequests {
   /** Sends a command and resolves with the native event that answers its `requestId`. `null` timeout waits forever. */
   request(command: NativeCommand & { requestId: string }, timeoutMs?: number | null, source?: RequestSource): Promise<NativeEvent>;
   fileDialog(mode: FileDialogMode, options?: FileDialogOptions): Promise<string[]>;
+  messageBox(options: MessageBoxOptions): Promise<MessageBoxResult>;
   /**
    * Android: opens `url` (a Google or OAuth sign-in page) in the system WebView inside the app,
    * from an empty cookie jar, and resolves with the `Cookie` header of `cookieUrl` once one of
@@ -93,6 +120,17 @@ export function createNativeRequests({ send, reportError, closedError }: NativeR
     return event.paths;
   }
 
+  /** Invalid options throw at the call; the answer comes once the box closes. */
+  function messageBox(options: MessageBoxOptions): Promise<MessageBoxResult> {
+    const command = messageBoxCommand(options, crypto.randomUUID());
+    // The user answers at their own pace: no timeout.
+    return request(command, null).then(event => {
+      if (event.type !== "messageBox") throw reportError(new Error("Unexpected native message box response"), { source: "request", event: "messageBox" });
+      if (event.error) throw reportError(new Error(event.error), { source: "request", event: "messageBox" });
+      return { button: event.button, checked: event.checked, supported: event.supported };
+    });
+  }
+
   async function webSignIn({ url, cookieUrl, cookies }: WebSignInOptions): Promise<string | undefined> {
     if (!url.startsWith("https://") || !cookieUrl.startsWith("https://") || !cookies.length) {
       throw new TypeError("webSignIn needs https url and cookieUrl and at least one cookie name");
@@ -119,6 +157,7 @@ export function createNativeRequests({ send, reportError, closedError }: NativeR
   return {
     request,
     fileDialog,
+    messageBox,
     webSignIn,
     permissions,
     settle(event) {

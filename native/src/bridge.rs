@@ -716,6 +716,12 @@ fn validate_command(command: &Command, routed: bool) -> Result<(), String> {
             *aspect_ratio,
         ),
         Command::WindowZoom { zoom } => crate::runtime::validate_zoom(*zoom),
+        Command::MessageBox(r) => protocol::taskbar::validate_message_box(r),
+        Command::Notify(r) => protocol::notifications::validate_notify(r),
+        Command::JumpList(r) => protocol::jump_list::validate_jump_list(r),
+        Command::ThumbnailButtons { buttons } => {
+            protocol::jump_list::validate_thumbnail_buttons(buttons)
+        }
         Command::ToWindow { .. } | Command::OpenWindow { .. } if routed => {
             Err("A window command cannot open or address another window".into())
         }

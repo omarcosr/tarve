@@ -118,6 +118,8 @@ export const SCENARIOS: Scenario[] = [
   // Tray and notifications
   bun("tray", "scripts/smoke-tray.tsx", ["tray"], { script: "smoke:tray" }),
   bun("notify", "scripts/smoke-notify.tsx", ["tray", "notify"], { script: "smoke:notify" }),
+  // Linux: under dbus-run-session (it reads the LauncherEntry update back with dbus-monitor).
+  bun("taskbar", "scripts/smoke-taskbar.tsx", ["window", "notify"], { platforms: ["win32", "linux"], script: "smoke:taskbar" }),
   // Video, audio and surfaces (ffmpeg on PATH makes the clips)
   bun("video", "scripts/smoke-video.tsx", ["video", "ffmpeg", "slow"], { script: "smoke:video" }),
   // Their screenshots (video-layers/screen.ps1) press Alt to bring the window to the front.

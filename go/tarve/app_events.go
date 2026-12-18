@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strconv"
 	"time"
 )
 
@@ -389,18 +388,8 @@ func (a *App) SystemMedia(session *SystemMediaSession) {
 // Linux, the notification shade on Android (which asks for POST_NOTIFICATIONS the first time on
 // Android 13+). No tray icon is needed. A click brings the window forward and runs onClick.
 func (a *App) Notify(title, body string, onClick func()) {
-	a.notifyCount++
-	id := "n" + strconv.Itoa(a.notifyCount)
-	a.lastNotify = onClick
-	if onClick != nil {
-		if a.notifyClicks == nil {
-			a.notifyClicks = map[string]func(){}
-		}
-		a.notifyClicks[id] = onClick
-		// Unclicked notifications are dismissed eventually: drop the handler 100 notifications on.
-		delete(a.notifyClicks, "n"+strconv.Itoa(a.notifyCount-100))
-	}
-	a.sendPublic(S{"type": "notify", "title": title, "body": body, "id": id})
+	// A title, a body and a handler are always valid options.
+	_ = a.NotifyWith(NotifyOptions{Title: title, Body: body, OnClick: onClick})
 }
 
 // CheckPermissions reports each runtime permission ("CAMERA" or "android.permission.CAMERA") as
