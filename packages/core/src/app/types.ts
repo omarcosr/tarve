@@ -1,5 +1,5 @@
 import type { ImageSource } from "../components/image";
-import type { AppBarEdge, DropEffect, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering } from "../protocol";
+import type { AppBarEdge, DropEffect, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
 import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
@@ -254,6 +254,47 @@ export interface FocusOptions {
 export interface OpenWindowOptions extends Pick<AppOptions, "rememberWindow" | "debug" | "renderer" | "componentAdapters" | "onError" | "dev" | "maxFps" | "msaa" | "textRendering" | "lowPower" | "keyboardEvents" | "pointerEvents" | "closeBehavior"> {
   /** Names the window in native events; unique among the app's open windows. Default `window-<n>`. */
   id?: string;
+  /**
+   * The window's own icon, as `icon` in the app options (default the app's). Windows and X11;
+   * Wayland and macOS show the app's icon on every window, so an icon other than the first
+   * window's gets an `error` there.
+   */
+  icon?: string;
+  /**
+   * A child window, owned by the app's first window: it stays above it, minimizes and restores
+   * with it and closes with it (Windows owned window, X11 `WM_TRANSIENT_FOR`). On Wayland, where
+   * winit cannot set the parent, it opens as a window of its own and the app gets an `error`.
+   */
+  child?: boolean;
+  /**
+   * A modal child window (`child` implied): until it closes, no pointer or keyboard input reaches
+   * the first window, and a click there brings the modal window forward (Windows disables the
+   * owner, as for system dialogs; X11 also marks it `_NET_WM_STATE_MODAL`). Blocking the owner's
+   * input holds on every platform, Wayland included.
+   */
+  modal?: boolean;
+  /**
+   * An OS popup: frameless, above other windows, without a taskbar button, placed next to
+   * `anchor` and closed (a close request, as the close button) when it loses the focus. `"tray"`
+   * opens it by the app's tray icon (where Windows shows it; on Linux where the tray host last
+   * said the icon was clicked, so one opened later without a click, e.g. from a shortcut, opens at
+   * that last click point, which a panel moved since leaves behind; else at the pointer); a
+   * point or rectangle `{ x, y, width?, height? }` is in logical px of the primary monitor
+   * (`physical: true`: screen px), each under 1e7. Below the anchor, or above it where there is no
+   * room, inside the work area of its monitor (X11: the part of it inside `_NET_WORKAREA`).
+   * Wayland does not let a window place itself: there it opens where the compositor puts it, and
+   * the app gets an `error`.
+   */
+  popup?: WindowPopup;
+}
+
+/** A `windowChange` the window went through (`app.onWindowChange`). */
+export interface WindowChange {
+  /** `restore` is back from minimized, `unmaximize` back from maximized. */
+  change: WindowChangeKind;
+  /** `move`: the window's outer top-left, in physical screen px (as `setBounds({ physical: true })` takes). */
+  x?: number;
+  y?: number;
 }
 
 /**
@@ -462,6 +503,28 @@ export interface AppHandle {
   setBounds(bounds: { x?: number; y?: number; width?: number; height?: number; physical?: boolean }): void;
   /** The whole window's opacity, 0–1 (Windows and X11). The Window's `opacity` prop sets it declaratively. */
   setOpacity(opacity: number): void;
+  /**
+   * Called as the window is minimized, restored, maximized, unmaximized, shown, hidden or moved,
+   * however that happened (the app, the user, the system), once per change; listening costs
+   * nothing until the first listener. Windows and X11 report all of them; Wayland tells a window
+   * neither that it is minimized nor where it is, so there `minimize`, `restore` and `move` never
+   * come and the app gets an `error` saying so. macOS and Android report none: the app gets an
+   * "unsupported" `error` as a listener registers. Returns the unsubscribe.
+   */
+  onWindowChange(listener: (change: WindowChange) => void): () => void;
+  /**
+   * The window's own icon from now on: a .png/.ico/.jpg/.webp path or a data URL (as `icon` in the
+   * app options); an empty file or data URL throws. Windows (title bar and taskbar) and X11;
+   * Wayland takes the icon from the app's desktop entry and macOS and Android have none per
+   * window, so there the app gets an `error`.
+   */
+  setIcon(icon: string): void;
+  /** The content zoom (0.25–5): layout and text are laid out and drawn this much larger; the window keeps its size. */
+  setZoom(zoom: number): void;
+  /** The content zoom now (1: none), as `zoom` events report it. */
+  zoom(): number;
+  /** Called when the content zoom changes (`setZoom`, the `zoom` prop or the zoom keys of `zoomShortcuts`). Returns the unsubscribe. */
+  onZoomChange(listener: (zoom: number) => void): () => void;
   /**
    * Windows: docks the window to a screen edge as an AppBar, `size` logical px thick (default 48),
    * reserving that space (maximized windows and the desktop stop at it); `null` releases it.

@@ -175,6 +175,9 @@ use os_window::{
     os_cursor_in_client, os_cursor_over_popup, os_cursor_over_window, show_inactive,
     show_without_activation, window_dpi_scale,
 };
+pub(crate) use os_window::{validate_window_limits, validate_zoom};
+#[cfg(test)]
+mod os_window_tests;
 use viewport::{discard_composition, layout_viewport, request_frame, set_ime_allowed};
 #[cfg(target_os = "android")]
 mod android_input;
@@ -966,6 +969,19 @@ mod backdrop_appearance_tests;
 struct WindowLogicalSize {
     size: std::cell::Cell<Option<(f64, f64)>>,
     moving: std::cell::Cell<bool>,
+    /// Windows: the client aspect ratio `WM_SIZING` keeps (`aspectRatio`).
+    #[cfg(target_os = "windows")]
+    aspect: std::cell::Cell<Option<os_window::AspectLimits>>,
+    /// Windows: the TitleBar's maximize button (client px), hit-tested as `HTMAXBUTTON`.
+    #[cfg(target_os = "windows")]
+    maximize_button: std::cell::Cell<Option<[i32; 4]>>,
+    /// Windows: the cursor came over that button (`WM_NCMOUSEMOVE`): its non-client leave is
+    /// the window's leave.
+    #[cfg(target_os = "windows")]
+    over_maximize_button: std::cell::Cell<bool>,
+    /// Windows: kept a tool window through winit's style rewrites (`allWorkspaces`).
+    #[cfg(target_os = "windows")]
+    tool_window: std::cell::Cell<bool>,
 }
 
 thread_local! {
@@ -990,6 +1006,16 @@ fn keep_at_bottom(enabled: bool) {
     KEEP_AT_BOTTOM.with(|keep| keep.set(enabled));
 }
 
+/// winit's largest client size for `maxWidth`/`maxHeight`; a side without one is unlimited.
+fn max_inner_size(width: Option<f64>, height: Option<f64>) -> Option<LogicalSize<f64>> {
+    (width.is_some() || height.is_some()).then(|| {
+        LogicalSize::new(
+            width.unwrap_or(os_window::MAX_WINDOW_SIDE),
+            height.unwrap_or(os_window::MAX_WINDOW_SIDE),
+        )
+    })
+}
+
 fn winit_window_level(level: crate::protocol::WindowLevel) -> winit::window::WindowLevel {
     use crate::protocol::WindowLevel::*;
     match level {
@@ -1003,20 +1029,45 @@ fn winit_window_level(level: crate::protocol::WindowLevel) -> winit::window::Win
 /// keep the logical size frozen. Windows otherwise delivers resizes scaled for
 /// the monitor being left; feeding them back made the window grow by the DPI
 /// ratio on every crossing.
+/// The window subclass's reference data (`install_dpi_scaled_size`): the app's main window, and
+/// a window with a TitleBar maximize button its hit test answers for.
 #[cfg(target_os = "windows")]
-fn install_dpi_scaled_size(window: &Window, main: bool) {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+const SUBCLASS_MAIN: usize = 1;
+#[cfg(target_os = "windows")]
+const SUBCLASS_MAXIMIZE_BUTTON: usize = 2;
+
+/// Installs the window's subclass, or gives it new reference data: called again as a TitleBar
+/// maximize button comes or goes, so windows without one skip its hit test.
+#[cfg(target_os = "windows")]
+fn install_dpi_scaled_size(window: &Window, main: bool, maximize_button: bool) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+    };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetMenu, GetPropW, GetWindowLongPtrW, GetWindowRect,
-        HWND_BOTTOM, STYLESTRUCT, SWP_NOZORDER, WINDOWPOS, WM_COMMAND, WM_ENDSESSION,
-        WM_EXITSIZEMOVE, WM_MOVING, WM_NCCALCSIZE, WM_SETTINGCHANGE, WM_STYLECHANGING,
-        WM_WINDOWPOSCHANGING,
+        HTMAXBUTTON, HWND_BOTTOM, STYLESTRUCT, SWP_NOZORDER, SendMessageW, WINDOWPOS, WM_COMMAND,
+        WM_ENDSESSION, WM_EXITSIZEMOVE, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
+        WM_NCMOUSEMOVE, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZING,
+        WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
     };
 
     const WM_GETDPISCALEDSIZE: u32 = 0x02E4;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    /// A mouse message's screen point (`lParam`) in the window's client px.
+    fn client_point(hwnd: HWND, lparam: LPARAM) -> POINT {
+        let mut point = POINT {
+            x: i32::from(lparam as u16 as i16),
+            y: i32::from((lparam >> 16) as u16 as i16),
+        };
+        unsafe { ScreenToClient(hwnd, &mut point) };
+        point
+    }
 
     unsafe extern "system" fn proc(
         hwnd: HWND,
@@ -1024,10 +1075,11 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
         wparam: WPARAM,
         lparam: LPARAM,
         _: usize,
-        main: usize,
+        flags: usize,
     ) -> LRESULT {
         // The z-order, task switcher and logical-size state is the main window's.
-        let main = main != 0;
+        let main = flags & SUBCLASS_MAIN != 0;
+        let maximize_button = flags & SUBCLASS_MAXIMIZE_BUTTON != 0;
         match message {
             // Full screen (`set_fullscreen`): the client area is the whole window (the
             // monitor), even while the window is maximized underneath.
@@ -1040,12 +1092,96 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
             }
             WM_MOVING => with_logical_size(hwnd as u64, |state| state.moving.set(true)),
             WM_STYLECHANGING
-                if main
-                    && wparam as i32 == GWL_EXSTYLE
-                    && SKIP_TASK_SWITCHER.with(|skip| skip.get()) =>
+                if wparam as i32 == GWL_EXSTYLE
+                    && ((main && SKIP_TASK_SWITCHER.with(|skip| skip.get()))
+                        || with_logical_size(hwnd as u64, |state| state.tool_window.get())) =>
             {
                 let styles = lparam as *mut STYLESTRUCT;
                 unsafe { (*styles).styleNew = tool_window_style((*styles).styleNew) };
+            }
+            // `aspectRatio`: the user's resize keeps the client area's ratio.
+            WM_SIZING => {
+                if let Some(limits) = with_logical_size(hwnd as u64, |state| state.aspect.get()) {
+                    let mut outer = RECT::default();
+                    let mut client = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut outer) } != 0
+                        && unsafe { GetClientRect(hwnd, &mut client) } != 0
+                    {
+                        let frame = [
+                            outer.right - outer.left - client.right,
+                            outer.bottom - outer.top - client.bottom,
+                        ];
+                        let scale = f64::from(unsafe { GetDpiForWindow(hwnd) }.max(96)) / 96.0;
+                        let rect = lparam as *mut RECT;
+                        let [left, top, right, bottom] = unsafe {
+                            os_window::aspect_sizing(
+                                wparam as u32,
+                                [(*rect).left, (*rect).top, (*rect).right, (*rect).bottom],
+                                frame,
+                                limits,
+                                scale,
+                            )
+                        };
+                        unsafe {
+                            *rect = RECT {
+                                left,
+                                top,
+                                right,
+                                bottom,
+                            }
+                        };
+                        return 1;
+                    }
+                }
+            }
+            // Over a TitleBar's maximize button the window answers as the system caption's
+            // maximize button: Windows 11 shows its snap layouts there.
+            WM_NCHITTEST if maximize_button => {
+                if let Some([left, top, right, bottom]) =
+                    with_logical_size(hwnd as u64, |state| state.maximize_button.get())
+                {
+                    let point = client_point(hwnd, lparam);
+                    if point.x >= left && point.x < right && point.y >= top && point.y < bottom {
+                        return HTMAXBUTTON as LRESULT;
+                    }
+                }
+            }
+            // The button is the app's: its moves and every button's presses reach the window as
+            // client ones, so it shows hovered and pressed, its click maximizes and the app hears
+            // the others, and the system draws no caption button of its own there.
+            WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK
+                if maximize_button && wparam & 0xffff == HTMAXBUTTON as WPARAM =>
+            {
+                if let Some((forward, keys)) = os_window::client_mouse_message(message, wparam) {
+                    let point = client_point(hwnd, lparam);
+                    let client = ((point.y as u16 as u32) << 16 | point.x as u16 as u32) as LPARAM;
+                    unsafe { SendMessageW(hwnd, forward, keys, client) };
+                    if message == WM_NCMOUSEMOVE {
+                        with_logical_size(hwnd as u64, |state| {
+                            state.over_maximize_button.set(true)
+                        });
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE | TME_NONCLIENT,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe { TrackMouseEvent(&mut track) };
+                    }
+                    // An X button's message is answered TRUE.
+                    return LRESULT::from(
+                        (WM_NCXBUTTONDOWN..=WM_NCXBUTTONDBLCLK).contains(&message),
+                    );
+                }
+            }
+            // Off the button: into the client area, whose moves follow, or off the window.
+            WM_NCMOUSELEAVE
+                if maximize_button
+                    && with_logical_size(hwnd as u64, |state| {
+                        state.over_maximize_button.replace(false)
+                    }) =>
+            {
+                unsafe { SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0) };
             }
             WM_WINDOWPOSCHANGING if main && KEEP_AT_BOTTOM.with(|keep| keep.get()) => {
                 let position = lparam as *mut WINDOWPOS;
@@ -1161,18 +1297,17 @@ fn install_dpi_scaled_size(window: &Window, main: bool) {
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return;
     };
-    unsafe {
-        SetWindowSubclass(
-            handle.hwnd.get() as HWND,
-            Some(proc),
-            0x7a1d,
-            usize::from(main),
-        )
-    };
+    let flags = if main { SUBCLASS_MAIN } else { 0 }
+        | if maximize_button {
+            SUBCLASS_MAXIMIZE_BUTTON
+        } else {
+            0
+        };
+    unsafe { SetWindowSubclass(handle.hwnd.get() as HWND, Some(proc), 0x7a1d, flags) };
 }
 
 #[cfg(not(target_os = "windows"))]
-fn install_dpi_scaled_size(_: &Window, _: bool) {}
+fn install_dpi_scaled_size(_: &Window, _: bool, _: bool) {}
 
 /// The window is a Wayland surface (not X11 or XWayland).
 #[cfg(target_os = "linux")]
@@ -1471,19 +1606,165 @@ impl Host {
             .find(|(key, _)| key == id)
             .map(|(_, app)| app)
     }
+    /// The window `id` names as an owner: `"main"` or an `openWindow` id.
+    fn owner_mut(&mut self, id: &str) -> Option<&mut App> {
+        if id == "main" {
+            Some(&mut self.main)
+        } else {
+            self.window_mut(id)
+        }
+    }
+    /// Reported to the window that asked, so its `ready` fails instead of waiting.
+    fn refuse_open(&self, id: &str, message: String) {
+        let window = json!(id);
+        let mut failure = error(message);
+        failure["window"] = window.clone();
+        self.main.events.events.push(failure);
+        self.main
+            .events
+            .events
+            .push(json!({"type": "closed", "window": window}));
+    }
+    /// A popup anchor on screen, in physical px: the app's tray icon (where the system says
+    /// it is, else the pointer that just clicked it), or a point or rectangle.
+    fn popup_anchor(
+        &self,
+        event_loop: &ActiveEventLoop,
+        anchor: &crate::protocol::PopupAnchor,
+    ) -> Result<[f64; 4], String> {
+        use crate::protocol::{PopupAnchor, PopupAnchorName};
+        match anchor {
+            PopupAnchor::Rect {
+                x,
+                y,
+                width,
+                height,
+                physical,
+            } => {
+                let scale = if *physical {
+                    1.0
+                } else {
+                    event_loop
+                        .primary_monitor()
+                        .map_or(1.0, |monitor| monitor.scale_factor())
+                };
+                Ok([x * scale, y * scale, width * scale, height * scale])
+            }
+            PopupAnchor::Named(PopupAnchorName::Tray) => self
+                .main
+                .tray
+                .as_ref()
+                .and_then(crate::tray::Tray::anchor)
+                .or_else(|| os_window::os_cursor_on_screen().map(|(x, y)| [x, y, 0, 0]))
+                .map(|[x, y, width, height]| {
+                    [
+                        f64::from(x),
+                        f64::from(y),
+                        f64::from(width),
+                        f64::from(height),
+                    ]
+                })
+                .ok_or_else(|| {
+                    "popup: no tray icon position or pointer on this system to open next to"
+                        .to_string()
+                }),
+        }
+    }
+    /// A modal window opened over (`modal`) or closed over (`!modal`) window `owner`: no input
+    /// reaches it while any is open (Windows disables it, so clicking it brings the modal one
+    /// forward), and it takes the focus back after the last one.
+    fn modal_over(&mut self, owner: &str, modal: bool) {
+        let Some(app) = self.owner_mut(owner) else {
+            return;
+        };
+        let hold = app.os.modal_changed(modal, app.exit_requested);
+        let Some(window) = &app.window else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        os_window::enable_input(window, !hold.held);
+        if hold.refocus && !background_windows() {
+            window.focus_window();
+        }
+    }
+    /// Whether a modal window is open over the window with `id`.
+    fn blocked_by_modal(&self, id: WindowId) -> bool {
+        std::iter::once(&self.main)
+            .chain(self.others.iter().map(|(_, app)| app))
+            .any(|app| app.os.modal_over > 0 && app.owns(id))
+    }
+    /// Brings forward the modal windows over the window with `id`.
+    fn focus_modal_over(&self, id: WindowId) {
+        let owner = if self.main.owns(id) {
+            "main"
+        } else if let Some((key, _)) = self.others.iter().find(|(_, app)| app.owns(id)) {
+            key.as_str()
+        } else {
+            return;
+        };
+        for (_, app) in &self.others {
+            if app.os.blocking
+                && app.os.owner.as_ref().is_some_and(|(key, _)| key == owner)
+                && let Some(window) = &app.window
+            {
+                window.focus_window();
+            }
+        }
+    }
+    /// Windows about to close take the windows they own with them, and modal ones give their
+    /// owner its input back while they are still there (Windows would otherwise activate
+    /// another app's window as the modal one goes).
+    fn close_owned_windows(&mut self) {
+        let windows: Vec<os_window::Ownership> = self
+            .others
+            .iter()
+            .map(|(id, app)| os_window::Ownership {
+                id,
+                owner: app.os.owner.as_ref().map(|(owner, _)| owner.as_str()),
+                blocking: app.os.blocking,
+                closing: app.exit_requested,
+            })
+            .collect();
+        let (closing, released) = os_window::close_with_owners(&windows);
+        for ((_, app), closing) in self.others.iter_mut().zip(closing) {
+            if closing {
+                app.exit_requested = true;
+                app.os.blocking = false;
+            }
+        }
+        for owner in released {
+            self.modal_over(&owner, false);
+        }
+    }
     fn open(&mut self, event_loop: &ActiveEventLoop, id: String, mut document: Document) {
+        use winit::raw_window_handle::HasWindowHandle;
         if id.is_empty() || self.others.iter().any(|(key, _)| *key == id) {
-            // Reported to the window that asked, so its `ready` fails instead of waiting.
-            let window = json!(id);
-            let mut failure = error(format!("window '{id}' is already open"));
-            failure["window"] = window.clone();
-            self.main.events.events.push(failure);
-            self.main
-                .events
-                .events
-                .push(json!({"type": "closed", "window": window}));
+            self.refuse_open(&id, format!("window '{id}' is already open"));
             return;
         }
+        let owner = match document.window.owner.clone() {
+            None => None,
+            Some(owner) => {
+                let handle = self
+                    .owner_mut(&owner)
+                    .and_then(|app| app.window.as_ref())
+                    .and_then(|window| window.window_handle().ok().map(|handle| handle.as_raw()));
+                let Some(handle) = handle else {
+                    self.refuse_open(&id, format!("owner window '{owner}' is not open"));
+                    return;
+                };
+                Some((owner, handle))
+            }
+        };
+        let anchor = document
+            .window
+            .popup
+            .as_ref()
+            .map(|popup| self.popup_anchor(event_loop, &popup.anchor));
+        // Where windows cannot have an icon of their own (Wayland, macOS), every one shows the
+        // app's: an icon other than the first window's is reported there.
+        let own_icon = document.window_icon.is_some()
+            && document.window_icon != self.main.document.window_icon;
         // App fonts are process-wide: registered once, from the main document.
         document.fonts.clear();
         let events = EventSink {
@@ -1497,7 +1778,27 @@ impl Host {
             crate::stats::MemoryStages::default(),
             false,
         );
+        app.os.owner = owner;
+        match anchor {
+            Some(Ok(anchor)) => app.os.popup_anchor = Some(anchor),
+            Some(Err(message)) => app.events.push(crate::protocol::nonfatal_error(message)),
+            None => {}
+        }
+        // The owner is held before the modal window's first frame tells the app it is ready;
+        // a window that fails to open closes, which gives the owner back (`close_owned_windows`).
+        if app.document.window.modal
+            && let Some((owner, _)) = app.os.owner.clone()
+        {
+            app.os.blocking = true;
+            self.modal_over(&owner, true);
+        }
         app.resumed(event_loop);
+        if own_icon
+            && let Some(window) = &app.window
+            && let Err(message) = os_window::check_icon(window)
+        {
+            app.events.push(crate::protocol::nonfatal_error(message));
+        }
         self.others.push((id, app));
     }
     /// Which other window of the app took the focus `lost` gave up (`"main"` or its
@@ -1510,7 +1811,7 @@ impl Host {
             .find_map(|(id, app)| {
                 let window = app.window.as_deref()?;
                 (activation::window_key(window)? == foreground).then(|| {
-                    let scale = window.scale_factor();
+                    let scale = app.content_scale(window);
                     let size = window.inner_size().to_logical::<f64>(scale);
                     let pointer_target = os_cursor_in_client(window)
                         .map(|(x, y)| (x / scale, y / scale))
@@ -1539,6 +1840,9 @@ impl Host {
             edit_menu::end_open_menu();
             event_loop.exit();
             return;
+        }
+        if self.others.iter().any(|(_, app)| app.exit_requested) {
+            self.close_owned_windows();
         }
         self.others.retain_mut(|(_, app)| {
             if !app.exit_requested {
@@ -1615,6 +1919,22 @@ impl ApplicationHandler<Command> for Host {
             "input"
         };
         profile_phase(phase, true);
+        // A modal window is open over this one: input stays away from it, and a press brings
+        // the modal window forward.
+        if os_window::reaches_content(&event) && self.blocked_by_modal(id) {
+            if matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                }
+            ) {
+                self.focus_modal_over(id);
+            }
+            self.settle(event_loop);
+            profile_phase(phase, false);
+            return;
+        }
         if matches!(event, WindowEvent::Focused(false)) {
             let handoff = self.focus_handoff(id);
             if self.main.owns(id) {
@@ -1672,7 +1992,13 @@ impl ApplicationHandler<Command> for Host {
             ))]
             Command::Accessibility { event } => {
                 let id = event.window_id;
-                if self.main.owns(id) {
+                // A modal window over this one keeps assistive technology's actions away, as
+                // it does the pointer and keys, and comes forward.
+                if os_window::accessibility_reaches_content(&event.window_event)
+                    && self.blocked_by_modal(id)
+                {
+                    self.focus_modal_over(id);
+                } else if self.main.owns(id) {
                     self.main
                         .user_event(event_loop, Command::Accessibility { event });
                 } else if let Some((_, app)) = self.others.iter_mut().find(|(_, app)| app.owns(id))
@@ -1701,6 +2027,13 @@ impl App {
         mut memory_stages: crate::stats::MemoryStages,
         is_main: bool,
     ) -> App {
+        // A popup is a panel over everything: no frame, no taskbar button.
+        if document.window.popup.is_some() {
+            let window = &mut document.window;
+            window.decorations = false;
+            window.skip_taskbar = true;
+            window.level = crate::protocol::WindowLevel::AlwaysOnTop;
+        }
         if let Some(widget) = document.window.desktop_widget.filter(|_| is_main) {
             let (width, height) = nominal_widget_size(widget);
             let window = &mut document.window;
@@ -1767,6 +2100,7 @@ impl App {
             appearance_sent: None,
             file_drag: FileDrag::default(),
             drag_link: None,
+            os: os_window::WindowOs::new(document.window.zoom),
             window_state: None,
             restored_bounds: None,
             #[cfg(target_os = "windows")]
@@ -1912,12 +2246,14 @@ pub fn run(
         // terminate winit's event loop with EPIPE for larger retained trees.
         // Prefer the stable X11 transport only on WSL; native Linux keeps
         // winit's normal backend auto-selection.
-        // Below/skip-taskbar/sticky are X11 (EWMH) hints with no Wayland
-        // equivalent for ordinary windows, so windows that ask for them run
-        // through X11 (XWayland on a Wayland session) when it is there.
+        // Below/skip-taskbar/sticky and the aspect ratio are X11 (EWMH, ICCCM) hints
+        // with no Wayland equivalent for ordinary windows, so windows that ask for
+        // them run through X11 (XWayland on a Wayland session) when it is there.
         let window = &document.window;
         let wants_x11_hints = window.desktop_widget.is_some()
             || window.skip_taskbar
+            || window.all_workspaces
+            || window.aspect_ratio.is_some()
             || window.level != crate::protocol::WindowLevel::Normal;
         if prefer_x11_on_wsl() || (wants_x11_hints && std::env::var_os("DISPLAY").is_some()) {
             builder.with_x11();
@@ -2004,6 +2340,9 @@ struct App {
     file_drag: FileDrag,
     /// Drag and drop with other apps where the window owns it (`system_drag`), once used.
     drag_link: Option<Box<system_drag::DragLink>>,
+    /// What the window keeps of its OS features past winit's: zoom, `windowChange` events,
+    /// owner, modal windows over it, popup (`os_window`).
+    os: os_window::WindowOs,
     /// The last `windowState` reported (`reportWindowState`), and the restored
     /// bounds a maximized window goes back to.
     window_state: Option<serde_json::Value>,
@@ -2583,6 +2922,15 @@ impl App {
             window.set_outer_position(PhysicalPosition::new(left - 8000, 0));
             return;
         }
+        if let Some(anchor) = self.os.popup_anchor {
+            if !use_work_area && os_window::wayland(window) {
+                self.events.push(crate::protocol::nonfatal_error(
+                    "popup: a window cannot choose where it opens on Wayland; the compositor places it",
+                ));
+            }
+            self.place_popup(event_loop, window, anchor);
+            return;
+        }
         match self.document.window.position.as_ref() {
             Some(WindowPosition::Coordinates { x, y, physical }) => {
                 // A saved position on a monitor that is gone (or moved) would open the
@@ -2672,11 +3020,11 @@ impl App {
         if window.is_visible() != Some(false) {
             return;
         }
-        let size = layout_viewport(window, &mut self.tree);
+        let size = layout_viewport(window, self.os.zoom, &mut self.tree);
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
-        if let Err(message) = self.tree.compute(size.width, size.height) {
+        if let Err(message) = self.compute_layout(size.width, size.height) {
             self.events
                 .push(error(format!("Layout update failed: {message}")));
             return;
@@ -2787,7 +3135,11 @@ impl App {
         let Some((position, touch)) = self.pending_move.take() else {
             return;
         };
-        let Some(scale) = self.window.as_ref().map(|window| window.scale_factor()) else {
+        let Some(scale) = self
+            .window
+            .as_ref()
+            .map(|window| self.content_scale(window))
+        else {
             return;
         };
         // A finger's move applied once its touch was handled is still the finger's.
@@ -2927,6 +3279,7 @@ impl App {
             return;
         }
         self.parked = true;
+        self.sync_window_changes();
         self.release_graphics();
         self.trim_at.set(None);
         self.release_memory();
@@ -3076,6 +3429,7 @@ impl App {
         self.keep_window_opacity();
         self.redraw_frame(event_loop);
         self.sync_control_flow(event_loop);
+        self.sync_window_changes();
     }
     fn request_present_now(&mut self) {
         self.presentation_retry_at = None;
@@ -3463,7 +3817,7 @@ impl App {
             }
             // Lay out and shape text while the GPU device (prewarmed on another thread
             // since tarve_start) finishes; prepare() then finds a clean layout.
-            let size = layout_viewport(&window, &mut app.tree);
+            let size = layout_viewport(&window, app.os.zoom, &mut app.tree);
             let _ = app.tree.compute(size.width, size.height);
             crate::stats::trace("layout");
             let graphics = Graphics::new_for(
@@ -3549,6 +3903,341 @@ impl App {
             self.events.push(state);
         }
     }
+    /// Device px per layout px: the display's scale times the content zoom.
+    fn content_scale(&self, window: &Window) -> f64 {
+        window.scale_factor() * self.os.zoom
+    }
+    /// The aspect ratio with the client size limits the window has.
+    fn aspect_limits(&self, ratio: f64) -> os_window::AspectLimits {
+        let options = &self.document.window;
+        os_window::AspectLimits {
+            ratio,
+            min: [options.min_width, options.min_height],
+            max: [
+                options.max_width.unwrap_or(f64::INFINITY),
+                options.max_height.unwrap_or(f64::INFINITY),
+            ],
+        }
+    }
+    /// What the window options ask of the OS past winit's attributes, as the window opens;
+    /// what this platform cannot do is reported (`error`, not fatal).
+    fn apply_window_features(&mut self, window: &Window) {
+        let options = &self.document.window;
+        let mut results = vec![os_window::check_max_size(
+            options.max_width,
+            options.max_height,
+        )];
+        if options.click_through {
+            results.push(os_window::set_click_through(
+                window,
+                true,
+                options.opacity.unwrap_or(1.0),
+            ));
+        }
+        if options.content_protection {
+            results.push(os_window::set_content_protection(window, true));
+        }
+        if options.all_workspaces {
+            results.push(os_window::set_all_workspaces(
+                window,
+                true,
+                options.skip_taskbar,
+            ));
+        }
+        if let Some(ratio) = options.aspect_ratio {
+            results.push(os_window::set_aspect_limits(
+                window,
+                Some(self.aspect_limits(ratio)),
+            ));
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Some((_, owner)) = &self.os.owner {
+            results.push(os_window::set_owner(window, *owner));
+        }
+        for message in results.into_iter().filter_map(Result::err) {
+            self.events.push(crate::protocol::nonfatal_error(message));
+        }
+    }
+    /// `windowLimits`: the largest client size and kept aspect ratio, from now on.
+    fn set_window_limits(
+        &mut self,
+        max_width: Option<f64>,
+        max_height: Option<f64>,
+        aspect_ratio: Option<f64>,
+    ) {
+        let options = &mut self.document.window;
+        let (min_width, min_height) = (options.min_width, options.min_height);
+        options.max_width = max_width.map(|width| width.max(min_width));
+        options.max_height = max_height.map(|height| height.max(min_height));
+        options.aspect_ratio = aspect_ratio;
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let options = &self.document.window;
+        window.set_max_inner_size(max_inner_size(options.max_width, options.max_height));
+        let limits = aspect_ratio.map(|ratio| self.aspect_limits(ratio));
+        for result in [
+            os_window::check_max_size(max_width, max_height),
+            os_window::set_aspect_limits(&window, limits),
+        ] {
+            if let Err(message) = result {
+                self.events.push(crate::protocol::nonfatal_error(message));
+            }
+        }
+        // The window as it is now takes the new ratio too (its width stays).
+        if let Some(ratio) = aspect_ratio
+            && !os_window::wayland(&window)
+            && !window.is_maximized()
+            && window.fullscreen().is_none()
+        {
+            let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+            let (width, height) = os_window::fit_aspect(size.width, size.height, Some(ratio));
+            if (height - size.height).abs() >= 1.0 {
+                let _ = window.request_inner_size(LogicalSize::new(width, height));
+            }
+        }
+    }
+    /// `windowFeatures`: pointer pass-through, capture protection, every workspace and the
+    /// zoom keys; each one that changed is applied.
+    fn set_window_features(
+        &mut self,
+        click_through: bool,
+        content_protection: bool,
+        all_workspaces: bool,
+        zoom_shortcuts: bool,
+    ) {
+        let options = &mut self.document.window;
+        options.zoom_shortcuts = zoom_shortcuts;
+        let before = (
+            options.click_through,
+            options.content_protection,
+            options.all_workspaces,
+        );
+        (
+            options.click_through,
+            options.content_protection,
+            options.all_workspaces,
+        ) = (click_through, content_protection, all_workspaces);
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let options = &self.document.window;
+        let mut results = Vec::new();
+        if before.0 != click_through {
+            results.push(os_window::set_click_through(
+                &window,
+                click_through,
+                options.opacity.unwrap_or(1.0),
+            ));
+        }
+        if before.1 != content_protection {
+            results.push(os_window::set_content_protection(
+                &window,
+                content_protection,
+            ));
+        }
+        if before.2 != all_workspaces {
+            results.push(os_window::set_all_workspaces(
+                &window,
+                all_workspaces,
+                options.skip_taskbar,
+            ));
+        }
+        for message in results.into_iter().filter_map(Result::err) {
+            self.events.push(crate::protocol::nonfatal_error(message));
+        }
+    }
+    /// The content zoom: everything is laid out and drawn again at it, and the app hears of it.
+    fn set_zoom(&mut self, zoom: f64) {
+        if (zoom - self.os.zoom).abs() < 1e-9 {
+            return;
+        }
+        self.tree.zoom_pointer(zoom / self.os.zoom);
+        self.os.zoom = zoom;
+        self.document.window.zoom = Some(zoom);
+        self.tree.dirty.layout = true;
+        self.tree.dirty.full = true;
+        self.tree.dirty.paint = true;
+        self.tree.dirty.full_paint = true;
+        self.sync_overlay_area();
+        self.events.push(json!({"type": "zoom", "zoom": zoom}));
+        self.redraw();
+    }
+    /// `windowIcon`: the window's own icon from now on.
+    fn set_window_icon(&mut self, icon: Option<crate::byte_handles::Payload>) {
+        let icons = match icon.as_ref().map(window_icons).transpose() {
+            Ok(icons) => icons,
+            Err(message) => {
+                self.events
+                    .push(crate::protocol::nonfatal_error(format!("icon: {message}")));
+                return;
+            }
+        };
+        if let Some(window) = &self.window
+            && let Err(message) = os_window::set_icon(window, icons)
+        {
+            self.events.push(crate::protocol::nonfatal_error(message));
+        }
+    }
+    /// `windowEvents`: from now on, `windowChange` reports the window's changes from how it is
+    /// now; where the system does not tell some of them, the app is told which.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn set_window_events(&mut self, enabled: bool) {
+        self.os.changes_wanted = enabled;
+        self.os.shape = None;
+        if !enabled {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.window.clone() {
+            self.watch_window_state(&window);
+        }
+        self.sync_window_changes();
+    }
+    /// macOS and Android: winit tells of no minimize or restore there (an Android window is not
+    /// placed either), so `windowChange` is not reported, which the app is told as it listens.
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    fn set_window_events(&mut self, enabled: bool) {
+        if enabled {
+            self.events.push(crate::protocol::nonfatal_error(
+                os_window::unsupported_here("windowChange"),
+            ));
+        }
+    }
+    /// Linux: X11 tells of minimizing and restoring only through the window's state, which a
+    /// thread watches; Wayland does not tell at all, which the app is told.
+    #[cfg(target_os = "linux")]
+    fn watch_window_state(&mut self, window: &Window) {
+        if os_window::wayland(window) {
+            self.events.push(crate::protocol::nonfatal_error(
+                "windowChange: minimize, restore and move are not reported on Wayland: the compositor does not tell a window that it is minimized or where it is",
+            ));
+        } else if !self.os.state_watched {
+            let proxy = CommandProxy {
+                proxy: self.event_proxy.clone(),
+                window: self.events.window.clone(),
+            };
+            match os_window::watch_state(window, proxy) {
+                Ok(()) => self.os.state_watched = true,
+                Err(message) => self.events.push(crate::protocol::nonfatal_error(format!(
+                    "windowChange: minimize and restore: {message}"
+                ))),
+            }
+        }
+    }
+    /// Reports what changed since the window was last looked at (`windowChange`): shown,
+    /// hidden, minimized, restored, maximized, unmaximized, moved.
+    fn sync_window_changes(&mut self) {
+        if !self.os.changes_wanted {
+            return;
+        }
+        let Some(window) = &self.window else {
+            return;
+        };
+        let now = os_window::window_shape(window, !self.parked);
+        let Some(before) = self.os.shape else {
+            self.os.shape = Some(now);
+            return;
+        };
+        let (changes, kept) = os_window::window_changes(before, now);
+        self.os.shape = Some(kept);
+        for change in changes {
+            let mut event = json!({"type": "windowChange", "change": change});
+            if change == "move"
+                && let Some((x, y)) = kept.position
+            {
+                event["x"] = json!(x);
+                event["y"] = json!(y);
+            }
+            self.events.push(event);
+        }
+    }
+    /// Lays the tree out at `width` × `height` layout px, wherever that runs (a frame, a hidden
+    /// window, assistive technology, `layout`); what the window answers the system from the
+    /// layout follows it.
+    fn compute_layout(&mut self, width: f32, height: f32) -> Result<(), String> {
+        let computed = self.tree.compute(width, height);
+        #[cfg(target_os = "windows")]
+        self.sync_maximize_button();
+        computed
+    }
+    /// Windows: hands the window procedure the TitleBar's maximize button (client px) as each
+    /// layout or scale places it, so Windows 11 shows its snap layouts over it.
+    #[cfg(target_os = "windows")]
+    fn sync_maximize_button(&mut self) {
+        let options = &self.document.window;
+        if options.decorations || !options.resizable {
+            return;
+        }
+        let Some(window) = &self.window else {
+            return;
+        };
+        let scale = self.content_scale(window);
+        let read = Some((self.tree.layouts, scale));
+        if self.os.maximize_button_read == read {
+            return;
+        }
+        self.os.maximize_button_read = read;
+        let button = self.tree.maximize_button_rect().map(|rect| {
+            [
+                (rect.x0 * scale).round() as i32,
+                (rect.y0 * scale).round() as i32,
+                (rect.x1 * scale).round() as i32,
+                (rect.y1 * scale).round() as i32,
+            ]
+        });
+        if button != self.os.maximize_button {
+            os_window::set_maximize_button(window, button);
+            if button.is_some() != self.os.maximize_button.is_some() {
+                install_dpi_scaled_size(window, self.is_main, button.is_some());
+            }
+            self.os.maximize_button = button;
+        }
+    }
+    /// A popup opens next to its anchor, inside the work area of the anchor's monitor.
+    fn place_popup(&self, event_loop: &ActiveEventLoop, window: &Window, anchor: [f64; 4]) {
+        let scale = window.scale_factor();
+        let size = (
+            self.document.window.width * scale,
+            self.document.window.height * scale,
+        );
+        let center = (anchor[0] + anchor[2] / 2.0, anchor[1] + anchor[3] / 2.0);
+        let monitor = event_loop
+            .available_monitors()
+            .find(|monitor| {
+                let (position, extent) = (monitor.position(), monitor.size());
+                center.0 >= f64::from(position.x)
+                    && center.1 >= f64::from(position.y)
+                    && center.0 < f64::from(position.x) + f64::from(extent.width)
+                    && center.1 < f64::from(position.y) + f64::from(extent.height)
+            })
+            .or_else(|| event_loop.primary_monitor());
+        let work = monitor.map(|monitor| match crate::window_ext::work_area(&monitor) {
+            Some((x, y, width, height)) => [
+                f64::from(x),
+                f64::from(y),
+                f64::from(width),
+                f64::from(height),
+            ],
+            None => {
+                let (position, extent) = (monitor.position(), monitor.size());
+                os_window::monitor_work_area(
+                    [
+                        f64::from(position.x),
+                        f64::from(position.y),
+                        f64::from(extent.width),
+                        f64::from(extent.height),
+                    ],
+                    os_window::desktop_work_area(),
+                )
+            }
+        });
+        let (x, y) = match work {
+            Some(work) => os_window::popup_position(anchor, size, work),
+            None => (anchor[0], anchor[1] + anchor[3]),
+        };
+        window.set_outer_position(PhysicalPosition::new(x.round(), y.round()));
+    }
     #[cfg(target_os = "windows")]
     fn apply_menu_bar(
         &mut self,
@@ -3600,7 +4289,7 @@ impl App {
         self.window
             .as_ref()
             .and_then(|window| {
-                let scale = window.scale_factor();
+                let scale = self.content_scale(window);
                 os_cursor_in_client(window).map(|(x, y)| (x / scale, y / scale))
             })
             .unwrap_or(self.tree.mouse)
@@ -3720,13 +4409,16 @@ impl App {
         let Some(window) = &self.window else {
             return Ok(false);
         };
-        let scale = window.scale_factor();
+        // The display's scale (what the frame's resolution follows), and the content's: with
+        // the zoom, what one layout px is drawn at.
+        let dpi = window.scale_factor();
+        let scale = dpi * self.os.zoom;
         let physical = window.inner_size();
         // Minimized: nothing to paint, and D3D11 cannot size targets to zero.
         if physical.width == 0 || physical.height == 0 || window.is_minimized().unwrap_or(false) {
             return Ok(false);
         }
-        let size = layout_viewport(window, &mut self.tree);
+        let size = layout_viewport(window, self.os.zoom, &mut self.tree);
         // Only D3D11 paints released images (from their textures); any other
         // renderer, e.g. after a fallback, needs the pixels back.
         let d3d11 = {
@@ -3762,7 +4454,7 @@ impl App {
                 GraphicsState::Ready(graphics) => Some(&mut **graphics),
                 _ => None,
             },
-            scale * crate::renderer::render_scale(scale),
+            scale * crate::renderer::render_scale(dpi),
         );
         profile_phase("scene", false);
         if has_scenes {
@@ -3805,8 +4497,8 @@ impl App {
                 }
                 if !retained_prepared {
                     let (width, height) =
-                        crate::renderer::scaled_size(physical.width, physical.height, scale);
-                    let device_scale = scale * crate::renderer::render_scale(scale);
+                        crate::renderer::scaled_size(physical.width, physical.height, dpi);
+                    let device_scale = scale * crate::renderer::render_scale(dpi);
                     retained_prepared = graphics
                         .prepare_cpu_frame(width, height, device_scale, |target| {
                             tree.paint(device_scale, target)
@@ -3816,8 +4508,8 @@ impl App {
             }
             // Parked: nothing to show, and no scene to keep in memory.
             if !retained_prepared && !self.parked {
-                let device_scale = scale * crate::renderer::render_scale(scale);
-                let size = crate::renderer::scaled_size(physical.width, physical.height, scale);
+                let device_scale = scale * crate::renderer::render_scale(dpi);
+                let size = crate::renderer::scaled_size(physical.width, physical.height, dpi);
                 self.glass = crate::glass::paint_scene(
                     &mut self.tree,
                     device_scale,
@@ -3870,6 +4562,9 @@ impl App {
         for message in self.tree.warnings.drain(..) {
             self.events.push(error(message));
         }
+        // This layout, or the window's first one (before it had a window to hand it to).
+        #[cfg(target_os = "windows")]
+        self.sync_maximize_button();
         Ok(content_changed)
     }
 
@@ -4134,9 +4829,13 @@ impl App {
                 && target.is_some()
                 && let Some(rect) = self.tree.ime_cursor_area()
             {
+                let scale = self.content_scale(&window);
                 window.set_ime_cursor_area(
-                    LogicalPosition::new(rect.x0, rect.y0),
-                    LogicalSize::new(rect.width().max(1.0), rect.height().max(1.0)),
+                    PhysicalPosition::new(rect.x0 * scale, rect.y0 * scale),
+                    winit::dpi::PhysicalSize::new(
+                        rect.width().max(1.0) * scale,
+                        rect.height().max(1.0) * scale,
+                    ),
                 );
             }
         }
@@ -4149,12 +4848,15 @@ impl App {
         if window.is_maximized() || window.fullscreen().is_some() {
             return None;
         }
-        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        let size = window
+            .inner_size()
+            .to_logical::<f64>(self.content_scale(window));
         let (x, y) = self.tree.mouse;
         if x < 0.0 || y < 0.0 || x > size.width || y > size.height {
             return None;
         }
-        let edge = 6.0;
+        // 6 px of the display, whatever the content zoom.
+        let edge = 6.0 / self.os.zoom;
         let left = x <= edge;
         let right = x >= size.width - edge;
         let top = y <= edge;
@@ -4187,7 +4889,7 @@ impl App {
         let Some((x, y)) = os_cursor_in_client(window) else {
             return vec![];
         };
-        let scale = window.scale_factor();
+        let scale = self.content_scale(window);
         let (x, y) = (x / scale, y / scale);
         if self.tree.hovered.is_some()
             && (self.tree.mouse.0 - x).abs() < 0.5
@@ -4324,9 +5026,11 @@ impl ApplicationHandler<Command> for App {
             self.events.push(error(format!("window icon: {message}")));
         }
         let icon = icon.and_then(Result::ok);
+        let (width, height) =
+            os_window::fit_aspect(options.width, options.height, options.aspect_ratio);
         let mut attributes = Window::default_attributes()
             .with_title(&options.title)
-            .with_inner_size(LogicalSize::new(options.width, options.height))
+            .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(options.min_width, options.min_height))
             .with_resizable(options.resizable)
             .with_decorations(options.decorations)
@@ -4340,6 +5044,25 @@ impl ApplicationHandler<Command> for App {
             attributes = attributes
                 .with_transparent(true)
                 .with_blur(options.backdrop.blurred());
+        }
+        if let Some(size) = max_inner_size(options.max_width, options.max_height) {
+            attributes = attributes.with_max_inner_size(size);
+        }
+        // Windows owns a window as it is created; X11 is told once it exists (`set_owner`).
+        #[cfg(target_os = "windows")]
+        if let Some(owner) = self
+            .os
+            .owner
+            .as_ref()
+            .and_then(|(_, owner)| os_window::owner_hwnd(*owner))
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes = attributes.with_owner_window(owner);
+        }
+        #[cfg(target_os = "linux")]
+        if options.modal {
+            use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+            attributes = attributes.with_x11_window_type(vec![WindowType::Dialog]);
         }
         // Windows: a small title-bar icon and a large taskbar one. Elsewhere the
         // one window icon (X11 _NET_WM_ICON) serves every size, so it is the large one.
@@ -4393,7 +5116,7 @@ impl ApplicationHandler<Command> for App {
                     {
                         self.memory_stages.record("graphics");
                         self.graphics = GraphicsState::Ready(Box::new(graphics));
-                        install_dpi_scaled_size(&window, self.is_main);
+                        install_dpi_scaled_size(&window, self.is_main, false);
                         activation::install(&window, self.document.window.activation);
                         self.window = Some(window.clone());
                         #[cfg(target_os = "linux")]
@@ -4408,11 +5131,13 @@ impl ApplicationHandler<Command> for App {
                         }
                         self.sync_custom_window_chrome();
                         if let Some(opacity) = self.document.window.opacity
-                            && let Err(message) = crate::window_ext::set_opacity(&window, opacity)
+                            && let Err(message) =
+                                crate::window_ext::set_opacity(&window, opacity, false)
                         {
                             self.events
                                 .push(error(format!("window opacity: {message}")));
                         }
+                        self.apply_window_features(&window);
                         if let Err(error) = self.prepare() {
                             self.handle_render_error(event_loop, error);
                             return;
@@ -4699,7 +5424,11 @@ impl ApplicationHandler<Command> for App {
             Command::WindowOpacity { opacity } => {
                 self.document.window.opacity = Some(opacity);
                 if let Some(window) = &self.window
-                    && let Err(message) = crate::window_ext::set_opacity(window, opacity)
+                    && let Err(message) = crate::window_ext::set_opacity(
+                        window,
+                        opacity,
+                        self.document.window.click_through,
+                    )
                 {
                     self.events
                         .push(error(format!("window opacity: {message}")));
@@ -4757,6 +5486,30 @@ impl ApplicationHandler<Command> for App {
                     self.events.push(error(format!("appBar: {message}")));
                 }
             }
+            Command::WindowLimits {
+                max_width,
+                max_height,
+                aspect_ratio,
+            } => self.set_window_limits(max_width, max_height, aspect_ratio),
+            Command::WindowFeatures {
+                click_through,
+                content_protection,
+                all_workspaces,
+                zoom_shortcuts,
+            } => self.set_window_features(
+                click_through,
+                content_protection,
+                all_workspaces,
+                zoom_shortcuts,
+            ),
+            Command::WindowZoom { zoom } => {
+                self.set_zoom(zoom);
+                // Every bound assistive technology reads moved with it.
+                accessibility_changed = true;
+            }
+            Command::WindowIcon { icon } => self.set_window_icon(icon),
+            Command::WindowEvents { enabled } => self.set_window_events(enabled),
+            Command::WindowStateChanged => self.sync_window_changes(),
             Command::Screens { request_id } => {
                 let mut answer = crate::window_ext::screens(event_loop, self.window.as_deref());
                 answer["type"] = json!("screens");
@@ -5175,7 +5928,7 @@ impl ApplicationHandler<Command> for App {
                 let size = self
                     .window
                     .as_ref()
-                    .map(|window| layout_viewport(window, &mut self.tree))
+                    .map(|window| layout_viewport(window, self.os.zoom, &mut self.tree))
                     .filter(|size| size.width > 0.0 && size.height > 0.0)
                     .map(|size| (size.width, size.height))
                     // Before the window was ever laid out the requested size stands in.
@@ -5183,7 +5936,7 @@ impl ApplicationHandler<Command> for App {
                         self.document.window.width as f32,
                         self.document.window.height as f32,
                     ));
-                match self.tree.compute(size.0, size.1) {
+                match self.compute_layout(size.0, size.1) {
                     Ok(()) => {
                         let events = self.tree.take_layout_events();
                         self.emit(events);
@@ -5203,7 +5956,8 @@ impl ApplicationHandler<Command> for App {
                     return;
                 }
                 if let Some(window) = &self.window {
-                    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+                    let scale = self.content_scale(window);
+                    let size = window.inner_size().to_logical::<f64>(scale);
                     let frames = match &self.graphics {
                         GraphicsState::Ready(graphics) => graphics.frames(),
                         GraphicsState::Recovering(recovery) => recovery.checkpoint.frames,
@@ -5240,7 +5994,7 @@ impl ApplicationHandler<Command> for App {
                     self.events.push(json!({"type":"inspect", "requestId":request_id, "snapshot": {
                         "editMenu": edit_menu, "touchSelection": touch_selection,
                         "frames": frames, "fps": fps, "layouts":self.tree.layouts, "shapes":self.tree.text.shapes, "paints":self.tree.paints,
-                        "hovered":self.tree.hovered, "focused":self.tree.focused, "nodes":self.tree.snapshots(), "width":size.width, "height":size.height, "scale":window.scale_factor(),
+                        "hovered":self.tree.hovered, "focused":self.tree.focused, "nodes":self.tree.snapshots(), "width":size.width, "height":size.height, "scale":scale, "zoom":self.os.zoom,
                         "layoutNodes":self.tree.layout_node_count(), "layoutNodesCreated":self.tree.layout_nodes_created, "measureCalls":self.tree.measure_calls, "paintedNodes":self.tree.painted_nodes,
                         "activeMotions":self.tree.active_motion_count(), "glyphRasterizations": glyph_rasterizations,
                         "videoLayers": video_layers.0, "videoLayerError": video_layers.1, "windowAlpha": window_alpha, "renderer": renderer,
@@ -5681,7 +6435,7 @@ impl ApplicationHandler<Command> for App {
             let scale = self
                 .window
                 .as_ref()
-                .map_or(1.0, |window| window.scale_factor());
+                .map_or(1.0, |window| self.content_scale(window));
             self.tree
                 .set_double_click(pointer::system_double_click(scale));
         }
@@ -5736,6 +6490,7 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::Moved(_) => {
                 self.sync_display_rate();
                 self.sync_window_state();
+                self.sync_window_changes();
                 if let GraphicsState::Ready(graphics) = &self.graphics {
                     graphics.follow_popups();
                 }
@@ -5796,6 +6551,7 @@ impl ApplicationHandler<Command> for App {
                 }
                 self.sync_custom_window_chrome_state();
                 self.sync_window_state();
+                self.sync_window_changes();
                 accessibility_changed = true;
             }
             WindowEvent::ScaleFactorChanged {
@@ -5950,7 +6706,7 @@ impl ApplicationHandler<Command> for App {
                         (-x as f64 * step, -y as f64 * step)
                     }
                     MouseScrollDelta::PixelDelta(p) => {
-                        let scale = self.window.as_ref().unwrap().scale_factor();
+                        let scale = self.content_scale(self.window.as_ref().unwrap());
                         (-p.x / scale, -p.y / scale)
                     }
                 };
@@ -6009,15 +6765,23 @@ impl ApplicationHandler<Command> for App {
                     self.altgr,
                     keyboard_layout::latin,
                 );
-                events = self.clipboard_shortcut(shortcut.command());
-                events.extend(key_press(
-                    &mut self.tree,
-                    &self.hotkeys,
-                    &shortcut,
-                    self.modifiers,
-                    event.repeat,
-                    event.text.as_deref(),
-                ));
+                // `zoomShortcuts`: Ctrl with =, + or - zooms the content, Ctrl+0 resets it, as
+                // in browsers, before anything else takes the key.
+                if self.document.window.zoom_shortcuts
+                    && let Some(step) = os_window::zoom_key(shortcut.command(), self.modifiers)
+                {
+                    self.set_zoom(os_window::zoom_step(self.os.zoom, step));
+                } else {
+                    events = self.clipboard_shortcut(shortcut.command());
+                    events.extend(key_press(
+                        &mut self.tree,
+                        &self.hotkeys,
+                        &shortcut,
+                        self.modifiers,
+                        event.repeat,
+                        event.text.as_deref(),
+                    ));
+                }
                 accessibility_changed = true;
             }
             WindowEvent::Ime(Ime::Enabled) => {
@@ -6047,6 +6811,8 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::Focused(true) => {
                 events.push(json_event!({"type":"windowFocus", "focused":true}));
+                // Whether or not its anchor was found.
+                self.os.popup_focused = self.document.window.popup.is_some();
                 self.tree.set_window_focused(true);
                 // The work area may have changed meanwhile (the taskbar moved or resized).
                 self.sync_overlay_area();
@@ -6078,6 +6844,10 @@ impl ApplicationHandler<Command> for App {
                 events.extend(self.tree.blur_events(blurred));
                 self.tree.set_window_focused(false);
                 accessibility_changed = true;
+                // A popup closes as the focus leaves it, as a menu does.
+                if std::mem::take(&mut self.os.popup_focused) {
+                    self.request_close(event_loop);
+                }
             }
             _ => {}
         }

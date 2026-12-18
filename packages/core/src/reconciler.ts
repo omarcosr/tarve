@@ -952,9 +952,15 @@ export function compileTree(
       selectedTheme = chooseTheme(p.theme);
       setRenderedTheme(selectedTheme);
       const width = p.width ?? 1120, height = p.height ?? 820;
-      // The default minimum never exceeds the requested size (a small widget stays small).
+      const limit = (value: unknown, name: string, least: number, most: number): number | undefined => {
+        if (value === undefined) return undefined;
+        if (typeof value !== "number" || !(value >= least && value <= most)) throw new RangeError(`Window ${name} must be a number from ${least} to ${most}`);
+        return value;
+      };
+      const maxWidth = limit(p.maxWidth, "maxWidth", 1, 32767), maxHeight = limit(p.maxHeight, "maxHeight", 1, 32767);
+      // The default minimum never exceeds the requested size (a small widget stays small) or the maximum.
       windowOptions = { title: p.title ?? "Tarve", width, height,
-        minWidth: p.minWidth ?? Math.min(780, width), minHeight: p.minHeight ?? Math.min(580, height),
+        minWidth: p.minWidth ?? Math.min(780, width, maxWidth ?? Infinity), minHeight: p.minHeight ?? Math.min(580, height, maxHeight ?? Infinity),
         background: resolveStyleString("background", p.style?.background ?? theme.colors.background, selectedTheme),
         decorations: !p.frameless, resizable: p.resizable ?? true, position: p.position ?? "center", debug,
           visible: visible && p.visible !== false };
@@ -964,6 +970,22 @@ export function compileTree(
           if (typeof p.opacity !== "number" || !Number.isFinite(p.opacity)) throw new RangeError("Window opacity must be a number from 0 to 1");
           if (p.opacity < 1) windowOptions.opacity = Math.max(0, p.opacity);
         }
+      if (maxWidth !== undefined) {
+        if (maxWidth < windowOptions.minWidth) throw new RangeError("Window maxWidth must not be below minWidth");
+        windowOptions.maxWidth = maxWidth;
+      }
+      if (maxHeight !== undefined) {
+        if (maxHeight < windowOptions.minHeight) throw new RangeError("Window maxHeight must not be below minHeight");
+        windowOptions.maxHeight = maxHeight;
+      }
+      const aspectRatio = limit(p.aspectRatio, "aspectRatio", 0.01, 100);
+      if (aspectRatio !== undefined) windowOptions.aspectRatio = aspectRatio;
+      const zoom = limit(p.zoom, "zoom", 0.25, 5);
+      if (zoom !== undefined && zoom !== 1) windowOptions.zoom = zoom;
+      if (p.clickThrough) windowOptions.clickThrough = true;
+      if (p.contentProtection) windowOptions.contentProtection = true;
+      if (p.allWorkspaces) windowOptions.allWorkspaces = true;
+      if (p.zoomShortcuts) windowOptions.zoomShortcuts = true;
       if (p.level && p.level !== "normal") windowOptions.level = p.level;
       if (p.maximized) windowOptions.maximized = true;
       if (p.skipTaskbar) windowOptions.skipTaskbar = true;

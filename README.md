@@ -818,6 +818,23 @@ In Go: `app.RegisterHotkey("Ctrl+K", toggle, tarve.HotkeyOptions{WhileModal: tru
 
 Other `AppHandle` APIs include `update`, `close`, `focus`, `scrollToItem`, event listeners, debug inspection, and deterministic screen capture.
 
+### Window behaviour
+
+```tsx
+<Window title="Player" width={640} maxWidth={1920} maxHeight={1080} aspectRatio={16 / 9} zoomShortcuts>
+```
+
+- **Limits:** `maxWidth`/`maxHeight` cap the size the user can drag the window to, as `minWidth`/`minHeight` floor it; `aspectRatio` keeps client width over height while the user resizes (the window opens at `width` and the matching height). Windows and X11; Wayland has no protocol for a ratio, so it reports an `error` there (a main window with `aspectRatio` or `allWorkspaces` opens through XWayland on a Wayland session that has it, as `skipTaskbar` does).
+- **State changes:** `app.onWindowChange(({ change, x, y }) => …)` hears `minimize`, `restore`, `maximize`, `unmaximize`, `show`, `hide` and `move` (outer top-left in screen px), whoever caused them. Native watches only while a listener is registered. Wayland tells a window neither that it is minimized nor where it is: there only `maximize`, `unmaximize`, `show` and `hide` come, and the app gets an `error` naming the rest. macOS and Android report none: the app gets an "unsupported" `error` as a listener registers.
+- **Icon:** `app.setIcon(path)` changes the window's title-bar and taskbar icon (Windows, X11); `openWindow(view, { icon })` gives another window its own. Wayland and macOS show the app's icon on every window: there `setIcon`, and an `openWindow` icon other than the first window's, report an `error`.
+- **Child, modal and popup windows:** `app.openWindow(view, { child: true })` opens a window owned by the first one (above it, minimized and closed with it); `{ modal: true }` also blocks the owner's pointer and keyboard input until it closes (Windows disables the owner; a click there brings the modal forward). `{ popup: { anchor: "tray" } }` or `{ popup: { anchor: { x, y, width?, height?, physical? } } }` opens a frameless, topmost window without a taskbar button below the anchor (or above it where there is no room), inside the work area (on X11 the part of the monitor inside `_NET_WORKAREA`), and closes it as it loses the focus. On Linux the tray anchor is where the tray host last said the icon was clicked (StatusNotifierItem gives no icon position), else the pointer: a tray popup opened later without a click (from a shortcut, say) appears at that last click point, which stays there after the panel moves, until the next click. Wayland cannot set an owner or place a popup: the window opens unowned where the compositor puts it, and the app gets an `error` (a modal still blocks its owner's input).
+- **Click-through, capture protection, every workspace:** `clickThrough` lets the pointer through to what is below (Windows, X11, Wayland). `contentProtection` leaves the window out of screenshots and recordings on Windows (`SetWindowDisplayAffinity`); Linux has no such request for X11 or Wayland clients, so there it reports an `error`. `allWorkspaces` shows the window on every virtual desktop: sticky on X11, a tool window (no taskbar button or Alt+Tab entry) on Windows; Wayland reports an `error`.
+- **Content zoom:** `zoom` (0.25–5) or `app.setZoom(z)` lays out and draws the content that much larger, as browser page zoom, without resizing the window; `zoomShortcuts` adds Ctrl+=, Ctrl+- and Ctrl+0. `app.zoom()` and `app.onZoomChange` follow every change.
+
+macOS is not a shipped target: there `aspectRatio`, `contentProtection`, `allWorkspaces`, `setIcon`, `onWindowChange` and child or modal owners report an "unsupported" `error`, and a tray popup has no anchor to open at; the maximum size, `clickThrough`, zoom, point popups and the modal input block use winit's portable calls. An Android window fills the screen: there `maxWidth`/`maxHeight`, `clickThrough`, `aspectRatio`, `contentProtection`, `allWorkspaces`, `setIcon` and `onWindowChange` report an "unsupported" `error`; zoom works.
+
+In Go: Window props `maxWidth`, `maxHeight`, `aspectRatio`, `clickThrough`, `contentProtection`, `allWorkspaces`, `zoom` and `zoomShortcuts`; `app.OnWindowChange`, `app.SetIcon`, `app.SetZoom`, `app.Zoom` and `app.OnZoomChange`. The Go host opens one window, so it has no child, modal or popup windows.
+
 ### Notifications
 
 `app.notify` shows a system notification with the same call and behavior on every platform. No tray icon is needed:
@@ -1007,7 +1024,7 @@ Render `TitleBar` inside `Window` to opt into Tarve-managed window chrome:
 </Window>
 ```
 
-Tarve keeps native dragging, resize hit testing, and minimize/maximize/close behavior on supported platforms. Windows additionally applies Windows 11 corner and maximized/fullscreen border handling.
+Tarve keeps native dragging, resize hit testing, and minimize/maximize/close behavior on supported platforms. Windows additionally applies Windows 11 corner and maximized/fullscreen border handling, and answers the system's hit test over the TitleBar's maximize button as its own maximize button, so hovering it shows Windows 11's snap layouts.
 
 ## Icons
 

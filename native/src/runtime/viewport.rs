@@ -6,8 +6,13 @@ use super::*;
 /// cutout and the keyboard cover the rest of the activity's surface. Edge-to-edge (API 35)
 /// the content rect is the whole window and the window insets (`android::insets`) say what
 /// covers it; before, the content rect excludes the bars and the keyboard (`adjustResize`).
-pub(super) fn layout_viewport(window: &Window, tree: &mut crate::tree::Tree) -> LogicalSize<f32> {
-    let scale = window.scale_factor();
+/// Logical px here are the display's scaled by the content `zoom`.
+pub(super) fn layout_viewport(
+    window: &Window,
+    zoom: f64,
+    tree: &mut crate::tree::Tree,
+) -> LogicalSize<f32> {
+    let scale = window.scale_factor() * zoom;
     let physical = window.inner_size();
     // Minimized, the client area is empty or a sliver (a window without a system
     // frame reports the ~160×40 rect of its minimized caption): the content keeps the size it had. Laying it out at that size let
@@ -176,7 +181,7 @@ impl App {
             })
             .flatten();
         graphics.set_beyond_area(area);
-        let scale = window.scale_factor();
+        let scale = window.scale_factor() * self.os.zoom;
         self.tree.set_overlay_area(area.map(|[x0, y0, x1, y1]| {
             vello::kurbo::Rect::new(
                 f64::from(x0) / scale,

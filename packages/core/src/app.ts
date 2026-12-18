@@ -1,4 +1,4 @@
-import type { AppBarEdge, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot } from "./protocol";
+import type { AppBarEdge, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, setEnvironment, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
@@ -101,6 +101,22 @@ function relaunchProgram(bridge: NativeBridge): Relauncher | undefined {
   if (!bridge.relaunch || LAUNCH_DIRECTORY === undefined) return undefined;
   return { start: () => bridge.relaunch!(LAUNCH_DIRECTORY) };
 }
+
+/** What a window opened with `openWindow` is to the first window: owned, modal, a popup. */
+const childWindowRelations = new WeakMap<NativeBridge, Pick<WindowOptions, "owner" | "modal" | "popup">>();
+
+/** A popup's anchor as native takes it; throws on anything else. */
+function popupAnchor(popup: WindowPopup): WindowPopup {
+  const anchor = popup?.anchor;
+  if (anchor === "tray") return { anchor };
+  // As native takes them: finite and under 1e7 either way.
+  const finite = (value: unknown, least: number) => typeof value === "number" && Number.isFinite(value) && value >= least && Math.abs(value) < 1e7;
+  if (typeof anchor !== "object" || anchor === null || !finite(anchor.x, -Infinity) || !finite(anchor.y, -Infinity)
+    || (anchor.width !== undefined && !finite(anchor.width, 0)) || (anchor.height !== undefined && !finite(anchor.height, 0))) {
+    throw new TypeError(`openWindow popup anchor must be "tray" or { x, y, width?, height?, physical? } with finite numbers under 1e7`);
+  }
+  return { anchor: { x: anchor.x, y: anchor.y, ...(anchor.width ? { width: anchor.width } : {}), ...(anchor.height ? { height: anchor.height } : {}), ...(anchor.physical ? { physical: true } : {}) } };
+}
 import { createPluginHost, type PluginHost } from "./plugins";
 import { quitOnSignal } from "./app/shutdown";
 import { createAppLifecycle, type AppLifecycle, type Relauncher } from "./app/quit";
@@ -122,8 +138,8 @@ export type { TrayAvailability, TrayMenuItem, TrayOptions, TrayHandle } from "./
 export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, FocusOptions, AnnounceOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent } from "./app/quit";
-export type { TextFieldHandle, WindowFocusChange } from "./app/types";
-import type { TextFieldHandle, WindowFocusChange } from "./app/types";
+export type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
+import type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
 import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions } from "./app/types";
 import { nativeDragData, imageOnly } from "./app/drag-data";
@@ -1051,6 +1067,18 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** The native window handle the `ready` event carried. */
   let windowHandle: string | undefined;
   const screensListeners = new Set<(screens: ScreenInfo[]) => void>();
+  /** `onWindowChange` listeners; native reports changes only while there are some (`windowEvents`). */
+  const windowChangeListeners = new Set<(change: WindowChange) => void>();
+  let windowEventsSent = false;
+  function syncWindowEvents(): void {
+    const wanted = windowChangeListeners.size > 0 && !ended;
+    if (wanted === windowEventsSent) return;
+    windowEventsSent = wanted;
+    sendInternal({ type: "windowEvents", enabled: wanted }, { source: "bridge", event: "windowEvents" });
+  }
+  /** The content zoom, as `zoom` events report it. */
+  let zoomFactor = 1;
+  const zoomListeners = new Set<(zoom: number) => void>();
 
   /** `requestAnimationFrame` callbacks for the next `frame` event, by handle. */
   let frameCallbacks = new Map<number, (time: number) => void>();
@@ -1180,6 +1208,18 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (event.type === "fullscreen" && event.fullscreen !== fullscreen) {
       fullscreen = event.fullscreen;
       for (const listener of [...fullscreenListeners]) listener(fullscreen);
+    }
+    if (event.type === "windowChange") {
+      const change: WindowChange = event.x !== undefined && event.y !== undefined ? { change: event.change, x: event.x, y: event.y } : { change: event.change };
+      for (const listener of [...windowChangeListeners]) {
+        try { listener(change); } catch (error) { reportError(error, { source: "listener", event: "windowChange" }); }
+      }
+    }
+    if (event.type === "zoom" && event.zoom !== zoomFactor) {
+      zoomFactor = event.zoom;
+      for (const listener of [...zoomListeners]) {
+        try { listener(zoomFactor); } catch (error) { reportError(error, { source: "listener", event: "zoom" }); }
+      }
     }
     if (event.type === "windowState" && rememberKey) {
       windowStateStore().set(rememberKey, { x: event.x, y: event.y, width: event.width, height: event.height, maximized: event.maximized, ...(event.physical ? { physical: true } : {}) });
@@ -1549,10 +1589,16 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     openWindow(windowView: () => VNode, windowOptions: OpenWindowOptions = {}): AppHandle {
       if (ended || closing) throw new Error("The app has closed");
-      const { id = `window-${++windowCount}`, rememberWindow, ...rest } = windowOptions;
+      const { id = `window-${++windowCount}`, rememberWindow, child, modal, popup, ...rest } = windowOptions;
       if (windows.has(id)) throw new Error(`Window '${id}' is already open`);
+      const relation = {
+        ...(child || modal ? { owner: "main" } : {}),
+        ...(modal ? { modal: true } : {}),
+        ...(popup ? { popup: popupAnchor(popup) } : {}),
+      };
       const childBridge = windowBridge(id);
       childWindowBridges.add(childBridge);
+      if (relation.owner || relation.popup) childWindowRelations.set(childBridge, relation);
       if (pluginHost) childPluginHosts.set(childBridge, pluginHost);
       childLifecycles.set(childBridge, lifecycle);
       return createApp(windowView, {
@@ -1662,6 +1708,31 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     setOpacity(opacity: number): void {
       if (typeof opacity !== "number" || !Number.isFinite(opacity)) throw new RangeError("setOpacity takes a number from 0 to 1");
       if (!ended) sendPublic({ type: "windowOpacity", opacity: Math.min(1, Math.max(0, opacity)) });
+    },
+    onWindowChange(listener: (change: WindowChange) => void): () => void {
+      windowChangeListeners.add(listener);
+      syncWindowEvents();
+      return () => {
+        windowChangeListeners.delete(listener);
+        syncWindowEvents();
+      };
+    },
+    setIcon(icon: string): void {
+      if (typeof icon !== "string" || !icon) throw new TypeError("setIcon takes an image path or data URL");
+      const bytes = iconBytes(icon);
+      if (!bytes.length) throw new TypeError(`setIcon: ${icon.startsWith("data:") ? "the data URL" : icon} is empty`);
+      if (!ended) sendPublic({ type: "windowIcon", icon: new NativeBytes(bytes, undefined, true) });
+    },
+    setZoom(zoom: number): void {
+      if (typeof zoom !== "number" || !(zoom >= 0.25 && zoom <= 5)) throw new RangeError("setZoom takes a number from 0.25 to 5");
+      if (!ended) sendPublic({ type: "windowZoom", zoom });
+    },
+    zoom(): number {
+      return zoomFactor;
+    },
+    onZoomChange(listener: (zoom: number) => void): () => void {
+      zoomListeners.add(listener);
+      return () => { zoomListeners.delete(listener); };
     },
     appBar(edge: AppBarEdge | null, appBarOptions: { size?: number; overlap?: number } = {}): void {
       if (edge !== null && !(["top", "bottom", "left", "right"] as unknown[]).includes(edge)) throw new RangeError(`appBar edge must be "top", "bottom", "left", "right" or null`);
@@ -1961,8 +2032,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       reportError(error, { source: "bridge", event: "rememberWindow" });
     }
   }
+  const relation = options.bridge && childWindowRelations.get(options.bridge);
+  if (relation) committed.document.window = { ...committed.document.window, ...relation };
   try {
     const fonts = options.fontFaces?.map(path => new NativeBytes(readFileSync(nativeAssetPath(path)), undefined, true));
+    zoomFactor = committed.document.window.zoom ?? 1;
     bridge.start(fonts?.length ? { ...committed.document, fonts } : committed.document, onNativeEvent);
     syncMedia();
     syncBindings(committed);

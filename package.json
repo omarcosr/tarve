@@ -166,6 +166,7 @@
     "smoke:file-drop": "bun run build:native && bun scripts/smoke-file-drop.tsx",
     "smoke:single-instance": "bun run build:native && bun scripts/smoke-single-instance.tsx",
     "smoke:window-state": "bun run build:native && bun scripts/smoke-window-state.tsx",
+    "smoke:window-os": "bun run build:native && bun scripts/smoke-window-os.tsx",
     "smoke:menu-bar": "bun run build:native && bun scripts/smoke-menu-bar.tsx",
     "test:css-layout": "bun run build:native && bun run setup:examples && bun scripts/css-layout-parity.ts check",
     "smoke:text": "bun run build:native && bun run setup:examples && bun scripts/smoke-text.tsx",

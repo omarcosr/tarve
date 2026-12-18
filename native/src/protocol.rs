@@ -1636,6 +1636,68 @@ pub struct WindowOptions {
     /// The app theme's scheme, which `prefers-color-scheme` in SVGs reads.
     #[serde(default)]
     pub color_scheme: ColorScheme,
+    /// The largest client size the user can resize the window to (logical px); absent: none.
+    #[serde(default)]
+    pub max_width: Option<f64>,
+    #[serde(default)]
+    pub max_height: Option<f64>,
+    /// Client width over height, kept while the user resizes the window (Windows, X11).
+    #[serde(default)]
+    pub aspect_ratio: Option<f64>,
+    /// Pointer input goes through the window to whatever is below it.
+    #[serde(default)]
+    pub click_through: bool,
+    /// Screen capture and recording leave the window out (Windows).
+    #[serde(default)]
+    pub content_protection: bool,
+    /// Shown on every workspace (X11) or virtual desktop (Windows).
+    #[serde(default)]
+    pub all_workspaces: bool,
+    /// Content zoom: layout and text are scaled by it on top of the display scale.
+    #[serde(default)]
+    pub zoom: Option<f64>,
+    /// Ctrl+= / Ctrl++, Ctrl+- and Ctrl+0 zoom in, out and back to 1.
+    #[serde(default)]
+    pub zoom_shortcuts: bool,
+    /// The window that owns this one (`"main"` or an `openWindow` id): it stays above it,
+    /// minimizes with it and closes with it.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// With `owner`: no input reaches the owner until this window closes.
+    #[serde(default)]
+    pub modal: bool,
+    /// An OS popup: placed at its anchor on screen and closed when it loses the focus.
+    #[serde(default)]
+    pub popup: Option<WindowPopup>,
+}
+
+/// Where a popup window opens: next to the app's tray icon, or a screen point or rectangle.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct WindowPopup {
+    pub anchor: PopupAnchor,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum PopupAnchor {
+    Named(PopupAnchorName),
+    /// Logical px of the primary monitor, or physical screen px with `physical`.
+    Rect {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        width: f64,
+        #[serde(default)]
+        height: f64,
+        #[serde(default)]
+        physical: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PopupAnchorName {
+    Tray,
 }
 
 /// Light or dark, as CSS `prefers-color-scheme`.
@@ -2136,6 +2198,47 @@ pub enum Command {
         #[serde(default, rename = "keepInactive")]
         keep_inactive: bool,
     },
+    /// The client area's largest size and kept aspect ratio; each absent: none.
+    #[serde(rename_all = "camelCase")]
+    WindowLimits {
+        #[serde(default)]
+        max_width: Option<f64>,
+        #[serde(default)]
+        max_height: Option<f64>,
+        #[serde(default)]
+        aspect_ratio: Option<f64>,
+    },
+    /// Pointer pass-through, capture protection, every workspace and the zoom keys, all of
+    /// them at once.
+    #[serde(rename_all = "camelCase")]
+    WindowFeatures {
+        #[serde(default)]
+        click_through: bool,
+        #[serde(default)]
+        content_protection: bool,
+        #[serde(default)]
+        all_workspaces: bool,
+        #[serde(default)]
+        zoom_shortcuts: bool,
+    },
+    /// The content zoom (`WindowOptions::zoom`).
+    WindowZoom {
+        zoom: f64,
+    },
+    /// The window's own icon (PNG, ICO, JPEG or WebP bytes); `None` takes it off.
+    WindowIcon {
+        icon: Option<Payload>,
+    },
+    /// `windowChange` events (minimize, restore, maximize, unmaximize, show, hide, move)
+    /// while `enabled`.
+    WindowEvents {
+        enabled: bool,
+    },
+    /// The window manager changed the window's state where winit reports nothing
+    /// (an X11 window minimized or restored).
+    #[serde(skip)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    WindowStateChanged,
     /// Windows: dock the window as an AppBar on `edge` (`None` releases it).
     AppBar {
         edge: Option<AppBarEdge>,

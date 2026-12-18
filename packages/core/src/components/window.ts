@@ -48,6 +48,52 @@ export interface WindowProps extends ViewProps {
   /** The whole window's opacity, 0–1 (Windows and X11), applied by the system compositor. Can change while the app runs. */
   opacity?: number;
   /**
+   * The largest client size the user can resize the window to (logical px), as `minWidth`/`minHeight`
+   * are the smallest. Windows, X11, Wayland and macOS; an Android window fills the screen, so there
+   * the app gets an "unsupported" `error`. Can change while the app runs.
+   */
+  maxWidth?: number;
+  maxHeight?: number;
+  /**
+   * Client width over height (`16 / 9`), kept while the user resizes the window: the window opens
+   * at `width` and the height that keeps it. Windows and X11 (a window manager hint the common ones
+   * honour; a main window that sets it opens through XWayland on a Wayland session that has it);
+   * on Wayland, where no protocol asks the compositor for a ratio, the app gets an `error` saying
+   * so (an "unsupported" one on macOS and Android). Can change while the app runs.
+   */
+  aspectRatio?: number;
+  /**
+   * Pointer input goes through the window to whatever is below it (an overlay, a HUD): Windows
+   * (a transparent layered window), X11, Wayland (an empty input region) and macOS. Keyboard focus
+   * is unaffected. An Android window takes every touch: there the app gets an "unsupported"
+   * `error`. Can change while the app runs.
+   */
+  clickThrough?: boolean;
+  /**
+   * Screen capture and recording leave the window out (Windows `SetWindowDisplayAffinity`: Windows
+   * 10 2004 and later drop it from captures, earlier ones show it black). Linux has no way for a
+   * window to ask this (neither X11 nor Wayland), so there the app gets an `error` saying so (an
+   * "unsupported" one on macOS and Android). Can change while the app runs.
+   */
+  contentProtection?: boolean;
+  /**
+   * Show the window on every workspace: X11 makes it sticky; Windows puts a tool window (no taskbar
+   * button, no Alt+Tab entry) on every virtual desktop, so it gets that look too (a window that is
+   * already `skipTaskbar` is on every desktop). A main window that sets it opens through XWayland on
+   * a Wayland session that has it. On Wayland, where the compositor decides, and for a `child` or
+   * `modal` window (on its owner's desktop) the app gets an `error` (an "unsupported" one on macOS
+   * and Android). Can change while the app runs.
+   */
+  allWorkspaces?: boolean;
+  /**
+   * Content zoom (0.25–5, default 1): layout and text are laid out and drawn this much larger, as a
+   * browser's page zoom; the window keeps its size. `app.setZoom` changes it too, and
+   * `app.onZoomChange` hears every change.
+   */
+  zoom?: number;
+  /** Ctrl+= (or Ctrl++), Ctrl+- and Ctrl+0 zoom the content in, out and back to 1, as in browsers. Can change while the app runs. */
+  zoomShortcuts?: boolean;
+  /**
    * Make the window a desktop widget, `columns` × `rows` cells: frameless, below
    * every window (unless `level` says otherwise) and off the taskbar.
    * Windows: sized to the desktop icon grid; when dragged (give it a

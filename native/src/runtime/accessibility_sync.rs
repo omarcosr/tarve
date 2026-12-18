@@ -84,9 +84,9 @@ impl App {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        let scale = window.scale_factor();
-        let size = layout_viewport(window, &mut self.tree);
-        if let Err(message) = self.tree.compute(size.width, size.height) {
+        let scale = window.scale_factor() * self.os.zoom;
+        let size = layout_viewport(window, self.os.zoom, &mut self.tree);
+        if let Err(message) = self.compute_layout(size.width, size.height) {
             self.events.push(error(format!(
                 "Accessibility layout update failed: {message}"
             )));

@@ -187,12 +187,15 @@ impl App {
             )
         };
         let mut events = vec![];
+        // The drag's points are in the window's logical px: the content is zoomed past them.
+        let zoom = self.os.zoom;
+        let content = |(x, y): (f64, f64)| (x / zoom, y / zoom);
         if left {
             events.extend(self.tree.system_drag_leave());
         }
         if let Some(hover) = hover {
             events.extend(self.tree.system_drag_over(
-                hover.point,
+                content(hover.point),
                 hover.kinds,
                 hover.effects,
                 &hover.paths,
@@ -209,9 +212,12 @@ impl App {
                     rgba,
                     bytes: &bytes,
                 });
-            let (dropped_events, _) =
-                self.tree
-                    .system_drop(dropped.point, &dropped.data, dropped.effects, image);
+            let (dropped_events, _) = self.tree.system_drop(
+                content(dropped.point),
+                &dropped.data,
+                dropped.effects,
+                image,
+            );
             events.extend(dropped_events);
         }
         shared.borrow_mut().effect = self.tree.system_drop_effect();
@@ -273,7 +279,7 @@ impl App {
                     return;
                 }
             };
-            let scale = window.scale_factor();
+            let scale = window.scale_factor() * self.os.zoom;
             let pointer = self.tree.mouse;
             let drag_image = match drag_image {
                 Some(source) => match crate::tree::system_drag::image_source_rgba(&source) {

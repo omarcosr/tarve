@@ -93,7 +93,7 @@ impl App {
         if let Some(window) = self.window.clone() {
             crate::android::frame_rate::settle(&window);
             let before = self.tree.viewport;
-            layout_viewport(&window, &mut self.tree);
+            layout_viewport(&window, self.os.zoom, &mut self.tree);
             if self.tree.viewport != before {
                 self.tree.dirty.paint = true;
                 self.tree.dirty.full_paint = true;

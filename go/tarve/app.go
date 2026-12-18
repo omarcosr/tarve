@@ -212,6 +212,12 @@ type App struct {
 	// lifecycle holds the quit, session end, last window and relaunch handlers (quit.go).
 	lifecycle appLifecycle
 
+	windowChangeListeners []*func(WindowChange)
+	windowEventsSent      bool
+	// zoom is the content zoom, as zoom events report it.
+	zoom          float64
+	zoomListeners []*func(float64)
+
 	ready, closed chan struct{}
 	readyOnce     sync.Once
 
@@ -337,6 +343,10 @@ func startApp(view func() Child, options Options, bridge nativeBridge) (*App, er
 		}
 	}
 	a.committed, a.observed = tree, tree
+	a.zoom = 1
+	if zoom, ok := num(tree.Window["zoom"]); ok {
+		a.zoom = zoom
+	}
 	doc := a.encodeDocument(tree)
 	trace("encoded")
 	err = bridge.start(doc, a.windowIcon)
@@ -810,6 +820,9 @@ func (a *App) renderQueued() {
 	if a.committed.Window["title"] != next.Window["title"] {
 		a.sendInternal(S{"type": "windowTitle", "title": next.Window["title"]})
 	}
+	for _, command := range windowOptionCommands(a.committed.Window, next.Window) {
+		a.sendInternal(command)
+	}
 	scheme := func(w S) any {
 		if s, ok := w["colorScheme"]; ok {
 			return s
@@ -916,6 +929,8 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		reason, _ := ev["reason"].(string)
 		expired, _ := ev["expired"].(chan struct{})
 		a.sessionEnd(reason, expired)
+	case "windowChange", "zoom":
+		a.windowEvent(kind, ev)
 	case "tray", "trayMenu", "trayAvailability", "notificationClick":
 		ran := false
 		run := func(name string, fn func()) {

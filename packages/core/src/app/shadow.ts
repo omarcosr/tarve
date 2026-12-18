@@ -82,6 +82,22 @@ export function windowOptionCommands(previous: WindowOptions, next: WindowOption
   if ((previous.opacity ?? 1) !== (next.opacity ?? 1)) commands.push({ type: "windowOpacity", opacity: next.opacity ?? 1 });
   if ((previous.colorScheme ?? "light") !== (next.colorScheme ?? "light")) commands.push({ type: "windowColorScheme", colorScheme: next.colorScheme ?? "light" });
   if (previous.title !== next.title) commands.push({ type: "windowTitle", title: next.title });
+  if (previous.maxWidth !== next.maxWidth || previous.maxHeight !== next.maxHeight || previous.aspectRatio !== next.aspectRatio) {
+    commands.push({
+      type: "windowLimits",
+      ...(next.maxWidth !== undefined ? { maxWidth: next.maxWidth } : {}),
+      ...(next.maxHeight !== undefined ? { maxHeight: next.maxHeight } : {}),
+      ...(next.aspectRatio !== undefined ? { aspectRatio: next.aspectRatio } : {}),
+    });
+  }
+  if (!!previous.clickThrough !== !!next.clickThrough || !!previous.contentProtection !== !!next.contentProtection
+    || !!previous.allWorkspaces !== !!next.allWorkspaces || !!previous.zoomShortcuts !== !!next.zoomShortcuts) {
+    commands.push({
+      type: "windowFeatures", clickThrough: !!next.clickThrough, contentProtection: !!next.contentProtection,
+      allWorkspaces: !!next.allWorkspaces, zoomShortcuts: !!next.zoomShortcuts,
+    });
+  }
+  if ((previous.zoom ?? 1) !== (next.zoom ?? 1)) commands.push({ type: "windowZoom", zoom: next.zoom ?? 1 });
   if ((previous.backdrop ?? "none") !== (next.backdrop ?? "none") || previous.backdropTint !== next.backdropTint
     || !!previous.backdropKeepInactive !== !!next.backdropKeepInactive) {
     commands.push({

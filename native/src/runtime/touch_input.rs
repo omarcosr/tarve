@@ -117,7 +117,8 @@ impl App {
             let scale = self
                 .window
                 .as_ref()
-                .map_or(1.0, |window| window.scale_factor());
+                .map_or(1.0, |window| window.scale_factor())
+                * self.os.zoom;
             let touch = &self.reach_touch_target(*touch, scale);
             if let Some(drag) = &mut self.touch_window_drag {
                 drag.2 = false;
@@ -196,7 +197,7 @@ impl App {
         let (Ok(mut outer), Ok(inner)) = (window.outer_position(), window.inner_position()) else {
             return;
         };
-        let scale = window.scale_factor();
+        let scale = window.scale_factor() * self.os.zoom;
         let (x, y) = self.tree.mouse;
         let finger = winit::dpi::PhysicalPosition::new(
             f64::from(inner.x) + x * scale,
@@ -274,7 +275,7 @@ impl App {
             && let (Some(origin), Some(window)) =
                 (crate::touch::scroll_origin(), self.window.as_ref())
         {
-            let scale = window.scale_factor();
+            let scale = window.scale_factor() * self.os.zoom;
             self.tree.place_pointer(origin.x / scale, origin.y / scale);
         }
     }

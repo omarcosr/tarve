@@ -93,10 +93,12 @@ impl ksni::Tray for Sni {
             ..Default::default()
         }
     }
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, x: i32, y: i32) {
+        clicked_at(x, y);
         send(&self.proxy, json!({"type":"tray", "action":"click"}));
     }
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+    fn secondary_activate(&mut self, x: i32, y: i32) {
+        clicked_at(x, y);
         send(&self.proxy, json!({"type":"tray", "action":"doubleClick"}));
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -115,6 +117,17 @@ impl ksni::Tray for Sni {
         send(&self.proxy, availability(true, Some(reason)));
         // Keep the item on the bus: it registers when a host (re)starts.
         true
+    }
+}
+
+/// Where the host says the item was last activated (screen px): SNI has no icon geometry, and
+/// a tray popup goes there, also one opened later without a click (a shortcut). Hosts that send
+/// no point send 0, 0.
+static CLICKED: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+fn clicked_at(x: i32, y: i32) {
+    if (x, y) != (0, 0) {
+        *CLICKED.lock().unwrap_or_else(|poison| poison.into_inner()) = Some((x, y));
     }
 }
 
@@ -151,6 +164,13 @@ impl Tray {
             handle: None,
             icon: vec![],
         }
+    }
+
+    /// Where the item was last clicked (x, y, 0, 0; screen px), if its host said.
+    pub fn anchor(&self) -> Option<[i32; 4]> {
+        self.handle.as_ref()?;
+        let point = *CLICKED.lock().unwrap_or_else(|poison| poison.into_inner());
+        point.map(|(x, y)| [x, y, 0, 0])
     }
 
     /// Shows, updates (`Some`) or removes (`None`) the item; returns the `trayAvailability`

@@ -232,7 +232,7 @@ impl App {
         let Some(hwnd) = hwnd(window) else {
             return;
         };
-        let scale = window.scale_factor();
+        let scale = window.scale_factor() * self.os.zoom;
         let mut point = POINT {
             x: (menu.at.0 * scale).round() as i32,
             y: (menu.at.1 * scale).round() as i32,

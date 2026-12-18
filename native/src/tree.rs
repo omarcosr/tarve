@@ -2709,6 +2709,8 @@ impl NodeFlags {
     const STICKY: u32 = 1 << 26;
     /// A CSS `order` other than 0 (`Tree::ordered_parents`).
     const ORDERED: u32 = 1 << 27;
+    /// A maximize button (`windowAction: "toggleMaximize"`, `Tree::maximize_button_rect`).
+    const MAXIMIZE: u32 = 1 << 28;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
@@ -2786,6 +2788,10 @@ impl NodeFlags {
             ),
             (sticky, Self::STICKY),
             (css_layout::css_order(node) != 0, Self::ORDERED),
+            (
+                node.extra().window_action == "toggleMaximize",
+                Self::MAXIMIZE,
+            ),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -2834,6 +2840,7 @@ pub(crate) struct NodeIndex {
     inactive_styled: HashSet<String>,
     sticky: HashSet<String>,
     ordered: HashSet<String>,
+    maximize_buttons: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
 }
@@ -2877,6 +2884,7 @@ impl Tree {
             (NodeFlags::INACTIVE, &mut index.inactive_styled),
             (NodeFlags::STICKY, &mut index.sticky),
             (NodeFlags::ORDERED, &mut index.ordered),
+            (NodeFlags::MAXIMIZE, &mut index.maximize_buttons),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -2913,7 +2921,8 @@ impl Tree {
             | NodeFlags::DATA_DROP
             | NodeFlags::LAYOUT
             | NodeFlags::INACTIVE
-            | NodeFlags::VISIBILITY;
+            | NodeFlags::VISIBILITY
+            | NodeFlags::MAXIMIZE;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -3155,6 +3164,7 @@ impl Tree {
                     index.double_clickers.clone(),
                     index.wheel_reporters.clone(),
                     index.inactive_styled.clone(),
+                    index.maximize_buttons.clone(),
                 ],
                 index
                     .z_index
@@ -3630,6 +3640,16 @@ impl Tree {
         // The cursor also follows the run or text under the pointer within the same node.
         self.hover_scrolled = true;
         events
+    }
+    /// The content zoom changed by `factor` (new over old): the resting pointer stays on the same
+    /// screen point, `factor` times nearer the origin in layout px, and the next layout hovers
+    /// what is under it there.
+    pub fn zoom_pointer(&mut self, factor: f64) {
+        if self.mouse.0 < 0.0 {
+            return;
+        }
+        self.mouse = (self.mouse.0 / factor, self.mouse.1 / factor);
+        self.hover_after_scroll = true;
     }
     /// A scroll moved content under the resting pointer since the last call: its cursor shape.
     pub fn take_hover_scrolled(&mut self) -> bool {
@@ -7150,6 +7170,21 @@ impl Tree {
             .filter(|entry| entry.node.kind == "titlebar" && (entry.rect.y0 - top).abs() < 0.5)
             .map(|entry| entry.node.string("background", ""))
             .find(|background| background.starts_with('#'))
+    }
+    /// The laid-out box of a TitleBar's maximize button (`windowAction: "toggleMaximize"`) in
+    /// window coordinates: Windows answers the hit test there as for the system's maximize
+    /// button, which shows Windows 11's snap layouts.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn maximize_button_rect(&self) -> Option<BoxRect> {
+        self.index.maximize_buttons.iter().find_map(|id| {
+            let in_titlebar =
+                std::iter::successors(self.entries.key(id), |key| self.entries[*key].parent)
+                    .any(|key| self.entries[key].node.kind == "titlebar");
+            in_titlebar
+                .then(|| self.visible_rect(id))
+                .flatten()
+                .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+        })
     }
     /// The strip above the viewport (Android's status bar) in the top bar's colour, so the bar
     /// runs up under the system's icons instead of stopping at a band of window background.

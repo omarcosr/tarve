@@ -193,8 +193,14 @@ Main `style` keys (numbers are logical px; lengths also take `"50%"` and viewpor
 - States and variants: `hover focus focusVisible active disabled groupHover` (with `group: true` on an
   ancestor) `focusWithin dark first last odd even sm md lg xl 2xl portrait landscape motionReduce`.
 
-`Window` props: `title width height minWidth minHeight resizable maximized position frameless backdrop
-theme visible onCloseRequest` (call `event.preventDefault()` to cancel a close).
+`Window` props: `title width height minWidth minHeight maxWidth maxHeight aspectRatio resizable maximized
+position frameless backdrop theme visible clickThrough contentProtection allWorkspaces zoom zoomShortcuts
+onCloseRequest` (call `event.preventDefault()` to cancel a close). `contentProtection` is Windows-only
+(Linux reports an `error`); `aspectRatio` and `allWorkspaces` are Windows and X11. Window state:
+`app.onWindowChange(({ change }) => …)` (minimize, restore, maximize, unmaximize, show, hide, move),
+`app.setIcon(path)`, `app.setZoom(z)`/`app.zoom()`/`app.onZoomChange`. More windows:
+`app.openWindow(view, { child: true })`, `{ modal: true }` (blocks the first window's input until it
+closes) or `{ popup: { anchor: "tray" | { x, y, width?, height? } } }` (frameless, topmost, closes on blur).
 
 App lifecycle: `app.quit()` asks every `app.onQuitRequest(request => …)` (`request.reason`: `app signal
 relaunch`; `request.preventDefault()` keeps the app; Ctrl+C/SIGTERM come here, a second signal exits at

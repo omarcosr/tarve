@@ -737,6 +737,36 @@ export interface WindowOptions {
   maximized?: boolean;
   /** Report the restored bounds and maximized state as `windowState` events. */
   reportWindowState?: boolean;
+  /** The largest client size the user can resize the window to (logical px); absent: none. */
+  maxWidth?: number;
+  maxHeight?: number;
+  /** Client width over height, kept while the user resizes the window (Windows, X11). */
+  aspectRatio?: number;
+  /** Pointer input goes through the window to whatever is below it. */
+  clickThrough?: boolean;
+  /** Screen capture and recording leave the window out (Windows). */
+  contentProtection?: boolean;
+  /** Shown on every workspace (X11) or virtual desktop (Windows, as a tool window). */
+  allWorkspaces?: boolean;
+  /** Content zoom: layout and text are scaled by it on top of the display scale (0.25–5). */
+  zoom?: number;
+  /** Ctrl+= / Ctrl++, Ctrl+- and Ctrl+0 zoom in, out and back to 1. */
+  zoomShortcuts?: boolean;
+  /** `openWindow`: the window that owns this one (`"main"` or an `openWindow` id). */
+  owner?: string;
+  /** With `owner`: no input reaches the owner until this window closes. */
+  modal?: boolean;
+  /** `openWindow`: an OS popup, placed next to `anchor` and closed when it loses the focus. */
+  popup?: WindowPopup;
+}
+/**
+ * Where a popup window opens: next to the app's tray icon (`"tray"`: where the system shows it,
+ * else the pointer that clicked it), or a screen point or rectangle (logical px of the primary
+ * monitor, physical screen px with `physical`). Below the anchor, or above it where there is no
+ * room below, inside the work area of the anchor's monitor.
+ */
+export interface WindowPopup {
+  anchor: "tray" | { x: number; y: number; width?: number; height?: number; physical?: boolean };
 }
 /**
  * What a window shows behind its translucent pixels (its background and anything drawn with alpha):
@@ -838,6 +868,8 @@ export type MediaErrorCode = "aborted" | "network" | "decode" | "format";
 /** Why the OS ends the session (`sessionEnd`). */
 export type SessionEndReason = "logoff" | "shutdown" | "close";
 export type WindowAction = "show" | "hide" | "minimize" | "focus" | "activate" | "maximize" | "unmaximize" | "fullscreen" | "exitFullscreen" | "toggleFullscreen";
+/** What a `windowChange` event reports: `restore` is from minimized, `unmaximize` from maximized. */
+export type WindowChangeKind = "minimize" | "restore" | "maximize" | "unmaximize" | "show" | "hide" | "move";
 export interface NativeTrayMenuItem {
   id?: string; label?: string; /** Shown next to the label in a menu bar (`Ctrl+S`). */ accelerator?: string; separator?: boolean; checked?: boolean; disabled?: boolean; items?: NativeTrayMenuItem[];
 }
@@ -876,6 +908,16 @@ export type NativeCommand =
   | { type: "windowBounds"; x?: number; y?: number; width?: number; height?: number; physical?: boolean }
   /** The whole window's opacity, 0–1 (Windows: a layered window; Linux X11: _NET_WM_WINDOW_OPACITY). */
   | { type: "windowOpacity"; opacity: number }
+  /** The client area's largest size and kept aspect ratio from now on; each absent: none. */
+  | { type: "windowLimits"; maxWidth?: number; maxHeight?: number; aspectRatio?: number }
+  /** Pointer pass-through, capture protection, every workspace and the zoom keys, all of them at once. */
+  | { type: "windowFeatures"; clickThrough: boolean; contentProtection: boolean; allWorkspaces: boolean; zoomShortcuts: boolean }
+  /** The content zoom (0.25–5); answered by a `zoom` event when it changes. */
+  | { type: "windowZoom"; zoom: number }
+  /** The window's own icon (PNG, ICO, JPEG or WebP bytes); `null` takes it off. */
+  | { type: "windowIcon"; icon: NativeByteData | null }
+  /** `windowChange` events while `enabled`. */
+  | { type: "windowEvents"; enabled: boolean }
   /** The theme turned light or dark: SVGs using `prefers-color-scheme` follow. */
   | { type: "windowColorScheme"; colorScheme: "light" | "dark" }
   /** Another see-through backdrop for the open window; an opaque window cannot become see-through, nor the reverse. */
@@ -1040,7 +1082,10 @@ export interface Snapshot {
   /** Windows "Transparency effects" (Settings > Personalization > Colors); while off, mica, acrylic and blur are solid. Always true elsewhere. */
   transparencyEffects?: boolean;
   hovered: string | null; focused: string | null; nodes: NodeSnapshot[];
+  /** The content's size in layout px, and device px per layout px: the display scale times `zoom`. */
   width: number; height: number; scale: number;
+  /** The content zoom (`setZoom`, the zoom keys); 1 for none. */
+  zoom?: number;
   /** The open built-in edit menu, or null. */
   editMenu?: EditMenuSnapshot | null;
   /** The selection handles and toolbar of text a finger pressed, or null. */
@@ -1214,6 +1259,14 @@ type NativeEventBody =
   | { type: "fullscreen"; fullscreen: boolean }
   /** The window's restored bounds (logical outer position, client size) and state changed (`reportWindowState`). */
   | { type: "windowState"; x: number; y: number; physical?: boolean; width: number; height: number; maximized: boolean; fullscreen: boolean }
+  /**
+   * While `windowEvents` is on: the window was minimized, restored (from minimized), maximized,
+   * unmaximized, shown, hidden or moved (`x`, `y`: its outer top-left in physical screen px).
+   * Wayland tells no minimize, restore or move (an `error` says so when they are asked for).
+   */
+  | { type: "windowChange"; change: WindowChangeKind; x?: number; y?: number }
+  /** The content zoom changed (`windowZoom`, or the zoom keys with `zoomShortcuts`). */
+  | { type: "zoom"; zoom: number }
   /** Files dropped from the system on the file drop target under the pointer. */
   | { type: "fileDrop"; id: string; paths: string[]; x: number; y: number }
   /** Files dropped from the system outside every file drop target. */

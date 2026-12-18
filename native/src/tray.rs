@@ -409,6 +409,26 @@ mod windows_impl {
             Some(availability(true, (!self.added).then(|| reason.into())))
         }
 
+        /// Where the shell shows the icon (x, y, width, height; physical screen px).
+        pub fn anchor(&self) -> Option<[i32; 4]> {
+            use windows_sys::Win32::Foundation::RECT;
+            use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
+            if !self.added {
+                return None;
+            }
+            let mut identifier: NOTIFYICONIDENTIFIER = unsafe { std::mem::zeroed() };
+            identifier.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+            identifier.hWnd = self.hwnd;
+            identifier.uID = 1;
+            let mut rect = RECT::default();
+            (unsafe { Shell_NotifyIconGetRect(&identifier, &mut rect) } >= 0).then_some([
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ])
+        }
+
         pub fn notify(&mut self, title: &str, body: &str) -> Result<(), String> {
             if !self.added {
                 return Err("notifications need an active tray icon (call app.tray first)".into());
@@ -447,6 +467,10 @@ pub struct Tray;
 impl Tray {
     pub fn new(_proxy: EventLoopProxy<Command>) -> Self {
         Self
+    }
+    /// No tray icon here to open a popup next to.
+    pub fn anchor(&self) -> Option<[i32; 4]> {
+        None
     }
     /// No tray here: every shown tray answers `supported: false`, as the device APIs do.
     pub fn apply(&mut self, options: Option<TrayOptions>) -> Result<Option<Value>, String> {

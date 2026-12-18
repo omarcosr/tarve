@@ -1,5 +1,10 @@
 package tarve
 
+import (
+	"fmt"
+	"os"
+)
+
 func (a *App) syncMedia() {
 	if a.ended || a.committed == nil {
 		return
@@ -67,3 +72,151 @@ func (a *App) SetFullscreen(fullscreen bool) {
 
 // ToggleFullscreen switches borderless full screen.
 func (a *App) ToggleFullscreen() { a.sendPublic(S{"type": "window", "action": "toggleFullscreen"}) }
+
+// windowOptionCommands are the commands that take the window from the Window props of previous
+// to those of next: its limits, its features and its zoom, each when it changed.
+func windowOptionCommands(previous, next S) []S {
+	var commands []S
+	if previous["maxWidth"] != next["maxWidth"] || previous["maxHeight"] != next["maxHeight"] || previous["aspectRatio"] != next["aspectRatio"] {
+		command := S{"type": "windowLimits"}
+		for _, key := range []string{"maxWidth", "maxHeight", "aspectRatio"} {
+			if v, ok := next[key]; ok {
+				command[key] = v
+			}
+		}
+		commands = append(commands, command)
+	}
+	features := []string{"clickThrough", "contentProtection", "allWorkspaces", "zoomShortcuts"}
+	for _, key := range features {
+		if truthy(previous[key]) != truthy(next[key]) {
+			command := S{"type": "windowFeatures"}
+			for _, key := range features {
+				command[key] = truthy(next[key])
+			}
+			commands = append(commands, command)
+			break
+		}
+	}
+	zoom := func(w S) float64 {
+		if z, ok := num(w["zoom"]); ok {
+			return z
+		}
+		return 1
+	}
+	if zoom(previous) != zoom(next) {
+		commands = append(commands, S{"type": "windowZoom", "zoom": zoom(next)})
+	}
+	return commands
+}
+
+// WindowChange is a change the window went through (OnWindowChange): Change is "minimize",
+// "restore" (from minimized), "maximize", "unmaximize" (from maximized), "show", "hide" or "move";
+// for "move", X and Y are its outer top-left in physical screen px.
+type WindowChange struct {
+	Change string
+	X, Y   float64
+}
+
+// OnWindowChange calls listener as the window is minimized, restored, maximized, unmaximized,
+// shown, hidden or moved, however that happened, once per change; native reports them only while
+// a listener is registered. Windows and X11 report all of them; Wayland tells a window neither
+// that it is minimized nor where it is, so there minimize, restore and move never come and the app
+// gets an error saying so. macOS and Android report none: the app gets an "unsupported" error as a
+// listener registers. The returned func removes the listener.
+func (a *App) OnWindowChange(listener func(WindowChange)) func() {
+	entry := &listener
+	a.windowChangeListeners = append(a.windowChangeListeners, entry)
+	a.syncWindowEvents()
+	return func() {
+		for i, l := range a.windowChangeListeners {
+			if l == entry {
+				a.windowChangeListeners = append(a.windowChangeListeners[:i:i], a.windowChangeListeners[i+1:]...)
+				a.syncWindowEvents()
+				break
+			}
+		}
+	}
+}
+
+func (a *App) syncWindowEvents() {
+	wanted := len(a.windowChangeListeners) > 0 && !a.ended
+	if wanted == a.windowEventsSent {
+		return
+	}
+	a.windowEventsSent = wanted
+	a.sendInternal(S{"type": "windowEvents", "enabled": wanted})
+}
+
+// SetIcon makes the PNG, ICO, JPEG or WebP file at path the window's own icon from now on.
+// Windows (title bar and taskbar) and X11; Wayland takes the icon from the app's desktop entry, so
+// there the app gets an error, and macOS and Android report it "unsupported". An empty file
+// returns an error.
+func (a *App) SetIcon(path string) error {
+	bytes, err := os.ReadFile(nativeAssetPath(path))
+	if err != nil {
+		return err
+	}
+	if len(bytes) == 0 {
+		return fmt.Errorf("tarve: SetIcon: %s is empty", path)
+	}
+	if a.ended {
+		return nil
+	}
+	handle, err := a.bridge.putBytes(bytes)
+	if err != nil {
+		return err
+	}
+	defer a.bridge.releaseBytes(handle)
+	a.sendPublic(S{"type": "windowIcon", "icon": handle})
+	return nil
+}
+
+// SetZoom sets the content zoom (0.25–5): layout and text are laid out and drawn this much larger;
+// the window keeps its size.
+func (a *App) SetZoom(zoom float64) {
+	if !(zoom >= 0.25 && zoom <= 5) {
+		panic("tarve: SetZoom takes a number from 0.25 to 5")
+	}
+	a.sendPublic(S{"type": "windowZoom", "zoom": zoom})
+}
+
+// Zoom is the content zoom now (1: none), as zoom events report it.
+func (a *App) Zoom() float64 { return a.zoom }
+
+// OnZoomChange calls listener when the content zoom changes (SetZoom, the zoom prop or the zoom
+// keys of zoomShortcuts). The returned func removes it.
+func (a *App) OnZoomChange(listener func(float64)) func() {
+	entry := &listener
+	a.zoomListeners = append(a.zoomListeners, entry)
+	return func() {
+		for i, l := range a.zoomListeners {
+			if l == entry {
+				a.zoomListeners = append(a.zoomListeners[:i:i], a.zoomListeners[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+// windowEvent runs the listeners of a windowChange or zoom event.
+func (a *App) windowEvent(kind string, ev map[string]any) {
+	switch kind {
+	case "windowChange":
+		change := WindowChange{}
+		change.Change, _ = ev["change"].(string)
+		change.X, _ = num(ev["x"])
+		change.Y, _ = num(ev["y"])
+		for _, l := range append([]*func(WindowChange){}, a.windowChangeListeners...) {
+			a.invoke("windowChange", "", func() { (*l)(change) })
+		}
+	case "zoom":
+		zoom, ok := num(ev["zoom"])
+		if !ok || zoom == a.zoom {
+			return
+		}
+		a.zoom = zoom
+		for _, l := range append([]*func(float64){}, a.zoomListeners...) {
+			a.invoke("zoom", "", func() { (*l)(zoom) })
+		}
+	}
+}

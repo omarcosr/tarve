@@ -83,8 +83,10 @@ pub(crate) fn screens_change(event_loop: &ActiveEventLoop) -> Option<Value> {
     Some(json!({"type": "screensChange", "screens": screens}))
 }
 
+/// The monitor's work area (x, y, width, height; physical px): without the taskbar and docked
+/// AppBars. `None` where the system does not say.
 #[cfg(target_os = "windows")]
-fn work_area(monitor: &winit::monitor::MonitorHandle) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn work_area(monitor: &winit::monitor::MonitorHandle) -> Option<(i32, i32, i32, i32)> {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
     use winit::platform::windows::MonitorHandleExtWindows;
     let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
@@ -97,7 +99,7 @@ fn work_area(monitor: &winit::monitor::MonitorHandle) -> Option<(i32, i32, i32, 
 }
 
 #[cfg(not(target_os = "windows"))]
-fn work_area(_: &winit::monitor::MonitorHandle) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn work_area(_: &winit::monitor::MonitorHandle) -> Option<(i32, i32, i32, i32)> {
     None
 }
 

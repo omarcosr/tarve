@@ -118,6 +118,144 @@ fn window_commands_and_options_parse() {
 }
 
 #[test]
+fn os_window_commands_and_options_parse_and_are_checked() {
+    use crate::protocol::{Command, PopupAnchor, PopupAnchorName, WindowOptions, WindowPopup};
+    assert!(matches!(
+        Command::from_json(br#"{"type":"windowLimits","maxWidth":900,"aspectRatio":1.5}"#).unwrap(),
+        Command::WindowLimits { max_width: Some(width), max_height: None, aspect_ratio: Some(ratio) }
+            if width == 900.0 && ratio == 1.5
+    ));
+    assert!(matches!(
+        Command::from_json(
+            br#"{"type":"windowFeatures","clickThrough":true,"allWorkspaces":true}"#
+        )
+        .unwrap(),
+        Command::WindowFeatures {
+            click_through: true,
+            content_protection: false,
+            all_workspaces: true,
+            zoom_shortcuts: false
+        }
+    ));
+    assert!(matches!(
+        Command::from_json(br#"{"type":"windowZoom","zoom":1.25}"#).unwrap(),
+        Command::WindowZoom { zoom } if zoom == 1.25
+    ));
+    assert!(matches!(
+        Command::from_json(br#"{"type":"windowIcon","icon":null}"#).unwrap(),
+        Command::WindowIcon { icon: None }
+    ));
+    assert!(matches!(
+        Command::from_json(br#"{"type":"windowEvents","enabled":true}"#).unwrap(),
+        Command::WindowEvents { enabled: true }
+    ));
+    // What reaches the window is checked first: no maximum below zero, no zoom past 5.
+    let checked = |json: &[u8]| super::validate_command(&Command::from_json(json).unwrap(), false);
+    assert!(checked(br#"{"type":"windowLimits","maxHeight":-1}"#).is_err());
+    assert!(checked(br#"{"type":"windowLimits","aspectRatio":1000}"#).is_err());
+    assert!(checked(br#"{"type":"windowLimits"}"#).is_ok());
+    assert!(checked(br#"{"type":"windowZoom","zoom":9}"#).is_err());
+    assert!(
+        checked(br#"{"type":"toWindow","window":"w","command":{"type":"windowZoom","zoom":0.1}}"#)
+            .is_err()
+    );
+
+    let base = r##""title":"t","width":400,"height":300,"minWidth":200,"minHeight":100,"background":"#000""##;
+    let plain: WindowOptions = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+    assert_eq!(
+        (
+            plain.max_width,
+            plain.aspect_ratio,
+            plain.zoom,
+            plain.owner.as_deref(),
+            plain.modal,
+            plain.popup.as_ref()
+        ),
+        (None, None, None, None, false, None)
+    );
+    assert!(
+        !(plain.click_through
+            || plain.content_protection
+            || plain.all_workspaces
+            || plain.zoom_shortcuts)
+    );
+    let dialog: WindowOptions = serde_json::from_str(&format!(
+        r#"{{{base},"maxWidth":800,"maxHeight":600,"aspectRatio":1.333,"clickThrough":true,"contentProtection":true,"allWorkspaces":true,"zoom":1.5,"zoomShortcuts":true,"owner":"main","modal":true}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            dialog.max_width,
+            dialog.max_height,
+            dialog.aspect_ratio,
+            dialog.zoom,
+            dialog.owner.as_deref(),
+            dialog.modal
+        ),
+        (
+            Some(800.0),
+            Some(600.0),
+            Some(1.333),
+            Some(1.5),
+            Some("main"),
+            true
+        )
+    );
+    assert!(
+        dialog.click_through
+            && dialog.content_protection
+            && dialog.all_workspaces
+            && dialog.zoom_shortcuts
+    );
+    let tray: WindowOptions =
+        serde_json::from_str(&format!(r#"{{{base},"popup":{{"anchor":"tray"}}}}"#)).unwrap();
+    assert_eq!(
+        tray.popup,
+        Some(WindowPopup {
+            anchor: PopupAnchor::Named(PopupAnchorName::Tray)
+        })
+    );
+    let point: WindowOptions = serde_json::from_str(&format!(
+        r#"{{{base},"popup":{{"anchor":{{"x":10,"y":20,"physical":true}}}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        point.popup,
+        Some(WindowPopup {
+            anchor: PopupAnchor::Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 0.0,
+                height: 0.0,
+                physical: true
+            }
+        })
+    );
+
+    let document = |window: &str| -> crate::protocol::Document {
+        serde_json::from_str(&format!(
+            r#"{{"version":{},"window":{{{base}{window}}},"root":{{"id":"root","kind":"window","style":{{}},"children":[]}}}}"#,
+            crate::protocol::VERSION
+        ))
+        .unwrap()
+    };
+    assert!(super::validate_document(&document("")).is_ok());
+    assert!(
+        super::validate_document(&document(r#","maxWidth":100"#)).is_err(),
+        "the maximum is below the minimum"
+    );
+    assert!(super::validate_document(&document(r#","zoom":0"#)).is_err());
+    assert!(
+        super::validate_document(&document(r#","modal":true"#)).is_err(),
+        "a modal window needs an owner"
+    );
+    assert!(
+        super::validate_document(&document(r#","popup":{"anchor":{"x":1e300,"y":0}}"#)).is_err()
+    );
+    assert!(super::validate_document(&document(r#","owner":"main","modal":true"#)).is_ok());
+}
+
+#[test]
 fn backdrop_tint_is_accent_abgr() {
     use crate::runtime::accent_tint;
     assert_eq!(accent_tint("#11223380"), Some(0x8033_2211));

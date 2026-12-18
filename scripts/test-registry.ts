@@ -102,6 +102,7 @@ export const SCENARIOS: Scenario[] = [
   bun("window-state", "scripts/smoke-window-state.tsx", ["window"], { platforms: WIN, env: ON_SCREEN, script: "smoke:window-state" }),
   bun("menu-bar", "scripts/smoke-menu-bar.tsx", ["window", "os-input"], { platforms: WIN, foreground: true, script: "smoke:menu-bar" }),
   bun("app-icon", "scripts/smoke-app-icon.tsx", ["window"], { platforms: WIN, script: "smoke:app-icon" }),
+  bun("window-os", "scripts/smoke-window-os.tsx", ["window", "os-input"], { foreground: true, script: "smoke:window-os" }),
   bun("file-drop", "scripts/smoke-file-drop.tsx", ["window", "input", "os-input"], { platforms: WIN, foreground: true, script: "smoke:file-drop" }),
   // Checks the primary window is brought to the front, which a background window never is.
   bun("single-instance", "scripts/smoke-single-instance.tsx", ["window", "runtime"], { env: ON_SCREEN, script: "smoke:single-instance" }),

@@ -776,10 +776,54 @@ func (c *compiler) windowOptions(p Props, style S) {
 	if position == nil {
 		position = "center"
 	}
+	limit := func(name string, least, most float64) (float64, bool) {
+		v, ok := p[name]
+		if !ok || v == nil {
+			return 0, false
+		}
+		f, isNum := num(v)
+		if !isNum || !(f >= least && f <= most) {
+			panic(fmt.Sprintf("tarve: Window %s must be a number from %v to %v", name, least, most))
+		}
+		return f, true
+	}
+	maxWidth, hasMaxWidth := limit("maxWidth", 1, 32767)
+	maxHeight, hasMaxHeight := limit("maxHeight", 1, 32767)
+	// The default minimum never exceeds the requested size (a small widget stays small) or the maximum.
+	minWidth, minHeight := min(780, width), min(580, height)
+	if hasMaxWidth {
+		minWidth = min(minWidth, maxWidth)
+	}
+	if hasMaxHeight {
+		minHeight = min(minHeight, maxHeight)
+	}
 	c.window = S{"title": title, "width": width, "height": height,
-		"minWidth": numOr(p, "minWidth", min(780, width)), "minHeight": numOr(p, "minHeight", min(580, height)),
+		"minWidth": numOr(p, "minWidth", minWidth), "minHeight": numOr(p, "minHeight", minHeight),
 		"background": resolveStyleString("background", bg, c.theme), "decorations": !truthy(p["frameless"]), "resizable": resizable,
 		"position": position, "debug": c.debug, "visible": c.visible}
+	if hasMaxWidth {
+		if maxWidth < fnum(c.window["minWidth"]) {
+			panic("tarve: Window maxWidth must not be below minWidth")
+		}
+		c.window["maxWidth"] = maxWidth
+	}
+	if hasMaxHeight {
+		if maxHeight < fnum(c.window["minHeight"]) {
+			panic("tarve: Window maxHeight must not be below minHeight")
+		}
+		c.window["maxHeight"] = maxHeight
+	}
+	if ratio, ok := limit("aspectRatio", 0.01, 100); ok {
+		c.window["aspectRatio"] = ratio
+	}
+	if zoom, ok := limit("zoom", 0.25, 5); ok && zoom != 1 {
+		c.window["zoom"] = zoom
+	}
+	for _, flag := range []string{"clickThrough", "contentProtection", "allWorkspaces", "zoomShortcuts"} {
+		if truthy(p[flag]) {
+			c.window[flag] = true
+		}
+	}
 	if l := str(p, "level"); l != "" && l != "normal" {
 		c.window["level"] = l
 	}

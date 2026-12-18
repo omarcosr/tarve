@@ -339,7 +339,7 @@ struct Queue {
     records: Option<Records>,
 }
 impl Events {
-    fn new(records: bool) -> Result<Self, String> {
+    pub(crate) fn new(records: bool) -> Result<Self, String> {
         Ok(Self {
             queue: Mutex::new(Queue {
                 events: VecDeque::new(),
@@ -646,6 +646,33 @@ fn validate_document(document: &Document) -> Result<(), String> {
     {
         return Err("Invalid window dimensions".into());
     }
+    crate::runtime::validate_window_limits(
+        [w.min_width, w.min_height],
+        [w.max_width, w.max_height],
+        w.aspect_ratio,
+    )?;
+    if let Some(zoom) = w.zoom {
+        crate::runtime::validate_zoom(zoom)?;
+    }
+    if w.modal && w.owner.is_none() {
+        return Err("A modal window needs an owner".into());
+    }
+    if let Some(protocol::WindowPopup {
+        anchor:
+            protocol::PopupAnchor::Rect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            },
+    }) = &w.popup
+        && ![x, y, width, height]
+            .iter()
+            .all(|n| n.is_finite() && n.abs() < 1e7)
+    {
+        return Err("Invalid popup anchor".into());
+    }
     if let Some(widget) = w.desktop_widget
         && ![widget.columns, widget.rows]
             .iter()
@@ -679,6 +706,16 @@ fn validate_command(command: &Command, routed: bool) -> Result<(), String> {
         }
         Command::Mutate { mutations } => protocol::validate_mutations(mutations),
         Command::FileDialog(r) => protocol::validate_file_dialog(&r.mode, &r.options),
+        Command::WindowLimits {
+            max_width,
+            max_height,
+            aspect_ratio,
+        } => crate::runtime::validate_window_limits(
+            [0.0, 0.0],
+            [*max_width, *max_height],
+            *aspect_ratio,
+        ),
+        Command::WindowZoom { zoom } => crate::runtime::validate_zoom(*zoom),
         Command::ToWindow { .. } | Command::OpenWindow { .. } if routed => {
             Err("A window command cannot open or address another window".into())
         }
@@ -718,6 +755,11 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
             serde_json::from_slice(bytes).map_err(|e| e.to_string())?
         };
         validate_document(&document)?;
+        if document.window.owner.is_some() || document.window.popup.is_some() {
+            return Err(
+                "The first window has no owner and is no popup: open those with openWindow".into(),
+            );
+        }
         let mut state = host().lock().map_err(|e| e.to_string())?;
         if state.is_some() {
             return Err("Only one native app can be started per process".into());

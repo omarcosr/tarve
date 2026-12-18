@@ -32,9 +32,14 @@ fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     Some(handle.hwnd.get() as windows_sys::Win32::Foundation::HWND)
 }
 
-/// The whole window at `opacity` (0–1): a layered window on Windows. 1 drops the layered style.
+/// The whole window at `opacity` (0–1): a layered window on Windows. 1 drops the layered style,
+/// unless the window passes clicks through (`click_through`), which needs it.
 #[cfg(target_os = "windows")]
-pub(crate) fn set_opacity(window: &Window, opacity: f64) -> Result<(), String> {
+pub(crate) fn set_opacity(
+    window: &Window,
+    opacity: f64,
+    click_through: bool,
+) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW,
         WS_EX_LAYERED,
@@ -47,7 +52,7 @@ pub(crate) fn set_opacity(window: &Window, opacity: f64) -> Result<(), String> {
     let layered = WS_EX_LAYERED as isize;
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if alpha == 255 {
+        if alpha == 255 && !click_through {
             if style & layered != 0 {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !layered);
             }
@@ -76,7 +81,7 @@ pub(crate) fn keep_opacity(window: &Window, opacity: f64) {
         return;
     };
     if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_LAYERED as isize == 0 {
-        let _ = set_opacity(window, opacity);
+        let _ = set_opacity(window, opacity, false);
     }
 }
 
@@ -85,7 +90,7 @@ pub(crate) fn keep_opacity(window: &Window, opacity: f64) {
 pub(crate) fn keep_opacity(_: &Window, _: f64) {}
 
 #[cfg(target_os = "linux")]
-pub(crate) fn set_opacity(window: &Window, opacity: f64) -> Result<(), String> {
+pub(crate) fn set_opacity(window: &Window, opacity: f64, _: bool) -> Result<(), String> {
     if !opacity.is_finite() {
         return Err("opacity must be a number from 0 to 1".into());
     }
@@ -93,7 +98,7 @@ pub(crate) fn set_opacity(window: &Window, opacity: f64) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-pub(crate) fn set_opacity(_: &Window, opacity: f64) -> Result<(), String> {
+pub(crate) fn set_opacity(_: &Window, opacity: f64, _: bool) -> Result<(), String> {
     if (opacity - 1.0).abs() < f64::EPSILON {
         return Ok(());
     }
@@ -544,4 +549,4 @@ pub(crate) fn release_window(window: &Window) {
 mod screens;
 #[cfg(target_os = "windows")]
 pub(crate) use screens::screens_maybe_changed;
-pub(crate) use screens::{display_generation, screens, screens_change};
+pub(crate) use screens::{display_generation, screens, screens_change, work_area};
