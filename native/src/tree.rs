@@ -89,6 +89,7 @@ pub use press::{DoubleClick, PointerDevice, WheelKind, WheelTurn};
 mod rich_async;
 #[cfg(test)]
 pub(crate) use rich_async::RICH_SYNC_BYTES;
+mod popup_menu;
 mod slider;
 mod sticky;
 pub(crate) mod system_drag;
@@ -2255,6 +2256,12 @@ pub struct Tree {
     edit_history: HashMap<String, EditHistory>,
     /// The edit menu of text fields and selectable text, from the first one asked for on.
     edit_menu: Option<Box<edit_menu::EditMenuState>>,
+    /// The popup menu the app opened, while the tree draws it (`popup_menu`).
+    popup_menu: Option<Box<popup_menu::PopupMenu>>,
+    /// Popup menus closed and what each closed with, for the host to answer.
+    popup_choices: Vec<(String, Option<crate::menu::MenuCommand>)>,
+    /// The button of a press the popup menu took: its release is the menu's too.
+    popup_swallow: Option<i64>,
     /// The handles and toolbar of text a finger pressed (`touch_select`).
     touch_select: Option<Box<touch_select::TouchSelect>>,
     /// Whether the clipboard holds text (the edit menu's Paste), as the host reads it.
@@ -2378,6 +2385,9 @@ pub struct Tree {
     pub focused: Option<String>,
     /// The node that had focus before it went, for the keys that scroll with nothing focused.
     last_focused: Option<String>,
+    /// The text field focus last moved from to another node or out of the window, with its
+    /// caret and anchor: an Edit menu item that took the focus acts on it (`restore_left_field`).
+    left_field: Option<(String, usize, Option<usize>)>,
     /// `last_focused` is what remains of a focused node that went away (not a blur or a press
     /// elsewhere): keys keep scrolling there, wherever the pointer is, as Chromium's focus
     /// navigation starting point stays where a removed focused node was.
@@ -3363,6 +3373,9 @@ impl Tree {
             caret_activity_ms: 0.0,
             edit_history: HashMap::default(),
             edit_menu: None,
+            popup_menu: None,
+            popup_choices: Vec::new(),
+            popup_swallow: None,
             touch_select: None,
             clipboard_has_text: || false,
             frame_overlay: None,
@@ -3416,6 +3429,7 @@ impl Tree {
             layout_hosts_stale: false,
             focused: None,
             last_focused: None,
+            left_field: None,
             focus_gone: false,
             key_end: None,
             focus_visible: false,
@@ -7130,6 +7144,9 @@ impl Tree {
         if self.edit_menu.is_some() {
             self.paint_edit_menu(scale, target);
         }
+        if self.popup_menu.is_some() {
+            self.paint_popup_menu(scale, target);
+        }
         self.paint_frame_overlay(scale, root_rect, target);
         self.composed_spins = std::mem::take(&mut self.composed_spins_now);
         self.spins_shown = std::mem::take(&mut self.spins_shown_now);
@@ -10348,6 +10365,10 @@ impl Tree {
         if self.focused.as_deref() != Some(id) {
             let ended = self.ime_finish();
             self.ime_ended.extend(ended);
+            self.remember_left_field();
+            if matches!(self.entries[id].node.kind.as_str(), "input" | "textarea") {
+                self.left_field = None;
+            }
             blurred = self.focused.replace(id.to_string());
             // The subtrees focus left and came into hear it before the node that took it (the
             // caller sends the blur first).
@@ -10981,7 +11002,7 @@ impl Tree {
         (events, path)
     }
     pub fn pointer_move(&mut self, x: f64, y: f64) -> Vec<Event> {
-        if self.edit_menu_pointer_move(x, y) {
+        if self.popup_menu_pointer_move(x, y) || self.edit_menu_pointer_move(x, y) {
             return vec![];
         }
         self.pointer_dismisses_touch_select();
@@ -11122,6 +11143,7 @@ impl Tree {
     }
     pub fn blur(&mut self) -> Option<String> {
         self.close_edit_menu();
+        self.close_popup_menu();
         self.dismiss_touch_select();
         self.vertical_goal = None;
         self.scroll_drag = None;
@@ -11129,6 +11151,7 @@ impl Tree {
         self.static_text_dragging = false;
         let ended = self.ime_finish();
         self.ime_ended.extend(ended);
+        self.remember_left_field();
         let blurred = self.focused.take();
         if blurred.is_some() {
             self.last_focused.clone_from(&blurred);
@@ -11143,6 +11166,53 @@ impl Tree {
         self.sync_virtual_focus();
         self.sync_focus_within();
         blurred
+    }
+    /// Focus is leaving a text field for another node or another window: it and its selection
+    /// are kept for `restore_left_field`.
+    fn remember_left_field(&mut self) {
+        if self.text_field_focused()
+            && let Some(id) = self.focused.clone()
+        {
+            self.left_field = Some((id, self.caret, self.selection_anchor));
+        }
+    }
+    /// An Edit menu item chosen where its menu took the focus (a drawn menu bar, a tray menu
+    /// that took the foreground): while no text field has focus, the field focus last left takes
+    /// it back with the selection it had, if it can still take it. The events of the move.
+    pub fn restore_left_field(&mut self) -> Vec<Event> {
+        if self.text_field_focused() {
+            return vec![];
+        }
+        let Some((id, caret, anchor)) = self.left_field.take() else {
+            return vec![];
+        };
+        let field = self
+            .entries
+            .get(id.as_str())
+            .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"));
+        if !field || !self.takes_focus(&id) {
+            return vec![];
+        }
+        let blurred = self.focus_by(
+            &id,
+            FocusHow {
+                visible: false,
+                scroll: false,
+                select_all: false,
+            },
+        );
+        let events = self.blur_events(blurred);
+        if self.focused.as_deref() == Some(id.as_str()) {
+            let entry = &self.entries[id.as_str()];
+            let value = entry.node.extra().value.as_deref().unwrap_or("");
+            let caret = floor_boundary(value, caret.min(value.len()));
+            let anchor = anchor.map(|anchor| floor_boundary(value, anchor.min(value.len())));
+            self.caret = caret;
+            self.selection_anchor = anchor.filter(|&anchor| anchor != caret);
+            self.dirty.paint = true;
+            self.dirty.full_paint = true;
+        }
+        events
     }
     /// The events of focus leaving `blurred`: the commit of the composition the move ended
     /// (`ime_finish`), then its `blur`.
@@ -11160,6 +11230,7 @@ impl Tree {
         let ended = self.ime_finish();
         self.ime_ended.extend(ended);
         let blurred = self.focused.take();
+        self.left_field = None;
         self.prune_touch_select();
         self.last_focused.clone_from(&blurred);
         self.focus_visible = false;
@@ -11227,7 +11298,7 @@ impl Tree {
     /// event for the app, naming the focused node (`target`) so that a focused field's own
     /// `onEscape` takes it before the topmost overlay's.
     pub fn escape(&mut self) -> Vec<Event> {
-        if self.close_edit_menu() {
+        if self.popup_menu_key("Escape") || self.close_edit_menu() {
             return vec![];
         }
         let handled = self.key("Escape");
@@ -11240,7 +11311,7 @@ impl Tree {
     /// A primary press at the pointer: counted (`click_count`), `pointerDown` for the nodes
     /// that take it, then what the press does.
     pub fn pointer_down(&mut self) -> Vec<Event> {
-        if self.edit_menu_press(0) {
+        if self.popup_menu_press(0) || self.edit_menu_press(0) {
             self.press.long_touch = false;
             return vec![];
         }
@@ -11421,7 +11492,7 @@ impl Tree {
     /// The primary button released: `pointerUp` for the nodes that take it, what the release
     /// does (a click, a drop), then `doubleClick` when it ended a second press in a row.
     pub fn pointer_up(&mut self) -> Vec<Event> {
-        if self.edit_menu_release(0) {
+        if self.popup_menu_release(0) || self.edit_menu_release(0) {
             self.press.long_touch = false;
             return vec![];
         }
@@ -12354,7 +12425,7 @@ impl Tree {
             .then(|| id.clone())
     }
     pub fn key(&mut self, key: &str) -> Vec<Event> {
-        if self.edit_menu_key(key) {
+        if self.popup_menu_key(key) || self.edit_menu_key(key) {
             return vec![];
         }
         self.dismiss_touch_select();
@@ -12927,7 +12998,7 @@ impl Tree {
     /// Text typed on the keyboard: into the focused text field, or, while something else has
     /// focus, the type-ahead of the collection holding it (`collection::type_ahead`).
     pub fn type_text(&mut self, text: &str) -> Vec<Event> {
-        if self.edit_menu_open() {
+        if self.edit_menu_open() || self.popup_menu_open() {
             return vec![];
         }
         match self.focused.clone() {

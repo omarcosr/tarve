@@ -117,6 +117,8 @@ export const SCENARIOS: Scenario[] = [
   },
   // Tray and notifications
   bun("tray", "scripts/smoke-tray.tsx", ["tray"], { script: "smoke:tray" }),
+  bun("menus", "scripts/smoke-menus.tsx", ["tray", "window"], { script: "smoke:menus" }),
+  bun("menus-input", "scripts/smoke-menus-input.tsx", ["tray", "window", "os-input"], { platforms: WIN, foreground: true, script: "smoke:menus-input" }),
   bun("notify", "scripts/smoke-notify.tsx", ["tray", "notify"], { script: "smoke:notify" }),
   // Linux: under dbus-run-session (it reads the LauncherEntry update back with dbus-monitor).
   bun("taskbar", "scripts/smoke-taskbar.tsx", ["window", "notify"], { platforms: ["win32", "linux"], script: "smoke:taskbar" }),

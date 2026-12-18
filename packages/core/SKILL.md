@@ -359,6 +359,17 @@ let tab = "general", dark = false, size = "m", open = false;
   categories: [{ title, items }], recent })` → `{ supported, removed, categoriesHidden? }` (categories hidden when the user turned off recent items; items restart the app with `args`; `null` removes it);
   `setThumbnailButtons([{ id, tooltip, icon, onClick }])` (≤ 7), `onThumbnailButton(id => …)`. Linux: package.json
   `tarve.jumpList.tasks` become the `.desktop` actions of `tarve package` (deb, tar).
+- Menus: `app.tray({ id, icon, tooltip, menu, onClick, onDoubleClick, onClickAt, onDoubleClickAt, onRightClick, onMenu })`
+  (one icon per `id`; `onClickAt`, `onDoubleClickAt` and `onRightClick` get `{ tray, x, y }` in screen px; `handle.rect()` gives the icon's screen
+  rectangle on Windows, `supported: false` on Linux). `await app.popupMenu(items, { x, y }?)` opens a
+  context menu (at the pointer without a point) and resolves with the chosen id or `null`: Windows' own
+  menu, drawn in the window on Linux, rejected on macOS/Android, and while another popup menu of the
+  window is open. Items in tray, popup and menu bar menus:
+  `{ id, label, accelerator, checked, disabled, onSelect, items }`, `{ type: "radio", group, checked }`,
+  `{ type: "separator" }`, and roles `{ role: "edit" }` (a whole Edit submenu) or `{ role: "copy" }`
+  etc. that run on the focused field (a tray menu's: in the app's first window); `app.editAction("paste")`
+  does the same from a button. `&` in a label marks the access key; `&&` is a literal `&`. Don't change the
+  tray menu's items in `onRightClick` (Linux hosts showing it lose the click); labels and `checked` may change.
 - Errors: `createApp(App, { onError(event) {} })` receives render/handler/listener failures.
 
 ## Theming

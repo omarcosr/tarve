@@ -879,7 +879,11 @@ export type WindowAction = "show" | "hide" | "minimize" | "focus" | "activate" |
 /** What a `windowChange` event reports: `restore` is from minimized, `unmaximize` from maximized. */
 export type WindowChangeKind = "minimize" | "restore" | "maximize" | "unmaximize" | "show" | "hide" | "move";
 export interface NativeTrayMenuItem {
-  id?: string; label?: string; /** Shown next to the label in a menu bar (`Ctrl+S`). */ accelerator?: string; separator?: boolean; checked?: boolean; disabled?: boolean; items?: NativeTrayMenuItem[];
+  id?: string; label?: string; /** Shown next to the label (`Ctrl+S`). */ accelerator?: string; separator?: boolean; checked?: boolean; disabled?: boolean; items?: NativeTrayMenuItem[];
+  /** A radio item of this group: consecutive items of one group, `checked` the chosen one. */
+  radio?: string;
+  /** An edit action on the focused text field (system label and shortcut unless given), or `edit`: an Edit submenu of them all. */
+  role?: EditMenuAction | "edit";
 }
 export interface NativeTrayOptions { /** PNG/JPEG/WebP bytes. */ iconData?: NativeByteData; tooltip?: string; menu: NativeTrayMenuItem[] }
 /** New values for an existing node: style keys merged into its style, and its text. */
@@ -937,9 +941,22 @@ export type NativeCommand =
   | { type: "appBar"; edge: AppBarEdge | null; size?: number; overlap?: number }
   /** The monitors and the pointer's screen position; answered by `screens`. */
   | { type: "screens"; requestId: string }
-  | { type: "tray"; tray: NativeTrayOptions | null }
+  /** Shows, updates or (null) removes tray icon `id` (default `tray`); icons of other ids stay. */
+  | { type: "tray"; id?: string; tray: NativeTrayOptions | null }
+  /** Where tray icon `id` is on the screen; answered by `trayRect`. */
+  | { type: "trayRect"; requestId: string; id?: string }
   /** The window's native menu bar (Windows); null removes it. */
   | { type: "menuBar"; menu: NativeTrayMenuItem[] | null }
+  /**
+   * A context menu at `x`, `y` (logical window px; absent: at the pointer): Windows' own popup menu, drawn by the
+   * window on Linux. Answered by `popupMenu` once it closes.
+   */
+  | { type: "popupMenu"; requestId: string; menu: NativeTrayMenuItem[]; x?: number; y?: number }
+  /**
+   * Runs `action` on the focused text field as its shortcut does; while no field has focus, on the field focus last
+   * left (for another node or window), with the selection it had: the menu or button that ran it took the focus.
+   */
+  | { type: "editAction"; action: EditMenuAction }
   /**
    * The app's first hotkey for `shortcut` (`registered`), or its last one gone, and again as `whileModal`
    * changes: a key press that runs one does nothing else (no scroll, no click). `whileModal`: one also
@@ -1075,6 +1092,13 @@ export interface EditMenuSnapshot {
   x: number; y: number; width: number; height: number;
   items: { action: EditMenuAction; label: string; enabled: boolean; highlighted: boolean; x: number; y: number; width: number; height: number }[];
 }
+/** The app's popup menu as the window draws it (`popupMenu` on Linux): each open level (the menu, then each submenu open from it), in window coordinates. */
+export interface PopupMenuSnapshot {
+  levels: {
+    x: number; y: number; width: number; height: number;
+    items: { id: string | null; label: string | null; separator: boolean; enabled: boolean; checked: boolean; radio: string | null; submenu: boolean; highlighted: boolean; x: number; y: number; width: number; height: number }[];
+  }[];
+}
 /**
  * The handles and floating toolbar of text a finger pressed (a field or selectable text), in window coordinates: a handle
  * at each end of a selection (`start`, `end`) or one under a lone caret (`caret`), as far as they show, and the toolbar
@@ -1120,6 +1144,8 @@ export interface Snapshot {
   zoom?: number;
   /** The open built-in edit menu, or null. */
   editMenu?: EditMenuSnapshot | null;
+  /** The app's popup menu while the window draws it (Linux), or null. */
+  popupMenu?: PopupMenuSnapshot | null;
   /** The selection handles and toolbar of text a finger pressed, or null. */
   touchSelection?: TouchSelectionSnapshot | null;
 }
@@ -1211,11 +1237,19 @@ type NativeEventBody =
   | { type: "sessionEndExpired" }
   /** The window was hidden or minimized (once per minimize; the renderer is given back only when hidden or under `lowPower`): the app collects its JS garbage, then sends `releaseMemory`. */
   | { type: "background" }
-  | { type: "tray"; action: "click" | "doubleClick" }
+  /**
+   * A press on tray icon `tray` (absent: `tray`). `x`, `y`: the screen point (physical px) where the system tells it
+   * (Windows: every press; Linux: the host's point for `click`). Linux reports `rightClick` when the host opens the menu.
+   */
+  | { type: "tray"; action: "click" | "doubleClick" | "rightClick"; tray?: string; x?: number; y?: number }
   | { type: "systemMedia"; action: "play" | "pause" | "next" | "previous" | "seek"; time?: number }
-  | { type: "trayMenu"; id: string }
-  /** Whether the tray icon can be seen: after the first `tray` command and on every change (a tray host starting or stopping). */
-  | { type: "trayAvailability"; supported: boolean; available: boolean; reason?: string }
+  | { type: "trayMenu"; id: string; tray?: string }
+  /** Whether tray icon `tray` can be seen: after its first `tray` command and on every change (a tray host starting or stopping). */
+  | { type: "trayAvailability"; tray?: string; supported: boolean; available: boolean; reason?: string }
+  /** Tray icon `tray`'s screen rectangle in physical px, or `error` (`supported: false` where the system never tells it). */
+  | { type: "trayRect"; requestId: string; tray: string; supported: boolean; x?: number; y?: number; width?: number; height?: number; error?: string }
+  /** The popup menu closed: `id` of the item chosen, null when dismissed (or an Edit role item, which ran natively). */
+  | { type: "popupMenu"; requestId: string; id: string | null; supported: boolean; error?: string }
   | { type: "notificationClick"; id?: string; args?: string }
   /** A click on the thumbnail toolbar button `button` (its id). */
   | { type: "thumbnailButton"; id: string }

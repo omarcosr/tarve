@@ -1,5 +1,5 @@
 import type { ImageSource } from "../components/image";
-import type { AppBarEdge, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
+import type { AppBarEdge, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, EditMenuAction, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
 import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
@@ -288,6 +288,11 @@ export interface WindowFocusChange {
 /** `app.announce` options: `assertive` interrupts what the screen reader is saying. */
 export interface AnnounceOptions {
   politeness?: "polite" | "assertive";
+}
+/** Where `app.popupMenu` opens: both in logical window px, or neither (at the pointer). */
+export interface PopupMenuOptions {
+  x?: number;
+  y?: number;
 }
 /** `app.focus` options, as DOM `focus()` takes them. */
 export interface FocusOptions {
@@ -627,8 +632,29 @@ export interface AppHandle {
    * burst of system notifications that leaves the screens different. Returns the unsubscribe.
    */
   onScreensChange(listener: (screens: ScreenInfo[]) => void): () => void;
-  /** Shows a system tray icon (Windows, Linux); `onAvailability` / `availability()` say whether it can be seen. A second call replaces the first tray. */
+  /**
+   * Shows a system tray icon (Windows, Linux); `onAvailability` / `availability()` say whether it can be seen.
+   * Icons with different `id`s show side by side; a call with an id already shown (default `"tray"`) replaces
+   * that icon.
+   */
   tray(options: TrayOptions): TrayHandle;
+  /**
+   * Shows `items` as a context menu at `x`, `y` (logical window px; default: at the pointer) and resolves once it
+   * closes with the id of the item chosen (after its `onSelect` ran), or null when dismissed or for an Edit role
+   * item (which ran on the field). Windows shows its own popup menu (`TrackPopupMenuEx`); Linux draws it in the
+   * window, as the edit menu is. Rejects where there is neither (macOS, Android, the browser), while another popup
+   * menu of the window is open, and on Linux while the window is hidden or minimized (hiding or minimizing it
+   * closes an open one with null). Asked for during a right press (`onContextMenu`), it shows once the button is up.
+   * Its window comes forward first (the foreground on Windows; raised and focused on Linux), so one asked for from a
+   * tray click or a timer has the keyboard and closes on a click elsewhere.
+   */
+  popupMenu(items: readonly MenuBarItem[], options?: PopupMenuOptions): Promise<string | null>;
+  /**
+   * Runs `action` on the focused text field as its shortcut does (Ctrl+Z, Ctrl+X…): what Edit menu items and
+   * toolbar buttons do. While no field has focus it acts on the field focus last left for another node or window
+   * (the button or menu that ran it took the focus), with the selection that field had.
+   */
+  editAction(action: EditMenuAction): void;
   /**
    * The window's menu bar, replaced as a whole on each call; `null` removes it. Drawn in
    * the theme at the top of the window (after a `TitleBar`), the same on every system, with

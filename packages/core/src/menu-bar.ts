@@ -3,23 +3,87 @@ import { Column, Icon, Pressable, Row, Text, View } from "./components";
 import { theme } from "./theme";
 import { currentRenderScope, logicalArrow, renderDirection, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
-import type { Style } from "./protocol";
+import type { EditMenuAction, Style } from "./protocol";
 
 const c = theme.colors;
 const POPUP_Z_INDEX = 1000;
 const ACTIVE_APP_KEY = Symbol.for("tarve.activeApp");
 
 /**
- * An item of a menu bar (`<AppMenuBar>` or `app.menuBar`). Top-level items with `items`
- * are the bar's menus (`&File`; `&` marks the Alt access key, `&&` a literal `&`).
+ * A menu item that runs an edit action on the focused text field as its shortcut does (`app.editAction`), or,
+ * with `role: "edit"`, an Edit submenu of them all: Undo, Redo, Cut, Copy, Paste, Delete and Select All with
+ * their shortcuts (in the system's language in a native Windows menu). `label` and `accelerator` (unless empty)
+ * replace the system's; the field keeps its own shortcuts, so no hotkey is registered for them. The `never`
+ * fields keep `item.id`, `item.items`… readable on any item that is not a separator.
+ */
+export interface MenuRoleItem {
+  type?: undefined; role: EditMenuAction | "edit"; label?: string; accelerator?: string; disabled?: boolean;
+  id?: never; checked?: never; onSelect?: never; items?: never;
+}
+
+/**
+ * An item of a menu bar (`<AppMenuBar>` or `app.menuBar`) or popup menu (`app.popupMenu`). Top-level items
+ * with `items` are the bar's menus (`&File`; `&` marks the Alt access key, `&&` a literal `&`).
  * `accelerator` (`Ctrl+S`) is shown next to the label; `app.menuBar` also registers it
- * as a hotkey that runs `onSelect`.
+ * as a hotkey that runs `onSelect`. A `radio` item shows a dot when `checked`: consecutive radio items of
+ * one `group` are its choices, and the app keeps one of them checked.
  */
 export type MenuBarItem =
   | { type: "separator" }
-  | { type?: "item"; id?: string; label: string; accelerator?: string; checked?: boolean; disabled?: boolean; onSelect?: () => void; items?: MenuBarItem[] };
+  | { type?: "item"; id?: string; label: string; accelerator?: string; checked?: boolean; disabled?: boolean; onSelect?: () => void; items?: MenuBarItem[] }
+  | { type: "radio"; id?: string; label: string; group: string; checked?: boolean; accelerator?: string; disabled?: boolean; onSelect?: () => void; items?: never }
+  | MenuRoleItem;
 
-type Entry = Exclude<MenuBarItem, { type: "separator" }>;
+/** A menu item as the drawn menus show it: Edit roles turned into items that run `edit` (`expandMenuRoles`). */
+type DrawnItem =
+  | { type: "separator" }
+  | { type?: "item" | "radio"; id?: string; label: string; group?: string; accelerator?: string; checked?: boolean; disabled?: boolean; onSelect?: () => void; items?: DrawnItem[]; edit?: EditMenuAction };
+type Entry = Exclude<DrawnItem, { type: "separator" }>;
+
+const EDIT_ROLES: readonly (readonly [EditMenuAction, string, string])[] = [
+  ["undo", "Undo", "Ctrl+Z"],
+  // No `process` in a browser (the WebAssembly playground).
+  ["redo", "Redo", (globalThis as { process?: NodeJS.Process }).process?.platform === "win32" ? "Ctrl+Y" : "Ctrl+Shift+Z"],
+  ["cut", "Cut", "Ctrl+X"],
+  ["copy", "Copy", "Ctrl+C"],
+  ["paste", "Paste", "Ctrl+V"],
+  ["delete", "Delete", "Del"],
+  ["selectAll", "Select All", "Ctrl+A"],
+];
+
+/** Whether `role` names an Edit role (`edit` or one of its actions). */
+export function isMenuRole(role: unknown): role is MenuRoleItem["role"] {
+  return role === "edit" || EDIT_ROLES.some(([action]) => action === role);
+}
+
+/** `items` with their Edit roles as plain items (the same ones native menus show) whose `onSelect` calls `run`. */
+export function expandMenuRoles(items: readonly MenuBarItem[], run: (action: EditMenuAction) => void): DrawnItem[] {
+  return items.map((item): DrawnItem => {
+    if (!("role" in item)) {
+      if (item.type === "separator" || item.type === "radio") return item;
+      const { items: submenu, ...rest } = item;
+      return submenu ? { ...rest, items: expandMenuRoles(submenu, run) } : rest;
+    }
+    if (!isMenuRole(item.role)) throw new TypeError(`unknown menu item role "${String(item.role)}"`);
+    const entry = ([action, label, accelerator]: readonly [EditMenuAction, string, string], given?: MenuRoleItem): DrawnItem => ({
+      label: given?.label || label, accelerator: given?.accelerator || accelerator, onSelect: () => run(action), edit: action,
+      ...(given?.disabled ? { disabled: true } : {}),
+    });
+    if (item.role !== "edit") return entry(EDIT_ROLES.find(([action]) => action === item.role)!, item);
+    const submenu: DrawnItem[] = [];
+    for (const role of EDIT_ROLES) {
+      if (role[0] === "cut" || role[0] === "selectAll") submenu.push({ type: "separator" });
+      submenu.push(entry(role));
+    }
+    return { label: item.label || "&Edit", ...(item.disabled ? { disabled: true } : {}), items: submenu };
+  });
+}
+
+/** Runs an Edit role through the app that renders now (`app.editAction`). */
+function runEditAction(action: EditMenuAction): void {
+  const app = (globalThis as Record<symbol, { editAction?(action: EditMenuAction): void } | undefined>)[ACTIVE_APP_KEY];
+  app?.editAction?.(action);
+}
 
 export interface AppMenuBarProps extends BaseProps {
   items: readonly MenuBarItem[];
@@ -54,7 +118,7 @@ function focus(id: string): void {
   app?.focus?.(id);
 }
 
-function entries(items: readonly MenuBarItem[]): Array<{ item: MenuBarItem; index: number }> {
+function entries(items: readonly DrawnItem[]): Array<{ item: DrawnItem; index: number }> {
   return items.map((item, index) => ({ item, index }));
 }
 
@@ -70,7 +134,8 @@ const itemStyle: Style = {
  * while one is open, like a system menu bar. `app.menuBar(items)` places one at the top
  * of the window (after a `TitleBar`) and adds Alt access keys, F10 and accelerators.
  */
-export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }: AppMenuBarProps): VNode {
+export function AppMenuBar({ id = "menubar", items: given, onSelect, style, ...props }: AppMenuBarProps): VNode {
+  const items = expandMenuRoles(given, runEditAction);
   const state = menuBarState(id);
   // Right-to-left, the bar runs from the right, menus hang from their item's right edge,
   // submenus open to the left and Left/Right swap.
@@ -94,7 +159,7 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
     item.onSelect?.();
     onSelect?.(item.id ?? fallback);
   };
-  const menuEntries = (list: readonly MenuBarItem[], path: string, top: number, nested: boolean): Child[] => entries(list).map(({ item, index }) => {
+  const menuEntries = (list: readonly DrawnItem[], path: string, top: number, nested: boolean): Child[] => entries(list).map(({ item, index }) => {
     if (item.type === "separator") {
       return jsx(View, { style: { height: 1, margin: { top: 4, bottom: 4, left: 6, right: 6 }, background: c.border } }, `sep-${index}`);
     }
@@ -128,7 +193,9 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
               gap: 8,
               style: { align: "center" },
               children: [
-                item.checked ? jsx(Icon, { name: "check", size: 14 }) : jsx(View, { style: { width: 14 } }),
+                item.checked && item.type === "radio"
+                  ? jsx(View, { style: { width: 14, height: 14, align: "center", justify: "center" }, children: jsx(View, { style: { width: 6, height: 6, radius: 3, background: c.foreground } }) })
+                  : item.checked ? jsx(Icon, { name: "check", size: 14 }) : jsx(View, { style: { width: 14 } }),
                 jsx(Text, { size: 13, color: item.disabled ? c.disabledForeground : c.foreground, children: label }),
               ],
             }),
@@ -142,7 +209,7 @@ export function AppMenuBar({ id = "menubar", items, onSelect, style, ...props }:
     }, `item-${index}`);
   });
   // The menu's surface: a portal over the window (a submenu is drawn inside its menu's).
-  const popup = (popupId: string, at: Style, list: readonly MenuBarItem[], path: string, top: number, nested: boolean, portal = true) => jsx(Column, {
+  const popup = (popupId: string, at: Style, list: readonly DrawnItem[], path: string, top: number, nested: boolean, portal = true) => jsx(Column, {
     id: popupId,
     portal,
     control: { role: "navigation", orientation: "vertical" },

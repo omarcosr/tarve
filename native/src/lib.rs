@@ -85,6 +85,7 @@ mod media;
 mod media;
 #[cfg(not(target_arch = "wasm32"))]
 mod media_sessions;
+mod menu;
 #[cfg(not(target_arch = "wasm32"))]
 mod menu_bar;
 #[cfg(not(target_arch = "wasm32"))]

@@ -860,6 +860,37 @@ macOS is not a shipped target: there `aspectRatio`, `contentProtection`, `allWor
 
 In Go: Window props `maxWidth`, `maxHeight`, `aspectRatio`, `clickThrough`, `contentProtection`, `allWorkspaces`, `zoom` and `zoomShortcuts`; `app.OnWindowChange`, `app.SetIcon`, `app.SetZoom`, `app.Zoom` and `app.OnZoomChange`. The Go host opens one window, so it has no child, modal or popup windows.
 
+### Tray icons, popup menus and Edit menus
+
+`app.tray(options)` shows a system tray icon; icons with different `id`s show side by side, and a call with an `id` already shown (default `"tray"`) replaces that icon in place. `onClick` and `onDoubleClick` take no argument; `onClickAt`, `onDoubleClickAt` (the same presses; each handler given runs) and `onRightClick` get `{ tray, x, y }`, the screen point in physical px where the system tells it, and `handle.rect()` resolves with the icon's screen rectangle to anchor a panel window to. The menu opens on a right click (or from the keyboard, at the icon) with the items it had then, so `onRightClick` is for what goes with it (closing a panel), not for changing that menu: Windows shows the items it had, and on Linux a menu whose items are added or removed while the host shows it is renumbered under the host, which can lose the click (changing a label or `checked` is safe):
+
+```ts
+const player = app.tray({
+  id: "player", tooltip: "Player",
+  onClickAt: async ({ x, y }) => { const { rect } = await player.rect(); showPanelNear(rect ?? { x, y, width: 0, height: 0 }); },
+  onRightClick: () => hidePanel(),
+  menu: [
+    { id: "play", label: "Play", accelerator: "Space", onSelect: play },
+    { type: "separator" },
+    { type: "radio", id: "q-low", label: "Low quality", group: "quality", checked: quality === "low", onSelect: () => setQuality("low") },
+    { type: "radio", id: "q-high", label: "High quality", group: "quality", checked: quality === "high", onSelect: () => setQuality("high") },
+    { id: "more", label: "More", items: [{ id: "mute", label: "Mute", checked: muted, onSelect: toggleMute }, { id: "eq", label: "Equalizer", disabled: true }] },
+    { role: "edit" },
+  ],
+});
+```
+
+`app.popupMenu(items, { x, y }?)` shows a context menu at a point of the window (logical px) or at the pointer and resolves with the id of the item chosen, after its `onSelect`, or `null` when it was dismissed. One asked for while another of the window is open rejects ("another popup menu is open in this window"), on every platform; one asked for from `onContextMenu` during a right press shows once the button is up, as Windows' context menus do. Linux rejects one while the window is hidden or minimized (it would be drawn there unseen), and hiding or minimizing the window closes an open one with `null`. One asked for from a tray click, a timer or another window brings its window forward first (Windows: the foreground; Linux: raised and focused, which a Wayland compositor may decline), so the keyboard reaches the menu and a click elsewhere closes it. Menu items are the same everywhere (`app.tray`, `app.menuBar`, `<AppMenuBar>`, `app.popupMenu`): items with `accelerator` text shown next to the label, checkbox items (`checked`), radio items (`type: "radio"` with a `group`; consecutive items of one group, the app keeps one `checked`), disabled items, separators and submenus (`items`). A role item runs on the focused text field as its shortcut does: `{ role: "undo" | "redo" | "cut" | "copy" | "paste" | "delete" | "selectAll" }` with the system's label and shortcut unless `label` or `accelerator` is given, or `{ role: "edit" }` for a whole Edit submenu of them. When the menu took the focus (a drawn menu bar's item, a tray menu that took the foreground) it acts on the field focus last left, with the selection that field had; `app.editAction(action)` does the same from a toolbar button. A tray menu's role items act on the app's first window (`createApp`'s), not on one `app.openWindow` opened. In labels `&` marks the access key (Windows, the Linux tray's dbusmenu `_`); write `&&` for a literal `&`. `onEvent` sees `{ type: "tray", action, tray, x, y }`, `{ type: "trayMenu", id, tray }` and the `popupMenu` answer.
+
+| Platform | Tray icons | `rect()` | Popup menu | Native `menuBar` |
+| --- | --- | --- | --- | --- |
+| Windows | `Shell_NotifyIconW` (`NOTIFYICON_VERSION_4`), one shell icon per id; menus by `TrackPopupMenuEx` (radio items with a dot), from the keyboard (Win+B, then Shift+F10 or the Menu key) at the icon | `Shell_NotifyIconGetRect` | Windows' own popup menu (`TrackPopupMenuEx`), taking the foreground so a click outside closes it; localized Edit labels | Win32 menu (framed windows) |
+| Linux (X11, Wayland) | one StatusNotifierItem with a dbusmenu per id (`ksni`; radio groups, shortcuts, `_` access keys). `onRightClick` is the host opening the menu, which hosts do on a right click when the icon has a menu; `onClickAt` carries the host's point | `supported: false`: StatusNotifierItem hosts never tell an item where its icon is (anchor to `onClickAt`'s point) | drawn in the window with the edit menu's look (submenus, keyboard, pointer, the wheel scrolling one taller than the window, mirrored in a right-to-left window), a menu of menu items to screen readers; `inspect().popupMenu` reports it | error (use the drawn bar) |
+| macOS | `supported: false` (`onAvailability`) | `supported: false` | rejects: not supported | error |
+| Android | `supported: false` | `supported: false` | rejects: not supported | error |
+
+Go: `handle := app.TrayIcon(tarve.TrayOptions{ID, Icon, Tooltip, Menu, OnClick, OnDoubleClick func(), OnClickAt, OnDoubleClickAt, OnRightClick func(tarve.TrayPointer), OnMenu, OnAvailability})` with `handle.Update`, `Remove`, `Availability` and `Rect()` (`app.Tray(options)` shows one without a handle); `app.PopupMenu(items, &tarve.Point{X, Y})` (from a goroutine; `nil` opens at the pointer), `app.MenuBar(items)` (the native one; accelerators are hotkeys, as in `app.menuBar`) and `app.EditAction("paste")`. `tarve.TrayMenuItem` (`tarve.MenuItem`) takes `Accelerator`, `Radio` (the group), `Role`, `Checked`, `Disabled`, `Separator` and `Items`.
+
 ### Notifications
 
 `app.notify` shows a system notification with the same call and behavior on every platform. No tray icon is needed:

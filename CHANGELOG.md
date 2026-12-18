@@ -2,6 +2,20 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte` and `@tarve/mcp` are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## Unreleased
+
+### Changed (breaking)
+
+- Menu items: `MenuBarItem` and `TrayMenuItem` include Edit role items (`MenuRoleItem`: `{ role, label?, accelerator?, disabled? }`) and radio items (`{ type: "radio", group }`). Once separators are ruled out, `item.label` is `string | undefined`, and so is a `TrayMenuItem`'s `item.id`; narrow with `"role" in item` first where a string is needed. `item.id`, `item.items`, `item.checked` and `item.onSelect` still read on every item that is not a separator.
+- Tray events: `onEvent` listeners get `{ type: "tray", action: "rightClick", tray, x, y }` on a secondary click of any tray icon (Linux: when the host opens the icon's menu), also in apps with one icon and no `onRightClick`; `tray` events carry `tray` (the icon's id) and the screen point. Code that switches over `action` sees a third value.
+- Go: `TrayOptions` and `TrayMenuItem` have new fields, so unkeyed struct literals of them no longer compile (keyed ones do).
+- Linux tray menus: `&` in a label marks the access key, as on Windows (dbusmenu shows it as `_`), and `_` shows as itself. A label with a literal `&` ("Tom & Jerry") writes it `&&` ("Tom && Jerry"); before, Linux showed labels as given.
+- Windows tray icons use `NOTIFYICON_VERSION_4`: the menu also opens from the keyboard (Win+B, then Shift+F10 or the Menu key) at the icon, and Enter on a focused icon is one `click` (the shell can report one Enter twice; a repeat within the double-click time is dropped). Code that posts the shell's callback message itself must use that version's layout (message and icon id in `lParam`, the point in `wParam`).
+
+### Added
+
+- Native menus on Windows and Linux: several tray icons per app (`app.tray({ id })`, Go `App.TrayIcon`), `onClickAt`/`onDoubleClickAt` (the click with its screen point; `onClick` and `onDoubleClick` are unchanged), `onRightClick`, and `TrayHandle.rect()`, the icon's screen rectangle (Windows; `supported: false` on Linux, whose tray hosts never tell). `app.popupMenu(items, { x, y }?)` (Go `App.PopupMenu`) shows a context menu and resolves with the chosen id or `null`: Windows' own popup menu, drawn in the window on Linux (a menu of menu items to screen readers, scrolling when taller than the window, mirrored right to left), rejected on macOS and Android. It rejects while another popup menu of the window is open, and on Linux while the window is hidden or minimized; asked for during a right press it shows once the button is up, and its window comes forward first (the foreground on Windows, raised and focused on Linux). Tray, popup and menu bar menus take submenus, separators, checkbox and radio items, disabled items, accelerators shown next to labels, and Edit role items (`{ role: "edit" }` or one action) that run on the focused field, as `app.editAction(action)` (Go `App.EditAction`) does. Go `App.MenuBar` registers item accelerators as hotkeys, as `app.menuBar` does.
+
 ## 0.16.0 — 2026-12-13
 
 ### Changed (breaking)

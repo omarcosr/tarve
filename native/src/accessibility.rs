@@ -5,7 +5,7 @@ use crate::{
     tree::{EditAction, Tree},
 };
 use accesskit::{
-    Action, Affine, Invalid, Live, Node as AccessNode, NodeId, Orientation, Rect, Role,
+    Action, Affine, HasPopup, Invalid, Live, Node as AccessNode, NodeId, Orientation, Rect, Role,
     SortDirection, TextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo,
     TreeUpdate,
 };
@@ -62,6 +62,19 @@ struct AccessibilityTree {
     active: bool,
     /// The id of each touch toolbar button built so far (`Tree::touch_toolbar_buttons`).
     toolbar_ids: Vec<(EditAction, NodeId)>,
+    /// The id of each drawn menu node built so far, by its level and its item's index there
+    /// (None: the level's menu).
+    menu_ids: Vec<((usize, Option<usize>), NodeId)>,
+}
+
+/// A box in root coordinates as AccessKit's bounds.
+fn access_rect(rect: vello::kurbo::Rect) -> Rect {
+    Rect {
+        x0: rect.x0,
+        y0: rect.y0,
+        x1: rect.x1,
+        y1: rect.y1,
+    }
 }
 
 /// What a node of the document takes from its ancestors, found in one pass down its order.
@@ -234,6 +247,23 @@ impl AccessibilityTree {
             .iter()
             .find(|(_, built)| *built == id)
             .map(|(action, _)| *action)
+    }
+
+    fn menu_id(&mut self, level: usize, item: Option<usize>) -> NodeId {
+        if let Some(&(_, id)) = self.menu_ids.iter().find(|(at, _)| *at == (level, item)) {
+            return id;
+        }
+        let id = self.next_id();
+        self.menu_ids.push(((level, item), id));
+        id
+    }
+
+    /// The drawn menu item a node stands for, as its level and index there.
+    fn menu_item(&self, id: NodeId) -> Option<(usize, usize)> {
+        self.menu_ids
+            .iter()
+            .find(|(_, built)| *built == id)
+            .and_then(|((level, item), _)| Some((*level, (*item)?)))
     }
 
     fn role(node: &TarveNode) -> Role {
@@ -1224,6 +1254,67 @@ impl AccessibilityTree {
             }
         }
 
+        // A drawn menu (the app's popup menu, the edit menu) is the window's last child: a menu
+        // of items, each open submenu a menu inside its item. Its highlighted item (the deepest
+        // one) has the focus, else the menu.
+        let levels = tree.drawn_menu_access();
+        let mut menu_focus = None;
+        for (level, open) in levels.iter().enumerate() {
+            let menu_id = self.menu_id(level, None);
+            let mut menu = AccessNode::new(Role::Menu);
+            menu.set_bounds(access_rect(open.rect));
+            let size = open.items.len();
+            for (position, item) in open.items.iter().enumerate() {
+                let id = self.menu_id(level, Some(item.index));
+                let mut node = AccessNode::new(if item.radio {
+                    Role::MenuItemRadio
+                } else if item.checked.is_some() {
+                    Role::MenuItemCheckBox
+                } else {
+                    Role::MenuItem
+                });
+                node.set_label(item.label.clone());
+                if let Some(shortcut) = &item.shortcut {
+                    node.set_keyboard_shortcut(shortcut.clone());
+                }
+                node.set_bounds(access_rect(item.rect));
+                node.set_position_in_set(position + 1);
+                node.set_size_of_set(size);
+                if item.enabled {
+                    node.add_action(Action::Click);
+                } else {
+                    node.set_disabled();
+                }
+                if let Some(checked) = item.checked {
+                    node.set_toggled(Toggled::from(checked));
+                }
+                if item.submenu {
+                    node.set_has_popup(HasPopup::Menu);
+                    let expanded = levels
+                        .get(level + 1)
+                        .is_some_and(|next| next.from == Some(item.index));
+                    node.set_expanded(expanded);
+                    if expanded {
+                        let submenu = self.menu_id(level + 1, None);
+                        node.push_child(submenu);
+                        node.push_controlled(submenu);
+                    }
+                }
+                if item.highlighted {
+                    menu_focus = Some(id);
+                }
+                menu.push_child(id);
+                nodes.push((id, node));
+            }
+            if level == 0 {
+                menu_focus = menu_focus.or(Some(menu_id));
+                if let Some((_, window)) = nodes.iter_mut().find(|(id, _)| *id == root_id) {
+                    window.push_child(menu_id);
+                }
+            }
+            nodes.push((menu_id, menu));
+        }
+
         // Every node of the order and every text run is listed: any other went.
         if self.reverse.len() != order.len() + runs_built {
             let built: HashSet<NodeId> = inherited
@@ -1233,22 +1324,23 @@ impl AccessibilityTree {
                 .collect();
             self.reverse.retain(|id, _| built.contains(id));
         }
-        let focus = tree
-            .focused
-            .as_ref()
-            .filter(|focused| {
-                !tree
-                    .entries
-                    .key(focused)
-                    .and_then(|key| inherited.get(&key))
-                    .is_some_and(|inherited| inherited.ignored)
-            })
-            .and_then(|focused| self.ids.get(focused).copied())
-            .or_else(|| {
-                tree.active_modal()
-                    .and_then(|modal| self.ids.get(modal).copied())
-            })
-            .unwrap_or(root_id);
+        let focus = menu_focus.unwrap_or_else(|| {
+            tree.focused
+                .as_ref()
+                .filter(|focused| {
+                    !tree
+                        .entries
+                        .key(focused)
+                        .and_then(|key| inherited.get(&key))
+                        .is_some_and(|inherited| inherited.ignored)
+                })
+                .and_then(|focused| self.ids.get(focused).copied())
+                .or_else(|| {
+                    tree.active_modal()
+                        .and_then(|modal| self.ids.get(modal).copied())
+                })
+                .unwrap_or(root_id)
+        });
         let full = self.sent.is_empty();
         let nodes = if full {
             self.sent = nodes
@@ -1340,6 +1432,10 @@ impl AccessibilityBridge {
 
     pub(crate) fn toolbar_action(&self, id: NodeId) -> Option<EditAction> {
         self.tree.toolbar_action(id)
+    }
+
+    pub(crate) fn menu_item(&self, id: NodeId) -> Option<(usize, usize)> {
+        self.tree.menu_item(id)
     }
 
     pub(crate) fn resolve_text_position(&self, position: TextPosition) -> Option<(String, usize)> {
@@ -2953,5 +3049,130 @@ mod tests {
         let action = builder.toolbar_action(copy).unwrap();
         tree.choose_touch_toolbar_item(action);
         assert_eq!(tree.take_edit_action(), Some(EditAction::Copy));
+    }
+
+    #[test]
+    fn a_drawn_menu_is_a_menu_whose_highlighted_item_has_the_focus() {
+        use crate::protocol::TrayMenuItem;
+        let item = |id: &str| TrayMenuItem {
+            id: Some(id.into()),
+            label: Some(format!("&{id}")),
+            ..Default::default()
+        };
+        let mut mute = item("mute");
+        mute.checked = Some(true);
+        mute.accelerator = Some("Ctrl+M".into());
+        let mut off = item("off");
+        off.disabled = true;
+        let radio = TrayMenuItem {
+            radio: Some("size".into()),
+            ..item("small")
+        };
+        let more = TrayMenuItem {
+            label: Some("More".into()),
+            items: vec![item("a"), item("b")],
+            ..Default::default()
+        };
+        let separator = TrayMenuItem {
+            separator: true,
+            ..Default::default()
+        };
+        let menu = crate::menu::expand(&[mute, separator, radio, off, more]).unwrap();
+        let commands = crate::menu::commands(&menu);
+        let root = node(json!({"id":"root","kind":"window","children":[
+            {"id":"field","kind":"input","value":"hello world",
+                "style":{"width":240,"height":40,"fontSize":14},"children":[]}
+        ]}));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 480.0).unwrap();
+        let _ = tree.focus("field");
+        tree.open_popup_menu("r1".into(), menu, commands, Some((20.0, 20.0)))
+            .unwrap();
+
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Window", 1.0);
+        let by_id: HashMap<NodeId, AccessNode> = update.nodes.iter().cloned().collect();
+        let window = &by_id[&builder.ids["root"]];
+        let menu_id = *window.children().last().unwrap();
+        let menu = &by_id[&menu_id];
+        assert_eq!(menu.role(), Role::Menu);
+        assert!(menu.bounds().is_some());
+        assert_eq!(update.focus, menu_id, "no item lit: the menu has the focus");
+        let items: Vec<&AccessNode> = menu.children().iter().map(|id| &by_id[id]).collect();
+        let shape: Vec<(Role, Option<&str>)> = items
+            .iter()
+            .map(|item| (item.role(), item.label()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (Role::MenuItemCheckBox, Some("mute")),
+                (Role::MenuItemRadio, Some("small")),
+                (Role::MenuItem, Some("off")),
+                (Role::MenuItem, Some("More")),
+            ],
+            "separators are no items"
+        );
+        assert_eq!(items[0].toggled(), Some(Toggled::True));
+        assert_eq!(items[0].keyboard_shortcut(), Some("Ctrl+M"));
+        assert_eq!(items[1].toggled(), Some(Toggled::False));
+        assert!(items[2].is_disabled());
+        assert!(!items[2].supports_action(Action::Click));
+        assert_eq!(items[3].has_popup(), Some(HasPopup::Menu));
+        assert_eq!(items[3].is_expanded(), Some(false));
+        assert_eq!(
+            (items[3].position_in_set(), items[3].size_of_set()),
+            (Some(4), Some(4))
+        );
+
+        // The arrow keys move the focus with the highlight, into a submenu inside its item.
+        tree.key("ArrowDown");
+        let update = builder.build(&mut tree, "Window", 1.0);
+        assert_eq!(update.focus, menu.children()[0]);
+        tree.key("End");
+        tree.key("ArrowRight");
+        let update = builder.build(&mut tree, "Window", 1.0);
+        let by_id: HashMap<NodeId, AccessNode> = update.nodes.iter().cloned().collect();
+        let more = &by_id[&menu.children()[3]];
+        assert_eq!(more.is_expanded(), Some(true));
+        let submenu = &by_id[&more.children()[0]];
+        assert_eq!(submenu.role(), Role::Menu);
+        assert_eq!(more.controls(), more.children());
+        assert_eq!(update.focus, submenu.children()[0]);
+        assert_eq!(by_id[&update.focus].label(), Some("a"));
+
+        // A click from assistive technology runs the item.
+        let b = submenu.children()[1];
+        let (level, index) = builder.menu_item(b).unwrap();
+        tree.choose_drawn_menu_item(level, index);
+        assert_eq!(
+            tree.take_popup_choices(),
+            [(
+                "r1".into(),
+                Some(crate::menu::MenuCommand::Item("b".into()))
+            )]
+        );
+        let update = builder.build(&mut tree, "Window", 1.0);
+        assert_eq!(
+            update.focus, builder.ids["field"],
+            "closed, the focus goes back to the field"
+        );
+
+        // The drawn edit menu is a menu too.
+        tree.key("ContextMenu");
+        assert!(tree.edit_menu_open());
+        let update = builder.build(&mut tree, "Window", 1.0);
+        let by_id: HashMap<NodeId, AccessNode> = update.nodes.iter().cloned().collect();
+        let menu = &by_id[by_id[&builder.ids["root"]].children().last().unwrap()];
+        assert_eq!(menu.role(), Role::Menu);
+        assert_eq!(
+            by_id[&update.focus].role(),
+            Role::MenuItem,
+            "the keyboard lit its first item"
+        );
+        let labels: Vec<Option<&str>> =
+            menu.children().iter().map(|id| by_id[id].label()).collect();
+        assert_eq!(labels.len(), EditAction::FIELD.len());
+        assert_eq!(labels[0], Some(EditAction::Undo.shown_label().as_str()));
     }
 }

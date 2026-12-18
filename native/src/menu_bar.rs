@@ -1,41 +1,24 @@
 //! The native menu bar of a window: a Win32 menu (`SetMenu`) built from the same
-//! items as the tray menu. A selection arrives as WM_COMMAND in the window's
-//! subclass procedure (`runtime.rs`), which queues it here for the event loop.
+//! items as the tray menu (`crate::menu`). A selection arrives as WM_COMMAND in the
+//! window's subclass procedure (`runtime.rs`), which queues it here for the event loop.
 
 #[cfg(any(target_os = "windows", test))]
-use crate::protocol::TrayMenuItem;
+use crate::menu::MenuCommand;
 
 /// Menu command ids start here, clear of the small ids controls use.
 #[cfg(any(target_os = "windows", test))]
 const FIRST_COMMAND: usize = 0x6001;
 
-/// The app ids of a menu's selectable items, in command id order.
+/// What a WM_COMMAND id of the bar does.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn item_ids(items: &[TrayMenuItem]) -> Vec<String> {
-    crate::tray::menu_ids(items)
-}
-
-/// The app id a WM_COMMAND id stands for.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn item_for(ids: &[String], command: usize) -> Option<&str> {
-    ids.get(command.checked_sub(FIRST_COMMAND)?)
-        .map(String::as_str)
-        .filter(|id| !id.is_empty())
-}
-
-/// `Label\tCtrl+S`: Win32 right-aligns what follows the tab.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn item_text(item: &TrayMenuItem) -> String {
-    let label = item.label.as_deref().unwrap_or("");
-    match item.accelerator.as_deref() {
-        Some(accelerator) if !accelerator.is_empty() => format!("{label}\t{accelerator}"),
-        _ => label.to_string(),
-    }
+pub(crate) fn command_for(commands: &[MenuCommand], command: usize) -> Option<&MenuCommand> {
+    commands.get(command.checked_sub(FIRST_COMMAND)?)
 }
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::*;
+    use crate::protocol::TrayMenuItem;
     use std::cell::RefCell;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -62,44 +45,11 @@ mod windows_impl {
         })
     }
 
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(Some(0)).collect()
-    }
-
-    unsafe fn append(menu: HMENU, items: &[TrayMenuItem], next: &mut usize) {
-        for item in items {
-            let text = wide(&item_text(item));
-            let disabled = if item.disabled { MF_GRAYED } else { 0 };
-            unsafe {
-                if item.separator {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                } else if !item.items.is_empty() {
-                    let sub = CreatePopupMenu();
-                    append(sub, &item.items, next);
-                    AppendMenuW(
-                        menu,
-                        MF_POPUP | MF_STRING | disabled,
-                        sub as usize,
-                        text.as_ptr(),
-                    );
-                } else {
-                    let checked = if item.checked == Some(true) {
-                        MF_CHECKED
-                    } else {
-                        0
-                    };
-                    AppendMenuW(menu, MF_STRING | checked | disabled, *next, text.as_ptr());
-                    *next += 1;
-                }
-            }
-        }
-    }
-
     /// The window's menu bar, replaced as a whole on every change.
     pub(crate) struct MenuBar {
         hwnd: HWND,
         menu: HMENU,
-        pub(crate) ids: Vec<String>,
+        pub(crate) commands: Vec<MenuCommand>,
     }
 
     impl MenuBar {
@@ -107,20 +57,21 @@ mod windows_impl {
             Self {
                 hwnd,
                 menu: std::ptr::null_mut(),
-                ids: Vec::new(),
+                commands: Vec::new(),
             }
         }
         /// Top-level items are the bar's menus (`File`, `Edit`…); an item without
         /// `items` is a command directly on the bar.
         pub(crate) fn apply(&mut self, items: Option<&[TrayMenuItem]>) -> Result<(), String> {
-            let menu = match items {
+            let items = items.map(crate::menu::expand).transpose()?;
+            let menu = match items.as_deref() {
                 Some(items) if !items.is_empty() => unsafe {
                     let menu = CreateMenu();
                     if menu.is_null() {
                         return Err("CreateMenu failed".into());
                     }
                     let mut next = FIRST_COMMAND;
-                    append(menu, items, &mut next);
+                    crate::menu::append(menu, items, &mut next);
                     menu
                 },
                 _ => std::ptr::null_mut(),
@@ -138,7 +89,10 @@ mod windows_impl {
                 }
             }
             self.menu = menu;
-            self.ids = items.map(item_ids).unwrap_or_default();
+            self.commands = items
+                .as_deref()
+                .map(crate::menu::commands)
+                .unwrap_or_default();
             Ok(())
         }
         pub(crate) fn hwnd(&self) -> HWND {
@@ -164,6 +118,8 @@ pub(crate) use windows_impl::{MenuBar, selected, take_selected};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::TrayMenuItem;
+    use crate::tree::EditAction;
 
     fn item(id: &str, label: &str) -> TrayMenuItem {
         TrayMenuItem {
@@ -174,9 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_commands_map_back_to_item_ids_and_show_accelerators() {
-        let mut save = item("save", "&Save");
-        save.accelerator = Some("Ctrl+S".into());
+    fn menu_commands_map_back_to_item_ids_and_edit_roles() {
         let file = TrayMenuItem {
             label: Some("&File".into()),
             items: vec![
@@ -185,17 +139,23 @@ mod tests {
                     separator: true,
                     ..Default::default()
                 },
-                save.clone(),
+                item("save", "&Save"),
             ],
             ..Default::default()
         };
-        let ids = item_ids(&[file, item("about", "About")]);
-        assert_eq!(item_for(&ids, FIRST_COMMAND), Some("new"));
-        assert_eq!(item_for(&ids, FIRST_COMMAND + 1), Some("save"));
-        assert_eq!(item_for(&ids, FIRST_COMMAND + 2), Some("about"));
-        assert_eq!(item_for(&ids, FIRST_COMMAND + 3), None);
-        assert_eq!(item_for(&ids, 7), None);
-        assert_eq!(item_text(&save), "&Save\tCtrl+S");
-        assert_eq!(item_text(&item("x", "Plain")), "Plain");
+        let edit = TrayMenuItem {
+            role: Some("edit".into()),
+            ..Default::default()
+        };
+        let menu = crate::menu::expand(&[file, edit, item("about", "About")]).unwrap();
+        let commands = crate::menu::commands(&menu);
+        let at = |offset| command_for(&commands, FIRST_COMMAND + offset);
+        assert_eq!(at(0), Some(&MenuCommand::Item("new".into())));
+        assert_eq!(at(1), Some(&MenuCommand::Item("save".into())));
+        assert_eq!(at(2), Some(&MenuCommand::Edit(EditAction::Undo)));
+        assert_eq!(at(6), Some(&MenuCommand::Edit(EditAction::Paste)));
+        assert_eq!(at(9), Some(&MenuCommand::Item("about".into())));
+        assert_eq!(at(10), None);
+        assert_eq!(command_for(&commands, 7), None);
     }
 }

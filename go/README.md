@@ -26,7 +26,8 @@ its components: `Window`, `TitleBar` (glass too), `View`, `Row`, `Column`, `Pres
 `Button`, `Svg`/`Icon`, `Image`, `Input`, `TextArea`, `Slider`, `Checkbox`, `Switch`, `RadioGroup`,
 `Tabs`, `Accordion`, `Card`, `Badge`, `Separator`, `Progress`, `Link`, `Markdown`, `Code`, `Diff`, `Glass`,
 `Modal`, `Tooltip`, `DropdownMenu`, `VirtualList`, `<audio>` (with `controls`) and HTML elements through
-`E("div" | "p" | "h1" | "strong" | "a" | "img" …)`; plus the app API (tray, system media controls, app shortcuts while a window has focus,
+`E("div" | "p" | "h1" | "strong" | "a" | "img" …)`; plus the app API (tray icons with `ID`s, `Rect()` and right clicks,
+`PopupMenu`, the native `MenuBar`, Edit role menu items and `EditAction`, system media controls, app shortcuts while a window has focus,
 file dialogs, close requests, `scrollToItem`).
 
 Props are named as in TSX, children follow JSX (one child, or a list):

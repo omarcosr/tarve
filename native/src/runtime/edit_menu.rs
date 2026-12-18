@@ -1,16 +1,19 @@
 //! The edit menu as Windows' own popup menu: the menu the tree opens (`Tree::take_edit_menu`)
-//! shows with `TrackPopupMenu` where it was asked for, once the secondary button is up (Windows
-//! opens context menus on its release), and the chosen item runs as its shortcut does. A menu a
-//! script opened (the debug `input` command) stays the tree's drawn one, for the script to
-//! choose from.
+//! shows with `TrackPopupMenuEx` where it was asked for, once the secondary button is up
+//! (Windows opens context menus on its release), and the chosen item runs as its shortcut does.
+//! A menu a script opened (the debug `input` command) stays the tree's drawn one, for the script
+//! to choose from. The app's own popup menus (`popupMenu`) show the same way, answered with the
+//! item chosen; one asked for while the secondary button is down (from its `context` event)
+//! waits for the release too, which the menu's loop would otherwise take from the window.
 //!
-//! `TrackPopupMenu` runs its own message loop until the menu closes. Inside a winit callback
+//! `TrackPopupMenuEx` runs its own message loop until the menu closes. Inside a winit callback
 //! that loop held back every event winit had, frames and the app's commands included; so the
 //! window's subclass procedure runs it from a posted message, outside any callback, and winit
 //! dispatches meanwhile as during a move or resize. What only happens between winit's waits
 //! (`about_to_wait`: animations, timers) a timer then wakes the app for (`EditMenuTick`), and
 //! the frames winit asks for are kept from the menu's loop (`keep_paint`).
 use super::*;
+use crate::menu::MenuCommand;
 use crate::tree::EditMenu;
 use std::cell::{Cell, RefCell};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -18,19 +21,40 @@ use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetUpdateRect, Invalidat
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, EndMenu, HMENU, IsWindow,
-    IsWindowVisible, KillTimer, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    RegisterWindowMessageW, SetTimer, SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, UnhookWindowsHookEx, WH_GETMESSAGE, WM_NCDESTROY, WM_PAINT,
-    WM_TIMER,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, EndMenu, GetCursorPos, HMENU,
+    IsWindow, IsWindowVisible, KillTimer, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowsHookExW,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, UnhookWindowsHookEx,
+    WH_GETMESSAGE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_TIMER,
 };
+
+/// A popup menu posted to the window's procedure or showing there.
+enum Shown {
+    /// The edit menu of a field or text, whose item runs once chosen.
+    Edit(EditMenu),
+    /// The app's `popupMenu` `request_id`, answered with what its item does.
+    App {
+        request_id: String,
+        commands: Vec<MenuCommand>,
+    },
+}
+
+/// An app popup menu's request id, items and point.
+type PendingPopup = (
+    String,
+    Vec<crate::protocol::TrayMenuItem>,
+    Option<(f64, f64)>,
+);
 
 #[derive(Default)]
 pub(super) struct NativeEditMenu {
     /// Taken from the tree, waiting for the secondary button's release.
     menu: Option<EditMenu>,
     /// Posted to the window's procedure or showing there, for the item chosen in it.
-    shown: Option<EditMenu>,
+    shown: Option<Shown>,
+    /// The app's popup menu asked for while the secondary button was down: its request, items
+    /// and point, shown once the button is up.
+    pending: Option<PendingPopup>,
     /// The secondary button is down.
     secondary_down: bool,
     /// The last input came from a script.
@@ -91,19 +115,24 @@ unsafe extern "system" fn proc(
                 GetCurrentThreadId(),
             )
         };
+        // A menu whose window is not the foreground one never closes on a click outside it
+        // (one asked for from a tray click or a timer), and so never answers.
+        if !background_windows() {
+            unsafe { SetForegroundWindow(hwnd) };
+        }
         let command = unsafe {
-            TrackPopupMenu(
+            TrackPopupMenuEx(
                 popup,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
                 x,
                 y,
-                0,
                 hwnd,
                 std::ptr::null(),
             )
         };
         OPEN.set(0);
         unsafe {
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             if !hook.is_null() {
                 UnhookWindowsHookEx(hook);
             }
@@ -188,6 +217,25 @@ pub(super) fn end_open_menu() {
     }
 }
 
+/// Posts `popup` to `hwnd`'s procedure, which shows it at `at` (client px), else at the
+/// pointer; false (the menu destroyed) when it could not.
+unsafe fn post_popup(hwnd: HWND, popup: HMENU, at: Option<POINT>) -> bool {
+    let mut point = at.unwrap_or(POINT { x: 0, y: 0 });
+    unsafe {
+        match at {
+            Some(_) => ClientToScreen(hwnd, &mut point),
+            None => GetCursorPos(&mut point),
+        };
+        let at = (point.x as u16 as u32 | (point.y as u16 as u32) << 16) as LPARAM;
+        let posted = SetWindowSubclass(hwnd, Some(proc), SUBCLASS_ID, 0) != 0
+            && PostMessageW(hwnd, show_message(), popup as WPARAM, at) != 0;
+        if !posted {
+            DestroyMenu(popup);
+        }
+        posted
+    }
+}
+
 fn hwnd(window: &Window) -> Option<HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
@@ -202,20 +250,38 @@ impl App {
         self.edit_menu.secondary_down = down;
     }
 
+    /// The window lost the focus: a secondary release it will not see no longer holds a
+    /// popup menu, and one waiting for it is dismissed rather than taking the focus back.
+    pub(super) fn edit_menu_deactivated(&mut self) {
+        self.edit_menu.secondary_down = false;
+        if let Some((request_id, _, _)) = self.edit_menu.pending.take() {
+            self.answer_popup_menu(&request_id, None);
+        }
+    }
+
     /// Input arrived from the system (`scripted` false) or a script.
     pub(super) fn edit_menu_input(&mut self, scripted: bool) {
         self.edit_menu.scripted = scripted;
     }
 
-    /// Posts the menu the tree opened to the window's procedure, which shows it as a popup menu.
+    /// Posts the menu the tree opened (or the app's popup menu waiting for the secondary
+    /// button's release) to the window's procedure, which shows it as a popup menu.
     pub(super) fn present_edit_menu(&mut self) {
-        if self.edit_menu.scripted {
-            return;
-        }
-        if let Some(menu) = self.tree.take_edit_menu() {
+        if !self.edit_menu.scripted
+            && let Some(menu) = self.tree.take_edit_menu()
+        {
             self.edit_menu.menu = Some(menu);
         }
         if self.edit_menu.secondary_down || self.edit_menu.shown.is_some() {
+            return;
+        }
+        if let Some((request_id, items, at)) = self.edit_menu.pending.take() {
+            if let Err(message) = self.post_app_popup(request_id.clone(), &items, at) {
+                self.popup_menu_failed(&request_id, true, message);
+            }
+            return;
+        }
+        if self.edit_menu.scripted {
             return;
         }
         let Some(menu) = self
@@ -233,12 +299,11 @@ impl App {
             return;
         };
         let scale = window.scale_factor() * self.os.zoom;
-        let mut point = POINT {
+        let point = POINT {
             x: (menu.at.0 * scale).round() as i32,
             y: (menu.at.1 * scale).round() as i32,
         };
         let posted = unsafe {
-            ClientToScreen(hwnd, &mut point);
             let popup = CreatePopupMenu();
             for (index, item) in menu.items.iter().enumerate() {
                 if index > 0 && item.action.starts_group() {
@@ -248,21 +313,70 @@ impl App {
                 let state = if item.enabled { MF_ENABLED } else { MF_GRAYED };
                 AppendMenuW(popup, MF_STRING | state, index + 1, label.as_ptr());
             }
-            let at = (point.x as u16 as u32 | (point.y as u16 as u32) << 16) as LPARAM;
-            let posted = SetWindowSubclass(hwnd, Some(proc), SUBCLASS_ID, 0) != 0
-                && PostMessageW(hwnd, show_message(), popup as WPARAM, at) != 0;
-            if !posted {
-                DestroyMenu(popup);
-            }
-            posted
+            post_popup(hwnd, popup, Some(point))
         };
         if posted {
             WAKE.with(|wake| {
                 wake.borrow_mut()
                     .get_or_insert_with(|| self.event_proxy.clone());
             });
-            self.edit_menu.shown = Some(menu);
+            self.edit_menu.shown = Some(Shown::Edit(menu));
         }
+    }
+
+    /// The app's `popupMenu`: an expanded menu shown at `at` (logical client px) or the pointer
+    /// as Windows' own popup menu, answered once it closes (`sync_edit_menu_choice`); asked for
+    /// while the secondary button is down, once it is up. Refused while another is open.
+    pub(super) fn show_popup_menu(
+        &mut self,
+        request_id: String,
+        items: Vec<crate::protocol::TrayMenuItem>,
+        at: Option<(f64, f64)>,
+    ) -> Result<(), String> {
+        if self.edit_menu.shown.is_some() || self.edit_menu.pending.is_some() {
+            return Err(crate::menu::POPUP_OPEN.into());
+        }
+        if self.window.is_none() {
+            return Err("the window is not open yet".into());
+        }
+        if self.edit_menu.secondary_down {
+            self.edit_menu.pending = Some((request_id, items, at));
+            return Ok(());
+        }
+        self.post_app_popup(request_id, &items, at)
+    }
+
+    fn post_app_popup(
+        &mut self,
+        request_id: String,
+        items: &[crate::protocol::TrayMenuItem],
+        at: Option<(f64, f64)>,
+    ) -> Result<(), String> {
+        let window = self.window.as_deref().ok_or("the window is closed")?;
+        let hwnd = hwnd(window).ok_or("expected a Win32 window")?;
+        let scale = window.scale_factor() * self.os.zoom;
+        let point = at.map(|(x, y)| POINT {
+            x: (x * scale).round() as i32,
+            y: (y * scale).round() as i32,
+        });
+        let posted = unsafe {
+            let popup = CreatePopupMenu();
+            let mut next = 1;
+            crate::menu::append(popup, items, &mut next);
+            post_popup(hwnd, popup, point)
+        };
+        if !posted {
+            return Err("could not post the popup menu to the window".into());
+        }
+        WAKE.with(|wake| {
+            wake.borrow_mut()
+                .get_or_insert_with(|| self.event_proxy.clone());
+        });
+        self.edit_menu.shown = Some(Shown::App {
+            request_id,
+            commands: crate::menu::commands(items),
+        });
+        Ok(())
     }
 
     /// Runs the item chosen in the popup menu once it closed.
@@ -283,17 +397,31 @@ impl App {
         let Some(command) = command else {
             return;
         };
-        let Some(menu) = self.edit_menu.shown.take() else {
+        let Some(shown) = self.edit_menu.shown.take() else {
             return;
         };
         // The pointer moved on while the menu had it.
         let mut events = self.sync_pointer_from_os();
-        if let Some(item) = command
-            .checked_sub(1)
-            .and_then(|index| menu.items.get(index))
-            .filter(|_| self.tree.edit_menu_current(&menu))
-        {
-            events.extend(self.run_edit_action(item.action));
+        match shown {
+            Shown::Edit(menu) => {
+                if let Some(item) = command
+                    .checked_sub(1)
+                    .and_then(|index| menu.items.get(index))
+                    .filter(|_| self.tree.edit_menu_current(&menu))
+                {
+                    events.extend(self.run_edit_action(item.action));
+                }
+            }
+            Shown::App {
+                request_id,
+                commands,
+            } => {
+                let chosen = command
+                    .checked_sub(1)
+                    .and_then(|index| commands.get(index))
+                    .cloned();
+                self.answer_popup_menu(&request_id, chosen);
+            }
         }
         events.extend(self.tree.take_interaction_events());
         self.emit(events);

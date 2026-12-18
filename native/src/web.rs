@@ -295,6 +295,20 @@ impl WebTree {
             Command::FrameOverlay { enabled } => {
                 self.tree.set_frame_overlay(enabled);
             }
+            // No system menus or tray here: answered at once.
+            Command::PopupMenu { request_id, .. } => {
+                self.events.push(json_event!({
+                    "type":"popupMenu", "requestId":request_id, "id":null, "supported":false,
+                    "error":"popup menus need a desktop window"
+                }));
+            }
+            Command::TrayRect { request_id, id } => {
+                self.events.push(json_event!({
+                    "type":"trayRect", "requestId":request_id,
+                    "tray":id.unwrap_or_else(|| "tray".into()), "supported":false,
+                    "error":"no system tray in a browser"
+                }));
+            }
             // No system to drag out to: answered at once.
             Command::StartDrag { request_id, .. } => {
                 self.events.push(json_event!({

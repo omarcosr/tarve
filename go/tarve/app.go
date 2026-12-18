@@ -201,10 +201,9 @@ type App struct {
 
 	hotkeys      map[string][]*hotkey
 	global       globalHotkeys
-	tray         *TrayOptions
-	trayHandlers map[string]func()
-	trayIconSent string
-	trayState    *TrayAvailability
+	trays        map[string]*trayIcon
+	menuHandlers map[string]func()
+	menuHotkeys  []func()
 	mediaAction  func(action string, time *float64)
 	notifyClicks map[string]func()
 	lastNotify   func()
@@ -322,7 +321,7 @@ func (b *lazyBridge[T]) systemContrast() map[string]any {
 func newApp(view func() Child, options Options, bridge nativeBridge) *App {
 	return &App{bridge: bridge, view: view, options: options, scope: newRenderScope(), loadedMedia: map[string]*MediaRequest{}, edited: map[string]bool{},
 		posted: make(chan func(), 1024), wake: make(chan struct{}, 1), events: make(chan map[string]any, 1024),
-		pending: map[string]chan map[string]any{}, hotkeys: map[string][]*hotkey{}, trayHandlers: map[string]func(){},
+		pending: map[string]chan map[string]any{}, hotkeys: map[string][]*hotkey{}, trays: map[string]*trayIcon{}, menuHandlers: map[string]func(){},
 		ready: make(chan struct{}), closed: make(chan struct{})}
 }
 
@@ -969,6 +968,11 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		}
 	case "thumbnailButton":
 		if a.thumbnailButtonEvent(ev) {
+			a.Update()
+		}
+	case "menu":
+		id, _ := ev["id"].(string)
+		if h := a.menuHandlers[id]; h != nil && a.invoke("menu", id, h) {
 			a.Update()
 		}
 	case "systemMedia":

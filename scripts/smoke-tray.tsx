@@ -16,8 +16,9 @@ const app = createApp(() => <Window title="tray smoke"><Text>tray</Text></Window
 app.onEvent(event => { if (event.type === "error") errors.push(event.message); });
 await app.ready;
 
+const icon = new URL("./assets/tray-icon.png", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 const tray = app.tray({
-  icon: new URL("./assets/tray-icon.png", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
+  icon,
   tooltip: "Tarve smoke",
   onClick: () => seen.push("click"),
   onDoubleClick: () => seen.push("secondary"),
@@ -31,14 +32,16 @@ const tray = app.tray({
   ],
 });
 
-async function until(label: string, predicate: () => boolean, timeout = 5000): Promise<void> {
+async function until(label: string, predicate: () => boolean | Promise<boolean>, timeout = 5000): Promise<void> {
   const end = Date.now() + timeout;
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (errors.length) throw new Error(`${label}: ${errors.join(" | ")}`);
     if (Date.now() > end) throw new Error(`${label}: timed out; seen ${JSON.stringify(seen)}`);
     await Bun.sleep(20);
   }
 }
+/** The icon is gone from the shell or the bus (set below where that can be seen). */
+let trayGone = async () => true;
 
 if (process.platform === "win32") {
   const { dlopen, FFIType } = await import("bun:ffi");
@@ -62,16 +65,33 @@ if (process.platform === "win32") {
   };
   await until("tray window", () => (hwnd = ownTrayWindow()) !== null);
   const CALLBACK = 0x8000 + 0x7a1;
-  const post = (message: number) => assert.ok(user32.symbols.PostMessageW(hwnd, CALLBACK, 0, message));
+  // As the shell sends it with NOTIFYICON_VERSION_4: lParam the message and, in its high word,
+  // the icon's uID (1 for the app's first icon); wParam the screen point.
+  const post = (message: number, uid = 1) => assert.ok(user32.symbols.PostMessageW(hwnd, CALLBACK, (40 << 16) | 30, (uid << 16) | message));
   post(0x0202);
   await until("click", () => seen.includes("click"));
   post(0x0203);
   await until("double click", () => seen.includes("secondary"));
+  // Those 16 bits are all of an icon's uID the callbacks carry: a removed icon's uID goes to the
+  // next icon shown, so showing and removing icons never outgrows them.
+  const second = app.tray({ id: "second", icon, tooltip: "Tarve smoke 2", onClick: () => seen.push("click:second") });
+  const third = app.tray({ id: "third", icon, tooltip: "Tarve smoke 3", onClick: () => seen.push("click:third") });
+  await until("the third icon shown", () => third.availability()?.available === true);
+  post(0x0202, 3);
+  await until("a click on the third icon", () => seen.includes("click:third"));
+  second.remove();
+  const fourth = app.tray({ id: "fourth", icon, tooltip: "Tarve smoke 4", onClick: () => seen.push("click:fourth") });
+  await until("the fourth icon shown", () => fourth.availability()?.available === true);
+  post(0x0202, 2);
+  await until("a click on the icon shown in the second one's place", () => seen.includes("click:fourth"));
+  third.remove();
+  fourth.remove();
   // The menu runs a modal loop on the event-loop thread. Keystrokes go straight to
   // the popup menu window (class #32768): synthetic global input would need the
   // foreground lock that the shell grants a real tray click.
   const choose = async (keys: number[]) => {
-    post(0x0205);
+    // WM_CONTEXTMENU: a right click or the keyboard asking for the icon's menu.
+    post(0x007b);
     let menu = null as ReturnType<typeof user32.symbols.FindWindowW>;
     await until("popup menu", () => (menu = user32.symbols.FindWindowW(wide("#32768"), null)) !== null);
     for (const vk of keys) assert.ok(user32.symbols.PostMessageW(menu, 0x0100, vk, 0));
@@ -83,8 +103,8 @@ if (process.platform === "win32") {
   // The balloon itself is shell UI; this checks the shell accepted it.
   app.notify({ title: "Tarve smoke", body: "notification" });
   await choose([0x1b]);
-  await Bun.sleep(200);
-  assert.ok(user32.symbols.FindWindowW(wide("#32768"), null) === null, "Escape dismisses the menu");
+  await until("Escape dismissing the menu", () => user32.symbols.FindWindowW(wide("#32768"), null) === null);
+  trayGone = async () => /no tray icon/.test((await tray.rect()).reason ?? "");
 } else if (process.platform === "linux") {
   // A bare session bus has no tray host: the tray says so, shows once one starts and
   // says so again when it stops (scripts/fake-sni-watcher.py plays the host).
@@ -104,13 +124,12 @@ if (process.platform === "win32") {
     if (code !== 0) throw new Error(`gdbus ${args.join(" ")}: ${err}`);
     return out;
   };
-  let name = "";
-  for (let i = 0; i < 100 && !name; i++) {
+  const busName = async () => {
     const names = await gdbus("--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames");
-    name = names.match(/'(org\.kde\.StatusNotifierItem-[^']+)'/)?.[1] ?? "";
-    if (!name) await Bun.sleep(50);
-  }
-  assert.ok(name, "the tray registered a StatusNotifierItem bus name");
+    return names.match(new RegExp(`'(org\\.kde\\.StatusNotifierItem-${process.pid}-[^']+)'`))?.[1] ?? "";
+  };
+  let name = "";
+  await until("the tray's StatusNotifierItem bus name", async () => (name = await busName()) !== "");
   const title = await gdbus("--dest", name, "--object-path", "/StatusNotifierItem", "--method", "org.freedesktop.DBus.Properties.Get", "org.kde.StatusNotifierItem", "Title");
   assert.match(title, /Tarve smoke/);
   const pixmap = await gdbus("--dest", name, "--object-path", "/StatusNotifierItem", "--method", "org.freedesktop.DBus.Properties.Get", "org.kde.StatusNotifierItem", "IconPixmap");
@@ -131,16 +150,16 @@ if (process.platform === "win32") {
     await until("notification click", () => seen.includes("notificationClick"));
   }
   tray.update({ tooltip: "Tarve smoke 2" });
-  await Bun.sleep(300);
-  const updated = await gdbus("--dest", name, "--object-path", "/StatusNotifierItem", "--method", "org.freedesktop.DBus.Properties.Get", "org.kde.StatusNotifierItem", "Title");
-  assert.match(updated, /Tarve smoke 2/);
+  const title2 = () => gdbus("--dest", name, "--object-path", "/StatusNotifierItem", "--method", "org.freedesktop.DBus.Properties.Get", "org.kde.StatusNotifierItem", "Title");
+  await until("the updated title", async () => /Tarve smoke 2/.test(await title2()));
+  trayGone = async () => (await busName()) === "";
 }
 
 app.hide();
 app.show();
 app.minimize();
 tray.remove();
-await Bun.sleep(150);
+await until("the icon removed", trayGone);
 app.close();
 await app.closed;
 assert.deepEqual(errors, []);

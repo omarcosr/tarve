@@ -1,4 +1,4 @@
-import type { AppBarEdge, AttentionKind, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
+import type { AppBarEdge, AttentionKind, EditMenuAction, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, setEnvironment, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
@@ -22,15 +22,15 @@ import { flatNode, sameCanvas } from "./reconciler/diff";
 import { createNativeRequests } from "./app/requests";
 import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, shadowNode, windowOptionCommands, type ShadowTree } from "./app/shadow";
 import { createTrayController, type TrayHandle, type TrayOptions } from "./app/tray";
-import { createMenuBarController, withMenuBar, type MenuBarItem, type MenuBarOptions } from "./app/menu-bar";
+import { createMenuBarController, prepareMenu, toNative as toNativeMenu, withMenuBar, type MenuBarItem, type MenuBarOptions } from "./app/menu-bar";
 import { onToastsChange, withToasts } from "./toast";
 import { onStoreChange, trackStoreReads, type StoreReads } from "./store";
-import { AppMenuBar, menuBarState } from "./menu-bar";
+import { AppMenuBar, isMenuRole, menuBarState } from "./menu-bar";
 import { takeFocusRequest, withRenderScope } from "./render-scope";
 import { abandonOwners, commitOwners, disposeOwners, ownerFailed, type LifecycleHost } from "./lifecycle";
 import { alignDelta, attachRef, detachRef, elementHandle, type ElementHandle, type ElementHost, type ScrollIntoViewOptions } from "./refs";
 import type { Handlers } from "./reconciler/handlers";
-export type { MenuBarItem, MenuBarOptions } from "./app/menu-bar";
+export type { MenuBarItem, MenuBarOptions, MenuRoleItem } from "./app/menu-bar";
 
 const APP_MENU_BAR_ID = "tarve-menubar";
 /** The answer to a held input that changed nothing (`answerHeldInput`). */
@@ -139,14 +139,14 @@ export function appFinished(app: AppHandle): Promise<void> {
 /** The command-line automation (`--tarve-script`, `--tarve-snapshot`) drives the first app only. */
 let automationClaimed = false;
 
-export type { TrayAvailability, TrayMenuItem, TrayOptions, TrayHandle } from "./app/tray";
-export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, NotificationClick, TaskbarResult, MessageBoxOptions, MessageBoxResult, FocusOptions, AnnounceOptions } from "./app/types";
+export type { TrayAvailability, TrayIconRect, TrayMenuItem, TrayOptions, TrayHandle, TrayPointerEvent } from "./app/tray";
+export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, NotificationClick, TaskbarResult, MessageBoxOptions, MessageBoxResult, FocusOptions, AnnounceOptions, PopupMenuOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent } from "./app/quit";
 export type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
 import type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
-import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, TaskbarResult } from "./app/types";
+import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, PopupMenuOptions, TaskbarResult } from "./app/types";
 const TASKBAR_PROGRESS_STATES = ["normal", "indeterminate", "error", "paused"] as const;
 /** Where the taskbar button methods do something: Windows and Linux (crate::taskbar). */
 const taskbarSupported = (): boolean => process.platform === "win32" || process.platform === "linux";
@@ -569,11 +569,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       }
     },
   });
-  const trays = createTrayController(appIcon, command => { if (!ended) sendPublic(command); });
+  const trays = createTrayController(appIcon, command => { if (!ended) sendPublic(command); }, command => requests.request(command));
   const thumbnails = createThumbnailButtons(command => { if (!ended) sendPublic(command); }, () => !options.bridge?.headless && thumbnailButtonsSupported());
   const menus = createMenuBarController({
     send: command => { if (!ended) sendPublic(command); },
     registerHotkey: (shortcut, handler) => app.registerHotkey(shortcut, handler),
+    editAction: action => app.editAction(action),
     update: () => { if (!ended) update(); },
     openMenu: index => {
       const state = menuBarState(APP_MENU_BAR_ID, renderScope);
@@ -1398,7 +1399,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (crossed) update();
     }
     // `keyboard` and `pointer` events go to `onEvent` listeners only: they name the focused node, not a handler.
-    if (!ended && committed && observed && event.type !== "keyboard" && event.type !== "pointer" && event.type !== "notificationClick" && "id" in event) {
+    if (!ended && committed && observed && event.type !== "keyboard" && event.type !== "pointer" && event.type !== "notificationClick" && event.type !== "popupMenu" && "id" in event) {
       const handlers = committed.handlers.get(event.id);
       if (handlers) invalidateMemos(renderScope, event.id);
       let optimisticEdit = false;
@@ -1836,6 +1837,25 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     menuBar(items: readonly MenuBarItem[] | null, menuOptions?: MenuBarOptions): void {
       if (!ended) menus.set(items, menuOptions);
+    },
+    async popupMenu(items: readonly MenuBarItem[], popupOptions: PopupMenuOptions = {}): Promise<string | null> {
+      const { x, y } = popupOptions;
+      if ((x === undefined) !== (y === undefined)) throw new TypeError("popupMenu takes both x and y, or neither");
+      if (x !== undefined && !(Number.isFinite(x) && Number.isFinite(y))) throw new RangeError("popupMenu x and y must be finite numbers");
+      const handlers = new Map<string, () => void>();
+      let generated = 0;
+      const menu = toNativeMenu(prepareMenu(items, handlers, () => `menu-${++generated}`));
+      // The menu stays open as long as the user leaves it: no timeout.
+      const event = await requests.request({ type: "popupMenu", requestId: crypto.randomUUID(), menu, ...(x !== undefined ? { x, y } : {}) }, null);
+      if (event.type !== "popupMenu") throw reportError(new Error("Unexpected native popup menu response"), { source: "request", event: "popupMenu" });
+      if (event.error !== undefined) throw new Error(event.error);
+      const handler = event.id === null ? undefined : handlers.get(event.id);
+      if (handler && invokeHandler("popupMenu", event.id!, handler)) update();
+      return event.id;
+    },
+    editAction(action: EditMenuAction): void {
+      if (!isMenuRole(action) || (action as string) === "edit") throw new TypeError(`unknown edit action ${JSON.stringify(action)}`);
+      if (!ended) sendPublic({ type: "editAction", action });
     },
     systemMedia(session: SystemMediaSession | null): void {
       if (session) {

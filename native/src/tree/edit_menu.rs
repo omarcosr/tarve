@@ -25,7 +25,7 @@ pub enum EditAction {
 
 impl EditAction {
     /// A text field's menu, in order.
-    const FIELD: [Self; 7] = [
+    pub(crate) const FIELD: [Self; 7] = [
         Self::Undo,
         Self::Redo,
         Self::Cut,
@@ -78,22 +78,26 @@ impl EditAction {
 
     /// `label` as shown where access keys are not underlined: without its `&`.
     pub fn shown_label(self) -> String {
-        let label = self.label();
-        let mut shown = String::new();
-        let mut chars = label.chars();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '&' => shown.extend(chars.next()),
-                ch => shown.push(ch),
-            }
-        }
-        shown
+        without_access_key(&self.label())
     }
 
     /// A separator comes before it: undo, editing and selection are groups of their own.
     pub fn starts_group(self) -> bool {
         matches!(self, Self::Cut | Self::SelectAll)
     }
+}
+
+/// A menu label as shown where access keys are not underlined: `&` dropped, `&&` a literal `&`.
+pub(crate) fn without_access_key(label: &str) -> String {
+    let mut shown = String::new();
+    let mut chars = label.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => shown.extend(chars.next()),
+            ch => shown.push(ch),
+        }
+    }
+    shown
 }
 
 /// The edit menu's labels in the user's language from Windows' own menus, by `EditAction`: the
@@ -216,17 +220,79 @@ pub(crate) struct EditMenuState {
     chosen: Option<EditAction>,
 }
 
-const FONT_SIZE: f32 = 13.0;
-const ROW: f64 = 26.0;
-const SEPARATOR: f64 = 9.0;
-const PAD_X: f64 = 14.0;
-const PAD_Y: f64 = 4.0;
-const MIN_WIDTH: f64 = 168.0;
+pub(super) const FONT_SIZE: f32 = 13.0;
+pub(super) const ROW: f64 = 26.0;
+pub(super) const SEPARATOR: f64 = 9.0;
+pub(super) const PAD_X: f64 = 14.0;
+pub(super) const PAD_Y: f64 = 4.0;
+pub(super) const MIN_WIDTH: f64 = 168.0;
 const RADIUS: f64 = 6.0;
+
+/// A drawn menu's surface (the edit menu's, the app's popup menu's): its shadow, edge and
+/// background.
+pub(super) fn paint_menu_surface<P: PaintTarget>(target: &mut P, transform: Affine, rect: BoxRect) {
+    target.fill(
+        Fill::NonZero,
+        transform,
+        Color::from_rgba8(0, 0, 0, 28),
+        &RoundedRect::from_rect(rect.inflate(1.0, 1.0) + Vec2::new(0.0, 2.0), RADIUS + 1.0),
+    );
+    target.fill(
+        Fill::NonZero,
+        transform,
+        Color::from_rgba8(0, 0, 0, 46),
+        &RoundedRect::from_rect(rect, RADIUS),
+    );
+    target.fill(
+        Fill::NonZero,
+        transform,
+        Color::from_rgba8(255, 255, 255, 255),
+        &RoundedRect::from_rect(rect.inset(-1.0), RADIUS - 1.0),
+    );
+}
+
+/// The line between groups of a drawn menu `rect`, centred on the gap above `row_top`.
+pub(super) fn paint_menu_separator<P: PaintTarget>(
+    target: &mut P,
+    transform: Affine,
+    rect: BoxRect,
+    row_top: f64,
+) {
+    let y = (row_top - SEPARATOR / 2.0).floor();
+    target.fill(
+        Fill::NonZero,
+        transform,
+        Color::from_rgba8(0, 0, 0, 26),
+        &BoxRect::new(rect.x0 + 1.0, y, rect.x1 - 1.0, y + 1.0),
+    );
+}
+
+/// The highlight of the row the pointer or the arrow keys are on.
+pub(super) fn paint_menu_highlight<P: PaintTarget>(
+    target: &mut P,
+    transform: Affine,
+    row: BoxRect,
+) {
+    target.fill(
+        Fill::NonZero,
+        transform,
+        Color::from_rgba8(0, 0, 0, 20),
+        &RoundedRect::new(row.x0 + 4.0, row.y0 + 1.0, row.x1 - 4.0, row.y1 - 1.0, 4.0),
+    );
+}
+
+/// A drawn menu's text, dimmed on a disabled item.
+pub(super) fn menu_text_color(enabled: bool) -> Color {
+    if enabled {
+        Color::from_rgba8(24, 24, 27, 255)
+    } else {
+        Color::from_rgba8(24, 24, 27, 102)
+    }
+}
 
 /// Where a menu `len` long starts along an axis of `lo..hi`: at `start`, else ending at `flip`
 /// (the other side of what it opens from), else as far in as fits.
-fn place(start: f64, flip: f64, len: f64, lo: f64, hi: f64) -> f64 {
+pub(super) fn place(start: f64, flip: f64, len: f64, lo: f64, hi: f64) -> f64 {
     if start + len <= hi {
         start
     } else if flip - len >= lo {
@@ -365,7 +431,8 @@ impl Tree {
     /// moves the caret there first (focusing the field), as in a browser; outside a static
     /// selection it collapses the selection there.
     pub fn pointer_context(&mut self) -> Vec<Event> {
-        if self.edit_menu_holds_pointer() {
+        if self.edit_menu_holds_pointer() || self.popup_menu_open() || self.popup_swallow.is_some()
+        {
             return vec![];
         }
         if let Some(state) = &mut self.edit_menu {
@@ -664,6 +731,55 @@ impl Tree {
         }
     }
 
+    /// Chooses item `index` of the open menu, as a click on it would (assistive technology's
+    /// click); nothing for a disabled one.
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        test
+    ))]
+    pub(super) fn choose_edit_menu_entry(&mut self, index: usize) {
+        self.choose_edit_menu_index(index);
+    }
+
+    /// The open drawn menu's one level for assistive technology (`drawn_menu_access`).
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        test
+    ))]
+    pub(super) fn edit_menu_access(&mut self) -> Option<super::popup_menu::MenuAccessLevel> {
+        self.prune_edit_menu();
+        let (rect, rows) = self.edit_menu_frame()?;
+        let menu = self.edit_menu.as_ref()?.menu.as_ref()?;
+        let items = menu
+            .items
+            .iter()
+            .zip(rows)
+            .enumerate()
+            .map(|(index, (item, rect))| super::popup_menu::MenuAccessItem {
+                index,
+                label: item.action.shown_label(),
+                shortcut: None,
+                rect,
+                enabled: item.enabled,
+                checked: None,
+                radio: false,
+                submenu: false,
+                highlighted: menu.highlighted == Some(index),
+            })
+            .collect();
+        Some(super::popup_menu::MenuAccessLevel {
+            rect,
+            from: None,
+            items,
+        })
+    }
+
     /// Chooses `action` in the open menu, as a click on it would (a script's `menu` input):
     /// false when no menu is open or the item is disabled.
     pub fn choose_edit_menu_item(&mut self, action: EditAction) -> bool {
@@ -699,14 +815,15 @@ impl Tree {
     /// Ctrl+C, Ctrl+X and Ctrl+V, and the menu's Copy, Cut and Paste: the selection goes to the
     /// clipboard (Cut then deletes it as Backspace does), or the clipboard's text is typed over
     /// the selection. None when Paste found no text there: the host pastes what else it holds.
-    /// The open menu takes the shortcuts, as every other key: they do nothing then.
+    /// An open drawn menu (this one, or the app's popup menu) takes the shortcuts, as every
+    /// other key: they do nothing then.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn clipboard_edit(
         &mut self,
         action: EditAction,
         clipboard: &mut dyn TextClipboard,
     ) -> Option<Vec<Event>> {
-        if self.edit_menu_open() {
+        if self.edit_menu_open() || self.popup_menu_open() {
             return Some(vec![]);
         }
         match action {
@@ -915,48 +1032,16 @@ impl Tree {
             return;
         };
         let transform = Affine::scale(scale);
-        target.fill(
-            Fill::NonZero,
-            transform,
-            Color::from_rgba8(0, 0, 0, 28),
-            &RoundedRect::from_rect(rect.inflate(1.0, 1.0) + Vec2::new(0.0, 2.0), RADIUS + 1.0),
-        );
-        target.fill(
-            Fill::NonZero,
-            transform,
-            Color::from_rgba8(0, 0, 0, 46),
-            &RoundedRect::from_rect(rect, RADIUS),
-        );
-        target.fill(
-            Fill::NonZero,
-            transform,
-            Color::from_rgba8(255, 255, 255, 255),
-            &RoundedRect::from_rect(rect.inset(-1.0), RADIUS - 1.0),
-        );
+        paint_menu_surface(target, transform, rect);
         for (index, (item, row)) in menu.items.iter().zip(&rows).enumerate() {
             if index > 0 && item.action.starts_group() {
-                let y = (row.y0 - SEPARATOR / 2.0).floor();
-                target.fill(
-                    Fill::NonZero,
-                    transform,
-                    Color::from_rgba8(0, 0, 0, 26),
-                    &BoxRect::new(rect.x0 + 1.0, y, rect.x1 - 1.0, y + 1.0),
-                );
+                paint_menu_separator(target, transform, rect, row.y0);
             }
             if menu.highlighted == Some(index) {
-                target.fill(
-                    Fill::NonZero,
-                    transform,
-                    Color::from_rgba8(0, 0, 0, 20),
-                    &RoundedRect::new(row.x0 + 4.0, row.y0 + 1.0, row.x1 - 4.0, row.y1 - 1.0, 4.0),
-                );
+                paint_menu_highlight(target, transform, *row);
             }
             let label = &menu.labels[index];
-            let color = if item.enabled {
-                Color::from_rgba8(24, 24, 27, 255)
-            } else {
-                Color::from_rgba8(24, 24, 27, 102)
-            };
+            let color = menu_text_color(item.enabled);
             let top = row.y0 + ((ROW - f64::from(label.height())) / 2.0).round();
             crate::text::draw_layout(target, label, (row.x0 + PAD_X, top), color, scale);
         }

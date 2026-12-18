@@ -201,6 +201,21 @@ pub(crate) fn background_windows() -> bool {
         std::env::var_os("TARVE_BACKGROUND").is_some_and(|v| v != "0" && !v.is_empty())
     })
 }
+/// Whether Linux, which draws a popup menu in its window, can show one there: refused while
+/// the window cannot be seen; else true when the window is to be raised and focused first (asked
+/// for from a tray click, a timer or another window, the menu would not have the keyboard and
+/// a click elsewhere would not close it), as Windows' popup menus take the foreground.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn popup_menu_window(
+    unseen: bool,
+    focused: bool,
+    background: bool,
+) -> Result<bool, String> {
+    if unseen {
+        return Err("the window is hidden or minimized, and Linux draws popup menus in it".into());
+    }
+    Ok(!focused && !background)
+}
 /// Lines one wheel notch scrolls (Windows: the Mouse settings' value; 3 elsewhere).
 fn wheel_lines_per_notch() -> f64 {
     #[cfg(target_os = "windows")]
@@ -400,7 +415,7 @@ pub(crate) fn app_shortcut(
     key: &ShortcutKey,
     modifiers: ModifiersState,
 ) -> Option<serde_json::Value> {
-    if tree.edit_menu_open() {
+    if tree.edit_menu_open() || tree.popup_menu_open() {
         return None;
     }
     let editing = ime_allowed_for_node(
@@ -1981,6 +1996,7 @@ impl ApplicationHandler<Command> for Host {
             Command::ToWindow { window, command } => match *command {
                 // The tray, notifications, the media session and quitting are the app's, not a window's.
                 command @ (Command::Tray { .. }
+                | Command::TrayRect { .. }
                 | Command::Notify(_)
                 | Command::ScheduleNotification(_)
                 | Command::SystemMedia { .. }
@@ -3305,6 +3321,8 @@ impl App {
         if let Some(window) = &self.window {
             window.set_visible(false);
         }
+        // A drawn popup menu would wait unseen for a choice: it closes with none.
+        self.tree.close_popup_menu();
         if self.parked {
             return;
         }
@@ -3357,6 +3375,7 @@ impl App {
     /// Minimized: nothing can be seen until it is restored, so the renderer and the
     /// pages it touched go back to the system, as for a parked window.
     fn iconify(&mut self, event_loop: &ActiveEventLoop) {
+        self.tree.close_popup_menu();
         if self.parked || self.iconic || !matches!(self.graphics, GraphicsState::Ready(_)) {
             return;
         }
@@ -4302,16 +4321,113 @@ impl App {
             std::env::consts::OS
         ))
     }
-    /// Menu bar selections since the last loop iteration, as `menu` events.
+    /// `popupMenu`: shown as Windows' own popup menu, or drawn by the tree on Linux (as the edit
+    /// menu is there, raising and focusing the window: `popup_menu_window`), and answered once it
+    /// closes; answered at once where neither exists, and refused while another is open or
+    /// (Linux) the window it would be drawn in cannot be seen. True when the tree drew it, which
+    /// assistive technology then hears at once.
+    fn popup_menu(
+        &mut self,
+        request_id: String,
+        menu: &[crate::protocol::TrayMenuItem],
+        at: Option<(f64, f64)>,
+    ) -> bool {
+        let shown = crate::menu::expand(menu).map_err(|message| (true, message));
+        #[cfg(target_os = "windows")]
+        let shown = shown.and_then(|items| {
+            self.show_popup_menu(request_id.clone(), items, at)
+                .map_err(|message| (true, message))
+        });
+        #[cfg(target_os = "linux")]
+        let shown = shown.and_then(|items| {
+            let unseen = self.parked
+                || self.minimized()
+                || self
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.is_visible() == Some(false));
+            let focused = self.window.as_ref().is_none_or(|window| window.has_focus());
+            let focus = popup_menu_window(unseen, focused, background_windows())
+                .map_err(|message| (true, message))?;
+            let commands = crate::menu::commands(&items);
+            self.tree
+                .open_popup_menu(request_id.clone(), items, commands, at)
+                .map_err(|message| (true, message))?;
+            if focus && let Some(window) = &self.window {
+                window.focus_window();
+            }
+            self.redraw();
+            Ok(())
+        });
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let shown = shown.and_then(|_| {
+            let _ = at;
+            Err::<(), _>((
+                false,
+                format!("popup menus are not supported on {}", std::env::consts::OS),
+            ))
+        });
+        let drawn = cfg!(target_os = "linux") && shown.is_ok();
+        if let Err((supported, message)) = shown {
+            self.popup_menu_failed(&request_id, supported, message);
+        }
+        drawn
+    }
+    /// The `popupMenu` answer for a menu that could not show.
+    fn popup_menu_failed(&mut self, request_id: &str, supported: bool, message: String) {
+        self.events.push(json!({
+            "type": "popupMenu", "requestId": request_id, "id": null,
+            "supported": supported, "error": message
+        }));
+    }
+    /// Menu bar selections since the last loop iteration, as `menu` events (an Edit role's run
+    /// on the focused field), and the popup menus the tree closed since (`popupMenu`).
     fn sync_menu_selections(&mut self) {
         #[cfg(target_os = "windows")]
         if let Some(bar) = &self.menu_bar {
-            for command in crate::menu_bar::take_selected(bar.hwnd()) {
-                if let Some(id) = crate::menu_bar::item_for(&bar.ids, command) {
-                    self.events.push(json!({"type": "menu", "id": id}));
+            let chosen: Vec<crate::menu::MenuCommand> = crate::menu_bar::take_selected(bar.hwnd())
+                .into_iter()
+                .filter_map(|command| crate::menu_bar::command_for(&bar.commands, command).cloned())
+                .collect();
+            for command in chosen {
+                match command {
+                    crate::menu::MenuCommand::Item(id) if !id.is_empty() => {
+                        self.events.push(json!({"type": "menu", "id": id}))
+                    }
+                    crate::menu::MenuCommand::Item(_) => {}
+                    crate::menu::MenuCommand::Edit(action) => self.run_menu_edit(action),
                 }
             }
         }
+        for (request_id, command) in self.tree.take_popup_choices() {
+            self.answer_popup_menu(&request_id, command);
+        }
+    }
+    /// An Edit role item chosen in a menu (or `editAction`): its action on the focused field, or
+    /// on the field focus last left when the menu took it (a tray menu takes the foreground, a
+    /// drawn menu bar the focus), and what that changed.
+    fn run_menu_edit(&mut self, action: crate::tree::EditAction) {
+        let mut events = self.tree.restore_left_field();
+        events.extend(self.run_edit_action(action));
+        events.extend(self.tree.take_interaction_events());
+        self.emit(events);
+        self.sync_accessibility();
+        self.redraw();
+    }
+    /// The `popupMenu` answer for a menu that closed with `command` (None: dismissed); an Edit
+    /// role item runs first.
+    fn answer_popup_menu(&mut self, request_id: &str, command: Option<crate::menu::MenuCommand>) {
+        let id = match command {
+            Some(crate::menu::MenuCommand::Item(id)) if !id.is_empty() => Some(id),
+            Some(crate::menu::MenuCommand::Edit(action)) => {
+                self.run_menu_edit(action);
+                None
+            }
+            _ => None,
+        };
+        self.events.push(json!({
+            "type": "popupMenu", "requestId": request_id, "id": id, "supported": true
+        }));
     }
     /// The pointer in logical client coordinates: read from the OS where it can be
     /// (no pointer events arrive during a system drag), else the last one seen.
@@ -4786,7 +4902,10 @@ impl App {
                     }
                     if set { found } else { intrinsic }
                 };
-                let cursor = if self.tree.pointer_on_scrollbar() || self.tree.edit_menu_open() {
+                let cursor = if self.tree.pointer_on_scrollbar()
+                    || self.tree.edit_menu_open()
+                    || self.tree.popup_menu_open()
+                {
                     CursorIcon::Default
                 } else if self.tree.text_run_at_pointer().is_some() {
                     CursorIcon::Pointer
@@ -5605,16 +5724,39 @@ impl ApplicationHandler<Command> for App {
                     }
                 }
             }
-            Command::Tray { tray } => {
+            Command::Tray { id, tray } => {
                 let proxy = self.event_proxy.clone();
                 let result = self
                     .tray
                     .get_or_insert_with(|| crate::tray::Tray::new(proxy))
-                    .apply(tray);
+                    .apply(id.as_deref().unwrap_or(crate::tray::DEFAULT_ID), tray);
                 // Ok carries the trayAvailability event (no tray host is a state, not an error).
                 let event = result.unwrap_or_else(|message| Some(error(message)));
                 event.into_iter().for_each(|event| self.events.push(event));
             }
+            Command::TrayRect { request_id, id } => {
+                let tray = id.as_deref().unwrap_or(crate::tray::DEFAULT_ID);
+                let rect = match &self.tray {
+                    Some(icons) => icons.rect(tray),
+                    None => Err((true, format!("no tray icon \"{tray}\" is shown"))),
+                };
+                self.events
+                    .push(crate::tray::rect_answer(&request_id, tray, rect));
+            }
+            // Opened outside an input handler (after an await, a timer, a tray click) nothing
+            // else updates assistive technology, which is to announce the menu at once.
+            Command::PopupMenu {
+                request_id,
+                menu,
+                x,
+                y,
+            } => accessibility_changed = self.popup_menu(request_id, &menu, x.zip(y)),
+            Command::EditAction { action } => match crate::tree::EditAction::from_name(&action) {
+                Some(action) => self.run_menu_edit(action),
+                None => self
+                    .events
+                    .push(error(format!("unknown edit action \"{action}\""))),
+            },
             Command::Media {
                 id,
                 action,
@@ -5846,8 +5988,16 @@ impl ApplicationHandler<Command> for App {
                 if event["type"] == "trayRecreate" {
                     #[cfg(target_os = "windows")]
                     if let Some(tray) = self.tray.as_mut() {
-                        let event = tray.publish(true);
-                        event.into_iter().for_each(|event| self.events.push(event));
+                        for event in tray.publish(true) {
+                            self.events.push(event);
+                        }
+                    }
+                } else if event["type"] == "trayEdit" {
+                    if let Some(action) = event["action"]
+                        .as_str()
+                        .and_then(crate::tree::EditAction::from_name)
+                    {
+                        self.run_menu_edit(action);
                     }
                 } else {
                     if event["type"] == "notificationClick"
@@ -6045,9 +6195,10 @@ impl ApplicationHandler<Command> for App {
                         .filter(|time| time.elapsed() <= Duration::from_secs(1))
                         .count();
                     let edit_menu = self.tree.edit_menu_snapshot();
+                    let popup_menu = self.tree.popup_menu_snapshot();
                     let touch_selection = self.tree.touch_selection_snapshot();
                     self.events.push(json!({"type":"inspect", "requestId":request_id, "snapshot": {
-                        "editMenu": edit_menu, "touchSelection": touch_selection,
+                        "editMenu": edit_menu, "popupMenu": popup_menu, "touchSelection": touch_selection,
                         "frames": frames, "fps": fps, "layouts":self.tree.layouts, "shapes":self.tree.text.shapes, "paints":self.tree.paints,
                         "hovered":self.tree.hovered, "focused":self.tree.focused, "nodes":self.tree.snapshots(), "width":size.width, "height":size.height, "scale":scale, "zoom":self.os.zoom,
                         "layoutNodes":self.tree.layout_node_count(), "layoutNodesCreated":self.tree.layout_nodes_created, "measureCalls":self.tree.measure_calls, "paintedNodes":self.tree.painted_nodes,
@@ -6785,7 +6936,12 @@ impl ApplicationHandler<Command> for App {
                     dx = dy;
                     dy = 0.0;
                 }
-                if self.document.pointer_events {
+                // An open drawn menu takes the wheel (`Tree::wheel_turn`): the page under it
+                // hears nothing.
+                if self.document.pointer_events
+                    && !self.tree.edit_menu_open()
+                    && !self.tree.popup_menu_open()
+                {
                     dom_events.push(self.dom_pointer_event(
                         "wheel",
                         PointerExtra::Wheel {
@@ -6895,6 +7051,8 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::Focused(false) => {
                 self.altgr = false;
+                #[cfg(target_os = "windows")]
+                self.edit_menu_deactivated();
                 events.push(activation::blur_event(self.focus_handoff.take()).into());
                 events.extend(
                     self.tree

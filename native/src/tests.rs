@@ -39,6 +39,7 @@ mod long_press;
 mod placement;
 mod pointer_and_icons;
 mod pointer_input;
+mod popup_menu;
 mod popups;
 mod retained_scene;
 mod rich_async;

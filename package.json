@@ -155,6 +155,8 @@
     "smoke:mcp:node": "bun run build:native && bun scripts/smoke-mcp.ts --node",
     "smoke:mcp:txiki": "bun scripts/smoke-mcp.ts --txiki",
     "smoke:tray": "bun run build:native && bun scripts/smoke-tray.tsx",
+    "smoke:menus": "bun run build:native && bun scripts/smoke-menus.tsx",
+    "smoke:menus-input": "bun run build:native && bun scripts/smoke-menus-input.tsx",
     "smoke:notify": "bun run build:native && bun scripts/smoke-notify.tsx",
     "smoke:taskbar": "bun run build:native && bun scripts/smoke-taskbar.tsx",
     "smoke:hidden": "bun run build:native && bun scripts/smoke-hidden.tsx",

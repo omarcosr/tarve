@@ -1912,10 +1912,18 @@ pub struct SystemMediaSession {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrayMenuItem {
-    /// Shown right-aligned in a window menu (`Ctrl+S`); the app handles the key itself.
+    /// Shown right-aligned in a menu (`Ctrl+S`); the app handles the key itself.
     #[serde(default)]
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub accelerator: Option<String>,
+    /// A radio item of this group: consecutive items of one group, `checked` the chosen one.
+    #[serde(default)]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub radio: Option<String>,
+    /// An edit action run on the focused text field (`undo`, `redo`, `cut`, `copy`, `paste`,
+    /// `delete`, `selectAll`), or `edit`: an Edit submenu of them all (`crate::menu::expand`).
+    #[serde(default)]
+    pub role: Option<String>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -2258,12 +2266,40 @@ pub enum Command {
         #[serde(rename = "requestId")]
         request_id: String,
     },
+    /// Shows, updates or (`None`) removes the tray icon `id` (default `tray`); icons of other
+    /// ids stay.
     Tray {
+        #[serde(default)]
+        id: Option<String>,
         tray: Option<TrayOptions>,
+    },
+    /// Where tray icon `id` is on the screen, answered by `trayRect`.
+    TrayRect {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(default)]
+        id: Option<String>,
     },
     /// The window's native menu bar (Windows); `None` removes it.
     MenuBar {
         menu: Option<Vec<TrayMenuItem>>,
+    },
+    /// A context menu at `x`, `y` (logical window px; absent: at the pointer), answered by
+    /// `popupMenu` once it closes with the id of the item chosen, or none.
+    PopupMenu {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        menu: Vec<TrayMenuItem>,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+    },
+    /// Runs an edit action (`undo`, `redo`, `cut`, `copy`, `paste`, `delete`, `selectAll`) on
+    /// the focused text field as its shortcut does; while no field has focus, on the field
+    /// focus last left, with the selection it had (the menu or button that ran it took it).
+    EditAction {
+        action: String,
     },
     /// The app's first hotkey for `shortcut` (`registered`), or its last one gone, and again as
     /// `whileModal` changes: a key press that runs one does nothing else. `whileModal`: one of

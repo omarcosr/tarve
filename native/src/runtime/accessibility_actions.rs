@@ -32,6 +32,19 @@ impl App {
             events.extend(self.run_chosen_edit_action());
             return events;
         }
+        // An item of a drawn menu: what a click on it does (a submenu opens, an item runs).
+        if let Some((level, index)) = self
+            .accessibility
+            .as_ref()
+            .and_then(|accessibility| accessibility.menu_item(request.target_node))
+        {
+            if request.action != Action::Click {
+                return vec![];
+            }
+            self.tree.choose_drawn_menu_item(level, index);
+            self.redraw();
+            return self.run_chosen_edit_action();
+        }
         // A part of a custom-drawn node (`aria.nodes`): its app carries the action out.
         if let Some(event) = self
             .accessibility
