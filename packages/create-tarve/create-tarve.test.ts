@@ -10,7 +10,9 @@ const cli = join(here, "index.js");
 const VERSION = (JSON.parse(readFileSync(join(here, "package.json"), "utf8")) as { version: string }).version;
 const templates: string[] = ["basic", "tailwind", "svelte", "tray"];
 const hasNode = spawnSync("node", ["--version"], { encoding: "utf8" }).status === 0;
+const typescript = join(repo, "node_modules/typescript/bin/tsc");
 let root = "";
+let declarationsDir = "";
 
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), "create-tarve-")); });
 afterAll(() => { if (root) rmSync(root, { recursive: true, force: true }); });
@@ -31,21 +33,39 @@ function files(dir: string, prefix = ""): string[] {
     entry.isDirectory() ? files(join(dir, entry.name), `${prefix}${entry.name}/`) : [`${prefix}${entry.name}`]).sort();
 }
 
-/** Points a scaffolded project at the workspace sources instead of a published @tarve/core. */
-function linkToWorkspace(dir: string, template: string): void {
+/** The declarations the @tarve/core package ships, emitted from the workspace as scripts/package.ts does. */
+function workspaceDeclarations(): string {
+  if (!declarationsDir) {
+    const out = join(root, "declarations");
+    const emit = spawnSync(process.execPath, [typescript, "-p", join(repo, "tsconfig.package.json"), "--outDir", out], { encoding: "utf8", timeout: 120_000 });
+    expect(`${emit.stdout}${emit.stderr}`.trim()).toBe("");
+    expect(emit.status).toBe(0);
+    declarationsDir = out.replaceAll("\\", "/");
+  }
+  return declarationsDir;
+}
+
+/**
+ * Writes `file`, the scaffolded tsconfig.json pointed at the workspace instead of a published @tarve/core: at its
+ * sources, or at `declarations`. Typechecks take the declarations, as an app does: the sources import with `.ts`
+ * extensions, which only the workspace's own tsconfig allows.
+ */
+function linkToWorkspace(dir: string, template: string, file: string, declarations?: string): string {
   const config = JSON.parse(readFileSync(join(dir, "tsconfig.json"), "utf8"));
   const p = (path: string) => join(repo, path).replaceAll("\\", "/");
+  const [packages, extension] = declarations ? [declarations, ".d.ts"] : [p("packages"), ".ts"];
   config.compilerOptions.types = ["bun"];
   config.compilerOptions.typeRoots = [p("node_modules/@types")];
   config.compilerOptions.paths = {
-    "@tarve/core": [p("packages/core/src/index.ts")],
-    "@tarve/core/*": [p("packages/core/src/*")],
-    "@tarve/protocol": [p("packages/protocol/src/index.ts")],
+    "@tarve/core": [`${packages}/core/src/index${extension}`],
+    "@tarve/core/*": [`${packages}/core/src/*`],
+    "@tarve/protocol": [`${packages}/protocol/src/index${extension}`],
     "@tarve/svelte": [p("packages/svelte/src/index.ts")],
     "@tarve/svelte/*": [p("packages/svelte/src/*")],
   };
   config.include = [...config.include, p("packages/core/src/assets.d.ts"), ...(template === "svelte" ? [p("packages/svelte/src/elements.d.ts")] : [])];
-  writeFileSync(join(dir, "tsconfig.json"), JSON.stringify(config, null, 2));
+  writeFileSync(join(dir, file), JSON.stringify(config, null, 2));
+  return join(dir, file);
 }
 
 describe.each(templates)("template %s", template => {
@@ -108,13 +128,14 @@ describe.each(templates)("template %s", template => {
   });
 
   test("typechecks against the workspace (tsc --noEmit)", () => {
-    linkToWorkspace(dir, template);
-    const tsc = spawnSync(process.execPath, [join(repo, "node_modules/typescript/bin/tsc"), "--noEmit", "-p", join(dir, "tsconfig.json")], { encoding: "utf8", timeout: 120_000 });
+    const config = linkToWorkspace(dir, template, "tsconfig.typecheck.json", workspaceDeclarations());
+    const tsc = spawnSync(process.execPath, [typescript, "--noEmit", "-p", config], { encoding: "utf8", timeout: 120_000 });
     expect(`${tsc.stdout}${tsc.stderr}`.trim()).toBe("");
     expect(tsc.status).toBe(0);
   }, 120_000);
 
   test("bundles the entry against the workspace (Bun.build)", async () => {
+    linkToWorkspace(dir, template, "tsconfig.json");
     const plugins = [];
     if (template === "svelte") {
       const { sveltePlugin } = await import("../svelte/src/plugin.ts");
