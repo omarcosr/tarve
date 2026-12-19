@@ -263,3 +263,55 @@ func TestSystemAppearanceListenersHearChanges(t *testing.T) {
 		t.Fatalf("seen %+v", seen)
 	}
 }
+
+func TestAMemoRendersAgainOnlyWhenItsInputsChangeUnderEveryTheme(t *testing.T) {
+	askingSystem(t, map[string]any{"colorScheme": "light", "accentColor": "#ff0000"})
+	type input struct {
+		theme *Theme
+		text  string
+	}
+	// memoRenders renders a Window holding a Memo once per input and counts the Memo's renders.
+	memoRenders := func(inputs ...input) int {
+		renders := 0
+		label := NewMemo(func(p Props) Child { renders++; return Text(Props{"id": "label"}, p["text"]) }, nil)
+		var now input
+		r := NewTestRenderer(func() Child {
+			return Window(Props{"title": "t", "theme": now.theme}, E(label, Props{"text": now.text}))
+		})
+		for _, now = range inputs {
+			r.Render()
+		}
+		return renders
+	}
+	for _, c := range []struct {
+		name  string
+		theme *Theme
+		look  func()
+	}{
+		{"light", LightTheme, nil},
+		{"dark", DarkTheme, nil},
+		{"more contrast", DarkTheme, func() { setEnvironment(map[string]any{"fontScale": 1.0, "pointer": "fine", "highContrast": true}) }},
+		{"forced palette", LightTheme, func() {
+			setEnvironment(map[string]any{"fontScale": 1.0, "pointer": "fine", "highContrast": true, "forcedColors": testPalette})
+		}},
+		{"system colours read", LightTheme, func() {
+			setEnvironment(map[string]any{"fontScale": 1.0, "pointer": "fine"})
+			compiledStyle(func() Child {
+				return Window(Props{"title": "a"}, View(Props{"id": "box", "style": S{"borderColor": "AccentColor"}}))
+			}, "box")
+			setSystemAppearance(map[string]any{"colorScheme": "light", "accentColor": "#00ff00"})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.look != nil {
+				c.look()
+			}
+			if n := memoRenders(input{c.theme, "a"}, input{c.theme, "a"}, input{c.theme, "a"}, input{c.theme, "b"}, input{c.theme, "b"}); n != 2 {
+				t.Fatalf("5 renders with 2 different props rendered the Memo %d times", n)
+			}
+		})
+	}
+	if n := memoRenders(input{LightTheme, "a"}, input{DarkTheme, "a"}, input{DarkTheme, "a"}); n != 2 {
+		t.Fatalf("3 renders under 2 themes rendered the Memo %d times", n)
+	}
+}

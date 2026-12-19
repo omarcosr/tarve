@@ -198,9 +198,15 @@ func compileTree(view func() Child, debug bool, renderer string, scope *renderSc
 	defer func() { scope.compiling = false }()
 	scope.epoch++
 	n := scope.lastNodes
-	c := &compiler{debug: debug, visible: visible, scope: scope, handlers: make(map[string]Handlers, scope.lastHandlers), nodes: make(map[string]*NNode, n), media: map[string]*MediaRequest{}, theme: LightTheme, memoSeen: map[string]bool{},
+	// Until the Window chooses its theme, the one the scope's tables were last kept for: a render
+	// under an unchanged theme keeps them, and the fonts interned there that memo entries compare.
+	theme := LightTheme
+	if last := scope.styles.current; last != nil {
+		theme = last.theme
+	}
+	c := &compiler{debug: debug, visible: visible, scope: scope, handlers: make(map[string]Handlers, scope.lastHandlers), nodes: make(map[string]*NNode, n), media: map[string]*MediaRequest{}, theme: theme, memoSeen: map[string]bool{},
 		idLog: make([]string, 0, n), width: -1, height: -1}
-	c.t = scope.tablesFor(LightTheme)
+	c.t = scope.tablesFor(theme)
 	c.font = c.intern(1, S{})
 	if prev != nil {
 		c.prev = prev.Nodes
