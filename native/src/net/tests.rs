@@ -645,6 +645,8 @@ fn this_computer_is_reached_without_a_proxy() {
     for url in [
         "http://localhost:8080/",
         "http://covers.localhost/",
+        "http://localhost.:8080/",
+        "http://covers.localhost./",
         "https://127.0.0.2/",
         "http://[::1]:3000/",
     ] {
@@ -1009,6 +1011,461 @@ fn the_manual_proxy_serves_its_schemes_except_its_exceptions() {
         [Hop::Direct],
         "no proxy for https: straight to the host"
     );
+}
+
+/// The settings read from the registry are WinHTTP's, case by case, in a child whose
+/// HKEY_CURRENT_USER and HKEY_USERS are a scratch key's.
+#[cfg(target_os = "windows")]
+#[test]
+fn the_settings_read_from_the_registry_are_winhttps() {
+    in_scratch_user("registry_settings_child", "");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "run by the_settings_read_from_the_registry_are_winhttps: it points this process's HKEY_CURRENT_USER and HKEY_USERS at a scratch key"]
+fn registry_settings_child() {
+    use super::windows::{registry, winhttp_settings};
+    use windows_sys::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_SZ, RegDeleteTreeW};
+    let (_users, user) = scratch_user();
+    let lan = |flags, proxy: &[u8], bypass: &[u8], script: &[u8]| {
+        Some(connection(0x46, flags, proxy, bypass, script))
+    };
+    let cases: [(&str, Case, bool); 14] = [
+        ("direct", Case::lan(lan(1, b"", b"", b"")), true),
+        (
+            "detection, a manual proxy switched off",
+            Case::lan(lan(9, b"127.0.0.1:10809", b"<local>", b"")),
+            true,
+        ),
+        (
+            "manual proxies by scheme, with exceptions",
+            Case::lan(lan(
+                3,
+                b"http=a.test:1;https=b.test:2;socks=c.test:3",
+                b"*.corp.test;<local>",
+                b"",
+            )),
+            true,
+        ),
+        (
+            "a script",
+            Case::lan(lan(5, b"", b"", b"http://pac.test/proxy.pac")),
+            true,
+        ),
+        (
+            "everything",
+            Case::lan(lan(
+                15,
+                b"p.test:8080",
+                b"<local>",
+                b"http://pac.test/p.pac",
+            )),
+            true,
+        ),
+        (
+            "the older layout",
+            Case::lan(Some(connection(0x3C, 3, b"p.test:8080", b"", b""))),
+            true,
+        ),
+        (
+            "a blank proxy",
+            Case::lan(lan(3, b" ", b"<local>", b"")),
+            true,
+        ),
+        (
+            "text in the ANSI code page",
+            Case::lan(lan(3, b"pr\xe9.test:1", b"", b"")),
+            true,
+        ),
+        (
+            "legacy values migrated already",
+            Case {
+                lan: lan(11, b"p.test:3128", b"<local>", b""),
+                saved: Some(connection(0x46, 3, b"p.test:3128", b"<local>", b"")),
+                dwords: vec![("MigrateProxy", 1), ("ProxyEnable", 1)],
+                texts: vec![("ProxyServer", "p.test:3128"), ("ProxyOverride", "<local>")],
+            },
+            true,
+        ),
+        (
+            "a legacy detection setting migrated already",
+            Case {
+                lan: lan(9, b"", b"", b""),
+                saved: Some(connection(0x46, 9, b"", b"", b"")),
+                dwords: vec![("MigrateProxy", 1), ("ProxyEnable", 0), ("AutoDetect", 1)],
+                texts: vec![],
+            },
+            true,
+        ),
+        (
+            "legacy values to migrate",
+            Case {
+                lan: lan(1, b"", b"", b""),
+                saved: Some(connection(0x46, 1, b"", b"", b"")),
+                dwords: vec![("MigrateProxy", 1), ("ProxyEnable", 1)],
+                texts: vec![("ProxyServer", "legacy.test:3128")],
+            },
+            false,
+        ),
+        ("no LAN settings", Case::lan(None), false),
+        (
+            "a layout older than WinHTTP reads",
+            Case::lan(Some(connection(0x3B, 3, b"p.test:8080", b"", b""))),
+            false,
+        ),
+        (
+            "settings cut short",
+            Case::lan(lan(3, b"p.test:8080", b"", b"").map(|mut blob| {
+                blob.truncate(20);
+                blob
+            })),
+            false,
+        ),
+    ];
+    for (name, case, read_here) in cases {
+        // SAFETY: the key is open; the subtree is the case's.
+        unsafe { RegDeleteTreeW(user.0, super::windows::wide("Software").as_ptr()) };
+        let internet = TestKey::create(
+            user.0,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        );
+        let connections = TestKey::create(internet.0, "Connections");
+        if let Some(blob) = &case.lan {
+            connections.set("DefaultConnectionSettings", REG_BINARY, blob);
+        }
+        if let Some(blob) = &case.saved {
+            connections.set("SavedLegacySettings", REG_BINARY, blob);
+        }
+        for (value, data) in &case.dwords {
+            internet.set(value, REG_DWORD, &data.to_le_bytes());
+        }
+        for (value, text) in &case.texts {
+            let text: Vec<u8> = super::windows::wide(text)
+                .iter()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            internet.set(value, REG_SZ, &text);
+        }
+        let read = registry::settings();
+        let winhttp = winhttp_settings().unwrap();
+        if read_here {
+            assert_eq!(
+                read,
+                Some(winhttp),
+                "{name} (read from the registry only where settings are per user and the default \
+                 route is not a PPP connection)"
+            );
+        } else {
+            assert_eq!(read, None, "{name}: WinHTTP's to read");
+        }
+    }
+}
+
+/// LAN settings (flags, proxy, exceptions, script; none: WinHTTP's to read), and the route they
+/// are answered with before a session is opened (none: the first request to wait for a route
+/// opens WinHTTP's session).
+#[cfg(target_os = "windows")]
+type SessionCase = (
+    &'static str,
+    Option<(u32, &'static str, &'static str, &'static str)>,
+    Option<&'static str>,
+);
+
+#[cfg(target_os = "windows")]
+const SESSION_CASES: [SessionCase; 5] = [
+    ("direct", Some((1, "", "", "")), Some("DIRECT")),
+    (
+        "manual",
+        Some((3, "p.test:8080", "<local>", "")),
+        Some("http://p.test:8080"),
+    ),
+    ("detection", Some((9, "", "", "")), None),
+    (
+        "script",
+        Some((5, "", "", "http://pac.test/proxy.pac")),
+        None,
+    ),
+    ("no LAN settings", None, None),
+];
+
+/// The first request to wait for a route opens WinHTTP's session only for settings that may need
+/// a script: direct and manual LAN settings are answered without it.
+#[cfg(target_os = "windows")]
+#[test]
+fn only_settings_that_may_name_a_script_open_winhttps_session() {
+    for (case, ..) in SESSION_CASES {
+        in_scratch_user("session_child", case);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "run by only_settings_that_may_name_a_script_open_winhttps_session: it points this process's HKEY_CURRENT_USER and HKEY_USERS at a scratch key"]
+fn session_child() {
+    use super::windows::{lookup, prepare, session_opened, session_opening};
+    use windows_sys::Win32::System::Registry::REG_BINARY;
+    let (_users, user) = scratch_user();
+    let case = std::env::var("TARVE_NET_TEST_CASE").expect("run by in_scratch_user");
+    let (_, lan, route) = SESSION_CASES
+        .into_iter()
+        .find(|(name, ..)| *name == case)
+        .unwrap();
+    if let Some((flags, proxy, bypass, script)) = lan {
+        TestKey::create(
+            user.0,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections",
+        )
+        .set(
+            "DefaultConnectionSettings",
+            REG_BINARY,
+            &connection(
+                0x46,
+                flags,
+                proxy.as_bytes(),
+                bypass.as_bytes(),
+                script.as_bytes(),
+            ),
+        );
+    }
+    prepare();
+    assert_eq!(session_opened(), route.is_none(), "{case}");
+    if let Some(route) = route {
+        let hop = if route == "DIRECT" {
+            Hop::Direct
+        } else {
+            proxy_hop(route)
+        };
+        assert_eq!(
+            lookup(&origin("http://example.com/")).unwrap(),
+            [hop],
+            "{case}"
+        );
+        assert!(!session_opening(), "{case}: answered without the session");
+    }
+}
+
+/// Settings left to WinHTTP after all, which the first request opened no session for: the lookup
+/// starts opening it before WinHTTP's read returns, so a script they name does not wait for it.
+#[cfg(target_os = "windows")]
+#[test]
+fn settings_winhttp_reads_open_the_session_alongside() {
+    in_scratch_user("winhttp_read_child", "");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "run by settings_winhttp_reads_open_the_session_alongside: it points this process's HKEY_CURRENT_USER and HKEY_USERS at a scratch key"]
+fn winhttp_read_child() {
+    use super::windows::{opened_session, registry, session_opening, settings};
+    use windows_sys::Win32::System::Registry::REG_BINARY;
+    let (_users, user) = scratch_user();
+    TestKey::create(
+        user.0,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections",
+    )
+    .set(
+        "DefaultConnectionSettings",
+        REG_BINARY,
+        &connection(0x3B, 3, b"p.test:8080", b"", b""),
+    );
+    assert_eq!(registry::settings(), None, "WinHTTP's to read");
+    assert!(!session_opening());
+    settings().unwrap();
+    assert!(session_opening(), "opening when WinHTTP's read returns");
+    assert!(opened_session());
+}
+
+/// Runs the ignored test `child` in a child process whose HKEY_CURRENT_USER and HKEY_USERS are a
+/// scratch key's (`scratch_user`), for its case `case`.
+#[cfg(target_os = "windows")]
+fn in_scratch_user(child: &str, case: &str) {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let scratch = format!(
+        "Software\\TarveNetTest-{}-{}",
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::SeqCst)
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("net::tests::{child}"),
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("TARVE_NET_TEST_KEY", &scratch)
+        .env("TARVE_NET_TEST_CASE", case)
+        .output()
+        .unwrap();
+    // SAFETY: the path is NUL-terminated; the key is this run's.
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, super::windows::wide(&scratch).as_ptr()) };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{child} {case}: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Points this process's HKEY_CURRENT_USER and HKEY_USERS at the scratch key `in_scratch_user`
+/// names: the users' key and the process's user's, kept open by the caller for the process's
+/// life.
+#[cfg(target_os = "windows")]
+fn scratch_user() -> (TestKey, TestKey) {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_USERS, RegOverridePredefKey,
+    };
+    let scratch = std::env::var("TARVE_NET_TEST_KEY").expect("run by in_scratch_user");
+    let users = TestKey::create(HKEY_CURRENT_USER, &format!("{scratch}\\Users"));
+    let user = TestKey::create(users.0, &user_sid());
+    // SAFETY: both keys stay open while the overrides are used; the overrides are this
+    // process's.
+    unsafe {
+        RegOverridePredefKey(HKEY_USERS, users.0);
+        RegOverridePredefKey(HKEY_CURRENT_USER, user.0);
+    }
+    (users, user)
+}
+
+/// A case's registry values: the LAN and last migrated settings, and the legacy values.
+#[cfg(target_os = "windows")]
+struct Case {
+    lan: Option<Vec<u8>>,
+    saved: Option<Vec<u8>>,
+    dwords: Vec<(&'static str, u32)>,
+    texts: Vec<(&'static str, &'static str)>,
+}
+
+#[cfg(target_os = "windows")]
+impl Case {
+    fn lan(lan: Option<Vec<u8>>) -> Self {
+        Self {
+            lan,
+            saved: None,
+            dwords: Vec::new(),
+            texts: Vec::new(),
+        }
+    }
+}
+
+/// A connection's settings as WININET writes them: counted strings without their NUL, the
+/// automatic detection's state left empty, and (0x46) no networks detected on.
+#[cfg(target_os = "windows")]
+fn connection(version: u32, flags: u32, proxy: &[u8], bypass: &[u8], script: &[u8]) -> Vec<u8> {
+    let mut blob = Vec::new();
+    let counted = |blob: &mut Vec<u8>, text: &[u8]| {
+        blob.extend((text.len() as u32).to_le_bytes());
+        blob.extend(text);
+    };
+    for word in [version, 1, flags] {
+        blob.extend(word.to_le_bytes());
+    }
+    for text in [proxy, bypass, script] {
+        counted(&mut blob, text);
+    }
+    blob.extend(0u32.to_le_bytes());
+    counted(&mut blob, b"");
+    blob.extend([0; 8]);
+    blob.extend(0u32.to_le_bytes());
+    counted(&mut blob, b"");
+    blob.extend(0u32.to_le_bytes());
+    if version >= 0x46 {
+        blob.extend(0u32.to_le_bytes());
+    }
+    blob
+}
+
+/// The SID of the process's user, written as HKEY_USERS names its key.
+#[cfg(target_os = "windows")]
+fn user_sid() -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut user = [0u64; 32];
+    // SAFETY: `user` holds the bytes allowed, aligned for the token's user; the SID it points to
+    // is read before `user` goes.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+            0
+        );
+        let mut needed = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut needed,
+        );
+        CloseHandle(token);
+        assert_ne!(read, 0);
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let authority = (*GetSidIdentifierAuthority(sid))
+            .Value
+            .iter()
+            .fold(0u64, |value, byte| value << 8 | u64::from(*byte));
+        (0..u32::from(*GetSidSubAuthorityCount(sid)))
+            .fold(format!("S-1-{authority}"), |sid_text, at| {
+                format!("{sid_text}-{}", *GetSidSubAuthority(sid, at))
+            })
+    }
+}
+
+/// A registry key the test writes, closed when dropped.
+#[cfg(target_os = "windows")]
+struct TestKey(windows_sys::Win32::System::Registry::HKEY);
+
+#[cfg(target_os = "windows")]
+impl TestKey {
+    fn create(parent: windows_sys::Win32::System::Registry::HKEY, path: &str) -> Self {
+        use windows_sys::Win32::System::Registry::{KEY_ALL_ACCESS, RegCreateKeyExW};
+        let mut key = std::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated; `key` is valid for writes.
+        let made = unsafe {
+            RegCreateKeyExW(
+                parent,
+                super::windows::wide(path).as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_ALL_ACCESS,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(made, 0, "{path}");
+        Self(key)
+    }
+
+    fn set(&self, name: &str, kind: u32, data: &[u8]) {
+        use windows_sys::Win32::System::Registry::RegSetValueExW;
+        // SAFETY: the key is open; `name` is NUL-terminated; `data` holds its bytes.
+        let set = unsafe {
+            RegSetValueExW(
+                self.0,
+                super::windows::wide(name).as_ptr(),
+                0,
+                kind,
+                data.as_ptr(),
+                data.len() as u32,
+            )
+        };
+        assert_eq!(set, 0, "{name}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TestKey {
+    fn drop(&mut self) {
+        // SAFETY: the key is open, and closed once.
+        unsafe { windows_sys::Win32::System::Registry::RegCloseKey(self.0) };
+    }
 }
 
 #[cfg(target_os = "linux")]

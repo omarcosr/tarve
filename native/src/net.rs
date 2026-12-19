@@ -95,8 +95,10 @@ impl Origin {
     /// This computer: a proxy elsewhere cannot reach it, so browsers never send it one.
     fn is_loopback(&self) -> bool {
         let host = self.host.trim_start_matches('[').trim_end_matches(']');
-        host == "localhost"
-            || host.ends_with(".localhost")
+        // `localhost.`: the same name, fully qualified.
+        let name = host.strip_suffix('.').unwrap_or(host);
+        name == "localhost"
+            || name.ends_with(".localhost")
             || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 }
@@ -148,6 +150,8 @@ type Asked = (Origin, Arc<Question>);
 /// Routes connections by the system's settings, kept per origin.
 pub(crate) struct Router {
     lookup: Box<Lookup>,
+    /// Run by a request about to wait for an answer: work of the lookup's it can do meanwhile.
+    prepare: fn(),
     /// Each origin's route, by its URL.
     routes: Mutex<HashMap<String, Route>>,
     /// The lookup thread's queue, started with the first question; the thread ends with it.
@@ -166,6 +170,7 @@ impl Router {
     pub(crate) fn new(lookup: Box<Lookup>) -> Self {
         Self {
             lookup,
+            prepare: || {},
             routes: Mutex::new(HashMap::new()),
             queue: Mutex::new(None),
         }
@@ -175,7 +180,10 @@ impl Router {
     fn route(self: &Arc<Self>, origin: &Origin, timeout: NextTimeout) -> Result<Arc<[Hop]>, Error> {
         match self.ask(origin) {
             Route::Known(_, hops) => Ok(hops),
-            Route::Asking(question) => question.wait(timeout),
+            Route::Asking(question) => {
+                (self.prepare)();
+                question.wait(timeout)
+            }
         }
     }
 
@@ -274,9 +282,18 @@ fn system_lookup(origin: &Origin) -> Answer {
     }
 }
 
+fn system_prepare() {
+    #[cfg(target_os = "windows")]
+    windows::prepare();
+}
+
 /// One router for every agent: an origin is asked about once.
-static SYSTEM: LazyLock<Arc<Router>> =
-    LazyLock::new(|| Arc::new(Router::new(Box::new(system_lookup))));
+static SYSTEM: LazyLock<Arc<Router>> = LazyLock::new(|| {
+    Arc::new(Router {
+        prepare: system_prepare,
+        ..Router::new(Box::new(system_lookup))
+    })
+});
 
 /// Starts asking the system about `url`'s origin, off this thread: an image names it, and its
 /// request, which follows a layout and a paint, finds the answer there or on its way. Nothing

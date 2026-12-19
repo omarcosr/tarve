@@ -15,7 +15,7 @@ import { hostBuildTarget, targetConfig } from "../packages/core/targets";
 import { nativeVariantPath } from "../packages/core/native-features";
 
 /** Loaded on first use only (native/build.rs delay-loads them). */
-const DELAY_LOADED = ["d3d11.dll", "dxgi.dll", "dcomp.dll", "uiautomationcore.dll", "oleaut32.dll", "shell32.dll", "winhttp.dll", "propsys.dll"];
+const DELAY_LOADED = ["d3d11.dll", "dxgi.dll", "dcomp.dll", "uiautomationcore.dll", "oleaut32.dll", "shell32.dll", "winhttp.dll", "iphlpapi.dll", "propsys.dll"];
 
 /** The DLLs named in a PE image's import table (not its delay-load table), lower-cased. */
 function importedDlls(image: Buffer): string[] {

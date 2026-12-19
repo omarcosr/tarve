@@ -1,12 +1,15 @@
 //! Windows' proxy settings for the user, as WinHTTP reads them (Settings › Network & internet ›
 //! Proxy, Internet Options): automatic detection (WPAD) and then the configuration script (PAC),
 //! evaluated by WinHTTP's auto-proxy service, every entry of its answer in order; when neither
-//! gives an answer, the manual proxy and its exceptions. winhttp.dll is delay-loaded (build.rs):
-//! it loads with the first lookup.
+//! gives an answer, the manual proxy and its exceptions. The settings are read from the registry
+//! where that gives what WinHTTP gives (`registry`). winhttp.dll and iphlpapi.dll are
+//! delay-loaded (build.rs): iphlpapi loads with the first lookup, winhttp with the first that
+//! needs it (a script, or settings WinHTTP reads).
 use super::{Answer, Hop, Origin, ROUTE_LIFETIME};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use ureq::Proxy;
 use windows_sys::Win32::Foundation::{
@@ -25,6 +28,8 @@ use windows_sys::Win32::Networking::WinHttp::{
 };
 use windows_sys::core::PWSTR;
 
+pub(super) mod registry;
+
 /// Each step of fetching a configuration script (resolving its server, connecting, sending,
 /// receiving), in milliseconds. With WinHTTP's own (30 s to receive) a script server that accepts
 /// and never answers held a lookup 33 s; with these about 12 s, within a connection's 15 s.
@@ -35,7 +40,7 @@ const SCRIPT_TIMEOUT: i32 = 5_000;
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(4 * SCRIPT_TIMEOUT as u64);
 
 /// The user's proxy settings.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Settings {
     /// Find a configuration script on the network (WPAD).
     pub(super) auto_detect: bool,
@@ -48,19 +53,26 @@ pub(super) struct Settings {
 }
 
 pub(super) fn lookup(origin: &Origin) -> Answer {
-    if SESSION.get().is_none() {
-        // A script's answer needs the session, which takes as long to open as the settings take
-        // to read: it opens meanwhile. Without the thread it opens when a script is asked.
-        let _ = std::thread::Builder::new()
-            .name("tarve-winhttp".into())
-            .spawn(session);
-    }
     let settings = current()?;
     resolve(&settings, origin)
 }
 
-/// The user's settings, read again once they are `ROUTE_LIFETIME` old: a read costs about
-/// 1.3 ms, ten times a script's answer.
+/// Opens the session a script's answer needs, on the first thread to wait for a lookup, unless
+/// the LAN settings name neither automatic detection nor a script: it takes longer to open than
+/// the settings take to read, so it is ready when the lookup asks for it. Direct and manual LAN
+/// settings leave winhttp.dll unloaded; settings WinHTTP reads may name a script, and a lookup
+/// that leaves them to WinHTTP after all (over a PPP connection) opens the session alongside its
+/// read (`settings`). Later, a script opens the session when it is asked.
+pub(super) fn prepare() {
+    static PREPARED: AtomicBool = AtomicBool::new(false);
+    if !PREPARED.swap(true, Ordering::Relaxed)
+        && registry::lan().is_none_or(|lan| lan.auto_detect || lan.script.is_some())
+    {
+        session();
+    }
+}
+
+/// The user's settings, read again once they are `ROUTE_LIFETIME` old.
 fn current() -> Result<Arc<Settings>, String> {
     static CURRENT: Mutex<Option<(Instant, Arc<Settings>)>> = Mutex::new(None);
     let mut current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -76,7 +88,20 @@ fn current() -> Result<Arc<Settings>, String> {
     Ok(settings)
 }
 
-fn settings() -> Result<Settings, String> {
+/// The settings, from the registry where they read as WinHTTP reads them; else WinHTTP reads
+/// them while the session opens on another thread, for a script they may name.
+pub(super) fn settings() -> Result<Settings, String> {
+    registry::settings().map_or_else(
+        || {
+            open_session_aside();
+            winhttp_settings()
+        },
+        Ok,
+    )
+}
+
+/// The settings as WinHTTP reads them.
+pub(super) fn winhttp_settings() -> Result<Settings, String> {
     let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
     // SAFETY: `config` is valid for writes; `take` frees the strings it gets.
     if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } == 0 {
@@ -112,6 +137,11 @@ unsafe fn read(text: *const u16) -> Option<String> {
         let len = (0..).take_while(|&at| *text.add(at) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
     };
+    setting(value)
+}
+
+/// A setting's text; none when blank.
+fn setting(value: String) -> Option<String> {
     Some(value).filter(|value| !value.trim().is_empty())
 }
 
@@ -159,13 +189,46 @@ pub(super) fn resolve(settings: &Settings, origin: &Origin) -> Answer {
     })
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-/// The session WinHTTP evaluates scripts in, opened with the first lookup: asynchronous, as its
-/// proxy resolvers need.
+/// The session WinHTTP evaluates scripts in, opened by the first request that waits for a lookup
+/// (`prepare`), alongside the first settings WinHTTP reads (`open_session_aside`), or else by the
+/// first script asked: asynchronous, as its proxy resolvers need.
 static SESSION: OnceLock<usize> = OnceLock::new();
+
+/// Started with the first settings WinHTTP reads.
+static OPENING: Once = Once::new();
+
+#[cfg(test)]
+pub(super) fn session_opened() -> bool {
+    SESSION.get().is_some()
+}
+
+/// Whether the session is open or being opened.
+#[cfg(test)]
+pub(super) fn session_opening() -> bool {
+    session_opened() || OPENING.is_completed()
+}
+
+/// Waits for a session being opened.
+#[cfg(test)]
+pub(super) fn opened_session() -> bool {
+    *SESSION.wait() != 0
+}
+
+/// Opens the session on a thread of its own, once: a script asked meanwhile waits for it rather
+/// than opening it after the settings are read.
+fn open_session_aside() {
+    OPENING.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("tarve-proxy-session".into())
+            .spawn(|| {
+                session();
+            });
+    });
+}
 
 fn session() -> Option<usize> {
     let session = *SESSION.get_or_init(|| {
