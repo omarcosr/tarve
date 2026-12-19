@@ -89,8 +89,10 @@ func ariaValue(v any, kind ariaKind) any {
 }
 
 // AccessibleActionEvent is an action assistive technology asked of a virtual accessible node
-// (Props "aria": S{"nodes": ...}): Node is its id, Action one of focus, click, increment,
-// decrement, setValue, scrollIntoView; Value the value a setValue asked for (a float64 or string).
+// (Props "aria": S{"nodes": ...}), or of the element itself by its "aria": S{"actions": ...} (a
+// slider drawn from views: []string{"increment", "decrement", "setValue"}): Node is the virtual
+// node's id, or the element's own; Action one of focus, click, increment, decrement, setValue,
+// scrollIntoView; Value the value a setValue asked for (a float64 or string).
 type AccessibleActionEvent struct {
 	Node   string
 	Action string

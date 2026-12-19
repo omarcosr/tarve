@@ -68,10 +68,11 @@ function sameChildren(a: NativeNode, b: NativeNode): boolean {
   return true;
 }
 
-/** A text field's keyboard hints and `reportSelection`, which only text fields carry. */
+/** A text field's keyboard hints, `reportSelection` and `reportPaste`, which only text fields carry. */
 function textFieldHintsChanged(old: NativeNode, node: NativeNode): boolean {
   return old.inputMode !== node.inputMode || old.enterKeyHint !== node.enterKeyHint || old.autoCapitalize !== node.autoCapitalize
-    || old.autoCorrect !== node.autoCorrect || old.spellCheck !== node.spellCheck || old.reportSelection !== node.reportSelection;
+    || old.autoCorrect !== node.autoCorrect || old.spellCheck !== node.spellCheck || old.reportSelection !== node.reportSelection
+    || old.reportPaste !== node.reportPaste;
 }
 
 // Object-valued properties are compared deeply only when not the same reference: on

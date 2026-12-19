@@ -364,7 +364,7 @@ fn commands_read_as_their_json_does() {
 fn text_field_hints_read_as_their_json_does() {
     use crate::protocol::text_hints::{AutoCapitalize, EnterKeyHint, InputMode, TextHints};
     let field = json!({ "id": "f", "kind": "input", "value": "x", "inputMode": "numeric", "enterKeyHint": "send",
-        "autoCapitalize": "off", "autoCorrect": false, "spellCheck": true, "reportSelection": true });
+        "autoCapitalize": "off", "autoCorrect": false, "spellCheck": true, "reportSelection": true, "reportPaste": true });
     let command = json!({ "type": "patch", "nodes": [field] });
     assert_round_trip(&command);
     let Command::Patch { nodes } = decode_command(&encode_command(&command)).unwrap() else {
@@ -379,6 +379,7 @@ fn text_field_hints_read_as_their_json_does() {
             auto_correct: Some(false),
             spell_check: Some(true),
             report_selection: true,
+            report_paste: true,
         }
     );
 }

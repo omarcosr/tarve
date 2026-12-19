@@ -814,9 +814,10 @@ impl Tree {
 
     /// Ctrl+C, Ctrl+X and Ctrl+V, and the menu's Copy, Cut and Paste: the selection goes to the
     /// clipboard (Cut then deletes it as Backspace does), or the clipboard's text is typed over
-    /// the selection. None when Paste found no text there: the host pastes what else it holds.
-    /// An open drawn menu (this one, or the app's popup menu) takes the shortcuts, as every
-    /// other key: they do nothing then.
+    /// the selection; into a field that reports pastes (`reportPaste`), none of it: a `paste`
+    /// event takes it to the app as it is. None when Paste found no text there: the host pastes
+    /// what else it holds. An open drawn menu (this one, or the app's popup menu) takes the
+    /// shortcuts, as every other key: they do nothing then.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn clipboard_edit(
         &mut self,
@@ -829,7 +830,7 @@ impl Tree {
         match action {
             EditAction::Paste => {
                 let text = clipboard.text().filter(|text| !text.is_empty())?;
-                Some(self.insert_text(&text))
+                Some(self.reported_paste(&text).unwrap_or_else(|| self.insert_text(&text)))
             }
             EditAction::Copy | EditAction::Cut => {
                 let Some(text) = self.selected_text() else {
@@ -843,6 +844,22 @@ impl Tree {
             }
             _ => Some(vec![]),
         }
+    }
+
+    /// A paste of `text` into the focused field that reports pastes (`reportPaste`): it takes
+    /// none of it, an open composition is dropped as a paste typed in drops it, and a `paste`
+    /// event takes the text to the app as it is. None when no such field has focus.
+    pub(crate) fn reported_paste(&mut self, text: &str) -> Option<Vec<Event>> {
+        let id = self.focused.clone().filter(|id| {
+            let node = &self.entries[id].node;
+            matches!(node.kind.as_str(), "input" | "textarea")
+                && node.extra().text_hints.report_paste
+                && !node.read_only
+                && !node.disabled
+        })?;
+        self.dismiss_touch_select();
+        self.ime_cancel();
+        Some(vec![json_event!({"type":"paste", "id":id, "text":text})])
     }
 
     /// The drawn menu's box and each item's row, in root coordinates, kept inside the root.

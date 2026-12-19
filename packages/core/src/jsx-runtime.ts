@@ -231,17 +231,18 @@ export interface BaseProps extends AriaAttributes {
   /**
    * WAI-ARIA states, relations and live region (HTML `aria-*`), read by assistive technology only.
    * Relations name node ids. `nodes` are the accessible parts of a custom-drawn node (a canvas, a
-   * surface): their actions reach `onAccessibleAction`.
+   * surface): their actions reach `onAccessibleAction`, as do the element's own `actions` (a
+   * slider drawn from views: `["increment", "decrement", "setValue"]`).
    */
   aria?: Aria;
-  /** Assistive technology asked an action of one of `aria.nodes` (a screen reader's click, a slider step). */
+  /** Assistive technology asked an action of one of `aria.nodes`, or one of `aria.actions` (a screen reader's click, a slider step). */
   onAccessibleAction?: (event: AccessibleActionEvent) => void;
 }
 /** `aria`: a node's WAI-ARIA states, relations, live region and virtual accessible nodes. */
 export type Aria = Omit<NativeAria, "role">;
-/** An action assistive technology asked of a virtual accessible node (`aria.nodes`). */
+/** An action assistive technology asked of a virtual accessible node (`aria.nodes`) or of the element (`aria.actions`). */
 export interface AccessibleActionEvent {
-  /** The virtual node's `id`. */
+  /** The virtual node's `id`, or the element's own for one of its `aria.actions`. */
   node: string;
   action: AccessibleAction;
   /** `setValue`: the value asked for. */

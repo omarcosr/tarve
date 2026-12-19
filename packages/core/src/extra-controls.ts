@@ -395,6 +395,26 @@ export interface CalendarProps extends BaseProps {
   isDateDisabled?: (date: string) => boolean;
   onValueChange?: (date: string) => void;
   onMonthChange?: (month: string) => void;
+  /**
+   * Dates shown selected from `rangeStart` to `rangeEnd` (YYYY-MM-DD, both included): the ends
+   * filled as `value` is, the days between lighter. `rangeStart` alone selects its day.
+   */
+  rangeStart?: string;
+  rangeEnd?: string;
+  /**
+   * A day of `month` takes focus as the calendar renders with it (HTML `autofocus`): `value`'s,
+   * else `rangeStart`'s, `rangeEnd`'s, else the first that can be picked. Set it on the render that
+   * opens a picker's calendar, as its focus goes in, and drop it after.
+   */
+  autoFocus?: boolean;
+}
+
+function calendarRange(start: string | undefined, end: string | undefined): { start: number; end: number } | undefined {
+  if (start === undefined) return undefined;
+  const from = parseCalendarDate(start, "Calendar rangeStart").serial;
+  const to = end === undefined ? from : parseCalendarDate(end, "Calendar rangeEnd").serial;
+  if (to < from) throw new RangeError("Calendar rangeStart must be before or equal to rangeEnd");
+  return { start: from, end: to };
 }
 
 export function Calendar({
@@ -407,11 +427,15 @@ export function Calendar({
   isDateDisabled,
   onValueChange,
   onMonthChange,
+  rangeStart,
+  rangeEnd,
+  autoFocus,
   style,
   id,
   ...props
 }: CalendarProps): VNode {
   const { selected, minimum, maximum } = validateCalendarInputs(month, value, min, max, weekStartsOn);
+  const range = calendarRange(rangeStart, rangeEnd);
   const scope = currentRenderScope();
   const base = id ?? componentPath();
   // Right-to-left the weeks run from the right, so Left is the next day.
@@ -426,20 +450,29 @@ export function Calendar({
   for (let index = 0; index < leading; index += 1) {
     cells.push(jsx(View, { control: { role: "gridcell" }, style: { width: 34, height: 34 } }, `leading-${index}`));
   }
+  const isBlocked = (date: string, serial: number) => disabled === true
+    || (minimum !== undefined && serial < minimum.serial)
+    || (maximum !== undefined && serial > maximum.serial)
+    || isDateDisabled?.(date) === true;
+  let focusDate: string | undefined;
+  if (autoFocus) {
+    const days = Array.from({ length: daysInMonth }, (_, index) => calendarDateString(visible.year, visible.month, index + 1));
+    const open = (date: string | undefined) => date !== undefined && date.slice(0, 7) === month && !isBlocked(date, parseCalendarDate(date, "Calendar date").serial);
+    focusDate = [value, rangeStart, rangeEnd].find(open) ?? days.find(open);
+  }
   for (let day = 1; day <= daysInMonth; day += 1) {
     const date = calendarDateString(visible.year, visible.month, day);
     const parsed = parseCalendarDate(date, "Calendar date");
-    const blocked = disabled
-      || (minimum !== undefined && parsed.serial < minimum.serial)
-      || (maximum !== undefined && parsed.serial > maximum.serial)
-      || isDateDisabled?.(date) === true;
-    const active = selected?.serial === parsed.serial;
-    const variant = buttonVariants[active ? "default" : "ghost"];
+    const blocked = isBlocked(date, parsed.serial);
+    const within = range !== undefined && parsed.serial >= range.start && parsed.serial <= range.end;
+    const active = selected?.serial === parsed.serial || (within && (parsed.serial === range.start || parsed.serial === range.end));
+    const variant = buttonVariants[active ? "default" : within ? "secondary" : "ghost"];
     cells.push(
       jsx(Pressable, {
         id: `${base}-day-${date}`,
         disabled: blocked,
-        control: { role: "gridcell", label: date, selected: active },
+        ...(date === focusDate ? { autoFocus: true } : {}),
+        control: { role: "gridcell", label: date, selected: active || within },
         onClick: () => onValueChange?.(date),
         // A gridcell's arrow, Home/End and Page keys come here; they move focus only: Enter or Space picks the date.
         onKeyDown: (key: string) => {
@@ -462,7 +495,7 @@ export function Calendar({
         children: jsx(Text, {
           size: 13,
           weight: 500,
-          color: blocked ? c.disabledForeground : active ? c.primaryForeground : c.foreground,
+          color: blocked ? c.disabledForeground : active ? c.primaryForeground : within ? c.secondaryForeground : c.foreground,
           children: day,
         }),
       }, date),
@@ -527,6 +560,8 @@ export function Calendar({
       jsx(Column, {
         ...(id ? { id: `${id}-grid` } : {}),
         control: { role: "grid", label: `${calendarMonths[visible.month - 1]} ${visible.year}` },
+        // A range shown holds several selected days.
+        ...(range ? { aria: { multiselectable: true } } : {}),
         gap: 10,
         children: [
           jsx(View, {

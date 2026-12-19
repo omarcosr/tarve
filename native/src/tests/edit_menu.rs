@@ -210,6 +210,59 @@ fn cut_copy_and_paste_go_through_the_clipboard_as_their_shortcuts_do() {
 }
 
 #[test]
+fn a_field_that_reports_pastes_takes_none_of_one_and_the_app_gets_the_text_as_it_is() {
+    let reporting = |field: &mut Node| field.extra_mut().text_hints.report_paste = true;
+    let mut clipboard = Clipboard(Some("one\ttwo\r\nthree".into()));
+    let mut tree = page("input", "ab", reporting);
+    let _ = tree.focus("field");
+    assert_eq!(
+        tree.clipboard_edit(EditAction::Paste, &mut clipboard),
+        Some(vec![
+            json_event!({"type":"paste", "id":"field", "text":"one\ttwo\r\nthree"})
+        ])
+    );
+    assert_eq!(value(&tree), "ab");
+
+    // Without it, a one-line field leaves the line breaks and tabs out.
+    let mut plain = page("input", "", |_| {});
+    let _ = plain.focus("field");
+    plain.clipboard_edit(EditAction::Paste, &mut clipboard);
+    assert_eq!(value(&plain), "onetwothree");
+
+    // A field the user cannot edit reports no paste.
+    let mut locked = page("input", "ab", |field| {
+        reporting(field);
+        field.read_only = true;
+    });
+    let _ = locked.focus("field");
+    let events = locked
+        .clipboard_edit(EditAction::Paste, &mut clipboard)
+        .unwrap();
+    assert!(events.iter().all(|event| event["type"] != "paste"));
+    assert_eq!(value(&locked), "ab");
+}
+
+#[test]
+fn a_reported_paste_drops_an_open_composition_as_a_typed_in_paste_does() {
+    let mut clipboard = Clipboard(Some("pasted".into()));
+    let mut tree = page("input", "ab", |field| {
+        field.extra_mut().text_hints.report_paste = true;
+    });
+    let _ = tree.focus("field");
+    tree.ime_enabled("field");
+    tree.ime_preedit("field", "日", None);
+    assert_eq!(
+        tree.clipboard_edit(EditAction::Paste, &mut clipboard),
+        Some(vec![
+            json_event!({"type":"paste", "id":"field", "text":"pasted"})
+        ])
+    );
+    // What the IME still sends for that composition is not typed.
+    assert!(tree.ime_commit("field", "日").is_empty());
+    assert_eq!(value(&tree), "ab");
+}
+
+#[test]
 fn read_only_and_password_fields_enable_what_their_shortcuts_would_do() {
     let mut read_only = page("input", "secret", |field| field.read_only = true);
     read_only.set_clipboard_probe(|| true);

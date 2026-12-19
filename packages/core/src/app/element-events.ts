@@ -153,6 +153,10 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "outside": run("outside", handlers?.onOutsideClick); break;
       case "submit": run("submit", handlers?.onSubmit as never, event.value); break;
       case "paste": {
+        if (event.text !== undefined) {
+          run("paste", handlers?.onPasteText as never, event.text);
+          break;
+        }
         const payload = pastePayload(event);
         if (payload) run("paste", handlers?.onPaste as never, payload);
         break;

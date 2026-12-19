@@ -594,7 +594,9 @@ func Icon(p Props) *VNode {
 
 // Input props: type, value, placeholder, disabled, readOnly, maxLength, inputMode, enterKeyHint,
 // autoCapitalize, autoCorrect, spellCheck, onChange(string), onSubmit(string),
-// onSelectionChange(TextSelection), style.
+// onSelectionChange(TextSelection), onPasteText(string) (text pasted into the field as the
+// clipboard holds it, line breaks and tabs kept; with it the paste puts nothing in the field
+// itself), style.
 func Input(p Props) *VNode {
 	t := orString(p["type"], "text")
 	if !inputTypes[t] {

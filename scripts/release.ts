@@ -53,12 +53,13 @@ const svelteName = `tarve-svelte-${policy.version}.tgz`;
 await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, "packages/svelte"));
 const svelte = join(root, "dist", svelteName);
 
-// @tarve/router, @tarve/test and create-tarve ship their sources as-is too; the docs
-// tell users to install them, so every release publishes them with @tarve/core.
+// @tarve/router, @tarve/ui-extra, @tarve/test and create-tarve ship their sources as-is too; the
+// docs tell users to install them, so every release publishes them with @tarve/core.
 // @tarve/mcp also ships dist/ (its bin, for Node.js), built here: packing ignores scripts.
 await run([bun, "packages/mcp/build.ts"]);
 const extras = [
   { name: "@tarve/router", dir: "packages/router", file: `tarve-router-${policy.version}.tgz`, peers: ["@tarve/core"] },
+  { name: "@tarve/ui-extra", dir: "packages/ui-extra", file: `tarve-ui-extra-${policy.version}.tgz`, peers: ["@tarve/core"] },
   { name: "@tarve/test", dir: "packages/test", file: `tarve-test-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/headless"] },
   { name: "@tarve/mcp", dir: "packages/mcp", file: `tarve-mcp-${policy.version}.tgz`, peers: ["@tarve/core"] },
   { name: "create-tarve", dir: "packages/create-tarve", file: `create-tarve-${policy.version}.tgz`, peers: [] },

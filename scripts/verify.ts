@@ -37,7 +37,7 @@ const allSteps = [
   "smoke:remote-image",
   "smoke:animated-image",
   ...(process.platform === "win32" ? ["smoke:app-icon"] : []),
-  ...(process.platform === "win32" && process.arch === "x64" ? ["smoke:accessibility"] : []),
+  ...(process.platform === "win32" && process.arch === "x64" ? ["smoke:accessibility", "smoke:ui-extra-accessibility"] : []),
   ...(process.platform === "win32" ? ["smoke:menus-input"] : []),
   "pack",
   "smoke:package",
@@ -45,6 +45,7 @@ const allSteps = [
   "smoke:node-cli-package",
   "smoke:txiki-shims",
   "smoke:headless-runtimes",
+  "smoke:ui-extra-runtimes",
   "smoke:runtime-parity",
   "test:visual",
 ];
@@ -58,7 +59,7 @@ const steps = allSteps.filter(step => !skipped.has(step));
 const stepEnvironment = { TARVE_BACKGROUND: "1", TARVE_GPU_DAMAGE_CHECK: "1", TARVE_REDUCED_MOTION: "0", ...process.env };
 // Steps that need the keyboard focus (UI Automation focus checks, real input): run only with
 // TARVE_BACKGROUND=0.
-const foregroundOnly = new Set(["smoke:accessibility", "smoke:menus-input"]);
+const foregroundOnly = new Set(["smoke:accessibility", "smoke:ui-extra-accessibility", "smoke:menus-input"]);
 const background = stepEnvironment.TARVE_BACKGROUND !== "0";
 const deferred = background ? steps.filter(step => foregroundOnly.has(step)) : [];
 for (const step of steps) {

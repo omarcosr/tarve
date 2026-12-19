@@ -524,6 +524,13 @@ export interface NativeNode {
   spellCheck?: boolean;
   /** Emit `selectionChange` when the selection or caret of this focused `input`/`textarea` moves. */
   reportSelection?: boolean;
+  /**
+   * An `input`/`textarea` takes nothing from a paste of text (its shortcut, the edit menu, the
+   * touch toolbar, a Linux middle press's PRIMARY selection): native sends `paste` with the
+   * clipboard's `text` as it is, line breaks and
+   * tabs kept, and the app puts in what it wants.
+   */
+  reportPaste?: boolean;
   scrollSpeed?: number;
   scrollOrientation?: ScrollOrientation;
   /** A scroll area (or a `textarea`) keeps its end in view while content grows, while it is at the end. */
@@ -598,7 +605,7 @@ export type AriaRole =
   | "presentation" | "progressbar" | "radio" | "radiogroup" | "region" | "row" | "rowgroup" | "rowheader" | "scrollbar"
   | "search" | "searchbox" | "separator" | "slider" | "spinbutton" | "status" | "strong" | "switch" | "tab" | "table"
   | "tablist" | "tabpanel" | "term" | "textbox" | "time" | "timer" | "toolbar" | "tooltip" | "tree" | "treegrid" | "treeitem";
-/** What assistive technology may ask of a virtual accessible node; each reaches the app as an `accessibleAction` event. */
+/** What assistive technology may ask of a virtual accessible node, or of a node by its `aria.actions`; each reaches the app as an `accessibleAction` event. */
 export type AccessibleAction = "focus" | "click" | "increment" | "decrement" | "setValue" | "scrollIntoView";
 /**
  * WAI-ARIA semantics of a node, as the `role` and `aria-*` attributes give them. They change only
@@ -657,6 +664,13 @@ export interface NativeAria {
   live?: "off" | "polite" | "assertive";
   atomic?: boolean;
   relevant?: string;
+  /**
+   * What assistive technology may ask of the node that the app carries out instead of native:
+   * each reaches the node's `accessibleAction` event with `node` its own id (a hand-drawn
+   * slider's `increment`, `decrement` and `setValue`). A disabled node takes none; an
+   * `aria-disabled` one only `focus` and `scrollIntoView`.
+   */
+  actions?: AccessibleAction[];
   /** Accessible children of a custom-drawn node (a canvas, a surface), in its box. */
   nodes?: NativeAccessibleNode[];
 }
@@ -1351,11 +1365,13 @@ type NativeEventBody =
   | { type: "outside"; id: string }
   | { type: "change"; id: string; value: string }
   | { type: "submit"; id: string; value: string }
-  | { type: "paste"; id: string; files?: string[]; image?: { width: number; height: number; rgba: NativeEventBytes } }
+  /** Files or a bitmap pasted into the focused node; or text pasted into a `reportPaste` field, which took none of it. */
+  | { type: "paste"; id: string; files?: string[]; image?: { width: number; height: number; rgba: NativeEventBytes }; text?: string }
   | { type: "valueChange"; id: string; value: number }
   /**
    * Assistive technology asked an action of a virtual accessible node (`NativeAria.nodes`) of node
-   * `id`: `node` is the virtual node's id; `value` the number or text of `setValue`.
+   * `id`, or of `id` itself (`NativeAria.actions`): `node` is the virtual node's id, or `id`;
+   * `value` the number or text of `setValue`.
    */
   | { type: "accessibleAction"; id: string; node: string; action: AccessibleAction; value?: number | string }
   | { type: "scroll"; id: string; offset: number; max: number; offsetX?: number; offsetY?: number; maxX?: number; maxY?: number; source?: ScrollSource }

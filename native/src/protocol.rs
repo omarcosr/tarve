@@ -141,6 +141,9 @@ pub struct Aria {
     pub live: Option<String>,
     pub atomic: Option<bool>,
     pub relevant: Option<String>,
+    /// What assistive technology may ask of the node (or virtual node) that the app carries
+    /// out: its `accessibleAction` event.
+    pub actions: Vec<String>,
     pub nodes: Vec<AccessibleNode>,
 }
 
@@ -154,7 +157,6 @@ pub struct AccessibleNode {
     pub y: f64,
     pub width: f64,
     pub height: f64,
-    pub actions: Vec<String>,
     pub children: Vec<AccessibleNode>,
     #[serde(flatten)]
     pub aria: Aria,
@@ -624,7 +626,7 @@ pub struct NodeExtra {
     /// to (HTML `maxlength`): typing past it is dropped and a paste is cut to fit. A longer
     /// `value` set by the app is kept and can only shrink.
     pub max_length: Option<usize>,
-    /// An `input`/`textarea`'s keyboard hints and `reportSelection`.
+    /// An `input`/`textarea`'s keyboard hints, `reportSelection` and `reportPaste`.
     pub text_hints: text_hints::TextHints,
     pub scroll_speed: f64,
     pub virtual_list: Option<Box<VirtualListLayout>>,
@@ -1118,6 +1120,8 @@ struct NodeJson {
     pub spell_check: Option<bool>,
     #[serde(default)]
     pub report_selection: bool,
+    #[serde(default)]
+    pub report_paste: bool,
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed: f64,
     #[serde(default = "default_scroll_orientation")]
@@ -1236,6 +1240,7 @@ impl From<NodeJson> for Node {
                 auto_correct: json.auto_correct,
                 spell_check: json.spell_check,
                 report_selection: json.report_selection,
+                report_paste: json.report_paste,
             },
             scroll_speed: json.scroll_speed,
             virtual_list: json.virtual_list,
@@ -1347,6 +1352,8 @@ struct NodeJsonRef<'a> {
     spell_check: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     report_selection: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    report_paste: bool,
     scroll_speed: f64,
     scroll_orientation: &'a str,
     follow_tail: bool,
@@ -1430,6 +1437,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             auto_correct: extra.text_hints.auto_correct,
             spell_check: extra.text_hints.spell_check,
             report_selection: extra.text_hints.report_selection,
+            report_paste: extra.text_hints.report_paste,
             scroll_speed: extra.scroll_speed,
             scroll_orientation: node.scroll_orientation_name(),
             follow_tail: node.follow_tail,
