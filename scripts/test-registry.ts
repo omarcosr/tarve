@@ -152,6 +152,7 @@ export const SCENARIOS: Scenario[] = [
   bun("threadsafe", "scripts/smoke-threadsafe.ts", ["runtime", "ffi"], { ...plain, script: "smoke:threadsafe" }),
   bun("message-window", "scripts/smoke-message-window.ts", ["runtime", "ffi"], { ...plain, script: "smoke:message-window" }),
   bun("headless-runtimes", "scripts/smoke-headless-runtimes.ts", ["runtime", "headless", "txiki", "node", "slow"], { setup: ["build:wasm"], script: "smoke:headless-runtimes" }),
+  bun("router-runtimes", "scripts/smoke-router-runtimes.ts", ["runtime", "router", "headless", "txiki", "node", "slow"], { setup: ["build:wasm"], script: "smoke:router-runtimes" }),
   bun("txiki-apps", "scripts/smoke-txiki-apps.ts", ["runtime", "txiki", "examples", "slow"], { ...ex, timeoutMs: 90 * 60_000, script: "smoke:txiki-apps" }),
   bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
   bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),

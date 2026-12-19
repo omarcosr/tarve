@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { VNode } from "@tarve/core";
-import { closeRequestBack, MOUSE_BACK_BUTTON, type RouterAppEvent } from "./back";
+import { closeRequestBack, MOUSE_BACK_BUTTON, MOUSE_FORWARD_BUTTON, type RouterAppEvent } from "./back";
 import { enterScope, leaveScope, useParams, useRoute, useRouter, useStack } from "./context";
 import { createStackRouter, route, type RouteChange, type RouteOf } from "./index";
 
@@ -122,14 +122,16 @@ describe("createStackRouter", () => {
     expect(app.updates).toBe(2);
   });
 
-  test("attach: Alt+Left and the mouse back button go back; detach removes both", () => {
+  test("attach: the back key and mouse button go back; forward keys and button only once opted in; detach removes them", () => {
+    const mac = process.platform === "darwin";
+    const [back, forward] = mac ? ["Cmd+[", "Cmd+]"] : ["Alt+Left", "Alt+Right"];
     const router = createStackRouter({ routes });
     const app = fakeApp();
     const detach = router.attach(app);
-    expect([...app.hotkeys.keys()]).toEqual(["Alt+Left"]);
+    expect([...app.hotkeys.keys()]).toEqual([back]);
     router.push("user", { id: "1" });
     router.push("user", { id: "2" });
-    app.hotkeys.get("Alt+Left")!();
+    app.hotkeys.get(back)!();
     expect(router.route.path).toBe("/users/1");
     app.emit({ type: "pointer", phase: "down", button: MOUSE_BACK_BUTTON });
     expect(router.route.path).toBe("/users/1");
@@ -137,13 +139,36 @@ describe("createStackRouter", () => {
     expect(router.route.path).toBe("/users/1");
     app.emit({ type: "pointer", phase: "up", button: MOUSE_BACK_BUTTON });
     expect(router.route.path).toBe("/");
+    app.emit({ type: "pointer", phase: "up", button: MOUSE_FORWARD_BUTTON });
+    expect(router.route.path).toBe("/");
     detach();
     expect(app.hotkeys.size).toBe(0);
     expect(app.listeners.size).toBe(0);
+    const opted = fakeApp();
+    const undo = router.attach(opted, { forwardHotkeys: true });
+    expect([...opted.hotkeys.keys()]).toEqual([back, forward]);
+    opted.hotkeys.get(forward)!();
+    expect(router.route.path).toBe("/users/1");
+    opted.emit({ type: "pointer", phase: "up", button: MOUSE_FORWARD_BUTTON });
+    expect(router.route.path).toBe("/users/2");
+    undo();
     const custom = fakeApp();
-    router.attach(custom, { hotkeys: ["Alt+Left", "Backspace"], mouseBack: false });
-    expect([...custom.hotkeys.keys()]).toEqual(["Alt+Left", "Backspace"]);
+    router.attach(custom, { hotkeys: ["Alt+Left", "Backspace"], forwardHotkeys: ["Shift+Backspace"], mouseBack: false });
+    expect([...custom.hotkeys.keys()]).toEqual(["Alt+Left", "Backspace", "Shift+Backspace"]);
     expect(custom.listeners.size).toBe(0);
+  });
+
+  test("attach on macOS: Cmd+[ and Cmd+], not Option+Left and Option+Right, which move by word there", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    try {
+      const router = createStackRouter({ routes });
+      const app = fakeApp();
+      router.attach(app, { forwardHotkeys: true });
+      expect([...app.hotkeys.keys()]).toEqual(["Cmd+[", "Cmd+]"]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 
   test("onCloseRequest pops instead of closing (Android back) while the stack can go back", () => {

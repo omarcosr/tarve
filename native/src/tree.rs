@@ -7136,7 +7136,9 @@ impl Tree {
             self.paint_hidden = self.entries[&portal]
                 .parent
                 .is_some_and(|parent| self.hidden(parent));
-            self.paint_node(&portal, offset, scale, clip, target);
+            if !self.held_transparent(&portal) {
+                self.paint_node(&portal, offset, scale, clip, target);
+            }
             self.paint_hidden = false;
             if beyond {
                 target.end_beyond_root();
@@ -7177,6 +7179,20 @@ impl Tree {
         if !self.remote_painted.is_empty() || !self.remote_last.is_empty() {
             self.want_painted_remote_images();
         }
+    }
+    /// Whether a box holding the portal layer `id` is at opacity 0, which paints nothing of what
+    /// it holds: nor the layer, painted apart from it. One fading out still shows it whole.
+    fn held_transparent(&self, id: &str) -> bool {
+        let mut current = self.entries[id].parent;
+        while let Some(key) = current {
+            let entry = &self.entries[key];
+            let state = self.visual_state_for(&entry.node.id, &entry.node);
+            if visual_motion_number(entry, "opacity", 1.0, state) <= 0.0 {
+                return true;
+            }
+            current = entry.parent;
+        }
+        false
     }
     /// The solid background of a TitleBar laid out at the top of the viewport, if there is one:
     /// on Android the app's top bar, which the status bar above it takes the colour of.

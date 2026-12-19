@@ -20,12 +20,21 @@ export interface RouterAppEvent {
 export interface BackTarget {
   back(): boolean;
   canGoBack(): boolean;
+  forward?(): boolean;
 }
 
 export interface AttachOptions {
-  /** Shortcuts that go back. Default `["Alt+Left"]`; `false` registers none. */
+  /**
+   * Shortcuts that go back. Default `["Alt+Left"]`; on macOS `["Cmd+["]`, as Option+Left moves by
+   * word there. `false` registers none.
+   */
   hotkeys?: readonly string[] | false;
-  /** The mouse's back button (button 3) goes back. Needs `pointerEvents: true` on the app. Default true. */
+  /**
+   * Going forward from the keyboard and the mouse's forward button (4): `true` registers
+   * Alt+Right (Cmd+] on macOS), a list those shortcuts. Default off.
+   */
+  forwardHotkeys?: boolean | readonly string[];
+  /** The mouse's back button (3) goes back; with `forwardHotkeys`, its forward button (4) goes forward. Needs `pointerEvents: true` on the app. Default true. */
   mouseBack?: boolean;
 }
 
@@ -42,21 +51,29 @@ export type BackOnCloseRequest = "android" | "always" | false;
 
 /** The mouse button number native reports for the back button (winit `MouseButton::Back`). */
 export const MOUSE_BACK_BUTTON = 3;
+/** The mouse button number native reports for the forward button (winit `MouseButton::Forward`). */
+export const MOUSE_FORWARD_BUTTON = 4;
 
 export function isAndroid(): boolean {
   return typeof process !== "undefined" && (process.platform as string) === "android";
 }
 
-/** Registers the back shortcuts and mouse button of `target` on `app`; returns the undo. */
+/** Registers the back (and, opted in, forward) shortcuts and mouse buttons of `target` on `app`; returns the undo. */
 export function attachBack(app: RouterApp, target: BackTarget, options: AttachOptions = {}): () => void {
   const undo: (() => void)[] = [];
-  const hotkeys = options.hotkeys === false ? [] : options.hotkeys ?? ["Alt+Left"];
+  const mac = typeof process !== "undefined" && process.platform === "darwin";
+  const hotkeys = options.hotkeys === false ? [] : options.hotkeys ?? [mac ? "Cmd+[" : "Alt+Left"];
+  const forwards = !!target.forward && !!options.forwardHotkeys;
+  const forwardHotkeys = !forwards ? [] : options.forwardHotkeys === true ? [mac ? "Cmd+]" : "Alt+Right"] : options.forwardHotkeys as readonly string[];
   if (app.registerHotkey) {
     for (const shortcut of hotkeys) undo.push(app.registerHotkey(shortcut, () => { target.back(); }));
+    for (const shortcut of forwardHotkeys) undo.push(app.registerHotkey(shortcut, () => { target.forward!(); }));
   }
   if (options.mouseBack !== false && app.onEvent) {
     undo.push(app.onEvent(event => {
-      if (event.type === "pointer" && event.phase === "up" && event.button === MOUSE_BACK_BUTTON && target.back()) app.update();
+      if (event.type !== "pointer" || event.phase !== "up") return;
+      const moved = event.button === MOUSE_BACK_BUTTON ? target.back() : event.button === MOUSE_FORWARD_BUTTON && forwards && target.forward!();
+      if (moved) app.update();
     }));
   }
   return () => {
@@ -64,11 +81,11 @@ export function attachBack(app: RouterApp, target: BackTarget, options: AttachOp
   };
 }
 
-/** A `<Window onCloseRequest>` handler that goes back instead of closing while the router can. */
+/** A `<Window onCloseRequest>` handler that goes back instead of closing while the router can (or cancels a navigation waiting on a guard). */
 export function closeRequestBack(target: BackTarget, mode: BackOnCloseRequest): (event: CloseRequestEvent) => void {
   return event => {
     const handles = mode === "always" || (mode === "android" && isAndroid());
-    if (handles && target.canGoBack() && target.back()) event.preventDefault();
+    if (handles && target.back()) event.preventDefault();
   };
 }
 

@@ -198,7 +198,8 @@ await parity(app, async () => {
   },
 
   // @tarve/router: <Link> pushes, a button pushes, Escape goes back, a button pops to the root,
-  // a tab switch keeps each stack, and router.back() from code.
+  // a tab switch keeps each stack (screens kept alive), a relative link inside the Settings layout,
+  // router.back() and forward() from code, and a guard redirecting a link.
   router: {
     source: String.raw`import { createApp } from "@tarve/core";
 import { App, tabs } from "../router/router-view";
@@ -227,6 +228,10 @@ await parity(app, async () => {
   await step("about");
   tabs.back();
   await step("back");
+  tabs.forward();
+  await step("forward");
+  click(app, await byText(app, "Admin"));
+  await step("redirected");
   return { steps };
 });
 `,

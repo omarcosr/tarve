@@ -103,6 +103,13 @@ describe("createTabRouter", () => {
     expect(useStack()).toBe(router.current);
   });
 
+  test("keepsAlive says whether hidden screens stay mounted", () => {
+    expect(createTabRouter({ tabs }).keepsAlive).toBe(false);
+    expect(createTabRouter({ tabs, keepAlive: false }).keepsAlive).toBe(false);
+    expect(createTabRouter({ tabs, keepAlive: true }).keepsAlive).toBe(true);
+    expect(createTabRouter({ tabs, keepAlive: { max: 2 } }).keepsAlive).toBe(true);
+  });
+
   test("typed tab stacks", () => {
     const router = createTabRouter({ tabs });
     const typed = () => {

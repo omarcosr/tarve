@@ -87,6 +87,31 @@ export function parseLocation(path: string): Location {
   return { pathname, query };
 }
 
+/**
+ * A link relative to `base` (a pathname), as a URL in a directory: `resolvePath("./posts/1", "/users/42")`
+ * is `/users/42/posts/1`, `".."` goes up a segment, `"."` stays; a path starting with `/` is kept.
+ */
+export function resolvePath(to: string, base: string): string {
+  if (to.startsWith("/")) return to;
+  const cut = to.search(/[?#]/);
+  const out = parts(base);
+  for (const part of parts(cut < 0 ? to : to.slice(0, cut))) {
+    if (part === "..") out.pop();
+    else if (part !== ".") out.push(part);
+  }
+  return "/" + out.join("/") + (cut < 0 ? "" : to.slice(cut));
+}
+
+/** The params `compiled` uses, picked from `params`. */
+export function pickParams(compiled: CompiledPath, params: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const segment of compiled.segments) {
+    const name = segment.kind === "param" ? segment.name : segment.kind === "splat" ? "*" : undefined;
+    if (name !== undefined && params[name] !== undefined) out[name] = params[name]!;
+  }
+  return out;
+}
+
 /** The params of `pathname` under `compiled`, or `undefined` when it does not match. */
 export function matchPath(compiled: CompiledPath, pathname: string): Record<string, string> | undefined {
   const actual = parts(pathname);
@@ -108,8 +133,11 @@ export function matchPath(compiled: CompiledPath, pathname: string): Record<stri
 
 function encodeQuery(query: Record<string, string> | undefined): string {
   if (!query) return "";
-  const search = new URLSearchParams(query).toString();
-  return search ? `?${search}` : "";
+  for (const _ in query) {
+    const search = new URLSearchParams(query).toString();
+    return search ? `?${search}` : "";
+  }
+  return "";
 }
 
 /** Fills a pattern with params: `buildPath("/users/:id", { id: "42" })` is `/users/42`. */
