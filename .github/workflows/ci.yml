@@ -169,6 +169,9 @@ jobs:
       - name: Size budget
         run: bun scripts/size-budget.ts --native "${{ matrix.parts }}"
 
+      - name: Native imports
+        run: bun scripts/native-imports.ts --native "${{ matrix.parts }}"
+
       # Only this job's parts are in native/win32-x64; the package jobs merge the five artifacts.
       - name: Upload Windows runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
