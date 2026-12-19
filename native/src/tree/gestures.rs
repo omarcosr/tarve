@@ -31,6 +31,16 @@ impl Tree {
         }
         events
     }
+    /// A scripted pinch step (`pinch` input): `phase` `start`, `end`, `cancel`, else `move`.
+    pub fn scripted_pinch(&mut self, phase: Option<&str>, delta: f64) -> Vec<Event> {
+        let phase = match phase {
+            Some("start") => "start",
+            Some("end") => "end",
+            Some("cancel") => "cancel",
+            _ => "move",
+        };
+        self.pinch(phase, delta)
+    }
     fn pinch_event(&self, phase: &'static str) -> Vec<Event> {
         let Some((id, scale)) = &self.pinch_target else {
             return vec![];

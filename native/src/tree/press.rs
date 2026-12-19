@@ -141,6 +141,20 @@ impl WheelTurn {
             consumed: false,
         }
     }
+
+    /// A scripted touchpad scroll (`scroll` input): pixels, `phase` `start` beginning the
+    /// gesture and `end` lifting it.
+    pub fn touchpad(delta: (f64, f64), phase: Option<&str>, at: Option<Instant>) -> Self {
+        let mut turn = Self::new(
+            WheelKind::Pixels {
+                ended: phase == Some("end"),
+            },
+            delta,
+            at,
+        );
+        turn.begins = phase == Some("start");
+        turn
+    }
 }
 
 /// A wheel turn in the queue: one over nodes with `onWheel` waits for their answers, and any
@@ -491,7 +505,13 @@ impl Tree {
     /// (it waits for its answers alone); the events of the turns it let scroll.
     #[cfg(any(test, target_arch = "wasm32"))]
     pub fn scripted_wheel(&mut self, delta_x: f64, delta_y: f64) -> Vec<Event> {
-        let turn = WheelTurn::new(WheelKind::Plain, (delta_x, delta_y), None);
+        self.scripted_turn(WheelTurn::new(WheelKind::Plain, (delta_x, delta_y), None))
+    }
+
+    /// A scripted turn of any kind (a touchpad's pixels: `scroll` input), queued as `wheel_turn`
+    /// with no clock; the events of the turns it let scroll.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn scripted_turn(&mut self, turn: WheelTurn) -> Vec<Event> {
         let (mut events, ready) = self.wheel_turn(turn, true);
         for turn in ready {
             events.extend(self.scroll_turn(turn));

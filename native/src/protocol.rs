@@ -2650,6 +2650,9 @@ pub enum Command {
         /// selects the word under it).
         #[serde(rename = "longPress", default)]
         long_press: bool,
+        /// `scroll` and `pinch`: the gesture's step, `start`, `move` (when absent), `end` or
+        /// `cancel` (`pinch` only).
+        phase: Option<String>,
     },
     #[cfg(any(
         target_os = "windows",

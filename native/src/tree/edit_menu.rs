@@ -54,6 +54,16 @@ impl EditAction {
         Self::FIELD.into_iter().find(|action| action.name() == name)
     }
 
+    /// The scripted `key` that runs the clipboard, as Ctrl+C, Ctrl+X and Ctrl+V do.
+    pub fn clipboard_key(name: &str) -> Option<Self> {
+        match name {
+            "Copy" => Some(Self::Copy),
+            "Cut" => Some(Self::Cut),
+            "Paste" => Some(Self::Paste),
+            _ => None,
+        }
+    }
+
     fn english(self) -> &'static str {
         match self {
             Self::Undo => "Undo",
@@ -165,7 +175,6 @@ fn windows_labels() -> &'static [Option<String>; 7] {
 }
 
 /// A clipboard holding text, as the edit shortcuts and the edit menu read and write it.
-#[cfg(not(target_arch = "wasm32"))]
 pub trait TextClipboard {
     /// Its text; None when it holds none or cannot be reached.
     fn text(&mut self) -> Option<String>;
@@ -304,7 +313,6 @@ pub(super) fn place(start: f64, flip: f64, len: f64, lo: f64, hi: f64) -> f64 {
 
 impl Tree {
     /// How the host tells whether its clipboard holds text (the edit menu's Paste); none: never.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_clipboard_probe(&mut self, probe: fn() -> bool) {
         self.clipboard_has_text = probe;
     }
@@ -817,7 +825,6 @@ impl Tree {
     /// the selection. None when Paste found no text there: the host pastes what else it holds.
     /// An open drawn menu (this one, or the app's popup menu) takes the shortcuts, as every
     /// other key: they do nothing then.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clipboard_edit(
         &mut self,
         action: EditAction,

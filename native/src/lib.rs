@@ -130,6 +130,7 @@ mod scene3d;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod session_end;
 mod shadow;
+mod shortcut;
 #[cfg(target_os = "windows")]
 mod smtc;
 #[cfg(test)]

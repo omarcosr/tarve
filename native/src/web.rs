@@ -1,15 +1,19 @@
 //! Browser entry point. Drives the same `Tree` the desktop runtime uses — Taffy layout,
 //! Parley text, input handling and the vello_cpu paint path — and hands RGBA frames to
-//! a canvas. Window chrome, clipboard, dialogs and accessibility stay desktop-only.
+//! a canvas. The clipboard is the host's (`setClipboard`); window chrome, dialogs and
+//! accessibility stay desktop-only.
 
 use crate::{
     event::{Event, json_event},
     paint::{CpuCachedImage, CpuPaintTarget},
     protocol::{Command, Document},
     text::web_fonts,
-    tree::{EditAction, PointerDevice, Tree, color, image_bitmaps, offscreen},
+    tree::{
+        EditAction, PointerDevice, TextClipboard, Tree, WheelTurn, color, image_bitmaps, offscreen,
+    },
 };
 use parley::fontique::GenericFamily;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use vello::kurbo::Rect;
 use vello_cpu::{PixmapMut, RenderContext, Resources};
@@ -26,6 +30,47 @@ pub fn register_font(bytes: Vec<u8>, generics: &str) {
     web_fonts::register(bytes, generics);
 }
 
+#[wasm_bindgen]
+extern "C" {
+    /// The text clipboard the host keeps (@tarve/headless's simulated system clipboard).
+    pub type HostClipboard;
+    #[wasm_bindgen(method)]
+    fn text(this: &HostClipboard) -> Option<String>;
+    #[wasm_bindgen(method, js_name = setText)]
+    fn set_text(this: &HostClipboard, text: String);
+}
+
+thread_local! {
+    static CLIPBOARD: RefCell<Option<HostClipboard>> = const { RefCell::new(None) };
+}
+
+/// The clipboard every tree's Copy, Cut and Paste (shortcuts, edit menu, touch toolbar) use,
+/// shared as a system's is. Without one they do nothing and Paste is never offered.
+#[wasm_bindgen(js_name = setClipboard)]
+pub fn set_clipboard(clipboard: HostClipboard) {
+    CLIPBOARD.with(|slot| *slot.borrow_mut() = Some(clipboard));
+}
+
+struct Clipboard;
+
+impl TextClipboard for Clipboard {
+    fn text(&mut self) -> Option<String> {
+        CLIPBOARD.with(|slot| slot.borrow().as_ref().and_then(HostClipboard::text))
+    }
+    fn set_text(&mut self, text: String) -> bool {
+        CLIPBOARD.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|clipboard| clipboard.set_text(text))
+                .is_some()
+        })
+    }
+}
+
+fn clipboard_has_text() -> bool {
+    Clipboard.text().is_some_and(|text| !text.is_empty())
+}
+
 /// A zlib-wrapped deflate stream of `data` at `level` (0–9): @tarve/headless's PNG encoder,
 /// the same miniz_oxide the native library gives txiki.js and Android (crates/tarve-zlib).
 #[wasm_bindgen]
@@ -37,6 +82,34 @@ pub fn deflate(data: &[u8], level: u8) -> Vec<u8> {
 #[wasm_bindgen]
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, JsError> {
     crate::zlib::inflate(data).map_err(|message| JsError::new(&message))
+}
+
+/// What a key press means to shortcuts, as a desktop window on `platform` (a `process.platform`
+/// name) decides it (`shortcut::us_key`), for @tarve/test's key presses: the name of the key they
+/// match first and, when there is one, of the US key they match after it. `key` is the key's name
+/// as `normalizeHotkey` writes it, `unmodified` what the key types with no modifier held, `code` its
+/// DOM `code`, `altgr` whether AltGr is held, `latin_layout` whether the layout types Latin
+/// letters, which only Windows and macOS tell (`runtime::keyboard_layout::latin`).
+#[wasm_bindgen(js_name = shortcutKey)]
+pub fn shortcut_key(
+    key: &str,
+    unmodified: &str,
+    code: &str,
+    shift: bool,
+    altgr: bool,
+    platform: &str,
+    latin_layout: Option<bool>,
+) -> Vec<String> {
+    use crate::shortcut::{UsKey, character_name, us_at, us_key};
+    let told = matches!(platform, "win32" | "darwin");
+    let name = |us: char| character_name(us).to_string();
+    match us_key(unmodified, us_at(code), shift, altgr, || {
+        latin_layout.filter(|_| told)
+    }) {
+        UsKey::None => vec![key.to_string()],
+        UsKey::Fallback(us) => vec![key.to_string(), name(us)],
+        UsKey::Instead(us) => vec![name(us)],
+    }
 }
 
 // `OffscreenCanvas` and `ImageBitmap` bitmaps (`crate::tree::offscreen`), which @tarve/headless
@@ -150,6 +223,7 @@ impl WebTree {
         let mut tree = Tree::new(document.root);
         // The page frames the canvas itself: no custom-window outline or rounded corners.
         tree.set_window_chrome_suppressed(true);
+        tree.set_clipboard_probe(clipboard_has_text);
         tree.set_color_scheme(document.window.color_scheme.dark());
         Ok(WebTree {
             tree,
@@ -168,6 +242,21 @@ impl WebTree {
             remote_requested: Default::default(),
             remote_requests: Vec::new(),
         })
+    }
+
+    /// The system's text size and reduced-motion setting, which are process-wide as a
+    /// window's: the host sets those of the tree it drives next. Text shapes again when the
+    /// scale changed; with reduced motion style transitions apply at once.
+    #[wasm_bindgen(js_name = setEnvironment)]
+    pub fn set_environment(&mut self, font_scale: f32, reduced_motion: bool) {
+        let scale = if font_scale.is_finite() {
+            font_scale.clamp(0.5, 3.0)
+        } else {
+            1.0
+        };
+        if crate::environment::apply(scale, reduced_motion) {
+            self.tree.text_scale_changed();
+        }
     }
 
     /// Applies a JSON `NativeCommand`, including the diagnostic `inspect`, `input` and
@@ -366,6 +455,7 @@ impl WebTree {
                 effects,
                 pointer_type,
                 long_press,
+                phase,
             } => {
                 self.tree
                     .set_pointer_device(PointerDevice::of_type(pointer_type.as_deref()));
@@ -403,9 +493,28 @@ impl WebTree {
                     "wheel" => self
                         .tree
                         .scripted_wheel(delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0)),
+                    // A touchpad's pixels, as a window gets them: `start` begins the gesture,
+                    // `end` lifts it (overscroll springs back).
+                    "scroll" => self.tree.scripted_turn(WheelTurn::touchpad(
+                        (delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0)),
+                        phase.as_deref(),
+                        None,
+                    )),
+                    "pinch" => self
+                        .tree
+                        .scripted_pinch(phase.as_deref(), delta.unwrap_or(0.0)),
+                    "imePreedit" | "imeCommit" | "imeCancel" => self
+                        .tree
+                        .scripted_ime(&action, text.as_deref().unwrap_or("")),
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
-                    "key" => self.tree.key(text.as_deref().unwrap_or("")),
+                    "key" => match text.as_deref().and_then(EditAction::clipboard_key) {
+                        Some(action) => self
+                            .tree
+                            .clipboard_edit(action, &mut Clipboard)
+                            .unwrap_or_default(),
+                        None => self.tree.key(text.as_deref().unwrap_or("")),
+                    },
                     "menu" => {
                         if let Some(action) = text.as_deref().and_then(EditAction::from_name) {
                             self.tree.choose_edit_menu_item(action);
@@ -739,11 +848,17 @@ impl WebTree {
 }
 
 impl WebTree {
-    /// Runs the item chosen in the edit menu as its shortcut does. The browser build has no
-    /// clipboard: Cut, Copy and Paste do nothing, as their shortcuts do here.
+    /// Runs the item chosen in the edit menu or the touch toolbar as its shortcut does: Cut,
+    /// Copy and Paste on the host's clipboard.
     fn run_chosen_edit_action(&mut self) {
         if let Some(action) = self.tree.take_edit_action() {
-            let events = self.tree.edit_action(action);
+            let events = match action {
+                EditAction::Cut | EditAction::Copy | EditAction::Paste => self
+                    .tree
+                    .clipboard_edit(action, &mut Clipboard)
+                    .unwrap_or_default(),
+                _ => self.tree.edit_action(action),
+            };
             self.events.extend(events);
         }
     }

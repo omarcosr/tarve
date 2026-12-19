@@ -7,12 +7,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  Button, Checkbox, Column, DataGrid, ErrorBoundary, Field, Image, Input, Row, Scroll, Svg, Switch, Text, TreeView, View, Window, component, computed, createRef, darkTheme, effect,
-  onCleanup, onMount, signal, type Child, type RgbaImage,
+  Button, Checkbox, Column, DataGrid, ErrorBoundary, Field, Image, Input, Pressable, Row, Scroll, Svg, Switch, Text, TreeView, View, Window, component, computed, createRef, darkTheme, effect,
+  onCleanup, onMount, signal, systemAppearance, viewport, type Child, type RgbaImage,
 } from "@tarve/core";
 import { renderToRgba } from "@tarve/headless";
 import counterSnapshot from "../__snapshots__/counter.png" with { type: "file" };
-import { fireEvent, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
+import { cleanup, clipboard, fireEvent, installClock, render, toMatchImageSnapshot, waitFor, type RenderResult } from "../src/index";
 
 export interface Scenario {
   name: string;
@@ -488,6 +488,122 @@ export const scenarios: Scenario[] = [
       } finally {
         rmSync(directory, { recursive: true, force: true });
       }
+    },
+  },
+  {
+    name: "fake clock: a transition steps only as it advances; timers, immediates and Date in order",
+    async run() {
+      const clock = installClock({ date: "2030-01-02T03:04:05.000Z" });
+      let items = ["b"];
+      const view = await render(() => (
+        <Column gap={10}>
+          {items.map((id) => <Pressable key={id} id={id} layout style={{ width: 100, height: 40, transition: { layout: { duration: 100, easing: "linear" } } }} />)}
+        </Column>
+      ), { width: 320, height: 240 });
+      const before = (await view.box("b"))!;
+      items = ["a", "b"];
+      await view.rerender();
+      await clock.advance(50);
+      equal((await view.box("b"))!.animatedBox?.y, before.y + 25, "halfway through the transition");
+      await clock.advance(50);
+      equal((await view.box("b"))!.animatedBox, undefined, "the ended transition");
+
+      const log: string[] = [];
+      const start = clock.elapsed;
+      setTimeout(() => {
+        log.push("t5");
+        queueMicrotask(() => log.push("m5"));
+      }, 5);
+      setImmediate(() => log.push("immediate"));
+      const interval = setInterval(() => log.push(`i${clock.elapsed - start}`), 4);
+      await clock.advance(8);
+      clearInterval(interval);
+      equal(log.join(","), "immediate,i4,t5,m5,i8", "timer order");
+      equal(new Date().toISOString(), "2030-01-02T03:04:05.108Z", "Date on the clock");
+    },
+  },
+  {
+    name: "input: drag threshold, precision scroll, chords, the clipboard, IME and Shift+Tab",
+    async run() {
+      const log: string[] = [];
+      let offset = 0;
+      let first = "hello";
+      let second = "";
+      let composed = "";
+      const view = await render(() => (
+        <Column gap={10} padding={10}>
+          <Pressable id="card" draggable style={{ width: 80, height: 40 }} onClick={() => log.push("click")} onDragStart={() => log.push("drag")} />
+          <Scroll id="list" style={{ height: 100 }} onScroll={(value) => (offset = value)}>
+            {Array.from({ length: 40 }, (_, i) => <Text>Row {String(i)}</Text>)}
+          </Scroll>
+          <Input id="first" value={first} onChange={(next) => (first = next)} />
+          <Input id="second" value={second} onChange={(next) => (second = next)} />
+          <Input id="ime" value={composed} onChange={(next) => (composed = next)} />
+        </Column>
+      ));
+      const card = (await view.box("card"))!;
+      const from = { x: card.x + 40, y: card.y + 20 };
+      await fireEvent.drag(from, { x: from.x + 3, y: from.y });
+      await fireEvent.drag(from, { x: from.x + 30, y: from.y });
+      equal(log.join(","), "click,drag", "within, then past the drag threshold");
+      await fireEvent.scrollGesture(view.getByTestId("list"), { deltaY: 120 });
+      equal(offset, 120, "precision scroll offset");
+      view.app.registerHotkey("Ctrl+S", () => log.push("save"));
+      await view.settle();
+      await fireEvent.press("Ctrl+S");
+      equal(log.at(-1), "save", "a chord's hotkey");
+      await fireEvent.press("Ctrl+A", view.getByTestId("first"));
+      await fireEvent.press("Ctrl+C");
+      equal(clipboard.read().text, "hello", "copied text");
+      await fireEvent.paste(view.getByTestId("second"));
+      equal(second, "hello", "pasted text");
+      await fireEvent.compose(view.getByTestId("ime"), ["かん"], { commit: "漢" });
+      equal(composed, "漢", "the IME's commit");
+      await fireEvent.tab({ shift: true });
+      equal((await view.focused())?.id, "second", "Shift+Tab");
+    },
+  },
+  {
+    name: "environment: dark mode, reduced motion, right to left, window size and platform, put back by cleanup",
+    async run() {
+      const own = process.platform;
+      const other = own === "darwin" ? "linux" : "darwin";
+      const view = await render(() => {
+        const look = systemAppearance();
+        const port = viewport();
+        return (
+          <Row>
+            <View id="first" style={{ width: 50, height: 20 }} />
+            <Text id="env">{`${look.colorScheme} ${port.reducedMotion ? "reduce" : "animate"} ${port.width}x${port.height} ${process.platform}`}</Text>
+          </Row>
+        );
+      }, { width: 300, height: 100, environment: { colorScheme: "dark", reducedMotion: true, direction: "rtl", platform: other } });
+      equal(view.getByTestId("env").text, `dark reduce 300x100 ${other}`, "the environment asked for");
+      equal((await view.box("first"))!.x, 250, "right to left");
+      await view.setEnvironment({ colorScheme: "light", reducedMotion: false, width: 400, height: 100 });
+      equal(view.getByTestId("env").text, `light animate 400x100 ${other}`, "the changed environment");
+      cleanup();
+      equal(process.platform, own, "platform after cleanup");
+    },
+  },
+  {
+    name: "accessibility: roles, names, states and live regions as screen readers get them",
+    async run() {
+      let status = "Idle";
+      const view = await render(() => (
+        <Column>
+          <Checkbox label="Newsletter" checked />
+          <Button disabled>Delete</Button>
+          <View id="status" aria-live="polite"><Text>{status}</Text></View>
+        </Column>
+      ));
+      equal(view.accessibility.getByRole("checkbox", { name: "Newsletter", checked: true }).role, "checkbox", "the checked checkbox");
+      const outline = await view.accessibility.print();
+      if (!outline.includes('button "Delete" [disabled]')) throw new Error(`no disabled button in:\n${outline}`);
+      status = "Saving…";
+      await view.rerender();
+      const said = view.announcements().map((item) => `${item.politeness} ${item.id} ${item.text}`);
+      equal(said.join("|"), "polite status Saving…", "the live region's announcement");
     },
   },
 ];

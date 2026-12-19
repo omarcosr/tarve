@@ -1,15 +1,68 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import type { NativeBridge, RgbaImage, SystemColors } from "@tarve/core";
+import { headlessClipboard } from "./clipboard";
 import { encodePng } from "./png";
 import { canvasEngineSlot, headlessRuntime, type WebTreeHandle } from "./runtime";
 import { SceneTreeMirror, type SceneNode } from "./tree";
+import { RealTurns } from "./turns";
 
 type SceneDocument = Parameters<NativeBridge["start"]>[0];
 type NativeEvent = Parameters<Parameters<NativeBridge["start"]>[1]>[0];
 type NativeCommand = Parameters<NativeBridge["send"]>[0];
 type SessionEndReason = Extract<NativeEvent, { type: "sessionEnd" }>["reason"];
 type SystemAppearanceAnswer = NonNullable<ReturnType<NonNullable<NativeBridge["systemAppearance"]>>>;
+type SystemTopic = Extract<NativeCommand, { type: "systemWatch" }>["topics"][number];
+
+// A test's fake clock (@tarve/test `installClock`) replaces the global timers: waiting for the app
+// to go quiet takes real turns of the event loop whatever clock is installed.
+const realSetTimeout = setTimeout;
+
+/** Milliseconds between `frame` events: they come on this grid of `performance.now()`, the one a fake clock's `runToFrame` steps to. */
+export const HEADLESS_FRAME_MS = 16;
+
+/** The system settings a headless app sees, as a window's `environment` event reports them; `setEnvironment` changes them. */
+export interface SimulatedEnvironment {
+  /** The system text size: text scales by it natively, as with Android's font size setting. Default 1. */
+  fontScale?: number;
+  /** The system asks for no animation: style transitions apply at once and `motionReduce` styles apply. Default false. */
+  reducedMotion?: boolean;
+  /** `coarse` for a finger (as on Android), `fine` for a mouse (the default): the `pointerCoarse` styles. */
+  pointer?: "coarse" | "fine";
+}
+
+/** The user's languages and regional formats `app.locale()` reads (see `SystemLocale`); unset fields keep US English's. */
+export interface SimulatedLocale {
+  languages?: string[];
+  formatLocale?: string;
+  region?: string | null;
+  shortDate?: string;
+  longDate?: string | null;
+  shortTime?: string;
+  longTime?: string;
+  hour12?: boolean;
+  firstDayOfWeek?: number;
+  decimalSeparator?: string;
+  groupSeparator?: string;
+  currency?: string | null;
+  currencySymbol?: string;
+}
+
+const US_LOCALE: Required<SimulatedLocale> = {
+  languages: ["en-US"], formatLocale: "en-US", region: "US", shortDate: "M/d/y", longDate: "EEEE, MMMM d, y",
+  shortTime: "h:mm a", longTime: "h:mm:ss a", hour12: true, firstDayOfWeek: 7, decimalSeparator: ".", groupSeparator: ",",
+  currency: "USD", currencySymbol: "$",
+};
+
+/** The text scale and reduced motion the WebAssembly runtime holds now: process-wide, as a system's, so each bridge sets its own before driving its tree. */
+let appliedEnvironment: string | undefined;
+
+/**
+ * Bridges whose app runs, in the order they started. Core too keeps one environment for the
+ * process (`viewport()`), as a window last reported it: as one closes, the one started last of
+ * those left reports its own again, and with none left core is given the defaults back.
+ */
+const running = new Set<HeadlessBridge>();
 
 /** The system's look a headless app sees (`systemAppearance()`), as `setSystemAppearance` changes it. */
 export interface SimulatedSystemAppearance {
@@ -21,6 +74,16 @@ export interface SimulatedSystemAppearance {
   highContrast?: boolean;
   /** The palette a forced-colours mode imposes (a Windows high contrast theme); `null` for none (the default). */
   forcedColors?: SystemColors | null;
+}
+
+const DEFAULT_SETTINGS: Readonly<Required<SimulatedEnvironment>> = { fontScale: 1, reducedMotion: false, pointer: "fine" };
+const DEFAULT_APPEARANCE: Readonly<Required<SimulatedSystemAppearance>> = { colorScheme: "light", accentColor: null, highContrast: false, forcedColors: null };
+
+/** The `environment` event a window sends for these settings and this look. */
+function environmentEvent(settings: Required<SimulatedEnvironment>, appearance: Required<SimulatedSystemAppearance>): Extract<NativeEvent, { type: "environment" }> {
+  const { highContrast, forcedColors } = appearance;
+  const { fontScale, reducedMotion, pointer } = settings;
+  return { type: "environment", fontScale, reducedMotion, pointer, highContrast, ...(forcedColors ? { forcedColors } : {}) };
 }
 
 /** What `app.announce` asked screen readers to say. */
@@ -45,6 +108,10 @@ export interface HeadlessBridgeOptions {
   assetRoot?: string;
   /** The system's look when the app starts; `setSystemAppearance` changes it. Default: light, no accent, no contrast setting. */
   systemAppearance?: SimulatedSystemAppearance;
+  /** The system's text size, motion and pointer settings when the app starts; `setEnvironment` changes them. */
+  environment?: SimulatedEnvironment;
+  /** The locale `app.locale()` reads; `setLocale` changes it. Default: US English. */
+  locale?: SimulatedLocale;
 }
 
 const MEDIA: Record<string, string> = {
@@ -67,10 +134,10 @@ export class HeadlessBridge implements NativeBridge {
   private onEvent?: (event: NativeEvent) => void;
   private flushQueued = false;
   private tickTimer?: ReturnType<typeof setTimeout>;
-  /** Emits `frame` at 60 Hz while `requestAnimationFrame` callbacks wait (`frameCallbacks`). */
-  private frameTimer?: ReturnType<typeof setInterval>;
+  /** Emits the next `frame` while `requestAnimationFrame` callbacks wait (`frameCallbacks`). */
+  private frameTimer?: ReturnType<typeof setTimeout>;
   private frames = 0;
-  private readonly epoch = performance.now();
+  private epoch = performance.now();
   private closed = false;
   /** `keepRunning`: closing the window leaves the app running, as on a desktop; `windowClosed` until it is shown again. */
   private keepRunning = false;
@@ -88,12 +155,87 @@ export class HeadlessBridge implements NativeBridge {
   /** The scene tree the app sent, kept in step with every command (see `scene`). */
   private readonly mirror = new SceneTreeMirror();
   /** The simulated system look, and whether the app asked for it (it gets `systemAppearance` events from then on, as from a window). */
-  private appearance: Required<SimulatedSystemAppearance> = { colorScheme: "light", accentColor: null, highContrast: false, forcedColors: null };
+  private appearance: Required<SimulatedSystemAppearance> = DEFAULT_APPEARANCE;
   private appearanceAsked = false;
   private readonly announced: Announcement[] = [];
+  private settings: Required<SimulatedEnvironment> = DEFAULT_SETTINGS;
+  private localeSettings: Required<SimulatedLocale> = US_LOCALE;
+  /** The system topics the app follows (`systemWatch`). */
+  private watched: SystemTopic[] = [];
+  private stopClipboardWatch?: () => void;
+  /** The logical size and device pixel ratio of the render target, once started. */
+  private size = { width: 0, height: 0, scale: 1 };
+  private readonly hotkeyList = new Map<string, { whileModal: boolean }>();
+  private title = "";
+  /** The app asked for DOM `keyboard` events (`keyboardEvents`). */
+  private reportsKeys = false;
+
+  /** The window's title, as screen readers name the window. */
+  get windowTitle(): string {
+    return this.title;
+  }
+
+  /** Whether the app listens to every key as DOM `keyboard` events (`keyboardEvents`), which a window then sends. */
+  get keyboardEvents(): boolean {
+    return this.reportsKeys;
+  }
 
   constructor(private readonly options: HeadlessBridgeOptions = {}) {
     if (options.systemAppearance) this.appearance = { ...this.appearance, ...options.systemAppearance };
+    if (options.environment) this.settings = { ...this.settings, ...options.environment };
+    if (options.locale) this.localeSettings = { ...US_LOCALE, ...options.locale };
+  }
+
+  /**
+   * Simulates the system changing its text size, motion or pointer setting, as a window reports
+   * it: an `environment` event, and natively text scaled and style transitions skipped.
+   */
+  setEnvironment(change: SimulatedEnvironment): void {
+    this.settings = { ...this.settings, ...change };
+    if (!this.onEvent || this.closed) return;
+    this.emit(this.environment());
+  }
+
+  /** The simulated environment now. */
+  environmentSettings(): Readonly<Required<SimulatedEnvironment>> {
+    return this.settings;
+  }
+
+  /** Simulates the user changing their regional settings: apps following the locale (`onLocaleChange`) hear it. */
+  setLocale(change: SimulatedLocale): void {
+    this.localeSettings = { ...this.localeSettings, ...change };
+    if (this.onEvent && !this.closed && this.watched.includes("locale")) this.emit(this.localeEvent());
+  }
+
+  /** Resizes the render target as a window resized by the user (or moved to a display of another `scale`). */
+  resize(change: { width?: number; height?: number; scale?: number }): void {
+    if (!this.tree || this.closed) throw new Error(this.closed ? "The headless app is closed" : "The headless app has not started");
+    this.size = { ...this.size, ...change };
+    this.activity++;
+    this.tree.resize(this.size.width, this.size.height, this.size.scale);
+    this.queueFlush();
+  }
+
+  /** The app's hotkeys (`app.hotkey`, menu accelerators) as native holds them: a key press that matches one goes to it, not to the focused node. */
+  hotkeys(): ReadonlyMap<string, { whileModal: boolean }> {
+    return this.hotkeyList;
+  }
+
+  private localeEvent(requestId?: string): Extract<NativeEvent, { type: "locale" }> {
+    return { type: "locale", ...(requestId ? { requestId } : {}), supported: true, ...this.localeSettings, languages: [...this.localeSettings.languages] };
+  }
+
+  /** A system topic headless has no source for, as native reports one. */
+  private unsupported(topic: SystemTopic, requestId?: string): NativeEvent {
+    return { type: topic === "memory" ? "memoryPressure" : topic, ...(requestId ? { requestId } : {}), supported: false, error: `${topic} is not available headless` } as NativeEvent;
+  }
+
+  /** Sets the process-wide text scale and reduced motion to this app's before the tree runs. */
+  private syncEnvironment(tree: WebTreeHandle): void {
+    const key = `${this.settings.fontScale}|${this.settings.reducedMotion}`;
+    if (appliedEnvironment === key) return;
+    appliedEnvironment = key;
+    tree.setEnvironment(this.settings.fontScale, this.settings.reducedMotion);
   }
 
   /** The simulated system look, as `tarve_system_appearance` answers a window's app. */
@@ -150,10 +292,9 @@ export class HeadlessBridge implements NativeBridge {
     return highContrast || forcedColors ? { highContrast, ...(forcedColors ? { forcedColors } : {}) } : undefined;
   }
 
-  /** The `environment` event a window sends as it opens and when the simulated contrast settings change. */
+  /** The `environment` event a window sends as it opens and when the simulated settings change. */
   private environment(): Extract<NativeEvent, { type: "environment" }> {
-    const { highContrast, forcedColors } = this.appearance;
-    return { type: "environment", fontScale: 1, reducedMotion: false, pointer: "fine", highContrast, ...(forcedColors ? { forcedColors } : {}) };
+    return environmentEvent(this.settings, this.appearance);
   }
 
   /**
@@ -191,15 +332,16 @@ export class HeadlessBridge implements NativeBridge {
 
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
     this.onEvent = onEvent;
+    running.add(this);
     this.keepRunning = document.keepRunning === true;
+    this.title = document.window.title;
+    this.reportsKeys = document.keyboardEvents === true;
     this.mirror.reset(document.root);
     const { WebTree } = headlessRuntime();
     this.tree = new WebTree(this.json(document));
-    this.tree.resize(
-      this.options.width ?? document.window.width,
-      this.options.height ?? document.window.height,
-      this.options.scale ?? 1,
-    );
+    this.syncEnvironment(this.tree);
+    this.size = { width: this.options.width ?? document.window.width, height: this.options.height ?? document.window.height, scale: this.options.scale ?? 1 };
+    this.tree.resize(this.size.width, this.size.height, this.size.scale);
     queueMicrotask(() => {
       this.flush();
       // A window reports the system's environment as it opens, and that it is the active one
@@ -231,6 +373,9 @@ export class HeadlessBridge implements NativeBridge {
       case "window":
         if (command.action === "show" || command.action === "activate") this.windowClosed = false;
         break;
+      case "windowTitle":
+        this.title = command.title;
+        break;
       case "sessionEnd":
         this.sessionWatched = command.watch;
         return;
@@ -240,15 +385,32 @@ export class HeadlessBridge implements NativeBridge {
       case "cancelCloseRequest":
         return;
       case "frameCallbacks":
-        clearInterval(this.frameTimer);
+        clearTimeout(this.frameTimer);
         this.frameTimer = undefined;
-        if (command.enabled) {
-          this.frameTimer = setInterval(() => {
-            this.flush();
-            if (!this.closed) this.onEvent?.({ type: "frame", frames: ++this.frames });
-          }, 1000 / 60);
-          (this.frameTimer as { unref?: () => void }).unref?.();
-        }
+        if (command.enabled) this.scheduleFrame();
+        return;
+      case "clipboard":
+        this.emitSoon(headlessClipboard.answer(command));
+        return;
+      case "clipboardWatch":
+        this.stopClipboardWatch?.();
+        this.stopClipboardWatch = command.watching
+          ? headlessClipboard.onChange(() => this.emitSoon({ type: "clipboardChange", supported: true }))
+          : undefined;
+        return;
+      case "systemState":
+        this.emitSoon(command.topic === "locale" ? this.localeEvent(command.requestId) : this.unsupported(command.topic, command.requestId));
+        return;
+      case "systemWatch": {
+        // A newly followed topic reports its state at once, as native's watches do; there are no screens to follow.
+        const added = command.topics.filter((topic) => !this.watched.includes(topic) && topic !== "screens");
+        this.watched = [...command.topics];
+        for (const topic of added) this.emitSoon(topic === "locale" ? this.localeEvent() : this.unsupported(topic));
+        return;
+      }
+      case "hotkey":
+        if (command.registered) this.hotkeyList.set(command.shortcut, { whileModal: command.whileModal === true });
+        else this.hotkeyList.delete(command.shortcut);
         return;
       case "capture":
         this.captureTo(command.path, command.requestId);
@@ -277,6 +439,7 @@ export class HeadlessBridge implements NativeBridge {
     }
     this.mirror.apply(command);
     try {
+      this.syncEnvironment(this.tree);
       this.tree.advanceClock(this.now());
       this.tree.command(this.json(command));
     } catch (error) {
@@ -326,12 +489,20 @@ export class HeadlessBridge implements NativeBridge {
    * done by then.
    */
   async settle(maxTurns = 100): Promise<void> {
-    let quiet = 0;
-    for (let turn = 0; turn < maxTurns && quiet < 3; turn++) {
-      const before = this.activity;
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      this.flush();
-      quiet = this.activity === before && this.fetching === 0 ? quiet + 1 : 0;
+    // The app's timers, while they are the runtime's own, hold work a turn waits behind: a turn is
+    // a timer then. A fake clock that replaced them runs them as it advances, and a turn needs no
+    // timer, which Node.js holds a millisecond (on Windows ~15).
+    const turns = globalThis.setTimeout === realSetTimeout ? undefined : new RealTurns();
+    try {
+      let quiet = 0;
+      for (let turn = 0; turn < maxTurns && quiet < 3; turn++) {
+        const before = this.activity;
+        await (turns ? turns.next() : new Promise((resolve) => realSetTimeout(resolve, 0)));
+        this.flush();
+        quiet = this.activity === before && this.fetching === 0 ? quiet + 1 : 0;
+      }
+    } finally {
+      turns?.close();
     }
   }
 
@@ -356,6 +527,7 @@ export class HeadlessBridge implements NativeBridge {
     const tree = this.tree;
     if (!tree || this.closed) return;
     try {
+      this.syncEnvironment(tree);
       tree.frame(this.now());
     } catch (error) {
       this.onEvent?.({ type: "error", message: error instanceof Error ? error.message : String(error) });
@@ -369,6 +541,34 @@ export class HeadlessBridge implements NativeBridge {
       this.onEvent?.(event);
     }
     if (this.options.clock === "realtime") this.scheduleTick();
+  }
+
+  /** The next `frame`, at the next step of the `HEADLESS_FRAME_MS` grid. */
+  private scheduleFrame(): void {
+    this.frameTimer = setTimeout(() => {
+      this.flush();
+      if (this.closed) return;
+      // Before the callbacks run: one that stops asking clears it.
+      this.scheduleFrame();
+      this.onEvent?.({ type: "frame", frames: ++this.frames });
+    }, HEADLESS_FRAME_MS - (Math.floor(performance.now()) % HEADLESS_FRAME_MS));
+    (this.frameTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * The global timers were swapped and `performance.now()` jumped by `shift` ms (a test's fake
+   * clock was put away): the app's clock goes on from where it was, and the frame and motion
+   * timers the old timers held are set again with the ones there are now.
+   */
+  retime(shift: number): void {
+    this.epoch += shift;
+    if (this.closed) return;
+    // A timer set before the swap is still armed (due after it): cleared, or two would run.
+    if (this.frameTimer !== undefined) {
+      clearTimeout(this.frameTimer);
+      this.scheduleFrame();
+    }
+    if (this.tickTimer !== undefined) this.scheduleTick();
   }
 
   private scheduleTick(): void {
@@ -419,9 +619,14 @@ export class HeadlessBridge implements NativeBridge {
   private dispose(): void {
     this.closed = true;
     clearTimeout(this.tickTimer);
-    clearInterval(this.frameTimer);
+    clearTimeout(this.frameTimer);
+    this.stopClipboardWatch?.();
     this.tree?.free();
     this.tree = undefined;
+    running.delete(this);
+    const last = [...running].at(-1);
+    if (last) last.emit(last.environment());
+    else this.onEvent?.(environmentEvent(DEFAULT_SETTINGS, DEFAULT_APPEARANCE));
   }
 
   /**

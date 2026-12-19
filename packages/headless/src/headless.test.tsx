@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
 import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, type MotionEasing, type RgbaImage, type Style, type TextSelectionRange } from "@tarve/core";
+import { installClock } from "@tarve/test";
 import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
@@ -463,6 +464,7 @@ describe("@tarve/headless", () => {
   });
 
   test("a realtime app's fps falls to zero once it has been idle for a second", async () => {
+    const clock = installClock();
     const app = await createHeadlessApp(
       () => (
         <Window width={80} height={40}>
@@ -473,10 +475,13 @@ describe("@tarve/headless", () => {
     );
     try {
       await app.settle();
-      await Bun.sleep(1100);
+      await clock.advance(999);
+      expect((await app.inspect()).fps).toBeGreaterThan(0);
+      await clock.advance(101);
       expect((await app.inspect()).fps).toBe(0);
     } finally {
       app.close();
+      clock.uninstall();
     }
   });
 

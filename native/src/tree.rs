@@ -36,7 +36,6 @@ mod edit_menu;
 pub use edit_menu::EditAction;
 #[cfg(target_os = "windows")]
 pub use edit_menu::EditMenu;
-#[cfg(not(target_arch = "wasm32"))]
 pub use edit_menu::TextClipboard;
 mod easing;
 pub(crate) use easing::validate_easing;
@@ -1145,6 +1144,9 @@ struct ImeComposition {
 struct ImeBlock {
     target: String,
     boundary_seen: bool,
+    /// The IME's session on the field ended since (`ime_finish`): a window enables the IME
+    /// there again (`ime_enabled`) before it sends the field anything new.
+    ended: bool,
 }
 
 struct ImeDisplay {
@@ -4196,6 +4198,7 @@ impl Tree {
                 self.ime_blocked = Some(ImeBlock {
                     target: node.id.clone(),
                     boundary_seen,
+                    ended: false,
                 });
                 self.text.layouts.remove(&key.ime());
                 self.selection_anchor = None;
@@ -12152,6 +12155,35 @@ impl Tree {
         )
     }
 
+    /// A scripted IME step in the focused field, as a window's IME events: `imePreedit` shows
+    /// `text` composing (the caret at its end; empty ends it), `imeCommit` enters `text`,
+    /// `imeCancel` drops the composition. A field focus came back to has the IME enabled again
+    /// first, as a window's has.
+    pub fn scripted_ime(&mut self, action: &str, text: &str) -> Vec<Event> {
+        let Some(target) = self.focused.clone() else {
+            return vec![];
+        };
+        if self
+            .ime_blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked.ended && blocked.target == target)
+        {
+            self.ime_enabled(&target);
+        }
+        match action {
+            "imePreedit" => {
+                let end = text.len();
+                self.ime_preedit(&target, text, (end > 0).then_some((end, end)));
+                vec![]
+            }
+            "imeCommit" => self.ime_commit(&target, text),
+            _ => {
+                self.ime_cancel();
+                vec![]
+            }
+        }
+    }
+
     pub(crate) fn ime_preedit(&mut self, target: &str, text: &str, cursor: Option<(usize, usize)>) {
         self.touch_caret();
         if self.focused.as_deref() != Some(target)
@@ -12256,11 +12288,14 @@ impl Tree {
             self.ime_blocked = Some(ImeBlock {
                 target,
                 boundary_seen: false,
+                ended: true,
             });
             if self.ime_reset_commits {
                 self.ime_finished = Some(text);
             }
             self.ime_discard = true;
+        } else if let Some(blocked) = self.ime_blocked.as_mut() {
+            blocked.ended = true;
         }
         events
     }
@@ -12284,6 +12319,7 @@ impl Tree {
         self.ime_blocked = Some(ImeBlock {
             target: ime.target.clone(),
             boundary_seen,
+            ended: false,
         });
         self.clear_ime_layout(&ime.target);
         if self.focused.as_deref() == Some(ime.target.as_str())

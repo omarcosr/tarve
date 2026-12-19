@@ -40,6 +40,11 @@ const ARIA_ROLES: Record<AriaRole, true> = {
 };
 const isAriaRole = (token: string): token is AriaRole => Object.hasOwn(ARIA_ROLES, token);
 
+/** The first token of a node's ARIA `role` that is a role native knows, if any. */
+export function ariaRoleOf(node: SceneNode): AriaRole | undefined {
+  return node.aria?.role?.split(/\s+/).find(isAriaRole);
+}
+
 /**
  * The role of a scene node: the first role of its ARIA `role` that is one (ARIA falls back past an
  * invalid or abstract role), else its `control.role`, else the implicit role of its kind. `none`
@@ -48,7 +53,7 @@ const isAriaRole = (token: string): token is AriaRole => Object.hasOwn(ARIA_ROLE
  */
 export function roleOf(node: SceneNode): Role | undefined {
   if (node.kind === "window") return "window";
-  const aria = node.aria?.role?.split(/\s+/).find(isAriaRole);
+  const aria = ariaRoleOf(node);
   if (aria && !((aria === "none" || aria === "presentation" || aria === "generic") && (node.control || node.focusable || INTERACTIVE_KINDS.has(node.kind)))) {
     return aria === "presentation" ? "none" : aria === "image" ? "img" : aria;
   }

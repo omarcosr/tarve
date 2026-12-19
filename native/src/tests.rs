@@ -43,6 +43,7 @@ mod popup_menu;
 mod popups;
 mod retained_scene;
 mod rich_async;
+mod scripted_input;
 mod seam_bench;
 mod shortcuts;
 mod slider;
