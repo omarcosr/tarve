@@ -105,6 +105,7 @@ export const SCENARIOS: Scenario[] = [
   bun("global-hotkeys", "scripts/smoke-global-hotkeys.tsx", ["hotkeys", "os-input"], { platforms: WIN, foreground: true, script: "smoke:global-hotkeys" }),
   bun("app-icon", "scripts/smoke-app-icon.tsx", ["window"], { platforms: WIN, script: "smoke:app-icon" }),
   bun("window-os", "scripts/smoke-window-os.tsx", ["window", "os-input"], { foreground: true, script: "smoke:window-os" }),
+  bun("lifecycle", "scripts/smoke-lifecycle.tsx", ["window", "runtime"], { platforms: ["win32", "linux"], script: "smoke:lifecycle" }),
   bun("file-drop", "scripts/smoke-file-drop.tsx", ["window", "input", "os-input"], { platforms: WIN, foreground: true, script: "smoke:file-drop" }),
   bun("clipboard", "scripts/smoke-clipboard.tsx", ["runtime", "clipboard"], { platforms: WIN, script: "smoke:clipboard" }),
   // Explorer, the Recycle Bin and a subst drive; on Linux the FreeDesktop trash. macOS has no file services.
