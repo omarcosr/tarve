@@ -62,7 +62,7 @@ export interface ElementHandle {
   blur(): void;
   /** Scrolls the scroll areas around it until it shows (DOM `scrollIntoView`). */
   scrollIntoView(options?: ScrollIntoViewOptions): void;
-  /** A Scroll's own offsets (`app.scrollTo`). */
+  /** A Scroll's or a VirtualList's own offsets (`app.scrollTo`). */
   scrollTo(position: { x?: number | "start" | "end"; y?: number | "start" | "end"; smooth?: boolean }): void;
   /** A VirtualList's item (`app.scrollToItem`). */
   scrollToItem(index: number, offset?: number, options?: { smooth?: boolean }): void;

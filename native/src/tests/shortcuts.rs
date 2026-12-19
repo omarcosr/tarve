@@ -1,5 +1,7 @@
 use super::*;
-use crate::runtime::{ShortcutKey, app_shortcut, hotkeys::Hotkeys, key_press, shortcut_key};
+use crate::runtime::{
+    ShortcutKey, add_shortcut_names, app_shortcut, hotkeys::Hotkeys, key_press, shortcut_key,
+};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 const CTRL: ModifiersState = ModifiersState::CONTROL;
@@ -220,6 +222,66 @@ fn shifts_level_keeps_the_us_shortcut_whatever_it_types() {
         names(press(&tree, ":", ";", KeyCode::KeyQ, shift, Some(false))),
         named("Ctrl+Shift+Q", None)
     );
+}
+
+#[test]
+fn keyboard_events_name_a_press_as_app_hotkeys_match_it() {
+    let shift = CTRL | ModifiersState::SHIFT;
+    for (typed, own, code, modifiers, latin_layout, expected) in [
+        // The Russian layout's full stop on the US slash key, Greek Shift+Q's `:`.
+        (
+            ".",
+            ".",
+            KeyCode::Slash,
+            CTRL,
+            Some(false),
+            json!({"shortcut":"Ctrl+/"}),
+        ),
+        (
+            ":",
+            ";",
+            KeyCode::KeyQ,
+            shift,
+            Some(false),
+            json!({"shortcut":"Ctrl+Shift+Q"}),
+        ),
+        (
+            "с",
+            "с",
+            KeyCode::KeyC,
+            CTRL,
+            Some(false),
+            json!({"shortcut":"Ctrl+С", "shortcutFallback":"Ctrl+C"}),
+        ),
+        (
+            "a",
+            "a",
+            KeyCode::KeyQ,
+            CTRL,
+            Some(true),
+            json!({"shortcut":"Ctrl+A"}),
+        ),
+    ] {
+        let key = shortcut_key(
+            &Key::Character(typed.into()),
+            &Key::Character(own.into()),
+            PhysicalKey::Code(code),
+            modifiers.shift_key(),
+            false,
+            || latin_layout,
+        );
+        let mut event = json!({});
+        add_shortcut_names(&mut event, &key, modifiers);
+        assert_eq!(event, expected, "{typed} on {code:?}");
+    }
+    // A modifier alone is no shortcut.
+    let control = ShortcutKey {
+        key: Key::Named(NamedKey::Control),
+        fallback: None,
+    };
+    let mut event = json!({});
+    add_shortcut_names(&mut event, &control, CTRL);
+    assert_eq!(event, json!({}));
 }
 
 #[test]

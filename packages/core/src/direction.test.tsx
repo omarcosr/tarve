@@ -12,7 +12,9 @@ import { TreeView } from "./desktop-controls";
 import { Breadcrumb, Calendar, HoverCard, Menubar } from "./extra-controls";
 import { Direction } from "./form-controls";
 import { AppMenuBar } from "./menu-bar";
+import { component } from "./lifecycle";
 import { Popover } from "./popups";
+import { renderDirection } from "./render-scope";
 import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
 import { compileTree } from "./reconciler";
 import { Select } from "./select";
@@ -157,6 +159,13 @@ describe("right to left", () => {
     expect(right.nodes.get("pop-content")!.style).toMatchObject({ right: 0 });
     expect(right.nodes.get("pop-content")!.style.left).toBeUndefined();
     expect(left.nodes.get("pop-content")!.style).toMatchObject({ left: 0 });
+  });
+
+  test("a component instance renders in the direction around it, on every render", () => {
+    const Says = component<{ id: string }>(() => ({ id }) => <Text id={id}>{renderDirection()}</Text>);
+    const view = () => <Window><View style={rtl}><Says id="a" /></View><Says id="b" /><View style={rtl}><Says id="c" /></View></Window>;
+    const tree = compileTree(view());
+    expect(["a", "b", "c"].map(id => tree.nodes.get(id)!.text)).toEqual(["rtl", "ltr", "rtl"]);
   });
 
   test("TreeView indents from the right and swaps Left and Right", async () => {

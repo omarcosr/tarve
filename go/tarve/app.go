@@ -62,7 +62,8 @@ type Options struct {
 	MSAA *int
 	// TextRendering is Windows' GPU text: "grayscale" (default) or "cleartype". TARVE_TEXT_RENDERING overrides it.
 	TextRendering string
-	// KeyboardEvents reports every key press and release to OnEvent as "keyboard" events.
+	// KeyboardEvents reports every key press and release to OnEvent as "keyboard" events (DOM key
+	// and code, and shortcut/shortcutFallback, the names hotkeys match the press as).
 	KeyboardEvents bool
 	// PointerEvents reports every mouse press, release and wheel turn to OnEvent as "pointer" events.
 	PointerEvents bool

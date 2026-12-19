@@ -1,0 +1,43 @@
+{
+  "name": "@tarve/ui-extra",
+  "version": "0.16.0",
+  "description": "Extra widgets for Tarve apps built on @tarve/core's public components",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "ui",
+    "widgets",
+    "toolbar",
+    "grid"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/packages/ui-extra#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "packages/ui-extra"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  }
+}

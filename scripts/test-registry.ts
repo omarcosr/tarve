@@ -118,6 +118,13 @@ export const SCENARIOS: Scenario[] = [
     tags: ["accessibility", "os-input", "windows-only", "slow"],
     needsNative: true, needsExamples: false, platforms: WIN, foreground: true, script: "smoke:accessibility",
   },
+  // @tarve/ui-extra's Toolbar and GridView through UI Automation, driven with real keys.
+  {
+    name: "ui-extra-accessibility",
+    command: ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/smoke-ui-extra-accessibility.ps1"],
+    tags: ["accessibility", "ui", "os-input", "windows-only"],
+    needsNative: true, needsExamples: false, platforms: WIN, foreground: true, script: "smoke:ui-extra-accessibility",
+  },
   // Tray and notifications
   bun("tray", "scripts/smoke-tray.tsx", ["tray"], { script: "smoke:tray" }),
   bun("menus", "scripts/smoke-menus.tsx", ["tray", "window"], { script: "smoke:menus" }),
