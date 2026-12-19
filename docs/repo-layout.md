@@ -8,6 +8,7 @@ O repositório `omarcosr/tarve` guarda o pacote principal (`@tarve/core`). Proje
 | --- | --- |
 | `native/` | Runtime Rust (Taffy, Parley, Vello), FFI e bridge |
 | `packages/*` | Workspace Bun: `core`, `protocol`, `headless`, `test`, `mcp`, `router`, `svelte`, `react-icons`, `create-tarve`… |
+| `plugins/*` | Plugins oficiais (npm `@tarve/plugin-<nome>`): `package.json` com o campo `tarve` (manifesto do plugin), `src/` (wrapper TS com `definePlugin`), `native/` (crate `cdylib` com `[workspace]` próprio, compilado por alvo), `test/`, `scripts/` (smokes), `examples/` e README |
 | `scripts/` | Build, pacote, release, smokes e testes de integração (`scripts/assets/`: arquivos dos smokes) |
 | `examples/` | Apps de exemplo usados pelos smokes (`setup:examples`) |
 | `tests/` | Testes do repositório |
@@ -64,8 +65,8 @@ Os dois foram separados com `git subtree split` (histórico preservado: 49 e 5 c
 - **CI:** `ci.yml` usa filtro `paths` que ignora `bench/**`, `go/**`, `docs/**` e `reports/**`. `macos.yml` e `android.yml` usam lista positiva de caminhos (`native/**`, `packages/core/**`…): só rodam quando muda o que eles compilam ou testam.
 - **Release:** `release.yml` reaproveita os runtimes do CI do commit da tag. Se esse commit não teve CI (só mexeu em pastas ignoradas), o release dispara `ci.yml` na tag (`gh workflow run`, permissão `actions: write`) e espera ficar verde.
 - **TypeScript:** `tsconfig.json` inclui apenas `packages` e `scripts`; `go/` e `bench/` não entram.
-- **Workspace Bun:** `workspaces: ["packages/*"]`.
-- **Testes:** `bun run test` lista caminhos explícitos (`packages/core`, `packages/svelte`, `packages/mcp`); nada de `bench/` ou `go/`. `bunfig.toml` ignora `work/`, `dist/` e `native/target/`.
+- **Workspace Bun:** `workspaces: ["packages/*", "plugins/*"]`.
+- **Testes:** `bun run test` lista caminhos explícitos (`packages/core`, `packages/svelte`, `packages/mcp`) e roda `test:audio-capture` (cargo test, a biblioteca do plugin e `bun test plugins/audio-capture`); nada de `bench/` ou `go/`. `bunfig.toml` ignora `work/`, `dist/` e `native/target/`.
 - **Pacote npm:** `files` publica só `dist/npm`, `dist/types`, `native/{win32-x64,linux-x64,android}`, `README.md`, `CHANGELOG.md` e `LICENSE`; `bun run test:package-clean` verifica.
 
 ## Plano para as próximas separações

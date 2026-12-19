@@ -5,7 +5,8 @@
 //     "tarvePluginApi": 1,
 //     "plugin": "./dist/plugin.js",
 //     "native": { "win32-x64": "./native/hello.dll", "linux-x64": "./native/libhello.so" },
-//     "android": { "permissions": ["CAMERA"], "application": ["<meta-data android:name=\"…\" android:value=\"…\"/>"] }
+//     "android": { "permissions": ["CAMERA"], "application": ["<meta-data android:name=\"…\" android:value=\"…\"/>"] },
+//     "windows": { "deviceCapabilities": ["webcam"] }
 //   }
 //
 // Used by `tarve build` (to embed the target's libraries), by `ctx.loadLibrary()` without
@@ -32,6 +33,16 @@ export interface PluginManifest {
   native: Partial<Record<PluginTarget, string>>;
   /** What the plugin adds to an APK's manifest (`tarve.android`). */
   android: PluginAndroidManifest;
+  /** What the plugin adds to an MSIX package's manifest (`tarve.windows`). */
+  windows: PluginWindowsManifest;
+}
+
+/**
+ * `tarve.windows` of a plugin: `{ "deviceCapabilities": ["microphone"] }`, the
+ * `<DeviceCapability>` entries `tarve package --format msix` declares for the app.
+ */
+export interface PluginWindowsManifest {
+  deviceCapabilities: string[];
 }
 
 /**
@@ -122,6 +133,19 @@ function readAndroid(value: unknown, name: string): PluginAndroidManifest {
   return android;
 }
 
+function readWindows(value: unknown, name: string): PluginWindowsManifest {
+  const windows: PluginWindowsManifest = { deviceCapabilities: [] };
+  if (value === undefined) return windows;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${name}: tarve.windows must be an object`);
+  const list = (value as Record<string, unknown>).deviceCapabilities;
+  if (list === undefined) return windows;
+  if (!Array.isArray(list) || list.some(item => typeof item !== "string" || !/^[A-Za-z0-9.{}-]+$/.test(item))) {
+    throw new TypeError(`${name}: tarve.windows.deviceCapabilities must be an array of device capability names ("microphone", "webcam", a GUID…)`);
+  }
+  windows.deviceCapabilities.push(...list as string[]);
+  return windows;
+}
+
 export interface DiscoveryProblem {
   package: string;
   message: string;
@@ -209,6 +233,7 @@ export function readPluginManifest(directory: string, pkg: PackageJson | undefin
     entry: resolve(directory, tarve.plugin),
     native,
     android: readAndroid(tarve.android, name),
+    windows: readWindows(tarve.windows, name),
   };
 }
 

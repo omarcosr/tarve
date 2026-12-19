@@ -234,8 +234,35 @@ describe("tarve package", () => {
     expect(manifest).toContain('<Identity Name="Acme.Notes" Publisher="CN=Acme Inc." Version="1.2.3.0" ProcessorArchitecture="x64" />');
     expect(manifest).toContain('Executable="AcmeNotes.exe" EntryPoint="Windows.FullTrustApplication"');
     expect(manifest).toContain('<rescap:Capability Name="runFullTrust" />');
+    expect(manifest).not.toContain("DeviceCapability");
     for (const logo of ["StoreLogo", "Square44x44Logo", "Square150x150Logo"]) expect(existsSync(join(artifact!.path, "Assets", `${logo}.png`))).toBe(true);
     expect(readFileSync(join(artifact!.path, "AcmeNotes.exe")).equals(Buffer.from(pe()))).toBe(true);
+  });
+
+  test("the MSIX manifest declares the device capabilities the app's plugins need, each once", () => {
+    const app = project("plugin-app");
+    const exe = join(app, "dist", "AcmeNotes.exe");
+    writeFileSync(exe, pe());
+    const json = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
+    writeFileSync(join(app, "package.json"), JSON.stringify({ ...json, dependencies: { recorder: "1", camera: "1" } }));
+    const plugin = (name: string, windows: object) => {
+      mkdirSync(join(app, "node_modules", name), { recursive: true });
+      writeFileSync(join(app, "node_modules", name, "package.json"), JSON.stringify({ name, version: "1.0.0", tarve: { plugin: "./index.js", windows } }));
+    };
+    plugin("recorder", { deviceCapabilities: ["microphone"] });
+    plugin("camera", { deviceCapabilities: ["webcam", "microphone"] });
+    const [artifact] = packageApp({ executable: exe, entrypoint: join(app, "app.tsx"), format: "msix", makeappx: false });
+    const manifest = readFileSync(join(artifact!.path, "AppxManifest.xml"), "utf8");
+    const capabilities = manifest.slice(manifest.indexOf("<Capabilities>"), manifest.indexOf("</Capabilities>"));
+    expect(capabilities).toBe([
+      "<Capabilities>",
+      '    <rescap:Capability Name="runFullTrust" />',
+      '    <DeviceCapability Name="microphone" />',
+      '    <DeviceCapability Name="webcam" />',
+      "  ",
+    ].join("\n"));
+    plugin("camera", { deviceCapabilities: ["web cam"] });
+    expect(() => packageApp({ executable: exe, entrypoint: join(app, "app.tsx"), format: "msix", makeappx: false })).toThrow("tarve.windows.deviceCapabilities");
   });
 
   test("ships a Go app's native runtime beside its executable, under the name it loads", () => {

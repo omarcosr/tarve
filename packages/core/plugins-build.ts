@@ -124,15 +124,24 @@ export function pluginNativeRuntimeLines(embeds: readonly PluginNativeEmbed[], l
  * permissions, and elements for `<manifest>` and `<application>`, each kept once.
  */
 export function androidPluginManifest(entrypoint: string): PluginAndroidManifest {
-  const { plugins, problems } = discoverPlugins({ root: dirname(resolve(entrypoint)) });
-  if (problems.length) throw new Error(`Tarve plugins: ${problems.map(problem => `${problem.package}: ${problem.message}`).join("; ")}`);
   const merged: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
-  for (const plugin of plugins) {
+  for (const plugin of appPlugins(entrypoint)) {
     for (const key of ["permissions", "manifest", "application"] as const) {
       for (const item of plugin.android[key]) if (!merged[key].includes(item)) merged[key].push(item);
     }
   }
   return merged;
+}
+
+/** The MSIX device capabilities the app's plugins declare (their package.json `tarve.windows.deviceCapabilities`), each kept once. */
+export function windowsPluginDeviceCapabilities(entrypoint: string): string[] {
+  return [...new Set(appPlugins(entrypoint).flatMap(plugin => plugin.windows.deviceCapabilities))];
+}
+
+function appPlugins(entrypoint: string) {
+  const { plugins, problems } = discoverPlugins({ root: dirname(resolve(entrypoint)) });
+  if (problems.length) throw new Error(`Tarve plugins: ${problems.map(problem => `${problem.package}: ${problem.message}`).join("; ")}`);
+  return plugins;
 }
 
 /** File names the APK's lib/<abi>/ already uses for Tarve itself. */

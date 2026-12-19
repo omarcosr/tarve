@@ -1,0 +1,71 @@
+{
+  "name": "@tarve/plugin-audio-capture",
+  "version": "0.16.0",
+  "description": "Microphone capture for Tarve apps: input devices with hot-plug, PCM frames with back-pressure, a native level meter and WAV recording (WASAPI, PulseAudio/PipeWire, AAudio)",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "audio",
+    "microphone",
+    "capture",
+    "recording",
+    "wasapi",
+    "pulseaudio",
+    "aaudio"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/audio-capture#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/audio-capture"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "native/target/release/tarve_plugin_audio_capture.dll",
+    "native/target/release/libtarve_plugin_audio_capture.so",
+    "native/target/aarch64-linux-android/release/libtarve_plugin_audio_capture.so",
+    "native/target/x86_64-linux-android/release/libtarve_plugin_audio_capture.so",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "cargo build --release --manifest-path native/Cargo.toml --target-dir native/target",
+    "test": "bun test",
+    "demo": "bun ../../packages/core/cli.ts run examples/level-meter.tsx"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/target/release/tarve_plugin_audio_capture.dll",
+      "linux-x64": "./native/target/release/libtarve_plugin_audio_capture.so",
+      "android-arm64": "./native/target/aarch64-linux-android/release/libtarve_plugin_audio_capture.so",
+      "android-x64": "./native/target/x86_64-linux-android/release/libtarve_plugin_audio_capture.so"
+    },
+    "android": {
+      "permissions": ["RECORD_AUDIO"]
+    },
+    "windows": {
+      "deviceCapabilities": ["microphone"]
+    }
+  }
+}

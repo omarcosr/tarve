@@ -155,6 +155,8 @@ export const SCENARIOS: Scenario[] = [
   bun("txiki-apps", "scripts/smoke-txiki-apps.ts", ["runtime", "txiki", "examples", "slow"], { ...ex, timeoutMs: 90 * 60_000, script: "smoke:txiki-apps" }),
   bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
   bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),
+  // @tarve/plugin-audio-capture over fake devices on Bun, a Node.js and a txiki.js executable.
+  bun("audio-capture-runtimes", "plugins/audio-capture/scripts/runtime-parity.ts", ["plugins", "audio", "runtime", "node", "txiki", "slow"], { ...plain, script: "smoke:audio-capture-runtimes" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
@@ -166,6 +168,8 @@ export const SCENARIOS: Scenario[] = [
   bun("node-cli-package", "scripts/smoke-node-cli-package.ts", ["package", "node", "slow"], { ...plain, script: "smoke:node-cli-package" }),
   // Manual: needs a person in front of the machine
   bun("device-real", "scripts/smoke-device-real.tsx", ["device", "manual"]),
+  // A real microphone (or Stereo Mix, a virtual cable, WSLg's RDP source): latency and CPU.
+  bun("audio-capture-device", "plugins/audio-capture/scripts/device-smoke.tsx", ["plugins", "audio", "device", "manual"], { setup: ["build:audio-capture"], script: "smoke:audio-capture-device" }),
   // Android (an emulator or device on adb; same steps as .github/workflows/android.yml)
   bun("android-native", "scripts/build-android.ts", ["android", "slow"], { ...plain, args: ["--abi", "x86_64"] }),
   bun("android-ci-build", "packages/core/cli.ts", ["android", "slow"], {
@@ -179,4 +183,6 @@ export const SCENARIOS: Scenario[] = [
     ...plain, args: ["build", "scripts/android-bun-smoke.tsx", "--target", "android-x64", "--runtime", "bun", "--permission", "CAMERA"],
   }),
   bun("android-features", "scripts/android-features-smoke.ts", ["android", "manual"], { ...plain, script: "smoke:android-features" }),
+  // Needs native/android/<abi>/libtarve_native.so (bun run build:native:android).
+  bun("audio-capture-android", "plugins/audio-capture/scripts/android-smoke.ts", ["android", "plugins", "audio"], { ...plain, script: "smoke:audio-capture-android" }),
 ];
