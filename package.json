@@ -119,7 +119,7 @@
     "pack:local": "bun run package:local && TARVE_SKIP_PREPACK=1 bun scripts/pack.ts --local",
     "start:example": "bun run setup:examples && bun examples/basic/basic.tsx",
     "check": "bun node_modules/typescript/bin/tsc --noEmit && bun scripts/tailwind-palette.ts --check && bun scripts/generate-txiki-intl.ts --check && bun scripts/generate-protocol.ts --check && bun scripts/generate-typeahead-fold.ts --check",
-    "lint": "cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings",
+    "lint": "cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/purchases/native/Cargo.toml --all-targets -- -D warnings",
     "setup:examples": "bun scripts/setup-examples.ts",
     "install:examples": "bun install --cwd examples --frozen-lockfile",
     "verify": "bun scripts/verify.ts",
@@ -128,7 +128,8 @@
     "release:build": "bun scripts/release.ts",
     "version:check": "bun scripts/version-policy.ts --check",
     "version:set": "bun scripts/version-policy.ts --set",
-    "test": "bun test packages/core packages/svelte packages/mcp && cargo test --manifest-path native/Cargo.toml -- --skip scene3d::tests::",
+    "test": "bun test packages/core packages/svelte packages/mcp plugins && cargo test --manifest-path native/Cargo.toml -- --skip scene3d::tests:: && cargo test --manifest-path plugins/purchases/native/Cargo.toml",
+    "test:plugin-purchases": "bun test plugins/purchases && cargo test --manifest-path plugins/purchases/native/Cargo.toml",
     "test:scene3d": "cargo test --manifest-path native/Cargo.toml --lib scene3d::tests::",
     "test:headless": "bun test packages/headless packages/test",
     "test:package-clean": "bun test scripts/package-output.test.ts",
@@ -214,7 +215,8 @@
   },
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "plugins/*"
   ],
   "peerDependencies": {
     "typescript": "^7.0.0"

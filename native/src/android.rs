@@ -389,6 +389,25 @@ fn system_property(name: &str) -> Option<String> {
     })
 }
 
+/// For plugins' native libraries, which find it in libtarve_native.so with dlsym: the process's
+/// JavaVM and the activity (a JNI global reference, valid while the activity lives; its class
+/// loader finds the app's classes, plugins' Java among them). 0, or -1 before the activity started.
+///
+/// # Safety
+/// `vm` and `activity` point to writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_plugin_android_java(vm: *mut *mut c_void, activity: *mut *mut c_void) -> i32 {
+    let Some(object) = APP.get().map(|app| app.activity_as_ptr()).filter(|object| !object.is_null()) else {
+        return -1;
+    };
+    // SAFETY: the caller passes writable pointers; android-activity initialised ndk-context.
+    unsafe {
+        vm.write(ndk_context::android_context().vm());
+        activity.write(object);
+    }
+    0
+}
+
 /// Runs `f` with a JNI environment attached to this thread and the activity.
 pub(crate) fn with_env<T>(
     f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<T>,

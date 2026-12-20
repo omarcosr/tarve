@@ -47,6 +47,28 @@ describe("product version policy", () => {
     expect((await Bun.file(join(root, "packages/create-tarve/package.json")).json()).version).toBe("2.0.0-beta.1");
   });
 
+  test("official plugins under plugins/ carry the product version: manifest, bun.lock, native crate and source", async () => {
+    const root = await fixture();
+    await mkdir(join(root, "plugins/purchases/native"), { recursive: true });
+    await mkdir(join(root, "plugins/purchases/src"), { recursive: true });
+    await Bun.write(join(root, "plugins/purchases/package.json"), JSON.stringify({ name: "@tarve/plugin-purchases", version: "1.2.2", peerDependencies: { "@tarve/core": "^1.2.2" } }));
+    await Bun.write(join(root, "plugins/purchases/native/Cargo.toml"), '[package]\nname = "tarve_plugin_purchases"\nversion = "1.2.1"\n\n[dependencies]\nserde_json = "1"\n');
+    await Bun.write(join(root, "plugins/purchases/native/Cargo.lock"), 'version = 4\n\n[[package]]\nname = "serde_json"\nversion = "1.0.0"\n\n[[package]]\nname = "tarve_plugin_purchases"\nversion = "1.2.0"\n');
+    await Bun.write(join(root, "plugins/purchases/src/index.ts"), 'export const PLUGIN_NAME = "@tarve/plugin-purchases";\nconst VERSION = "1.1.9";\n');
+    const lockPath = join(root, "bun.lock");
+    const lock = JSON.parse(await Bun.file(lockPath).text());
+    lock.workspaces["plugins/purchases"] = { name: "@tarve/plugin-purchases", version: "1.2.2", peerDependencies: { "@tarve/core": "^1.2.2" } };
+    await Bun.write(lockPath, JSON.stringify(lock, null, 2));
+    const drifted = await readProductVersions(root);
+    expect(() => assertVersionsSynchronized(drifted)).toThrow("plugin:purchases=1.2.2; bunPlugin:purchases=1.2.2; pluginCrate:purchases=1.2.1; pluginCrateLock:purchases=1.2.0; pluginSource:purchases=1.1.9");
+    await setProductVersion(root, "1.3.0");
+    expect(assertVersionsSynchronized(await readProductVersions(root))).toBe("1.3.0");
+    expect((await Bun.file(join(root, "plugins/purchases/package.json")).json()).peerDependencies["@tarve/core"]).toBe("^1.3.0");
+    expect(JSON.parse(await Bun.file(lockPath).text()).workspaces["plugins/purchases"].peerDependencies).toEqual({ "@tarve/core": "^1.3.0" });
+    expect(await Bun.file(join(root, "plugins/purchases/native/Cargo.lock")).text()).toContain('name = "serde_json"\nversion = "1.0.0"');
+    expect(await Bun.file(join(root, "plugins/purchases/src/index.ts")).text()).toContain('const VERSION = "1.3.0";');
+  });
+
   test("keeps the Tarve peer ranges in bun.lock equal to the manifests", async () => {
     const root = await fixture();
     const lockPath = join(root, "bun.lock");

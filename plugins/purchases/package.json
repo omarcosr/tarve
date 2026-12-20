@@ -1,0 +1,194 @@
+{
+  "name": "@tarve/plugin-purchases",
+  "version": "0.16.0",
+  "description": "In-app purchases for Tarve apps: Google Play Billing on Android, the Microsoft Store (Windows.Services.Store) on Windows",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "in-app-purchases",
+    "billing",
+    "google-play",
+    "microsoft-store"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/purchases#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/purchases"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "android",
+    "native/bin",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "bun scripts/build-native.ts",
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/bin/win32-x64/tarve_plugin_purchases.dll",
+      "android-arm64": "./native/bin/android-arm64/libtarve_plugin_purchases.so",
+      "android-x64": "./native/bin/android-x64/libtarve_plugin_purchases.so"
+    },
+    "android": {
+      "java": [
+        "./android/java"
+      ],
+      "libraries": [
+        {
+          "maven": "androidx.activity:activity:1.2.3@aar",
+          "sha256": "1dce0705c334a6b2ef03382418dc7586f4e57ee23817267b403ea8cfc36c824e"
+        },
+        {
+          "maven": "androidx.annotation:annotation:1.3.0@jar",
+          "sha256": "97dc45afefe3a1e421da42b8b6e9f90491477c45fc6178203e3a5e8a05ee8553"
+        },
+        {
+          "maven": "androidx.arch.core:core-common:2.1.0@jar",
+          "sha256": "fe1237bf029d063e7f29fe39aeaf73ef74c8b0a3658486fc29d3c54326653889"
+        },
+        {
+          "maven": "androidx.arch.core:core-runtime:2.1.0@aar",
+          "sha256": "dd77615bd3dd275afb11b62df25bae46b10b4a117cd37943af45bdcbf8755852"
+        },
+        {
+          "maven": "androidx.collection:collection:1.1.0@jar",
+          "sha256": "632a0e5407461de774409352940e292a291037724207a787820c77daf7d33b72"
+        },
+        {
+          "maven": "androidx.core:core:1.2.0@aar",
+          "sha256": "524b8b88ceb6a74a7e44e6b567a135660f211799904cb218bfee5be1166820b2"
+        },
+        {
+          "maven": "androidx.customview:customview:1.0.0@aar",
+          "sha256": "20e5b8f6526a34595a604f56718da81167c0b40a7a94a57daa355663f2594df2"
+        },
+        {
+          "maven": "androidx.fragment:fragment:1.1.0@aar",
+          "sha256": "a14c8b8f2153f128e800fbd266a6beab1c283982a29ec570d2cc05d307d81496"
+        },
+        {
+          "maven": "androidx.lifecycle:lifecycle-common:2.3.1@jar",
+          "sha256": "15848fb56db32f4c7cdc72b324003183d52a4884d6bf09be708ac7f587d139b5"
+        },
+        {
+          "maven": "androidx.lifecycle:lifecycle-livedata:2.0.0@aar",
+          "sha256": "c82609ced8c498f0a701a30fb6771bb7480860daee84d82e0a81ee86edf7ba39"
+        },
+        {
+          "maven": "androidx.lifecycle:lifecycle-livedata-core:2.3.1@aar",
+          "sha256": "e55d38c372460f0a03997ddc950c67227511340fd74f8634d99d29653cd81ab1"
+        },
+        {
+          "maven": "androidx.lifecycle:lifecycle-runtime:2.3.1@aar",
+          "sha256": "dd294f4a689c71ff877fd41f3b67a3a62f7760d44ce420e6130f1fc3569d8f00"
+        },
+        {
+          "maven": "androidx.lifecycle:lifecycle-viewmodel:2.3.1@aar",
+          "sha256": "b6db4c274a12ff85a4747e1e6669c7e98aefa2571ace9d1f1a6fa6be417ce838"
+        },
+        {
+          "maven": "androidx.lifecycle:lifecycle-viewmodel-savedstate:2.3.1@aar",
+          "sha256": "97137a8af6a31776a14e4866ab808c7c0a791b484bdbc788bbd83e66407564c0"
+        },
+        {
+          "maven": "androidx.loader:loader:1.0.0@aar",
+          "sha256": "11f735cb3b55c458d470bed9e25254375b518b4b1bad6926783a7026db0f5025"
+        },
+        {
+          "maven": "androidx.savedstate:savedstate:1.1.0@aar",
+          "sha256": "d60bbe44c2c08083a17c5dc678a6d6b4d0a2d664858016ab5c049cbea90a63b7"
+        },
+        {
+          "maven": "androidx.tracing:tracing:1.0.0@aar",
+          "sha256": "07b8b6139665b884a162eccf97891ca50f7f56831233bf25168ae04f7b568612"
+        },
+        {
+          "maven": "androidx.versionedparcelable:versionedparcelable:1.1.0@aar",
+          "sha256": "9a1d77140ac222b7866b5054ee7d159bc1800987ed2d46dd6afdd145abb710c1"
+        },
+        {
+          "maven": "androidx.viewpager:viewpager:1.0.0@aar",
+          "sha256": "147af4e14a1984010d8f155e5e19d781f03c1d70dfed02a8e0d18428b8fc8682"
+        },
+        {
+          "maven": "com.android.billingclient:billing:8.3.0@aar",
+          "sha256": "9810b5cd47e20bc82b354f3583c9d3bf7c42b33e64e192dce0495d036a85f505"
+        },
+        {
+          "maven": "com.google.android.datatransport:transport-api:3.0.0@aar",
+          "sha256": "4e6983c0703b357df6f1c6ceacb1b5dfc2c5006a789c799fec2298b2b5337466"
+        },
+        {
+          "maven": "com.google.android.datatransport:transport-backend-cct:3.1.8@aar",
+          "sha256": "e17edd1ef7fd475c90baa4e39422332f27087d34bcb46cb48ce86af9a54a612e"
+        },
+        {
+          "maven": "com.google.android.datatransport:transport-runtime:3.1.8@aar",
+          "sha256": "cb9353ef1791ae17097d878ca711e25a9c32cec9042adc49b00cadfee1a7290b"
+        },
+        {
+          "maven": "com.google.android.gms:play-services-base:18.5.0@aar",
+          "sha256": "59a5c0c2da12311d75d965ce1f419498536b1a167fb28ff7dfc2dfd9cefa4157"
+        },
+        {
+          "maven": "com.google.android.gms:play-services-basement:18.9.0@aar",
+          "sha256": "c6ed7236b1b3ce0296b508a5c0a09108fd52d83559d35cad2639505cd04ab255"
+        },
+        {
+          "maven": "com.google.android.gms:play-services-location:19.0.0@aar",
+          "sha256": "6b205c43ba5df751eca8ce9dae7a58effafac7d637fb4fc708a7522d1b99cf80"
+        },
+        {
+          "maven": "com.google.android.gms:play-services-places-placereport:17.0.0@aar",
+          "sha256": "2c7fd63ad02f28150ae4ffe4615dac7d694d790e2c4667f777aedc8ee054e929"
+        },
+        {
+          "maven": "com.google.android.gms:play-services-tasks:18.2.0@aar",
+          "sha256": "7f2aaa8f502068eaf54356ca92aec04271d6e7c416c52c45c0d23440fcbd1654"
+        },
+        {
+          "maven": "com.google.firebase:firebase-encoders:17.0.0@jar",
+          "sha256": "282a5a703f9b7eb56508dde97ea918e95d73318b157050f457f7a86dca750150"
+        },
+        {
+          "maven": "com.google.firebase:firebase-encoders-json:18.0.0@aar",
+          "sha256": "80aece7e1ef58957ca2fc1957bc9208ec92a3a9528201331d3c63e3182570f97"
+        },
+        {
+          "maven": "com.google.firebase:firebase-encoders-proto:16.0.0@jar",
+          "sha256": "293db96a0d1d43f033167881b638d8fde844e4e5495f5101cf52295765295e0e"
+        },
+        {
+          "maven": "javax.inject:javax.inject:1@jar",
+          "sha256": "91c77044a50c481636c32d916fd89c9118a72195390452c81065080f957de7ff"
+        }
+      ]
+    }
+  }
+}
