@@ -257,6 +257,7 @@ impl Tree {
         self.ime_blocked = Some(ImeBlock {
             target,
             boundary_seen: false,
+            ended: true,
         });
         if self.ime_reset_commits {
             self.ime_finished = Some(text);
@@ -273,6 +274,7 @@ impl Tree {
             self.ime_blocked = Some(ImeBlock {
                 target,
                 boundary_seen: false,
+                ended: false,
             });
         }
     }
