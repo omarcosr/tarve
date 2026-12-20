@@ -1102,6 +1102,7 @@ struct NodeJson {
     pub paused: bool,
     #[serde(default)]
     pub report_load: bool,
+    #[serde(default)]
     pub frames: bool,
     #[serde(default)]
     pub native: bool,
