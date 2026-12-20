@@ -100,7 +100,7 @@ async function outcome(command: string[]): Promise<string> {
 /** `__tarveHost` (android/host.ts) as far as the app reaches it: /data/app is a directory, and the console prints to stdout. */
 const ANDROID_HOST = `import { writeSync } from "node:fs";
 globalThis.__tarveHost = {
-  arch: "x86_64", filesDir: "/data/app", cacheDir: "/data/cache", now: () => performance.now(), env: () => ({}),
+  arch: "x86_64", args: [], filesDir: "/data/app", cacheDir: "/data/cache", now: () => performance.now(), env: () => ({}),
   log: (level, message) => writeSync(1, message + "\\n"),
   encode: text => new TextEncoder().encode(text), decode: bytes => new TextDecoder().decode(bytes),
   stat: path => path === "/data/app" ? [2, 0, 0] : undefined,
