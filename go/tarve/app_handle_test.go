@@ -620,6 +620,9 @@ func TestSurfaceAttachDetachAndNotReady(t *testing.T) {
 	if shown, err := surface.Present(make([]byte, 16), 2, 2); shown || err != nil {
 		t.Errorf("Present before ready = %v, %v", shown, err)
 	}
+	if target := surface.Target(); target != 0 {
+		t.Errorf("Target before ready = %#x", target)
+	}
 	gl := surface.GL()
 	if _, ok := gl.Begin(); ok || gl.End() || gl.MakeCurrent() || gl.ProcAddress() != 0 {
 		t.Error("the GL side of a surface that is not ready answered")

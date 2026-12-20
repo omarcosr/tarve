@@ -12,7 +12,9 @@ import (
 // SurfaceEvent is a <surface>'s report (onSurface): Type is "ready", "resize" or "destroyed";
 // Width, Height the device pixels to render at; Scale device pixels per layout pixel. On "ready",
 // Handle (decimal) is what a producer presents through and HandleType its kind:
-// "ISwapChainPanelNative" (Windows, D3D11 renderer), "TarveGL" (Linux, Vulkan renderer: OpenGL into
+// "ISwapChainPanelNative" (Windows, D3D11 renderer: SurfaceController.Target, the library's
+// tarve_surface_target(handle), gives the producer its own reference to the panel, 0 once the
+// surface is gone), "TarveGL" (Linux, Vulkan renderer: OpenGL into
 // images the UI composes), "TarveFrames" (pictures the UI composes: Present or
 // tarve_surface_present) or "X11Window" (Linux on X11 with native: a child window above the UI);
 // Message says why the view asked for could not be made.
@@ -111,6 +113,26 @@ func (s SurfaceController) Present(pixels []byte, width, height int, options ...
 	return false, nil
 }
 
+// Target is the ISwapChainPanelNative* of an ISwapChainPanelNative surface (Windows, D3D11
+// renderer) as a reference of the caller's own, which it releases (IUnknown::Release); 0 before
+// ready, once the surface is gone (destroyed, or its window closed) and for the other kinds. Safe
+// from any goroutine.
+func (s SurfaceController) Target() uintptr {
+	handle, ok := s.app.surfaceHandle(s.id)
+	lib := nativeLibrary(s.app.bridge)
+	if !ok || lib == nil || lib.surfaceTarget == 0 {
+		return 0
+	}
+	return lib.target(handle)
+}
+
+// target is tarve_surface_target(handle): a reference of the caller's own to the panel whose
+// ready handle is handle, 0 when there is none.
+func (l *library) target(handle uint64) uintptr {
+	r, _, _ := purego.SyscallN(l.surfaceTarget, uintptr(handle))
+	return r
+}
+
 // SurfaceGL is OpenGL rendering into a TarveGL surface on the calling thread (lock it with
 // runtime.LockOSThread): MakeCurrent before creating GL resources (libmpv: ProcAddress as
 // get_proc_address), then per picture Begin → render into the FBO → End. It never blocks: the
@@ -170,14 +192,15 @@ func (g SurfaceGL) End() bool {
 	return status(r) == 0
 }
 
-// trackSurface keeps the frames handles of the live surfaces, by id, from their events.
+// trackSurface keeps the handles producers call with (frames, GL, panel) of the live surfaces, by
+// id, from their events.
 func (a *App) trackSurface(ev map[string]any) {
 	id, _ := ev["id"].(string)
 	kind, _ := ev["handleType"].(string)
 	handle, _ := ev["handle"].(string)
 	a.surfaceMu.Lock()
 	defer a.surfaceMu.Unlock()
-	if ev["event"] == "ready" && (kind == "TarveFrames" || kind == "TarveGL") && handle != "" {
+	if ev["event"] == "ready" && (kind == "TarveFrames" || kind == "TarveGL" || kind == "ISwapChainPanelNative") && handle != "" {
 		if h, err := strconv.ParseUint(handle, 10, 64); err == nil {
 			if a.surfaces == nil {
 				a.surfaces = map[string]uint64{}

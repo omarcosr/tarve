@@ -33,6 +33,7 @@
     "svelte-video": "tarve run svelte/video.ts",
     "topbar": "tarve run topbar/topbar.tsx",
     "router": "tarve run router/router.tsx",
+    "camera": "tarve run camera/camera.tsx",
     "overlay": "tarve run overlay/overlay.tsx",
     "popups": "tarve run popups/popups.tsx",
     "fox": "tarve run fox/fox.tsx",

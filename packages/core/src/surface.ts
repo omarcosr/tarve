@@ -9,8 +9,9 @@ import { surfaceGlSymbols, surfacePresentSymbol } from "./bridge/binding";
  * pixels) and follow `resize`. A surface whose way of presenting changes is `ready` again.
  *
  * - `ISwapChainPanelNative` (Windows, D3D11 renderer): a DirectComposition swap chain under the UI,
- *   presented by its producer on its own thread. The producer calls `SetSwapChain` on the handle, or
- *   `app.surface(id).attach(pointer)` shows an `IDXGISwapChain*` it exposes (libmpv's
+ *   presented by its producer on its own thread. The producer calls `SetSwapChain` on the panel the
+ *   library's `tarve_surface_target(handle)` gives it (a reference of its own, which it releases;
+ *   null once the surface is gone), or `app.surface(id).attach(pointer)` shows an `IDXGISwapChain*` it exposes (libmpv's
  *   `display-swapchain` with `--d3d11-output-mode=composition`).
  * - `TarveGL` (Linux, Vulkan renderer: X11 and Wayland): the producer renders with OpenGL straight into
  *   GPU images the UI composes in its frame — zero copies, controls and clips on top. On its rendering
@@ -34,8 +35,9 @@ export interface SurfaceEvent {
   /** Device pixels per layout pixel. */
   scale: number;
   /**
-   * `ready`, decimal: the `ISwapChainPanelNative*` producers call `SetSwapChain` on, the frames handle
-   * `tarve_surface_present` takes, or the X11 child window the producer draws into.
+   * `ready`, decimal: the id `tarve_surface_target` turns into the `ISwapChainPanelNative*` producers
+   * call `SetSwapChain` on, the frames handle `tarve_surface_present` takes, or the X11 child window
+   * the producer draws into.
    */
   handle?: string;
   handleType?: NonNullable<NativeSurfaceEvent["handleType"]>;

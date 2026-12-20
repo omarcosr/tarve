@@ -1,0 +1,67 @@
+{
+  "name": "@tarve/plugin-camera",
+  "version": "0.16.0",
+  "description": "Cameras for Tarve apps: list, live preview into <surface>, photos with EXIF orientation and H.264 recording (Media Foundation, PipeWire/V4L2, Camera2)",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "camera",
+    "webcam",
+    "media-foundation",
+    "pipewire",
+    "v4l2",
+    "camera2"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/camera#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/camera"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "native/target/release/tarve_plugin_camera.dll",
+    "native/target/release/libtarve_plugin_camera.so",
+    "native/target/aarch64-linux-android/release/libtarve_plugin_camera.so",
+    "native/target/x86_64-linux-android/release/libtarve_plugin_camera.so"
+  ],
+  "scripts": {
+    "build:native": "cargo build --release --manifest-path native/Cargo.toml --target-dir native/target",
+    "build:android": "cd native && cargo ndk -t arm64-v8a -t x86_64 -P 26 build --release --target-dir target",
+    "test:native": "cargo test --manifest-path native/Cargo.toml --target-dir native/target",
+    "lint": "cargo clippy --manifest-path native/Cargo.toml --target-dir native/target --all-targets -- -D warnings"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/target/release/tarve_plugin_camera.dll",
+      "linux-x64": "./native/target/release/libtarve_plugin_camera.so",
+      "android-arm64": "./native/target/aarch64-linux-android/release/libtarve_plugin_camera.so",
+      "android-x64": "./native/target/x86_64-linux-android/release/libtarve_plugin_camera.so"
+    },
+    "android": {
+      "permissions": ["CAMERA"],
+      "manifest": ["<uses-feature android:name=\"android.hardware.camera.any\" android:required=\"false\"/>"]
+    },
+    "windows": {
+      "deviceCapabilities": ["webcam"]
+    }
+  }
+}

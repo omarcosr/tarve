@@ -1,0 +1,59 @@
+[package]
+name = "tarve_plugin_camera"
+version = "0.16.0"
+edition = "2024"
+publish = false
+description = "Native library of @tarve/plugin-camera: Media Foundation, PipeWire/V4L2 and Camera2 capture with a C ABI"
+license = "Apache-2.0"
+
+# Standalone crate: not a member of native/'s workspace (or of any parent workspace).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jpeg-encoder = "0.7"
+png = "0.18.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Media_MediaFoundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_Storage_Packaging_Appx",
+  "Win32_System_WinRT",
+  "Devices_Enumeration",
+  "Foundation",
+] }
+# What `#[implement]` (the reader's callback) expands to.
+windows-core = "=0.62.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# MJPEG webcams (V4L2 and PipeWire): decoded straight into a reused buffer.
+zune-jpeg = "0.4"
+# org.freedesktop.portal.Camera.
+zbus = { version = "5.19", default-features = false, features = ["blocking-api", "async-io"] }
+
+[dev-dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }
+
+# opt-level 3: the pixel conversion runs for every frame. Unwinding stays: the C ABI catches panics.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

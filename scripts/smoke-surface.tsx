@@ -1,7 +1,8 @@
 // <surface> (Windows, D3D11): a producer in this process (here D3D11 through bun:ffi, standing in
 // for libmpv) presents into a composition swap chain the element shows, as a SwapChainPanel. Checks
 // on the real screen that the picture shows under the UI drawn over it, through both hand-overs
-// (ISwapChainPanelNative::SetSwapChain on the `ready` handle, and app.surface(id).attach), that
+// (ISwapChainPanelNative::SetSwapChain on the panel tarve_surface_target gives for the `ready` handle,
+// and app.surface(id).attach), that
 // detaching or removing it leaves no hole, and that resize is reported. The window comes to the front.
 // bun scripts/smoke-surface.tsx
 import { createApp, Window, View, type SurfaceEvent } from "@tarve/core";
@@ -122,9 +123,12 @@ function checkEmpty(name: string) {
   for (const [x, y] of [[160, 120], [300, 220]] as const) assert.ok(near(at(x, y), [255, 255, 255]), `${name}: ${x},${y} shows the window (${at(x, y)})`);
 }
 
-// 1. A XAML-style producer: ISwapChainPanelNative::SetSwapChain on the handle.
+// 1. A XAML-style producer: ISwapChainPanelNative::SetSwapChain on the panel the handle names.
+const { nativePath } = await import("../packages/core/src/bridge/runtime");
+const tarve = dlopen(process.env.TARVE_NATIVE ?? nativePath(), { tarve_surface_target: { args: ["u64"], returns: "u64" } }).symbols;
 const magenta = producerChain(ready.width, ready.height, [255, 0, 255]);
-const panel = Number(ready.handle);
+const panel = Number(tarve.tarve_surface_target(BigInt(ready.handle!)));
+assert.ok(panel, "tarve_surface_target gives the live surface's panel");
 ok(call(panel, 3, ["ptr"])(panel, magenta), "SetSwapChain");
 await settle();
 checkShows("panel", [255, 0, 255]);
@@ -153,8 +157,9 @@ app.update();
 await until("surface destroyed", () => destroyed);
 await settle();
 checkEmpty("removed");
+assert.equal(Number(tarve.tarve_surface_target(BigInt(ready.handle!))), 0, "a removed surface has no panel");
 
-for (const chain of [magenta, cyan]) call(chain, 2, [], "u32")(chain);
+for (const object of [panel, magenta, cyan]) call(object, 2, [], "u32")(object);
 app.close();
 await app.closed;
 console.log("[tarve smoke:surface] PASS");

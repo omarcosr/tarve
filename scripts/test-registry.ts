@@ -156,6 +156,11 @@ export const SCENARIOS: Scenario[] = [
   bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
   bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
+  // Plugins: @tarve/plugin-camera over its fake cameras (the library is built by build:camera)
+  bun("camera-runtimes", "plugins/camera/tests/runtimes.ts", ["plugins", "camera", "runtime", "node", "txiki", "slow"], { script: "test:camera:runtimes" }),
+  bun("camera-preview", "plugins/camera/tests/preview.tsx", ["plugins", "camera", "surface"], { platforms: ["win32", "linux"], setup: ["build:camera"], script: "smoke:camera" }),
+  // Windows: the composition swap chain is read from the screen, so the window comes to the front.
+  bun("camera-preview-gpu", "plugins/camera/tests/preview.tsx", ["plugins", "camera", "surface"], { args: ["--gpu"], platforms: ["win32", "linux"], foreground: true, setup: ["build:camera"], script: "smoke:camera" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
   bun("exe-txiki", "scripts/smoke-exe.ts", ["package", "txiki", "slow"], { ...plain, args: ["--runtime", "txiki"], script: "smoke:exe:txiki" }),
