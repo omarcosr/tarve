@@ -446,12 +446,12 @@ impl Tree {
     }
 
     /// The PRIMARY selection's text, for a middle press on field `id`: typed at its caret while
-    /// it still has focus.
+    /// it still has focus, or a `paste` event when it reports pastes (`reported_paste`).
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn paste_primary(&mut self, id: &str, text: &str) -> Vec<Event> {
         if self.focused.as_deref() != Some(id) || text.is_empty() {
             return vec![];
         }
-        self.type_text(text)
+        self.reported_paste(text).unwrap_or_else(|| self.type_text(text))
     }
 }

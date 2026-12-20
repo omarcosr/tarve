@@ -43,7 +43,8 @@ struct AccessibilityTree {
     /// The virtual accessible nodes (`aria.nodes`) the last update built, by their host's id and
     /// their own.
     virtual_ids: HashMap<String, HashMap<String, NodeId>>,
-    /// Each of those: its host's id, its own, and the actions it takes (`aria::ACTIONS` bits).
+    /// Each of those: its host's id, its own, and the actions it takes (`aria::ACTIONS` bits);
+    /// and each node taking its own `aria.actions`, its id twice.
     virtual_reverse: HashMap<NodeId, (String, String, u8)>,
     /// What screen readers are to speak with the next update (`announce`, live regions).
     announcements: Vec<(String, Live)>,
@@ -153,8 +154,9 @@ impl AccessibilityTree {
         }
     }
 
-    /// An action assistive technology asked of a virtual node, as its host's
-    /// `accessibleAction` event; `None` for any other node, or an action it does not take.
+    /// An action assistive technology asked of a virtual node, or of a node by its
+    /// `aria.actions`, as its host's `accessibleAction` event; `None` for any other node, or an
+    /// action it does not take.
     fn virtual_action(&self, request: &accesskit::ActionRequest) -> Option<Event> {
         let (host, node, taken) = self.virtual_reverse.get(&request.target_node)?;
         let (bit, action) = aria::action_bit(request.action)?;
@@ -1129,6 +1131,17 @@ impl AccessibilityTree {
                     node.add_action(Action::SetValue);
                     node.add_action(Action::Increment);
                     node.add_action(Action::Decrement);
+                }
+                // What the app carries out itself (`aria.actions`): asked of the node, they reach
+                // it as a virtual node's do, named by its own id.
+                if let Some(aria) = aria
+                    && !aria.actions.is_empty()
+                {
+                    let taken = aria::add_actions(&mut node, &aria.actions, !operable);
+                    if taken != 0 {
+                        self.virtual_reverse
+                            .insert(id, (native_id.to_string(), native_id.to_string(), taken));
+                    }
                 }
                 // `aria-expanded` on what a click opens and closes.
                 if operable
@@ -2870,6 +2883,81 @@ mod tests {
             event(&builder, request(virtual_ids["bar-1"], Action::Click, None)),
             None
         );
+    }
+
+    #[test]
+    fn a_node_takes_the_actions_its_aria_names_and_they_reach_the_app() {
+        let thumb = |id: &str, extra: serde_json::Value| {
+            let mut thumb = json!({"id":id,"kind":"view","focusable":true,"aria":{
+                "role":"slider","label":id,"valueNow":3,"valueMin":0,"valueMax":10,
+                "actions":["increment","decrement","setValue"]},"children":[]});
+            for (key, value) in extra.as_object().unwrap() {
+                if key == "aria" {
+                    thumb["aria"]
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(value.as_object().unwrap().clone());
+                } else {
+                    thumb[key] = value.clone();
+                }
+            }
+            thumb
+        };
+        let mut tree = Tree::new(node(json!({"id":"root","kind":"window","children":[
+            thumb("volume", json!({})),
+            thumb("off", json!({"disabled":true})),
+            thumb("held", json!({"aria":{"disabled":true}})),
+            {"id":"plain","kind":"view","focusable":true,"aria":{"role":"slider","label":"Plain","valueNow":1},"children":[]}
+        ]})));
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let by_id = built(&mut builder, &mut tree);
+        let request = |id: &str, action: Action, data: Option<accesskit::ActionData>| {
+            accesskit::ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: builder.ids[id],
+                data,
+            }
+        };
+        let event = |request: accesskit::ActionRequest| {
+            builder
+                .virtual_action(&request)
+                .map(|event| serde_json::to_value(&event).unwrap())
+        };
+
+        let volume = &by_id[&builder.ids["volume"]];
+        assert_eq!(volume.role(), Role::Slider);
+        assert_eq!(volume.numeric_value(), Some(3.0));
+        for action in [Action::Increment, Action::Decrement, Action::SetValue] {
+            assert!(volume.supports_action(action), "{action:?}");
+        }
+        assert_eq!(
+            event(request(
+                "volume",
+                Action::SetValue,
+                Some(accesskit::ActionData::NumericValue(7.0))
+            )),
+            Some(
+                json!({"type":"accessibleAction","id":"volume","node":"volume","action":"setValue","value":7.0})
+            )
+        );
+        assert_eq!(
+            event(request("volume", Action::Increment, None)),
+            Some(json!({"type":"accessibleAction","id":"volume","node":"volume","action":"increment"}))
+        );
+        assert_eq!(
+            event(request("volume", Action::Click, None)),
+            None,
+            "an action it does not name"
+        );
+        // Disabled, it takes none; `aria-disabled`, none of these; without `actions`, native's.
+        for id in ["off", "held", "plain"] {
+            let read = &by_id[&builder.ids[id]];
+            assert!(!read.supports_action(Action::SetValue), "{id}");
+            assert!(!read.supports_action(Action::Increment), "{id}");
+            assert_eq!(event(request(id, Action::Increment, None)), None, "{id}");
+        }
     }
 
     #[test]

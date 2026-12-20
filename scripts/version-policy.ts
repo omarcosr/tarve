@@ -11,6 +11,7 @@ export interface ProductVersionState {
   headless: string;
   svelte: string;
   router: string;
+  uiExtra: string;
   test: string;
   mcp: string;
   createTarve: string;
@@ -20,6 +21,7 @@ export interface ProductVersionState {
   bunHeadless: string;
   bunSvelte: string;
   bunRouter: string;
+  bunUiExtra: string;
   bunTest: string;
   bunMcp: string;
   bunCreateTarve: string;
@@ -108,6 +110,7 @@ const MANIFESTS = [
   { path: "packages/headless", key: "headless", lock: "bunHeadless" },
   { path: "packages/svelte", key: "svelte", lock: "bunSvelte" },
   { path: "packages/router", key: "router", lock: "bunRouter" },
+  { path: "packages/ui-extra", key: "uiExtra", lock: "bunUiExtra" },
   { path: "packages/test", key: "test", lock: "bunTest" },
   { path: "packages/mcp", key: "mcp", lock: "bunMcp" },
   { path: "packages/create-tarve", key: "createTarve", lock: "bunCreateTarve" },

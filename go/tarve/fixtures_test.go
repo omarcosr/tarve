@@ -374,6 +374,7 @@ var fixtures = map[string]func() Child{
 			Breadcrumb(Props{"items": []BreadcrumbItem{{Label: "A"}, {Label: "B"}}, "separator": Icon(Props{"name": "chevron-right"}), "style": S{"textDirection": "rtl"}}),
 			Pagination(Props{"id": "pages", "page": 5, "pageCount": 10, "onPageChange": func(int) {}}),
 			Calendar(Props{"id": "cal", "month": "2024-02", "value": "2024-02-29", "min": "2024-02-03", "weekStartsOn": 1, "isDateDisabled": func(date string) bool { return strings.HasSuffix(date, "10") }}),
+			Calendar(Props{"id": "span", "month": "2024-04", "rangeStart": "2024-03-28", "rangeEnd": "2024-04-03", "min": "2024-04-02", "autoFocus": true}),
 			DatePicker(Props{"id": "picker", "open": true, "month": "2024-03", "value": "2024-03-05"}),
 			Collapsible(Props{"id": "more", "open": true, "trigger": Text(nil, "More")}, Text(nil, "Hidden")),
 			Table(Props{"id": "people", "columns": []TableColumn{{Key: "name", Header: "Name", Field: "Name"}, {Key: "age", Header: "Age", Field: "Age", Width: 60, Align: "end"}},

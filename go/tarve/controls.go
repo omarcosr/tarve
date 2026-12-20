@@ -458,7 +458,7 @@ func Diff(p Props) *VNode {
 
 // TextArea props: value, placeholder, disabled, readOnly, maxLength, followTail, submitOnEnter, wrap ("soft" | "off"), inputMode,
 // enterKeyHint, autoCapitalize, autoCorrect, spellCheck, onChange(string), onSubmit(string),
-// onSelectionChange(TextSelection), style.
+// onSelectionChange(TextSelection), onPasteText(string) (as Input's), style.
 func TextArea(p Props) *VNode {
 	q := copyProps(p)
 	delete(q, "wrap")

@@ -28,6 +28,13 @@ export interface TextEditingProps {
    * the pointer, `setSelectionRange`, focus. Once per input, with where it ended up.
    */
   onSelectionChange?: (selection: TextSelectionRange) => void;
+  /**
+   * Text pasted into the field (its shortcut, the edit menu, the touch toolbar, a Linux middle
+   * press's PRIMARY selection), as the clipboard holds it: line breaks and tabs kept, which an Input leaves out. With it the paste puts nothing
+   * in the field: the handler does (`textField(id).insertText`, or `value`), as a DOM `paste`
+   * listener that calls `preventDefault()`.
+   */
+  onPasteText?: (text: string) => void;
 }
 
 /** `autoCorrect` and `spellCheck` as the booleans native takes; nothing when neither is set. */

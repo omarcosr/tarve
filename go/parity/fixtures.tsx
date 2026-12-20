@@ -376,6 +376,7 @@ export const fixtures: Record<string, () => unknown> = {
       <Breadcrumb items={[{ label: "A" }, { label: "B" }]} separator={<Icon name="chevron-right" />} style={{ textDirection: "rtl" }} />
       <Pagination id="pages" page={5} pageCount={10} onPageChange={() => {}} />
       <Calendar id="cal" month="2024-02" value="2024-02-29" min="2024-02-03" weekStartsOn={1} isDateDisabled={date => date.endsWith("10")} />
+      <Calendar id="span" month="2024-04" rangeStart="2024-03-28" rangeEnd="2024-04-03" min="2024-04-02" autoFocus />
       <DatePicker id="picker" open month="2024-03" value="2024-03-05" />
       <Collapsible id="more" open trigger={<Text>More</Text>}><Text>Hidden</Text></Collapsible>
       <Table id="people" columns={[{ key: "name", header: "Name", accessor: "name" }, { key: "age", header: "Age", accessor: "age", width: 60, align: "end" }]} data={[{ name: "Ann", age: 31 }, { name: "Bo", age: 0 }]} rowKey={row => row.name} onRowClick={() => {}} />

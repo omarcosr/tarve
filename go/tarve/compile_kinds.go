@@ -27,7 +27,7 @@ var handlerProps = set("onClick", "onMarkdownLink", "onToggleFile", "onShowMore"
 	"onPaste", "onValueChange", "onScroll", "onScrollPosition", "onVirtualListLayout", "onVirtualListScrollToItem", "onVirtualListFocus", "onEscape", "onKeyDown", "onBlur", "onFocus",
 	"onFocusEnter", "onFocusLeave", "onTypeAhead", "onCloseRequest", "onTransitionEnd", "onDragStart", "onDragMove", "onDragEnd", "onDragEnter", "onDragLeave", "onDrop", "onFileDragEnter", "onFileDragLeave", "onFileDrop", "onDataDragEnter", "onDataDragOver", "onDataDragLeave", "onDataDrop",
 	"onSize", "onPointerMove", "onPointerLeave", "onHover", "onError", "onPointerDown", "onPointerUp", "onPointerCancel", "onDoubleClick", "onWheel",
-	"onSelectionChange", "onAccessibleAction", "onLongPress", "onPinch", "onSurface", "onSceneLoad", "onSceneError")
+	"onSelectionChange", "onPasteText", "onAccessibleAction", "onLongPress", "onPinch", "onSurface", "onSceneLoad", "onSceneError")
 var inheritedFont = []string{"fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace", "wordBreak", "overflowWrap", "textIndent"}
 
 // inheritedFontSet is what a node passes to its descendants: the font, and CSS direction

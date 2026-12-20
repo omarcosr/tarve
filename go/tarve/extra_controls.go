@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -380,8 +381,10 @@ func calendarKeyTarget(from parsedDate, key string, weekStartsOn int, minimum, m
 }
 
 // Calendar props: month ("YYYY-MM"), value, min, max ("YYYY-MM-DD"), weekStartsOn (0–6),
-// disabled, isDateDisabled(func(string) bool), onValueChange(string), onMonthChange(string), id,
-// style and the base props.
+// disabled, isDateDisabled(func(string) bool), onValueChange(string), onMonthChange(string),
+// rangeStart and rangeEnd ("YYYY-MM-DD": the dates between them, both included, shown selected),
+// autoFocus (a day of month takes focus: value's, else rangeStart's, rangeEnd's, else the first
+// that can be picked), id, style and the base props.
 func Calendar(p Props) *VNode { return jsx(calendarType, p) }
 
 // Calendar renders where the compiler reaches it, so it has its own path and direction; it calls
@@ -396,12 +399,28 @@ func calendarView(p Props, at place) Child {
 	isDateDisabled, _ := p["isDateDisabled"].(func(string) bool)
 	onValueChange, _ := p["onValueChange"].(func(string))
 	onMonthChange, _ := p["onMonthChange"].(func(string))
+	// Given at all, as TypeScript's undefined is not: an empty one is no date.
+	rangeStart, hasStart := p["rangeStart"].(string)
+	rangeEnd, hasEnd := p["rangeEnd"].(string)
+	autoFocus := truthy(p["autoFocus"])
 	id, style := str(p, "id"), styleOf(p)
-	without(p, "month", "value", "min", "max", "weekStartsOn", "disabled", "isDateDisabled", "onValueChange", "onMonthChange", "style")
+	without(p, "month", "value", "min", "max", "weekStartsOn", "disabled", "isDateDisabled", "onValueChange", "onMonthChange", "rangeStart", "rangeEnd", "autoFocus", "style")
 	if id == "" {
 		delete(p, "id")
 	}
 	selected, minimum, maximum := validateCalendarInputs(month, value, minDate, maxDate, weekStartsOn)
+	var rangeFrom, rangeTo *time.Time
+	if hasStart {
+		from := parseCalendarDate(rangeStart, "Calendar rangeStart").serial
+		to := from
+		if hasEnd {
+			to = parseCalendarDate(rangeEnd, "Calendar rangeEnd").serial
+		}
+		if to.Before(from) {
+			panic("tarve: Calendar rangeStart must be before or equal to rangeEnd")
+		}
+		rangeFrom, rangeTo = &from, &to
+	}
 	base := id
 	if base == "" {
 		base = at.path
@@ -421,24 +440,50 @@ func calendarView(p Props, at place) Child {
 	for index := range leading {
 		cells = append(cells, blank("leading-"+strconv.Itoa(index)))
 	}
+	isBlocked := func(date string, serial time.Time) bool {
+		return truthy(disabled) || (minimum != nil && serial.Before(minimum.serial)) ||
+			(maximum != nil && serial.After(maximum.serial)) || (isDateDisabled != nil && isDateDisabled(date))
+	}
+	focusDate := ""
+	if autoFocus {
+		open := func(date string) bool {
+			return strings.HasPrefix(date, month) && !isBlocked(date, parseCalendarDate(date, "Calendar date").serial)
+		}
+		for _, date := range []string{value, rangeStart, rangeEnd} {
+			if open(date) {
+				focusDate = date
+				break
+			}
+		}
+		for day := 1; focusDate == "" && day <= daysInMonth; day++ {
+			if date := calendarDateString(time.Date(year, time.Month(monthNumber), day, 0, 0, 0, 0, time.UTC)); open(date) {
+				focusDate = date
+			}
+		}
+	}
 	for day := 1; day <= daysInMonth; day++ {
 		parsed := parsedDate{year, monthNumber, day, time.Date(year, time.Month(monthNumber), day, 0, 0, 0, 0, time.UTC)}
 		date := calendarDateString(parsed.serial)
-		blocked := truthy(disabled) || (minimum != nil && parsed.serial.Before(minimum.serial)) ||
-			(maximum != nil && parsed.serial.After(maximum.serial)) || (isDateDisabled != nil && isDateDisabled(date))
-		active := selected != nil && selected.serial.Equal(parsed.serial)
+		blocked := isBlocked(date, parsed.serial)
+		within := rangeFrom != nil && !parsed.serial.Before(*rangeFrom) && !parsed.serial.After(*rangeTo)
+		active := (selected != nil && selected.serial.Equal(parsed.serial)) ||
+			(within && (parsed.serial.Equal(*rangeFrom) || parsed.serial.Equal(*rangeTo)))
 		variant := "ghost"
 		if active {
 			variant = "default"
+		} else if within {
+			variant = "secondary"
 		}
 		color := T.Foreground
 		if blocked {
 			color = T.DisabledForeground
 		} else if active {
 			color = T.PrimaryForeground
+		} else if within {
+			color = T.SecondaryForeground
 		}
-		cells = append(cells, Pressable(Props{"key": date, "id": base + "-day-" + date, "disabled": blocked,
-			"control": S{"role": "gridcell", "label": date, "selected": active},
+		cell := Props{"key": date, "id": base + "-day-" + date, "disabled": blocked,
+			"control": S{"role": "gridcell", "label": date, "selected": active || within},
 			"onClick": func() {
 				if onValueChange != nil {
 					onValueChange(date)
@@ -457,7 +502,11 @@ func calendarView(p Props, at place) Child {
 			},
 			"style": merge(S{"width": 34, "minWidth": 34, "height": 34, "padding": 0, "align": "center", "justify": "center", "shrink": 0},
 				buttonVariants[variant], S{"disabled": S{"background": T.Disabled, "foreground": T.DisabledForeground}}),
-			"children": Text(Props{"size": 13, "weight": 500, "color": color, "children": day})}))
+			"children": Text(Props{"size": 13, "weight": 500, "color": color, "children": day})}
+		if date == focusDate {
+			cell["autoFocus"] = true
+		}
+		cells = append(cells, Pressable(cell))
 	}
 	for index := range trailing {
 		cells = append(cells, blank("trailing-"+strconv.Itoa(index)))
@@ -488,6 +537,14 @@ func calendarView(p Props, at place) Child {
 		}
 	}
 	navStyle := S{"width": 32, "minWidth": 32, "padding": 0}
+	grid := Props{"control": S{"role": "grid", "label": title}, "gap": 10, "children": []Child{
+		View(Props{"key": "weekdays", "control": S{"role": "row"}, "style": S{"display": "grid", "columns": 7, "gap": 4}, "children": weekdays}),
+		Column(Props{"key": "weeks", "gap": 4, "children": weeks}),
+	}}
+	// A range shown holds several selected days.
+	if rangeFrom != nil {
+		grid["aria"] = S{"multiselectable": true}
+	}
 	p["gap"] = 10
 	p["style"] = merge(S{"width": 270, "padding": 12, "background": T.Card, "borderWidth": 1, "borderColor": T.Border, "radius": RadiusMd}, style)
 	p["children"] = []Child{
@@ -496,10 +553,7 @@ func calendarView(p Props, at place) Child {
 			Text(sub("-label", Props{"size": 14, "weight": 600, "children": title})),
 			Button(sub("-next", Props{"variant": "ghost", "size": "sm", "disabled": disabled, "onClick": stepMonth(1), "style": navStyle, "children": "›"})),
 		}}),
-		Column(sub("-grid", Props{"control": S{"role": "grid", "label": title}, "gap": 10, "children": []Child{
-			View(Props{"key": "weekdays", "control": S{"role": "row"}, "style": S{"display": "grid", "columns": 7, "gap": 4}, "children": weekdays}),
-			Column(Props{"key": "weeks", "gap": 4, "children": weeks}),
-		}})),
+		Column(sub("-grid", grid)),
 	}
 	return Column(p)
 }

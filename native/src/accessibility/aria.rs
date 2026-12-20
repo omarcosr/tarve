@@ -492,6 +492,22 @@ pub(super) fn action_bit(action: Action) -> Option<(u8, &'static str)> {
         .map(|index| (1 << index, ACTIONS[index].1))
 }
 
+/// Adds the actions `names` gives that `node` may take to it, and gives back their bits:
+/// `aria-disabled`, it may take focus and be scrolled to, not be operated.
+pub(super) fn add_actions(node: &mut AccessNode, names: &[String], aria_disabled: bool) -> u8 {
+    let mut taken = 0;
+    for name in names {
+        if let Some(index) = ACTIONS.iter().position(|(_, known)| known == name)
+            && (!aria_disabled
+                || matches!(ACTIONS[index].0, Action::Focus | Action::ScrollIntoView))
+        {
+            node.add_action(ACTIONS[index].0);
+            taken |= 1 << index;
+        }
+    }
+    taken
+}
+
 /// A host's virtual nodes as it built them: what each is, for its actions.
 pub(super) struct VirtualHost<'a> {
     pub host: &'a str,
@@ -628,16 +644,7 @@ impl VirtualLevel<'_> {
                 node.set_disabled();
             }
             if host.enabled {
-                for name in &virtual_node.actions {
-                    // `aria-disabled`: it may take focus and be scrolled to, not be operated.
-                    if let Some(index) = ACTIONS.iter().position(|(_, known)| known == name)
-                        && (!aria_disabled
-                            || matches!(ACTIONS[index].0, Action::Focus | Action::ScrollIntoView))
-                    {
-                        node.add_action(ACTIONS[index].0);
-                        taken |= 1 << index;
-                    }
-                }
+                taken = add_actions(&mut node, &aria.actions, aria_disabled);
             }
             if !virtual_node.children.is_empty() {
                 node.set_children(

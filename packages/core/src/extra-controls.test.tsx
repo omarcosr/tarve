@@ -24,6 +24,7 @@ import { ContextMenu, DropdownMenu } from "./popups";
 import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
 import { compileTree } from "./reconciler";
 import { createTestRenderer } from "./test-renderer";
+import { lightTheme } from "./theme";
 
 /** Native as far as keys go: it sends a focused node's keys to its handlers and records the focus the app asks for. */
 class KeyBridge implements NativeBridge {
@@ -128,6 +129,26 @@ describe("extra controls", () => {
     expect(() => compileTree(<Window><Calendar month="2026-02" value="2026-02-30" /></Window>)).toThrow(RangeError);
     expect(() => compileTree(<Window><Calendar month="2026-09" min="2026-10-01" max="2026-09-01" /></Window>)).toThrow(RangeError);
     expect(() => compileTree(<Window><Calendar month="2026-09" weekStartsOn={7 as any} /></Window>)).toThrow(RangeError);
+  });
+
+  test("Calendar shows a date range selected, its ends filled, and autoFocus focuses a day of it", () => {
+    const tree = compileTree(<Window>
+      <Calendar id="span" month="2024-04" rangeStart="2024-03-28" rangeEnd="2024-04-03" min="2024-04-02" autoFocus />
+    </Window>);
+    const day = (date: string) => tree.nodes.get(`span-day-${date}`)!;
+    expect(["2024-04-01", "2024-04-02", "2024-04-03", "2024-04-04"].map(date => day(date).control?.selected)).toEqual([true, true, true, false]);
+    expect(day("2024-04-03").style.background).toBe(lightTheme.colors.primary);
+    expect(day("2024-04-02").style.background).toBe(lightTheme.colors.secondary);
+    expect(day("2024-04-04").style.background).not.toBe(lightTheme.colors.secondary);
+    // The range's start is in March and April 1 is before min: the first of its days that can be picked.
+    expect(tree.autoFocus).toEqual(["span-day-2024-04-03"]);
+    // Several days selected: the grid reads as multiselectable; one date alone does not.
+    expect(tree.nodes.get("span-grid")!.aria?.multiselectable).toBe(true);
+    const first = compileTree(<Window><Calendar id="c" month="2024-04" min="2024-04-02" autoFocus /></Window>);
+    expect(first.autoFocus).toEqual(["c-day-2024-04-02"]);
+    expect(first.nodes.get("c-grid")!.aria?.multiselectable).toBeUndefined();
+    expect(compileTree(<Window><Calendar id="c" month="2024-04" rangeStart="2024-04-02" /></Window>).autoFocus ?? []).toEqual([]);
+    expect(() => compileTree(<Window><Calendar month="2024-04" rangeStart="2024-04-05" rangeEnd="2024-04-04" /></Window>)).toThrow(RangeError);
   });
 
   test("Calendar reads as a date grid: weekday column headers, then a row of seven gridcells per week", () => {

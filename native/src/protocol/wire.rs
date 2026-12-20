@@ -207,6 +207,7 @@ node_props! {
     "autoCorrect" => hints auto_correct,
     "spellCheck" => hints spell_check,
     "reportSelection" => hints report_selection,
+    "reportPaste" => hints report_paste,
     "dataDropTarget" => extra data_drop_target,
     "dropEffect" => extra drop_effect,
     "reportTypeAhead" => extra report_type_ahead,

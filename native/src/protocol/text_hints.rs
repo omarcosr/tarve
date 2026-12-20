@@ -77,6 +77,8 @@ pub struct TextHints {
     pub spell_check: Option<bool>,
     /// Emit `selectionChange` when its selection or caret moves while it has focus.
     pub report_selection: bool,
+    /// A paste of text puts nothing in it: `paste` takes the text to the app.
+    pub report_paste: bool,
 }
 
 impl TextHints {
@@ -87,9 +89,10 @@ impl TextHints {
         auto_correct: None,
         spell_check: None,
         report_selection: false,
+        report_paste: false,
     };
 
-    /// Whether the app set any keyboard hint (`report_selection` is none).
+    /// Whether the app set any keyboard hint (`report_selection` and `report_paste` are none).
     pub fn keyboard(&self) -> bool {
         self.input_mode.is_some()
             || self.enter_key_hint.is_some()

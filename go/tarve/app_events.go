@@ -220,6 +220,12 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 		if f, ok := h("onKeyDown").(func(string)); ok {
 			run(kind, func() { f(str("key")) })
 		}
+	case "paste":
+		if text, ok := ev["text"].(string); ok {
+			if f, ok := h("onPasteText").(func(string)); ok {
+				run(kind, func() { f(text) })
+			}
+		}
 	case "selectionChange":
 		if f, ok := h("onSelectionChange").(func(TextSelection)); ok {
 			selection := TextSelection{Start: int(fnum(ev["start"])), End: int(fnum(ev["end"])), Direction: str("direction")}

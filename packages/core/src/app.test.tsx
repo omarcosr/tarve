@@ -824,6 +824,28 @@ describe("controlled native reconciliation", () => {
     app.close();
   });
 
+  test("onPasteText has native report a text field's pastes, and the text pasted reaches it, not onPaste", async () => {
+    const bridge = new FakeBridge();
+    const texts: string[] = [];
+    const pasted: unknown[] = [];
+    const app = createApp(() => (
+      <Window>
+        <Input id="tags" onPasteText={text => texts.push(text)} onPaste={payload => pasted.push(payload)} />
+        <Input id="plain" />
+      </Window>
+    ), { bridge });
+    await app.ready;
+    const find = (node: SceneDocument["root"], id: string): SceneDocument["root"] | undefined =>
+      node.id === id ? node : node.children.map(child => find(child, id)).find(Boolean);
+    expect([find(bridge.document!.root, "tags")?.reportPaste, find(bridge.document!.root, "plain")?.reportPaste]).toEqual([true, undefined]);
+    bridge.emit({ type: "paste", id: "tags", text: "a\nb\tc" });
+    bridge.emit({ type: "paste", id: "tags", files: ["C:\\tmp\\a.png"] });
+    await Bun.sleep(0);
+    expect(texts).toEqual(["a\nb\tc"]);
+    expect(pasted).toEqual([{ kind: "files", files: ["C:\\tmp\\a.png"] }]);
+    app.close();
+  });
+
   test("reverts a native slider edit when controlled state stays unchanged", async () => {
     const bridge = new FakeBridge();
     let value = 20;

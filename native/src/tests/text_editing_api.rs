@@ -461,3 +461,17 @@ fn a_middle_press_pastes_the_primary_selection_at_the_pointer() {
         "a field without focus takes no paste"
     );
 }
+
+#[test]
+fn a_middle_press_on_a_field_that_reports_pastes_hands_the_app_the_primary_selection() {
+    let mut tree = fields(vec![input("target", "ab", json!({"reportPaste": true}))]);
+    let rect = tree.entries["target"].rect;
+    tree.pointer_move(rect.x0 + 20.0, (rect.y0 + rect.y1) / 2.0);
+    let (target, _) = tree.primary_paste_target();
+    assert_eq!(target.as_deref(), Some("target"));
+    assert_eq!(
+        tree.paste_primary("target", "one\ttwo"),
+        vec![json!({"type":"paste", "id":"target", "text":"one\ttwo"})]
+    );
+    assert_eq!(value(&tree, "target"), "ab", "the field takes none of it");
+}
