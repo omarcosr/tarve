@@ -28,7 +28,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 pub(crate) use style_validation::*;
 pub use text_hints::{SelectMode, SelectionDirection};
 
-pub const VERSION: u32 = 72;
+pub const VERSION: u32 = 73;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
