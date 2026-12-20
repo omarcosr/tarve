@@ -249,6 +249,14 @@ jobs:
           bun run test:package-clean
           bun run test:release-policy
 
+      # Its scenarios play an animation in a shown window of the Tarve library: on a virtual X display.
+      - name: Lottie plugin (formatting, lint, native tests, Bun scenarios)
+        run: |
+          cargo fmt --manifest-path plugins/lottie/native/Cargo.toml -- --check
+          bun run lint:plugin:lottie
+          bun run build:native
+          xvfb-run -a -s "-screen 0 1920x1080x24" bun run test:plugin:lottie
+
       # Real-window smokes on a virtual X display. OS keystroke injection is
       # Windows-only, so the editor smoke uses the debug input channel here.
       - name: Real-window smoke tests

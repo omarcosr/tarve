@@ -2143,11 +2143,17 @@ impl App {
             })
         };
         let surfaces = {
-            // Producers hand swap chains over from their own threads.
-            let proxy = std::sync::Mutex::new(command_proxy);
+            // Producers hand swap chains over and ask for frames from their own threads.
+            let proxy = std::sync::Mutex::new(command_proxy.clone());
+            let requests = std::sync::Mutex::new(command_proxy);
             crate::surface::Surfaces::new(move || {
                 if let Ok(proxy) = proxy.lock() {
                     proxy.send(Command::SurfaceWake);
+                }
+            })
+            .on_frame_request(move || {
+                if let Ok(proxy) = requests.lock() {
+                    proxy.send(Command::SurfaceFrameRequest);
                 }
             })
         };
@@ -2239,6 +2245,7 @@ impl App {
             videos,
             surfaces,
             surfaces_waiting: false,
+            surface_pictures_at: None,
             scenes: crate::scene3d::Scenes::new(),
             scene_frame_at: None,
             remote_images,
@@ -2550,6 +2557,8 @@ struct App {
     surfaces: crate::surface::Surfaces,
     /// Surfaces wait for the GPU renderer: sync them on the next frame even without changes.
     surfaces_waiting: bool,
+    /// When pictures of producers pacing themselves show: the display frame after they came.
+    surface_pictures_at: Option<Instant>,
     /// `<scene>` elements: their 3D worlds and the pictures they render.
     scenes: crate::scene3d::Scenes,
     /// While a scene moves by itself: when its next frame is due if nothing draws first.
@@ -3359,6 +3368,87 @@ impl App {
         let delta_ms = (next_ms - self.tree.motion_time_ms()).max(0.0);
         Some(now + Duration::from_secs_f64(delta_ms / 1000.0))
     }
+    /// Whether `<surface>` producers' frames come: the window presents frames and can be seen.
+    fn surfaces_shown(&self) -> bool {
+        let visible = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_visible() != Some(false));
+        !self.occluded
+            && frames_come(
+                self.parked,
+                self.minimized(),
+                matches!(self.graphics, GraphicsState::Ready(_)),
+                visible,
+            )
+    }
+    /// The display frames `<surface>` producers' frames come in: the motion clock's.
+    fn display_frames(&self) -> crate::surface::DisplayFrames {
+        crate::surface::DisplayFrames {
+            epoch: self.motion_epoch,
+            frame_ms: self.tree.motion_frame_ms(),
+        }
+    }
+    /// When the display frame starts that a frame a `<surface>` producer asked for is due in, of
+    /// the surfaces on screen.
+    fn surface_frame_deadline(&self) -> Option<Instant> {
+        if !self.surfaces_shown() {
+            return None;
+        }
+        let tree = &self.tree;
+        self.surfaces
+            .frame_deadline(self.display_frames(), |id| tree.surface_painted(id))
+    }
+    /// A swap chain came or went (the next frame places its layer and hole), or producers
+    /// presented pictures: the next frame shows them.
+    fn show_surface_pictures(&mut self) {
+        self.surface_pictures_at = None;
+        let mut pictures = false;
+        for (id, picture) in self.surfaces.take_frames() {
+            pictures = true;
+            let image = vello::peniko::ImageData {
+                data: vello::peniko::Blob::new(Arc::new(picture.rgba)),
+                format: vello::peniko::ImageFormat::Rgba8,
+                alpha_type: vello::peniko::ImageAlphaType::Alpha,
+                width: picture.width,
+                height: picture.height,
+            };
+            self.tree.set_surface_frame(&id, Some(image), false);
+        }
+        // GL pictures: already on the GPU; the frame copies them into Vello's atlas.
+        #[cfg(all(target_os = "linux", feature = "vello-gpu"))]
+        for picture in self.surfaces.take_gl() {
+            pictures = true;
+            if let GraphicsState::Ready(graphics) = &mut self.graphics {
+                if let Some(old) = &picture.replaced {
+                    graphics.override_image(old, None);
+                }
+                graphics.override_image(&picture.image, Some(picture.texture));
+            }
+            self.tree
+                .set_surface_frame(&picture.id, Some(picture.image), false);
+        }
+        // New pictures repaint their surfaces alone; a swap chain that came or went, the frame.
+        self.tree.dirty.paint = true;
+        self.tree.dirty.full_paint |= !pictures;
+        self.redraw();
+    }
+    /// The `frame` events of the `<surface>`s on screen whose producers' frames are due.
+    fn emit_surface_frames(&mut self, now: Instant) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if !self.surfaces_shown() {
+            return;
+        }
+        let scale = self.content_scale(window);
+        let display = self.display_frames();
+        let tree = &self.tree;
+        let events = self
+            .surfaces
+            .take_due_frames(now, display, scale, |id| tree.surface_painted(id));
+        self.emit(events);
+    }
     fn minimized(&self) -> bool {
         self.window.as_ref().is_some_and(|window| {
             let size = window.inner_size();
@@ -3686,6 +3776,8 @@ impl App {
         let scene_at = self
             .scene_frame_at
             .filter(|_| !self.parked && !self.occluded && !self.minimized());
+        let surface_frame_at = self.surface_frame_deadline();
+        let surface_pictures_at = self.surface_pictures_at;
         let media_at = self.media.deadline();
         #[cfg(target_os = "android")]
         let media_at = media_at
@@ -3717,6 +3809,8 @@ impl App {
             motion_at,
             frame_callbacks_at,
             scene_at,
+            surface_frame_at,
+            surface_pictures_at,
             media_at,
             video_at,
             startup_trim_at,
@@ -5926,35 +6020,15 @@ impl ApplicationHandler<Command> for App {
                     self.events.push(error(message));
                 }
             }
-            Command::SurfaceWake => {
-                // A swap chain came or went (the next frame places its layer and hole), or
-                // producers presented pictures.
-                for (id, picture) in self.surfaces.take_frames() {
-                    let image = vello::peniko::ImageData {
-                        data: vello::peniko::Blob::new(Arc::new(picture.rgba)),
-                        format: vello::peniko::ImageFormat::Rgba8,
-                        alpha_type: vello::peniko::ImageAlphaType::Alpha,
-                        width: picture.width,
-                        height: picture.height,
-                    };
-                    self.tree.set_surface_frame(&id, Some(image), false);
-                }
-                // GL pictures: already on the GPU; the frame copies them into Vello's atlas.
-                #[cfg(all(target_os = "linux", feature = "vello-gpu"))]
-                for picture in self.surfaces.take_gl() {
-                    if let GraphicsState::Ready(graphics) = &mut self.graphics {
-                        if let Some(old) = &picture.replaced {
-                            graphics.override_image(old, None);
-                        }
-                        graphics.override_image(&picture.image, Some(picture.texture));
-                    }
-                    self.tree
-                        .set_surface_frame(&picture.id, Some(picture.image), false);
-                }
-                self.tree.dirty.paint = true;
-                self.tree.dirty.full_paint = true;
-                self.redraw();
+            Command::SurfaceFrameRequest => self.sync_control_flow(event_loop),
+            // Producers pacing themselves present at their own rate, each when it is ready: what
+            // they present within one display frame shows in the next one, together.
+            Command::SurfaceWake if self.surfaces.only_paced_pictures() => {
+                let next = self.display_frames().next(Instant::now());
+                self.surface_pictures_at.get_or_insert(next);
+                self.sync_control_flow(event_loop);
             }
+            Command::SurfaceWake => self.show_surface_pictures(),
             Command::Canvas { id, canvas } => match self.tree.set_canvas(&id, &canvas) {
                 Ok(()) => self.redraw(),
                 Err(message) => self.events.push(error(message)),
@@ -6707,6 +6781,10 @@ impl ApplicationHandler<Command> for App {
             && self.scene_frame_at.is_some_and(|at| at <= now);
         if scene_due {
             self.scene_frame_at = None;
+        }
+        self.emit_surface_frames(now);
+        if self.surface_pictures_at.is_some_and(|at| at <= now) {
+            self.show_surface_pictures();
         }
         #[cfg(any(target_os = "android", target_os = "windows"))]
         self.touch_long_press_due(event_loop, now);

@@ -1451,7 +1451,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         if (event.type === "motionComplete") update();
         else restoreCommitted();
       }
-      else if (handled || optimisticEdit) update();
+      // A producer's `frame` is its clock, as a frame callback is: it renders nothing by itself.
+      else if ((handled && !(event.type === "surface" && event.event === "frame")) || optimisticEdit) update();
     }
   }
 

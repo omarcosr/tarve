@@ -1,0 +1,6 @@
+The files in this folder come from LottieFiles/test-files
+(https://github.com/LottieFiles/test-files/tree/ba025450fad1441f4194a62c69e00f1d5913a533/data),
+whose data/ folder is dedicated to the public domain under CC0 1.0 Universal
+(https://creativecommons.org/publicdomain/zero/1.0/). Each <name>.json is a Lottie animation and
+each <name>@<frame>.png the frame After Effects rendered (the test files' <name>-<frame>.png),
+unchanged but for the file names.

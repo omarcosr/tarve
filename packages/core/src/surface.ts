@@ -24,6 +24,13 @@ import { surfaceGlSymbols, surfacePresentSymbol } from "./bridge/binding";
  * - `X11Window` (Linux on X11 with `native`): a child window the producer draws into (libmpv's `wid`),
  *   GPU all the way, but above the UI: nothing draws over its box.
  *
+ * With `frames` a surface is `TarveFrames` on every renderer. A native producer paces itself with
+ * `tarve_surface_request_frame(handle, delayUs)`: the surface gets a `frame` event at the start of the
+ * display frame that time falls in, with every other producer due in it (their pictures show in
+ * the next one together), once the surface shows (its window shown, not minimized or covered, and
+ * its box drawn on screen) and the last picture presented has been shown. A `frame` event renders
+ * nothing by itself, as a frame callback; a new picture repaints the surface alone.
+ *
  * Children (controls, subtitles) and anything above it draw on top, except over an `X11Window`.
  */
 export interface SurfaceEvent {
@@ -62,6 +69,11 @@ export interface SurfaceProps extends BaseProps, FocusProps {
   onKeyDown?: (key: string) => void;
   /** Linux on X11: an `X11Window` child the producer draws into instead of frames (faster; above the UI). */
   native?: boolean;
+  /**
+   * `TarveFrames` whatever the renderer: pictures with transparency the UI composes in its frame,
+   * where the D3D11 renderer would give a swap chain under the UI and Linux's Vulkan renderer GL images.
+   */
+  frames?: boolean;
 }
 
 /** `<surface>` as a component. */

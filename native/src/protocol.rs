@@ -616,6 +616,9 @@ pub struct NodeExtra {
     pub fit: String,
     /// An animated image holds the frame it shows instead of playing.
     pub paused: bool,
+    /// `<surface>`: pictures the UI composes (`TarveFrames`) whatever the renderer, instead of
+    /// a swap chain under the UI or GL images.
+    pub frames: bool,
     pub svg: String,
     pub canvas: Option<Box<CanvasPayload>>,
     pub value: Option<String>,
@@ -668,6 +671,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     image: None,
     fit: String::new(),
     paused: false,
+    frames: false,
     svg: String::new(),
     canvas: None,
     value: None,
@@ -1088,6 +1092,8 @@ struct NodeJson {
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
+    pub frames: bool,
+    #[serde(default)]
     pub native: bool,
     #[serde(default)]
     pub svg: String,
@@ -1224,6 +1230,7 @@ impl From<NodeJson> for Node {
             image: json.image,
             fit: json.fit,
             paused: json.paused,
+            frames: json.frames,
             svg: json.svg,
             canvas: json.canvas,
             value: json.value,
@@ -1325,6 +1332,8 @@ struct NodeJsonRef<'a> {
     fit: &'a str,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     paused: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    frames: bool,
     native: bool,
     svg: &'a str,
     canvas: &'a Option<Box<CanvasPayload>>,
@@ -1414,6 +1423,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             image: &extra.image,
             fit: &extra.fit,
             paused: extra.paused,
+            frames: extra.frames,
             native: node.native,
             svg: &extra.svg,
             canvas: &extra.canvas,
@@ -2385,6 +2395,10 @@ pub enum Command {
     /// A producer handed a `<surface>` a new swap chain: show it.
     #[serde(skip)]
     SurfaceWake,
+    /// A producer asked for a `<surface>` `frame` event (`tarve_surface_request_frame`): wait
+    /// until it is due.
+    #[serde(skip)]
+    SurfaceFrameRequest,
     /// `app.canvas(id)`: a list the `<canvas>` `id` draws on its bitmap (`Tree::set_canvas`).
     Canvas {
         id: String,

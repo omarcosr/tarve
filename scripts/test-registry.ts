@@ -155,6 +155,10 @@ export const SCENARIOS: Scenario[] = [
   bun("txiki-apps", "scripts/smoke-txiki-apps.ts", ["runtime", "txiki", "examples", "slow"], { ...ex, timeoutMs: 90 * 60_000, script: "smoke:txiki-apps" }),
   bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
   bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),
+  // @tarve/plugin-lottie's scenarios on Node.js and txiki.js (Bun: bun run test:plugin:lottie).
+  bun("plugin-lottie", "plugins/lottie/scripts/runtimes-smoke.ts", ["plugin", "runtime", "node", "txiki", "slow"], {
+    platforms: ["win32", "linux"], setup: ["build:plugin:lottie"], script: "smoke:plugin:lottie",
+  }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),

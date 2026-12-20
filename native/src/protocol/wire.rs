@@ -213,6 +213,7 @@ node_props! {
     "paused" => extra paused,
     "layout" => extra layout,
     "aria" => extra aria,
+    "frames" => extra frames,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

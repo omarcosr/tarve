@@ -10,11 +10,13 @@
 //!   shows on top. The producer calls `SetSwapChain` on the handle as on a XAML panel, or the
 //!   app hands over an `IDXGISwapChain*` it exposes (libmpv's `display-swapchain`) with the
 //!   `surface` command's `attach` action.
-//! - `TarveFrames` (Linux on X11 and Wayland, any renderer, and wherever there is no swap
-//!   chain host): the producer hands pictures to `tarve_surface_present` (this library's C ABI,
-//!   any thread) or `app.surface(id).present`; the UI composes them as part of its frame, so
-//!   everything — clips, rounded corners, transforms, controls drawn over it — applies, as a
-//!   toolkit embedding libmpv's render API does.
+//! - `TarveFrames` (Linux on X11 and Wayland, any renderer, wherever there is no swap chain
+//!   host, and every surface asking for `frames`): the producer hands pictures to
+//!   `tarve_surface_present` (this library's C ABI, any thread) or `app.surface(id).present`;
+//!   the UI composes them as part of its frame, so everything — transparency, clips, rounded
+//!   corners, transforms, controls drawn over it — applies, as a toolkit embedding libmpv's
+//!   render API does. `tarve_surface_request_frame` paces a producer: a `frame` event once a
+//!   delay passed and the surface shows.
 //! - `X11Window` (Linux on X11, `<surface native>`): a child window of the app's window,
 //!   moved and sized with layout, the producer draws into (libmpv's `wid`, GL/Vulkan on it).
 //!   Fastest on X11, but a native child view: it shows above the UI drawn over its box.
@@ -22,6 +24,7 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// What the window can give a surface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,11 +55,16 @@ enum Mode {
 }
 
 impl Host {
+    /// How a surface asking for a `native` view or for `frames` presents here.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    fn mode(self, native: bool) -> Option<Mode> {
+    fn mode(self, native: bool, frames: bool) -> Option<Mode> {
         match self {
+            // Frames need no renderer to wait for.
+            Host::Pending if frames => Some(Mode::Frames),
             Host::Pending => None,
             Host::Frames => Some(Mode::Frames),
+            #[cfg(target_os = "windows")]
+            Host::Composition if frames => Some(Mode::Frames),
             #[cfg(target_os = "windows")]
             Host::Composition => Some(Mode::Composition),
             #[cfg(target_os = "linux")]
@@ -125,6 +133,8 @@ impl Presenter {
 pub(crate) struct Surfaces {
     entries: HashMap<String, Entry>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Wakes the loop for a producer's frame request (`tarve_surface_request_frame`).
+    schedule: Arc<dyn Fn() + Send + Sync>,
     #[cfg(target_os = "linux")]
     x11: Option<Arc<x11rb::rust_connection::RustConnection>>,
     /// The Vulkan device GL surfaces export images from, its serial, and why GL cannot be used.
@@ -147,6 +157,28 @@ fn size(bounds: [i32; 4]) -> (u32, u32) {
     (bounds[2].max(0) as u32, bounds[3].max(0) as u32)
 }
 
+/// The display frames' grid, the motion clock's: one starts every `frame_ms` from `epoch`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DisplayFrames {
+    pub epoch: Instant,
+    pub frame_ms: f64,
+}
+
+impl DisplayFrames {
+    /// The start of the next display frame after `at`.
+    pub(crate) fn next(self, at: Instant) -> Instant {
+        crate::runtime::scene_frame_deadline(self.epoch, at, self.frame_ms)
+    }
+
+    /// The start of the display frame `at` falls in.
+    fn start(self, at: Instant) -> Instant {
+        let next = self.next(at);
+        next.checked_sub(std::time::Duration::from_secs_f64(self.frame_ms / 1000.0))
+            .unwrap_or(next)
+            .min(at)
+    }
+}
+
 fn event(id: &str, name: &str, bounds: [i32; 4], scale: f64) -> Value {
     let (width, height) = size(bounds);
     json!({
@@ -164,6 +196,7 @@ impl Surfaces {
         Self {
             entries: HashMap::new(),
             wake: Arc::new(wake),
+            schedule: Arc::new(|| {}),
             #[cfg(target_os = "linux")]
             x11: None,
             #[cfg(all(target_os = "linux", feature = "vello-gpu"))]
@@ -217,11 +250,12 @@ impl Surfaces {
         std::mem::take(&mut self.released)
     }
 
-    /// Frames become GL where the device allows it.
-    #[allow(unused_mut)]
-    fn upgrade(&self, mut mode: Mode) -> Mode {
+    /// Frames become GL where the device allows it, unless the surface asked for frames.
+    #[allow(unused_mut, unused_variables)]
+    fn upgrade(&self, mut mode: Mode, frames: bool) -> Mode {
         #[cfg(all(target_os = "linux", feature = "vello-gpu"))]
         if mode == Mode::Frames
+            && !frames
             && let Some((_, serial)) = &self.gl
         {
             mode = Mode::Gl(*serial);
@@ -288,7 +322,7 @@ impl Surfaces {
     ) -> Result<(Presenter, String, &'static str), String> {
         match mode {
             Mode::Frames => {
-                let slot = frames::register(self.wake.clone());
+                let slot = frames::register(self.wake.clone(), self.schedule.clone());
                 let handle = slot.handle().to_string();
                 Ok((Presenter::Frames(slot), handle, "TarveFrames"))
             }
@@ -366,19 +400,22 @@ impl Surfaces {
     }
 
     /// Follows the tree's surfaces (`boxes`: device pixels, and whether it asks for a native
-    /// view): a new one is `ready`; one whose way of presenting changes (the GPU renderer gave
-    /// way to the CPU, `native` toggled) is `ready` again with its new handle; a resized one
-    /// reports `resize`; a removed one `destroyed` (its presenter goes).
+    /// view and for frames): a new one is `ready`; one whose way of presenting changes (the GPU
+    /// renderer gave way to the CPU, `native` or `frames` toggled) is `ready` again with its new
+    /// handle; a resized one reports `resize`; a removed one `destroyed` (its presenter goes).
     pub(crate) fn sync(
         &mut self,
-        boxes: Vec<(String, [i32; 4], bool)>,
+        boxes: Vec<(String, [i32; 4], bool, bool)>,
         scale: f64,
         host: Host,
     ) -> Vec<Value> {
         let mut events = Vec::new();
         let mut seen = std::collections::HashSet::with_capacity(boxes.len());
-        for (id, bounds, native) in boxes {
-            let Some(mode) = host.mode(native).map(|mode| self.upgrade(mode)) else {
+        for (id, bounds, native, frames) in boxes {
+            let Some(mode) = host
+                .mode(native, frames)
+                .map(|mode| self.upgrade(mode, frames))
+            else {
                 // Not announced yet: it is announced once the renderer is known.
                 continue;
             };
@@ -452,6 +489,70 @@ impl Surfaces {
         events
     }
 
+    /// How a producer's frame request wakes the loop (it follows the request's deadline).
+    pub(crate) fn on_frame_request(mut self, schedule: impl Fn() + Send + Sync + 'static) -> Self {
+        self.schedule = Arc::new(schedule);
+        self
+    }
+
+    /// When the display frame starts that the earliest frame a producer asked for is due in, of
+    /// the surfaces `shown` holds on screen.
+    pub(crate) fn frame_deadline(
+        &self,
+        display: DisplayFrames,
+        shown: impl Fn(&str) -> bool,
+    ) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter(|(id, _)| shown(id))
+            .filter_map(|(_, entry)| match &entry.presenter {
+                Presenter::Frames(slot) if slot.waiting().is_none() => slot.frame_at(),
+                _ => None,
+            })
+            .min()
+            .map(|due| display.start(due))
+    }
+
+    /// `frame` events of the surfaces `shown` holds on screen whose asked-for frame is due by
+    /// the next display frame after `now`: producers due within one display frame draw together,
+    /// and what they present shows in that frame, one repaint. A surface off screen keeps its
+    /// request until it shows, and one whose last picture is not shown yet until it is: a
+    /// producer draws no frame that would replace it unseen.
+    pub(crate) fn take_due_frames(
+        &self,
+        now: Instant,
+        display: DisplayFrames,
+        scale: f64,
+        shown: impl Fn(&str) -> bool,
+    ) -> Vec<Value> {
+        let by = display.next(now);
+        self.entries
+            .iter()
+            .filter(|(id, _)| shown(id))
+            .filter_map(|(id, entry)| match &entry.presenter {
+                Presenter::Frames(slot) if slot.waiting().is_none() && slot.take_due(by) => {
+                    Some(event(id, "frame", entry.bounds, scale))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the pictures waiting all come from producers that pace themselves
+    /// (`tarve_surface_request_frame`): false when none waits.
+    pub(crate) fn only_paced_pictures(&self) -> bool {
+        let mut waiting = self
+            .entries
+            .values()
+            .filter_map(|entry| match &entry.presenter {
+                Presenter::Frames(slot) => slot.waiting(),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })
+            .peekable();
+        waiting.peek().is_some() && waiting.all(|paced| paced)
+    }
+
     /// The pictures producers presented since the last call, by node id.
     pub(crate) fn take_frames(&self) -> Vec<(String, frames::Picture)> {
         self.entries
@@ -518,8 +619,9 @@ impl Surfaces {
 /// `TarveFrames`: producers hand pictures over by handle, from any thread.
 pub(crate) mod frames {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, Weak};
+    use std::time::{Duration, Instant};
 
     /// A picture as the renderer draws it: RGBA, straight alpha, rows packed.
     pub(crate) struct Picture {
@@ -531,18 +633,30 @@ pub(crate) mod frames {
     pub(crate) struct Slot {
         handle: u64,
         picture: Mutex<Option<Picture>>,
+        /// When the frame the producer asked for (`tarve_surface_request_frame`) is due.
+        frame_at: Mutex<Option<Instant>>,
+        /// The producer paces itself (it asked for a frame).
+        paced: AtomicBool,
         wake: Arc<dyn Fn() + Send + Sync>,
+        /// Wakes the loop to follow a new frame request: nothing to paint.
+        schedule: Arc<dyn Fn() + Send + Sync>,
     }
 
     static SLOTS: Mutex<Option<HashMap<u64, Weak<Slot>>>> = Mutex::new(None);
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
-    pub(crate) fn register(wake: Arc<dyn Fn() + Send + Sync>) -> Arc<Slot> {
+    pub(crate) fn register(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        schedule: Arc<dyn Fn() + Send + Sync>,
+    ) -> Arc<Slot> {
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(Slot {
             handle,
             picture: Mutex::new(None),
+            frame_at: Mutex::new(None),
+            paced: AtomicBool::new(false),
             wake,
+            schedule,
         });
         SLOTS
             .lock()
@@ -552,6 +666,14 @@ pub(crate) mod frames {
         slot
     }
 
+    fn lookup(handle: u64) -> Option<Arc<Slot>> {
+        SLOTS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .and_then(|slots| slots.get(&handle)?.upgrade())
+    }
+
     impl Slot {
         pub(crate) fn handle(&self) -> u64 {
             self.handle
@@ -559,6 +681,55 @@ pub(crate) mod frames {
 
         pub(crate) fn take(&self) -> Option<Picture> {
             self.picture.lock().ok()?.take()
+        }
+
+        /// A picture waits, and how its producer presents: `Some(paced)`.
+        pub(crate) fn waiting(&self) -> Option<bool> {
+            let picture = self.picture.lock().ok()?;
+            picture
+                .is_some()
+                .then(|| self.paced.load(Ordering::Relaxed))
+        }
+
+        /// When the frame its producer asked for is due.
+        pub(crate) fn frame_at(&self) -> Option<Instant> {
+            *self.frame_at.lock().ok()?
+        }
+
+        /// Whether the frame its producer asked for is due by `now`: the request is taken.
+        pub(crate) fn take_due(&self, now: Instant) -> bool {
+            let Ok(mut at) = self.frame_at.lock() else {
+                return false;
+            };
+            let due = at.is_some_and(|at| at <= now);
+            if due {
+                *at = None;
+            }
+            due
+        }
+    }
+
+    /// Asks for a `frame` event of surface `handle` once `delay` has passed; a newer request
+    /// replaces the one waiting.
+    pub(crate) fn request_frame(handle: u64, delay: Duration) -> Result<(), i32> {
+        let slot = lookup(handle).ok_or(-1)?;
+        *slot.frame_at.lock().map_err(|_| -3)? = Some(Instant::now() + delay);
+        slot.paced.store(true, Ordering::Relaxed);
+        (slot.schedule)();
+        Ok(())
+    }
+
+    /// Asks for a `frame` event of the `<surface>` whose `TarveFrames` handle is `handle` at the
+    /// start of the display frame `delay_us` microseconds from now falls in (with every other
+    /// producer due in it), once the surface shows: its window is shown and not minimized, the
+    /// last frame drew its box on screen, and showed the last picture presented.
+    /// A newer request replaces the one waiting. Any thread. 0 on success, -1 when the surface
+    /// is gone.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tarve_surface_request_frame(handle: u64, delay_us: u64) -> i32 {
+        match request_frame(handle, Duration::from_micros(delay_us)) {
+            Ok(()) => 0,
+            Err(code) => code,
         }
     }
 
@@ -597,12 +768,7 @@ pub(crate) mod frames {
         if stride < row || pixels.len() < stride * (height as usize - 1) + row {
             return Err(-2);
         }
-        let slot = SLOTS
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .and_then(|slots| slots.get(&handle)?.upgrade())
-            .ok_or(-1)?;
+        let slot = lookup(handle).ok_or(-1)?;
         let mut rgba = Vec::with_capacity(row * height as usize);
         for y in 0..height as usize {
             let line = &pixels[y * stride..y * stride + row];
@@ -892,7 +1058,7 @@ mod tests {
     fn surfaces_report_ready_resize_and_destroyed() {
         let mut surfaces = Surfaces::new(|| {});
         let events = surfaces.sync(
-            vec![("player".into(), [0, 0, 640, 360], false)],
+            vec![("player".into(), [0, 0, 640, 360], false, false)],
             1.5,
             Host::Frames,
         );
@@ -905,14 +1071,14 @@ mod tests {
         assert!(
             surfaces
                 .sync(
-                    vec![("player".into(), [5, 5, 640, 360], false)],
+                    vec![("player".into(), [5, 5, 640, 360], false, false)],
                     1.5,
                     Host::Frames
                 )
                 .is_empty()
         );
         let events = surfaces.sync(
-            vec![("player".into(), [0, 0, 800, 450], false)],
+            vec![("player".into(), [0, 0, 800, 450], false, false)],
             1.5,
             Host::Frames,
         );
@@ -929,7 +1095,7 @@ mod tests {
         assert!(
             surfaces
                 .sync(
-                    vec![("player".into(), [0, 0, 10, 10], false)],
+                    vec![("player".into(), [0, 0, 10, 10], false, false)],
                     1.0,
                     Host::Pending
                 )
@@ -939,14 +1105,14 @@ mod tests {
         #[cfg(target_os = "windows")]
         {
             let events = surfaces.sync(
-                vec![("player".into(), [0, 0, 10, 10], false)],
+                vec![("player".into(), [0, 0, 10, 10], false, false)],
                 1.0,
                 Host::Composition,
             );
             assert_eq!(events[0]["handleType"], "ISwapChainPanelNative");
             // The D3D11 device was lost and the CPU renders: frames from now on.
             let events = surfaces.sync(
-                vec![("player".into(), [0, 0, 10, 10], false)],
+                vec![("player".into(), [0, 0, 10, 10], false, false)],
                 1.0,
                 Host::Frames,
             );
@@ -964,7 +1130,7 @@ mod tests {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
         let events = surfaces.sync(
-            vec![("player".into(), [0, 0, 2, 2], false)],
+            vec![("player".into(), [0, 0, 2, 2], false, false)],
             1.0,
             Host::Frames,
         );
@@ -1016,6 +1182,233 @@ mod tests {
             -1,
             "gone"
         );
+    }
+
+    #[test]
+    fn a_producers_frame_comes_once_due_and_only_on_a_surface_that_shows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let mut surfaces = Surfaces::new(|| {}).on_frame_request(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let events = surfaces.sync(
+            vec![("player".into(), [0, 0, 40, 30], false, false)],
+            2.0,
+            Host::Frames,
+        );
+        let handle: u64 = events[0]["handle"].as_str().unwrap().parse().unwrap();
+        let shown = |_: &str| true;
+        let asked = Instant::now();
+        let display = DisplayFrames {
+            epoch: asked,
+            frame_ms: 10.0,
+        };
+        assert_eq!(
+            surfaces.frame_deadline(display, shown),
+            None,
+            "nothing asked yet"
+        );
+
+        assert_eq!(frames::tarve_surface_request_frame(handle, 20_000), 0);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "the loop follows the request"
+        );
+        // Due 20 ms on: in the display frame from 20 to 30 ms, when the loop wakes for it.
+        let due = surfaces.frame_deadline(display, shown).unwrap();
+        assert!(near(due, asked + Duration::from_millis(20)), "{due:?}");
+        assert!(
+            surfaces
+                .take_due_frames(due - Duration::from_millis(1), display, 2.0, shown)
+                .is_empty()
+        );
+        // Off screen it waits, and holds no deadline that would wake the loop.
+        assert_eq!(surfaces.frame_deadline(display, |_| false), None);
+        assert!(
+            surfaces
+                .take_due_frames(due, display, 2.0, |_| false)
+                .is_empty()
+        );
+        let events = surfaces.take_due_frames(due, display, 2.0, shown);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "surface");
+        assert_eq!(events[0]["id"], "player");
+        assert_eq!(events[0]["event"], "frame");
+        assert_eq!(
+            (events[0]["width"].as_u64(), events[0]["height"].as_u64()),
+            (Some(40), Some(30))
+        );
+        assert!(
+            surfaces
+                .take_due_frames(due, display, 2.0, shown)
+                .is_empty(),
+            "one event per request"
+        );
+
+        // A newer request replaces the waiting one.
+        assert_eq!(frames::tarve_surface_request_frame(handle, 60_000_000), 0);
+        assert_eq!(frames::tarve_surface_request_frame(handle, 0), 0);
+        assert_eq!(
+            surfaces
+                .take_due_frames(Instant::now(), display, 2.0, shown)
+                .len(),
+            1
+        );
+        surfaces.sync(vec![], 2.0, Host::Frames);
+        assert_eq!(frames::tarve_surface_request_frame(handle, 0), -1, "gone");
+    }
+
+    #[test]
+    fn a_producers_frame_waits_until_its_last_picture_is_shown() {
+        let mut surfaces = Surfaces::new(|| {});
+        let events = surfaces.sync(
+            vec![("anim".into(), [0, 0, 1, 1], false, true)],
+            1.0,
+            Host::Frames,
+        );
+        let handle: u64 = events[0]["handle"].as_str().unwrap().parse().unwrap();
+        let shown = |_: &str| true;
+        let pixel = [1_u8, 2, 3, 255];
+        let code =
+            unsafe { frames::tarve_surface_present(handle, pixel.as_ptr(), 1, 1, 4, frames::RGBA) };
+        assert_eq!(code, 0);
+        assert_eq!(frames::tarve_surface_request_frame(handle, 0), 0);
+        let now = Instant::now();
+        let display = DisplayFrames {
+            epoch: now,
+            frame_ms: 16.0,
+        };
+        assert_eq!(
+            surfaces.frame_deadline(display, shown),
+            None,
+            "no wake while it waits"
+        );
+        assert!(
+            surfaces
+                .take_due_frames(now, display, 1.0, shown)
+                .is_empty()
+        );
+        assert_eq!(surfaces.take_frames().len(), 1);
+        assert!(
+            surfaces
+                .frame_deadline(display, shown)
+                .is_some_and(|at| at <= now)
+        );
+        assert_eq!(surfaces.take_due_frames(now, display, 1.0, shown).len(), 1);
+    }
+
+    #[test]
+    fn producers_due_within_one_display_frame_draw_together() {
+        use std::time::Duration;
+        let mut surfaces = Surfaces::new(|| {});
+        let ids = ["a", "b", "c", "d"];
+        let events = surfaces.sync(
+            ids.iter()
+                .map(|id| (id.to_string(), [0, 0, 1, 1], false, true))
+                .collect(),
+            1.0,
+            Host::Frames,
+        );
+        let epoch = Instant::now();
+        let display = DisplayFrames {
+            epoch,
+            frame_ms: 16.0,
+        };
+        // Four 30 fps animations started a few milliseconds apart: the first three's next frames
+        // fall in the display frame from 32 to 48 ms, the fourth's in the one after.
+        for (id, delay_ms) in ids.iter().zip([34, 38, 45, 50]) {
+            let ready = events.iter().find(|event| event["id"] == *id).unwrap();
+            let handle: u64 = ready["handle"].as_str().unwrap().parse().unwrap();
+            assert_eq!(
+                frames::tarve_surface_request_frame(handle, delay_ms * 1000),
+                0
+            );
+        }
+        let shown = |_: &str| true;
+        let wake = surfaces.frame_deadline(display, shown).unwrap();
+        assert!(near(wake, epoch + Duration::from_millis(32)), "{wake:?}");
+        let mut drawn: Vec<String> = surfaces
+            .take_due_frames(wake, display, 1.0, shown)
+            .iter()
+            .map(|event| event["id"].as_str().unwrap().to_string())
+            .collect();
+        drawn.sort();
+        assert_eq!(drawn, ["a", "b", "c"], "one repaint shows all three");
+        let next = surfaces.frame_deadline(display, shown).unwrap();
+        assert!(near(next, epoch + Duration::from_millis(48)), "{next:?}");
+    }
+
+    /// Within a microsecond: display frames are computed in floating-point milliseconds.
+    fn near(a: Instant, b: Instant) -> bool {
+        a.max(b) - a.min(b) < std::time::Duration::from_micros(1)
+    }
+
+    #[test]
+    fn pictures_wait_for_the_display_frame_only_when_every_producer_paces_itself() {
+        let mut surfaces = Surfaces::new(|| {});
+        let events = surfaces.sync(
+            vec![
+                ("anim".into(), [0, 0, 1, 1], false, true),
+                ("camera".into(), [0, 0, 1, 1], false, false),
+            ],
+            1.0,
+            Host::Frames,
+        );
+        let handle = |id: &str| -> u64 {
+            let ready = events.iter().find(|event| event["id"] == id).unwrap();
+            ready["handle"].as_str().unwrap().parse().unwrap()
+        };
+        let (anim, camera) = (handle("anim"), handle("camera"));
+        let present = |handle: u64| {
+            let pixel = [1_u8, 2, 3, 255];
+            let code = unsafe {
+                frames::tarve_surface_present(handle, pixel.as_ptr(), 1, 1, 4, frames::RGBA)
+            };
+            assert_eq!(code, 0);
+        };
+        assert!(!surfaces.only_paced_pictures(), "nothing waits");
+        assert_eq!(frames::tarve_surface_request_frame(anim, 0), 0);
+        present(anim);
+        assert!(surfaces.only_paced_pictures());
+        // A producer that does not pace itself shows its pictures at once, and the others' with them.
+        present(camera);
+        assert!(!surfaces.only_paced_pictures());
+        assert_eq!(surfaces.take_frames().len(), 2);
+        assert!(!surfaces.only_paced_pictures());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_surface_asking_for_frames_gets_them_from_the_d3d11_renderer() {
+        let mut surfaces = Surfaces::new(|| {});
+        let events = surfaces.sync(
+            vec![("anim".into(), [0, 0, 10, 10], false, true)],
+            1.0,
+            Host::Pending,
+        );
+        assert_eq!(
+            events[0]["handleType"], "TarveFrames",
+            "frames wait for no renderer"
+        );
+        assert!(
+            surfaces
+                .sync(
+                    vec![("anim".into(), [0, 0, 10, 10], false, true)],
+                    1.0,
+                    Host::Composition,
+                )
+                .is_empty(),
+            "announced once"
+        );
+        let events = surfaces.sync(
+            vec![("anim".into(), [0, 0, 10, 10], false, false)],
+            1.0,
+            Host::Composition,
+        );
+        assert_eq!(events[0]["handleType"], "ISwapChainPanelNative");
     }
 
     #[cfg(target_os = "windows")]
@@ -1078,7 +1471,7 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
         });
         let events = surfaces.sync(
-            vec![("player".into(), [0, 0, 64, 32], false)],
+            vec![("player".into(), [0, 0, 64, 32], false, false)],
             1.0,
             Host::Composition,
         );
@@ -1143,7 +1536,7 @@ mod tests {
             .unwrap();
         let mut surfaces = Surfaces::new(|| {});
         let events = surfaces.sync(
-            vec![("player".into(), [10, 40, 200, 100], true)],
+            vec![("player".into(), [10, 40, 200, 100], true, false)],
             1.0,
             Host::X11(parent),
         );
@@ -1161,7 +1554,7 @@ mod tests {
         assert!(
             surfaces
                 .sync(
-                    vec![("player".into(), [30, 50, 200, 100], true)],
+                    vec![("player".into(), [30, 50, 200, 100], true, false)],
                     1.0,
                     Host::X11(parent)
                 )
@@ -1169,7 +1562,7 @@ mod tests {
         );
         assert_eq!(geometry(&connection), (30, 50, 200, 100));
         let events = surfaces.sync(
-            vec![("player".into(), [30, 50, 320, 180], true)],
+            vec![("player".into(), [30, 50, 320, 180], true, false)],
             1.0,
             Host::X11(parent),
         );
@@ -1177,7 +1570,7 @@ mod tests {
         assert_eq!(geometry(&connection), (30, 50, 320, 180));
         // Without `native` the same window composes frames instead.
         let events = surfaces.sync(
-            vec![("player".into(), [30, 50, 320, 180], false)],
+            vec![("player".into(), [30, 50, 320, 180], false, false)],
             1.0,
             Host::X11(parent),
         );

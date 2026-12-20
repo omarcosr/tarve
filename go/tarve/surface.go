@@ -15,7 +15,10 @@ import (
 // "ISwapChainPanelNative" (Windows, D3D11 renderer), "TarveGL" (Linux, Vulkan renderer: OpenGL into
 // images the UI composes), "TarveFrames" (pictures the UI composes: Present or
 // tarve_surface_present) or "X11Window" (Linux on X11 with native: a child window above the UI);
-// Message says why the view asked for could not be made.
+// Message says why the view asked for could not be made. "frame" is the frame a native producer
+// asked for with tarve_surface_request_frame, sent at the start of the display frame its delay
+// ends in, with the other producers due in it, once the surface shows and the last picture
+// presented has been shown.
 type SurfaceEvent struct {
 	Type               string
 	Width, Height      float64
@@ -43,7 +46,8 @@ type PinchEvent struct {
 // Surface is <surface>: a box another renderer presents into, as WinUI's SwapChainPanel or
 // Android's SurfaceView (libmpv, a game engine, a plugin's GPU code). Props: id, onSurface
 // (func(SurfaceEvent)), focusable, autoFocus, onEscape, onKeyDown, native (Linux on X11: an
-// X11Window child the producer draws into), style, children (drawn on top, except over an X11Window).
+// X11Window child the producer draws into), frames (TarveFrames whatever the renderer: pictures
+// with transparency the UI composes), style, children (drawn on top, except over an X11Window).
 func Surface(p Props, kids ...Child) *VNode { return jsx("surface", props(p, kids)) }
 
 // SurfacePixelFormat is a Present picture's pixel layout: "rgba" (default), "bgra", "rgbx" or "bgrx".

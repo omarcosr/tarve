@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surface, Window } from "./index";
+import { Surface, Window, createApp, type NativeBridge, type SurfaceEvent } from "./index";
 import { compileTree } from "./reconciler";
 import { surfaceController, trackSurfaceHandles } from "./surface";
-import type { NativeCommand } from "./protocol";
+import type { NativeCommand, NativeEvent } from "./protocol";
 
 describe("<surface>", () => {
   test("compiles to a native surface node whose onSurface is a handler", () => {
@@ -49,5 +49,33 @@ describe("<surface>", () => {
     trackSurfaceHandles(handles, { ...base, event: "ready", handle: "8", handleType: "TarveFrames" });
     trackSurfaceHandles(handles, { ...base, event: "destroyed" });
     expect(handles.has("player")).toBe(false);
+  });
+
+  test("frames compiles onto the node, and the frame a producer asked for reaches onSurface without a render", async () => {
+    let emit: (event: NativeEvent) => void = () => {};
+    const bridge: NativeBridge = {
+      start(_document, onEvent) { emit = onEvent; onEvent({ type: "ready" }); },
+      send(_command: NativeCommand) {},
+      join() {},
+    };
+    const seen: SurfaceEvent["type"][] = [];
+    let renders = 0;
+    const app = createApp(() => {
+      renders++;
+      return <Window><surface id="anim" frames style={{ width: 20, height: 20 }} onSurface={event => { seen.push(event.type); }} /></Window>;
+    }, { bridge });
+    await app.ready;
+    expect(compileTree(<Window><surface id="anim" frames /></Window>).nodes.get("anim")?.frames).toBe(true);
+    const settled = () => new Promise<void>(resolve => queueMicrotask(resolve));
+    const base = { type: "surface", id: "anim", width: 20, height: 20, scale: 1 } as const;
+    const before = renders;
+    emit({ ...base, event: "frame" });
+    await settled();
+    expect([seen, renders - before]).toEqual([["frame"], 0]);
+    // Other surface events render, as element events do.
+    emit({ ...base, event: "resize" });
+    await settled();
+    expect([seen, renders - before]).toEqual([["frame", "resize"], 1]);
+    app.close();
   });
 });

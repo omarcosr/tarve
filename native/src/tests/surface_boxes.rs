@@ -22,9 +22,9 @@ fn a_surface_filling_the_window_at_a_fractional_scale_spans_its_pixels_and_no_mo
     assert_eq!(
         boxes,
         vec![
-            ("player".to_string(), [0, 0, 2560, 1600], false),
+            ("player".to_string(), [0, 0, 2560, 1600], false, false),
             // Past the window, a box keeps its whole size.
-            ("wide".to_string(), [0, 0, 2700, 1650], false),
+            ("wide".to_string(), [0, 0, 2700, 1650], false, false),
         ]
     );
 }
@@ -43,7 +43,7 @@ fn sizes(tree: &Tree, scale: f64) -> Vec<(String, [i32; 2])> {
     let mut sizes: Vec<_> = tree
         .surface_boxes(scale)
         .into_iter()
-        .map(|(id, [_, _, width, height], _)| (id, [width, height]))
+        .map(|(id, [_, _, width, height], _, _)| (id, [width, height]))
         .collect();
     sizes.sort();
     sizes
@@ -108,6 +108,102 @@ fn a_scrolled_surface_inside_the_window_keeps_its_whole_size() {
             "{height} high under {above}"
         );
     }
+}
+
+#[test]
+fn a_surface_scrolled_out_of_the_window_is_not_painted_so_its_frames_wait() {
+    let mut tree = laid_out(
+        vec![node(
+            "list",
+            "scroll",
+            json!({"flex":1,"minHeight":0}),
+            vec![
+                node(
+                    "player",
+                    "surface",
+                    json!({"height":100,"shrink":0}),
+                    vec![],
+                ),
+                node("below", "view", json!({"height":3000,"shrink":0}), vec![]),
+            ],
+        )],
+        (800, 600),
+        1.0,
+    );
+    let repaint = |tree: &mut Tree| {
+        tree.dirty.paint = true;
+        tree.dirty.full_paint = true;
+        tree.paint(1.0, &mut PaintRecorder::default());
+    };
+    assert!(!tree.surface_painted("player"), "before the first paint");
+    repaint(&mut tree);
+    assert!(tree.surface_painted("player"));
+    tree.scroll_to_2d("list", 0.0, 1000.0);
+    repaint(&mut tree);
+    assert!(!tree.surface_painted("player"), "scrolled away");
+    tree.scroll_to_2d("list", 0.0, 50.0);
+    repaint(&mut tree);
+    assert!(tree.surface_painted("player"), "back in view");
+}
+
+#[test]
+fn a_new_surface_picture_repaints_the_surface_alone() {
+    use crate::cpu_display::{CpuRecorder, damage};
+    use vello::peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
+    let mut children: Vec<Node> = (0..20)
+        .map(|index| {
+            node(
+                &format!("cell{index}"),
+                "view",
+                json!({"width":10,"height":10,"background":"#336699"}),
+                vec![],
+            )
+        })
+        .collect();
+    children.push(node(
+        "anim",
+        "surface",
+        json!({"width":30,"height":30}),
+        vec![],
+    ));
+    let mut tree = laid_out(children, (300, 400), 1.0);
+    let picture = |value: u8| ImageData {
+        data: Blob::new(Arc::new(vec![value; 30 * 30 * 4])),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width: 30,
+        height: 30,
+    };
+    let mut images = Default::default();
+    tree.set_surface_frame("anim", Some(picture(10)), false);
+    let first = {
+        let mut recorder = CpuRecorder::new(&mut images);
+        tree.paint(1.0, &mut recorder);
+        recorder.finish()
+    };
+    tree.set_surface_frame("anim", Some(picture(200)), false);
+    let second = {
+        let mut recorder = CpuRecorder::after(&mut images, Some(&first));
+        tree.paint(1.0, &mut recorder);
+        recorder.finish()
+    };
+    // The window, the surface and the box recorded with the window's start paint again; the
+    // other boxes are reused (a whole repaint paints all 22 nodes).
+    assert!(
+        tree.painted_nodes <= 3,
+        "{} of 22 nodes painted again",
+        tree.painted_nodes
+    );
+    let rect = tree.entries["anim"].rect;
+    let damaged = damage(&first, &second);
+    assert!(
+        !damaged.is_empty()
+            && damaged.iter().all(|r| r.x0 >= rect.x0 - 1.0
+                && r.y0 >= rect.y0 - 1.0
+                && r.x1 <= rect.x1 + 1.0
+                && r.y1 <= rect.y1 + 1.0),
+        "{damaged:?} beyond the surface's {rect:?}"
+    );
 }
 
 #[test]

@@ -131,6 +131,12 @@
     "test": "bun test packages/core packages/svelte packages/mcp && cargo test --manifest-path native/Cargo.toml -- --skip scene3d::tests::",
     "test:scene3d": "cargo test --manifest-path native/Cargo.toml --lib scene3d::tests::",
     "test:headless": "bun test packages/headless packages/test",
+    "build:plugin:lottie": "bun plugins/lottie/scripts/build-native.ts",
+    "test:plugin:lottie": "bun plugins/lottie/scripts/busy-fixture.ts --check && bun run build:plugin:lottie && cargo test --release --manifest-path plugins/lottie/native/Cargo.toml && bun test plugins/lottie",
+    "lint:plugin:lottie": "cargo clippy --release --manifest-path plugins/lottie/native/Cargo.toml --all-targets -- -D warnings",
+    "smoke:plugin:lottie": "bun run build:native && bun run build:plugin:lottie && bun plugins/lottie/scripts/runtimes-smoke.ts",
+    "bench:plugin:lottie": "bun run build:native && bun run build:plugin:lottie && bun plugins/lottie/scripts/bench.ts",
+    "bench:plugin:lottie:android": "bun scripts/build-android.ts --abi x86_64 && bun plugins/lottie/scripts/build-native.ts android-x64 && bun packages/core/cli.ts build plugins/lottie/scripts/bench-app.tsx --target android-x64 --name LottieBench --app-id dev.tarve.lottiebench --outfile dist/LottieBench.apk && bun plugins/lottie/scripts/bench-android.ts",
     "test:package-clean": "bun test scripts/package-output.test.ts",
     "test:release-policy": "bun test scripts/version-policy.test.ts scripts/release-policy.test.ts",
     "test:visual": "bun run setup:examples && bun scripts/visual-regression.tsx",
@@ -214,7 +220,8 @@
   },
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "plugins/*"
   ],
   "peerDependencies": {
     "typescript": "^7.0.0"

@@ -1,0 +1,63 @@
+{
+  "name": "@tarve/plugin-lottie",
+  "version": "0.16.0",
+  "description": "Lottie animations (Bodymovin JSON and .lottie archives) in Tarve apps: play, pause, seek, loops, speed, direction, segments and markers, drawn by velato and vello_cpu straight into a surface at the animation's frame rate",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "lottie",
+    "dotlottie",
+    "bodymovin",
+    "animation",
+    "velato"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/lottie#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/lottie"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "native/win32-x64",
+    "native/linux-x64",
+    "native/android",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "bun scripts/build-native.ts",
+    "test": "bun test",
+    "example": "bun ../../packages/core/cli.ts run example/lottie-example.tsx"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/win32-x64/tarve_plugin_lottie.dll",
+      "linux-x64": "./native/linux-x64/libtarve_plugin_lottie.so",
+      "android-arm64": "./native/android/arm64-v8a/libtarve_plugin_lottie.so",
+      "android-x64": "./native/android/x86_64/libtarve_plugin_lottie.so"
+    }
+  }
+}

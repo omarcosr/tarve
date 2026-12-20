@@ -363,7 +363,7 @@ export const fixtures: Record<string, () => unknown> = {
         <GpuTexture name="field" size={[8, 8]} format="r32float" />
         <Compute code="@compute @workgroup_size(1) fn main() {}" workgroups={[1, 1, 1]} />
       </Scene>
-      <Surface id="frames" style={{ width: 100, height: 100 }} />
+      <Surface id="frames" frames style={{ width: 100, height: 100 }} />
     </Window>
   ),
   display: () => (
