@@ -1,7 +1,7 @@
 {
   "name": "@tarve/router",
   "version": "0.16.0",
-  "description": "Stack and tab navigation for Tarve apps: typed path params, <RouterView>, <Link>, back keys and native screen transitions",
+  "description": "Stack and tab navigation for Tarve apps: typed path params, <RouterView>, <Link>, guards, forward history, keep-alive screens, nested layouts, back keys and native screen transitions",
   "license": "Apache-2.0",
   "keywords": [
     "tarve",

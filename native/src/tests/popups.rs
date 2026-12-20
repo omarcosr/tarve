@@ -35,6 +35,80 @@ fn dismissible_portal_emits_outside_without_clicking_through() {
     );
 }
 
+#[test]
+fn a_portal_whose_holder_is_at_opacity_0_paints_nothing_and_one_fading_out_shows_whole() {
+    let mut popup = node(
+        "popup",
+        "view",
+        json!({"position":"absolute","left":20,"top":20,"width":80,"height":40,
+            "background":"#00aa00"}),
+        vec![],
+    );
+    popup.portal = true;
+    let panel = node("panel", "column", json!({"flex":1}), vec![popup]);
+    let screen = node(
+        "screen",
+        "view",
+        json!({"position":"absolute","left":0,"top":0,"right":0,"bottom":0,"opacity":1,
+            "transition":{"opacity":{"duration":100,"easing":"linear"}}}),
+        vec![panel],
+    );
+    let mut tree = Tree::new(root(vec![screen]));
+    let green = vello::peniko::Color::from_rgb8(0, 0xaa, 0);
+    let popup_painted = |tree: &mut Tree| {
+        tree.compute(200.0, 120.0).unwrap();
+        let mut recorder = PaintRecorder::default();
+        tree.paint(1.0, &mut recorder);
+        recorder.fills.iter().any(|(colour, _)| *colour == green)
+    };
+    let opacity = |value: f64| -> crate::protocol::NodeSet {
+        serde_json::from_value(json!({"id":"screen","style":{"opacity":value}})).unwrap()
+    };
+    assert!(popup_painted(&mut tree), "shown");
+    tree.set_nodes(vec![opacity(0.0)]).unwrap();
+    tree.advance_motion(50.0);
+    assert!(popup_painted(&mut tree), "halfway through fading out");
+    tree.advance_motion(110.0);
+    assert!(!popup_painted(&mut tree), "faded out");
+    tree.set_nodes(vec![opacity(1.0)]).unwrap();
+    assert!(popup_painted(&mut tree), "fading back in");
+}
+
+#[test]
+fn a_portal_in_a_box_entering_from_opacity_0_paints_on_its_first_frame_one_held_at_0_does_not() {
+    let screen = |id: &str, colour: &str, opacity: f64| {
+        let mut popup = node(
+            &format!("{id}-popup"),
+            "view",
+            json!({"position":"absolute","left":20,"top":20,"width":80,"height":40,
+                "background":colour}),
+            vec![],
+        );
+        popup.portal = true;
+        node(
+            id,
+            "view",
+            json!({"position":"absolute","left":0,"top":0,"right":0,"bottom":0,
+                "opacity":opacity,"transition":{"opacity":{"duration":100,"easing":"linear"}}}),
+            vec![popup],
+        )
+    };
+    let kept = screen("kept", "#aa0000", 0.0);
+    let mut entering = screen("entering", "#00aa00", 1.0);
+    entering.extra_mut().motion_from = json!({"opacity": 0});
+    let mut tree = Tree::new(root(vec![kept, entering]));
+    tree.compute(200.0, 120.0).unwrap();
+    assert_eq!(tree.motion_values("entering", "opacity"), Some(vec![0.0]));
+    let mut recorder = PaintRecorder::default();
+    tree.paint(1.0, &mut recorder);
+    let painted = |rgb: (u8, u8, u8)| {
+        let colour = vello::peniko::Color::from_rgb8(rgb.0, rgb.1, rgb.2);
+        recorder.fills.iter().any(|(fill, _)| *fill == colour)
+    };
+    assert!(painted((0, 0xaa, 0)), "entering");
+    assert!(!painted((0xaa, 0, 0)), "kept");
+}
+
 /// The popup's (x0, y0, x1, y1) after layout in a 300 × 200 window.
 fn popup_rect(trigger_style: serde_json::Value, popup_style: serde_json::Value) -> PopupBox {
     let mut popup = node("popup", "column", popup_style, vec![]);

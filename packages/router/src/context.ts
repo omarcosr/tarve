@@ -6,13 +6,21 @@
  */
 import type { Navigator, Route } from "./types";
 import type { StackRouter } from "./stack";
+import type { ViewState } from "./view";
 
 export interface RouteScope {
   /** The router the `<RouterView>` was given (a tab router for tab screens). */
   navigator: Navigator;
   /** The stack the screen belongs to. */
   stack: StackRouter<any>;
+  /** The route shown (under a layout, the child route its outlet shows). */
   route: Route;
+  /** Which of `route.matches` the screen is: 0 for a RouterView's, 1 inside its `<Outlet>`… Default: the last. */
+  level?: number;
+  /** The screen's frame (`frameId`), set by RouterView: keep-alive hooks key on it, `<Outlet>` shows the frames under it. */
+  frame?: string;
+  /** What the RouterView shares with the screen's `<Outlet>`; none for a route with no layout, on a router with no keep-alive. */
+  view?: ViewState;
 }
 
 const scopes: RouteScope[] = [];
@@ -57,8 +65,17 @@ export function useRoute<R extends Route = Route>(): R {
   return required().route as R;
 }
 
+/** The params of the screen being rendered: a child route's include its layouts'. */
 export function useParams<P = Record<string, string>>(): P {
-  return required().route.params as P;
+  const scope = required();
+  const { route } = scope;
+  return (scope.level === undefined || scope.level >= route.matches.length - 1 ? route.params : route.matches[scope.level]!.params) as P;
+}
+
+/** The pathname relative links resolve against: the path of the screen being rendered. */
+export function scopePath(scope: RouteScope): string {
+  const { matches } = scope.route;
+  return matches[Math.min(scope.level ?? matches.length - 1, matches.length - 1)]!.path;
 }
 
 /** The router given to the enclosing `<RouterView>` (the tab router for tab screens). */

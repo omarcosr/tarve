@@ -93,7 +93,7 @@ bunx tarve snapshot app.tsx # run, save the first settled frame as app.png, clos
 | Package | What |
 | --- | --- |
 | `create-tarve` | `bun create tarve my-app` / `npm create tarve my-app` — templates `basic`, `tailwind`, `svelte`, `tray` |
-| `@tarve/router` | Stack and tab navigation with typed params (`route("/users/:id", …)`), `<RouterView>`, `<TabBar>`, `<Link to>` |
+| `@tarve/router` | Stack and tab navigation with typed params (`route("/users/:id", …)`), `<RouterView>`, `<TabBar>`, `<Link to>`; async guards, back/forward history, keep-alive screens, nested layouts with `<Outlet>` |
 | `@tarve/ui-extra` | Extra widgets on the public components. Inputs: `RangeSlider`, `NumberInput`/`Stepper`, `TokenField`, `Autocomplete`, `ColorPicker`, `DateRangePicker`, `TimeInput` — controlled or not, accessible, RTL, locale-aware. Commands: `Toolbar` (overflow menu, roving focus), `SplitButton`, `EditableText`, `GridView` (virtualized, 100k items, multi-select and drag-select), `FindBar` with a host search interface, `ShortcutRecorder` |
 | `@tarve/test` | Testing Library–style `render`, queries, `fireEvent`, `waitFor` and PNG snapshots over `@tarve/headless`; a fake clock (`installClock`: timers, frames, motion), pointer/touch/key-chord/IME/clipboard input, per-test environment (dark mode, reduced motion, locale, RTL, size, DPI, platform) and accessibility tree queries |
 | `@tarve/plugin-audio-capture` | Official plugin ([plugins/audio-capture](plugins/audio-capture)): microphone input devices with hot-plug, PCM frames with back-pressure, a native peak/RMS meter and WAV recording (WASAPI, PulseAudio/PipeWire, AAudio) |
