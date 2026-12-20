@@ -282,7 +282,6 @@ impl Tree {
     /// Copy, Cut or Paste on a focused text client: its command, Paste with the clipboard's text
     /// (none when it holds no text: the host pastes what else it holds). None without a text
     /// client.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn text_client_clipboard(
         &mut self,
         action: EditAction,
