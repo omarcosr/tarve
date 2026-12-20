@@ -485,6 +485,10 @@ await parity(app, async () => {
     unicode: findMatches("Ünïcode ÜNÏ ünï", { text: "\\p{Lu}{3}", caseSensitive: true, wholeWord: true, regex: true }).matches,
     folded: findMatches("Straße STRASSE straße", { text: "STRASSE", caseSensitive: false, wholeWord: false, regex: false }).matches.length,
   };
+});
+`,
+  },
+
   // @tarve/plugin-maps: tiles from a local server (the harness's, the same for every run) load
   // through the runtime, then the keyboard pans (an arrow), typing + zooms and the wheel zooms at
   // the pointer, each awaited by the view it settles on; those views must match Bun's. The
