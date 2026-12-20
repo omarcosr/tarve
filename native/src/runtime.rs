@@ -248,6 +248,7 @@ pub(crate) fn dom_keyboard_event(
     event: &winit::event::KeyEvent,
     modifiers: ModifiersState,
     focused: Option<&str>,
+    shortcut: &ShortcutKey,
 ) -> serde_json::Value {
     let key = match &event.logical_key {
         Key::Character(text) => text.to_string(),
@@ -266,7 +267,7 @@ pub(crate) fn dom_keyboard_event(
         winit::keyboard::PhysicalKey::Code(code) => format!("{code:?}"),
         _ => "Unidentified".to_string(),
     };
-    json!({
+    let mut json = json!({
         "type": "keyboard",
         "phase": if event.state == ElementState::Pressed { "down" } else { "up" },
         "id": focused,
@@ -277,7 +278,24 @@ pub(crate) fn dom_keyboard_event(
         "altKey": modifiers.alt_key(),
         "shiftKey": modifiers.shift_key(),
         "metaKey": modifiers.super_key(),
-    })
+    });
+    add_shortcut_names(&mut json, shortcut, modifiers);
+    json
+}
+
+/// A keyboard event's `shortcut`, the name app hotkeys match the press as, and its
+/// `shortcutFallback`, the US key's they match next: the `shortcut` event's two names.
+pub(crate) fn add_shortcut_names(
+    event: &mut serde_json::Value,
+    key: &ShortcutKey,
+    modifiers: ModifiersState,
+) {
+    if let Some((shortcut, fallback)) = shortcut_names(key, modifiers) {
+        event["shortcut"] = shortcut.into();
+        if let Some(fallback) = fallback {
+            event["shortcutFallback"] = fallback.into();
+        }
+    }
 }
 
 pub(crate) fn word_modifier(modifiers: ModifiersState) -> bool {
@@ -301,6 +319,39 @@ impl ShortcutKey {
     pub(crate) fn command(&self) -> &Key {
         self.fallback.as_ref().unwrap_or(&self.key)
     }
+}
+
+/// The names a press is matched as: its own, then the fallback's where that is another name.
+/// None for a key no shortcut names (a modifier, a media key).
+pub(crate) fn shortcut_names(
+    key: &ShortcutKey,
+    modifiers: ModifiersState,
+) -> Option<(String, Option<String>)> {
+    let mut names = std::iter::once(&key.key)
+        .chain(&key.fallback)
+        .filter_map(|key| shortcut_name(key, modifiers));
+    let shortcut = names.next()?;
+    let fallback = names.next().filter(|fallback| *fallback != shortcut);
+    Some((shortcut, fallback))
+}
+
+/// `shortcut_key` for a winit key press, with Shift and AltGr as they are held.
+fn press_shortcut_key(event: &winit::event::KeyEvent, shift: bool, altgr: bool) -> ShortcutKey {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let unmodified = {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        event.key_without_modifiers()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let unmodified = event.logical_key.clone();
+    shortcut_key(
+        &event.logical_key,
+        &unmodified,
+        event.physical_key,
+        shift,
+        altgr,
+        keyboard_layout::latin,
+    )
 }
 
 /// As in browsers and native toolkits, a non-Latin layout keeps the US shortcuts at their US
@@ -431,12 +482,9 @@ pub(crate) fn app_shortcut(
     {
         return None;
     }
-    let mut names = std::iter::once(&key.key)
-        .chain(&key.fallback)
-        .filter_map(|key| shortcut_name(key, modifiers));
-    let shortcut = names.next()?;
+    let (shortcut, fallback) = shortcut_names(key, modifiers)?;
     let mut event = json!({"type":"shortcut", "shortcut":shortcut});
-    if let Some(fallback) = names.next().filter(|fallback| *fallback != shortcut) {
+    if let Some(fallback) = fallback {
         event["fallback"] = fallback.into();
     }
     if tree.active_modal().is_some() {
@@ -6834,8 +6882,15 @@ impl ApplicationHandler<Command> for App {
                 event: key_event, ..
             } = &event
         {
+            let shortcut = press_shortcut_key(key_event, self.modifiers.shift_key(), self.altgr);
             dom_events.push(
-                dom_keyboard_event(key_event, self.modifiers, self.tree.focused.as_deref()).into(),
+                dom_keyboard_event(
+                    key_event,
+                    self.modifiers,
+                    self.tree.focused.as_deref(),
+                    &shortcut,
+                )
+                .into(),
             );
         }
         if self.document.pointer_events
@@ -7128,21 +7183,7 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.tree.forget_finished_composition();
-                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-                let unmodified = {
-                    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-                    event.key_without_modifiers()
-                };
-                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-                let unmodified = event.logical_key.clone();
-                let shortcut = shortcut_key(
-                    &event.logical_key,
-                    &unmodified,
-                    event.physical_key,
-                    self.modifiers.shift_key(),
-                    self.altgr,
-                    keyboard_layout::latin,
-                );
+                let shortcut = press_shortcut_key(&event, self.modifiers.shift_key(), self.altgr);
                 // `zoomShortcuts`: Ctrl with =, + or - zooms the content, Ctrl+0 resets it, as
                 // in browsers, before anything else takes the key.
                 if self.document.window.zoom_shortcuts

@@ -97,20 +97,26 @@ impl App {
     ) -> Option<WindowEvent> {
         // A fling moves one step a frame, just before the frame is drawn.
         if matches!(event, WindowEvent::RedrawRequested) && crate::touch::flinging() {
-            self.tree.set_momentum(true);
-            self.touch_dispatch = true;
-            for step in crate::touch::fling_step() {
-                self.place_scroll_pointer(&step);
-                self.window_event(event_loop, window_id, step);
-            }
-            self.touch_dispatch = false;
-            self.tree.set_momentum(false);
-            if self.tree.take_momentum_hit_end() {
+            if self.tree.take_fling_taken() {
+                // A `scrollTo` moved what it scrolls: it stays where the program put it.
                 crate::touch::stop_fling();
                 self.tree.touch_scroll_ended();
-            }
-            if let Some(window) = &self.window {
-                request_frame(window);
+            } else {
+                self.tree.set_momentum(true);
+                self.touch_dispatch = true;
+                for step in crate::touch::fling_step() {
+                    self.place_scroll_pointer(&step);
+                    self.window_event(event_loop, window_id, step);
+                }
+                self.touch_dispatch = false;
+                self.tree.set_momentum(false);
+                if self.tree.take_momentum_hit_end() {
+                    crate::touch::stop_fling();
+                    self.tree.touch_scroll_ended();
+                }
+                if let Some(window) = &self.window {
+                    request_frame(window);
+                }
             }
         }
         if let WindowEvent::Touch(touch) = &event {

@@ -2173,6 +2173,43 @@ fn dragging_scrollbar_moves_virtual_list_and_emits_scroll_event() {
     );
 }
 
+/// A fixed-height VirtualList, 100 px over 2000 px of rows, rendered at `offset`.
+fn fixed_list_at(offset: f64) -> Node {
+    let mut list = node(
+        "list",
+        "scroll",
+        json!({"height":100}),
+        vec![node(
+            "content",
+            "view",
+            json!({"height":2000,"shrink":0}),
+            vec![],
+        )],
+    );
+    list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":offset})).unwrap());
+    root(vec![list])
+}
+
+#[test]
+fn a_fixed_virtual_list_opens_at_its_offset_and_later_offsets_leave_it_where_the_user_scrolls() {
+    let mut tree = Tree::new(fixed_list_at(300.0));
+    tree.compute(300.0, 300.0).unwrap();
+    assert_eq!(tree.entries["list"].scroll, 300.0);
+    tree.scene(1.0);
+    let rect = tree.entries["list"].rect;
+    tree.pointer_move(rect.x0 + 20.0, rect.y0 + 20.0);
+    tree.wheel(200.0);
+    let scrolled = tree.entries["list"].scroll;
+    assert!(scrolled > 300.0);
+    // Its owner's offset a step behind, or one it moved itself: `scrollTo` scrolls, not this.
+    for offset in [300.0, 1200.0] {
+        tree.update(fixed_list_at(offset));
+        tree.compute(300.0, 300.0).unwrap();
+        assert_eq!(tree.entries["list"].scroll, scrolled);
+    }
+}
+
 #[test]
 fn variable_virtual_list_measures_rows_and_anchors_growth_above_viewport() {
     let rows = ["a", "b", "c", "d", "e"]

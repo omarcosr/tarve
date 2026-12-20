@@ -119,10 +119,11 @@ export const SCENARIOS: Scenario[] = [
     tags: ["accessibility", "os-input", "windows-only", "slow"],
     needsNative: true, needsExamples: false, platforms: WIN, foreground: true, script: "smoke:accessibility",
   },
+  // @tarve/ui-extra's input and command widgets through UI Automation, driven with real keys.
   {
     name: "ui-extra-accessibility",
     command: ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/smoke-ui-extra-accessibility.ps1"],
-    tags: ["accessibility", "ui-extra", "os-input", "windows-only"],
+    tags: ["accessibility", "ui", "ui-extra", "os-input", "windows-only"],
     needsNative: true, needsExamples: false, platforms: WIN, foreground: true, script: "smoke:ui-extra-accessibility",
   },
   // Tray and notifications

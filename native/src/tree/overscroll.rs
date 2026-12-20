@@ -137,6 +137,16 @@ impl Tree {
         hit
     }
 
+    /// Whether a `scrollTo` moved an area the pixel-scroll gesture moves since the gesture last
+    /// moved it: the caller stops its fling before the next step.
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows")),
+        allow(dead_code)
+    )]
+    pub(crate) fn take_fling_taken(&mut self) -> bool {
+        !std::mem::take(&mut self.fling_taken).is_empty()
+    }
+
     /// The input stopped (a lift, a fling's end): every overscroll springs back.
     pub(super) fn release_overscroll(&mut self) {
         let now = self.motion_time_ms;

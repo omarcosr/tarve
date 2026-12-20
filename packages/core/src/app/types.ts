@@ -201,7 +201,10 @@ export interface AppOptions {
    * fonts and a system with ClearType turned off keep grayscale. `TARVE_TEXT_RENDERING` overrides it.
    */
   textRendering?: TextRendering;
-  /** Report every key press and release to `onEvent` as `keyboard` events (DOM `key`/`code`), whatever is focused. */
+  /**
+   * Report every key press and release to `onEvent` as `keyboard` events (DOM `key`/`code`, and
+   * `shortcut`/`shortcutFallback`, the names app hotkeys match it as), whatever is focused.
+   */
   keyboardEvents?: boolean;
   /** Report every mouse button press/release and wheel turn to `onEvent` as `pointer` events, on the deepest node under the pointer. */
   pointerEvents?: boolean;
@@ -563,8 +566,8 @@ export interface AppHandle {
   /** Scrolls a variable VirtualList to an item; `smooth` eases there like CSS `scroll-behavior: smooth`. */
   scrollToItem(id: string, index: number, offset?: number, options?: { smooth?: boolean }): void;
   /**
-   * Scrolls a `<Scroll>` (DOM `scrollTo`): `y: "end"` reaches the bottom, after the layout of
-   * an update sent just before. A missing axis keeps its offset. `x` is CSS `scrollLeft`: `0`
+   * Scrolls a `<Scroll>` or a VirtualList (DOM `scrollTo`), each call even to where it is:
+   * `y: "end"` reaches the bottom, after the layout of an update sent just before. A missing axis keeps its offset. `x` is CSS `scrollLeft`: `0`
    * and `"start"` are the start edge, the right one right to left, where offsets run negative
    * leftwards and `"end"` is the left end (as `onScrollPosition` reports them).
    */

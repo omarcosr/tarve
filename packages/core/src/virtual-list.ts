@@ -13,6 +13,10 @@ export interface VirtualListProps<T> extends BaseProps {
    * `flex: 1`: the list follows its real laid-out height, window resizes included.
    */
   height?: number;
+  /**
+   * Where the list opens (px). Keep it from `onScroll`: a later value moves the rows it mounts,
+   * not the viewport, which `app.scrollTo(id, { y })` or a `ref`'s `scrollTo` scrolls.
+   */
   offset: number;
   overscan?: number;
   keyForItem?: (item: T, index: number) => string | number;

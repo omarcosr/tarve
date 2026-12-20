@@ -1442,7 +1442,12 @@ type NativeEventBody =
   /** A focused `reportSelection` field's selection or caret moved (UTF-16 offsets). */
   | { type: "selectionChange"; id: string; start: number; end: number; direction: SelectionDirection }
   | { type: "pointer"; phase: "down" | "up" | "wheel"; id: string | null; x: number; y: number; button?: number; deltaX?: number; deltaY?: number; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
-  | { type: "keyboard"; phase: "down" | "up"; id: string | null; key: string; code: string; repeat: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
+  /**
+   * `shortcut` names the press as app hotkeys match it (`Ctrl+/` for a Russian layout's `.` on the
+   * US slash key), `shortcutFallback` the US key's name they match next (`Ctrl+C` for `Ctrl+С`);
+   * no `shortcut` for a key no hotkey names (a modifier, a media key).
+   */
+  | { type: "keyboard"; phase: "down" | "up"; id: string | null; key: string; code: string; repeat: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean; shortcut?: string; shortcutFallback?: string }
   | { type: "blur"; id: string }
   | { type: "focus"; id: string }
   /**

@@ -2203,6 +2203,13 @@ pub struct Tree {
     /// by its first event: content sliding under a still finger never takes the scroll over.
     pub(crate) wheel_latch: Option<[Option<String>; 2]>,
     wheel_latch_at: Option<std::time::Instant>,
+    /// The axes along which the gesture moved its `wheel_latch` area: the other one's area (the
+    /// board around a feed a vertical swipe moves) is latched for a turn the gesture never takes.
+    wheel_moved: [bool; 2],
+    /// The areas the gesture moves that a `scrollTo` moved since the gesture last did: its
+    /// fling stops before its next step, which would carry them on from where the program put
+    /// them (`take_fling_taken`).
+    fling_taken: Vec<String>,
     overscroll: overscroll::State,
     /// Remote (`http(s)://`) image sources that failed.
     remote_images: HashMap<String, RemoteImageState>,
@@ -3343,6 +3350,8 @@ impl Tree {
             type_ahead: None,
             wheel_latch: None,
             wheel_latch_at: None,
+            wheel_moved: [false; 2],
+            fling_taken: Vec::new(),
             overscroll: overscroll::State::default(),
             remote_images: HashMap::default(),
             remote_requests: Vec::new(),
@@ -4366,11 +4375,7 @@ impl Tree {
             node.extra()
                 .control
                 .as_ref()
-                .filter(|control| {
-                    node.extra().virtual_list.is_some()
-                        && control.role == "virtualList"
-                        && control.value.is_finite()
-                })
+                .filter(|control| control.role == "virtualList" && control.value.is_finite())
                 .map_or(0.0, |control| control.value.max(0.0))
         });
         let motions = motion_tracks_for_node(&node, previous.as_ref(), self.motion_time_ms);
@@ -6112,6 +6117,15 @@ impl Tree {
             let Some(entry) = self.entries.get(&id) else {
                 continue;
             };
+            if let Some(latch) = &self.wheel_latch
+                && latch
+                    .iter()
+                    .zip(self.wheel_moved)
+                    .any(|(area, moved)| moved && area.as_ref() == Some(&id))
+                && !self.fling_taken.contains(&id)
+            {
+                self.fling_taken.push(id.clone());
+            }
             // CSS `scrollLeft` from the start edge: the right one right to left (`rtl_scroll_shift`).
             let next_x = match x {
                 None => entry.scroll_x,

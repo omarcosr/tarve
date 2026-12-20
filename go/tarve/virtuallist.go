@@ -83,6 +83,8 @@ func viewportStyle(style S, height float64, fill bool) S {
 // moves it to the next item, mounted or not, whose name (typeAheadLabel; "" skips the item, a
 // disabled one) starts with the text, as TypeAheadMatch finds it; itemFocusId names the node in an
 // item that takes focus.
+// offset is where the list opens: keep it from onScroll; a later value moves the rows it mounts,
+// not the viewport, which App.ScrollTo (a ref's Element.ScrollTo) scrolls.
 func VirtualList(p Props) *VNode { return jsx(virtualListType, p) }
 
 // VirtualList renders where the compiler reaches it, from what its scope keeps (the measured

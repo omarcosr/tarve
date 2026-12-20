@@ -232,6 +232,85 @@ await parity(app, async () => {
 `,
   },
 
+  // @tarve/ui-extra's gallery: the toolbar roves and its menu button opens and chooses, the find
+  // bar counts and steps through matches, the grid view of 100,000 tiles moves, selects and jumps
+  // to its end with keys; and the shortcut helpers (a Russian layout's key, Unicode regular
+  // expressions, macOS's symbols) give the same answers on every runtime.
+  "ui-extra": {
+    source: String.raw`import { createApp } from "@tarve/core";
+import { attachShortcutRecorders, findMatches, formatShortcut, readChord, shortcutConflicts } from "@tarve/ui-extra";
+import { App, state } from "../ui-extra/ui-extra-view";
+const app = createApp(App, { renderer: "cpu", debug: true, keyboardEvents: true });
+attachShortcutRecorders(app);
+const steps: unknown[] = [];
+const key = (text: string) => app.debug({ type: "input", action: "key", text });
+async function until(what: string, test: (snapshot: any) => boolean) {
+  for (let i = 0; i < 250; i++) {
+    const snapshot = await app.inspect();
+    if (test(snapshot)) return snapshot;
+    await wait(20);
+  }
+  throw new Error("Timed out waiting for " + what);
+}
+const text = (snapshot: any, id: string) => snapshot.nodes.find((n: any) => n.id === id)?.text ?? null;
+const step = async (name: string, focused: string | null) => {
+  const snapshot = await until(name + " (focus on " + focused + ")", s => s.focused === focused);
+  steps.push([name, snapshot.focused, state.log, state.selection.length, text(snapshot, "find-status")]);
+  await stage(app, name);
+};
+await parity(app, async () => {
+  await settle(app);
+  await step("initial", null);
+  app.focus("toolbar-bold");
+  await until("the toolbar's focus", s => s.focused === "toolbar-bold");
+  key("ArrowRight");
+  key("ArrowRight");
+  await step("roved", "toolbar-undo");
+  key("End");
+  await until("the toolbar's end", s => s.focused === "toolbar-settings");
+  key("Home");
+  key("ArrowRight");
+  key("ArrowRight");
+  key("ArrowRight");
+  key("ArrowRight");
+  key("ArrowDown");
+  await step("menu", "toolbar-insert-menu-image");
+  key("ArrowDown");
+  key("Enter");
+  await step("chosen", "toolbar-insert");
+  app.focus("find-query");
+  await until("the find field's focus", s => s.focused === "find-query");
+  app.debug({ type: "input", action: "text", text: "photos" });
+  await until("the match count", s => text(s, "find-status") === "1 of 2");
+  key("Enter");
+  await until("the next match", s => text(s, "find-status") === "2 of 2");
+  app.blur();
+  await step("found", null);
+  app.focus("tiles");
+  await until("the grid's focus", s => s.focused === "tiles");
+  key("ArrowRight");
+  key("Space");
+  key("ShiftArrowRight");
+  key("ShiftArrowDown");
+  await until("the selection", () => state.selection.length > 1);
+  await step("selected", "tiles");
+  key("ModEnd");
+  key("Space");
+  await until("the last tile", s => s.nodes.some((n: any) => n.id === "tiles-item-99999"));
+  await step("end", "tiles");
+  return {
+    steps,
+    chord: readChord({ key: "с", code: "KeyC", ctrlKey: true, altKey: false, shiftKey: true, metaKey: false, shortcut: "Ctrl+Shift+С", shortcutFallback: "Ctrl+Shift+C" }),
+    punctuation: readChord({ key: ".", code: "Slash", ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, shortcut: "Ctrl+/" }),
+    conflicts: shortcutConflicts({ logical: "Ctrl+С", physical: "Ctrl+C" }, [{ id: "copy", label: "Copy", keys: "Ctrl+C" }]).map(entry => entry.id),
+    mac: formatShortcut("Ctrl+Alt+Shift+Meta+ArrowLeft", "mac"),
+    unicode: findMatches("Ünïcode ÜNÏ ünï", { text: "\\p{Lu}{3}", caseSensitive: true, wholeWord: true, regex: true }).matches,
+    folded: findMatches("Straße STRASSE straße", { text: "STRASSE", caseSensitive: false, wholeWord: false, regex: false }).matches.length,
+  };
+});
+`,
+  },
+
   // Deep links and file associations: the launch's own link and file reach onOpenUrl and
   // onOpenFiles, then a second launch hands its link and file to this (single) instance.
   // Windows: registerProtocol/registerFileType write HKCU (a throwaway scheme and type,

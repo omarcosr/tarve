@@ -310,6 +310,8 @@ impl Tree {
         }
         if self.wheel_latch.is_none() {
             let under = self.hit_root(true);
+            self.wheel_moved = [false; 2];
+            self.fling_taken.clear();
             self.wheel_latch = Some([
                 self.scroller_toward(under.clone(), true, delta_x),
                 self.scroller_toward(under, false, delta_y),
@@ -329,6 +331,9 @@ impl Tree {
             else {
                 continue;
             };
+            self.wheel_moved[axis] = true;
+            // The user's input after a `scrollTo` wins: the fling carries on from here.
+            self.fling_taken.retain(|taken| *taken != id);
             let entry = &self.entries[&id];
             let speed = if entry.node.kind == "scroll" {
                 entry.node.extra().scroll_speed
@@ -434,6 +439,137 @@ mod tests {
         tree.advance_motion(400.0);
         assert_eq!(tree.overscroll_of("shelf").x, 0.0);
         assert!(!tree.take_momentum_hit_end());
+    }
+
+    #[test]
+    fn a_scroll_to_of_the_area_a_fling_moves_stops_the_fling_and_only_that_one() {
+        let feed = |id: &str| {
+            let rows = node(
+                &format!("{id}-rows"),
+                "view",
+                json!({"width":200,"height":1000,"shrink":0}),
+                vec![],
+            );
+            node(id, "scroll", json!({"width":200,"height":100}), vec![rows])
+        };
+        let mut tree = Tree::new(node(
+            "root",
+            "window",
+            json!({}),
+            vec![feed("feed"), feed("other")],
+        ));
+        tree.compute(240.0, 300.0).unwrap();
+        tree.pointer_move(40.0, 30.0);
+        tree.wheel_pixels(0.0, 30.0, false, None);
+        tree.set_momentum(true);
+        tree.wheel_pixels(0.0, 40.0, false, None);
+        tree.set_momentum(false);
+        tree.request_scroll_to("other", None, Some(50.0), false)
+            .unwrap();
+        tree.compute(240.0, 300.0).unwrap();
+        assert!(!tree.take_fling_taken(), "another area's scrollTo");
+        tree.request_scroll_to("feed", None, Some(0.0), false)
+            .unwrap();
+        tree.compute(240.0, 300.0).unwrap();
+        assert!(tree.take_fling_taken());
+        assert!(!tree.take_fling_taken());
+        // The next gesture picks its areas afresh: a scrollTo before it stops none of its flings.
+        tree.request_scroll_to("feed", None, Some(10.0), false)
+            .unwrap();
+        tree.compute(240.0, 300.0).unwrap();
+        tree.begin_wheel_gesture();
+        tree.wheel_pixels(0.0, 30.0, false, None);
+        assert!(!tree.take_fling_taken());
+    }
+
+    #[test]
+    fn a_scroll_to_of_the_board_around_a_feed_leaves_the_feeds_vertical_fling_running() {
+        let rows = node(
+            "rows",
+            "view",
+            json!({"width":200,"height":1000,"shrink":0}),
+            vec![],
+        );
+        let feed = node(
+            "feed",
+            "scroll",
+            json!({"width":200,"height":100}),
+            vec![rows],
+        );
+        let spare = node(
+            "spare",
+            "view",
+            json!({"width":400,"height":100,"shrink":0}),
+            vec![],
+        );
+        let columns = node(
+            "columns",
+            "row",
+            json!({"width":600,"height":100,"shrink":0}),
+            vec![feed, spare],
+        );
+        let mut board = node(
+            "board",
+            "scroll",
+            json!({"width":200,"height":100}),
+            vec![columns],
+        );
+        board.scroll_orientation = "horizontal".into();
+        let mut tree = Tree::new(node("root", "window", json!({}), vec![board]));
+        tree.compute(240.0, 300.0).unwrap();
+        tree.pointer_move(40.0, 30.0);
+        tree.wheel_pixels(0.0, 30.0, false, None);
+        tree.set_momentum(true);
+        tree.wheel_pixels(0.0, 40.0, false, None);
+        tree.set_momentum(false);
+        tree.request_scroll_to(
+            "board",
+            Some(crate::protocol::ScrollX::Offset(50.0)),
+            None,
+            false,
+        )
+        .unwrap();
+        tree.compute(240.0, 300.0).unwrap();
+        assert!(!tree.take_fling_taken(), "the board's scrollTo");
+        tree.request_scroll_to("feed", None, Some(0.0), false)
+            .unwrap();
+        tree.compute(240.0, 300.0).unwrap();
+        assert!(tree.take_fling_taken());
+    }
+
+    #[test]
+    fn a_drag_after_a_scroll_to_keeps_its_fling_and_a_scroll_to_after_the_drag_stops_it() {
+        let rows = node(
+            "rows",
+            "view",
+            json!({"width":200,"height":1000,"shrink":0}),
+            vec![],
+        );
+        let feed = node(
+            "feed",
+            "scroll",
+            json!({"width":200,"height":100}),
+            vec![rows],
+        );
+        let mut tree = Tree::new(node("root", "window", json!({}), vec![feed]));
+        tree.compute(240.0, 300.0).unwrap();
+        tree.pointer_move(40.0, 30.0);
+        tree.wheel_pixels(0.0, 30.0, false, None);
+        tree.request_scroll_to("feed", None, Some(0.0), false)
+            .unwrap();
+        tree.compute(240.0, 300.0).unwrap();
+        tree.wheel_pixels(0.0, 20.0, false, None);
+        assert!(
+            !tree.take_fling_taken(),
+            "the finger dragged on after the scrollTo"
+        );
+        tree.request_scroll_to("feed", None, Some(0.0), false)
+            .unwrap();
+        tree.compute(240.0, 300.0).unwrap();
+        assert!(
+            tree.take_fling_taken(),
+            "the scrollTo came after the last drag movement"
+        );
     }
 
     #[test]

@@ -744,6 +744,7 @@ export function compileTree(
     try {
       if (info.boundary) return visitBoundary(registry, instance, path, group);
       renderingComponent.path = path;
+      renderingComponent.direction = inheritedFont.textDirection;
       return visit(instance.render!(child.props), path, group);
     } finally {
       exitOwner(registry, instance);
