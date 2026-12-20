@@ -124,6 +124,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/camera": {
+      "name": "@tarve/plugin-camera",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/gamepad": {
       "name": "@tarve/plugin-gamepad",
       "version": "0.16.0",
@@ -237,6 +244,8 @@
     "@tarve/mcp": ["@tarve/mcp@workspace:packages/mcp"],
 
     "@tarve/plugin-audio-capture": ["@tarve/plugin-audio-capture@workspace:plugins/audio-capture"],
+
+    "@tarve/plugin-camera": ["@tarve/plugin-camera@workspace:plugins/camera"],
 
     "@tarve/plugin-gamepad": ["@tarve/plugin-gamepad@workspace:plugins/gamepad"],
 
