@@ -1,6 +1,7 @@
 // @tarve/plugin-sensors on an Android emulator: builds test/android-app.tsx as an APK (the plugin's
 // x86_64 library inside), installs and starts it, sets the emulator's virtual sensors from its
-// console (`adb emu sensor set`) and waits for the app to log the same values, then checks with
+// console (`adb emu sensor set`), each to a starting value before the app subscribes and to the
+// values checked once the app logged that one, and waits for the app to log them, then checks with
 // `dumpsys sensorservice` that the app holds no sensor before it subscribes, while it is not
 // active (Home: `inactive`, then `background`, and no reading arrives; a permission prompt in
 // front: `inactive` alone) and after it unsubscribes, and that readings come again once it is
@@ -125,35 +126,51 @@ try {
   console.log(`launch: first render ${launch.rendered}; heard ${launch.heard.join(", ")}`);
   if (launch.rendered !== "inactive" || launch.heard.join() !== "inactive,active") failures.push(`launch: the first render read ${launch.rendered} and the listener heard ${launch.heard.join(", ")}, not inactive, then inactive, active`);
   if (holdsSensors()) failures.push(holding("the app holds a sensor before subscribing"));
+
+  const close = (a: number, b: number) => Math.abs(a - b) < 0.02;
+  const xyz = (value: string) => {
+    const [x, y, z] = value.split(":").map(Number);
+    return (r: Record<string, unknown>) => close(r.x as number, x) && close(r.y as number, y) && close(r.z as number, z);
+  };
+  // The emulator keeps the values an earlier run set, and the app logs a reading only when its
+  // values change: each sensor starts at the first of its values, set before the app subscribes,
+  // and each next value goes in once the app logged the one before.
+  const scenarios: { kind: string; sensor: string; values: string[]; matches(value: string): (reading: Record<string, unknown>) => boolean }[] = [
+    { kind: "accelerometer", sensor: "acceleration", values: ["0:9.8:0", "1.5:2.5:9"], matches: xyz },
+    { kind: "gyroscope", sensor: "gyroscope", values: ["0:0:0", "0.1:0.2:0.3"], matches: xyz },
+    { kind: "magnetometer", sensor: "magnetic-field", values: ["0:20:-40", "10:20:30"], matches: xyz },
+    { kind: "light", sensor: "light", values: ["100", "321"], matches: value => r => close(r.illuminance as number, Number(value)) },
+    { kind: "proximity", sensor: "proximity", values: ["1", "0", "1"], matches: value => r => r.distance === Number(value) },
+  ];
+  const sensorSet = (sensor: string, value: string) => {
+    const set = adb(["emu", "sensor", "set", sensor, value]);
+    if (!/OK/.test(set)) failures.push(`emulator console: sensor set ${sensor} ${value}: ${set.trim()}`);
+  };
+  for (const scenario of scenarios) sensorSet(scenario.sensor, scenario.values[0]);
+  const subscribing = lines.length;
   await backTo("the app", appWindow);
   const subscribed = json(await waitFor("subscriptions", line => line.startsWith("tarve-sensors-subscribed ")), "tarve-sensors-subscribed ");
   console.log(`subscribed: ${JSON.stringify(subscribed)}`);
   if (!holdsSensors()) failures.push(holding("the app holds no sensor while subscribed"));
 
-  const close = (a: number, b: number) => Math.abs(a - b) < 0.02;
-  const scenarios: { kind: string; sensor: string; value: string; matches(reading: Record<string, unknown>): boolean }[] = [
-    { kind: "accelerometer", sensor: "acceleration", value: "1.5:2.5:9", matches: r => close(r.x as number, 1.5) && close(r.y as number, 2.5) && close(r.z as number, 9) },
-    { kind: "gyroscope", sensor: "gyroscope", value: "0.1:0.2:0.3", matches: r => close(r.x as number, 0.1) && close(r.y as number, 0.2) && close(r.z as number, 0.3) },
-    { kind: "magnetometer", sensor: "magnetic-field", value: "10:20:30", matches: r => close(r.x as number, 10) && close(r.y as number, 20) && close(r.z as number, 30) },
-    { kind: "light", sensor: "light", value: "321", matches: r => close(r.illuminance as number, 321) },
-    { kind: "proximity", sensor: "proximity", value: "0", matches: r => r.distance === 0 },
-    { kind: "proximity", sensor: "proximity", value: "1", matches: r => r.distance === 1 },
-  ];
-  for (const scenario of scenarios) {
-    if (subscribed[scenario.kind] !== "subscribed") {
-      failures.push(`${scenario.kind} is not subscribed on this emulator: ${subscribed[scenario.kind]}`);
+  for (const { kind, sensor, values, matches } of scenarios) {
+    if (subscribed[kind] !== "subscribed") {
+      failures.push(`${kind} is not subscribed on this emulator: ${subscribed[kind]}`);
       continue;
     }
-    const from = lines.length;
-    const set = adb(["emu", "sensor", "set", scenario.sensor, scenario.value]);
-    if (!/OK/.test(set)) failures.push(`emulator console: sensor set ${scenario.sensor} ${scenario.value}: ${set.trim()}`);
-    const prefix = `tarve-sensors-reading ${scenario.kind} `;
+    const prefix = `tarve-sensors-reading ${kind} `;
+    const reading = (value: string, from: number) => waitFor(`${kind} = ${value}`, text => text.startsWith(prefix) && matches(value)(json(text, prefix)), 20_000, from);
     try {
-      const line = await waitFor(`${scenario.kind} = ${scenario.value}`, text => text.startsWith(prefix) && scenario.matches(json(text, prefix)), 20_000, from);
-      const reading = json(line, prefix) as { time: number; now: number };
-      console.log(`${scenario.sensor} ${scenario.value} -> ${line.slice(prefix.length)}`);
-      // Event times are on the epoch clock: within seconds of when the app got them.
-      if (!(Math.abs(reading.now - reading.time) < 5000)) failures.push(`${scenario.kind}: reading time ${reading.time} is ${reading.now - reading.time} ms from Date.now()`);
+      let line = await reading(values[0], subscribing);
+      for (const value of values.slice(1)) {
+        const from = lines.indexOf(line) + 1;
+        sensorSet(sensor, value);
+        line = await reading(value, from);
+        const logged = json(line, prefix) as { time: number; now: number };
+        console.log(`${sensor} ${value} -> ${line.slice(prefix.length)}`);
+        // Event times are on the epoch clock: within seconds of when the app got them.
+        if (!(Math.abs(logged.now - logged.time) < 5000)) failures.push(`${kind}: reading time ${logged.time} is ${logged.now - logged.time} ms from Date.now()`);
+      }
     } catch (error) {
       failures.push((error as Error).message);
     }
