@@ -113,6 +113,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/terminal": {
+      "name": "@tarve/plugin-terminal",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/video-render": {
       "name": "@tarve/plugin-video-render",
       "version": "0.16.0",
@@ -198,6 +205,9 @@
     "@tarve/mcp": ["@tarve/mcp@workspace:packages/mcp"],
 
     "@tarve/plugin-audio-capture": ["@tarve/plugin-audio-capture@workspace:plugins/audio-capture"],
+
+    "@tarve/plugin-terminal": ["@tarve/plugin-terminal@workspace:plugins/terminal"],
+
     "@tarve/plugin-video-render": ["@tarve/plugin-video-render@workspace:plugins/video-render"],
 
     "@tarve/protocol": ["@tarve/protocol@workspace:packages/protocol"],
