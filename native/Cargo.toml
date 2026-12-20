@@ -133,6 +133,9 @@ ndk = "0.9"
 rquickjs = { version = "0.14", default-features = false, features = ["disable-assertions"] }
 # node:crypto createHash for the QuickJS app; the WebSocket handshake's accept key (src/websocket.rs).
 sha1 = "0.10"
+# node:fs descriptors and access checks for the QuickJS app (src/android/qjs/posix.rs); in the tree
+# already (winit, ndk).
+libc = "0.2"
 # The JS app's `wss:` WebSockets (src/websocket.rs): the rustls and roots ureq already builds.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }

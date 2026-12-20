@@ -216,6 +216,70 @@ pub unsafe extern "C" fn tarve_watch_process(process: u64, out: *mut u8, capacit
     })
 }
 
+/// Takes an exclusive lock on the file whose UTF-8 path is the `len` bytes at `ptr` (made when
+/// missing), held by this process until tarve_file_unlock or until the process ends, however it
+/// ends (native/src/file_lock.rs). Returns the lock's id (above 0), 0 while another holder has it
+/// (another process, or another lock of this one), or -1 with Node's message for the error
+/// ("ENOENT: …") in `error`, as tarve_file_unlock writes it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_file_lock(
+    ptr: *const u8,
+    len: u32,
+    error: *mut u8,
+    capacity: u32,
+) -> i32 {
+    let lock = || -> Result<i32, String> {
+        let bytes = unsafe { input(ptr, len) }?;
+        let path = std::str::from_utf8(bytes).map_err(|_| "EINVAL: the path is not UTF-8")?;
+        crate::file_lock::lock(std::path::Path::new(path))
+            .map(|id| id.unwrap_or(0))
+            .map_err(|error| crate::node_error::message(&error, "lock", path))
+    };
+    // SAFETY: the caller's buffer, as `with_error` asks.
+    unsafe { with_error(error, capacity, lock) }
+}
+
+/// Lets lock `id` of tarve_file_lock go; with `remove` not 0 its file is deleted first, while still
+/// held. 0, or -1 with the error in `error` (no such lock, or the file was not deleted: the lock is
+/// let go all the same): as much of its UTF-8 as fits in `capacity` bytes, then a 0 byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarve_file_unlock(
+    id: i32,
+    remove: u32,
+    error: *mut u8,
+    capacity: u32,
+) -> i32 {
+    let unlock = || crate::file_lock::unlock(id, remove != 0).map(|()| 0);
+    // SAFETY: the caller's buffer, as `with_error` asks.
+    unsafe { with_error(error, capacity, unlock) }
+}
+
+/// `guard`, but the error goes to the caller's `capacity` bytes at `out` (UTF-8 cut at a
+/// character, then a 0 byte) rather than to tarve_last_error, which threads share: concurrent
+/// callers each read their own.
+///
+/// # Safety
+/// `out` is null or writable for `capacity` bytes during the call.
+unsafe fn with_error(out: *mut u8, capacity: u32, f: impl FnOnce() -> Result<i32, String>) -> i32 {
+    let message = match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(code)) => return code,
+        Ok(Err(message)) => message,
+        Err(_) => "Rust panic at FFI boundary".into(),
+    };
+    if !out.is_null() && capacity > 0 {
+        let mut size = message.len().min(capacity as usize - 1);
+        while !message.is_char_boundary(size) {
+            size -= 1;
+        }
+        // SAFETY: `size` + 1 bytes fit in the caller's buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(message.as_ptr(), out, size);
+            *out.add(size) = 0;
+        }
+    }
+    -1
+}
+
 /// The name of a fresh wake pipe for threadsafe callbacks (native/src/threadsafe.rs) into `out`;
 /// the previous one closes. A byte arrives on it when calls were queued. Returns as
 /// tarve_zlib_deflate does.

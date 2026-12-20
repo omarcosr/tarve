@@ -45,6 +45,8 @@ export { registerUrlScheme, requestSingleInstance, unregisterUrlScheme } from ".
 export { registerProtocol, unregisterProtocol, registerFileType, unregisterFileType, parseOpenArgs, protocolRegistryCommands, fileTypeRegistryCommands, fileTypeProgId } from "./associations";
 export type { FileTypeAssociation, FileTypeRegistrationOptions, OpenRequest, RegistrationOptions } from "./associations";
 export { appConfigDirectory } from "./window-state";
+export { lockFile } from "./file-lock";
+export type { FileLock } from "./file-lock";
 export { AppMenuBar } from "./menu-bar";
 export type { AppMenuBarProps } from "./menu-bar";
 export type { InstanceLaunch, SingleInstance, SingleInstanceOptions, UrlSchemeOptions } from "./instance";

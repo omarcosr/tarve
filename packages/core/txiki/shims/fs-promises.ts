@@ -15,8 +15,11 @@ interface TjsFiles {
   remove(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   copyFile(from: string, to: string): Promise<void>;
-  stat(path: string): Promise<{ size: number; isFile: boolean; isDirectory: boolean; mtim: Date }>;
+  stat(path: string): Promise<{ size: number; mode: number; nlink: number; uid: number; gid: number; isFile: boolean; isDirectory: boolean; mtim: Date }>;
   readDir(path: string): Promise<AsyncIterable<{ name: string; isFile: boolean; isDirectory: boolean }> & { close(): Promise<void> }>;
+  realPath(path: string): Promise<string>;
+  chmod(path: string, mode: number): Promise<void>;
+  chown(path: string, uid: number, gid: number): Promise<void>;
 }
 const files = tjs as unknown as TjsFiles;
 
@@ -54,8 +57,15 @@ export const copyFile = (from: string, to: string) => files.copyFile(from, to);
 
 export async function stat(path: string) {
   const info = await files.stat(path);
-  return { size: info.size, mtimeMs: info.mtim.getTime(), mtime: info.mtim, isFile: () => info.isFile, isDirectory: () => info.isDirectory };
+  return {
+    size: info.size, mtimeMs: info.mtim.getTime(), mtime: info.mtim, mode: info.mode, nlink: info.nlink, uid: info.uid, gid: info.gid,
+    isFile: () => info.isFile, isDirectory: () => info.isDirectory,
+  };
 }
+
+export const realpath = (path: string) => files.realPath(path);
+export const chmod = (path: string, mode: number) => files.chmod(path, mode);
+export const chown = (path: string, uid: number, gid: number) => files.chown(path, uid, gid);
 
 export async function access(path: string): Promise<void> {
   await files.stat(path);
@@ -74,4 +84,4 @@ export async function readdir(path: string, options?: { withFileTypes?: boolean 
   return entries;
 }
 
-export default { access, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, unlink, writeFile };
+export default { access, chmod, chown, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile };
