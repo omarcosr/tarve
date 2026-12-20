@@ -225,6 +225,8 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			selection := TextSelection{Start: int(fnum(ev["start"])), End: int(fnum(ev["end"])), Direction: str("direction")}
 			run(kind, func() { f(selection) })
 		}
+	case "textInput", "composition", "textCommand", "textKey":
+		textClientEvent(kind, ev, h, run)
 	case "blur":
 		if f, ok := h("onBlur").(func()); ok {
 			run(kind, f)

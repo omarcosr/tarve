@@ -162,6 +162,16 @@ export const fixtures: Record<string, () => unknown> = {
       <TextArea id="note" enterKeyHint="send" autoCapitalize="sentences" autoCorrect spellCheck="true" onSelectionChange={() => {}} />
     </Window>
   ),
+  textclient: () => (
+    <Window title="textclient" width={800} height={600}>
+      <Column id="editor" textClient={{ caret: { x: 12, y: 20, width: 1, height: 18 }, tab: true, multiline: true, value: "one\ntwo", valueOffset: 30, documentLength: 120, selection: { anchor: 34, focus: 37 } }}
+        onTextInput={() => {}} onComposition={() => {}} onTextCommand={() => {}} style={{ width: 400, height: 200 }}>
+        <Text style={{ whiteSpace: "pre", fontFamily: "monospace" }}>one</Text>
+        <Text style={{ whiteSpace: "pre", fontFamily: "monospace" }}>two</Text>
+      </Column>
+      <View id="viewer" textClient={{ readOnly: true }} />
+    </Window>
+  ),
   svgtext: () => (
     <Window title="svgtext" width={800} height={600} theme={darkTheme}>
       <Svg id="label" size={40} viewBox="0 0 40 20" fill="currentColor" stroke="none">

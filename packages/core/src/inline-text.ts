@@ -254,6 +254,32 @@ export function layoutPlain(text: string, whiteSpace: string, transform: unknown
   return layoutPieces([{ text: plain, style }], whiteSpace, style).text;
 }
 
+/**
+ * Text with styled runs over it (UTF-16 offsets; later runs over earlier ones) laid out as a
+ * `<Text>` with `style` lays out its children (`layoutText`): CSS white space and the
+ * `textTransform` of the style and of each run. The text, and its runs in UTF-8 bytes.
+ */
+export function layoutStyledText(text: string, runs: readonly { start: number; end: number; style: Record<string, unknown> }[], whiteSpace: string, style: Record<string, unknown>): { text: string; runs: TextRun[] } {
+  if (runs.length === 0) return { text: layoutPlain(text, whiteSpace, style.textTransform), runs: [] };
+  const base = pick(style);
+  // A cut never splits a surrogate pair: each piece's bytes are its characters'.
+  const cut = (at: number) => {
+    const offset = Math.max(0, Math.min(text.length, at));
+    return offset > 0 && (text.charCodeAt(offset) & 0xfc00) === 0xdc00 && (text.charCodeAt(offset - 1) & 0xfc00) === 0xd800 ? offset - 1 : offset;
+  };
+  const cuts = new Set([0, text.length]);
+  for (const run of runs) { cuts.add(cut(run.start)); cuts.add(cut(run.end)); }
+  const points = [...cuts].sort((a, b) => a - b);
+  const pieces: Piece[] = [];
+  for (let index = 0; index + 1 < points.length; index++) {
+    const start = points[index]!, end = points[index + 1]!;
+    let pieceStyle: RunStyle = base;
+    for (const run of runs) if (cut(run.start) <= start && cut(run.end) >= end) pieceStyle = { ...pieceStyle, ...run.style };
+    pieces.push({ text: text.slice(start, end), style: pieceStyle });
+  }
+  return layoutPieces(pieces, whiteSpace, base);
+}
+
 function compileInlineRuns(children: Child, whiteSpace: string, ctx: InlineContext): CompiledInline {
   // The node's run keys as compiled: a style signal later writes the node's style, and a run laid
   // out again must still inherit that value, not hold the old one as its own.

@@ -12,7 +12,30 @@ static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 
 /// How much larger than its style the system wants text: 1 unless it asks otherwise.
 pub(crate) fn text_scale() -> f32 {
+    #[cfg(test)]
+    if let Some(scale) = TEST_TEXT_SCALE.get() {
+        return scale;
+    }
     f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own `text_scale`: the setting is process-wide and tests run in parallel.
+    static TEST_TEXT_SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The system's text size `scale` on this test's thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn scale_text_for_test(scale: f32) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TEXT_SCALE.set(None);
+        }
+    }
+    TEST_TEXT_SCALE.set(Some(scale));
+    Restore
 }
 
 /// The system asks for no animation: style transitions apply at once.

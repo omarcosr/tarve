@@ -103,7 +103,7 @@ func (a *App) MenuBar(items []MenuBarItem, options ...MenuBarOptions) {
 		m.drawn = prepared
 		if prepared != nil {
 			// F10 and Alt+<access key> reach the drawn bar, as they reach a system one.
-			m.unregister = append(m.unregister, a.RegisterHotkey("F10", func() { a.openMenu(-1) }))
+			m.unregister = append(m.unregister, a.addHotkey("F10", &hotkey{run: func() { a.openMenu(-1) }, menuKey: true}))
 			used := map[string]bool{}
 			for index, item := range prepared {
 				if item.Separator || item.Disabled {
@@ -114,7 +114,7 @@ func (a *App) MenuBar(items []MenuBarItem, options ...MenuBarOptions) {
 					continue
 				}
 				used[key] = true
-				m.unregister = append(m.unregister, a.RegisterHotkey("Alt+"+key, func() { a.openMenu(index) }))
+				m.unregister = append(m.unregister, a.addHotkey("Alt+"+key, &hotkey{run: func() { a.openMenu(index) }, menuKey: true}))
 			}
 		}
 	}

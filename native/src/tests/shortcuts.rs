@@ -283,7 +283,7 @@ fn an_escape_hotkey_leaves_escape_to_close_a_modal_unless_it_runs_while_modal() 
     };
     let mut tree = page();
     let mut hotkeys = Hotkeys::default();
-    hotkeys.set("Escape".into(), true, false);
+    hotkeys.set("Escape".into(), true, false, false);
     assert_eq!(
         press(&mut tree, &hotkeys),
         ["shortcut"],
@@ -306,7 +306,7 @@ fn an_escape_hotkey_leaves_escape_to_close_a_modal_unless_it_runs_while_modal() 
         ["shortcut", "escape"],
         "the modal closes, and the hotkey waits for it"
     );
-    hotkeys.set("Escape".into(), true, true);
+    hotkeys.set("Escape".into(), true, true, false);
     assert_eq!(
         press(&mut tree, &hotkeys),
         ["shortcut"],

@@ -234,6 +234,10 @@ impl WebTree {
                 let events = self.tree.capture_pointer(id);
                 self.events.extend(events);
             }
+            Command::EndComposition { commit } => {
+                let events = self.tree.end_composition(commit);
+                self.events.extend(events);
+            }
             // No assistive technology reads the browser build's tree (the test renderer records
             // announcements itself).
             Command::Announce { .. } => {}
@@ -366,6 +370,7 @@ impl WebTree {
                 effects,
                 pointer_type,
                 long_press,
+                cursor: _,
             } => {
                 self.tree
                     .set_pointer_device(PointerDevice::of_type(pointer_type.as_deref()));

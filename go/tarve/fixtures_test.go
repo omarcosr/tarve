@@ -167,6 +167,17 @@ var fixtures = map[string]func() Child{
 			TextArea(Props{"id": "note", "enterKeyHint": "send", "autoCapitalize": "sentences", "autoCorrect": true, "spellCheck": "true",
 				"onSelectionChange": func(TextSelection) {}}))
 	},
+	"textclient": func() Child {
+		value, length := "one\ntwo", 120
+		return Window(Props{"title": "textclient", "width": 800, "height": 600},
+			Column(Props{"id": "editor", "textClient": TextClient{Caret: &TextRect{X: 12, Y: 20, Width: 1, Height: 18}, Tab: true, Multiline: true,
+				Value: &value, ValueOffset: 30, DocumentLength: &length, Selection: &TextClientSelection{Anchor: 34, Focus: 37}},
+				"onTextInput": func(TextInputEvent) {}, "onComposition": func(CompositionEvent) {}, "onTextCommand": func(TextCommandEvent) {},
+				"style": S{"width": 400, "height": 200}},
+				Text(Props{"style": S{"whiteSpace": "pre", "fontFamily": "monospace"}}, "one"),
+				Text(Props{"style": S{"whiteSpace": "pre", "fontFamily": "monospace"}}, "two")),
+			View(Props{"id": "viewer", "textClient": TextClient{ReadOnly: true}}))
+	},
 	"svgtext": func() Child {
 		return Window(Props{"title": "svgtext", "width": 800, "height": 600, "theme": DarkTheme},
 			Svg(Props{"id": "label", "size": 40, "viewBox": "0 0 40 20", "fill": "currentColor", "stroke": "none"},
@@ -501,7 +512,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria", "layout", "forms", "menus", "canvas", "scene", "overlays", "display", "advanced", "chat", "desktop", "misc"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "textclient", "svgtext", "motion", "rtl", "components", "aria", "layout", "forms", "menus", "canvas", "scene", "overlays", "display", "advanced", "chat", "desktop", "misc"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

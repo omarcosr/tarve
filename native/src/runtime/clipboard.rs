@@ -1,12 +1,33 @@
-//! Ctrl+C/X/V in text fields, the edit menu's Copy, Cut and Paste, the app's `clipboard`
-//! requests (text, HTML, images and file lists) and its `clipboardWatch` (`watch`): the system
-//! clipboard (arboard; the activity's on Android, text only).
+//! Ctrl+C/X/V (and Ctrl+Insert, Shift+Insert) in text fields and text clients, the edit menu's
+//! Copy, Cut and Paste, the app's `clipboard` requests (text, HTML, images and file lists) and
+//! its `clipboardWatch` (`watch`): the system clipboard (arboard; the activity's on Android, text
+//! only).
 use super::*;
 use crate::protocol::requests;
 use crate::tree::{EditAction, TextClipboard};
 
 mod watch;
 pub(super) use watch::Watch;
+
+/// The clipboard action a key with `modifiers` is: Ctrl+C, X and V, and Windows' and Linux's
+/// Ctrl+Insert (copy) and Shift+Insert (paste).
+pub(crate) fn clipboard_shortcut_action(
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<EditAction> {
+    let (control, shift) = (modifiers.control_key(), modifiers.shift_key());
+    match key {
+        Key::Character(key) if control => match key.to_ascii_lowercase().as_str() {
+            "c" => Some(EditAction::Copy),
+            "x" => Some(EditAction::Cut),
+            "v" => Some(EditAction::Paste),
+            _ => None,
+        },
+        Key::Named(NamedKey::Insert) if control && !shift => Some(EditAction::Copy),
+        Key::Named(NamedKey::Insert) if shift && !control => Some(EditAction::Paste),
+        _ => None,
+    }
+}
 
 /// Whether the system clipboard holds text: the edit menu's Paste is enabled then.
 pub(super) fn has_text() -> bool {
@@ -629,19 +650,10 @@ impl App {
 
 impl App {
     pub(super) fn clipboard_shortcut(&mut self, key: &Key) -> Vec<Event> {
-        if !self.modifiers.control_key() {
-            return vec![];
+        match clipboard_shortcut_action(key, self.modifiers) {
+            Some(action) => self.clipboard_action(action),
+            None => vec![],
         }
-        let Key::Character(key) = key else {
-            return vec![];
-        };
-        let action = match key.to_ascii_lowercase().as_str() {
-            "c" => EditAction::Copy,
-            "x" => EditAction::Cut,
-            "v" => EditAction::Paste,
-            _ => return vec![],
-        };
-        self.clipboard_action(action)
     }
     /// Copy, Cut or Paste on the system clipboard, from its shortcut or the edit menu.
     pub(super) fn clipboard_action(&mut self, action: EditAction) -> Vec<Event> {
@@ -719,6 +731,33 @@ impl App {
 mod tests {
     use super::*;
     use crate::protocol::Command;
+
+    #[test]
+    fn ctrl_insert_copies_and_shift_insert_pastes_as_ctrl_c_and_ctrl_v_do() {
+        let insert = Key::Named(NamedKey::Insert);
+        let action = |key: &Key, modifiers| clipboard_shortcut_action(key, modifiers);
+        assert_eq!(
+            action(&insert, ModifiersState::CONTROL),
+            Some(EditAction::Copy)
+        );
+        assert_eq!(
+            action(&insert, ModifiersState::SHIFT),
+            Some(EditAction::Paste)
+        );
+        assert_eq!(action(&insert, ModifiersState::empty()), None);
+        assert_eq!(
+            action(&insert, ModifiersState::CONTROL | ModifiersState::SHIFT),
+            None
+        );
+        assert_eq!(
+            action(&Key::Character("V".into()), ModifiersState::CONTROL),
+            Some(EditAction::Paste)
+        );
+        assert_eq!(
+            action(&Key::Character("v".into()), ModifiersState::empty()),
+            None
+        );
+    }
 
     /// A clipboard in memory: `held` is what reads find, `written` each write and its
     /// sensitivity.

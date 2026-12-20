@@ -78,6 +78,7 @@ export const SCENARIOS: Scenario[] = [
   bun("rich-content", "scripts/smoke-rich-content.ts", ["text", "ui"], { script: "smoke:rich-content" }),
   bun("input-align", "scripts/smoke-input-align.tsx", ["text", "input"], { script: "smoke:input-align" }),
   bun("editor", "scripts/smoke-editor.tsx", ["text", "input"], { script: "smoke:editor" }),
+  bun("editor-minimal", "scripts/smoke-editor-minimal.tsx", ["text", "input", "examples"], { ...ex, platforms: WIN, script: "smoke:editor-minimal" }),
   bun("text", "scripts/smoke-text.tsx", ["text", "examples"], { ...ex, script: "smoke:text" }),
   bun("html", "scripts/smoke-html.tsx", ["text", "html", "examples"], { ...ex, script: "smoke:html" }),
   // Rendering, frames and parity
@@ -101,6 +102,7 @@ export const SCENARIOS: Scenario[] = [
   // Reads the real window rect after Win32 moves: a background (off-screen) window has none.
   bun("window-state", "scripts/smoke-window-state.tsx", ["window"], { platforms: WIN, env: ON_SCREEN, script: "smoke:window-state" }),
   bun("menu-bar", "scripts/smoke-menu-bar.tsx", ["window", "os-input"], { platforms: WIN, foreground: true, script: "smoke:menu-bar" }),
+  bun("raw-keys", "scripts/smoke-raw-keys.tsx", ["text", "input", "os-input"], { platforms: WIN, foreground: true, script: "smoke:raw-keys" }),
   // SendInput into another process's foreground window while the app's own stays hidden.
   bun("global-hotkeys", "scripts/smoke-global-hotkeys.tsx", ["hotkeys", "os-input"], { platforms: WIN, foreground: true, script: "smoke:global-hotkeys" }),
   bun("app-icon", "scripts/smoke-app-icon.tsx", ["window"], { platforms: WIN, script: "smoke:app-icon" }),

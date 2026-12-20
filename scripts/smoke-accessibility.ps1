@@ -384,6 +384,38 @@ try {
   )
   Assert-True ($notesDescription -eq "Multiline bidirectional text.") "Field description must reach UIA FullDescription"
 
+  # A text client: its windowed value, its selection given in the document's offsets, and the
+  # characters' boxes from the layouts its lines are drawn from.
+  $editor = Wait-ByNameAndType -RootElement $window -Name "Smoke editor" -ControlType ([System.Windows.Automation.ControlType]::Edit)
+  $editorText = [System.Windows.Automation.TextPattern](Get-Pattern -Element $editor -Pattern ([System.Windows.Automation.TextPattern]::Pattern) -Label "Smoke editor")
+  $editorValue = $editorText.DocumentRange.GetText(-1)
+  Assert-True ($editorValue.Contains("line 41") -and $editorValue.Contains("line 42 text")) "text client TextPattern must expose its value, got '$editorValue'"
+  $editorSelection = $editorText.GetSelection()
+  Assert-True ($editorSelection.Length -eq 1 -and $editorSelection[0].GetText(-1) -eq "line 42") "text client selection (document offsets 308-315 of a value at 300) must read 'line 42', got '$($editorSelection | ForEach-Object { $_.GetText(-1) })'"
+  $selectionBoxes = $editorSelection[0].GetBoundingRectangles()
+  Assert-True ($selectionBoxes.Length -ge 1 -and $selectionBoxes[0].Width -gt 10 -and $selectionBoxes[0].Height -gt 5) "text client characters must have bounds from their layouts"
+  # Characters `from` to `to` of the value, as a range.
+  $characters = {
+    param($from, $to)
+    $range = $editorText.DocumentRange.Clone()
+    $range.MoveEndpointByRange([System.Windows.Automation.Text.TextPatternRangeEndpoint]::End, $range, [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start)
+    $null = $range.MoveEndpointByUnit([System.Windows.Automation.Text.TextPatternRangeEndpoint]::End, [System.Windows.Automation.Text.TextUnit]::Character, $to)
+    $null = $range.MoveEndpointByUnit([System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start, [System.Windows.Automation.Text.TextUnit]::Character, $from)
+    $range
+  }
+  $firstLine = (& $characters 0 4).GetBoundingRectangles()
+  $editorBox = $editor.Current.BoundingRectangle
+  $second = $selectionBoxes[0]
+  Assert-True ($firstLine.Length -ge 1 -and $second.Top -gt $firstLine[0].Top + 10 -and [Math]::Abs($second.Left - $firstLine[0].Left) -lt 2) "the second line's characters must be below the first's, at the same start: first $($firstLine | Out-String) second $second"
+  Assert-True ($second.Left -ge $editorBox.Left -and $second.Right -le $editorBox.Right) "the characters must be inside the client: $second in $editorBox"
+  $fortyOne = & $characters 5 7
+  Assert-True ($fortyOne.GetText(-1) -eq "41") "characters 5-7 of the text client must read '41', got '$($fortyOne.GetText(-1))'"
+  $fortyOne.Select()
+  $null = Wait-Until -Message "text client selection set through UIA in document offsets" -Probe {
+    $selection = $editorText.GetSelection()
+    if ($selection.Length -eq 1 -and $selection[0].GetText(-1) -eq "41") { $selection } else { $null }
+  }
+
   $passwordElement = Wait-ByNameAndType -RootElement $window -Name "Password" -ControlType ([System.Windows.Automation.ControlType]::Edit)
   Assert-True ([bool]$passwordElement.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::IsPasswordProperty)) "password edit must publish IsPassword"
   Assert-NoSecret -RootElement $window -Secret "topsecret"

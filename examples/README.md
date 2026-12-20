@@ -32,6 +32,7 @@ bun run canvas-live
 bun run fox
 bun run instancing
 bun run scene-ui
+bun run editor-minimal
 ```
 
 The examples cover:
@@ -54,6 +55,7 @@ The examples cover:
 - `glass`: Liquid Glass as in iOS 26. `<Glass>` tab bar, toolbar, search field and settings sheet over a scrolling wallpaper, the `regular`/`clear`/`tinted` variants, dark appearance, and `<TitleBar glass>` as a full bar or a capsule. Windows (D3D11) only; other renderers paint the tints.
 - `liquid`: glass that flows. `<Glass merge>` drops fall onto a dock and fuse with it, a lens and an orbiting bead bend the wallpaper, and the pointer carries a drop of its own. Windows (D3D11) only. After the Liquid Glass study by [@v1vendi](https://x.com/v1vendi/status/2109652346481312087).
 - `tailwind`: Tailwind utility classes on native views. `className` on `div`/`span`/`p`/headings and `tw("…")` on components, the full colour palette with `/opacity` modifiers, theme tokens (`bg-primary`, `text-muted-foreground`), `hover:`/`active:`/`dark:` variants with a runtime theme switch, gradients (`bg-gradient-to-r from-… via-… to-…`), per-corner radii (`rounded-t-lg`), `gap-x`/`gap-y`, `justify-around`/`justify-evenly`, shadows, rings and typography. No CSS or DOM: classes compile to native styles at the JSX call site.
+- `editor-minimal`: an editor the app draws, built only on the text client (`textClient`, `onTextInput`, `onComposition`, `onTextCommand`) and text layout (`layoutText`) APIs, as a code or rich text editor package would be. Typing, the IME's composition shown in place with its candidate window at the caret, editing keys as commands (moves by character, word, line, page and document; deletes; undo and redo by typing run), Copy/Cut/Paste, mouse and Shift selection, right-to-left lines that move as they show, words and graphemes as the layout cuts them (double click, Backspace), and what screen readers read (the lines around the caret, at their place in the document, with the visible lines' character boxes). A 100,000-line document by default, laid out a visible line at a time: each line's layout is kept until its text changes and freed once it scrolls out, so a keystroke lays out one line. `bun editor-minimal/editor-minimal.tsx 1000000` opens a million lines; `bun run test:editor-minimal` (repository root) runs its tests and `bun run smoke:editor-minimal` its Windows IME smoke.
 - `diff`: an interactive patch review with file sections, search, word-level changes, selectable text, collapsible files, and visible-line limits. **Open .patch / .diff** accepts Git patches and unified diffs up to 8 MB.
 
 Build any example as a standalone Windows executable with the package CLI:

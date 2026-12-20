@@ -273,6 +273,13 @@ impl AccessibilityTree {
         if node.modal {
             return Role::Dialog;
         }
+        if let Some(client) = node.extra().text_client.as_deref() {
+            return if client.multiline {
+                Role::MultilineTextInput
+            } else {
+                Role::TextInput
+            };
+        }
         if let Some(control) = &node.extra().control {
             return match control.role.as_str() {
                 "button" => Role::Button,
@@ -759,6 +766,160 @@ impl AccessibilityTree {
         runs
     }
 
+    /// A text client's `value` and `selection` (`textClient`), as a text field's: text runs per
+    /// line, which a screen reader reads by character, word and line, and, for the lines it
+    /// draws from text layouts (`lines`), where each character is (`origin`: its border box's
+    /// in the window), which a magnifier follows. How many runs it built.
+    fn text_client(
+        &mut self,
+        native_id: &str,
+        (client, origin): (
+            &crate::protocol::text_client::TextClient,
+            Option<(f64, f64)>,
+        ),
+        node: &mut AccessNode,
+        children: &mut Vec<NodeId>,
+        nodes: &mut Vec<(NodeId, AccessNode)>,
+    ) -> usize {
+        if client.read_only {
+            node.set_read_only();
+        }
+        let Some(value) = client.value.as_deref() else {
+            return 0;
+        };
+        node.set_value(value);
+        let mut runs: Vec<BuiltTextRun> = Vec::new();
+        let mut start_character = 0;
+        let mut first_line = 0;
+        for (index, line) in value.split_inclusive('\n').enumerate() {
+            let shown = Self::client_line(
+                client.lines.get(index).and_then(Option::as_ref),
+                line,
+                origin,
+            );
+            let parts: Vec<(
+                std::ops::Range<usize>,
+                Option<crate::text::AccessibilityTextLine>,
+            )> = match shown {
+                Some(shown) => shown
+                    .into_iter()
+                    .map(|part| (part.byte_range.clone(), Some(part)))
+                    .collect(),
+                None => vec![(0..line.len(), None)],
+            };
+            let mut lines = 1;
+            for (range, shown) in parts {
+                let Some(text) = line.get(range) else {
+                    continue;
+                };
+                let Some(lengths) = Self::character_lengths(text) else {
+                    continue;
+                };
+                let id = self.text_id_for(native_id, runs.len());
+                let mut run = AccessNode::new(Role::TextRun);
+                run.set_value(text);
+                run.set_character_lengths(lengths.clone());
+                let word_starts: Option<Vec<u8>> = text
+                    .unicode_word_indices()
+                    .map(|(byte, _)| u8::try_from(Self::byte_to_character(text, byte)).ok())
+                    .collect();
+                if let Some(word_starts) = word_starts.filter(|starts| !starts.is_empty()) {
+                    run.set_word_starts(word_starts);
+                }
+                let mut line_index = first_line;
+                if let Some(shown) = shown
+                    && shown.character_positions.len() == lengths.len()
+                    && shown.character_widths.len() == lengths.len()
+                {
+                    line_index += shown.line_index;
+                    lines = lines.max(shown.line_index + 1);
+                    run.set_character_positions(shown.character_positions);
+                    run.set_character_widths(shown.character_widths);
+                    run.set_text_direction(if shown.right_to_left {
+                        TextDirection::RightToLeft
+                    } else {
+                        TextDirection::LeftToRight
+                    });
+                    run.set_bounds(Rect {
+                        x0: shown.x0,
+                        y0: shown.y0,
+                        x1: shown.x1,
+                        y1: shown.y1,
+                    });
+                }
+                let end_character = start_character + lengths.len();
+                self.text_run_starts.insert(id, start_character);
+                runs.push(BuiltTextRun {
+                    id,
+                    node: run,
+                    line_index,
+                    start_character,
+                    end_character,
+                });
+                start_character = end_character;
+            }
+            first_line += lines;
+        }
+        for index in 0..runs.len() {
+            if index > 0 && runs[index - 1].line_index == runs[index].line_index {
+                let previous = runs[index - 1].id;
+                runs[index].node.set_previous_on_line(previous);
+            }
+            if index + 1 < runs.len() && runs[index + 1].line_index == runs[index].line_index {
+                let next = runs[index + 1].id;
+                runs[index].node.set_next_on_line(next);
+            }
+        }
+        children.extend(runs.iter().map(|run| run.id));
+        if let Some(selection) = client.selection {
+            let character = |unit: usize| {
+                let unit = client.value_unit(unit);
+                Self::byte_to_character(value, crate::tree::text_api::utf16_to_byte(value, unit))
+            };
+            if let (Some(anchor), Some(focus)) = (
+                Self::text_position(&runs, character(selection.anchor)),
+                Self::text_position(&runs, character(selection.focus)),
+            ) {
+                node.set_text_selection(TextSelection { anchor, focus });
+            }
+        }
+        let built = runs.len();
+        nodes.extend(runs.into_iter().map(|run| (run.id, run.node)));
+        built
+    }
+
+    /// A text client's `line` of its value (with the break ending it) as the layout it is drawn
+    /// from shows it (`shown`), placed in the window (`origin`, the client's): its visual lines
+    /// and direction runs, the break on the last. None without a layout of that text.
+    fn client_line(
+        shown: Option<&crate::protocol::text_client::ClientLine>,
+        line: &str,
+        origin: Option<(f64, f64)>,
+    ) -> Option<Vec<crate::text::AccessibilityTextLine>> {
+        let (shown, (x, y)) = (shown?, origin?);
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let (text, mut parts) = crate::text_layout::accessibility_lines(shown.layout)?;
+        if text != content || parts.is_empty() {
+            return None;
+        }
+        let (x, y) = (x + shown.x, y + shown.y);
+        for part in &mut parts {
+            part.x0 += x;
+            part.x1 += x;
+            part.y0 += y;
+            part.y1 += y;
+        }
+        if line.len() > content.len()
+            && let Some(last) = parts.iter_mut().max_by_key(|part| part.byte_range.end)
+        {
+            last.byte_range.end = line.len();
+            last.character_positions
+                .push(last.character_positions.last().copied().unwrap_or(0.0));
+            last.character_widths.push(0.0);
+        }
+        Some(parts)
+    }
+
     fn text_position(runs: &[BuiltTextRun], character: usize) -> Option<TextPosition> {
         let last = runs.last()?;
         for (index, run) in runs.iter().enumerate() {
@@ -946,6 +1107,16 @@ impl AccessibilityTree {
                 }
                 _ => {}
             }
+            if let Some(client) = tarve_node.extra().text_client.as_deref() {
+                let origin = tree.visible_rect(native_id).map(|rect| (rect.x0, rect.y0));
+                runs_built += self.text_client(
+                    native_id,
+                    (client, origin),
+                    &mut node,
+                    &mut children,
+                    &mut nodes,
+                );
+            }
             // A text an ARIA role makes something else (a heading, a status) is named by its
             // text, as ARIA names it from its content: only a label's name is its value.
             if role != Role::Label
@@ -1124,6 +1295,9 @@ impl AccessibilityTree {
                     if tree.user_select_mode(native_id) != crate::tree::UserSelectMode::None {
                         node.add_action(Action::SetTextSelection);
                     }
+                }
+                if tarve_node.extra().text_client.is_some() {
+                    node.add_action(Action::SetTextSelection);
                 }
                 if operable && matches!(tarve_node.kind.as_str(), "slider" | "splitter") {
                     node.add_action(Action::SetValue);
@@ -1900,6 +2074,103 @@ mod tests {
         assert!(!format!("{secret:?}").contains("sëcret"));
         assert!(tree.accessibility_click("background").is_empty());
         assert_eq!(update.focus, builder.ids["secret"]);
+    }
+
+    #[test]
+    fn a_text_client_reads_as_a_text_box_with_its_value_and_selection() {
+        let root = node(json!({
+            "id":"root","kind":"window","children":[
+                {"id":"editor","kind":"view","focusTarget":true,"children":[],
+                    "textClient":{"multiline":true,"value":"let a = 1;\né😀 = 2;","selection":{"anchor":14,"focus":11}}},
+                {"id":"viewer","kind":"view","focusTarget":true,"children":[],
+                    "textClient":{"readOnly":true,"value":"x"}}
+            ]
+        }));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 480.0).unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        let editor = &by_id[&builder.ids["editor"]];
+        assert_eq!(editor.role(), Role::MultilineTextInput);
+        assert_eq!(editor.value(), Some("let a = 1;\né😀 = 2;"));
+        assert!(editor.supports_action(Action::SetTextSelection));
+        let runs = &builder.text_ids["editor"];
+        assert_eq!(runs.len(), 2, "a run per line");
+        assert_eq!(by_id[&runs[0]].value(), Some("let a = 1;\n"));
+        assert_eq!(by_id[&runs[1]].character_lengths(), [2, 4, 1, 1, 1, 1, 1]);
+        // UTF-16 14 is after 😀 (the second line's second character), 11 the line's start.
+        let selection = editor.text_selection().unwrap();
+        assert_eq!(
+            (selection.anchor.node, selection.anchor.character_index),
+            (runs[1], 2)
+        );
+        assert_eq!(
+            (selection.focus.node, selection.focus.character_index),
+            (runs[1], 0)
+        );
+        let viewer = &by_id[&builder.ids["viewer"]];
+        assert_eq!(viewer.role(), Role::TextInput);
+        assert!(viewer.is_read_only());
+        // Assistive technology moving the selection asks the app, in UTF-16 offsets.
+        let _ = tree.focus("editor");
+        assert_eq!(
+            tree.accessibility_set_text_selection("editor", 12, 13),
+            vec![
+                json!({"type":"textCommand", "id":"editor", "command":"setSelection",
+                "extend":false, "anchor":12, "focus":14})
+            ]
+        );
+    }
+
+    #[test]
+    fn a_text_clients_lines_place_its_characters_and_its_window_sits_in_the_document() {
+        let style = json!({"fontSize":16, "fontFamily":"sans-serif", "whiteSpace":"pre"});
+        let first = crate::text_layout::layout_for_test("let a = 1;", style.clone());
+        let second = crate::text_layout::layout_for_test("é = 2;", style);
+        let root = node(json!({
+            "id":"root","kind":"window","children":[
+                {"id":"editor","kind":"view","focusTarget":true,"children":[],
+                    "style":{"width":300,"height":60},
+                    "textClient":{"multiline":true,"value":"let a = 1;\né = 2;",
+                        "valueOffset":100,"documentLength":900,
+                        "selection":{"anchor":114,"focus":111},
+                        "lines":[{"layout":first,"x":4,"y":2},{"layout":second,"x":4,"y":26}]}}
+            ]
+        }));
+        let mut tree = Tree::new(root);
+        tree.compute(640.0, 480.0).unwrap();
+        let editor_rect = tree.visible_rect("editor").unwrap();
+        let mut builder = AccessibilityTree::default();
+        let update = builder.build(&mut tree, "Example", 1.0);
+        let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+        let runs = &builder.text_ids["editor"];
+        assert_eq!(runs.len(), 2, "one run per line, each one direction");
+        let run = &by_id[&runs[0]];
+        assert_eq!(run.value(), Some("let a = 1;\n"));
+        let positions = run.character_positions().expect("where each character is");
+        assert_eq!(positions.len(), 11, "the line break too");
+        assert!(positions.windows(2).all(|pair| pair[0] <= pair[1]));
+        let bounds = run.bounds().expect("the line's box");
+        assert_eq!(bounds.x0, editor_rect.x0 + 4.0, "at its line's place");
+        assert_eq!(bounds.y0, editor_rect.y0 + 2.0);
+        let below = by_id[&runs[1]].bounds().unwrap();
+        assert_eq!(below.y0, editor_rect.y0 + 26.0);
+        assert_eq!(
+            by_id[&runs[1]].character_widths().map(<[f32]>::len),
+            Some(6),
+            "é, space, =, space, 2, ;"
+        );
+        // Document offsets 114 and 111 are the value's 14 and 11: the second line's 3 and 0.
+        let selection = by_id[&builder.ids["editor"]].text_selection().unwrap();
+        assert_eq!(
+            (selection.anchor.node, selection.anchor.character_index),
+            (runs[1], 3)
+        );
+        assert_eq!(
+            (selection.focus.node, selection.focus.character_index),
+            (runs[1], 0)
+        );
     }
 
     #[test]

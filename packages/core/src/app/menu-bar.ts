@@ -79,7 +79,8 @@ type MenuBarCommand = Extract<NativeCommand, { type: "menuBar" }>;
 
 export interface MenuBarHost {
   send(command: MenuBarCommand): void;
-  registerHotkey(shortcut: string, handler: HotkeyHandler): () => void;
+  /** `menuKey`: F10 or an Alt access key, which open no menu while a text client takes raw keys. */
+  registerHotkey(shortcut: string, handler: HotkeyHandler, menuKey?: boolean): () => void;
   /** Runs an Edit role of the drawn bar on the focused field (`app.editAction`). */
   editAction(action: EditMenuAction): void;
   /** Re-render the window (the drawn bar changed or a menu opened). */
@@ -116,14 +117,14 @@ export function createMenuBarController(host: MenuBarHost): MenuBarController {
         drawn = prepared;
         if (prepared) {
           // F10 and Alt+<access key> reach the drawn bar, as they reach a system one.
-          unregister.push(host.registerHotkey("F10", () => host.openMenu(null)));
+          unregister.push(host.registerHotkey("F10", () => host.openMenu(null), true));
           const used = new Set<string>();
           prepared.forEach((item, index) => {
             if (item.type === "separator" || "role" in item || item.disabled) return;
             const key = accessKey(item.label).key;
             if (!key || used.has(key) || !/^[A-Z0-9]$/.test(key)) return;
             used.add(key);
-            unregister.push(host.registerHotkey(`Alt+${key}`, () => host.openMenu(index)));
+            unregister.push(host.registerHotkey(`Alt+${key}`, () => host.openMenu(index), true));
           });
         }
       }

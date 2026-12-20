@@ -901,6 +901,22 @@ pub(super) fn client_mouse_message(message: u32, wparam: usize) -> Option<(u32, 
     })
 }
 
+/// Windows: whether a text client taking raw keys has focus, which the window procedure reads as
+/// F10, Alt or an Alt access key asks the native menu bar to open (`key_menu_held`).
+#[cfg(target_os = "windows")]
+pub(super) fn set_raw_keys(window: &Window, raw: bool) {
+    super::with_logical_size(u64::from(window.id()), |state| state.raw_keys.set(raw));
+}
+
+/// Whether a `WM_SYSCOMMAND` (`command`, `lparam`) that F10, Alt or an Alt access key sends to
+/// open the native menu bar (`SC_KEYMENU`) opens nothing: a text client taking raw keys
+/// (`raw_keys`) has the key. Alt+Space (a space) still opens the window menu.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn key_menu_held(command: usize, lparam: isize, raw_keys: bool) -> bool {
+    const SC_KEYMENU: usize = 0xf100;
+    raw_keys && command & 0xfff0 == SC_KEYMENU && lparam != b' ' as isize
+}
+
 /// X11: `windowChange` hears of the window manager minimizing and restoring the window, which
 /// winit reports nothing for: a thread of its own watches the window's state.
 #[cfg(target_os = "linux")]

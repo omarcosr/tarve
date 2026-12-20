@@ -1450,6 +1450,29 @@ pub(crate) struct DiffRowLayouts {
     marker: Option<Layout<TextBrush>>,
 }
 
+/// A line of a text (`TextEngine::line_boxes`): its bytes (with the break that ends it), where
+/// it starts and how far it advances, its box and baseline, and the ascent and descent of what
+/// it holds.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LineBox {
+    pub range: Range<usize>,
+    pub left: f32,
+    pub advance: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub baseline: f32,
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+fn affinity(upstream: bool) -> Affinity {
+    if upstream {
+        Affinity::Upstream
+    } else {
+        Affinity::Downstream
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AccessibilityTextLine {
     pub line_index: usize,
@@ -2009,8 +2032,15 @@ pub(crate) mod app_fonts {
 
     static FONTS: Mutex<Vec<Blob<u8>>> = Mutex::new(Vec::new());
 
-    pub(crate) fn register(bytes: impl AsRef<[u8]> + Send + Sync + 'static) {
-        FONTS.lock().unwrap().push(Blob::new(Arc::new(bytes)));
+    /// Registers a font, once: the same bytes again (the app's fonts the text layout API took
+    /// before the window did) add nothing. Whether it was new.
+    pub(crate) fn register(bytes: impl AsRef<[u8]> + Send + Sync + 'static) -> bool {
+        let mut fonts = FONTS.lock().unwrap();
+        if fonts.iter().any(|blob| blob.data() == bytes.as_ref()) {
+            return false;
+        }
+        fonts.push(Blob::new(Arc::new(bytes)));
+        true
     }
 
     /// How many fonts are registered: a context made with fewer lacks some.
@@ -2246,6 +2276,18 @@ impl TextEngine {
     pub fn new() -> Self {
         let fonts = engine_fonts();
         *ENGINE_FONTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(fonts.clone());
+        Self::with_fonts(fonts)
+    }
+    /// An engine with the fonts a window's has, shaping apart from every window (the text
+    /// layout API): the fonts other shaping borrows (`with_engine_fonts`) stay a window's. It
+    /// shapes a long text as one layout, never in chunks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn detached() -> Self {
+        let mut engine = Self::with_fonts(engine_fonts());
+        engine.chunked_text_area_bytes = usize::MAX;
+        engine
+    }
+    fn with_fonts(fonts: FontContext) -> Self {
         Self {
             measure_cache: HashMap::default(),
             fonts,
@@ -4347,20 +4389,169 @@ impl TextEngine {
         if self.chunked.contains_key(&id) {
             return self.chunk_caret_rect(id, index, width);
         }
-        let affinity = match self.upstream_hits.get(&id) {
-            Some(&hit) if hit == index => Affinity::Upstream,
+        let upstream = match self.upstream_hits.get(&id) {
+            Some(&hit) if hit == index => true,
             Some(_) => {
                 self.upstream_hits.remove(&id);
-                Affinity::Downstream
+                false
             }
-            None => Affinity::Downstream,
+            None => false,
         };
+        self.caret_rect_at(id, index, upstream, width)
+    }
+    /// The caret box at byte `index` of a text shaped as one layout, on the line before a soft
+    /// break there when `upstream`, else on the line after it.
+    pub(crate) fn caret_rect_at(
+        &mut self,
+        id: NodeKey,
+        index: usize,
+        upstream: bool,
+        width: Option<f32>,
+    ) -> Option<parley::BoundingBox> {
         let layout = self.broken_layout(id, width)?;
-        let mut rect = Cursor::from_byte_index(layout, index, affinity).geometry(layout, 1.0);
+        let mut rect =
+            Cursor::from_byte_index(layout, index, affinity(upstream)).geometry(layout, 1.0);
         let dy = shifted_y(layout, rect.y0) - rect.y0;
         rect.y0 += dy;
         rect.y1 += dy;
         Some(rect)
+    }
+    /// The caret one character (or word) to the left or right of byte `index` on screen,
+    /// through right-to-left runs as they show: its index and whether it is upstream.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn visual_move(
+        &mut self,
+        id: NodeKey,
+        (index, upstream): (usize, bool),
+        (right, word): (bool, bool),
+        width: Option<f32>,
+    ) -> Option<(usize, bool)> {
+        let layout = self.broken_layout(id, width)?;
+        let cursor = Cursor::from_byte_index(layout, index, affinity(upstream));
+        let moved = match (right, word) {
+            (true, false) => cursor.next_visual(layout),
+            (false, false) => cursor.previous_visual(layout),
+            (true, true) => cursor.next_visual_word(layout),
+            (false, true) => cursor.previous_visual_word(layout),
+        };
+        Some((moved.index(), moved.affinity() == Affinity::Upstream))
+    }
+    /// The lines of a text shaped as one layout broken at `width`, placed as `range_rects`
+    /// places them (raised and lowered runs grow the lines they are on).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn line_boxes(&mut self, id: NodeKey, width: Option<f32>) -> Vec<LineBox> {
+        let Some(layout) = self.broken_layout(id, width) else {
+            return vec![];
+        };
+        let offsets = shifted_line_extents(layout).map(|extents| shifted_line_offsets(&extents).0);
+        layout
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let metrics = line.metrics();
+                let shift = offsets.as_ref().map_or(0.0, |offsets| offsets[index]);
+                LineBox {
+                    range: line.text_range(),
+                    left: metrics.offset + metrics.inline_min_coord,
+                    advance: metrics.advance,
+                    top: metrics.block_min_coord + shift,
+                    bottom: metrics.block_max_coord + shift,
+                    baseline: metrics.baseline + shift,
+                    ascent: metrics.baseline - metrics.content_block_min_coord,
+                    descent: metrics.content_block_max_coord - metrics.baseline,
+                }
+            })
+            .collect()
+    }
+    /// The widest line's advance of a text shaped as one layout broken at `width`, unrounded
+    /// (`measure` rounds a box's width up).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn layout_width(&mut self, id: NodeKey, width: Option<f32>) -> f32 {
+        self.broken_layout(id, width).map_or(0.0, Layout::width)
+    }
+    /// The grapheme boundary after (`forward`) or before byte `index` of `text`, shaped as one
+    /// layout: Parley's clusters, which a caret steps over whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn grapheme_boundary(
+        &mut self,
+        id: NodeKey,
+        text: &str,
+        (index, forward): (usize, bool),
+        width: Option<f32>,
+    ) -> usize {
+        let index = index.min(text.len());
+        let next_char = |at: usize| at + text[at..].chars().next().map_or(0, char::len_utf8);
+        let previous_char =
+            |at: usize| at - text[..at].chars().next_back().map_or(0, char::len_utf8);
+        let Some(layout) = self.broken_layout(id, width) else {
+            return if forward {
+                next_char(index)
+            } else {
+                previous_char(index)
+            };
+        };
+        if forward {
+            if index >= text.len() {
+                return text.len();
+            }
+            parley::Cluster::from_byte_index(layout, index)
+                .map(|cluster| cluster.text_range())
+                .filter(|range| range.end > index)
+                .map_or_else(|| next_char(index), |range| range.end)
+        } else {
+            if index == 0 {
+                return 0;
+            }
+            parley::Cluster::from_byte_index(layout, index - 1)
+                .map(|cluster| cluster.text_range())
+                .filter(|range| range.start < index)
+                .map_or_else(|| previous_char(index), |range| range.start)
+        }
+    }
+    /// The word (or run of space or punctuation) around byte `index` of `text`, shaped as one
+    /// layout, as Parley's word boundaries cut it: what a double click selects. At the end of
+    /// the text, the word before it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn word_at(
+        &mut self,
+        id: NodeKey,
+        text: &str,
+        index: usize,
+        width: Option<f32>,
+    ) -> (usize, usize) {
+        let at = index.min(text.len());
+        let Some(at) = (at < text.len())
+            .then_some(at)
+            .or_else(|| at.checked_sub(1))
+        else {
+            return (0, 0);
+        };
+        let character = |at: usize| {
+            let mut start = at;
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            (
+                start,
+                start + text[start..].chars().next().map_or(0, char::len_utf8),
+            )
+        };
+        let Some(layout) = self.broken_layout(id, width) else {
+            return character(at);
+        };
+        let Some(mut cluster) = parley::Cluster::from_byte_index(layout, at) else {
+            return character(at);
+        };
+        let mut first = !cluster.is_word_boundary();
+        if first && let Some(previous) = cluster.previous_logical_word() {
+            cluster = previous;
+            first = false;
+        }
+        let start = if first { 0 } else { cluster.text_range().start };
+        let end = cluster
+            .next_logical_word()
+            .map_or(text.len(), |next| next.text_range().start);
+        (start, end.max(start))
     }
     /// The caret box at `index` for a lookup (assistive tools) that must not move where the
     /// field's own caret is drawn.

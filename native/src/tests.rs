@@ -51,6 +51,7 @@ mod surface_boxes;
 mod svg_appearance;
 mod system_drag;
 mod text_align;
+mod text_client;
 mod text_editing_api;
 mod text_geometry;
 mod text_style;

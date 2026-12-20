@@ -7,6 +7,7 @@ import { BunFfiBridge, type NativeBridge } from "./bridge";
 import { NativeBytes, eventBytes } from "./bridge/bytes";
 import { boundControlValue, boundLabel, boundText, compileTree, resolveBoundStyle, type CompiledTree, type NodeBinding, invalidateMemos } from "./reconciler";
 import { layoutInline, layoutPlain, type BoundInline } from "./inline-text";
+import { setAppFonts } from "./text-layout";
 import type { Owner, Signal } from "./signal";
 import { NodeSetsCommand } from "./app/node-sets";
 import { collectInBackground, noteFlushedValues, noteUpdate } from "./app/gc-pacer";
@@ -34,6 +35,10 @@ import type { Handlers } from "./reconciler/handlers";
 export type { MenuBarItem, MenuBarOptions, MenuRoleItem } from "./app/menu-bar";
 
 const APP_MENU_BAR_ID = "tarve-menubar";
+/** A hotkey's flag: it also runs while a modal is open (`whileModal`). */
+const WHILE_MODAL = 1;
+/** A hotkey's flag: it opens the menu bar (F10, an Alt access key), so a text client taking raw keys gets the key instead. */
+const MENU_KEY = 2;
 /** The answer to a held input that changed nothing (`answerHeldInput`). */
 const EMPTY_PATCH: NativeCommand = { type: "patch", nodes: [] };
 /** How long after taking a held input JS may still answer it: under native's 33 ms hold
@@ -398,8 +403,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   let closedSettled = false;
   let terminalError: Error | undefined;
   const listeners = new Set<(event: NativeEvent) => void>();
-  /** Each shortcut's handlers, with whether they also run while a modal is open. */
-  const hotkeys = new Map<string, Map<HotkeyHandler, boolean>>();
+  /** Each shortcut's handlers, with their `WHILE_MODAL` and `MENU_KEY` flags. */
+  const hotkeys = new Map<string, Map<HotkeyHandler, number>>();
   let resolveReady!: () => void;
   let rejectReady!: (error: Error) => void;
   let resolveClosed!: () => void;
@@ -530,18 +535,42 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     }
   }
 
-  /** What native knows of a shortcut's hotkeys: none (undefined), else whether one runs while a modal is open. */
-  function nativeHotkey(shortcut: string): boolean | undefined {
+  /** What native knows of a shortcut's hotkeys: none (undefined), else `WHILE_MODAL` when one runs while a modal is open and `MENU_KEY` when they all open the menu bar. */
+  function nativeHotkey(shortcut: string): number | undefined {
     const handlers = hotkeys.get(shortcut);
-    return handlers && [...handlers.values()].includes(true);
+    if (!handlers) return undefined;
+    let whileModal = 0;
+    let menuKey = MENU_KEY;
+    for (const flags of handlers.values()) {
+      whileModal |= flags & WHILE_MODAL;
+      menuKey &= flags;
+    }
+    return whileModal | menuKey;
   }
 
   /** Sends the shortcut's hotkeys to native when they changed from `was`: a key with a hotkey runs nothing else (a scroll, a click, Escape's close of a modal). */
-  function tellNativeHotkey(shortcut: string, was: boolean | undefined): void {
+  function tellNativeHotkey(shortcut: string, was: number | undefined): void {
     const now = nativeHotkey(shortcut);
     if (ended || now === was) return;
     if (now === undefined) sendPublic({ type: "hotkey", shortcut, registered: false });
-    else sendPublic(now ? { type: "hotkey", shortcut, registered: true, whileModal: true } : { type: "hotkey", shortcut, registered: true });
+    else sendPublic({ type: "hotkey", shortcut, registered: true, ...(now & WHILE_MODAL ? { whileModal: true } : {}), ...(now & MENU_KEY ? { menuKey: true } : {}) });
+  }
+
+  /** Runs `handler` on `shortcut` (`WHILE_MODAL`, `MENU_KEY`: `flags`); returns the unregister. */
+  function addHotkey(shortcut: string, handler: HotkeyHandler, flags: number): () => void {
+    const canonical = normalizeHotkey(shortcut);
+    const was = nativeHotkey(canonical);
+    const handlers = hotkeys.get(canonical) ?? new Map<HotkeyHandler, number>();
+    handlers.set(handler, flags);
+    hotkeys.set(canonical, handlers);
+    tellNativeHotkey(canonical, was);
+    return () => {
+      if (hotkeys.get(canonical) !== handlers || !handlers.has(handler)) return;
+      const was = nativeHotkey(canonical);
+      handlers.delete(handler);
+      if (handlers.size === 0) hotkeys.delete(canonical);
+      tellNativeHotkey(canonical, was);
+    };
   }
 
   const requests = createNativeRequests({
@@ -587,7 +616,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   const thumbnails = createThumbnailButtons(command => { if (!ended) sendPublic(command); }, () => !options.bridge?.headless && thumbnailButtonsSupported());
   const menus = createMenuBarController({
     send: command => { if (!ended) sendPublic(command); },
-    registerHotkey: (shortcut, handler) => app.registerHotkey(shortcut, handler),
+    registerHotkey: (shortcut, handler, menuKey) => addHotkey(shortcut, handler, menuKey ? MENU_KEY : 0),
     editAction: action => app.editAction(action),
     update: () => { if (!ended) update(); },
     openMenu: index => {
@@ -1379,8 +1408,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const handlers = hotkeys.get(event.shortcut) ?? (event.fallback === undefined ? undefined : hotkeys.get(event.fallback));
       if (handlers) {
         let succeeded = false;
-        for (const [handler, whileModal] of [...handlers]) {
-          if (event.modal && !whileModal) continue;
+        for (const [handler, flags] of [...handlers]) {
+          if (event.modal && !(flags & WHILE_MODAL)) continue;
+          if (event.rawKeys && flags & MENU_KEY) continue;
           try {
             noteHandlerResult(handler() as unknown);
             succeeded = true;
@@ -1685,6 +1715,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     blur(id?: string): void {
       if (!ended) sendAfterRender(id === undefined ? { type: "blur" } : { type: "blur", id });
     },
+    commitComposition(): void {
+      if (!ended) sendAfterRender({ type: "endComposition", commit: true });
+    },
+    cancelComposition(): void {
+      if (!ended) sendAfterRender({ type: "endComposition", commit: false });
+    },
     announce(text: string, options?: AnnounceOptions): void {
       if (ended || text === "") return;
       sendAfterRender(options?.politeness === "assertive" ? { type: "announce", text, politeness: "assertive" } : { type: "announce", text });
@@ -1945,19 +1981,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       return controller;
     },
     registerHotkey(shortcut: string, handler: HotkeyHandler, hotkeyOptions?: HotkeyOptions): () => void {
-      const canonical = normalizeHotkey(shortcut);
-      const was = nativeHotkey(canonical);
-      const handlers = hotkeys.get(canonical) ?? new Map<HotkeyHandler, boolean>();
-      handlers.set(handler, hotkeyOptions?.whileModal === true);
-      hotkeys.set(canonical, handlers);
-      tellNativeHotkey(canonical, was);
-      return () => {
-        if (hotkeys.get(canonical) !== handlers || !handlers.has(handler)) return;
-        const was = nativeHotkey(canonical);
-        handlers.delete(handler);
-        if (handlers.size === 0) hotkeys.delete(canonical);
-        tellNativeHotkey(canonical, was);
-      };
+      return addHotkey(shortcut, handler, hotkeyOptions?.whileModal === true ? WHILE_MODAL : 0);
     },
     registerGlobalHotkey: (accelerator, handler, hotkeyOptions) => globalHotkeys.register(accelerator, handler, hotkeyOptions),
     unregisterGlobalHotkey: accelerator => globalHotkeys.unregister(accelerator),
@@ -2138,7 +2162,17 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   } catch {
     // start() reports a library that cannot load.
   }
+  // The app's fonts, which text layouts made by the first view (before its window registers
+  // them) lay out with as well. One that cannot be read fails the start, as it did.
+  let fontBytes: Uint8Array[] | undefined;
+  let fontError: unknown;
   try {
+    fontBytes = options.fontFaces?.map(path => readFileSync(nativeAssetPath(path)));
+  } catch (error) {
+    fontError = error;
+  }
+  try {
+    if (fontBytes?.length && !openedWindow) setAppFonts(fontBytes);
     committed = compileView();
     // The system's contrast settings, read by native while the view compiled: under more
     // contrast or a forced palette it compiles again, rather than the window's first
@@ -2168,9 +2202,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   const relation = options.bridge && childWindowRelations.get(options.bridge);
   if (relation) committed.document.window = { ...committed.document.window, ...relation };
   try {
-    const fonts = options.fontFaces?.map(path => new NativeBytes(readFileSync(nativeAssetPath(path)), undefined, true));
+    if (fontError) throw fontError;
+    const fonts = fontBytes?.map(bytes => new NativeBytes(bytes, undefined, true));
     zoomFactor = committed.document.window.zoom ?? 1;
     bridge.start(fonts?.length ? { ...committed.document, fonts } : committed.document, onNativeEvent);
+    // Native registered them as it started.
+    if (fonts?.length) setAppFonts(undefined);
     syncMedia();
     syncBindings(committed);
     noteUpdate();
