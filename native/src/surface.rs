@@ -1079,7 +1079,9 @@ mod platform {
 /// A reference of the caller's own to the native object of the `<surface>` whose `ready` handle
 /// is `handle`: the `ISwapChainPanelNative*` of an `ISwapChainPanelNative` surface (Windows),
 /// which the caller releases. Null once the surface is gone (destroyed, or its window closed) and
-/// for the other kinds, whose handles their own entry points take. Any thread.
+/// for the other kinds, whose handles their own entry points take: a surface asking for `frames`
+/// is a `TarveFrames` one under the D3D11 renderer too (its handle is in the frames registry,
+/// not the panels'), so it has none. Any thread.
 #[cfg(target_os = "windows")]
 #[unsafe(no_mangle)]
 pub extern "C" fn tarve_surface_target(handle: u64) -> *mut std::ffi::c_void {
@@ -1446,6 +1448,8 @@ mod tests {
                 .is_empty(),
             "announced once"
         );
+        let frames: u64 = events[0]["handle"].as_str().unwrap().parse().unwrap();
+        assert!(tarve_surface_target(frames).is_null(), "frames have no panel");
         let events = surfaces.sync(
             vec![("anim".into(), [0, 0, 10, 10], false, false)],
             1.0,
@@ -1550,7 +1554,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     fn panel_surface(surfaces: &mut Surfaces) -> u64 {
         let events = surfaces.sync(
-            vec![("player".into(), [0, 0, 64, 32], false)],
+            vec![("player".into(), [0, 0, 64, 32], false, false)],
             1.0,
             Host::Composition,
         );
