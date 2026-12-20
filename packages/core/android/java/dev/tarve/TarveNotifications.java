@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import java.util.ArrayList;
@@ -25,7 +26,7 @@ public final class TarveNotifications {
     private static final String CHANNEL = "tarve-notifications";
     private static final String PERMISSION = "android.permission.POST_NOTIFICATIONS";
     private static final List<String[]> pending = new ArrayList<String[]>();
-    private static int next = 1;
+    private static final Object codes = new Object();
 
     private TarveNotifications() { }
 
@@ -53,12 +54,15 @@ public final class TarveNotifications {
         if (granted) for (String[] item : items) post(context, item[0], item[1], item[2]);
     }
 
-    /** Also posts timed and place notifications (TarveScheduledNotifications), app running or not. */
-    static void post(Context context, String id, String title, String body) {
+    /**
+     * Also posts timed and place notifications (TarveScheduledNotifications) and plugins' (their
+     * tarve.android.java code), app running or not: a tap reaches `app.onNotificationClick` with `id`.
+     * Does not ask for POST_NOTIFICATIONS: without it Android 13+ drops the notification.
+     */
+    public static void post(Context context, String id, String title, String body) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Notifications", NotificationManager.IMPORTANCE_DEFAULT));
-        int code;
-        synchronized (pending) { code = next++; }
+        int code = nextCode(context);
         Intent open = new Intent(context, TarveNotificationOpen.class).putExtra("id", id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent intent = PendingIntent.getActivity(context, code, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         // The small icon is drawn from its alpha: tarve_notification (android-build.ts) is white on transparent.
@@ -72,5 +76,19 @@ public final class TarveNotifications {
             .setAutoCancel(true)
             .build();
         manager.notify("tarve", code, notification);
+    }
+
+    /**
+     * The notification's number and its tap's request code, counted on in the app's storage: a
+     * later process (the app started again, or for a push message or an alarm) must not take one
+     * a notification still shown holds, which would replace it and the id its tap reports.
+     */
+    private static int nextCode(Context context) {
+        synchronized (codes) {
+            SharedPreferences store = context.getSharedPreferences("tarve.notifications", Context.MODE_PRIVATE);
+            int code = store.getInt("next", 1);
+            store.edit().putInt("next", code == Integer.MAX_VALUE ? 1 : code + 1).commit();
+            return code;
+        }
     }
 }

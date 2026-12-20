@@ -97,6 +97,12 @@ pub(crate) fn attach() {
                         .into(),
                     fn_ptr: native_shared as *mut std::ffi::c_void,
                 },
+                // A notification tap no runtime listened for (dev.tarve.TarveNotificationOpen).
+                jni::NativeMethod {
+                    name: "nativeNotificationClick".into(),
+                    sig: "(Ljava/lang/String;)V".into(),
+                    fn_ptr: super::notification::native_click as *mut std::ffi::c_void,
+                },
             ],
         )?;
         env.call_static_method(&class, "attach", "()V", &[])?;

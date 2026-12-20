@@ -229,4 +229,6 @@ export const SCENARIOS: Scenario[] = [
   bun("gamepad-android", "plugins/gamepad/smoke/android.ts", ["android", "plugin", "gamepad", "manual"], plain),
   // An emulator's virtual sensors, set from its console, through @tarve/plugin-sensors.
   bun("plugin-sensors-android", "plugins/sensors/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:plugin-sensors:android" }),
+  // @tarve/plugin-push: simulated FCM deliveries (foreground, background, taps, a closed app) through its debug receiver.
+  bun("android-push", "plugins/push/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:android-push" }),
 ];

@@ -53,6 +53,9 @@ export function createNotifications({ send, permissions }: NotificationsOptions)
   const clicks = new Map<string, () => void>();
   let lastClick: (() => void) | undefined;
   let count = 0;
+  // Automatic ids also name the run: a click on a notification an ended run showed (Android keeps
+  // them, Windows its toasts) starts a later run, whose count starts again, with that id.
+  const run = crypto.randomUUID().slice(0, 8);
   const scheduled = new Map<string, ReturnType<typeof setTimeout>>();
   let clickListeners: ((click: NotificationClick) => void)[] = [];
 
@@ -66,7 +69,7 @@ export function createNotifications({ send, permissions }: NotificationsOptions)
       if (place && (!Number.isFinite(place.latitude) || !Number.isFinite(place.longitude) || Math.abs(place.latitude) > 90 || Math.abs(place.longitude) > 180)) throw new RangeError("notify place needs a latitude and longitude");
       const radius = place?.radius ?? 150;
       if (place && (!Number.isFinite(radius) || radius <= 0)) throw new RangeError("notify place radius must be a positive number of metres");
-      const id = name ?? `n${++count}`;
+      const id = name ?? `n${++count}-${run}`;
       const command = notifyCommand(id, options);
       lastClick = onClick;
       if (onClick) {

@@ -59,6 +59,7 @@ public class TarveActivity extends NativeActivity {
     static native void nativeCommit(int session, String text);
     static native void nativeDelete(int session, int before, int after, boolean codePoints);
     static native void nativeInputDevice(int change, int id);
+    static native void nativeNotificationClick(String id);
 
     /** Listens while a plugin library observes raw input (native/src/android/input_observer.rs). */
     private static InputManager.InputDeviceListener inputDevices;
@@ -283,7 +284,18 @@ public class TarveActivity extends NativeActivity {
         try { nativeShared(type, text, subject, files, initial); } catch (UnsatisfiedLinkError ignored) { }
     }
 
-    /** Called by the runtime once `nativeOpen` and `nativeShared` are registered and the app can take events. */
+    /** A notification tap no runtime listened for (TarveNotificationOpen, in this process): reported as `notificationClick` once the runtime attached. */
+    static void deliverClick(String id) {
+        synchronized (lock) {
+            if (!attached) {
+                pending.add(new Object[] { id });
+                return;
+            }
+        }
+        try { nativeNotificationClick(id); } catch (UnsatisfiedLinkError ignored) { }
+    }
+
+    /** Called by the runtime once `nativeOpen`, `nativeShared` and `nativeNotificationClick` are registered and the app can take events. */
     static void attach() {
         List<Object[]> queued;
         synchronized (lock) {
@@ -292,7 +304,8 @@ public class TarveActivity extends NativeActivity {
             pending.clear();
         }
         for (Object[] open : queued) {
-            if (open.length == 3) nativeOpen((String[]) open[0], (String[]) open[1], (Boolean) open[2]);
+            if (open.length == 1) nativeNotificationClick((String) open[0]);
+            else if (open.length == 3) nativeOpen((String[]) open[0], (String[]) open[1], (Boolean) open[2]);
             else nativeShared((String) open[0], (String) open[1], (String) open[2], (String[]) open[3], (Boolean) open[4]);
         }
     }

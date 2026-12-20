@@ -672,11 +672,13 @@ describe("controlled native reconciliation", () => {
     // Windows starts the app for a click after it exited with this command line.
     const launch = process.platform === "win32" ? { launch: launchCommand() } : {};
     app.notify({ title: "Hi", onClick: () => clicked++ });
-    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Hi", body: "", id: "n1", ...launch });
+    const { id: first } = bridge.commands.at(-1) as { id: string };
+    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Hi", body: "", id: first, ...launch });
     app.notify({ title: "Other", body: "b", onClick: () => other++ });
-    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Other", body: "b", id: "n2", ...launch });
+    expect(bridge.commands.at(-1)).toEqual({ type: "notify", title: "Other", body: "b", id: expect.any(String), ...launch });
+    expect((bridge.commands.at(-1) as { id: string }).id).not.toBe(first);
     // Each notification's click runs its own onClick; a click without an id runs the newest.
-    bridge.emit({ type: "notificationClick", id: "n1" });
+    bridge.emit({ type: "notificationClick", id: first });
     expect([clicked, other]).toEqual([1, 0]);
     bridge.emit({ type: "notificationClick" });
     expect([clicked, other]).toEqual([1, 1]);
@@ -708,6 +710,29 @@ describe("controlled native reconciliation", () => {
     tray.remove();
     expect(bridge.commands.at(-1)).toEqual({ type: "tray", tray: null });
     expect(() => app.tray({ menu: [{ id: "a", label: "A" }, { id: "a", label: "B" }] })).toThrow(TypeError);
+    app.close();
+  });
+
+  test("a click on a notification an earlier run showed runs none of this run's onClick", async () => {
+    // Android keeps an ended run's notifications, Windows its toasts: a click on one starts the
+    // next run and hands it the notification's id.
+    const earlierBridge = new FakeBridge();
+    const earlier = createApp(() => <Window />, { bridge: earlierBridge });
+    await earlier.ready;
+    earlier.notify({ title: "Earlier", onClick: () => {} });
+    const { id } = earlierBridge.commands.at(-1) as { id: string };
+    earlier.close();
+
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const clicks: unknown[] = [];
+    app.onNotificationClick(click => clicks.push(click));
+    let clicked = 0;
+    app.notify({ title: "Now", onClick: () => clicked++ });
+    bridge.emit({ type: "notificationClick", id });
+    expect(clicked).toBe(0);
+    expect(clicks).toEqual([{ id }]);
     app.close();
   });
 
