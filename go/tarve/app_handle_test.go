@@ -626,6 +626,33 @@ func TestSurfaceAttachDetachAndNotReady(t *testing.T) {
 	}
 }
 
+// The frame a surface's producer asked for reaches onSurface and renders nothing, as a frame
+// callback; its other events render, as element events do.
+func TestASurfaceFrameEventRendersNothing(t *testing.T) {
+	var seen []string
+	renders := make(chan []string, 8)
+	_, bridge := startAnswering(t, func() Child {
+		renders <- append([]string(nil), seen...)
+		return Window(Props{"title": "s"}, Surface(Props{"id": "anim", "frames": true, "onSurface": func(e SurfaceEvent) { seen = append(seen, e.Type) }}))
+	}, func(map[string]any) map[string]any { return nil })
+	next := func() []string {
+		select {
+		case got := <-renders:
+			return got
+		case <-time.After(5 * time.Second):
+			t.Fatal("the view did not render")
+			return nil
+		}
+	}
+	next()
+	bridge.events <- `{"type":"surface","id":"anim","event":"frame","width":20,"height":20,"scale":1}`
+	bridge.events <- `{"type":"surface","id":"anim","event":"resize","width":30,"height":20,"scale":1}`
+	// Events are handled in order: a render for the frame would come first.
+	if got := next(); !reflect.DeepEqual(got, []string{"frame", "resize"}) {
+		t.Fatalf("the first render after the events saw %v", got)
+	}
+}
+
 // RuntimeAppMetadata reads TARVE_APP_METADATA (nothing when it is not JSON); AppConfigDirectory is
 // window-state.ts's per-OS folder with the characters a file name cannot hold replaced.
 func TestRuntimeAppMetadataAndAppConfigDirectory(t *testing.T) {

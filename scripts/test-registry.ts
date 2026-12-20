@@ -180,6 +180,10 @@ export const SCENARIOS: Scenario[] = [
   // @tarve/plugin-audio-capture over fake devices on Bun, a Node.js and a txiki.js executable.
   bun("audio-capture-runtimes", "plugins/audio-capture/scripts/runtime-parity.ts", ["plugins", "audio", "runtime", "node", "txiki", "slow"], { ...plain, script: "smoke:audio-capture-runtimes" }),
   bun("documents-runtimes", "scripts/smoke-documents-runtimes.ts", ["documents", "runtime", "node", "txiki", "slow"], { script: "smoke:documents-runtimes" }),
+  // @tarve/plugin-lottie's scenarios on Node.js and txiki.js (Bun: bun run test:plugin:lottie).
+  bun("plugin-lottie", "plugins/lottie/scripts/runtimes-smoke.ts", ["plugin", "runtime", "node", "txiki", "slow"], {
+    platforms: ["win32", "linux"], setup: ["build:plugin:lottie"], script: "smoke:plugin:lottie",
+  }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Plugins
   // Windows sends real keys (SendInput) to the foreground window; Linux scripts its input.

@@ -280,4 +280,5 @@ export const NODE_PROPS: readonly string[] = [
   "aria",
   "textClient",
   "reportLoad",
+  "frames",
 ];

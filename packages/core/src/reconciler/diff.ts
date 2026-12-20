@@ -84,7 +84,7 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = f
     || old.oldText !== node.oldText || old.newText !== node.newText
     // Styled runs: the same text bolded, or a rich text area's formatting.
     || (old.runs !== node.runs && !sameValue(old.runs, node.runs))
-    || old.src !== node.src || old.fit !== node.fit || old.paused !== node.paused || (old.svg !== node.svg && !sameValue(old.svg, node.svg))
+    || old.src !== node.src || old.fit !== node.fit || old.paused !== node.paused || old.frames !== node.frames || (old.svg !== node.svg && !sameValue(old.svg, node.svg))
     // A canvas drawn again: the same list and images send nothing.
     || (old.canvas !== node.canvas && !sameCanvas(old.canvas, node.canvas))
     // Image bytes: base64 compares by value; a payload (one per source object) by identity, or by its bytes.

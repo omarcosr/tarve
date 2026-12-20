@@ -655,7 +655,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 			if v == true {
 				setField(k, true)
 			}
-		case "native":
+		case "native", "frames":
 			if v == true && kind == "surface" {
 				setField(k, true)
 			}

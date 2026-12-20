@@ -500,6 +500,8 @@ export interface NativeNode {
   paused?: boolean;
   /** `<surface>`: a native view the producer draws into (an X11 child window) instead of frames the UI composes. */
   native?: boolean;
+  /** `<surface>`: pictures the UI composes (`TarveFrames`) whatever the renderer, instead of a swap chain under the UI or GL images. */
+  frames?: boolean;
   /** `scene` and its entities (`SceneNodeKind`): the scene's settings or the entity's transform and content. */
   scene3d?: NativeScene3d;
   /** `<canvas>`: what it draws on its bitmap (packages/core/src/canvas.ts writes it, native/src/canvas.rs draws it). */
@@ -1363,7 +1365,7 @@ export interface NativeInputStats {
 }
 /** A `model` node's glTF loaded (`clips`: its animation names, `vertices`: its meshes' vertex count, `triangles`: the triangles `indices` writes) or failed (`message`), a `mesh`'s or `instances`' material (texture, shader) failed, a `buffer`, `texture` or `compute` failed, or the `scene` cannot render. */
 export interface NativeSceneEvent { type: "scene"; id: string; event: "loaded" | "error"; clips?: string[]; vertices?: number; triangles?: number; message?: string }
-export interface NativeSurfaceEvent { type: "surface"; id: string; event: "ready" | "resize" | "destroyed" | "unsupported"; width: number; height: number; scale: number; handle?: string; handleType?: "ISwapChainPanelNative" | "TarveGL" | "TarveFrames" | "X11Window"; /** Why an `unsupported` surface could not be made. */ message?: string }
+export interface NativeSurfaceEvent { type: "surface"; id: string; event: "ready" | "resize" | "destroyed" | "unsupported" | "frame"; width: number; height: number; scale: number; handle?: string; handleType?: "ISwapChainPanelNative" | "TarveGL" | "TarveFrames" | "X11Window"; /** Why an `unsupported` surface could not be made. */ message?: string }
 /**
  * The pointer's details on an element event: `x`/`y` in the node (as `pointerMove`'s),
  * `windowX`/`windowY` in the window; `button` as DOM (0 primary, 1 middle, 2 secondary, 3 back,
@@ -1473,7 +1475,8 @@ type NativeEventBody =
   /**
    * A `<surface>`: `ready` once laid out and again when its way of presenting changes (`handle`, a decimal string:
    * an `ISwapChainPanelNative*` of this process on Windows with the D3D11 renderer, a `tarve_surface_present` frames
-   * handle, or a native child's XID on X11), `resize`, `destroyed`. `width`/`height` in device pixels.
+   * handle, or a native child's XID on X11), `resize`, `destroyed`, and `frame` for the frame its producer asked for
+   * with `tarve_surface_request_frame`. `width`/`height` in device pixels.
    */
   | NativeSurfaceEvent
   | NativeSceneEvent

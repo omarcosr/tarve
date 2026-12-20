@@ -369,7 +369,7 @@ var fixtures = map[string]func() Child{
 				GpuBuffer(Props{"name": "verts", "data": []uint32{1, 2, 3}}),
 				GpuTexture(Props{"name": "field", "size": []int{8, 8}, "format": "r32float"}),
 				Compute(Props{"code": "@compute @workgroup_size(1) fn main() {}", "workgroups": []int{1, 1, 1}})),
-			Surface(Props{"id": "frames", "style": S{"width": 100, "height": 100}}))
+			Surface(Props{"id": "frames", "frames": true, "style": S{"width": 100, "height": 100}}))
 	},
 	"display": func() Child {
 		type person struct {

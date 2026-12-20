@@ -1,0 +1,42 @@
+[package]
+name = "tarve_plugin_lottie"
+version = "0.16.0"
+edition = "2024"
+publish = false
+description = "Native renderer of the @tarve/plugin-lottie Tarve plugin: Lottie frames rasterized by velato and vello_cpu"
+license = "Apache-2.0"
+
+# Standalone crate: not a member of native/'s workspace (or of any parent workspace).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Lottie parsing and evaluation, drawn through its RenderSink trait (no GPU Vello).
+# lottie-shape-paths: ellipses and rectangles start and turn where Lottie's do (trim paths).
+velato = { version = "=0.13.0", default-features = false, features = ["lottie-shape-paths"] }
+# velato's own JSON reader: solids, unknown layers and slots are prepared before velato reads it.
+serde_json = "1"
+# dotLottie archives' deflated entries (already in png's tree).
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# The CPU rasterizer Tarve's own canvas uses (native/Cargo.toml pins the same version), on the
+# calling thread: no worker threads.
+vello_cpu = { version = "=0.4.0", default-features = false, features = ["std", "u8_pipeline"] }
+# SIMD unpremultiplication of the frame (already in vello_cpu's tree).
+vello_common = { version = "=0.4.0", default-features = false, features = ["std"] }
+# Embedded image assets (`data:` URLs): the decoders Tarve's own images use.
+base64 = "0.22"
+png = "0.18.1"
+jpeg-decoder = { version = "0.3", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# dladdr/dlopen/dlsym: the loaded Tarve library's entry points frames go through.
+libc = "0.2"
+
+# Unwinding stays: every C entry point catches a panic instead of aborting the app.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

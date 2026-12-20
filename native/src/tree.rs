@@ -2229,6 +2229,9 @@ pub struct Tree {
     video_painted: HashSet<String>,
     /// `<surface>` pictures presented as frames, by node id.
     surface_frames: HashMap<String, (ImageData, bool)>,
+    /// `<surface>`s the last paint drew (culled ones are absent): their producers' frame
+    /// requests come due, the others' wait.
+    surface_painted: HashSet<String>,
     /// `<scene>` pictures (src/scene3d.rs), by node id: each fills its box.
     scene_frames: HashMap<String, ImageData>,
     /// Keys whose decoded pixels were dropped because a GPU texture holds them.
@@ -3599,6 +3602,7 @@ impl Tree {
             video_display: HashMap::default(),
             video_painted: HashSet::default(),
             surface_frames: HashMap::default(),
+            surface_painted: HashSet::default(),
             scene_frames: HashMap::default(),
             released_images: HashSet::default(),
             failed_images: HashSet::default(),
@@ -5567,8 +5571,9 @@ impl Tree {
 
     /// Device pixels each `<video>` covered when last painted: the decoder scales
     /// pictures read back into memory to it.
-    /// Every `<surface>` and its laid-out box in device pixels at `scale`: x, y, width, height.
-    pub(crate) fn surface_boxes(&self, scale: f64) -> Vec<(String, [i32; 4], bool)> {
+    /// Every `<surface>`, its laid-out box in device pixels at `scale` (x, y, width, height),
+    /// and whether it asks for a native view and for frames.
+    pub(crate) fn surface_boxes(&self, scale: f64) -> Vec<(String, [i32; 4], bool, bool)> {
         if self.index.surfaces.is_empty() {
             return Vec::new();
         }
@@ -5603,13 +5608,21 @@ impl Tree {
                         length(rect.y0, rect.y1, scrolled.y, y + height).max(0),
                     ],
                     entry.node.native,
+                    entry.node.extra().frames,
                 )
             })
             .collect()
     }
 
+    /// Whether the last paint drew `<surface>` `id` (false before the first paint).
+    pub(crate) fn surface_painted(&self, id: &str) -> bool {
+        self.surface_painted.contains(id)
+    }
+
     /// The last picture a `<surface>`'s producer presented (`None`: the surface is gone).
-    /// `flipped`: the picture's first row is its bottom (OpenGL's origin).
+    /// `flipped`: the picture's first row is its bottom (OpenGL's origin). A new picture
+    /// repaints the surface alone: a `<surface>` is painted afresh every frame (it is not a
+    /// retained kind), and the rest of the tree is reused.
     pub(crate) fn set_surface_frame(&mut self, id: &str, frame: Option<ImageData>, flipped: bool) {
         match frame {
             Some(frame) => {
@@ -5617,10 +5630,10 @@ impl Tree {
             }
             None => {
                 self.surface_frames.remove(id);
+                self.dirty.full_paint = true;
             }
         }
         self.dirty.paint = true;
-        self.dirty.full_paint = true;
     }
 
     /// The `<scene>` nodes, by id.
@@ -7502,6 +7515,7 @@ impl Tree {
         }
         self.painted_nodes = 0;
         self.video_painted.clear();
+        self.surface_painted.clear();
         self.composed_spins_now.clear();
         self.spins_shown_now.clear();
         (self.paint_has_links, self.paint_has_decorations) = (
@@ -9823,6 +9837,7 @@ impl Tree {
             }
         }
         if node.kind == "surface" && rect.width() > 0.0 && rect.height() > 0.0 {
+            self.surface_painted.insert(node.id.clone());
             // Frames fill the box: the producer renders at its size in device pixels.
             if let Some((frame, flipped)) = self.surface_frames.get(&node.id) {
                 let (mut sx, mut sy) = (

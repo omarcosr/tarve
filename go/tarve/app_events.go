@@ -295,7 +295,8 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 		a.Update()
 	case !succeeded:
 		a.restoreCommitted()
-	case handled || optimistic:
+	// A producer's frame is its clock, as a frame callback is: it renders nothing by itself.
+	case handled && !(kind == "surface" && ev["event"] == "frame") || optimistic:
 		a.Update()
 	}
 }

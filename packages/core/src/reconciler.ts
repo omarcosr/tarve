@@ -1244,6 +1244,7 @@ export function compileTree(
     // CSS object-fit: a video keeps its ratio inside its box by default.
     if (nativeType === "video") node.fit = p.fit ?? "contain";
     if (nativeType === "surface" && p.native === true) node.native = true;
+    if (nativeType === "surface" && p.frames === true) node.frames = true;
     if (SCENE_KINDS.has(nativeType)) compileSceneNode(node, p);
     if (imageSource && "path" in imageSource) {
       node.src = nativeAssetPath(imageSource.path);

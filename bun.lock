@@ -131,6 +131,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/lottie": {
+      "name": "@tarve/plugin-lottie",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/maps": {
       "name": "@tarve/plugin-maps",
       "version": "0.16.0",
@@ -232,6 +239,8 @@
     "@tarve/plugin-audio-capture": ["@tarve/plugin-audio-capture@workspace:plugins/audio-capture"],
 
     "@tarve/plugin-gamepad": ["@tarve/plugin-gamepad@workspace:plugins/gamepad"],
+
+    "@tarve/plugin-lottie": ["@tarve/plugin-lottie@workspace:plugins/lottie"],
 
     "@tarve/plugin-maps": ["@tarve/plugin-maps@workspace:plugins/maps"],
 
