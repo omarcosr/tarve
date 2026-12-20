@@ -159,6 +159,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/push": {
+      "name": "@tarve/plugin-push",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/sensors": {
       "name": "@tarve/plugin-sensors",
       "version": "0.16.0",
@@ -268,6 +275,8 @@
     "@tarve/plugin-maps": ["@tarve/plugin-maps@workspace:plugins/maps"],
 
     "@tarve/plugin-purchases": ["@tarve/plugin-purchases@workspace:plugins/purchases"],
+
+    "@tarve/plugin-push": ["@tarve/plugin-push@workspace:plugins/push"],
 
     "@tarve/plugin-sensors": ["@tarve/plugin-sensors@workspace:plugins/sensors"],
 
