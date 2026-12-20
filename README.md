@@ -792,6 +792,30 @@ Variable lists retain measured heights by key and can keep a focused editor row 
 
 Native text search and copy operate on the mounted logical window. A retained editor row that is parked only to preserve focus is excluded from search, copy, accessibility, and tab order. For an externally windowed data set, search the full logical data set in the application/provider, call `scrollToItem` for the chosen result, and apply the native highlight after that row mounts.
 
+### DataGrid columns
+
+`DataGrid` is a virtualized grid with sort, filter and row selection. Columns opt into more, each controlled (the app keeps widths, order and values and passes them back); a grid whose columns ask for none of it renders as before, at the same cost:
+
+- `resizable` (with a numeric `width`, `minWidth`, `maxWidth`): drag the header's end edge (an 8 px handle centred on it, which wins over a header drag), double-click it to fit the widest text of the header and the rows in view at the system's text size, or press Ctrl+Left/Right (Option on macOS) on the header for 10 px; `onColumnResize(key, width)`.
+- `frozen: "start" | "end"` (with a numeric `width`): the column stays at that edge while the others scroll sideways. A grid with a frozen or resizable column scrolls sideways, its header sticky at the top.
+- `reorderable`: drag the header onto another, or press Shift+Left/Right on it; `onColumnReorder(keys)` gets every key in the new order. Columns move among those frozen as they are.
+- `editable` (`true` or `(row, index) => boolean`): F2, Enter, a double click or typing starts an edit (typing with that key's text); Escape cancels; Enter, Shift+Enter, Tab and Shift+Tab commit and move down, up, on and back. `validate(value, row, index)` returns a message to refuse a value (the edit stays open, the message shown under it; `undefined` or `""` takes the value; refused as focus leaves the field, by a press elsewhere or Tab, the edit ends as Escape ends it), `onCommit({ row, index, key, column, value })` takes the rest, `editValue` gives the value an edit starts from, and `editor(edit)` renders your own field (focus `edit.id`, call `edit.onChange`, `edit.commit(move)`, `edit.cancel()`). The row being edited stays mounted while scrolled out of view, the draft and focus kept (Escape there scrolls back to the cell); an edit whose row the app's rows or `filter` drop ends cancelled, focus going to the same column's cell in the nearest row left (the column's header when no row is). An editable grid is a WAI-ARIA grid: cells take focus one by one, the arrows, Home/End, Ctrl+Home/End (the first and last cell) and the page keys move between them and to the column headers, Shift extends a multiple selection, and cells of columns that do not edit are read-only to screen readers.
+
+Resizes, moves, commits, refused values and cancels are announced to screen readers. The headers that take focus are one Tab stop with the rest of the grid. Right to left, the columns, the resize edge and the arrow keys mirror. The Go host has the same props (`Resizable`, `MinWidth`, `MaxWidth`, `Frozen`, `Reorderable`, `Editable`, `EditValue`, `Validate`, `Editor` on `DataGridColumn`; `onColumnResize`, `onColumnReorder`, `onCommit`).
+
+```tsx
+<DataGrid
+  rows={people}
+  rowKey={(person) => person.id}
+  offset={offset}
+  onScroll={(next) => { offset = next; }}
+  onColumnResize={(key, width) => { widths[key] = width; }}
+  onColumnReorder={(keys) => { order = keys; }}
+  onCommit={({ row, column, value }) => { row[column] = value; }}
+  columns={order.map((key) => ({ ...columns[key], width: widths[key] }))}
+/>
+```
+
 ## Native input and accessibility
 
 `Input` and `TextArea` use native text editing over Parley, including caret placement, selection, clipboard operations, grapheme-aware deletion, IME composition, wrapping, and scrolling. Password input remains masked in rendering and accessibility output.

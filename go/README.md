@@ -89,6 +89,9 @@ modifiers), and `onWheel` takes `func(*WheelEvent)`, whose `PreventDefault()` ke
 secondary click, and for the Menu key or Shift+F10 on the focused node (with nothing focused, on the text the
 page's selection ends in). Its `PreventDefault()` keeps the built-in
 edit menu of a text field or selectable text (Undo, Redo, Cut, Copy, Paste, Delete, Select All) shut.
+A `draggable` node takes `onDragStart` (`func(DragPosition)`), `onDragMove` (`func(DragMoveEvent)`) and
+`onDragEnd` (`func(DragEndEvent)`), and a drop target `onDragEnter`/`onDragLeave` (`func(source string)`) and
+`onDrop` (`func(DropEvent)`), as in TypeScript.
 
 Typing while an item of an open `DropdownMenu` or of a `VirtualList` with `typeAheadLabel` (`func(int) string`)
 and `itemFocusId` (`func(int) string`) has focus moves focus to the next item whose name starts with the text,

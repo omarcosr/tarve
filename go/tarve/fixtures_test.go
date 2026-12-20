@@ -417,6 +417,22 @@ var fixtures = map[string]func() Child{
 				"rows":    rows, "filter": "a"}),
 			DataGrid(Props{"columns": []DataGridColumn{{Key: "x", Header: "X"}}, "rows": []any{}, "rowKey": func(_ any, index int) any { return index }}))
 	},
+	"dataGrid": func() Child {
+		rows := []map[string]any{{"id": 1, "name": "alpha", "size": 3}, {"id": 2, "name": "beta", "size": 10}, {"id": 3, "name": "Gamma", "size": 2}}
+		rowKey := func(row any, _ int) any { return row.(map[string]any)["id"] }
+		return Window(Props{"title": "data grid", "width": 800, "height": 600},
+			DataGrid(Props{"id": "wide", "height": 160, "rowHeight": 30, "rowKey": rowKey, "rows": rows, "selectionMode": "single", "selectedKeys": []any{2},
+				"sort": &DataGridSort{Column: "name", Direction: "asc"},
+				"columns": []DataGridColumn{
+					{Key: "size", Header: "Size", Width: 70, Frozen: "end", Align: "end"},
+					{Key: "name", Header: "Name", Width: 120, Frozen: "start", Sortable: true, Resizable: true, MinWidth: 60, MaxWidth: 300},
+					{Key: "id", Header: "Id", Reorderable: true},
+					{Key: "note", Header: "Note", Width: 200, Resizable: true, Reorderable: true}}}),
+			DataGrid(Props{"id": "edit", "height": 160, "rowHeight": 30, "rowKey": rowKey, "rows": rows, "selectionMode": "multiple", "selectedKeys": []any{1},
+				"style":   S{"textDirection": "rtl"},
+				"columns": []DataGridColumn{{Key: "name", Header: "Name", Editable: true, Frozen: "start", Width: 100}, {Key: "size", Header: "Size", Sortable: true}}}),
+			DataGrid(Props{"height": 120, "rowKey": rowKey, "rows": []any{}, "columns": []DataGridColumn{{Key: "name", Header: "Name", Width: 90, Resizable: true}}}))
+	},
 	"misc": func() Child {
 		return Window(Props{"title": "misc", "width": 800, "height": 600},
 			Portal(Props{"id": "layer"}, Text(nil, "Over")),
@@ -501,7 +517,7 @@ func TestFixtureParity(t *testing.T) {
 		State map[string]any `json:"state"`
 	}
 	var scenarios []scenario
-	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria", "layout", "forms", "menus", "canvas", "scene", "overlays", "display", "advanced", "chat", "desktop", "misc"} {
+	for _, name := range []string{"variants", "inline", "html", "filters", "glass", "bar", "audio", "pointer", "biglist", "controls", "keys", "interactivity", "editing", "svgtext", "motion", "rtl", "components", "aria", "layout", "forms", "menus", "canvas", "scene", "overlays", "display", "advanced", "chat", "desktop", "dataGrid", "misc"} {
 		scenarios = append(scenarios, scenario{Name: name, State: map[string]any{}})
 	}
 	for _, w := range []float64{600, 800, 1100, 1600} {

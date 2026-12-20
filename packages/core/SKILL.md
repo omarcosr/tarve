@@ -325,7 +325,10 @@ let tab = "general", dark = false, size = "m", open = false;
   into `Select`, menus, `TreeView`, `DataGrid` and `VirtualList` (`typeAheadLabel` + `itemFocusId`), and a container's
   `onTypeAhead({ query, target })` with `typeAheadMatch(query, count, label, from)` adds it to your own list;
   `TreeView`/`DataGrid` `selectionMode="multiple"` take Shift+click/arrows (range), Ctrl/Cmd+click or Ctrl/Cmd+Space
-  (toggle) and Ctrl/Cmd+A, reporting the whole selection once per gesture;
+  (toggle) and Ctrl/Cmd+A, reporting the whole selection once per gesture; `DataGrid` columns opt into
+  `resizable` (`onColumnResize`), `frozen: "start" | "end"`, `reorderable` (`onColumnReorder`) and `editable`
+  (`onCommit`, `validate` — a nonempty message refuses, `undefined` or `""` takes —, `editor`), all controlled:
+  keep the widths, order and values and pass them back;
   `app.focus(id, { preventScroll? })`, `app.blur()`; app shortcuts with `app.registerHotkey("Ctrl+S", fn)` (returns the unregister; they fire
   only while a window of the app has focus, never system-wide). A hotkey matches the layout's own key first, then the
   US key at the same place (Russian `Ctrl+С` runs `"Ctrl+С"`, else `"Ctrl+C"`; Hebrew's `/` on Q runs `"Ctrl+Q"`);

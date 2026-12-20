@@ -6,7 +6,7 @@ import (
 )
 
 // syncMedia loads the committed tree's media and focuses what it should: requested is the focus
-// request of the handler behind the commit ("" for none).
+// request of the handler behind the commit or of a component as it rendered ("" for none).
 func (a *App) syncMedia(requested string) {
 	if a.ended || a.committed == nil {
 		return
@@ -52,8 +52,8 @@ func (a *App) syncMedia(requested string) {
 
 // syncAutoFocus focuses the autoFocus control a commit added (app.ts syncAutoFocus), the last in
 // document order when several came at once, as a browser does; each is focused once while its
-// node stays in the tree. A component's focus request, made by the handler behind the commit,
-// comes after them: one focus command goes, to it.
+// node stays in the tree. A component's focus request, made by the handler behind the commit or
+// as it rendered, comes after them: one focus command goes, to it.
 func (a *App) syncAutoFocus(requested string) {
 	for id := range a.autoFocused {
 		if a.committed.Nodes[id] == nil {

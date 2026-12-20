@@ -690,6 +690,8 @@ pub(crate) fn tree_key_name(key: &Key, modifiers: ModifiersState) -> Option<&'st
         }
         Key::Named(NamedKey::ContextMenu) => "ContextMenu",
         Key::Named(NamedKey::F10) if modifiers == ModifiersState::SHIFT => "ContextMenu",
+        // A grid's edit key (WAI-ARIA): its focused cell gets it (`Tree::key`).
+        Key::Named(NamedKey::F2) if modifiers.is_empty() => "F2",
         Key::Character(value)
             if (modifiers.control_key()
                 || (cfg!(target_os = "macos") && modifiers.super_key()))

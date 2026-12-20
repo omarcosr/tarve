@@ -247,6 +247,16 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 		}
 	case "fileDragEnter", "fileDragLeave", "fileDrop", "dataDragEnter", "dataDragOver", "dataDragLeave", "dataDrop":
 		dragEvent(kind, ev, h, run)
+	case "dragStart", "dragMove", "drop", "dragCancel":
+		a.elementDragEvent(kind, id, ev, handlers, func(name, target string, fn func()) {
+			if target != id {
+				a.scope.invalidate(target)
+			}
+			handled = true
+			if !a.invoke(name, target, fn) {
+				succeeded = false
+			}
+		})
 	case "typeAhead":
 		if f, ok := h("onTypeAhead").(func(TypeAheadEvent)); ok {
 			e := TypeAheadEvent{Query: str("query"), Target: str("target")}
