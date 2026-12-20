@@ -13,6 +13,7 @@ export interface ProductVersionState {
   router: string;
   uiExtra: string;
   documents: string;
+  transitions: string;
   test: string;
   mcp: string;
   createTarve: string;
@@ -25,6 +26,7 @@ export interface ProductVersionState {
   bunRouter: string;
   bunUiExtra: string;
   bunDocuments: string;
+  bunTransitions: string;
   bunTest: string;
   bunMcp: string;
   bunCreateTarve: string;
@@ -98,7 +100,7 @@ function replaceBunWorkspaceVersion(source: string, workspace: string, version: 
   const updated = entry
     .replace(pattern, `$1${version}$2`)
     .replace(/("peerDependencies"\s*:\s*\{)([^}]*)/, (_, open: string, peers: string) =>
-      open + peers.replace(/("@tarve\/(?:core|headless)"\s*:\s*")[^"]*(")/g, `$1^${version}$2`));
+      open + peers.replace(/("@tarve\/(?:core|headless|router)"\s*:\s*")[^"]*(")/g, `$1^${version}$2`));
   return source.slice(0, start) + updated + source.slice(end);
 }
 
@@ -116,6 +118,7 @@ const MANIFESTS = [
   { path: "packages/router", key: "router", lock: "bunRouter" },
   { path: "packages/ui-extra", key: "uiExtra", lock: "bunUiExtra" },
   { path: "packages/documents", key: "documents", lock: "bunDocuments" },
+  { path: "packages/transitions", key: "transitions", lock: "bunTransitions" },
   { path: "packages/test", key: "test", lock: "bunTest" },
   { path: "packages/mcp", key: "mcp", lock: "bunMcp" },
   { path: "packages/create-tarve", key: "createTarve", lock: "bunCreateTarve" },
@@ -162,7 +165,7 @@ export async function setProductVersion(root: string, version: string): Promise<
     manifest.version = version;
     // Published companions require the Tarve release they ship with.
     const peers = manifest.peerDependencies as Record<string, string> | undefined;
-    for (const name of ["@tarve/core", "@tarve/headless"]) if (peers?.[name]) peers[name] = `^${version}`;
+    for (const name of ["@tarve/core", "@tarve/headless", "@tarve/router"]) if (peers?.[name]) peers[name] = `^${version}`;
     await writeFile(path, `${JSON.stringify(manifest, null, 2)}\n`);
   }
   const bunLockPath = join(root, "bun.lock");

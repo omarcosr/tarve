@@ -11,7 +11,7 @@ async function fixture(): Promise<string> {
   await mkdir(join(root, "packages/react-icons"), { recursive: true });
   await mkdir(join(root, "packages/headless"), { recursive: true });
   await mkdir(join(root, "packages/svelte"), { recursive: true });
-  for (const name of ["router", "ui-extra", "documents", "test", "mcp", "create-tarve"]) await mkdir(join(root, "packages", name), { recursive: true });
+  for (const name of ["router", "ui-extra", "documents", "transitions", "test", "mcp", "create-tarve"]) await mkdir(join(root, "packages", name), { recursive: true });
   await mkdir(join(root, "plugins/video-render"), { recursive: true });
   await mkdir(join(root, "native"), { recursive: true });
   await Bun.write(join(root, "package.json"), JSON.stringify({ name: "tarve", version: "1.2.3" }));
@@ -23,11 +23,12 @@ async function fixture(): Promise<string> {
   await Bun.write(join(root, "packages/router/package.json"), JSON.stringify({ name: "@tarve/router", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3" } }));
   await Bun.write(join(root, "packages/ui-extra/package.json"), JSON.stringify({ name: "@tarve/ui-extra", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3" } }));
   await Bun.write(join(root, "packages/documents/package.json"), JSON.stringify({ name: "@tarve/documents", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3" } }));
+  await Bun.write(join(root, "packages/transitions/package.json"), JSON.stringify({ name: "@tarve/transitions", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3", "@tarve/router": "^1.2.3" } }));
   await Bun.write(join(root, "packages/test/package.json"), JSON.stringify({ name: "@tarve/test", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3", "@tarve/headless": "^1.2.3" } }));
   await Bun.write(join(root, "packages/mcp/package.json"), JSON.stringify({ name: "@tarve/mcp", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3" } }));
   await Bun.write(join(root, "packages/create-tarve/package.json"), JSON.stringify({ name: "create-tarve", version: "1.2.3" }));
   await Bun.write(join(root, "plugins/video-render/package.json"), JSON.stringify({ name: "@tarve/plugin-video-render", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3", "@tarve/headless": "^1.2.3" } }));
-  await Bun.write(join(root, "bun.lock"), '{"workspaces":{"plugins/video-render":{"name":"@tarve/plugin-video-render","version":"1.2.3"},"packages/core":{"name":"@tarve/core-internal","version":"1.2.3"},"packages/protocol":{"name":"@tarve/protocol","version":"1.2.3"},"packages/react-icons":{"name":"@tarve/react-icons","version":"1.2.3"},"packages/headless":{"name":"@tarve/headless","version":"1.2.3"},"packages/svelte":{"name":"@tarve/svelte","version":"1.2.3"},"packages/router":{"name":"@tarve/router","version":"1.2.3"},"packages/ui-extra":{"name":"@tarve/ui-extra","version":"1.2.3"},"packages/documents":{"name":"@tarve/documents","version":"1.2.3"},"packages/test":{"name":"@tarve/test","version":"1.2.3"},"packages/mcp":{"name":"@tarve/mcp","version":"1.2.3"},"packages/create-tarve":{"name":"create-tarve","version":"1.2.3"}}}');
+  await Bun.write(join(root, "bun.lock"), '{"workspaces":{"plugins/video-render":{"name":"@tarve/plugin-video-render","version":"1.2.3"},"packages/core":{"name":"@tarve/core-internal","version":"1.2.3"},"packages/protocol":{"name":"@tarve/protocol","version":"1.2.3"},"packages/react-icons":{"name":"@tarve/react-icons","version":"1.2.3"},"packages/headless":{"name":"@tarve/headless","version":"1.2.3"},"packages/svelte":{"name":"@tarve/svelte","version":"1.2.3"},"packages/router":{"name":"@tarve/router","version":"1.2.3"},"packages/ui-extra":{"name":"@tarve/ui-extra","version":"1.2.3"},"packages/documents":{"name":"@tarve/documents","version":"1.2.3"},"packages/transitions":{"name":"@tarve/transitions","version":"1.2.3"},"packages/test":{"name":"@tarve/test","version":"1.2.3"},"packages/mcp":{"name":"@tarve/mcp","version":"1.2.3"},"packages/create-tarve":{"name":"create-tarve","version":"1.2.3"}}}');
   await Bun.write(join(root, "native/Cargo.toml"), '[package]\nname = "tarve_native"\nversion = "1.2.3"\nedition = "2024"\n\n[lib]\ncrate-type = ["cdylib"]\n');
   await Bun.write(join(root, "native/Cargo.lock"), 'version = 4\n\n[[package]]\nname = "tarve_native"\nversion = "1.2.3"\n');
   return root;
@@ -50,6 +51,7 @@ describe("product version policy", () => {
     expect((await Bun.file(join(root, "packages/mcp/package.json")).json()).peerDependencies["@tarve/core"]).toBe("^2.0.0-beta.1");
     expect((await Bun.file(join(root, "packages/ui-extra/package.json")).json()).peerDependencies["@tarve/core"]).toBe("^2.0.0-beta.1");
     expect((await Bun.file(join(root, "packages/documents/package.json")).json()).peerDependencies["@tarve/core"]).toBe("^2.0.0-beta.1");
+    expect((await Bun.file(join(root, "packages/transitions/package.json")).json()).peerDependencies["@tarve/router"]).toBe("^2.0.0-beta.1");
     expect((await Bun.file(join(root, "packages/create-tarve/package.json")).json()).version).toBe("2.0.0-beta.1");
     expect((await Bun.file(join(root, "plugins/video-render/package.json")).json()).peerDependencies["@tarve/headless"]).toBe("^2.0.0-beta.1");
   });
@@ -61,10 +63,11 @@ describe("product version policy", () => {
     lock.workspaces["packages/svelte"].dependencies = { svelte: "^5.0.0" };
     lock.workspaces["packages/svelte"].peerDependencies = { "@tarve/core": "^1.2.3" };
     lock.workspaces["packages/test"].peerDependencies = { "@tarve/core": "^1.2.3", "@tarve/headless": "^1.2.3" };
+    lock.workspaces["packages/transitions"].peerDependencies = { "@tarve/core": "^1.2.3", "@tarve/router": "^1.2.3" };
     await Bun.write(lockPath, JSON.stringify(lock, null, 2));
     await setProductVersion(root, "2.0.0");
     const workspaces = JSON.parse(await Bun.file(lockPath).text()).workspaces;
-    for (const workspace of ["packages/svelte", "packages/test"]) {
+    for (const workspace of ["packages/svelte", "packages/test", "packages/transitions"]) {
       const manifest = await Bun.file(join(root, workspace, "package.json")).json();
       expect(workspaces[workspace].peerDependencies).toEqual(manifest.peerDependencies);
     }

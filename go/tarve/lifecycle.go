@@ -4,6 +4,8 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 )
 
 // Component instances (@tarve/core lifecycle.ts): NewComponent's setup runs once per instance (its
@@ -71,7 +73,17 @@ type componentOwner struct {
 	fallbackOf    int
 	showsFallback bool
 	props         Props
+	// refresh is refreshAsked once Rerender asked it to render again, until it does (no memoized
+	// subtree holding it is reused meanwhile), and refreshGone once it is removed. Rerender's func
+	// sets it from any goroutine.
+	refresh atomic.Int32
 }
+
+const (
+	refreshNone = iota
+	refreshAsked
+	refreshGone
+)
 
 // reset renders an ErrorBoundary's children again.
 func (o *componentOwner) reset() {
@@ -170,6 +182,14 @@ type ownerRegistry struct {
 	host   *App
 	// scope is the render scope they live in: its memos hold subtrees with them.
 	scope *renderScope
+	// app is host for Rerender's func, read from any goroutine; compiling: a compile began that
+	// has not committed or been abandoned; stale counts the instances refreshAsked.
+	app       atomic.Pointer[App]
+	compiling atomic.Bool
+	stale     atomic.Int32
+	// refreshed are the instances refreshAsked a compile since the last commit rendered: an
+	// abandoned render leaves them refreshAsked again.
+	refreshed []*componentOwner
 }
 
 // forgetMemos drops the memoized subtrees holding o: an ErrorBoundary that caught or was reset
@@ -208,6 +228,131 @@ func (r *ownerRegistry) begin() {
 	r.counter = 0
 	r.caught = r.caught[:0]
 	r.current = nil
+	r.compiling.Store(true)
+}
+
+// renderSet holds the compiles in progress, with component instances or not: apps on different
+// goroutines render at once, and ClosestProps reads its own goroutine's compile. One compiling
+// alone is sole. One that begins beside another takes its goroutine's id, which costs 2 to 40 µs
+// with the stack's depth (runtime.Stack), so only the one that began alone has none.
+type renderSet struct {
+	mu     sync.Mutex
+	active []*compiler
+	sole   atomic.Pointer[compiler]
+}
+
+var renders renderSet
+
+func (s *renderSet) begin(c *compiler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.active) > 0 {
+		c.goroutine = goroutineID()
+	}
+	s.active = append(s.active, c)
+	s.settle()
+}
+
+func (s *renderSet) end(c *compiler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active = slices.DeleteFunc(s.active, func(other *compiler) bool { return other == c })
+	s.settle()
+}
+
+// settle sets sole after active changed (mu held).
+func (s *renderSet) settle() {
+	if len(s.active) == 1 {
+		s.sole.Store(s.active[0])
+	} else {
+		s.sole.Store(nil)
+	}
+}
+
+// rendering is the compile the calling goroutine runs, nil outside any.
+func (s *renderSet) rendering() *compiler {
+	if c := s.sole.Load(); c != nil {
+		return c
+	}
+	s.mu.Lock()
+	compiling := len(s.active) > 0
+	s.mu.Unlock()
+	if !compiling {
+		return nil
+	}
+	me := goroutineID()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var first *compiler
+	for _, c := range s.active {
+		if c.goroutine == me {
+			return c
+		}
+		if c.goroutine == 0 {
+			first = c
+		}
+	}
+	return first
+}
+
+// ClosestProps is @tarve/core closestProps: read while a component renders, the props the nearest
+// instance of t around it renders with now, the instance rendering included (as DOM closest), or
+// nil outside any (in an app with no instance too). It hands a value down a subtree (a context):
+// the subtree is the instance's while it renders, so what a panic cuts short, an ErrorBoundary
+// recovering it, leaves nothing open. It is a plain read, not a dependency: a Memo reused as it is
+// does not read it again, so it sees neither new props nor an instance put around it or taken
+// away at its place. An instance whose value changes passes a *Signal (followed by an effect
+// calling Rerender's func), and one that comes and goes stays rendered, a prop turning it off.
+func ClosestProps(t *ComponentType) Props {
+	c := renders.rendering()
+	if c == nil || c.owners == nil {
+		return nil
+	}
+	for o := c.owners.current; o != nil; o = o.owner.parent.component {
+		if o.typ == t {
+			return o.props
+		}
+	}
+	return nil
+}
+
+// Rerender is @tarve/core rerender(): called while a component sets up, a func that renders the
+// instance again in the app's next render, a Memo holding it included (it compiles again; the
+// other memoized subtrees stay as they are). For a render that reads what its props do not carry:
+// an effect, or another goroutine, calls it when that changes. Calls before the next render render
+// once; after the instance is removed, a call does nothing. A render that panics past every
+// boundary leaves the call for the render after it, as do the calls undoing it makes (they start
+// no render). Safe from any goroutine.
+func Rerender() func() {
+	o := currentOwner
+	if o == nil || o.component == nil || o.component.state != ownerNew || o.component.boundary {
+		panic(errors.New("tarve: Rerender must be called while a component sets up"))
+	}
+	return o.component.rerender
+}
+
+func (o *componentOwner) rerender() {
+	r := o.registry
+	if o.refresh.CompareAndSwap(refreshNone, refreshAsked) {
+		r.stale.Add(1)
+	} else if o.refresh.Load() == refreshGone {
+		return
+	}
+	// A compile in progress renders it if it has not reached it yet; else its commit asks again
+	// (commit clears compiling before it reads stale).
+	if !r.compiling.Load() {
+		if a := r.app.Load(); a != nil {
+			a.Update()
+		}
+	}
+}
+
+// fresh: o renders; it is no longer refreshAsked.
+func (r *ownerRegistry) fresh(o *componentOwner) {
+	if r.stale.Load() > 0 && o.refresh.CompareAndSwap(refreshAsked, refreshNone) {
+		r.stale.Add(-1)
+		r.refreshed = append(r.refreshed, o)
+	}
 }
 
 func (r *ownerRegistry) currentOwner() *owner {
@@ -262,6 +407,8 @@ func (r *ownerRegistry) enter(typ any, boundary bool, path string, props Props) 
 			panic(errors.New("tarve: a component's setup must return its render function"))
 		}
 	}
+	// It renders now, as it is.
+	r.fresh(o)
 	return o, above
 }
 
@@ -313,9 +460,12 @@ func (r *ownerRegistry) reuse(owners []*componentOwner, under *owner) *owner {
 	return parent
 }
 
+// ownersAlive: a memoized subtree may be reused as it is; its instances are all still alive and
+// none asked to render again (Rerender).
 func ownersAlive(owners []*componentOwner) bool {
+	stale := owners[0].registry.stale.Load() > 0
 	for _, o := range owners {
-		if o.state >= ownerRemoving {
+		if o.state >= ownerRemoving || stale && o.refresh.Load() == refreshAsked {
 			return false
 		}
 	}
@@ -344,6 +494,9 @@ func (r *ownerRegistry) dispose(owners []*componentOwner, absorbed bool) {
 			delete(r.owners, o.key)
 		}
 		o.mounts, o.render = nil, nil
+		if o.refresh.Swap(refreshGone) == refreshAsked {
+			r.stale.Add(-1)
+		}
 		parent := o.owner.parent
 		o.owner.runCleanups(func(err any) {
 			if absorbed {
@@ -366,6 +519,11 @@ func (r *ownerRegistry) dispose(owners []*componentOwner, absorbed bool) {
 // onError, and the new instances mount (children first, siblings in order).
 func (r *ownerRegistry) commit(host *App, between func()) {
 	r.host = host
+	if host != nil {
+		r.app.Store(host)
+	}
+	r.compiling.Store(false)
+	r.refreshed = r.refreshed[:0]
 	r.commits++
 	commit := r.commits
 	var created, removed, fallbacks []*componentOwner
@@ -400,6 +558,10 @@ func (r *ownerRegistry) commit(host *App, between func()) {
 		for _, o := range created {
 			o.mount()
 		}
+		// Asked to render again after this render rendered them.
+		if host != nil && r.stale.Load() > 0 {
+			host.Update()
+		}
 	}()
 	if removed != nil {
 		r.dispose(removed, false)
@@ -419,11 +581,22 @@ func (r *ownerRegistry) abandon() {
 		c.owner.failed, c.owner.failure = false, nil
 		r.forgetMemos(c.owner)
 	}
+	// What it rendered for Rerender never showed: the next render renders them again.
+	for _, o := range r.refreshed {
+		if o.state == ownerMounted && o.refresh.CompareAndSwap(refreshNone, refreshAsked) {
+			r.stale.Add(1)
+		}
+	}
+	r.refreshed = r.refreshed[:0]
 	r.log, r.caught, r.current = r.log[:0], nil, nil
 	if made == nil {
+		r.compiling.Store(false)
 		return
 	}
 	defer func() {
+		// While it is compiling, what their cleanups ask Rerender for waits for the next render:
+		// they undo the failed render, which asking for one now would render, and fail, again.
+		r.compiling.Store(false)
 		// An instance the failed render replaced is the one at its place again.
 		for _, o := range r.live {
 			if _, ok := r.owners[o.key]; !ok {
@@ -473,6 +646,7 @@ func Expose(ref any, handle any) {
 func (c *compiler) ownerRegistry() *ownerRegistry {
 	if c.owners == nil {
 		c.owners = c.scope.ownerRegistry()
+		c.owners.begin()
 	}
 	return c.owners
 }

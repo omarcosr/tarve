@@ -99,6 +99,17 @@
         "@tarve/headless": "^0.16.0",
       },
     },
+    "packages/transitions": {
+      "name": "@tarve/transitions",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+        "@tarve/router": "^0.16.0",
+      },
+      "optionalPeers": [
+        "@tarve/router",
+      ],
+    },
     "packages/ui-extra": {
       "name": "@tarve/ui-extra",
       "version": "0.16.0",
@@ -237,6 +248,8 @@
     "@tarve/svelte": ["@tarve/svelte@workspace:packages/svelte"],
 
     "@tarve/test": ["@tarve/test@workspace:packages/test"],
+
+    "@tarve/transitions": ["@tarve/transitions@workspace:packages/transitions"],
 
     "@tarve/ui-extra": ["@tarve/ui-extra@workspace:packages/ui-extra"],
 

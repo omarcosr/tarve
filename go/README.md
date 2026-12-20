@@ -121,7 +121,14 @@ Components with an instance, refs and error boundaries follow @tarve/core: `NewC
 runs `setup(props)` once per instance (keyed items by key) and the `Component` it returns on every
 render; in setup, `OnMount(func() func())`, `OnCleanup`, `Effect` and `Expose(props["ref"], handle)`
 register with the instance (mounted children first after the render that shows it, cleaned up
-children first when removed or replaced and when the app closes). A `"ref"` prop takes a
+children first when removed or replaced and when the app closes). `ClosestProps(t)`, called while
+rendering, gives the props of the nearest instance of `t` around (a context) as they are then, in
+apps rendering at once on other goroutines too: a plain read, which a `Memo` reused as it is does
+not read again (nor a provider put around it or taken away: keep it rendered, a prop turning it
+off). `refresh := Rerender()` in setup renders that instance again in the next render, in a
+reused `Memo` too (only the memos holding it compile); calls before the render render once, do
+nothing once it is removed, wait for the next render when the one rendering it panics past every
+boundary, and are safe from any goroutine. A `"ref"` prop takes a
 `*Ref[*Element]` (`NewRef[*Element]()`) or a `func(*Element)`; the `*Element` (`Focus`, `Blur`,
 `Measure`, `ScrollIntoView`, `ScrollTo`, `ScrollToItem`, `Media`) is set once the node is on screen and
 cleared once it is gone. A render passing another func is another ref, as in React (the old one gets

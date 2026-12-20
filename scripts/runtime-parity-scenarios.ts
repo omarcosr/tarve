@@ -553,6 +553,35 @@ await parity(app, async () => {
 `,
   },
 
+  // @tarve/transitions: a row's photo flies into its page and Escape sends it back (a shared
+  // element across a router stack), then the stepper's pages slide forward and back.
+  transitions: {
+    source: String.raw`import { createApp } from "@tarve/core";
+import { App, gallery } from "../transitions/transitions-view";
+const app = createApp(App, { renderer: "cpu", debug: true, pointerEvents: true });
+gallery.attach(app);
+const steps: unknown[] = [];
+const step = async (name: string) => {
+  await wait(800);
+  steps.push([name, gallery.route.path, gallery.canGoBack()]);
+  await stage(app, name);
+};
+await parity(app, async () => {
+  await settle(app);
+  await step("list");
+  click(app, await byText(app, "Photo 3"));
+  await step("photo");
+  app.debug({ type: "input", action: "key", text: "Escape" });
+  await step("escape");
+  click(app, await byText(app, "Next"));
+  await step("next");
+  click(app, await byText(app, "Previous"));
+  await step("previous");
+  return { steps };
+});
+`,
+  },
+
   // Deep links and file associations: the launch's own link and file reach onOpenUrl and
   // onOpenFiles, then a second launch hands its link and file to this (single) instance.
   // Windows: registerProtocol/registerFileType write HKCU (a throwaway scheme and type,

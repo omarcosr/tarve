@@ -108,6 +108,14 @@ await app.closed;
   `onCleanup`), the returned render on every render. Instances mount children first after the
   render that shows them is on screen, and clean up children first when removed or replaced, and
   when the window closes; effects made in setup end with them. Not hooks: no call-order rules.
+  `closestProps(Theme)`, read while rendering, gives the props of the nearest `Theme` instance
+  around (a context: `const Theme = component(() => props => props.children)`) as they are then:
+  a plain read, which a reused `memo` does not read again, so a value that changes goes in a
+  signal, and a provider put around it or taken away is not seen (keep it rendered, a prop
+  turning it off). `const refresh = rerender()` in setup renders that instance again in the next
+  render, in a reused `memo` or template too (only the memos holding it compile); calls before
+  the render render once, and do nothing once it is removed: an effect calls it when what its
+  render reads changes. A render that throws past every boundary leaves the call for the next.
 - `ref={createRef()}` (or `ref={handle => …}`) on any element hands over its node once mounted
   (`focus`, `blur`, `measure`, `scrollIntoView`, `scrollTo`, `media()`…) and null once removed. A
   render passing another callback re-attaches (old one gets null, new one the handle, as in React):

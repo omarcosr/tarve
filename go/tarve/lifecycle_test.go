@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -95,6 +96,430 @@ func TestComponentReplacedAndKeyedMoves(t *testing.T) {
 	names = []string{"c", "d", "a"}
 	r.Render()
 	expectLog(t, log, "setup d", "unmount b", "cleanup b", "mount d")
+}
+
+func TestClosestPropsReadsTheNearestInstanceAroundAndNonePastARecoveredPanic(t *testing.T) {
+	theme := NewComponent(func(Props) Component { return func(p Props) Child { return p["children"] } })
+	tone := func() string {
+		if p := ClosestProps(theme); p != nil {
+			return p["tone"].(string)
+		}
+		return "none"
+	}
+	says := NewComponent(func(Props) Component {
+		return func(p Props) Child { return Text(Props{"id": p["id"]}, p["id"].(string)+"="+tone()) }
+	})
+	plain := func(p Props) Child { return Text(Props{"id": p["id"]}, p["id"].(string)+"="+tone()) }
+	bomb := func(Props) Child { panic(errors.New("boom")) }
+	r := NewTestRenderer(func() Child {
+		return Window(Props{"title": "t"},
+			E(theme, Props{"tone": "dark"},
+				Column(nil, E(says, Props{"id": "inner"}), E(plain, Props{"id": "plain"})),
+				E(theme, Props{"tone": "light"}, E(says, Props{"id": "nested"}))),
+			ErrorBoundary(Props{"fallback": E(says, Props{"id": "fallback"})}, E(theme, Props{"tone": "dark"}, E(bomb, nil))),
+			E(says, Props{"id": "after"}))
+	})
+	doc := string(r.Render())
+	for _, want := range []string{"inner=dark", "plain=dark", "nested=light", "fallback=none", "after=none"} {
+		if !strings.Contains(doc, `"`+want+`"`) {
+			t.Fatalf("no %q in %s", want, doc)
+		}
+	}
+	if tone() != "none" {
+		t.Fatalf("outside a render: %q", tone())
+	}
+}
+
+func TestClosestPropsReadsTheInstanceAsTheReaderRendersAndAMemoReusedKeepsWhatItRead(t *testing.T) {
+	theme := NewComponent(func(Props) Component { return func(p Props) Child { return p["children"] } })
+	says := NewComponent(func(Props) Component {
+		return func(p Props) Child {
+			tone := "none"
+			if q := ClosestProps(theme); q != nil {
+				tone = q["tone"].(string)
+			}
+			return Text(Props{"id": p["id"]}, p["id"].(string)+"="+tone)
+		}
+	})
+	inner := NewMemo(func(p Props) Child { return Column(nil, E(says, Props{"id": p["id"]})) }, nil)
+	tone, label := "dark", "a"
+	r := NewTestRenderer(func() Child {
+		return Window(Props{"title": "t"}, E(theme, Props{"tone": tone}, E(says, Props{"id": "direct"}), E(inner, Props{"id": "memo", "label": label})))
+	})
+	expect := func(want ...string) {
+		t.Helper()
+		doc := string(r.Render())
+		for _, text := range want {
+			if !strings.Contains(doc, `"`+text+`"`) {
+				t.Fatalf("no %q in %s", text, doc)
+			}
+		}
+	}
+	expect("direct=dark", "memo=dark")
+	tone = "light"
+	expect("direct=light", "memo=dark")
+	label = "b"
+	expect("direct=light", "memo=light")
+}
+
+// rereading is a component whose render shows values[id], what its props do not carry; it hands
+// its Rerender func to refresh[id] and counts its renders.
+func rereading(values map[string]string, refresh map[string]func(), renders map[string]int) *ComponentType {
+	return NewComponent(func(initial Props) Component {
+		refresh[initial["id"].(string)] = Rerender()
+		return func(p Props) Child {
+			id := p["id"].(string)
+			renders[id]++
+			return Text(Props{"id": id}, id+"="+values[id])
+		}
+	})
+}
+
+func TestRerenderRendersItsInstanceAgainInTheMemosHoldingItAloneAndNothingOnceRemoved(t *testing.T) {
+	values := map[string]string{"nested": "a", "other": "a"}
+	refresh, renders := map[string]func(){}, map[string]int{}
+	reads := rereading(values, refresh, renders)
+	outer := 0
+	inner := NewMemo(func(p Props) Child { return Column(nil, E(reads, Props{"id": p["id"]})) }, nil)
+	outerMemo := NewMemo(func(Props) Child {
+		outer++
+		return Column(nil, E(inner, Props{"id": "nested"}))
+	}, nil)
+	shown := true
+	r := NewTestRenderer(func() Child {
+		var maybe Child
+		if shown {
+			maybe = E(outerMemo, nil)
+		}
+		return Window(Props{"title": "t"}, maybe, E(inner, Props{"id": "other"}))
+	})
+	r.Render()
+	values["nested"], values["other"] = "b", "b"
+	refresh["nested"]()
+	refresh["nested"]()
+	doc := string(r.Render())
+	if got := []int{outer, renders["nested"], renders["other"]}; !reflect.DeepEqual(got, []int{2, 2, 1}) {
+		t.Fatalf("outer memo compiles, nested and other renders: %v", got)
+	}
+	if !strings.Contains(doc, `"nested=b"`) || !strings.Contains(doc, `"other=a"`) {
+		t.Fatalf("document %s", doc)
+	}
+	r.Render()
+	if got := []int{outer, renders["nested"], renders["other"]}; !reflect.DeepEqual(got, []int{2, 2, 1}) {
+		t.Fatalf("rendered once, it is reused again: %v", got)
+	}
+	shown = false
+	r.Render()
+	refresh["nested"]()
+	if stale := r.scope.owners.stale.Load(); stale != 0 {
+		t.Fatalf("a removed instance asked to render again: %d stale", stale)
+	}
+}
+
+// rerenderApp runs view in an app on its own goroutine; onApp runs fn there, then waits for the
+// render fn queued and the one that render's commit queued.
+func rerenderApp(t *testing.T, view func() Child) (a *App, onApp func(fn func()), closeApp func()) {
+	t.Helper()
+	bridge := &lifecycleBridge{events: make(chan string, 16), boxes: map[string]any{}}
+	a, err := startApp(view, Options{}, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() { done <- a.Run() }()
+	onApp = func(fn func()) {
+		for _, step := range []func(){fn, func() {}, func() {}} {
+			ran := make(chan struct{})
+			a.Post(func() { step(); close(ran) })
+			<-ran
+		}
+	}
+	closeApp = func() {
+		bridge.events <- `{"type":"closed"}`
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return a, onApp, closeApp
+}
+
+func TestRerenderInAnAppRendersOnceForTheCallsBeforeItAndAgainAfterARenderThatRenderedIt(t *testing.T) {
+	values := map[string]string{"before": "a", "after": "a"}
+	refresh, renders := map[string]func(){}, map[string]int{}
+	reads := rereading(values, refresh, renders)
+	cell := NewMemo(func(p Props) Child { return Column(nil, E(reads, Props{"id": p["id"]})) }, nil)
+	write := "b"
+	// It writes what both cells show, the one before it rendered already, the one after not yet.
+	writer := func(Props) Child {
+		if write != values["before"] {
+			values["before"], values["after"] = write, write
+			for _, id := range []string{"before", "after"} {
+				if refresh[id] != nil {
+					refresh[id]()
+				}
+			}
+		}
+		return nil
+	}
+	views := 0
+	a, onApp, closeApp := rerenderApp(t, func() Child {
+		views++
+		return Window(Props{"title": "t"}, E(cell, Props{"id": "before"}), E(writer, nil), E(cell, Props{"id": "after"}))
+	})
+	onApp(func() {})
+	if got := []int{views, renders["before"], renders["after"]}; !reflect.DeepEqual(got, []int{2, 2, 1}) {
+		t.Fatalf("first render, then one for the cell it rendered before the write: %v", got)
+	}
+	onApp(func() {
+		for range 3 {
+			refresh["after"]()
+		}
+	})
+	if got := []int{views, renders["before"], renders["after"]}; !reflect.DeepEqual(got, []int{3, 2, 2}) {
+		t.Fatalf("three calls render once: %v", got)
+	}
+	onApp(func() {
+		write = "c"
+		a.Update()
+	})
+	if got := []int{views, renders["before"], renders["after"]}; !reflect.DeepEqual(got, []int{5, 3, 3}) {
+		t.Fatalf("the cell after the write renders with it, the one before in one more render: %v", got)
+	}
+	closeApp()
+}
+
+func TestRerenderOfAnInstanceWhoseRenderAPanicAbandonsRendersItInTheNextRender(t *testing.T) {
+	values := map[string]string{"x": "a"}
+	refresh, renders := map[string]func(){}, map[string]int{}
+	reads := rereading(values, refresh, renders)
+	fail := false
+	maybePanics := func(Props) Child {
+		if fail {
+			panic("boom")
+		}
+		return nil
+	}
+	cell := NewMemo(func(Props) Child { return Column(nil, E(reads, Props{"id": "x"}), E(maybePanics, nil)) }, nil)
+	a, onApp, closeApp := rerenderApp(t, func() Child { return Window(Props{"title": "t"}, E(cell, nil)) })
+	shows := func() string {
+		var doc string
+		onApp(func() { doc = string(a.encodeDocument(a.committed)) })
+		return doc
+	}
+	onApp(func() {
+		values["x"], fail = "b", true
+		refresh["x"]()
+	})
+	if doc := shows(); !strings.Contains(doc, `"x=a"`) {
+		t.Fatalf("the render that panicked is not shown: %s", doc)
+	}
+	onApp(func() {
+		fail = false
+		a.Update()
+	})
+	if doc := shows(); !strings.Contains(doc, `"x=b"`) {
+		t.Fatalf("the next render does not render it again: %s", doc)
+	}
+	closeApp()
+}
+
+func TestRerenderAskedWhileAPanickedRenderIsUndoneWaitsForTheNextRender(t *testing.T) {
+	values := map[string]string{"x": "a"}
+	refresh, renders := map[string]func(){}, map[string]int{}
+	reads := rereading(values, refresh, renders)
+	// Made by the render that panics: undoing it asks x to render again.
+	undone := NewComponent(func(Props) Component {
+		OnCleanup(func() { refresh["x"]() })
+		return func(Props) Child { return nil }
+	})
+	fail := false
+	maybePanics := func(Props) Child {
+		if fail {
+			panic("boom")
+		}
+		return nil
+	}
+	cell := NewMemo(func(Props) Child { return Column(nil, E(reads, Props{"id": "x"})) }, nil)
+	views := 0
+	a, onApp, closeApp := rerenderApp(t, func() Child {
+		// A render loop ends here.
+		if views++; views > 50 {
+			fail = false
+		}
+		var made Child
+		if fail {
+			made = E(undone, nil)
+		}
+		return Window(Props{"title": "t"}, E(cell, nil), made, E(maybePanics, nil))
+	})
+	onApp(func() {
+		values["x"], fail = "b", true
+		a.Update()
+	})
+	failed := views
+	onApp(func() {})
+	if views != failed || views > 50 {
+		t.Fatalf("undoing the render that panicked renders again: %d renders", views)
+	}
+	var doc string
+	onApp(func() {
+		fail = false
+		a.Update()
+	})
+	onApp(func() { doc = string(a.encodeDocument(a.committed)) })
+	if !strings.Contains(doc, `"x=b"`) {
+		t.Fatalf("what it asked for is not rendered by the next render: %s", doc)
+	}
+	closeApp()
+}
+
+// Other goroutines call an instance's Rerender func while its app renders: each call renders it,
+// with no data race (go test -race), and none after it is gone.
+func TestRerenderFromOtherGoroutines(t *testing.T) {
+	var value atomic.Int64
+	var refresh func()
+	var shown atomic.Int64
+	reads := NewComponent(func(Props) Component {
+		refresh = Rerender()
+		return func(Props) Child {
+			v := value.Load()
+			shown.Store(v)
+			return Text(Props{"id": "v"}, v)
+		}
+	})
+	cell := NewMemo(func(Props) Child { return Column(nil, E(reads, nil)) }, nil)
+	keep := true
+	a, onApp, closeApp := rerenderApp(t, func() Child {
+		var maybe Child
+		if keep {
+			maybe = E(cell, nil)
+		}
+		return Window(Props{"title": "t"}, maybe)
+	})
+	onApp(func() {})
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 50 {
+				value.Store(int64(g*100 + i + 1))
+				refresh()
+			}
+		}()
+	}
+	wg.Wait()
+	onApp(func() {})
+	if shown.Load() != value.Load() {
+		t.Fatalf("shows %d, the value is %d", shown.Load(), value.Load())
+	}
+	onApp(func() {
+		keep = false
+		a.Update()
+	})
+	refresh()
+	onApp(func() {
+		if stale := a.scope.owners.stale.Load(); stale != 0 {
+			t.Errorf("a removed instance asked to render again: %d stale", stale)
+		}
+	})
+	closeApp()
+}
+
+// An app whose tree has no component instance reads nil, while another app renders instances of
+// theme on another goroutine.
+func TestClosestPropsInAnAppWithoutInstancesReadsNoOtherAppsInstance(t *testing.T) {
+	theme := NewComponent(func(Props) Component { return func(p Props) Child { return p["children"] } })
+	tone := func() string {
+		if q := ClosestProps(theme); q != nil {
+			return q["tone"].(string)
+		}
+		return "none"
+	}
+	says := NewComponent(func(Props) Component {
+		return func(p Props) Child { return Text(Props{"id": p["id"]}, tone()) }
+	})
+	plain := func(p Props) Child { return Text(Props{"id": p["id"]}, tone()) }
+	rows := func(name string, row any) []Child {
+		kids := make([]Child, 40)
+		for i := range kids {
+			kids[i] = E(row, Props{"id": fmt.Sprint(name, i), "key": i})
+		}
+		return kids
+	}
+	alone := NewTestRenderer(func() Child { return Window(Props{"title": "x"}, Column(nil, rows("x", plain)...)) })
+	other := NewTestRenderer(func() Child {
+		return Window(Props{"title": "b"}, E(theme, Props{"tone": "other-app"}, Column(nil, rows("b", says)...)))
+	})
+	alone.Render()
+	other.Render()
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			other.Render()
+		}
+	}()
+	wrong := 0
+	for range 200 {
+		if strings.Contains(string(alone.Render()), `"other-app"`) {
+			wrong++
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	if wrong > 0 {
+		t.Fatalf("renders where a row read another app's instance: %d of 200", wrong)
+	}
+}
+
+// Two apps render at once on two goroutines: what ClosestProps reads in each is its own render's.
+func TestClosestPropsReadsItsOwnRenderWhileAnotherAppRendersAtOnce(t *testing.T) {
+	theme := NewComponent(func(Props) Component { return func(p Props) Child { return p["children"] } })
+	says := NewComponent(func(Props) Component {
+		return func(p Props) Child {
+			tone := "none"
+			if q := ClosestProps(theme); q != nil {
+				tone = q["tone"].(string)
+			}
+			return Text(Props{"id": p["id"]}, tone)
+		}
+	})
+	const rows = 40
+	renderer := func(name string) *TestRenderer {
+		return NewTestRenderer(func() Child {
+			kids := make([]Child, rows)
+			for i := range kids {
+				kids[i] = E(says, Props{"id": fmt.Sprint(name, i), "key": i})
+			}
+			return Window(Props{"title": name}, E(theme, Props{"tone": name}, Column(nil, kids...)))
+		})
+	}
+	apps := []*TestRenderer{renderer("a"), renderer("b")}
+	// Their instances set up first: setups run in the signal runtime, which every app shares (signal.go).
+	for _, app := range apps {
+		app.Render()
+	}
+	wrong := make([]int, len(apps))
+	var wg sync.WaitGroup
+	for i, app := range apps {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			own := `"` + []string{"a", "b"}[i] + `"`
+			for range 150 {
+				if strings.Count(string(app.Render()), `"text":`+own) != rows {
+					wrong[i]++
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if wrong[0]+wrong[1] > 0 {
+		t.Fatalf("renders where a row read another app's instance: %v of 150 each", wrong)
+	}
 }
 
 func TestErrorBoundaryRecoversPanicsPerSubtree(t *testing.T) {

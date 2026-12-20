@@ -94,6 +94,10 @@ await run([process.execPath, "add", `./tarve-router-${routerPackage.version}.tgz
 const uiExtraPackage = await Bun.file(join(root, "packages/ui-extra/package.json")).json() as { version: string };
 await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], join(root, "packages/ui-extra"));
 await run([process.execPath, "add", `./tarve-ui-extra-${uiExtraPackage.version}.tgz`]);
+// examples/transitions imports @tarve/transitions.
+const transitionsPackage = await Bun.file(join(root, "packages/transitions/package.json")).json() as { version: string };
+await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], join(root, "packages/transitions"));
+await run([process.execPath, "add", `./tarve-transitions-${transitionsPackage.version}.tgz`]);
 const bunTypes = await Bun.file(join(root, "node_modules/@types/bun/package.json")).json();
 const typescript = await Bun.file(join(root, "node_modules/typescript/package.json")).json();
 const examplePackage = await Bun.file(join(root, "examples/package.json")).json() as {

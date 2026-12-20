@@ -261,6 +261,15 @@ result.after = await renderer.waitFor(snapshot => { const now = gaps(snapshot); 
     expect(wide.nodes.get("r")!.style.margin).toEqual({ left: 1, right: 4 });
   });
 
+  test("a component's setup reads the direction it inherits", () => {
+    const Probe = component<{ id: string }>(() => {
+      const atSetup = renderDirection();
+      return ({ id }) => <Text id={id}>{atSetup}</Text>;
+    });
+    const tree = compileTree(<Window><View style={rtl}><Probe id="inside" /></View><Probe id="outside" /></Window>);
+    expect(["inside", "outside"].map(id => tree.nodes.get(id)!.text)).toEqual(["rtl", "ltr"]);
+  });
+
   test("Direction without dir keeps the direction it inherits and adds nothing left to right", () => {
     const tree = compileTree(<Window>
       <View style={rtl}><Direction id="inside"><View id="child" /></Direction></View>

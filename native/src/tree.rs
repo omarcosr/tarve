@@ -414,6 +414,38 @@ impl MotionTrack {
         Some(track)
     }
 
+    /// The track sent to `to`, where it shows at `now_ms`: a run that ends at the next frame, so
+    /// its end is heard (`motionComplete`) as an arrival's is. None when it shows elsewhere.
+    fn arrived(&self, to: &[f32], now_ms: f64) -> Option<Self> {
+        let (at, _) = self.value_at(now_ms);
+        (at.len() == to.len()
+            && at
+                .iter()
+                .zip(to)
+                .all(|(a, b)| (a - b).abs() <= f32::EPSILON))
+        .then(|| Self {
+            from: to.to_vec(),
+            to: to.to_vec(),
+            current: to.to_vec(),
+            start_ms: now_ms,
+            duration_ms: 0.0,
+            easing: MotionEasing::Linear,
+            state_driven: self.state_driven,
+            repeat: None,
+            carry: Vec::new(),
+        })
+    }
+
+    /// A `layout` track (x, y, width, height) with every box it holds moved by `by`.
+    fn shifted(&self, by: Vec2) -> Self {
+        let mut track = self.clone();
+        for values in [&mut track.from, &mut track.to, &mut track.current] {
+            values[0] += by.x as f32;
+            values[1] += by.y as f32;
+        }
+        track
+    }
+
     /// The track moved as far as its target moved to `to`: what is left of its run stays.
     fn rebased(&self, to: &[f32]) -> Self {
         let mut track = self.clone();
@@ -1980,7 +2012,8 @@ fn motion_tracks_for_node(
             };
             let track = match running.filter(|track| track.repeat.is_none()) {
                 Some(running) => {
-                    MotionTrack::retarget(&running, property, to, now_ms, config, false)
+                    MotionTrack::retarget(&running, property, to.clone(), now_ms, config, false)
+                        .or_else(|| running.arrived(&to, now_ms))
                 }
                 None => MotionTrack::new(property, from, to, now_ms, config, false),
             };
@@ -2390,6 +2423,9 @@ pub struct Tree {
     animating: HashSet<String>,
     /// `layout` nodes the last layouts gave a new box, with the box they had (`positions`).
     layout_moves: Vec<(NodeKey, BoxRect)>,
+    /// `layout` nodes an update moved to another parent, with where their box then showed
+    /// (`shown_box`): their move starts there (`animate_layout_moves`).
+    reparented_shown: HashMap<NodeKey, BoxRect>,
     /// The window size the last moves of `layout` nodes were animated at: a new size moves
     /// them without animating.
     layout_motion_size: Option<(f32, f32)>,
@@ -3657,6 +3693,7 @@ impl Tree {
             vertical_goal: None,
             animating: HashSet::default(),
             layout_moves: Vec::new(),
+            reparented_shown: HashMap::default(),
             layout_motion_size: None,
             layout_update_ms: None,
             layout_hosts: HashSet::default(),
@@ -4975,7 +5012,7 @@ impl Tree {
             }
         }
         let created_count: usize = creates.iter().map(|node| node_count(node)).sum();
-        let (remove_keys, removed_roots, parents) = {
+        let (remove_keys, removed_roots, parents, reparented) = {
             let mut created = CreatedNodes::default();
             created.nodes.reserve(created_count);
             for node in &creates {
@@ -5051,10 +5088,25 @@ impl Tree {
             {
                 return Err("Structural mutation batch must preserve the root Window".into());
             }
-            let parents =
+            let (parents, reparented) =
                 self.validate_structure(&child_updates, &created, &remove_keys, &removed_roots)?;
-            (remove_keys, removed_roots, parents)
+            (remove_keys, removed_roots, parents, reparented)
         };
+
+        // A `layout` node going to another parent moves from where it shows now: under the
+        // scroll and the transforms of what it leaves (a row of a list sliding away becoming a
+        // detail page's header). Only the nodes the batch moves to another parent are looked at.
+        if !reparented.is_empty() {
+            let shown: Vec<(NodeKey, BoxRect)> = reparented
+                .into_iter()
+                .filter(|key| self.entries[*key].flags.bits & NodeFlags::LAYOUT != 0)
+                .map(|key| (key, self.shown_box(key)))
+                .collect();
+            for (key, shown) in shown {
+                // Moved twice before a layout: it showed where the first move took it from.
+                self.reparented_shown.entry(key).or_insert(shown);
+            }
+        }
 
         let previous_modal = self.active_modal().map(str::to_string);
         let previous_focus = self.focused.clone();
@@ -5126,14 +5178,15 @@ impl Tree {
     /// Checks that the tree a mutation batch leaves is still one tree under the root: every
     /// list it sets holds live nodes once, every node keeps exactly one parent, nothing is left
     /// detached or dangling, no cycle forms and no node lies deeper than 128. Only what the
-    /// batch touches is visited. Returns the parent of every node in a list it sets.
+    /// batch touches is visited. Returns the parent of every node in a list it sets, and the
+    /// nodes already in the tree it moves to another parent.
     fn validate_structure<'a>(
         &self,
         child_updates: &'a HashMap<String, Vec<String>>,
         created: &CreatedNodes<'_>,
         remove_keys: &HashSet<NodeKey>,
         removed_roots: &[NodeKey],
-    ) -> Result<HashMap<&'a str, &'a str>, String> {
+    ) -> Result<(HashMap<&'a str, &'a str>, Vec<NodeKey>), String> {
         let alive = |id: &str| {
             created.contains(id)
                 || self
@@ -5177,15 +5230,19 @@ impl Tree {
         // A list the batch leaves alone still holds what it held.
         let list_kept =
             |parent: NodeKey| !updated.contains(&parent) && !remove_keys.contains(&parent);
+        let mut reparented = Vec::new();
         for (child, parent) in &parents {
-            if let Some(current) = self.entries.get(*child).and_then(|entry| entry.parent)
+            if let Some(entry) = self.entries.get(*child)
+                && let Some(current) = entry.parent
                 && Some(current) != self.entries.key(parent)
-                && list_kept(current)
             {
-                return Err(format!(
-                    "Node {child} cannot have two parents: {} and {parent}",
-                    self.entries.id(current)
-                ));
+                if list_kept(current) {
+                    return Err(format!(
+                        "Node {child} cannot have two parents: {} and {parent}",
+                        self.entries.id(current)
+                    ));
+                }
+                reparented.push(entry.node.key);
             }
         }
         // A node removed with its parent (`remove_subtrees`) leaves no list behind.
@@ -5282,7 +5339,7 @@ impl Tree {
                 }
             }
         }
-        Ok(parents)
+        Ok((parents, reparented))
     }
 
     /// Takes a validated batch's removed nodes (`remove_keys`, the subtrees of `roots`) out of
@@ -6171,6 +6228,9 @@ impl Tree {
         if !self.layout_moves.is_empty() {
             self.animate_layout_moves(update_ms.filter(|_| !resized));
         }
+        if !self.reparented_shown.is_empty() {
+            self.reparented_shown.clear();
+        }
         // A `scrollTo` or a layout clamp moved content under the pointer.
         let events = self.hover_scrolled_content();
         self.pending_layout_events.extend(events);
@@ -6188,6 +6248,23 @@ impl Tree {
     fn animate_layout_moves(&mut self, started: Option<f64>) {
         let moves = std::mem::take(&mut self.layout_moves);
         let was: HashMap<NodeKey, BoxRect> = moves.iter().copied().collect();
+        // Moved to another parent: it starts where it showed, that box put under the scroll and
+        // the transforms of where it is now.
+        let starts: HashMap<NodeKey, BoxRect> = if self.reparented_shown.is_empty() {
+            HashMap::default()
+        } else {
+            moves
+                .iter()
+                .filter_map(|(key, _)| {
+                    let shown = self.reparented_shown.get(key)?;
+                    self.entries.get(*key)?;
+                    let transform = self.ancestors_transform(*key, false).inverse();
+                    let start =
+                        transform.transform_rect_bbox(*shown) + self.ancestor_scroll_offset(*key);
+                    Some((*key, start))
+                })
+                .collect()
+        };
         let now_ms = self.motion_time_ms;
         for (key, before) in moves {
             let Some(entry) = self.entries.get(key) else {
@@ -6196,16 +6273,31 @@ impl Tree {
             if entry.flags.bits & NodeFlags::LAYOUT == 0 {
                 continue;
             }
+            // A move it was making goes on from where it shows.
+            let start = starts.get(&key).copied();
+            let shift = start
+                .map(|start| start.origin() - before.origin())
+                .filter(|shift| *shift != Vec2::ZERO);
+            let before = start.unwrap_or(before);
+            let shifted = shift.and_then(|shift| Some(entry.motion("layout")?.shifted(shift)));
             let mut anchor = entry.parent;
             while let Some(parent) = anchor
                 && self.entries[parent].flags.bits & NodeFlags::LAYOUT == 0
             {
                 anchor = self.entries[parent].parent;
             }
+            // Where the anchor starts: a box that came with it keeps its place in it, one that
+            // came from elsewhere is placed against where the anchor shows.
+            let anchor_start = |parent: NodeKey| {
+                start
+                    .and_then(|_| starts.get(&parent))
+                    .or_else(|| was.get(&parent))
+                    .copied()
+            };
             let (anchor_was, anchor_now) = anchor.map_or((Vec2::ZERO, Vec2::ZERO), |parent| {
                 let now = self.entries[parent].rect.origin().to_vec2();
                 (
-                    was.get(&parent).map_or(now, |rect| rect.origin().to_vec2()),
+                    anchor_start(parent).map_or(now, |rect| rect.origin().to_vec2()),
                     now,
                 )
             });
@@ -6218,7 +6310,7 @@ impl Tree {
                 ]
             };
             let to = relative(entry.rect, anchor_now);
-            let running = entry.motion("layout");
+            let running = shifted.as_ref().or_else(|| entry.motion("layout"));
             let track = match started {
                 None => match running {
                     Some(running) if running.to != to => Some(running.rebased(&to)),
@@ -6309,6 +6401,40 @@ impl Tree {
             ),
             _ => entry.rect,
         }
+    }
+
+    /// Where `key`'s laid-out box shows: under the scroll and the transforms of its ancestors
+    /// (`ancestors_transform` with their `layout` moves), as hit testing finds it.
+    fn shown_box(&self, key: NodeKey) -> BoxRect {
+        let laid = self.entries[key].rect - self.ancestor_scroll_offset(key);
+        self.ancestors_transform(key, true)
+            .transform_rect_bbox(laid)
+    }
+
+    /// The transforms of `key`'s ancestors up to the portal holding it, combined: what takes
+    /// its box as it paints (scrolled) to where it shows. `layout_motion`: with the moves
+    /// running `layout` tracks give them (`node_transform`).
+    fn ancestors_transform(&self, key: NodeKey, layout_motion: bool) -> Affine {
+        let mut transform = Affine::IDENTITY;
+        if self.animating.is_empty() && self.transformed.is_empty() {
+            return transform;
+        }
+        let entry = &self.entries[key];
+        let mut parent = entry.parent.filter(|_| !entry.node.portal);
+        while let Some(key) = parent {
+            let ancestor = &self.entries[key];
+            let offset = self.ancestor_scroll_offset(key);
+            let own = if layout_motion {
+                self.node_transform(&ancestor.node.id, offset)
+            } else {
+                self.own_transform(&ancestor.node.id, ancestor, offset)
+            };
+            if let Some(own) = own {
+                transform = own * transform;
+            }
+            parent = ancestor.parent.filter(|_| !ancestor.node.portal);
+        }
+        transform
     }
 
     /// How far a running `layout` track has the box from where it is laid out.

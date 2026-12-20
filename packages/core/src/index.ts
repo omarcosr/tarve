@@ -8,7 +8,7 @@ export { logicalArrow, renderDirection } from "./render-scope";
 export type { Viewport, ViewportOrientation, ViewportPointer, ViewportInsets, EdgeInsets, ColorScheme, SystemAppearance } from "./viewport";
 export { markPure, memo, shallowEqual, template } from "./memo";
 export { Signal, Computed, batch, computed, effect, isSignal, onCleanup, signal, untrack, type Bindable } from "./signal";
-export { ErrorBoundary, component, expose, onMount } from "./lifecycle";
+export { ErrorBoundary, closestProps, component, expose, onMount, rerender } from "./lifecycle";
 export type { ErrorBoundaryProps } from "./lifecycle";
 export { Ref, createRef } from "./refs";
 export type { ElementHandle, RefCallback, RefProp, ScrollAlignment, ScrollIntoViewOptions } from "./refs";

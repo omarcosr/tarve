@@ -133,7 +133,7 @@
     "build:audio-capture": "bun run --cwd plugins/audio-capture build:native",
     "test:plugin-gamepad": "bun test plugins/gamepad && cargo test --manifest-path plugins/gamepad/native/Cargo.toml",
     "test:scene3d": "cargo test --manifest-path native/Cargo.toml --lib scene3d::tests::",
-    "test:headless": "bun test packages/headless packages/test packages/ui-extra",
+    "test:headless": "bun test packages/headless packages/test packages/ui-extra packages/transitions",
     "test:router": "bun test packages/router",
     "build:plugin:video-render": "bun plugins/video-render/scripts/build-native.ts",
     "test:plugin:video-render": "bun run build:plugin:video-render && cargo test --release --manifest-path plugins/video-render/native/Cargo.toml && bun test plugins/video-render",
@@ -239,7 +239,8 @@
     "bench:reconcile": "bun scripts/bench-reconcile.tsx",
     "bench:text-editing": "bun scripts/bench-text-editing.tsx",
     "bench:scene3d": "bun scripts/bench-scene3d.ts",
-    "bench:svelte": "bun packages/svelte/bench/bench.ts"
+    "bench:svelte": "bun packages/svelte/bench/bench.ts",
+    "bench:transitions": "bun run build:native && bun packages/transitions/bench/frames.tsx"
   },
   "type": "module",
   "workspaces": [
