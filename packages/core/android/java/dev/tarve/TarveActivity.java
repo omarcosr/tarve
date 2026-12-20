@@ -46,9 +46,11 @@ import java.util.List;
  * (native/src/android/insets.rs): the native content rect no longer excludes them.
  * A text field with keyboard hints (inputMode, enterKeyHint…) types through {@link EditorView}
  * (native/src/android/editor.rs).
+ * Its starts, resumes, pauses and stops go to the runtime (native/src/android/lifecycle.rs) as `app.lifecycle()`.
  */
 public class TarveActivity extends NativeActivity {
     static native void nativeOpen(String[] urls, String[] files, boolean initial);
+    static native void nativeLifecycle(int state);
     static native void nativeShared(String type, String text, String subject, String[] files, boolean initial);
     static native void nativeInsets(int[] insets);
     static native void nativeText(String text);
@@ -73,6 +75,13 @@ public class TarveActivity extends NativeActivity {
      */
     private static boolean resumed;
 
+    /** `app.lifecycle()` states, as nativeLifecycle takes them. */
+    private static final int ACTIVE = 0, INACTIVE = 1, BACKGROUND = 2;
+    private static final Object lifecycleLock = new Object();
+    private static boolean lifecycleAttached;
+    /** Not visible until its first start. */
+    private static int lifecycle = BACKGROUND;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         drawUnderBars();
@@ -81,9 +90,47 @@ public class TarveActivity extends NativeActivity {
         if (state == null) open(getIntent(), true);
     }
 
+    // Each state goes out before NativeActivity's callback, which waits for the runtime's loop:
+    // at launch that loop first polls once the app's first view compiled, which so reads `inactive`.
+    @Override protected void onStart() {
+        lifecycle(INACTIVE);
+        super.onStart();
+    }
+
     @Override protected void onResume() {
+        lifecycle(ACTIVE);
         super.onResume();
         resumed = true;
+    }
+
+    @Override protected void onPause() {
+        lifecycle(INACTIVE);
+        super.onPause();
+    }
+
+    @Override protected void onStop() {
+        lifecycle(BACKGROUND);
+        super.onStop();
+    }
+
+    private static void lifecycle(int now) {
+        synchronized (lifecycleLock) {
+            if (lifecycle == now) return;
+            lifecycle = now;
+            if (lifecycleAttached) sendLifecycle();
+        }
+    }
+
+    /** Called by the runtime once `nativeLifecycle` is registered: the state now, then each change. */
+    static void attachLifecycle() {
+        synchronized (lifecycleLock) {
+            lifecycleAttached = true;
+            sendLifecycle();
+        }
+    }
+
+    private static void sendLifecycle() {
+        try { nativeLifecycle(lifecycle); } catch (UnsatisfiedLinkError ignored) { }
     }
 
     /** `pickMedia`: the picker's grants belong to this activity, so they last while the app runs. */

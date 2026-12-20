@@ -72,6 +72,32 @@ describe("a signal flush's sets on a library with tarve_send_sets (Android Quick
   });
 });
 
+describe("the activity's state before the first view (tarve_lifecycle)", () => {
+  test("is the prewarmed library's answer, by number; nothing before a library loaded or without the entry point", () => {
+    let answer: number | undefined = 1;
+    const open = spyOn(runtimeHost().ffi, "open").mockImplementation((): HostLibrary => ({
+      symbols: { tarve_abi_version: () => NATIVE_ABI_VERSION, ...(answer === undefined ? {} : { tarve_lifecycle: () => answer }) },
+      close() {},
+    }));
+    try {
+      const bridge = new BunFfiBridge({ libraryPath: "tarve_native stand-in" });
+      expect(bridge.lifecycle()).toBeUndefined();
+      bridge.prewarm("cpu");
+      expect(bridge.lifecycle()).toBe("inactive");
+      answer = 2;
+      expect(bridge.lifecycle()).toBe("background");
+      answer = 0;
+      expect(bridge.lifecycle()).toBe("active");
+      answer = undefined;
+      const older = new BunFfiBridge({ libraryPath: "tarve_native stand-in" });
+      older.prewarm("cpu");
+      expect(older.lifecycle()).toBeUndefined();
+    } finally {
+      open.mockRestore();
+    }
+  });
+});
+
 describe("native ABI compatibility", () => {
   test("is versioned independently from the JSON protocol", () => {
     expect(NATIVE_ABI_VERSION).not.toBe(PROTOCOL_VERSION);

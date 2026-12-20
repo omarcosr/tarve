@@ -184,6 +184,125 @@ func TestFullscreenFocusAndScreenEvents(t *testing.T) {
 	}
 }
 
+// OnLifecycleChange hears Lifecycle at once, then each change of Android's activity once (Home:
+// pause, stop; back: start, resume); a listener removed before its first call or later hears no
+// more, and one added just before a change hears that state alone.
+func TestLifecycleChanges(t *testing.T) {
+	var states []string
+	var mu sync.Mutex
+	// The witness is added last, so it hears each state after the listeners under test.
+	witness := make(chan string, 8)
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, nil)
+	var before, after string
+	var stop func()
+	record := func(state string) {
+		mu.Lock()
+		states = append(states, state+" (now "+a.Lifecycle()+")")
+		mu.Unlock()
+	}
+	onApp(t, a, func() {
+		before = a.Lifecycle()
+		stop = a.OnLifecycleChange(record)
+		a.OnLifecycleChange(func(state string) { record("removed: " + state) })()
+		a.OnLifecycleChange(func(state string) { witness <- state })
+	})
+	heard := func(want string) {
+		t.Helper()
+		select {
+		case state := <-witness:
+			if state != want {
+				t.Fatalf("heard %q, want %q", state, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %q heard", want)
+		}
+	}
+	heard("active")
+	for _, state := range []string{"inactive", "inactive", "background", "inactive", "active"} {
+		bridge.events <- `{"type":"lifecycle","state":"` + state + `"}`
+	}
+	for _, state := range []string{"inactive", "background", "inactive", "active"} {
+		heard(state)
+	}
+	late := make(chan string, 4)
+	onApp(t, a, func() {
+		a.OnLifecycleChange(func(state string) { late <- state })
+		// This change comes before the new listener's first call.
+		a.dispatchNativeEvent(map[string]any{"type": "lifecycle", "state": "inactive"})
+	})
+	heard("inactive")
+	onApp(t, a, stop)
+	bridge.events <- `{"type":"lifecycle","state":"background"}`
+	heard("background")
+	onApp(t, a, func() { after = a.Lifecycle() })
+	close(late)
+	var lateStates []string
+	for state := range late {
+		lateStates = append(lateStates, state)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"active (now active)", "inactive (now inactive)", "background (now background)", "inactive (now inactive)", "active (now active)", "inactive (now inactive)"}
+	if before != "active" || !reflect.DeepEqual(states, want) || !reflect.DeepEqual(lateStates, []string{"inactive", "background"}) || after != "background" {
+		t.Errorf("before %q, heard %v, late listener %v, after %q", before, states, lateStates, after)
+	}
+}
+
+// startedBehindBridge is an answeringBridge whose activity is in state at the start
+// (tarve_lifecycle).
+type startedBehindBridge struct {
+	*answeringBridge
+	state string
+}
+
+func (b startedBehindBridge) lifecycleState() string { return b.state }
+
+// An app started behind another one (Home during its boot) is "background" from its start:
+// Lifecycle and OnLifecycleChange's first call say so, not "active" first, and the state native
+// sends again once the app started is no change.
+func TestLifecycleStartsAsTheActivityIs(t *testing.T) {
+	bridge := startedBehindBridge{&answeringBridge{events: make(chan string, 8), answer: func(map[string]any) string { return "" }}, "background"}
+	bridge.events <- `{"type":"ready"}`
+	a, err := startApp(func() Child { return Window(Props{"title": "t"}) }, Options{}, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- a.Run() }()
+	t.Cleanup(func() {
+		bridge.events <- `{"type":"closed"}`
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("Run did not return after closed")
+		}
+	})
+	heard := make(chan string, 4)
+	var first string
+	onApp(t, a, func() {
+		first = a.Lifecycle()
+		a.OnLifecycleChange(func(state string) { heard <- state })
+	})
+	next := func() string {
+		t.Helper()
+		select {
+		case state := <-heard:
+			return state
+		case <-time.After(5 * time.Second):
+			t.Fatal("the listener heard nothing")
+			return ""
+		}
+	}
+	if state := next(); first != "background" || state != "background" {
+		t.Fatalf("Lifecycle() %q, first call %q, want background", first, state)
+	}
+	bridge.events <- `{"type":"lifecycle","state":"background"}`
+	bridge.events <- `{"type":"lifecycle","state":"active"}`
+	if state := next(); state != "active" {
+		t.Fatalf("heard %q after the start's state, want active", state)
+	}
+}
+
 // Screens and Screen ask native with a "screens" request: every monitor and the pointer, and the
 // window's monitor by windowScreen.
 func TestScreensAndScreenReadNativesAnswer(t *testing.T) {

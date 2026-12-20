@@ -1,0 +1,63 @@
+{
+  "name": "@tarve/plugin-sensors",
+  "version": "0.16.0",
+  "description": "Tarve plugin: accelerometer, gyroscope, magnetometer, light, orientation, proximity, step counter and compass on Android, Windows and Linux, batched to JavaScript",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "sensors",
+    "accelerometer",
+    "gyroscope",
+    "orientation"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/sensors#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/sensors"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "native/target/release/tarve_plugin_sensors.dll",
+    "native/target/release/libtarve_plugin_sensors.so",
+    "native/target/aarch64-linux-android/release/libtarve_plugin_sensors.so",
+    "native/target/x86_64-linux-android/release/libtarve_plugin_sensors.so",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "cargo build --release --manifest-path native/Cargo.toml --target-dir native/target",
+    "build:native:android": "cd native && cargo ndk -t arm64-v8a -t x86_64 -P 26 build --release --target-dir target",
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/target/release/tarve_plugin_sensors.dll",
+      "linux-x64": "./native/target/release/libtarve_plugin_sensors.so",
+      "android-arm64": "./native/target/aarch64-linux-android/release/libtarve_plugin_sensors.so",
+      "android-x64": "./native/target/x86_64-linux-android/release/libtarve_plugin_sensors.so"
+    }
+  }
+}

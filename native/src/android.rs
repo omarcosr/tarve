@@ -79,6 +79,7 @@ fn android_main(app: AndroidApp) {
     configure_environment(&app);
     insets::attach();
     editor::attach();
+    lifecycle::attach();
     let (tx, rx) = mpsc::channel();
     let _ = MAIN.set(Mutex::new(tx.clone()));
     let guest = app;
@@ -606,6 +607,7 @@ pub(crate) mod device;
 pub(crate) mod editor;
 pub(crate) mod insets;
 pub(crate) mod keys;
+pub(crate) mod lifecycle;
 pub(crate) mod media;
 pub(crate) mod media_picker;
 pub(crate) mod notification;

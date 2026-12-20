@@ -902,10 +902,14 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
             thread,
         });
         // Android: the links and files the activity was opened with (and every later one)
-        // become `open` events from here on. After the lock: delivering one takes it.
+        // become `open` events from here on, its pauses and resumes `lifecycle` events. After
+        // the lock: delivering one takes it.
         drop(state);
         #[cfg(target_os = "android")]
-        crate::android::open_intent::attach();
+        {
+            crate::android::open_intent::attach();
+            crate::android::lifecycle::started();
+        }
         Ok(0)
     })
 }

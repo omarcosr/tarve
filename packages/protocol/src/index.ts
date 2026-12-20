@@ -1508,6 +1508,8 @@ type NativeEventBody =
   | { type: "open"; urls: string[]; files: string[]; initial: boolean }
   /** Android: content another app shared (SEND, SEND_MULTIPLE): its text and subject, and its streams copied into the cache (`files`); `initial` for the launch's own. */
   | { type: "shareReceived"; mimeType: string; text?: string; subject?: string; files: string[]; initial: boolean }
+  /** Android: the activity resumed (`active`), paused or started without focus (`inactive`) or stopped (`background`); also its state once the app started, which may have changed since its first view read it (`tarve_lifecycle`). */
+  | { type: "lifecycle"; state: AppLifecycleState }
   /** Android: what covers the window (CSS px): the system bars, the display cutout and the keyboard, and each side's largest (`safeArea`). Sent when they change. */
   | { type: "safeArea"; safeArea: EdgeInsets; systemBars: EdgeInsets; displayCutout: EdgeInsets; keyboard: EdgeInsets }
   | { type: "vibrate"; requestId: string; supported: boolean; error?: string }
@@ -1521,6 +1523,8 @@ type NativeEventBody =
   | { type: "frame"; frames: number };
 /** A runtime permission's state: "prompt" until the user has answered Android's dialog; always "granted" on desktops. */
 export type PermissionState = "granted" | "prompt" | "denied";
+/** Whether the app is in front of the user (`app.lifecycle()`): `inactive` while visible without having the user, `background` while not visible. */
+export type AppLifecycleState = "active" | "inactive" | "background";
 /** A location fix, like the DOM `GeolocationCoordinates` plus its time (ms since the epoch); null when the source does not know. */
 export interface GeoPosition {
   latitude: number; longitude: number; /** Metres. */ accuracy: number;

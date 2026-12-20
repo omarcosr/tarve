@@ -14,8 +14,8 @@ import (
 type library struct {
 	abi, start, send, wait, lastError, join uintptr
 	bytesPut, bytesRelease                  uintptr
-	// prewarm, appearance and contrast are optional (0 in older libraries).
-	prewarm, appearance, contrast uintptr
+	// prewarm, appearance, contrast and lifecycle are optional (0 in older libraries).
+	prewarm, appearance, contrast, lifecycle uintptr
 	// The direct calls of <surface> producers and canvas text measuring (0 when absent).
 	surfacePresent, glMakeCurrent, glProcAddress, glBegin, glEnd, measureText uintptr
 }
@@ -41,6 +41,7 @@ func openLibrary(path string) (*library, error) {
 	l.prewarm, _ = dlsym(handle, "tarve_prewarm")
 	l.appearance, _ = dlsym(handle, "tarve_system_appearance")
 	l.contrast, _ = dlsym(handle, "tarve_contrast")
+	l.lifecycle, _ = dlsym(handle, "tarve_lifecycle")
 	l.surfacePresent, _ = dlsym(handle, "tarve_surface_present")
 	l.glMakeCurrent, _ = dlsym(handle, "tarve_surface_gl_make_current")
 	l.glProcAddress, _ = dlsym(handle, "tarve_surface_gl_proc_address_fn")
@@ -78,6 +79,22 @@ func (l *library) systemAppearance() map[string]any {
 func (l *library) systemContrast() map[string]any {
 	return l.askJSON(l.contrast)
 }
+
+// lifecycleState is tarve_lifecycle's answer: "active", "inactive" or "background" (Android's
+// activity; always "active" elsewhere). Empty without one.
+func (l *library) lifecycleState() string {
+	if l.lifecycle == 0 {
+		return ""
+	}
+	r, _, _ := purego.SyscallN(l.lifecycle)
+	if state := status(r); state >= 0 && int(state) < len(lifecycleStates) {
+		return lifecycleStates[state]
+	}
+	return ""
+}
+
+// lifecycleStates are tarve_lifecycle's answers, by number.
+var lifecycleStates = [...]string{"active", "inactive", "background"}
 
 // askJSON is the JSON object an entry point writes into a buffer; nil when it is absent, fails or
 // writes nothing.

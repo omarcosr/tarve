@@ -43,6 +43,8 @@ const OP_BYTES_RELEASE: u8 = 10;
 const OP_SYSTEM_APPEARANCE: u8 = 21;
 /// The payload is the capacity (u32 LE); the answer `tarve_contrast`'s JSON.
 const OP_CONTRAST: u8 = 22;
+/// The result is `tarve_lifecycle`'s.
+const OP_LIFECYCLE: u8 = 23;
 
 unsafe extern "C" {
     fn dup2(old: i32, new: i32) -> i32;
@@ -174,6 +176,7 @@ fn call(op: u8, payload: &[u8], out: &mut Vec<u8>) -> i32 {
         OP_LAST_ERROR => fill(out, bridge::tarve_last_error),
         OP_SYSTEM_APPEARANCE => fill(out, bridge::entry_points::tarve_system_appearance),
         OP_CONTRAST => fill(out, bridge::entry_points::tarve_contrast),
+        OP_LIFECYCLE => bridge::entry_points::tarve_lifecycle(),
         OP_OPEN_EXTERNAL => unsafe {
             bridge::tarve_open_external(payload.as_ptr(), payload.len() as u32)
         },

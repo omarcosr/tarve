@@ -155,6 +155,8 @@ export const SCENARIOS: Scenario[] = [
   bun("txiki-apps", "scripts/smoke-txiki-apps.ts", ["runtime", "txiki", "examples", "slow"], { ...ex, timeoutMs: 90 * 60_000, script: "smoke:txiki-apps" }),
   bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
   bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),
+  // Official plugins: the fake sensors through @tarve/plugin-sensors on Bun, Node.js and txiki.js.
+  bun("plugin-sensors", "plugins/sensors/scripts/runtime-smoke.ts", ["plugins", "runtime", "node", "txiki", "slow"], { ...plain, script: "smoke:plugin-sensors" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
@@ -179,4 +181,6 @@ export const SCENARIOS: Scenario[] = [
     ...plain, args: ["build", "scripts/android-bun-smoke.tsx", "--target", "android-x64", "--runtime", "bun", "--permission", "CAMERA"],
   }),
   bun("android-features", "scripts/android-features-smoke.ts", ["android", "manual"], { ...plain, script: "smoke:android-features" }),
+  // An emulator's virtual sensors, set from its console, through @tarve/plugin-sensors.
+  bun("plugin-sensors-android", "plugins/sensors/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:plugin-sensors:android" }),
 ];

@@ -1,4 +1,4 @@
-import type { AppBarEdge, AttentionKind, EditMenuAction, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
+import type { AppBarEdge, AppLifecycleState, AttentionKind, EditMenuAction, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, safeAreaKey, setEnvironment, setSafeArea, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
@@ -1101,6 +1101,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** The window's full screen state, as its `fullscreen` events report it. */
   let fullscreen = false;
   const fullscreenListeners = new Set<(fullscreen: boolean) => void>();
+  /** Whether the app is in front of the user: Android's activity at the start, then as its `lifecycle` events report it. */
+  let lifecycleState: AppLifecycleState = "active";
+  /** onLifecycleChange's listeners; `heard` once one got a state. */
+  const lifecycleListeners = new Set<{ listener: (state: AppLifecycleState) => void; heard: boolean }>();
+  const tellLifecycle = (entry: { listener: (state: AppLifecycleState) => void; heard: boolean }) => {
+    entry.heard = true;
+    try { entry.listener(lifecycleState); } catch (error) { reportError(error, { source: "listener", event: "lifecycle" }); }
+  };
   /** Whether the window is the active one, as its `windowFocus` events report it. */
   let windowFocused = false;
   const focusListeners = new Set<(focused: boolean, change: WindowFocusChange) => void>();
@@ -1400,6 +1408,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (!ended && event.type === "open") opens.deliver(event, event.initial);
     if (!ended && event.type === "clipboardChange") clipboard.changed(event);
     if (!ended && event.type === "shareReceived") shares.deliver(event);
+    if (!ended && event.type === "lifecycle" && event.state !== lifecycleState) {
+      lifecycleState = event.state;
+      for (const entry of [...lifecycleListeners]) tellLifecycle(entry);
+    }
     if (event.type === "safeArea" && setSafeArea(event) && !ended && committed?.safeArea !== undefined && committed.safeArea !== safeAreaKey()) update();
 
     if (event.type === "environment" || event.type === "systemAppearance") {
@@ -1976,6 +1988,14 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     recognizeSpeech: speechOptions => device.recognizeSpeech(speechOptions),
     keepAlive: keepAliveOptions => device.keepAlive(keepAliveOptions),
     onShareReceived: listener => shares.onShareReceived(listener),
+    lifecycle: () => lifecycleState,
+    onLifecycleChange(listener) {
+      if (typeof listener !== "function") throw new TypeError("onLifecycleChange: listener must be a function");
+      const entry = { listener, heard: false };
+      lifecycleListeners.add(entry);
+      queueMicrotask(() => { if (!entry.heard && lifecycleListeners.has(entry)) tellLifecycle(entry); });
+      return () => { lifecycleListeners.delete(entry); };
+    },
     vibrate: pattern => device.vibrate(pattern),
     hapticFeedback: feedback => device.hapticFeedback(feedback),
     lockOrientation: lock => device.lockOrientation(lock),
@@ -2139,6 +2159,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     // start() reports a library that cannot load.
   }
   try {
+    // Whether the app is in front of the user: one started behind another app (Home during its
+    // boot) renders as it is, and onLifecycleChange's first call says so.
+    if (!openedWindow) lifecycleState = bridge.lifecycle?.() ?? lifecycleState;
     committed = compileView();
     // The system's contrast settings, read by native while the view compiled: under more
     // contrast or a forced palette it compiles again, rather than the window's first

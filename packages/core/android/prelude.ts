@@ -57,6 +57,7 @@ type OwnFfi = {
   tarve_ffi_check(frame: Uint8Array): number; tarve_ffi_call(frame: Uint8Array, ...buffers: ArrayBufferView[]): number;
   tarve_system_appearance(buffer: Uint8Array, capacity: number): number;
   tarve_contrast(buffer: Uint8Array, capacity: number): number;
+  tarve_lifecycle(): number;
 };
 let ownFfi: OwnFfi | undefined;
 function own(): OwnFfi {
@@ -65,6 +66,7 @@ function own(): OwnFfi {
     tarve_ffi_call: { args: ["buffer", "buffer", "buffer", "buffer", "buffer"], returns: "i32" },
     tarve_system_appearance: { args: ["buffer", "u32"], returns: "i32" },
     tarve_contrast: { args: ["buffer", "u32"], returns: "i32" },
+    tarve_lifecycle: { args: [], returns: "i32" },
   }).symbols as unknown as OwnFfi;
   return ownFfi;
 }
@@ -103,6 +105,7 @@ const symbols = {
   tarve_ffi_call: (frame: Uint8Array, ...buffers: ArrayBufferView[]) => own().tarve_ffi_call(frame, ...buffers),
   tarve_system_appearance: (buffer: Uint8Array, capacity: number) => own().tarve_system_appearance(buffer, capacity),
   tarve_contrast: (buffer: Uint8Array, capacity: number) => own().tarve_contrast(buffer, capacity),
+  tarve_lifecycle: () => own().tarve_lifecycle(),
 };
 globals.__tarveTxikiFfi = androidFfi(host, globals.__tarveNativePath, symbols);
 // The loop calls this when the runtime queues events: the bridge's wake socket fires.

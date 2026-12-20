@@ -156,6 +156,50 @@ func (a *App) OnFullscreenChange(listener func(fullscreen bool)) func() {
 	return a.window.fullscreenListeners.add(listener)
 }
 
+// Lifecycle reports whether the app is in front of the user (app.lifecycle()), as Android's
+// activity reports it, from the app's start on: "active" while resumed; "inactive" from its
+// start until it resumes (a launch builds its first view "inactive", then turns "active") and
+// from its pause (a system dialog such as a permission prompt in front, on the way out; on
+// Android 9 and earlier also another app's pane having the focus in multi-window, where from
+// Android 10 both panes stay resumed); "background" from its stop (another
+// app or the home screen in front, the screen off, also one of the app's own full-screen
+// activities such as the WebSignIn page) and before its first start. Always "active" on desktops
+// for now.
+func (a *App) Lifecycle() string {
+	if a.lifecycleState == "" {
+		return "active"
+	}
+	return a.lifecycleState
+}
+
+// lifecycleListener is an OnLifecycleChange listener; heard once it got a state.
+type lifecycleListener struct {
+	fn             func(string)
+	heard, removed bool
+}
+
+func (a *App) tellLifecycle(l *lifecycleListener) {
+	l.heard = true
+	state := a.Lifecycle()
+	a.invoke("lifecycle", "", func() { l.fn(state) })
+}
+
+// OnLifecycleChange calls listener with Lifecycle on the app's goroutine right after this call
+// (Post) and with each change after that (app.onLifecycleChange). The returned func removes it.
+func (a *App) OnLifecycleChange(listener func(state string)) func() {
+	entry := &lifecycleListener{fn: listener}
+	remove := a.lifecycleListeners.add(entry)
+	a.Post(func() {
+		if !entry.heard && !entry.removed {
+			a.tellLifecycle(entry)
+		}
+	})
+	return func() {
+		entry.removed = true
+		remove()
+	}
+}
+
 // WindowFocusChange says where the focus went when a window lost it; empty when it went to
 // another app or is unknown. To is the app's window that took it ("main" for the first window, else
 // its OpenWindow id) and PointerTarget the node of that window the click that took it reaches.

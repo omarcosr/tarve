@@ -59,6 +59,22 @@ pub unsafe extern "C" fn tarve_contrast(out: *mut u8, capacity: u32) -> i32 {
     })
 }
 
+/// Whether the app is in front of the user (`app.lifecycle()`), for its first view to compile
+/// against before the window opens: 0 active, 1 inactive, 2 background. On Android the
+/// activity's state, which `lifecycle` events follow once the app started.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_lifecycle() -> i32 {
+    crate::android::lifecycle::state()
+}
+
+/// Whether the app is in front of the user: always active (0) on desktops for now.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_lifecycle() -> i32 {
+    0
+}
+
 /// The `len` bytes at `ptr`, borrowed for one call (an empty input may be a null pointer).
 unsafe fn input<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], String> {
     if len == 0 {
