@@ -809,6 +809,44 @@ await parity(app, async () => {
     runtime: variant => ({ embedded: variant !== "bun" }),
   },
 
+  // plugins/purchases: on Windows the plugin's library answers through each runtime's FFI and
+  // tarve_plugin_emit, from a thread of its own, that an unpackaged app has no Store; on Linux
+  // the plugin answers unsupported without a library. Executables must carry the Windows library.
+  "plugin-purchases": {
+    dir: "../plugins/purchases/_runtime-parity",
+    prepare: root => {
+      if (process.platform === "win32") execFileSync("bun", [join(root, "plugins/purchases/scripts/build-native.ts")], { stdio: "inherit" });
+    },
+    source: String.raw`import { Column, Text, Window, createApp } from "@tarve/core";
+import { purchasesPlugin, type PurchaseUpdate } from "../src/index";
+const purchases = purchasesPlugin({ products: [{ id: "remove_ads", type: "non-consumable" }] });
+let shown = "Asking the store";
+function View() {
+  return (
+    <Window title="Plugin purchases" width={520} height={260}>
+      <Column padding={24} gap={10}><Text size={14}>{shown}</Text></Column>
+    </Window>
+  );
+}
+const app = createApp(View, { renderer: "cpu", debug: true, plugins: [purchases] });
+await parity(app, async () => {
+  await settle(app);
+  await stage(app, "initial");
+  const client = purchases.client(app);
+  const update = await new Promise<PurchaseUpdate>(resolve => { void client.onUpdate(resolve); });
+  const availability = await client.availability();
+  const products = await client.products().then(list => list.length, (error: any) => error.code + ": " + error.message);
+  shown = availability.supported ? "Store connected" : "Unavailable: " + availability.reason;
+  app.update();
+  await wait(300);
+  await stage(app, "answered");
+  const embedded = (globalThis as any)[Symbol.for("tarve.pluginNatives")]?.["@tarve/plugin-purchases"];
+  return { availability, products, update: update.status === "failed" ? [update.status, update.error.code] : update.status, runtime: { embedded: !!embedded } };
+});
+`,
+    runtime: variant => ({ embedded: process.platform === "win32" && variant !== "bun" }),
+  },
+
   // TARVE_INSPECTOR=1 (what `tarve dev --inspect` sets): the inspector window opens beside the
   // app with its component tree, render counts and the selected node's details.
   inspector: {

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativeRelativePath } from "../packages/core/targets";
 import { verifyHeadlessPack } from "../packages/headless/scripts/verify-pack";
+import { buildPluginNatives, officialPlugins } from "./plugin-natives";
 import { assertReleasePolicy } from "./release-policy";
 
 // Builds the npm release tarball from the staged Windows and Linux runtimes and
@@ -74,6 +75,15 @@ const extras = [
 for (const extra of extras) {
   await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, extra.dir));
 }
+// The official plugins (plugins/<name>) ship their native libraries: the Windows ones are built
+// here, the Android ones by the android-native job (bun scripts/plugin-natives.ts).
+buildPluginNatives(root, ["win32-x64"]);
+const plugins = officialPlugins(root).map(plugin => ({ ...plugin, file: `${plugin.name.replace(/^@/, "").replace("/", "-")}-${policy.version}.tgz` }));
+for (const plugin of plugins) {
+  const missing = Object.entries(plugin.native).filter(([, path]) => !existsSync(join(plugin.directory, path)));
+  if (missing.length) throw new Error(`${plugin.name} lacks its native libraries ${missing.map(([target, path]) => `${target} (${path})`).join(", ")}: the android-native job builds the Android ones.`);
+  await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], plugin.directory);
+}
 
 const library = fromRoot(windowsNativeRelative);
 const linuxLibrary = fromRoot(linuxNativeRelative);
@@ -131,6 +141,19 @@ try {
       if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its ${target} library ${path}`);
     }
   }
+  for (const plugin of plugins) {
+    const directory = join(extraction, plugin.file);
+    await mkdir(directory, { recursive: true });
+    await run(["tar", "-xzf", join(root, "dist", plugin.file), "-C", directory]);
+    const packed = await Bun.file(join(directory, "package", "package.json")).json() as { name: string; version: string; peerDependencies?: Record<string, string> };
+    if (packed.name !== plugin.name || packed.version !== policy.version || packed.peerDependencies?.["@tarve/core"] !== `^${policy.version}`) {
+      throw new Error(`Packed ${plugin.name} is ${packed.name}@${packed.version} (peer @tarve/core ${packed.peerDependencies?.["@tarve/core"]}), expected ${plugin.name}@${policy.version} with ^${policy.version}.`);
+    }
+    for (const [target, path] of Object.entries(plugin.native)) {
+      const library = join(directory, "package", path);
+      if (!existsSync(library) || await sha256(library) !== await sha256(join(plugin.directory, path))) throw new Error(`Packed ${plugin.name} lacks its ${target} library ${path}`);
+    }
+  }
   const manifest = {
     product: "@tarve/core",
     version: policy.version,
@@ -150,6 +173,7 @@ try {
       { file: headlessName, sha256: await sha256(headless) },
       { file: svelteName, sha256: await sha256(svelte) },
       ...await Promise.all(extras.map(async extra => ({ file: extra.file, sha256: await sha256(join(root, "dist", extra.file)) }))),
+      ...await Promise.all(plugins.map(async plugin => ({ file: plugin.file, sha256: await sha256(join(root, "dist", plugin.file)) }))),
     ],
   };
   await writeFile(join(root, "dist/release-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);

@@ -9,8 +9,8 @@
 // Contents/Frameworks next to the runtime and signed with the bundle.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
-import { discoverPlugins, type PluginAndroidManifest } from "./src/plugins/discovery";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { discoverPlugins, type PluginAndroidManifest, type PluginManifest } from "./src/plugins/discovery";
 import { pluginTargetForBuild, type PluginTarget } from "./src/plugins/targets";
 
 export interface PluginNativeEmbed {
@@ -119,17 +119,104 @@ export function pluginNativeRuntimeLines(embeds: readonly PluginNativeEmbed[], l
   return lines;
 }
 
+/** Orders Maven versions: numeric parts by value, and a release above its qualified builds (`1.0` > `1.0-rc1`). */
+export function compareMavenVersions(a: string, b: string): number {
+  const parts = (version: string) => version.split(/[.-]/).map(part => /^\d+$/.test(part) ? Number(part) : part);
+  const [x, y] = [parts(a), parts(b)];
+  for (let index = 0; index < Math.max(x.length, y.length); index++) {
+    const [p, q] = [x[index], y[index]];
+    if (p === q) continue;
+    if (p === undefined) return typeof q === "number" ? -1 : 1;
+    if (q === undefined) return typeof p === "number" ? 1 : -1;
+    if (typeof p === "number" && typeof q === "number") return p - q;
+    if (typeof p !== typeof q) return typeof p === "number" ? 1 : -1;
+    return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
+/** A Maven artifact (`group:artifact:version@aar|jar`) and its lowercase hex sha256, or an absolute .aar/.jar path. */
+export type PluginAndroidLibrary = { maven: string; sha256: string } | { path: string };
+
 /**
- * What the app's plugins add to its Android manifest (their package.json `tarve.android`):
- * permissions, and elements for `<manifest>` and `<application>`, each kept once.
+ * A plugin's Android build input: discovery's `tarve.android` entries, plus `"java":
+ * ["./android/java"]` source directories that compile into the APK with the runtime's classes,
+ * against the `"libraries"`: Maven artifacts (`{ "maven": "group:artifact:version@aar",
+ * "sha256": "…" }`, a .jar by default) the build downloads once and checks against `sha256`, or an
+ * .aar/.jar inside the plugin (`{ "path": "./libs/x.aar" }`). An .aar's classes, resources,
+ * assets, native libraries and manifest are packed and merged. The list is the whole closure:
+ * dependencies are not resolved, and nothing else is downloaded. `${applicationId}` in
+ * permissions and entries stands for the app's package name.
  */
-export function androidPluginManifest(entrypoint: string): PluginAndroidManifest {
-  const merged: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
+export interface PluginAndroidBuild extends PluginAndroidManifest {
+  /** Absolute directories of .java sources. */
+  java: string[];
+  libraries: PluginAndroidLibrary[];
+}
+
+/** `group:artifact:version`, `@aar` or `@jar` (the default) added; undefined when it is not one, or a part would leave its directory. */
+export function mavenCoordinate(text: string): string | undefined {
+  const match = /^([\w-]+(?:\.[\w-]+)*):([\w.-]+):([\w.+-]+)(@(?:aar|jar))?$/.exec(text);
+  if (!match || [match[2], match[3]].some(part => part === "." || part === "..")) return undefined;
+  return match[4] ? text : `${text}@jar`;
+}
+
+/** `tarve.android.java` and `tarve.android.libraries` of a discovered plugin; read only by Android builds. */
+function androidCode(plugin: PluginManifest): Pick<PluginAndroidBuild, "java" | "libraries"> {
+  const { name, directory } = plugin;
+  const pkg = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as { tarve: { android?: Record<string, unknown> } };
+  const { java = [], libraries = [] } = pkg.tarve.android ?? {};
+  if (!Array.isArray(java) || java.some(item => typeof item !== "string" || !item.trim())) throw new TypeError(`${name}: tarve.android.java must be an array of strings`);
+  if (!Array.isArray(libraries)) throw new TypeError(`${name}: tarve.android.libraries must be an array`);
+  return {
+    java: (java as string[]).map(item => resolve(directory, item.trim())),
+    libraries: libraries.map((library: unknown): PluginAndroidLibrary => {
+      const { maven, sha256, path } = (library ?? {}) as Record<string, unknown>;
+      if (typeof path === "string" && maven === undefined && sha256 === undefined) {
+        const file = resolve(directory, path);
+        const inside = relative(directory, file);
+        if (!/\.(?:aar|jar)$/i.test(path) || !inside || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+          throw new TypeError(`${name}: tarve.android.libraries path ${JSON.stringify(path)} must be an .aar or a .jar inside the plugin`);
+        }
+        return { path: file };
+      }
+      const coordinate = typeof maven === "string" ? mavenCoordinate(maven) : undefined;
+      if (!coordinate || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(sha256)) {
+        throw new TypeError(`${name}: each tarve.android.libraries entry is { "maven": "group:artifact:version[@aar|@jar]", "sha256": "<64 hex digits>" } or { "path": "./lib.aar" }, got ${JSON.stringify(library)}`);
+      }
+      return { maven: coordinate, sha256: sha256.toLowerCase() };
+    }),
+  };
+}
+
+/**
+ * What the app's plugins add to its Android build (their package.json `tarve.android`):
+ * permissions, elements for `<manifest>` and `<application>`, Java source directories and local
+ * libraries, each kept once, and their Maven libraries, the highest version of each module when
+ * plugins differ (as Gradle resolves); one coordinate pinned to two digests is refused.
+ */
+export function androidPluginManifest(entrypoint: string): PluginAndroidBuild {
+  const merged: PluginAndroidBuild = { permissions: [], manifest: [], application: [], java: [], libraries: [] };
+  const modules = new Map<string, { version: string; library: PluginAndroidLibrary; plugin: string }>();
   for (const plugin of appPlugins(entrypoint)) {
-    for (const key of ["permissions", "manifest", "application"] as const) {
-      for (const item of plugin.android[key]) if (!merged[key].includes(item)) merged[key].push(item);
+    const android = { ...plugin.android, ...androidCode(plugin) };
+    for (const key of ["permissions", "manifest", "application", "java"] as const) {
+      for (const item of android[key]) if (!merged[key].includes(item)) merged[key].push(item);
+    }
+    for (const library of android.libraries) {
+      if ("path" in library) {
+        modules.set(library.path, { version: "", library, plugin: plugin.name });
+        continue;
+      }
+      const [group, artifact, version] = library.maven.replace(/@\w+$/, "").split(":") as [string, string, string];
+      const chosen = modules.get(`${group}:${artifact}`);
+      if (chosen && "maven" in chosen.library && chosen.library.maven === library.maven && chosen.library.sha256 !== library.sha256) {
+        throw new Error(`Plugins ${chosen.plugin} and ${plugin.name} pin ${library.maven} to different sha256 digests.`);
+      }
+      if (!chosen || compareMavenVersions(version, chosen.version) > 0) modules.set(`${group}:${artifact}`, { version, library, plugin: plugin.name });
     }
   }
+  merged.libraries = [...modules.values()].map(module => module.library);
   return merged;
 }
 

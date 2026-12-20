@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_ANDROID_PERMISSIONS, abisOf, androidAppLink, androidConfig, androidManifest, androidPackageName, androidPermissionName, androidVersionCode, appBundleModule, crc32, goAppEntries, goSource, readZip, usesHaptics, writeAndroidResources, writeZip, zipEntry } from "./android-build";
-import { androidPluginManifest } from "./plugins-build";
+import { androidPluginManifest, compareMavenVersions } from "./plugins-build";
 
 describe("Android APK metadata", () => {
   test("package names come from the app id, else the name", () => {
@@ -92,6 +92,8 @@ describe("Android APK metadata", () => {
         permissions: ["CAMERA", "VIBRATE", "NFC"],
         manifest: ['<uses-feature android:name="android.hardware.camera" android:required="false"/>', '<uses-feature android:name="android.hardware.nfc"/>'],
         application: ['<meta-data android:name="com.scanner.KEY" android:value="abc"/>'],
+        java: [],
+        libraries: [],
       });
       const manifest = androidManifest({
         packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false,
@@ -133,6 +135,53 @@ describe("Android APK metadata", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  test("plugins add Java sources and pinned Maven libraries; the highest version of a module wins", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tarve-android-plugin-java-"));
+    const digest = (n: number) => n.toString(16).padStart(64, "0");
+    const plugin = (name: string, android: object) => {
+      mkdirSync(join(directory, "node_modules", name), { recursive: true });
+      writeFileSync(join(directory, "node_modules", name, "package.json"), JSON.stringify({ name, version: "1.0.0", tarve: { plugin: "./index.js", android } }));
+    };
+    try {
+      writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "app", dependencies: { billing: "1", ads: "1" } }));
+      plugin("billing", {
+        java: ["./android/java"],
+        libraries: [{ maven: "com.android.billingclient:billing:8.3.0@aar", sha256: digest(1) }, { maven: "androidx.core:core:1.2.0@aar", sha256: digest(2) }],
+        application: ['<provider android:name="b.P" android:authorities="${applicationId}.billing" android:exported="false"/>'],
+      });
+      plugin("ads", { libraries: [{ maven: "androidx.core:core:1.10.0@aar", sha256: digest(3) }, { maven: "javax.inject:javax.inject:1@jar", sha256: digest(4) }] });
+      const app = join(directory, "app.tsx");
+      const merged = androidPluginManifest(app);
+      expect(merged.java).toEqual([join(directory, "node_modules", "billing", "android", "java")]);
+      expect(merged.libraries).toEqual([
+        { maven: "com.android.billingclient:billing:8.3.0@aar", sha256: digest(1) },
+        { maven: "androidx.core:core:1.10.0@aar", sha256: digest(3) },
+        { maven: "javax.inject:javax.inject:1@jar", sha256: digest(4) },
+      ]);
+      // Entries name the app's package as ${applicationId}, as Android Gradle manifests do.
+      const manifest = androidManifest({ packageName: "com.example.shop", label: "Shop", versionCode: 1, versionName: "1", icon: false, applicationEntries: merged.application });
+      expect(manifest).toContain('<provider android:name="b.P" android:authorities="com.example.shop.billing" android:exported="false"/>');
+
+      plugin("ads", { libraries: [{ maven: "com.android.billingclient:billing:8.3.0@aar", sha256: digest(9) }] });
+      expect(() => androidPluginManifest(app)).toThrow("pin com.android.billingclient:billing:8.3.0@aar to different sha256 digests");
+      plugin("ads", { libraries: [{ maven: "javax.inject:javax.inject:1", sha256: digest(4).toUpperCase() }] });
+      expect(androidPluginManifest(app).libraries.at(-1)).toEqual({ maven: "javax.inject:javax.inject:1@jar", sha256: digest(4) });
+      for (const libraries of [[{ maven: "androidx.core:core:1.0@aar", sha256: "abc" }], [{ maven: "x:..:..@jar", sha256: digest(1) }], [{ maven: "x:.:1@aar", sha256: digest(1) }], [{ maven: "a..b:c:1", sha256: digest(1) }]]) {
+        plugin("ads", { libraries });
+        expect(() => androidPluginManifest(app)).toThrow("each tarve.android.libraries entry is");
+      }
+      plugin("ads", { libraries: "androidx.core:core:1.0@aar" });
+      expect(() => androidPluginManifest(app)).toThrow("tarve.android.libraries must be an array");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("Maven versions order numerically, a release above its pre-releases", () => {
+    const sorted = ["1.10.0", "1.2.0", "1.2.0-alpha01", "1.2", "2.0.0-rc1", "1.9.22"].sort(compareMavenVersions);
+    expect(sorted).toEqual(["1.2", "1.2.0-alpha01", "1.2.0", "1.9.22", "1.10.0", "2.0.0-rc1"]);
   });
 
   test("file types open documents through VIEW intent-filters", () => {

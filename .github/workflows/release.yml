@@ -126,6 +126,18 @@ jobs:
             native/android/arm64-v8a/libtarve_native.so
             native/android/x86_64/libtarve_native.so
 
+      # The official plugins' Android libraries (plugins/<name>/native/bin/android-*).
+      - name: Build plugin Android libraries
+        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" bun scripts/plugin-natives.ts --target android-arm64 --target android-x64
+
+      - name: Upload plugin Android libraries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-plugin-android-native
+          if-no-files-found: error
+          retention-days: 1
+          path: plugins/*/native/bin/android-*/*.so
+
   # @tarve/plugin-video-render ships a library per target; Linux's is built and tested here, on the
   # tagged sources, with GStreamer and ffmpeg (GStreamer is opened at run time: nothing links
   # against it). Windows' is built and tested in windows-x64-release, before anything is published.
@@ -249,6 +261,12 @@ jobs:
           name: tarve-plugin-video-render-linux-x64
           path: plugins/video-render/native/linux-x64
 
+      - name: Download plugin Android libraries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-plugin-android-native
+          path: plugins
+
       - name: Download Windows runtime
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -311,7 +329,7 @@ jobs:
             dist/tarve-test-*.tgz
             dist/tarve-mcp-*.tgz
             dist/create-tarve-*.tgz
-            dist/tarve-plugin-video-render-*.tgz
+            dist/tarve-plugin-*.tgz
             dist/release-manifest.json
             native/win32-x64/tarve_native.dll
             native/win32-x64/runtime.json
@@ -353,6 +371,7 @@ jobs:
             "--generate-notes",
             "--title", "Tarve $env:GITHUB_REF_NAME"
           )
+          $arguments += @(Get-ChildItem -LiteralPath dist -Filter "tarve-plugin-*.tgz" -File | ForEach-Object { $_.FullName })
           if ($env:GITHUB_REF_NAME -match "-") { $arguments += "--prerelease" }
           & gh @arguments
           if ($LASTEXITCODE -ne 0) { throw "GitHub release creation failed." }
@@ -394,7 +413,14 @@ jobs:
           dist_tag=latest
           case "${version}" in *-*) dist_tag=next ;; esac
           # @tarve/core first, then @tarve/headless: the other packages declare them as peers.
-          for pair in "@tarve/core:tarve-core" "@tarve/headless:tarve-headless" "@tarve/react-icons:tarve-react-icons" "@tarve/svelte:tarve-svelte" "@tarve/router:tarve-router" "@tarve/ui-extra:tarve-ui-extra" "@tarve/documents:tarve-documents" "@tarve/transitions:tarve-transitions" "@tarve/test:tarve-test" "@tarve/mcp:tarve-mcp" "create-tarve:create-tarve" "@tarve/plugin-video-render:tarve-plugin-video-render"; do
+          # The official plugins (@tarve/plugin-<name>) come last.
+          pairs=("@tarve/core:tarve-core" "@tarve/headless:tarve-headless" "@tarve/react-icons:tarve-react-icons" "@tarve/svelte:tarve-svelte" "@tarve/router:tarve-router" "@tarve/ui-extra:tarve-ui-extra" "@tarve/documents:tarve-documents" "@tarve/transitions:tarve-transitions" "@tarve/test:tarve-test" "@tarve/mcp:tarve-mcp" "create-tarve:create-tarve")
+          for tarball in release/dist/tarve-plugin-*-"${version}".tgz; do
+            [ -f "${tarball}" ] || continue
+            file="$(basename "${tarball}" "-${version}.tgz")"
+            pairs+=("@tarve/${file#tarve-}:${file}")
+          done
+          for pair in "${pairs[@]}"; do
             name="${pair%%:*}"
             tarball="release/dist/${pair#*:}-${version}.tgz"
             if [ ! -f "${tarball}" ]; then
