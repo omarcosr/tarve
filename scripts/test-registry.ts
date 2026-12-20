@@ -78,6 +78,7 @@ export const SCENARIOS: Scenario[] = [
   bun("rich-content", "scripts/smoke-rich-content.ts", ["text", "ui"], { script: "smoke:rich-content" }),
   bun("input-align", "scripts/smoke-input-align.tsx", ["text", "input"], { script: "smoke:input-align" }),
   bun("editor", "scripts/smoke-editor.tsx", ["text", "input"], { script: "smoke:editor" }),
+  bun("scripted-input", "scripts/smoke-scripted-input.tsx", ["input", "clipboard"], { script: "smoke:scripted-input" }),
   bun("text", "scripts/smoke-text.tsx", ["text", "examples"], { ...ex, script: "smoke:text" }),
   bun("html", "scripts/smoke-html.tsx", ["text", "html", "examples"], { ...ex, script: "smoke:html" }),
   // Rendering, frames and parity

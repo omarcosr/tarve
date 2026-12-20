@@ -5,6 +5,7 @@ import type { CanvasEngine } from "@tarve/core";
 // txiki.js build embeds it (packages/core/esbuild-file-imports.ts, txiki-build.ts).
 import interFont from "../fonts/InterVariable.ttf" with { type: "file" };
 import monoFont from "../fonts/JetBrainsMono.ttf" with { type: "file" };
+import { headlessClipboard } from "./clipboard";
 
 /** The part of the wasm-bindgen output this package uses (see native/src/web.rs). */
 export interface WebTreeHandle {
@@ -20,6 +21,7 @@ export interface WebTreeHandle {
   takeEvents(): string;
   takeRemoteImageRequests(): string;
   finishRemoteImage(url: string, bytes: Uint8Array, error?: string): void;
+  setEnvironment(fontScale: number, reducedMotion: boolean): void;
   free(): void;
 }
 
@@ -34,6 +36,7 @@ export interface HeadlessZlib {
 interface WasmModule extends HeadlessZlib {
   initSync(options: { module: BufferSource }): { memory: WebAssembly.Memory };
   registerFont(bytes: Uint8Array, generics: string): void;
+  setClipboard(clipboard: { text(): string | undefined; setText(text: string): void }): void;
   WebTree: new (document: string) => WebTreeHandle;
   canvasBitmapNew(width: number, height: number): number;
   canvasBitmapDraw(bitmap: number, list: Uint8Array, images: string): string;
@@ -45,6 +48,7 @@ interface WasmModule extends HeadlessZlib {
   canvasStats(): Float64Array;
   canvasEncode(rgba: Uint8Array, width: number, height: number, type: string, quality: number): Uint8Array<ArrayBuffer>;
   canvasImageBitmap(request: Uint8Array, bytes: Uint8Array): Uint32Array;
+  shortcutKey(key: string, unmodified: string, code: string, shift: boolean, altGr: boolean, platform: string, latinLayout: boolean | undefined): string[];
 }
 
 /** Where @tarve/core looks for the engine OffscreenCanvases draw on (packages/core/src/canvas-engine.ts). */
@@ -143,6 +147,7 @@ export function loadHeadlessRuntime(options: HeadlessRuntimeOptions = {}): Promi
     const { memory } = module.initSync({ module: readFileSync(binary) });
     module.registerFont(readFileSync(interFont), SANS.join(","));
     module.registerFont(readFileSync(monoFont), MONO.join(","));
+    module.setClipboard(headlessClipboard);
     wasmModule = module;
     const canvasEngine = wasmCanvasEngine(module);
     canvasEngineSlot().engine = canvasEngine;
@@ -159,6 +164,35 @@ export function loadHeadlessRuntime(options: HeadlessRuntimeOptions = {}): Promi
 export function registerHeadlessFont(font: HeadlessFont): void {
   if (!wasmModule) throw new Error("@tarve/headless: call loadHeadlessRuntime() before registering fonts");
   wasmModule.registerFont(font.data, font.families.join(","));
+}
+
+/** A key press, as `shortcutKey` reads it. */
+export interface ShortcutKeyPress {
+  /** The key's name as `normalizeHotkey` writes it (`С`, `>`, `Enter`). */
+  key: string;
+  /** Its DOM `code` (`KeyC`, `Comma`, `Enter`). */
+  code: string;
+  /** What the key types with no modifier held, whose script decides (Hebrew's `ת` at `Comma`, where Shift types `>`). Default: `key`. */
+  unmodified?: string;
+  shift?: boolean;
+  /** AltGr is held: the character it types is its own key (`€` at `KeyE`). */
+  altGr?: boolean;
+  /** The `process.platform` the window runs on. */
+  platform: string;
+  /** Whether the layout types Latin letters, which only Windows and macOS tell. */
+  latinLayout?: boolean;
+}
+
+/**
+ * What a key press means to shortcuts, as a desktop window decides it (native/src/shortcut.rs):
+ * the key they match first and, when there is one, the US key at its place they match after it
+ * (`Ctrl+С` at `KeyC`: `С`, then `C`). Call after `loadHeadlessRuntime`.
+ */
+export function shortcutKey(press: ShortcutKeyPress): { key: string; fallback?: string } {
+  if (!wasmModule) throw new Error("@tarve/headless: call and await loadHeadlessRuntime() first");
+  const { key, code, unmodified = key, shift = false, altGr = false, platform, latinLayout } = press;
+  const [shortcut = key, fallback] = wasmModule.shortcutKey(key, unmodified, code, shift, altGr, platform, latinLayout);
+  return fallback === undefined ? { key: shortcut } : { key: shortcut, fallback };
 }
 
 /** The loaded runtime, for code that cannot await (bridges start synchronously). */

@@ -19,15 +19,27 @@ import { HeadlessBridge, type HeadlessBridgeOptions } from "./bridge";
 import { encodePng } from "./png";
 import { loadHeadlessRuntime, type HeadlessRuntimeOptions } from "./runtime";
 
-export { HeadlessBridge, type HeadlessBridgeOptions, type SimulatedSystemAppearance, type Announcement } from "./bridge";
+export {
+  HEADLESS_FRAME_MS,
+  HeadlessBridge,
+  type HeadlessBridgeOptions,
+  type SimulatedSystemAppearance,
+  type SimulatedEnvironment,
+  type SimulatedLocale,
+  type Announcement,
+} from "./bridge";
+export { SimulatedClipboard, headlessClipboard, type ClipboardContents } from "./clipboard";
 export { SceneTreeMirror, type SceneNode } from "./tree";
 export { encodePng } from "./png";
 export {
   loadHeadlessRuntime,
   registerHeadlessFont,
+  shortcutKey,
+  type ShortcutKeyPress,
   type HeadlessFont,
   type HeadlessRuntimeOptions,
 } from "./runtime";
+export { RealTurns } from "./turns";
 
 export type HeadlessAppOptions = Omit<AppOptions, "bridge" | "debug" | "headless"> & HeadlessBridgeOptions & HeadlessRuntimeOptions;
 
@@ -46,9 +58,9 @@ export interface HeadlessApp extends AppHandle {
  * any CI. Input, `inspect`, `advanceMotion` and `capture` behave as in a debug window.
  */
 export async function createHeadlessApp(view: () => VNode, options: HeadlessAppOptions = {}): Promise<HeadlessApp> {
-  const { width, height, scale, clock, assetRoot, systemAppearance, fonts, ...appOptions } = options;
+  const { width, height, scale, clock, assetRoot, systemAppearance, environment, locale, fonts, ...appOptions } = options;
   await loadHeadlessRuntime({ fonts });
-  const bridge = new HeadlessBridge({ width, height, scale, clock, assetRoot, systemAppearance });
+  const bridge = new HeadlessBridge({ width, height, scale, clock, assetRoot, systemAppearance, environment, locale });
   const app = createApp(view, { ...appOptions, debug: true, bridge });
   await app.ready;
   await bridge.settle();

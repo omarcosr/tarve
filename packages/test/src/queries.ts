@@ -47,7 +47,7 @@ const LABEL_ONLY = new Set(["label", "field", "group", "alert", "status", "navig
 
 type Finder<M, O> = (elements: readonly TestElement[], matcher: M, options?: O) => TestElement[];
 
-interface QueryKind<M, O> {
+export interface QueryKind<M, O> {
   find: Finder<M, O>;
   describe(matcher: M, options?: O): string;
 }
@@ -154,7 +154,7 @@ export interface QueryContext {
   waitFor<T>(callback: () => T | Promise<T>, options?: WaitForOptions): Promise<T>;
 }
 
-function bindKind<M, O>(context: QueryContext, suffix: string, kind: QueryKind<M, O>): Record<string, unknown> {
+export function bindKind<M, O>(context: QueryContext, suffix: string, kind: QueryKind<M, O>): Record<string, unknown> {
   const fail = (message: string) => new Error(`${message}\n\n${context.debug()}`);
   const queryAll: GetAll<M, O> = (matcher, options) => kind.find(context.elements(), matcher, options);
   const getAll: GetAll<M, O> = (matcher, options) => {

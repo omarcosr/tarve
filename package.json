@@ -144,6 +144,7 @@
     "smoke:slider": "bun run build:native && bun scripts/smoke-slider.tsx",
     "smoke:input-align": "bun run build:native && bun scripts/smoke-input-align.tsx",
     "smoke:editor": "bun run build:native && bun scripts/smoke-editor.tsx",
+    "smoke:scripted-input": "bun run build:native && bun scripts/smoke-scripted-input.tsx",
     "smoke:steady-frames": "bun run build:native && bun scripts/smoke-steady-frames.tsx",
     "smoke:idle": "bun run build:native && bun scripts/smoke-idle.tsx",
     "bench:compare": "bun scripts/bench-compare.ts",

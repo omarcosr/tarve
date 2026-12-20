@@ -7,6 +7,7 @@ use crate::{
     renderer::{
         CaptureError, Graphics, GraphicsFaultKind, PresentResult, RenderError, RendererBackend,
     },
+    shortcut::UsKey,
     tree::{Tree, WheelKind, WheelTurn, color},
 };
 
@@ -76,21 +77,13 @@ fn run_file_dialog(
     Err("Native file dialogs are not supported on this platform".into())
 }
 
-/// A character key's name is its upper case, or the character itself where that is not one
-/// character (`ß`, not `SS`), as `normalizeHotkey` writes it.
+/// A key's name as `normalizeHotkey` writes it (`shortcut::character_name` for a character).
 fn shortcut_key_name(key: &Key) -> Option<String> {
     match key {
         Key::Character(value) => {
             let mut chars = value.chars();
             let ch = chars.next().filter(|_| chars.next().is_none())?;
-            let mut upper = ch.to_uppercase();
-            Some(
-                match (upper.next(), upper.next()) {
-                    (Some(upper), None) => upper,
-                    _ => ch,
-                }
-                .to_string(),
-            )
+            Some(crate::shortcut::character_name(ch).to_string())
         }
         Key::Named(named) => Some(
             match named {
@@ -354,13 +347,9 @@ fn press_shortcut_key(event: &winit::event::KeyEvent, shift: bool, altgr: bool) 
     )
 }
 
-/// As in browsers and native toolkits, a non-Latin layout keeps the US shortcuts at their US
-/// places: a key typing a letter or mark of its script (Ctrl+С) is matched as itself, then as the
-/// US key (Ctrl+C); one typing punctuation or a digit (Hebrew's `/` on Q) means the US key. Latin
-/// layouts (AZERTY, QWERTZ, Dvorak) keep their own keys, and so does a character typed while
-/// AltGr is held (`altgr`), whatever Shift's level types on the key. The key's script is that of
-/// its unmodified character (`unmodified`). `latin_layout` tells whether the active layout types
-/// Latin letters (None where the platform does not say); only punctuation and digits ask it.
+/// What a winit key press means to shortcuts (`shortcut::us_key`, where the US key comes in): a
+/// named key keeps its own, and so does a character typed while AltGr is held (`altgr`). The key's
+/// script is that of its unmodified character (`unmodified`), whatever Shift's level types on it.
 pub(crate) fn shortcut_key(
     logical: &Key,
     unmodified: &Key,
@@ -373,91 +362,38 @@ pub(crate) fn shortcut_key(
         key: logical.clone(),
         fallback: None,
     };
-    if altgr || !matches!(logical, Key::Character(_) | Key::Dead(_)) {
+    if !matches!(logical, Key::Character(_) | Key::Dead(_)) {
         return own;
     }
-    let single = |text: &str| {
-        let mut chars = text.chars();
-        chars.next().filter(|_| chars.next().is_none())
-    };
     let (Key::Character(base), PhysicalKey::Code(code)) = (unmodified, physical) else {
         return own;
     };
-    let Some(base) = single(base) else {
-        return own;
-    };
-    let Some(&(_, plain, shifted)) = US_KEYS.iter().find(|(us, ..)| *us == code) else {
-        return own;
-    };
-    let us = Key::Character(if shift { shifted } else { plain }.to_string().into());
-    let script = base.script();
-    if script == Script::Latin {
-        own
-    } else if script.is_real() {
-        ShortcutKey {
+    let us = US_KEYS
+        .iter()
+        .find(|(us, ..)| *us == code)
+        .map(|&(_, plain, shifted)| (plain, shifted));
+    let character = |ch: char| Key::Character(ch.to_string().into());
+    match crate::shortcut::us_key(base, us, shift, altgr, latin_layout) {
+        UsKey::None => own,
+        UsKey::Fallback(us) => ShortcutKey {
             key: logical.clone(),
-            fallback: Some(us),
-        }
-    } else if latin_layout() == Some(false) {
-        ShortcutKey {
-            key: us,
+            fallback: Some(character(us)),
+        },
+        UsKey::Instead(us) => ShortcutKey {
+            key: character(us),
             fallback: None,
-        }
-    } else {
-        own
+        },
     }
 }
 
+macro_rules! by_key_code {
+    ($($code:ident $plain:literal $shifted:literal),* $(,)?) => {
+        [$((KeyCode::$code, $plain, $shifted)),*]
+    };
+}
+
 /// What the US layout types on a key, without Shift and with it.
-pub(crate) const US_KEYS: [(KeyCode, char, char); 47] = [
-    (KeyCode::KeyA, 'a', 'A'),
-    (KeyCode::KeyB, 'b', 'B'),
-    (KeyCode::KeyC, 'c', 'C'),
-    (KeyCode::KeyD, 'd', 'D'),
-    (KeyCode::KeyE, 'e', 'E'),
-    (KeyCode::KeyF, 'f', 'F'),
-    (KeyCode::KeyG, 'g', 'G'),
-    (KeyCode::KeyH, 'h', 'H'),
-    (KeyCode::KeyI, 'i', 'I'),
-    (KeyCode::KeyJ, 'j', 'J'),
-    (KeyCode::KeyK, 'k', 'K'),
-    (KeyCode::KeyL, 'l', 'L'),
-    (KeyCode::KeyM, 'm', 'M'),
-    (KeyCode::KeyN, 'n', 'N'),
-    (KeyCode::KeyO, 'o', 'O'),
-    (KeyCode::KeyP, 'p', 'P'),
-    (KeyCode::KeyQ, 'q', 'Q'),
-    (KeyCode::KeyR, 'r', 'R'),
-    (KeyCode::KeyS, 's', 'S'),
-    (KeyCode::KeyT, 't', 'T'),
-    (KeyCode::KeyU, 'u', 'U'),
-    (KeyCode::KeyV, 'v', 'V'),
-    (KeyCode::KeyW, 'w', 'W'),
-    (KeyCode::KeyX, 'x', 'X'),
-    (KeyCode::KeyY, 'y', 'Y'),
-    (KeyCode::KeyZ, 'z', 'Z'),
-    (KeyCode::Digit1, '1', '!'),
-    (KeyCode::Digit2, '2', '@'),
-    (KeyCode::Digit3, '3', '#'),
-    (KeyCode::Digit4, '4', '$'),
-    (KeyCode::Digit5, '5', '%'),
-    (KeyCode::Digit6, '6', '^'),
-    (KeyCode::Digit7, '7', '&'),
-    (KeyCode::Digit8, '8', '*'),
-    (KeyCode::Digit9, '9', '('),
-    (KeyCode::Digit0, '0', ')'),
-    (KeyCode::Minus, '-', '_'),
-    (KeyCode::Equal, '=', '+'),
-    (KeyCode::BracketLeft, '[', '{'),
-    (KeyCode::BracketRight, ']', '}'),
-    (KeyCode::Backslash, '\\', '|'),
-    (KeyCode::Semicolon, ';', ':'),
-    (KeyCode::Quote, '\'', '"'),
-    (KeyCode::Backquote, '`', '~'),
-    (KeyCode::Comma, ',', '<'),
-    (KeyCode::Period, '.', '>'),
-    (KeyCode::Slash, '/', '?'),
-];
+pub(crate) const US_KEYS: [(KeyCode, char, char); 47] = crate::shortcut::us_keys!(by_key_code);
 
 /// The `shortcut` event a key press sends for app hotkeys and menu accelerators: the key's name,
 /// its US `fallback`, and `modal` while a modal is open (only hotkeys registered `whileModal` run
@@ -565,7 +501,6 @@ use std::{
     sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant},
 };
-use swash::text::{Codepoint as _, Script};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
@@ -6543,6 +6478,7 @@ impl ApplicationHandler<Command> for App {
                 effects,
                 pointer_type,
                 long_press,
+                phase,
             } if self.document.window.debug => {
                 self.tree
                     .set_pointer_device(crate::tree::PointerDevice::of_type(
@@ -6599,16 +6535,33 @@ impl ApplicationHandler<Command> for App {
                         events
                     }
                     "down" | "up" => self.tree.pointer_button(button, action == "down"),
-                    "wheel" => {
+                    "wheel" | "scroll" => {
                         let delta = (delta_x.unwrap_or(0.0), delta_y.or(delta).unwrap_or(0.0));
-                        let turn = WheelTurn::new(WheelKind::Plain, delta, Some(Instant::now()));
+                        let at = Some(Instant::now());
+                        let turn = if action == "scroll" {
+                            WheelTurn::touchpad(delta, phase.as_deref(), at)
+                        } else {
+                            WheelTurn::new(WheelKind::Plain, delta, at)
+                        };
                         let (mut events, ready) = self.tree.wheel_turn(turn, true);
                         events.extend(self.scroll_wheels(ready).unwrap_or_default());
                         events
                     }
+                    "pinch" => self
+                        .tree
+                        .scripted_pinch(phase.as_deref(), delta.unwrap_or(0.0)),
+                    "imePreedit" | "imeCommit" | "imeCancel" => self
+                        .tree
+                        .scripted_ime(&action, text.as_deref().unwrap_or("")),
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
-                    "key" => self.tree.key(text.as_deref().unwrap_or("")),
+                    "key" => match text
+                        .as_deref()
+                        .and_then(crate::tree::EditAction::clipboard_key)
+                    {
+                        Some(action) => self.clipboard_action(action),
+                        None => self.tree.key(text.as_deref().unwrap_or("")),
+                    },
                     "menu" => {
                         if let Some(action) =
                             text.as_deref().and_then(crate::tree::EditAction::from_name)

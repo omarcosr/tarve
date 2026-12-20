@@ -121,10 +121,15 @@ impl Environment {
 
     /// Applies `self` process-wide; true when the text scale changed.
     pub(crate) fn apply(&self) -> bool {
-        REDUCED_MOTION.store(self.reduced_motion, Ordering::Relaxed);
-        let scale = self.text_scale.to_bits();
-        TEXT_SCALE.swap(scale, Ordering::Relaxed) != scale
+        apply(self.text_scale, self.reduced_motion)
     }
+}
+
+/// Sets the text scale and reduced motion process-wide; true when the text scale changed.
+pub(crate) fn apply(text_scale: f32, reduced_motion: bool) -> bool {
+    REDUCED_MOTION.store(reduced_motion, Ordering::Relaxed);
+    let scale = text_scale.to_bits();
+    TEXT_SCALE.swap(scale, Ordering::Relaxed) != scale
 }
 
 /// The system's settings now, after the environment variable overrides.

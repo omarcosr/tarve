@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Button, Checkbox, Column, Field, Input, Pressable, Scroll, Slider, Switch, Text, View, VirtualList, Window, darkTheme, signal, type AccessibleActionEvent } from "@tarve/core";
 import { Counter } from "../smoke/scenarios";
-import { cleanup, fireEvent, render, tarveMatchers, toMatchImageSnapshot, waitFor, waitForElementToBeRemoved, within } from "./index";
+import { cleanup, fireEvent, installClock, render, tarveMatchers, toMatchImageSnapshot, waitFor, waitForElementToBeRemoved, within } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
 
@@ -231,20 +231,31 @@ describe("@tarve/test", () => {
     expect(() => view.getByText("Three")).toThrow(/text "Three"[\s\S]*<view#right>/);
   });
 
-  test("findBy and waitFor wait for asynchronous updates; rerender swaps the view", async () => {
+  test("findBy and waitFor wait for asynchronous updates on the fake clock; rerender swaps the view", async () => {
+    const clock = installClock();
     let loaded = false;
     const view = await render(() => <Text>{loaded ? "Loaded" : "Loading…"}</Text>);
     setTimeout(() => {
       loaded = true;
       view.app.update();
-    }, 30);
-    expect((await view.findByText("Loaded")).kind).toBe("text");
+    }, 5000);
+    expect((await view.findByText("Loaded", undefined, { timeout: 6000, interval: 500 })).kind).toBe("text");
+    expect(clock.elapsed).toBe(5000);
     await waitForElementToBeRemoved(() => view.queryByText("Loading…"));
 
     await view.rerender(<Text>Second view</Text>);
     expect(view.getByText("Second view")).toBeDefined();
     await waitFor(() => expect(view.queryByText("Loaded")).toBeNull());
-    await expect(view.findByText("Never", undefined, { timeout: 50 })).rejects.toThrow(/waitFor timed out/);
+    await expect(view.findByText("Never", undefined, { timeout: 100 })).rejects.toThrow(/waitFor timed out after 100ms/);
+  });
+
+  test("without a fake clock, waitFor retries on real time: it resolves once a real timer fired and times out at its deadline", async () => {
+    let fired = false;
+    setTimeout(() => (fired = true), 20);
+    await waitFor(() => expect(fired).toBe(true), { interval: 5 });
+    const start = performance.now();
+    await expect(waitFor(() => { throw new Error("never"); }, { timeout: 50, interval: 10 })).rejects.toThrow("waitFor timed out after 50ms: never");
+    expect(performance.now() - start).toBeGreaterThanOrEqual(50);
   });
 
   test("a layout node slides to its new box on the motion clock, and a click finds it where it is painted", async () => {
