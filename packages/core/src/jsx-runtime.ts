@@ -1,4 +1,5 @@
-import type { AccessibleAction, AriaRole, Control, DragDataType, DropEffect, MotionProperty, MotionValues, NativeAria, StateStyle, Style, SvgNode, TextHighlight } from "./protocol";
+import type { AccessibleAction, AriaRole, Control, DragDataType, DropEffect, MotionProperty, MotionValues, NativeAria, StateStyle, Style, SvgNode, TextCommand, TextHighlight } from "./protocol";
+import type { TextClientState } from "./text-layout";
 import type { ImageSource } from "./components/image";
 import type { TextEditingProps } from "./components/input";
 import { styleWithClassName } from "./tailwind";
@@ -281,6 +282,56 @@ export interface ContainerInteractivityProps {
    * node with the handler gets it): a list, tree, grid, menu or select's type-ahead.
    */
   onTypeAhead?: (event: TypeAheadEvent) => void;
+}
+/**
+ * Text typed into a text client, or committed by the IME: it replaces `range` (document UTF-16
+ * offsets) when it has one, else the open composition (which ends), else the selection. Desktop
+ * input methods send no `range`; a mobile keyboard's corrections will.
+ */
+export interface TextInputEvent { text: string; range?: { start: number; end: number } }
+/**
+ * The IME's composition in a text client, shown where the caret is: `text` empty once it ended
+ * (cancelled, or committed by the `onTextInput` that follows). `cursor` is the IME's caret or
+ * selection in `text` (UTF-16 offsets), `null` when it shows none. `range`, when it has one, is
+ * the text (document UTF-16 offsets) it composes over in place of the selection.
+ */
+export interface CompositionEvent { text: string; cursor: { start: number; end: number } | null; range?: { start: number; end: number } }
+/**
+ * An editing command for a text client, from a key (with the platform's bindings), the edit menu
+ * or assistive technology. `extend`: Shift held, the selection's end moves instead of the caret.
+ * `text`: what `paste` pastes (the clipboard's text, line breaks as `\n`). `selection`: where
+ * `setSelection` puts the selection (the document's UTF-16 offsets).
+ */
+export interface TextCommandEvent { command: TextCommand; extend: boolean; text?: string; selection?: { anchor: number; focus: number } }
+/**
+ * A key going down or up in a text client taking raw keys (`keys: "raw"`), named as the app's
+ * `keyboard` events name it (DOM `key` and `code`). `text`: what a key going down types (none with
+ * Ctrl or Meta held, or for a key that types no character).
+ */
+export interface TextKeyEvent { phase: "down" | "up"; key: string; code: string; text?: string; repeat: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
+/**
+ * A View, Row, Column or Scroll an editor the app draws types into (a code or rich text editor):
+ * it takes keyboard focus, and typing, the IME's composition, editing keys and the clipboard reach
+ * it as events instead of editing a value. Nothing of it exists on nodes without `textClient`.
+ */
+export interface TextClientProps {
+  /**
+   * Makes it a text client: `caret` (its box in this node, px) is where the IME's candidate
+   * window goes; `tab` takes Tab and Shift+Tab as `insertTab`/`insertBacktab` (Ctrl+Tab still
+   * moves focus); `multiline`, `value` (with `valueOffset` and `documentLength` when it is part of
+   * a document), `selection` and `lines` (the layouts its lines are drawn from) are what
+   * assistive technology reads; `readOnly` takes moves and copy only. `keys: "raw"` gives it its
+   * keys as they come (`onTextKey`) instead of commands (a terminal).
+   */
+  textClient?: TextClientState;
+  /** Text typed or committed by the IME. */
+  onTextInput?: (event: TextInputEvent) => void;
+  /** The IME's composition changed or ended. */
+  onComposition?: (event: CompositionEvent) => void;
+  /** An editing command (moves, deletes, line breaks, undo, clipboard, select all). */
+  onTextCommand?: (event: TextCommandEvent) => void;
+  /** A key going down or up, with `keys: "raw"`. */
+  onTextKey?: (event: TextKeyEvent) => void;
 }
 /** Focus and key callbacks of a node that can hold keyboard focus. */
 export interface FocusProps {

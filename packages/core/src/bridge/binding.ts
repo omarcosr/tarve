@@ -104,6 +104,28 @@ export function canvasMeasureSymbol(): MeasureText {
   return measureText;
 }
 
+/** `tarve_text_layout` and `tarve_last_error` (native/src/text_layout.rs): the text layout API's calls. */
+export interface TextLayoutSymbols {
+  tarve_text_layout(op: number, handle: number, input: Uint8Array, length: number, out: Uint8Array, capacity: number): number;
+  tarve_last_error(out: Uint8Array, capacity: number): number;
+}
+let textLayout: TextLayoutSymbols | undefined;
+
+/**
+ * The text layout API's entry points, laying text out on this thread with the fonts the window
+ * has. Bun, Node.js 26.10+ and txiki.js; not Bun on Android.
+ */
+export function textLayoutSymbols(): TextLayoutSymbols {
+  if (textLayout) return textLayout;
+  const opened = runtimeHost().ffi.open(ownLibraryPath("layoutText"), {
+    tarve_text_layout: { args: ["u32", "u32", "buffer", "u32", "buffer", "u32"], returns: "i32" },
+    tarve_last_error: { args: ["buffer", "u32"], returns: "i32" },
+  });
+  keepOpen.push(opened);
+  textLayout = opened.symbols as unknown as TextLayoutSymbols;
+  return textLayout;
+}
+
 /** The `tarve_canvas_*` entry points of native/src/tree/offscreen.rs (canvas-engine.ts binds them). */
 export interface CanvasBitmapSymbols {
   tarve_canvas_bitmap_new(width: number, height: number): number;

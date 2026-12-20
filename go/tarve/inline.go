@@ -228,34 +228,49 @@ func itoa(n int) string { return formatNumber(float64(n)) }
 
 // inlineText is a Text node's string and its runs.
 func (c *compiler) inlineText(id string, children Child, whiteSpace string, base S) (string, []any) {
-	transform := base["textTransform"]
-	if transform != "uppercase" && transform != "lowercase" && transform != "capitalize" {
-		if plain, ok := plainText(children); ok {
-			if whiteSpace == "normal" || whiteSpace == "nowrap" {
-				text := plain
-				if needsCollapse(plain) {
-					text = whiteSpaces.ReplaceAllString(plain, " ")
-				}
-				start, end := 0, len(text)
-				if strings.HasPrefix(text, " ") {
-					start = 1
-				}
-				if strings.HasSuffix(text, " ") && len(text) > 1 {
-					end--
-				}
-				if start > end {
-					return "", nil
-				}
-				return text[start:end], nil
-			}
-			if whiteSpace != "pre-line" {
-				return plain, nil
-			}
+	if plain, ok := plainText(children); ok {
+		if text, ok := layoutPlain(plain, whiteSpace, base["textTransform"]); ok {
+			return text, nil
 		}
 	}
 	var pieces []piece
 	runCount := 0
 	c.collectInline(children, base, "", id, &runCount, &pieces)
+	return layoutPieces(pieces, whiteSpace, base)
+}
+
+// layoutPlain is text of one style laid out as a Text lays it out, when white space is the only
+// work (no text transform, no pre-line): ok false otherwise (layoutPieces).
+func layoutPlain(plain, whiteSpace string, transform any) (string, bool) {
+	if transform == "uppercase" || transform == "lowercase" || transform == "capitalize" {
+		return "", false
+	}
+	if whiteSpace == "normal" || whiteSpace == "nowrap" {
+		text := plain
+		if needsCollapse(plain) {
+			text = whiteSpaces.ReplaceAllString(plain, " ")
+		}
+		start, end := 0, len(text)
+		if strings.HasPrefix(text, " ") {
+			start = 1
+		}
+		if strings.HasSuffix(text, " ") && len(text) > 1 {
+			end--
+		}
+		if start > end {
+			return "", true
+		}
+		return text[start:end], true
+	}
+	if whiteSpace != "pre-line" {
+		return plain, true
+	}
+	return "", false
+}
+
+// layoutPieces is the text of pieces laid out as a Text lays out its children: CSS white space
+// and each piece's text transform, with runs (UTF-8 bytes) of the styles that differ from base.
+func layoutPieces(pieces []piece, whiteSpace string, base S) (string, []any) {
 	collapse := whiteSpace == "normal" || whiteSpace == "nowrap" || whiteSpace == "pre-line"
 	keepNewlines := whiteSpace != "normal" && whiteSpace != "nowrap"
 	var text strings.Builder

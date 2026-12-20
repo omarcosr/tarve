@@ -553,6 +553,14 @@ export interface AppHandle {
    */
   blur(id?: string): void;
   /**
+   * Ends the IME's composition where it shows (a text client gets `onComposition` with empty
+   * text, then `onTextInput` with what it showed; a field takes it as typed), as focus leaving
+   * does: before an editor's own change (a find-and-replace, a save) touches the text.
+   */
+  commitComposition(): void;
+  /** Drops the IME's composition (a text client gets `onComposition` with empty text; a field shows what it had). */
+  cancelComposition(): void;
+  /**
    * Screen readers speak `text` (a live region of the window): after what they are saying
    * (`politeness: "polite"`, default) or interrupting it (`"assertive"`). Nothing happens while no
    * assistive technology reads the window.

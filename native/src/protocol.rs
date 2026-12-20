@@ -13,6 +13,7 @@ pub(crate) mod schema;
 mod style_table;
 mod style_validation;
 pub(crate) mod taskbar;
+pub mod text_client;
 pub mod text_hints;
 #[cfg(test)]
 mod validate_tests;
@@ -649,6 +650,8 @@ pub struct NodeExtra {
     /// focus: the collection holding the control finds the item it names.
     pub report_type_ahead: bool,
     pub aria: Option<Box<Aria>>,
+    /// An editor the app draws types into it (`text_client::TextClient`).
+    pub text_client: Option<Box<text_client::TextClient>>,
     /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
     pub unknown: [Option<Box<str>>; 3],
 }
@@ -689,6 +692,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     scene3d: Value::Null,
     report_type_ahead: false,
     aria: None,
+    text_client: None,
     unknown: [None, None, None],
 };
 
@@ -1190,6 +1194,8 @@ struct NodeJson {
     pub report_type_ahead: bool,
     #[serde(default)]
     pub aria: Option<Box<Aria>>,
+    #[serde(default)]
+    pub text_client: Option<Box<text_client::TextClient>>,
 }
 
 fn default_true() -> bool {
@@ -1255,6 +1261,7 @@ impl From<NodeJson> for Node {
             scene3d: json.scene3d,
             report_type_ahead: json.report_type_ahead,
             aria: json.aria,
+            text_client: json.text_client,
             unknown: [
                 unknown(kind != NodeKind::Unknown, json.kind),
                 unknown(input_type != InputType::Unknown, json.input_type),
@@ -1394,6 +1401,8 @@ struct NodeJsonRef<'a> {
     report_type_ahead: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     aria: &'a Option<Box<Aria>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_client: &'a Option<Box<text_client::TextClient>>,
 }
 
 impl<'a> From<&'a Node> for NodeJsonRef<'a> {
@@ -1473,6 +1482,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             report_focus_within: node.report_focus_within,
             report_type_ahead: extra.report_type_ahead,
             aria: &extra.aria,
+            text_client: &extra.text_client,
         }
     }
 }
@@ -2317,6 +2327,10 @@ pub enum Command {
         registered: bool,
         #[serde(default, rename = "whileModal")]
         while_modal: bool,
+        /// They all open the menu bar (F10, the drawn bar's Alt access keys): while a text client
+        /// takes raw keys, the key is its.
+        #[serde(default, rename = "menuKey")]
+        menu_key: bool,
     },
     SystemMedia {
         session: Option<SystemMediaSession>,
@@ -2465,6 +2479,11 @@ pub enum Command {
     /// Clears keyboard focus (DOM `blur()`): only from `id` when one is given.
     Blur {
         id: Option<String>,
+    },
+    /// Ends the IME's composition: `commit` types what it shows where it shows, else it is
+    /// dropped.
+    EndComposition {
+        commit: bool,
     },
     /// Screen readers speak `text`: the window's live region (`assertive` interrupts).
     Announce {
@@ -2664,6 +2683,9 @@ pub enum Command {
         /// `scroll` and `pinch`: the gesture's step, `start`, `move` (when absent), `end` or
         /// `cancel` (`pinch` only).
         phase: Option<String>,
+        /// `imePreedit`: the IME's caret or selection in `text`, its start and end bytes.
+        #[serde(default)]
+        cursor: Option<(usize, usize)>,
     },
     #[cfg(any(
         target_os = "windows",

@@ -155,6 +155,61 @@ await parity(app, async () => {
 `,
   },
 
+  // examples/editor-minimal: typing, the IME's composition and editing keys reach an editor the
+  // app draws as text client events; it lays its lines out with layoutText, through the
+  // runtime's FFI.
+  "editor-minimal": {
+    source: String.raw`import { createApp, layoutText, type CompositionEvent, type TextCommandEvent } from "@tarve/core";
+import { Editor } from "../editor-minimal/editor";
+import { App, sampleDocument } from "../editor-minimal/editor-minimal-view";
+class Watched extends Editor {
+  waiting: (() => void)[] = [];
+  changed() { return new Promise<void>(resolve => this.waiting.push(resolve)); }
+  settle() { for (const resolve of this.waiting.splice(0)) resolve(); }
+  override input(text: string) { super.input(text); this.settle(); }
+  override compose(event: CompositionEvent) { super.compose(event); this.settle(); }
+  override command(event: TextCommandEvent) { super.command(event); this.settle(); }
+}
+const editor = new Watched(sampleDocument(10_000));
+const app = createApp(() => <App editor={editor} />, { renderer: "cpu", debug: true });
+async function send(action: string, text: string, cursor?: [number, number]) {
+  const changed = editor.changed();
+  app.debug({ type: "input", action, text, cursor } as any);
+  await changed;
+}
+await parity(app, async () => {
+  await settle(app);
+  const focused = new Promise<void>(resolve => {
+    const off = app.onEvent((event: any) => { if (event.type === "focus" && event.id === "editor") { off(); resolve(); } });
+  });
+  app.focus("editor");
+  await focused;
+  await send("text", "Typed ");
+  app.debug({ type: "input", action: "imeEnable" });
+  await send("imePreedit", "にほん", [9, 9]);
+  await stage(app, "composing");
+  const composing = { line: editor.shown(0), caret: editor.caret() };
+  await send("imeCommit", "日本");
+  await send("key", "ShiftArrowLeft");
+  await send("key", "ShiftArrowLeft");
+  const selected = editor.textBetween(...editor.range);
+  await send("key", "Backspace");
+  await send("key", "ModEnd");
+  await send("text", "!");
+  await stage(app, "edited");
+  const sample = layoutText("abc אבג def 😀 ghi", { style: { fontSize: 16 }, width: 60 });
+  const layout = {
+    lines: sample.lines.map(line => [line.start, line.end, line.width, line.baseline]),
+    hit: sample.hitTest(20, 5), caret: sample.caretRect(5), rects: sample.selectionRects(2, 9),
+    moved: sample.moveVisually({ offset: 3, affinity: "downstream" }, "right"),
+    graphemes: [sample.nextGrapheme(12), sample.previousGrapheme(14)], word: sample.wordAt(9),
+  };
+  sample.free();
+  return { composing, selected, first: editor.lines[0], last: editor.lines.at(-1), focus: editor.focus, layout };
+});
+`,
+  },
+
   // Right to left: a row and text from the right, logical padding (one bound to a signal) and
   // Tailwind's logical classes, a radio group's ArrowLeft to the next radio, and a sideways
   // scroll area that starts at its right end and reports CSS scrollLeft.

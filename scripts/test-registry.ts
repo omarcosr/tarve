@@ -79,6 +79,7 @@ export const SCENARIOS: Scenario[] = [
   bun("input-align", "scripts/smoke-input-align.tsx", ["text", "input"], { script: "smoke:input-align" }),
   bun("editor", "scripts/smoke-editor.tsx", ["text", "input"], { script: "smoke:editor" }),
   bun("scripted-input", "scripts/smoke-scripted-input.tsx", ["input", "clipboard"], { script: "smoke:scripted-input" }),
+  bun("editor-minimal", "scripts/smoke-editor-minimal.tsx", ["text", "input", "examples"], { ...ex, platforms: WIN, script: "smoke:editor-minimal" }),
   bun("text", "scripts/smoke-text.tsx", ["text", "examples"], { ...ex, script: "smoke:text" }),
   bun("html", "scripts/smoke-html.tsx", ["text", "html", "examples"], { ...ex, script: "smoke:html" }),
   // Rendering, frames and parity
@@ -104,6 +105,7 @@ export const SCENARIOS: Scenario[] = [
   bun("menu-bar", "scripts/smoke-menu-bar.tsx", ["window", "os-input"], { platforms: WIN, foreground: true, script: "smoke:menu-bar" }),
   // @tarve/documents: its File menu from the keyboard and its save-changes task dialog (UI Automation).
   bun("documents", "scripts/smoke-documents.tsx", ["window", "os-input", "documents"], { platforms: WIN, foreground: true, script: "smoke:documents" }),
+  bun("raw-keys", "scripts/smoke-raw-keys.tsx", ["text", "input", "os-input"], { platforms: WIN, foreground: true, script: "smoke:raw-keys" }),
   // SendInput into another process's foreground window while the app's own stays hidden.
   bun("global-hotkeys", "scripts/smoke-global-hotkeys.tsx", ["hotkeys", "os-input"], { platforms: WIN, foreground: true, script: "smoke:global-hotkeys" }),
   bun("app-icon", "scripts/smoke-app-icon.tsx", ["window"], { platforms: WIN, script: "smoke:app-icon" }),

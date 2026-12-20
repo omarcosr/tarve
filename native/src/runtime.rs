@@ -144,6 +144,8 @@ mod accessibility_actions;
 mod accessibility_sync;
 mod activation;
 mod clipboard;
+#[cfg(test)]
+pub(crate) use clipboard::clipboard_shortcut_action;
 #[cfg(not(target_os = "android"))]
 pub(crate) use clipboard::release as release_clipboard;
 mod cursor;
@@ -243,29 +245,12 @@ pub(crate) fn dom_keyboard_event(
     focused: Option<&str>,
     shortcut: &ShortcutKey,
 ) -> serde_json::Value {
-    let key = match &event.logical_key {
-        Key::Character(text) => text.to_string(),
-        Key::Named(NamedKey::Space) => " ".to_string(),
-        Key::Named(named) => format!("{named:?}"),
-        // Text injected as Unicode (VK_PACKET: on-screen keyboards, password managers,
-        // SendInput) has no key of its own: like a browser, the key is the character.
-        _ => event
-            .text
-            .as_deref()
-            .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
-            .unwrap_or("Unidentified")
-            .to_string(),
-    };
-    let code = match event.physical_key {
-        winit::keyboard::PhysicalKey::Code(code) => format!("{code:?}"),
-        _ => "Unidentified".to_string(),
-    };
     let mut json = json!({
         "type": "keyboard",
         "phase": if event.state == ElementState::Pressed { "down" } else { "up" },
         "id": focused,
-        "key": key,
-        "code": code,
+        "key": dom_key(&event.logical_key, event.text.as_deref()),
+        "code": dom_code(event.physical_key),
         "repeat": event.repeat,
         "ctrlKey": modifiers.control_key(),
         "altKey": modifiers.alt_key(),
@@ -291,12 +276,123 @@ pub(crate) fn add_shortcut_names(
     }
 }
 
-pub(crate) fn word_modifier(modifiers: ModifiersState) -> bool {
-    if cfg!(target_os = "macos") {
-        modifiers.alt_key()
-    } else {
-        modifiers.control_key()
+/// The text a key types (`text`): none when it types only control characters.
+fn typed(text: Option<&str>) -> Option<&str> {
+    text.filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
+
+/// A key's DOM `key`: the character it types, or its name.
+fn dom_key(logical: &Key, text: Option<&str>) -> String {
+    match logical {
+        Key::Character(text) => text.to_string(),
+        Key::Named(NamedKey::Space) => " ".to_string(),
+        Key::Named(named) => format!("{named:?}"),
+        Key::Dead(_) => "Dead".to_string(),
+        // Text injected as Unicode (VK_PACKET: on-screen keyboards, password managers,
+        // SendInput) has no key of its own: like a browser, the key is the character.
+        _ => typed(text).unwrap_or("Unidentified").to_string(),
     }
+}
+
+/// A key's DOM `code`: where it is on the keyboard.
+fn dom_code(physical: PhysicalKey) -> String {
+    match physical {
+        PhysicalKey::Code(code) => format!("{code:?}"),
+        _ => "Unidentified".to_string(),
+    }
+}
+
+/// A key as it came: the key the layout gives (`logical`), where it is (`physical`), the text it
+/// types without Ctrl (`text`) and whether it repeats.
+pub(crate) struct KeyInput<'a> {
+    pub(crate) logical: &'a Key,
+    pub(crate) physical: PhysicalKey,
+    pub(crate) text: Option<&'a str>,
+    pub(crate) repeat: bool,
+}
+
+/// Text client `id`'s `textKey` event: a key going down or up as it came, as `keyboard` events
+/// name it, with the text it types as `key_press` would (none with Ctrl or Meta held).
+fn text_key_event(
+    id: &str,
+    down: bool,
+    input: &KeyInput,
+    code: String,
+    modifiers: ModifiersState,
+) -> Event {
+    let mut event = json!({
+        "type": "textKey",
+        "id": id,
+        "phase": if down { "down" } else { "up" },
+        "key": dom_key(input.logical, input.text),
+        "code": code,
+        "repeat": input.repeat,
+        "ctrlKey": modifiers.control_key(),
+        "altKey": modifiers.alt_key(),
+        "shiftKey": modifiers.shift_key(),
+        "metaKey": modifiers.super_key(),
+    });
+    if let Some(text) =
+        typed(input.text).filter(|_| down && !modifiers.control_key() && !modifiers.super_key())
+    {
+        event["text"] = text.into();
+    }
+    Event::Json(event)
+}
+
+/// A key press while a text client takes raw keys (`Tree::raw_key_client`): its `shortcut` event
+/// as `key_press` sends it, marked `rawKeys` (F10 and the drawn menu bar's Alt access keys run
+/// nothing then), and unless one of the app's hotkeys runs, the key as it came (`textKey`): no
+/// command, Escape closes nothing, typing is the key's `text`. None for other presses, and for
+/// Ctrl+Tab and Ctrl+Shift+Tab (the way out) and the Menu key, which `key_press` takes.
+pub(crate) fn raw_key_down(
+    tree: &mut Tree,
+    hotkeys: &hotkeys::Hotkeys,
+    key: &ShortcutKey,
+    modifiers: ModifiersState,
+    input: &KeyInput,
+) -> Option<Vec<Event>> {
+    let id = tree.raw_key_client()?.to_string();
+    if *input.logical == Key::Named(NamedKey::ContextMenu)
+        || (modifiers.control_key() && *input.logical == Key::Named(NamedKey::Tab))
+    {
+        return None;
+    }
+    let mut shortcut = app_shortcut(tree, key, modifiers);
+    if let Some(shortcut) = shortcut.as_mut() {
+        shortcut["rawKeys"] = true.into();
+    }
+    let hotkey = shortcut
+        .as_ref()
+        .is_some_and(|shortcut| hotkeys.runs(shortcut));
+    let mut events: Vec<Event> = shortcut
+        .filter(|_| !input.repeat)
+        .map(Event::Json)
+        .into_iter()
+        .collect();
+    if !hotkey {
+        let code = dom_code(input.physical);
+        tree.client_key_down(&id, code.clone());
+        events.push(text_key_event(&id, true, input, code, modifiers));
+    }
+    Some(events)
+}
+
+/// A key release: a `textKey` event for each text client taking raw keys that a press of it went
+/// into, also one that lost focus since, so that none of them holds the key down.
+pub(crate) fn raw_key_up(
+    tree: &mut Tree,
+    modifiers: ModifiersState,
+    input: &KeyInput,
+) -> Vec<Event> {
+    if !tree.client_keys_held() {
+        return vec![];
+    }
+    let code = dom_code(input.physical);
+    tree.client_key_up(&code)
+        .into_iter()
+        .map(|id| text_key_event(&id, false, input, code.clone(), modifiers))
+        .collect()
 }
 
 /// What a key press means to shortcuts: `key` is matched first, then `fallback`, the US key at
@@ -470,7 +566,7 @@ pub(crate) fn key_press(
         && !modifiers.super_key()
         && !tree.ime_active()
         && matches!(name, None | Some("Space" | "ShiftSpace"))
-        && (!alt_shortcut || tree.text_field_focused())
+        && (!alt_shortcut || tree.text_field_focused() || tree.focused_text_client().is_some())
         && let Some(text) = text
     {
         events.extend(tree.type_text(text));
@@ -512,8 +608,23 @@ use winit::{
 
 pub(crate) use cursor::{css_cursor, cursor_for_node};
 
+/// A release or key a JS handler may answer: its frame is held for that patch. So is the IME's
+/// input to a text client, which the app draws.
+pub(crate) fn holds_for_js(event: &WindowEvent, tree: &Tree) -> bool {
+    matches!(
+        event,
+        WindowEvent::MouseInput {
+            state: ElementState::Released,
+            ..
+        } | WindowEvent::KeyboardInput { .. }
+    ) || (matches!(event, WindowEvent::Ime(_)) && tree.focused_text_client().is_some())
+}
+
 pub(crate) fn ime_allowed_for_node(node: Option<&Node>) -> bool {
-    node.is_some_and(|node| matches!(node.kind.as_str(), "input" | "textarea") && !node.read_only)
+    node.is_some_and(|node| match node.extra().text_client.as_deref() {
+        Some(client) => !client.read_only,
+        None => matches!(node.kind.as_str(), "input" | "textarea") && !node.read_only,
+    })
 }
 
 /// Keys a focused text field uses for typing, editing and moving the caret.
@@ -576,16 +687,53 @@ pub(crate) fn text_field_consumes(key: &Key, modifiers: ModifiersState) -> bool 
 /// The name `Tree::key` takes for a pressed key and its modifiers (Escape goes to
 /// `Tree::escape`, typed text to `Tree::type_text`).
 pub(crate) fn tree_key_name(key: &Key, modifiers: ModifiersState) -> Option<&'static str> {
+    key_name(key, modifiers, cfg!(target_os = "macos"))
+}
+
+/// `tree_key_name` with macOS's bindings (`mac`) or the other platforms'. On macOS Cmd+Left and
+/// Right go to the line's ends and Cmd+Up and Down the text's, Cmd+Backspace and Cmd+Delete
+/// delete to the line's ends, Cmd+Z, Shift+Cmd+Z and Cmd+A undo, redo and select all, and Ctrl+A
+/// and Ctrl+E go to the line's ends (Emacs).
+pub(crate) fn key_name(key: &Key, modifiers: ModifiersState, mac: bool) -> Option<&'static str> {
     let shift = modifiers.shift_key();
     let command = modifiers.control_key() || modifiers.super_key();
-    let word = word_modifier(modifiers);
+    let word = if mac {
+        modifiers.alt_key()
+    } else {
+        modifiers.control_key()
+    };
+    let mac_command = mac && modifiers.super_key();
+    let edit_command = if mac {
+        modifiers.super_key()
+    } else {
+        modifiers.control_key()
+    };
+    let pick = |shifted: &'static str, plain: &'static str| if shift { shifted } else { plain };
     Some(match key {
-        Key::Named(NamedKey::Tab) => {
-            if shift {
-                "ShiftTab"
-            } else {
-                "Tab"
-            }
+        // Ctrl+Tab leaves a text client that takes Tab (`Tree::key`).
+        Key::Named(NamedKey::Tab) if modifiers.control_key() => pick("ShiftModTab", "ModTab"),
+        Key::Named(NamedKey::Tab) => pick("ShiftTab", "Tab"),
+        Key::Named(NamedKey::ArrowLeft) if mac_command => pick("ShiftHome", "Home"),
+        Key::Named(NamedKey::ArrowRight) if mac_command => pick("ShiftEnd", "End"),
+        Key::Named(NamedKey::ArrowUp) if mac_command => pick("ShiftModHome", "ModHome"),
+        Key::Named(NamedKey::ArrowDown) if mac_command => pick("ShiftModEnd", "ModEnd"),
+        Key::Named(NamedKey::Backspace) if mac_command => "LineBackspace",
+        Key::Named(NamedKey::Delete) if mac_command => "LineDelete",
+        Key::Character(value)
+            if mac
+                && modifiers.control_key()
+                && !modifiers.super_key()
+                && value.eq_ignore_ascii_case("a") =>
+        {
+            pick("ShiftHome", "Home")
+        }
+        Key::Character(value)
+            if mac
+                && modifiers.control_key()
+                && !modifiers.super_key()
+                && value.eq_ignore_ascii_case("e") =>
+        {
+            pick("ShiftEnd", "End")
         }
         Key::Named(NamedKey::Enter) => {
             if command {
@@ -673,21 +821,13 @@ pub(crate) fn tree_key_name(key: &Key, modifiers: ModifiersState) -> Option<&'st
         }
         Key::Named(NamedKey::ContextMenu) => "ContextMenu",
         Key::Named(NamedKey::F10) if modifiers == ModifiersState::SHIFT => "ContextMenu",
+        Key::Character(value) if edit_command && value.eq_ignore_ascii_case("a") => "SelectAll",
+        Key::Character(value) if edit_command && value.eq_ignore_ascii_case("z") => {
+            pick("Redo", "Undo")
+        }
         Key::Character(value)
-            if (modifiers.control_key()
-                || (cfg!(target_os = "macos") && modifiers.super_key()))
-                && value.eq_ignore_ascii_case("a") =>
+            if !mac && modifiers.control_key() && value.eq_ignore_ascii_case("y") =>
         {
-            "SelectAll"
-        }
-        Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("z") => {
-            if shift {
-                "Redo"
-            } else {
-                "Undo"
-            }
-        }
-        Key::Character(value) if modifiers.control_key() && value.eq_ignore_ascii_case("y") => {
             "Redo"
         }
         _ => return None,
@@ -989,6 +1129,9 @@ struct WindowLogicalSize {
     /// Windows: kept a tool window through winit's style rewrites (`allWorkspaces`).
     #[cfg(target_os = "windows")]
     tool_window: std::cell::Cell<bool>,
+    /// Windows: a text client taking raw keys has focus (`os_window::set_raw_keys`).
+    #[cfg(target_os = "windows")]
+    raw_keys: std::cell::Cell<bool>,
 }
 
 thread_local! {
@@ -1060,7 +1203,7 @@ fn install_dpi_scaled_size(window: &Window, main: bool, maximize_button: bool) {
         HTMAXBUTTON, HWND_BOTTOM, STYLESTRUCT, SWP_NOZORDER, SendMessageW, WINDOWPOS, WM_COMMAND,
         WM_ENDSESSION, WM_EXITSIZEMOVE, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
         WM_NCMOUSEMOVE, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZING,
-        WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
+        WM_STYLECHANGING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
     };
 
     const WM_GETDPISCALEDSIZE: u32 = 0x02E4;
@@ -1238,6 +1381,15 @@ fn install_dpi_scaled_size(window: &Window, main: bool, maximize_button: bool) {
             // A menu bar selection: HIWORD 0 and no control handle.
             WM_COMMAND if (wparam >> 16) & 0xffff == 0 && lparam == 0 => {
                 crate::menu_bar::selected(hwnd, wparam & 0xffff);
+                return 0;
+            }
+            WM_SYSCOMMAND
+                if os_window::key_menu_held(
+                    wparam,
+                    lparam,
+                    with_logical_size(hwnd as u64, |state| state.raw_keys.get()),
+                ) =>
+            {
                 return 0;
             }
             // Scale the client area exactly by the DPI ratio; Windows' default
@@ -2348,17 +2500,20 @@ pub fn run(
     }
     #[cfg(target_os = "android")]
     crate::android::set_event_loop(event_proxy.clone());
-    ready
-        .send(Ok(event_proxy.clone()))
-        .map_err(|e| e.to_string())?;
+    // Before `tarve_start` returns: the app's text layouts made from then on have its fonts.
     for font in std::mem::take(&mut document.fonts) {
         match font.bytes() {
-            Ok(bytes) => crate::text::app_fonts::register(bytes),
+            Ok(bytes) => {
+                crate::text::app_fonts::register(bytes);
+            }
             Err(error) => events.push(crate::protocol::error(format!(
                 "font: invalid base64: {error}"
             ))),
         }
     }
+    ready
+        .send(Ok(event_proxy.clone()))
+        .map_err(|e| e.to_string())?;
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     if document.keep_running {
         events.push(crate::protocol::nonfatal_error(format!(
@@ -4365,6 +4520,16 @@ impl App {
         let bar = self.menu_bar.as_mut().expect("created above");
         bar.apply(menu.as_deref())
     }
+    /// After a key's event, before Windows' own handling of it: whether F10 and Alt may open the
+    /// native menu bar (`os_window::key_menu_held`).
+    #[cfg(target_os = "windows")]
+    fn sync_raw_keys(&self) {
+        if self.menu_bar.is_some()
+            && let Some(window) = &self.window
+        {
+            os_window::set_raw_keys(window, self.tree.raw_key_client().is_some());
+        }
+    }
     #[cfg(not(target_os = "windows"))]
     fn apply_menu_bar(
         &mut self,
@@ -5043,6 +5208,36 @@ impl App {
             }
         }
     }
+    /// The IME's input, from the platform or a script (`input` `ime*` actions), into the field or
+    /// text client it composes in.
+    fn ime_event(&mut self, ime: Ime) -> Vec<Event> {
+        match ime {
+            Ime::Enabled => {
+                self.ime_enabled = self.ime_target.is_some();
+                if let Some(target) = self.ime_target.clone() {
+                    self.tree.ime_enabled(&target);
+                }
+                vec![]
+            }
+            Ime::Disabled => {
+                self.ime_enabled = false;
+                self.tree.ime_cancel();
+                vec![]
+            }
+            Ime::Preedit(text, cursor) => {
+                if self.ime_enabled
+                    && let Some(target) = self.ime_target.clone()
+                {
+                    self.tree.ime_preedit(&target, &text, cursor);
+                }
+                vec![]
+            }
+            Ime::Commit(text) => match self.ime_target.clone() {
+                Some(target) if self.ime_enabled => self.tree.ime_commit(&target, &text),
+                _ => vec![],
+            },
+        }
+    }
     fn resize_direction(&self) -> Option<ResizeDirection> {
         if self.document.window.decorations || !self.document.window.resizable {
             return None;
@@ -5564,7 +5759,10 @@ impl ApplicationHandler<Command> for App {
                 shortcut,
                 registered,
                 while_modal,
-            } => self.hotkeys.set(shortcut, registered, while_modal),
+                menu_key,
+            } => self
+                .hotkeys
+                .set(shortcut, registered, while_modal, menu_key),
             Command::MenuBar { menu } => {
                 if let Err(message) = self.apply_menu_bar(menu) {
                     self.events.push(error(format!("menu bar: {message}")));
@@ -6132,6 +6330,11 @@ impl ApplicationHandler<Command> for App {
                     accessibility_changed = true;
                 }
             }
+            Command::EndComposition { commit } => {
+                let events = self.tree.end_composition(commit);
+                self.emit(events);
+                accessibility_changed = true;
+            }
             #[cfg(any(
                 target_os = "windows",
                 target_os = "linux",
@@ -6285,7 +6488,14 @@ impl ApplicationHandler<Command> for App {
                     let edit_menu = self.tree.edit_menu_snapshot();
                     let popup_menu = self.tree.popup_menu_snapshot();
                     let touch_selection = self.tree.touch_selection_snapshot();
-                    self.events.push(json!({"type":"inspect", "requestId":request_id, "snapshot": {
+                    // Where the IME's candidate window goes, as `sync_cursor` tells the platform.
+                    let ime = self.ime_target.clone().map(|target| {
+                        let area = self.tree.ime_cursor_area().map(|rect| {
+                            json!({"x":rect.x0, "y":rect.y0, "width":rect.width(), "height":rect.height()})
+                        });
+                        json!({"target":target, "enabled":self.ime_enabled, "cursorArea":area})
+                    });
+                    let mut inspected = json!({"type":"inspect", "requestId":request_id, "snapshot": {
                         "editMenu": edit_menu, "popupMenu": popup_menu, "touchSelection": touch_selection,
                         "frames": frames, "fps": fps, "layouts":self.tree.layouts, "shapes":self.tree.text.shapes, "paints":self.tree.paints,
                         "hovered":self.tree.hovered, "focused":self.tree.focused, "nodes":self.tree.snapshots(), "width":size.width, "height":size.height, "scale":scale, "zoom":self.os.zoom,
@@ -6294,7 +6504,9 @@ impl ApplicationHandler<Command> for App {
                         "videoLayers": video_layers.0, "videoLayerError": video_layers.1, "windowAlpha": window_alpha, "renderer": renderer,
                         "composedSpins": self.tree.composed_spin_count(), "turningSpins": turning_spins,
                         "transparencyEffects": transparency_effects_enabled()
-                    }}));
+                    }});
+                    inspected["snapshot"]["ime"] = ime.into();
+                    self.events.push(inspected);
                 }
             }
             Command::Resize { width, height } if self.document.window.debug => {
@@ -6497,6 +6709,7 @@ impl ApplicationHandler<Command> for App {
                 pointer_type,
                 long_press,
                 phase,
+                cursor,
             } if self.document.window.debug => {
                 self.tree
                     .set_pointer_device(crate::tree::PointerDevice::of_type(
@@ -6568,10 +6781,13 @@ impl ApplicationHandler<Command> for App {
                     "pinch" => self
                         .tree
                         .scripted_pinch(phase.as_deref(), delta.unwrap_or(0.0)),
-                    "imePreedit" | "imeCommit" | "imeCancel" => self
-                        .tree
-                        .scripted_ime(&action, text.as_deref().unwrap_or("")),
+                    "imePreedit" | "imeCommit" | "imeCancel" => {
+                        self.tree
+                            .scripted_ime(&action, text.as_deref().unwrap_or(""), cursor)
+                    }
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
+                    "imeEnable" => self.ime_event(Ime::Enabled),
+                    "imeDisable" => self.ime_event(Ime::Disabled),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
                     "key" => match text
                         .as_deref()
@@ -6827,14 +7043,7 @@ impl ApplicationHandler<Command> for App {
             self.tree
                 .set_double_click(pointer::system_double_click(scale));
         }
-        // A release or key a JS handler may answer: hold its frame for that patch.
-        let holds_for_js = matches!(
-            event,
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                ..
-            } | WindowEvent::KeyboardInput { .. }
-        );
+        let holds_for_js = holds_for_js(&event, &self.tree);
         let mut events: Vec<Event> = vec![];
         // DOM-style input events go first; the match below may replace `events`.
         let mut dom_events: Vec<Event> = vec![];
@@ -7165,42 +7374,52 @@ impl ApplicationHandler<Command> for App {
                 {
                     self.set_zoom(os_window::zoom_step(self.os.zoom, step));
                 } else {
-                    events = self.clipboard_shortcut(shortcut.command());
-                    events.extend(key_press(
+                    let input = KeyInput {
+                        logical: &event.logical_key,
+                        physical: event.physical_key,
+                        text: event.text.as_deref(),
+                        repeat: event.repeat,
+                    };
+                    match raw_key_down(
                         &mut self.tree,
                         &self.hotkeys,
                         &shortcut,
                         self.modifiers,
-                        event.repeat,
-                        event.text.as_deref(),
-                    ));
+                        &input,
+                    ) {
+                        Some(raw) => events = raw,
+                        None => {
+                            events = self.clipboard_shortcut(shortcut.command());
+                            events.extend(key_press(
+                                &mut self.tree,
+                                &self.hotkeys,
+                                &shortcut,
+                                self.modifiers,
+                                event.repeat,
+                                event.text.as_deref(),
+                            ));
+                        }
+                    }
                 }
+                #[cfg(target_os = "windows")]
+                self.sync_raw_keys();
                 accessibility_changed = true;
             }
-            WindowEvent::Ime(Ime::Enabled) => {
-                self.ime_enabled = self.ime_target.is_some();
-                if let Some(target) = self.ime_target.clone() {
-                    self.tree.ime_enabled(&target);
-                }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let input = KeyInput {
+                    logical: &event.logical_key,
+                    physical: event.physical_key,
+                    text: None,
+                    repeat: false,
+                };
+                events = raw_key_up(&mut self.tree, self.modifiers, &input);
+                #[cfg(target_os = "windows")]
+                self.sync_raw_keys();
             }
-            WindowEvent::Ime(Ime::Disabled) => {
-                self.ime_enabled = false;
-                self.tree.ime_cancel();
-            }
-            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
-                if self.ime_enabled
-                    && let Some(target) = self.ime_target.clone()
-                {
-                    self.tree.ime_preedit(&target, &text, cursor);
-                }
-            }
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                if self.ime_enabled
-                    && let Some(target) = self.ime_target.clone()
-                {
-                    events = self.tree.ime_commit(&target, &text);
-                    accessibility_changed = true;
-                }
+            WindowEvent::Ime(ime) => {
+                accessibility_changed =
+                    matches!(ime, Ime::Commit(_)) && self.ime_enabled && self.ime_target.is_some();
+                events = self.ime_event(ime);
             }
             WindowEvent::Focused(true) => {
                 events.push(json_event!({"type":"windowFocus", "focused":true}));

@@ -103,3 +103,78 @@ On every platform, a composition still open when focus leaves its field (another
 ### PRIMARY selection (Linux)
 
 Selecting text in a field or in selectable text sets PRIMARY once the selection is made (after the drag, or the key), and a middle press in an editable field moves the caret under the pointer and pastes PRIMARY there (a `reportPaste` field gets it as a `paste` event instead, as a clipboard paste). A worker thread (`runtime/primary_selection.rs`, started by the first selection or middle press) holds arboard's X11 connection, which serves the selection while it lives; the event loop only hands it the latest text, and offers waiting together are set once. Password fields never set it. It works on X11 and on Wayland through XWayland (compositors bridge X11's PRIMARY to the Wayland primary selection). Missing: a Wayland session without XWayland has no PRIMARY, as the native `zwp_primary_selection` protocol is not wired (arboard's `wayland-data-control` covers only wlroots/KDE's data-control). Windows and macOS have no PRIMARY: unchanged.
+
+## Editors the app draws: the text client and text layout APIs
+
+`<textarea>` edits a value Tarve holds. A code editor (highlighting, gutters, several carets, a document of a million lines with only its visible lines laid out) or a rich text editor (styled runs, paragraphs, lists) holds its own document model and draws it itself. Two APIs let a package build one without the core knowing its model; `examples/editor-minimal` is one written only on them.
+
+### Text client (`textClient`)
+
+A `View`, `Row`, `Column` or `Scroll` with `textClient` takes keyboard focus (as `focusTarget`) and is typed into with events instead of editing a value (`native/src/tree/text_client.rs`):
+
+| Prop / event | What it carries |
+|---|---|
+| `textClient={{ caret, tab, multiline, readOnly, value, valueOffset, documentLength, selection, lines, keys }}` | `caret`: the caret's box in the node (px), where the IME's candidate window goes (`Tree::ime_cursor_area`, then winit's `set_ime_cursor_area`). `tab`: Tab and Shift+Tab are commands (`insertTab`, `insertBacktab`) instead of moving focus; Ctrl+Tab and Ctrl+Shift+Tab still move it, as in a browser's text area, and a `readOnly` client lets Tab move it. `multiline`, `value`, `selection`: what assistive technology reads, a text run per line, as a text area's (`AccessibilityTree::text_client`). For a large document `value` is a window of lines around the caret: `valueOffset` is where it starts in the document and `documentLength` the document's length; `selection` (and the `setSelection` command) are in the document's UTF-16 offsets, mapped to and from the window. AccessKit has no property for a value's place in a larger document, so a screen reader reports positions within the window. `lines`: each of `value`'s lines (split at `\n`) as it shows, `{ layout, x, y }` (the `TextLayout` it is drawn from, placed in the node; `null` for one off screen): assistive technology finds each character there, so a magnifier or Narrator follows the caret; without it a line has no character boxes. `readOnly`: moves, selection and copy only. `keys: "raw"`: its keys reach `onTextKey` as they come instead of commands (below). |
+| `onTextInput({ text, range? })` | Typed text and the IME's commit: it replaces the open composition (which ends), else the selection. Control characters other than `\n` and `\t` are dropped. |
+| `onComposition({ text, cursor, range? })` | The IME's composition (preedit), `cursor` its caret or selection in it (UTF-16); `text: ""` when it ends (cancelled, or committed by the `onTextInput` that follows). While it is open, keys are the IME's. |
+| `onTextCommand({ command, extend, text?, selection? })` | `TextCommand`: the moves (`moveLeft` … `moveDocumentEnd`, `movePageUp/Down`, by character, word, line, page, document), the deletes (`deleteBackward/Forward`, by word, `deleteToLineStart/End`), `insertParagraph`, `insertLineBreak` (Shift+Enter), `insertTab`, `insertBacktab`, `submit` (Ctrl/Cmd+Enter), `selectAll`, `undo`, `redo`, `copy`, `cut`, `paste` (with the clipboard's `text`, line breaks as `\n`), `setSelection` (assistive technology moved the selection: `selection` in the document's UTF-16 offsets). `extend`: Shift held. |
+
+`range` (`{ start, end }`, the document's UTF-16 offsets) is what the text or composition replaces when the platform says so; desktop platforms never send it (the open composition, else the selection, is replaced), a mobile keyboard will. An app applies it when present.
+
+Keys map with the platform's bindings, the same for a text area (`runtime::key_name`):
+
+| | Windows, Linux | macOS |
+|---|---|---|
+| Word left/right, delete a word | Ctrl+Left/Right, Ctrl+Backspace/Delete | Option+Left/Right, Option+Backspace/Delete |
+| Line start/end | Home/End | Cmd+Left/Right, Home/End, Ctrl+A/Ctrl+E |
+| Document start/end | Ctrl+Home/End | Cmd+Up/Down, Cmd+Home/End |
+| Delete to line start/end | — | Cmd+Backspace/Delete |
+| Undo, redo, select all | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, Ctrl+A | Cmd+Z, Cmd+Shift+Z, Cmd+A |
+| Copy, cut, paste | Ctrl+C/X/V, Ctrl+Insert (copy), Shift+Insert (paste) | Cmd+C/X/V (the edit menu) |
+
+The keys a client has no command for are still its own: nothing scrolls by them. Copy, Cut and Paste come from the shortcuts and the edit menu's actions as commands: the app writes the clipboard itself (`clipboard.writeText`); a paste of something other than text (files, an image) reaches `onPaste` as before. On Linux an editable client's selection becomes PRIMARY and a middle press on it pastes PRIMARY as `onTextInput` at its caret, after the press moved it.
+
+A composition open when focus leaves the client (or a press inside it, before its `onPointerDown` moves the caret, or the client turning `readOnly`) is committed where it shows, as fields and browsers do: `onComposition({ text: "" })`, then `onTextInput` with its text, before `onBlur`. The app ends it itself with `app.commitComposition()` (the same commit) or `app.cancelComposition()` (`onComposition({ text: "" })` only); either way the platform's IME lets go of it and what it still sends of it is not typed again (Go: `app.CommitComposition()`, `app.CancelComposition()`).
+
+#### Raw keys (`keys: "raw"`)
+
+A client that interprets keys itself (a terminal) sets `textClient={{ keys: "raw" }}`: while it has focus, each key going down and up reaches `onTextKey({ phase, key, code, text?, repeat, ctrlKey, altKey, shiftKey, metaKey })`, named as the app's `keyboard` events name it (DOM `key` and `code`), instead of becoming a command (`runtime::raw_key_down`, `raw_key_up`). `text` is what a key going down types (none with Ctrl or Meta held, none for Enter, Tab, Backspace, Escape and other keys that type a control character); typing reaches the client only there, not as `onTextInput`. A release reaches every raw client its press or a repeat of it reached, also one that focus has left since, so that none takes the key as still down; it reaches none whose press a hotkey or Ctrl+Tab took.
+
+Core maps none of its keys then: Ctrl+C/X/V, Ctrl+Insert and Shift+Insert, select all, undo, redo, Ctrl+Enter (`submit`), Tab and Shift+Tab (whatever `tab` says) are keys; Escape closes no modal or overlay; F10 and Alt with a letter open no menu, the drawn menu bar's (their hotkeys are registered `menuKey`: the `shortcut` event says `rawKeys` and they do not run) and Windows' native one (its `SC_KEYMENU` is dropped, `os_window::key_menu_held`; Alt+Space still opens the window menu); F1–F12, Backspace, Home, End, PageUp and PageDown keep every modifier. Core still takes:
+
+- the IME: its composition and commit reach `onComposition` and `onTextInput` as for any client, and while it composes the keys are its;
+- an open drawn menu or popup menu, which takes the keys until it closes;
+- the edit menu, the context menu and the menu bar's Edit role: Copy, Cut and Paste reach `onTextCommand` (Paste with the clipboard's text);
+- Ctrl+Tab and Ctrl+Shift+Tab, the way out: focus moves on;
+- the Menu key (the `context` event; Shift+F10 is a key);
+- the app's hotkeys (`registerHotkey`) and menu accelerators, which run instead of the key, `zoomShortcuts`, and the system's keys (Alt+F4, Cmd+Q, Android's Back).
+
+In a modal whose only focusable node is a raw client, Ctrl+Tab comes back to the client and Escape is its key, so no key leaves the modal: an app that puts a raw client in a modal gives it another way out, a button in the modal or an app hotkey registered `{ whileModal: true }` (hotkeys run before the client gets the key).
+
+Without `keys`, nothing of it runs: a press checks the focused client once, and a release looks at a list of held keys that stays empty. Go: `tarve.TextClient{Keys: "raw"}` and `"onTextKey": func(tarve.TextKeyEvent)`.
+
+`inspect()` reports `ime`: the target, whether the platform turned the IME on, and the candidate window's area. Scripts drive the IME with the `input` actions `imeEnable`, `imePreedit` (`text`, `cursor` in UTF-8 bytes), `imeCommit`, `imeCancel`, `imeDisable`, which reach the tree's IME handling the platform's IME events reach (`imePreedit`, `imeCommit` and `imeCancel` go to the focused field or client, `Tree::scripted_ime`). A node without `textClient` carries nothing of it (no wire key, no field), and no part of it runs.
+
+### Text layout (`layoutText`)
+
+`layoutText(text, { style, runs, width })` shapes and breaks a paragraph on the calling thread exactly as a `<Text>` with that style and width does (the same `TextEngine`, Parley, with the window's fonts, `native/src/text_layout.rs`, one FFI entry `tarve_text_layout` opened on the first call). Its text goes through the code a `<Text>` compiles with (`layoutStyledText` in `inline-text.ts`, `inline.go`): `whiteSpace` collapses spaces and breaks as it does (`normal`, `nowrap`, `pre-line`; `pre` keeps them), and `textTransform` (of the style or a run) changes the letters, so `layout.text` is the text as it shows. `runs` style ranges of the text (`{ start, end, style }`, UTF-16, the keys a `<Text>`'s phrasing elements set: weight, size, family, style, colour, decoration, baseline shift, transform…). All offsets are UTF-16 of the text as it shows, as JavaScript counts them; an offset inside a surrogate pair is its character's start. A tab reaches the next multiple of `tabSize` spaces (default 8) from its line's start, as CSS sets it, in a `<Text>`, a field and a layout alike.
+
+Layouts follow the fonts: the fonts the app registers (`fontFaces`) are there for layouts made before its first view, and when they or the system's text size (Android's font scale, `TARVE_FONT_SCALE`) change, a layout made earlier answers as laid out again on its next read.
+
+| `TextLayout` | |
+|---|---|
+| `lines` | Per line: `start`, `end` (its line break included), `x`, `width` (advance), `top`, `bottom`, `baseline`, `ascent`, `descent`; `width` (the widest line's advance, unrounded), `height` (rounded up, as a `<Text>`'s box), `rtl` for the paragraph. |
+| `hitTest(x, y)` | The nearest caret position `{ offset, affinity, line }`: at a soft wrap `upstream` is the end of the line before, `downstream` the start of the next; at a direction change, the side the point is on. |
+| `caretRect(offset, affinity?)` | The caret's box (a line's height). |
+| `selectionRects(start, end)` | The boxes a selection paints: one per line part, a right-to-left run's apart. |
+| `moveVisually(position, "left" \| "right", "character" \| "word")` | The caret one step left or right on screen, through right-to-left runs as they show (Parley's visual cursor movement). |
+| `nextGrapheme(offset)`, `previousGrapheme(offset)` | The grapheme boundary after or before `offset` (what a caret steps over or Backspace deletes whole: `e` and an accent, a flag, a family emoji), from Parley's clusters: txiki.js and Go have no segmenter. |
+| `wordAt(offset)` | `{ start, end }` of the word (or run of spaces or punctuation) around `offset`, as Unicode cuts words: what a double click selects. |
+| `setText(text, runs?)`, `setStyle(style)`, `setWidth(width?)` | Relayout under the same handle; `setWidth` breaks again without shaping again. |
+| `free()` | Lets go of it at once. Free layouts you are done with: the native layout's memory is not seen by JavaScript's or Go's garbage collector, so one left to be collected may be held long after it is unreachable (a collected layout lets go by itself, through `FinalizationRegistry` and Go's finalizer). |
+
+Bun, Node.js 26.10+ and txiki.js open it through the runtime's FFI (`runtimeHost().ffi`), as the canvas's `measureText`; not Bun on Android. The Go host has the same: `tarve.LayoutText(text, TextLayoutOptions{Style, Runs, Width})` (`Width` a `*float64`: nil unwrapped, 0 or less breaks at every chance, as TypeScript's) returning a `*TextLayout` with `Lines`, `HitTest`, `CaretRect`, `SelectionRects`, `MoveVisually`, `NextGrapheme`, `PreviousGrapheme`, `WordAt`, `SetText`, `SetStyle`, `SetWidth`, `Free`, and `Props{"textClient": tarve.TextClient{…}, "onTextInput": func(tarve.TextInputEvent), "onComposition": func(tarve.CompositionEvent), "onTextCommand": func(tarve.TextCommandEvent)}`.
+
+Incremental relayout is the caller's: lay out per paragraph (per line in a code editor), keep each layout until its text changes, and lay out only the paragraphs in the viewport. A keystroke then relayouts one paragraph, whatever the document's size: `examples/editor-minimal` keeps a layout per visible line and frees the ones that scroll out.
+
+Protocol additions (the version is bumped with the wave): node field `textClient` (with `valueOffset`, `documentLength`, `lines`, `keys`); events `textInput { id, text, range? }`, `composition { id, text, cursor, range? }`, `textCommand { id, command, extend, text?, anchor?, focus? }`, `textKey { id, phase, key, code, text?, repeat, ctrlKey, altKey, shiftKey, metaKey }`, `shortcut`'s `rawKeys`; commands `endComposition { commit }`, `hotkey`'s `menuKey`; `input` actions `imeEnable`, `imePreedit`, `imeCommit`, `imeDisable` (with `cursor`); `inspect`'s `ime`.

@@ -92,7 +92,8 @@ mod popup_menu;
 mod slider;
 mod sticky;
 pub(crate) mod system_drag;
-mod text_api;
+pub(crate) mod text_api;
+mod text_client;
 mod touch_select;
 mod touch_target;
 mod visibility;
@@ -2447,6 +2448,10 @@ pub struct Tree {
     /// The selection the PRIMARY selection last took its text from (`take_primary_selection`).
     primary_mark: Option<text_api::SelectionMark>,
     ime: Option<ImeComposition>,
+    /// The text client the IME composes in and the composition it shows (`text_client.rs`).
+    client_composition: Option<(String, String)>,
+    /// Keys held down that went to a text client taking raw keys: its id and the key's `code`.
+    client_keys_down: Vec<(String, String)>,
     ime_blocked: Option<ImeBlock>,
     /// The commit of the composition a focus move ended (`ime_finish`), sent before that move's
     /// `blur` (`blur_events`).
@@ -3478,6 +3483,8 @@ impl Tree {
             reported_selection: None,
             primary_mark: None,
             ime: None,
+            client_composition: None,
+            client_keys_down: Vec::new(),
             ime_blocked: None,
             ime_ended: Vec::new(),
             ime_finished: None,
@@ -10639,16 +10646,23 @@ impl Tree {
         if !keep_hovered {
             self.hovered = None;
         }
-        // A field that turned read-only keeps focus, and what it shows of a composition is
-        // committed there, as Firefox does when the IME state changes.
-        if keep_focused
-            && let Some(target) = self.ime_target()
-            && self.focused.as_deref() == Some(target)
-            && self
-                .entries
-                .get(target)
-                .is_some_and(|entry| entry.node.read_only)
-        {
+        // A field or text client that turned read-only keeps focus, and what it shows of a
+        // composition is committed there, as Firefox does when the IME state changes.
+        let read_only_composing = self.focused.as_deref().is_some_and(|focused| {
+            (self.ime_target() == Some(focused)
+                && self
+                    .entries
+                    .get(focused)
+                    .is_some_and(|entry| entry.node.read_only))
+                || (self
+                    .client_composition
+                    .as_ref()
+                    .is_some_and(|(client, _)| client == focused)
+                    && self
+                        .text_client(focused)
+                        .is_some_and(|client| client.read_only))
+        });
+        if keep_focused && read_only_composing {
             let ended = self.ime_finish();
             self.ime_ended.extend(ended);
         }
@@ -11445,7 +11459,18 @@ impl Tree {
         self.press.unit = None;
         self.focus_gone = false;
         let target = self.hit_root(false);
-        let mut events = self.report_press_down(0, target.clone());
+        // A press inside the text client the IME composes in commits the composition where it
+        // shows before the app moves its caret (as a browser does).
+        let inside_composition = self
+            .client_composition
+            .as_ref()
+            .is_some_and(|(client, _)| self.hover_path().contains(client));
+        let mut events = if inside_composition {
+            self.ime_finish()
+        } else {
+            vec![]
+        };
+        events.extend(self.report_press_down(0, target.clone()));
         events.extend(self.press_primary(target));
         if self.pointer_is_touch() {
             self.touch_pressed();
@@ -12070,6 +12095,9 @@ impl Tree {
 
     pub(crate) fn ime_cursor_area(&mut self) -> Option<BoxRect> {
         let id = self.focused.clone()?;
+        if self.text_client(&id).is_some() {
+            return self.text_client_caret_area(&id);
+        }
         let (caret, content) = self.field_caret_box(&id, None)?;
         let x = caret.x0.clamp(content.x0, content.x1);
         Some(BoxRect::new(x, caret.y0, x + caret.width(), caret.y1))
@@ -12213,6 +12241,7 @@ impl Tree {
 
     pub(crate) fn ime_active(&self) -> bool {
         self.ime.as_ref().is_some_and(|ime| !ime.preedit.is_empty())
+            || self.client_composition.is_some()
     }
 
     pub(crate) fn ime_target(&self) -> Option<&str> {
@@ -12270,11 +12299,17 @@ impl Tree {
         )
     }
 
-    /// A scripted IME step in the focused field, as a window's IME events: `imePreedit` shows
-    /// `text` composing (the caret at its end; empty ends it), `imeCommit` enters `text`,
-    /// `imeCancel` drops the composition. A field focus came back to has the IME enabled again
-    /// first, as a window's has.
-    pub fn scripted_ime(&mut self, action: &str, text: &str) -> Vec<Event> {
+    /// A scripted IME step in the focused field or text client, as a window's IME events:
+    /// `imePreedit` shows `text` composing with the IME's caret or selection at `cursor` (bytes of
+    /// `text`; at its end without one; empty text ends it), `imeCommit` enters `text`, `imeCancel`
+    /// drops the composition. A field focus came back to has the IME enabled again first, as a
+    /// window's has.
+    pub fn scripted_ime(
+        &mut self,
+        action: &str,
+        text: &str,
+        cursor: Option<(usize, usize)>,
+    ) -> Vec<Event> {
         let Some(target) = self.focused.clone() else {
             return vec![];
         };
@@ -12288,7 +12323,8 @@ impl Tree {
         match action {
             "imePreedit" => {
                 let end = text.len();
-                self.ime_preedit(&target, text, (end > 0).then_some((end, end)));
+                let cursor = cursor.or((end > 0).then_some((end, end)));
+                self.ime_preedit(&target, text, cursor);
                 vec![]
             }
             "imeCommit" => self.ime_commit(&target, text),
@@ -12301,10 +12337,13 @@ impl Tree {
 
     pub(crate) fn ime_preedit(&mut self, target: &str, text: &str, cursor: Option<(usize, usize)>) {
         self.touch_caret();
-        if self.focused.as_deref() != Some(target)
-            || !self.entries.get(target).is_some_and(|entry| {
-                matches!(entry.node.kind.as_str(), "input" | "textarea") && !entry.node.read_only
-            })
+        let client = self.focused.as_deref() == Some(target) && self.editable_text_client(target);
+        if !client
+            && (self.focused.as_deref() != Some(target)
+                || !self.entries.get(target).is_some_and(|entry| {
+                    matches!(entry.node.kind.as_str(), "input" | "textarea")
+                        && !entry.node.read_only
+                }))
         {
             return;
         }
@@ -12323,6 +12362,14 @@ impl Tree {
                     blocked.boundary_seen = true;
                 }
             }
+            return;
+        }
+        if client {
+            if !text.is_empty() && self.client_composition.is_none() {
+                self.ime_finished = None;
+            }
+            self.dismiss_touch_select();
+            self.text_client_preedit(target, text, cursor);
             return;
         }
 
@@ -12387,6 +12434,9 @@ impl Tree {
     /// shows is committed there, as a browser does on blur, and what the IME still sends of it
     /// is ignored (`ime_blocked`). A field that went takes nothing. The commit's events.
     pub(crate) fn ime_finish(&mut self) -> Vec<Event> {
+        if let Some(events) = self.text_client_finish() {
+            return events;
+        }
         let ended = self
             .ime
             .as_ref()
@@ -12420,6 +12470,21 @@ impl Tree {
         std::mem::take(&mut self.ime_discard)
     }
 
+    /// The app ends the IME's composition (`endComposition`): committed where it shows, as focus
+    /// leaving does, or dropped. Either way the platform's IME lets go of it. The commit's
+    /// events (a dropped one's are queued).
+    pub(crate) fn end_composition(&mut self, commit: bool) -> Vec<Event> {
+        if !self.ime_active() {
+            return vec![];
+        }
+        if commit {
+            return self.ime_finish();
+        }
+        self.ime_cancel();
+        self.ime_discard = true;
+        vec![]
+    }
+
     /// A key went down: what the IME commits now is the user's, not a finished composition's.
     pub(crate) fn forget_finished_composition(&mut self) {
         self.ime_finished = None;
@@ -12427,6 +12492,7 @@ impl Tree {
 
     pub(crate) fn ime_cancel(&mut self) {
         self.vertical_goal = None;
+        self.text_client_cancel();
         let Some(ime) = self.ime.take() else {
             return;
         };
@@ -12453,6 +12519,9 @@ impl Tree {
 
     pub(crate) fn ime_commit(&mut self, target: &str, text: &str) -> Vec<Event> {
         self.vertical_goal = None;
+        if self.focused.as_deref() == Some(target) && self.text_client(target).is_some() {
+            return self.text_client_commit(target, text);
+        }
         if self.focused.as_deref() != Some(target)
             || !self
                 .entries
@@ -12581,6 +12650,13 @@ impl Tree {
             .then(|| id.clone())
     }
     pub fn key(&mut self, key: &str) -> Vec<Event> {
+        // Ctrl+Tab is Tab, except in a text client that takes Tab: there it is the way out.
+        let leaves_client = matches!(key, "ModTab" | "ShiftModTab");
+        let key = match key {
+            "ModTab" => "Tab",
+            "ShiftModTab" => "ShiftTab",
+            _ => key,
+        };
         if self.popup_menu_key(key) || self.edit_menu_key(key) {
             return vec![];
         }
@@ -12588,11 +12664,18 @@ impl Tree {
         if key == "ContextMenu" {
             return self.keyboard_context();
         }
-        let editable_focus = self
-            .focused
-            .as_deref()
-            .and_then(|id| self.entries.get(id))
-            .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"));
+        let (editable_focus, client) =
+            match self.focused.as_deref().and_then(|id| self.entries.get(id)) {
+                Some(entry) => {
+                    let client = entry.node.extra().text_client.as_deref();
+                    (
+                        client.is_some()
+                            || matches!(entry.node.kind.as_str(), "input" | "textarea"),
+                        client.map(|client| (client.tab && !leaves_client, client.read_only)),
+                    )
+                }
+                None => (false, None),
+            };
         // In a text field Shift+Space types a space, as Space does.
         let key = if editable_focus && key == "ShiftSpace" {
             "Space"
@@ -12629,6 +12712,12 @@ impl Tree {
         if key_reveals_focus(key, editable_focus) {
             self.set_focus_visible(true);
         }
+        if let Some(client) = client
+            && let Some(events) = self.text_client_key(key, client)
+        {
+            self.vertical_goal = None;
+            return events;
+        }
         let key = if !editable_focus && matches!(key, "ShiftEnter" | "ModEnter") {
             "Enter"
         } else if !editable_focus {
@@ -12639,8 +12728,8 @@ impl Tree {
                 "WordRight" => "ArrowRight",
                 "ShiftWordLeft" => "ShiftArrowLeft",
                 "ShiftWordRight" => "ShiftArrowRight",
-                "WordBackspace" => "Backspace",
-                "WordDelete" => "Delete",
+                "WordBackspace" | "LineBackspace" => "Backspace",
+                "WordDelete" | "LineDelete" => "Delete",
                 "ModHome" => "Home",
                 "ModEnd" => "End",
                 "ShiftModHome" => "ShiftHome",
@@ -13109,25 +13198,33 @@ impl Tree {
                 self.selection_anchor = None;
                 return self.commit_edit(id, value, origin, changed, EditKind::Other, true);
             }
-            "Backspace" | "Delete" | "WordBackspace" | "WordDelete" => {
+            "Backspace" | "Delete" | "WordBackspace" | "WordDelete" | "LineBackspace"
+            | "LineDelete" => {
                 let mut changed = value.clone();
                 if let Some((start, end)) = self.selected_range() {
                     changed.replace_range(start..end, "");
                     self.caret = start;
-                } else if key == "Backspace" || key == "WordBackspace" {
-                    let start = if key == "Backspace" {
-                        previous_boundary(&value, self.caret)
-                    } else {
-                        previous_word_boundary(&value, self.caret)
-                    };
+                } else if matches!(key, "Backspace" | "WordBackspace" | "LineBackspace") {
+                    let start = match key {
+                        "Backspace" => previous_boundary(&value, self.caret),
+                        "WordBackspace" => previous_word_boundary(&value, self.caret),
+                        // To the start of the line the caret is on (macOS Cmd+Backspace).
+                        _ if multiline => self.textarea_visual_edge(&id, false).unwrap_or(0),
+                        _ => 0,
+                    }
+                    .min(self.caret);
                     changed.replace_range(start..self.caret, "");
                     self.caret = start;
                 } else {
-                    let end = if key == "Delete" {
-                        next_boundary(&value, self.caret)
-                    } else {
-                        next_word_boundary(&value, self.caret)
-                    };
+                    let end = match key {
+                        "Delete" => next_boundary(&value, self.caret),
+                        "WordDelete" => next_word_boundary(&value, self.caret),
+                        _ if multiline => {
+                            self.textarea_visual_edge(&id, true).unwrap_or(value.len())
+                        }
+                        _ => value.len(),
+                    }
+                    .max(self.caret);
                     changed.replace_range(self.caret..end, "");
                 }
                 self.selection_anchor = None;
@@ -13156,6 +13253,15 @@ impl Tree {
     pub fn type_text(&mut self, text: &str) -> Vec<Event> {
         if self.edit_menu_open() || self.popup_menu_open() {
             return vec![];
+        }
+        if let Some((id, editable)) = self
+            .focused
+            .as_deref()
+            .and_then(|id| Some((id.to_string(), !self.text_client(id)?.read_only)))
+        {
+            self.dismiss_touch_select();
+            self.vertical_goal = None;
+            return self.text_client_input(&id, text, editable);
         }
         match self.focused.clone() {
             Some(id) if !self.text_field_focused() => {
@@ -13589,6 +13695,12 @@ impl Tree {
         let Some(entry) = self.entries.get(id) else {
             return vec![];
         };
+        if entry.node.extra().text_client.is_some() {
+            if self.is_virtual_parked(id) || !self.takes_focus(id) {
+                return vec![];
+            }
+            return self.text_client_set_selection(id, (anchor_character, focus_character));
+        }
         if !self.accessibility_interactive(id)
             || !matches!(entry.node.kind.as_str(), "input" | "textarea")
         {

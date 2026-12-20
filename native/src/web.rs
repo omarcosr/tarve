@@ -323,6 +323,10 @@ impl WebTree {
                 let events = self.tree.capture_pointer(id);
                 self.events.extend(events);
             }
+            Command::EndComposition { commit } => {
+                let events = self.tree.end_composition(commit);
+                self.events.extend(events);
+            }
             // No assistive technology reads the browser build's tree (the test renderer records
             // announcements itself).
             Command::Announce { .. } => {}
@@ -464,6 +468,7 @@ impl WebTree {
                 pointer_type,
                 long_press,
                 phase,
+                cursor,
             } => {
                 self.tree
                     .set_pointer_device(PointerDevice::of_type(pointer_type.as_deref()));
@@ -511,9 +516,10 @@ impl WebTree {
                     "pinch" => self
                         .tree
                         .scripted_pinch(phase.as_deref(), delta.unwrap_or(0.0)),
-                    "imePreedit" | "imeCommit" | "imeCancel" => self
-                        .tree
-                        .scripted_ime(&action, text.as_deref().unwrap_or("")),
+                    "imePreedit" | "imeCommit" | "imeCancel" => {
+                        self.tree
+                            .scripted_ime(&action, text.as_deref().unwrap_or(""), cursor)
+                    }
                     "text" => self.tree.type_text(text.as_deref().unwrap_or("")),
                     "key" if text.as_deref() == Some("Escape") => self.tree.escape(),
                     "key" => match text.as_deref().and_then(EditAction::clipboard_key) {

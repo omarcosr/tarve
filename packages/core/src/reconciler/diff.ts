@@ -99,6 +99,7 @@ function nodePropertiesChanged(old: NativeNode, node: NativeNode, nativeEdit = f
     || (old.scene3d !== node.scene3d && !sameValue(old.scene3d, node.scene3d))
     || (old.control !== node.control && !sameFields(old.control ?? {}, node.control ?? {}))
     || (old.aria !== node.aria && !sameValue(old.aria, node.aria))
+    || (old.textClient !== node.textClient && !sameValue(old.textClient, node.textClient))
     || (old.style !== node.style && !sameStyle(old.style, node.style));
 }
 

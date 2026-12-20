@@ -1,10 +1,33 @@
 use super::os_window::{
     AspectLimits, ModalHold, Ownership, WindowOs, WindowShape, ZoomStep, aspect_sizing,
-    client_mouse_message, close_with_owners, fit_aspect, monitor_work_area, popup_position,
-    reaches_content, validate_window_limits, validate_zoom, window_changes, zoom_key, zoom_step,
+    client_mouse_message, close_with_owners, fit_aspect, key_menu_held, monitor_work_area,
+    popup_position, reaches_content, validate_window_limits, validate_zoom, window_changes,
+    zoom_key, zoom_step,
 };
 use serde_json::json;
 use winit::keyboard::{Key, ModifiersState};
+
+#[test]
+fn f10_and_alt_open_no_native_menu_while_a_text_client_takes_raw_keys() {
+    // WM_SYSCOMMAND's SC_KEYMENU (its low four bits are Windows' own), and SC_CLOSE (Alt+F4).
+    let (key_menu, close) = (0xf100, 0xf060);
+    let alone = 0;
+    let access_key = isize::from(b'f');
+    let space = isize::from(b' ');
+    for lparam in [alone, access_key] {
+        assert!(key_menu_held(key_menu, lparam, true));
+        assert!(key_menu_held(key_menu | 0x3, lparam, true));
+        assert!(!key_menu_held(key_menu, lparam, false));
+    }
+    assert!(
+        !key_menu_held(key_menu, space, true),
+        "Alt+Space opens the window menu"
+    );
+    assert!(
+        !key_menu_held(close, alone, true),
+        "Alt+F4 closes the window"
+    );
+}
 
 #[test]
 fn window_limits_refuse_a_maximum_below_the_minimum_and_a_wild_ratio() {

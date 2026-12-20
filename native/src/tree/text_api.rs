@@ -32,6 +32,8 @@ pub(crate) fn byte_to_utf16(value: &str, index: usize) -> usize {
 pub(super) enum SelectionMark {
     Field(NodeKey, usize, usize),
     Static(String, usize, String, usize),
+    /// A text client's selection, as it reports it.
+    Client(NodeKey, usize, usize),
 }
 
 impl Tree {
@@ -375,7 +377,19 @@ impl Tree {
     /// keeps what it had) and for a password field.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn take_primary_selection(&mut self) -> Option<String> {
-        if self.text_dragging || self.static_text_dragging || self.primary_mark_holds() {
+        if self.text_dragging || self.static_text_dragging {
+            return None;
+        }
+        // A text client's selection is what it reports (`value`, `selection`).
+        if let Some((key, selection, text)) = self.text_client_selection() {
+            let mark = SelectionMark::Client(key, selection.anchor, selection.focus);
+            if self.primary_mark.as_ref() == Some(&mark) {
+                return None;
+            }
+            self.primary_mark = Some(mark);
+            return Some(text);
+        }
+        if self.primary_mark_holds() {
             return None;
         }
         let mark = if let Some(anchor) = self.selection_anchor {
@@ -427,6 +441,22 @@ impl Tree {
     /// events moving focus gave.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn primary_paste_target(&mut self) -> (Option<String>, Vec<Event>) {
+        // Over an editable text client (or what it draws): it takes focus and the text, at its
+        // caret, which the press reached it to move.
+        if let Some(id) = self
+            .hover_path()
+            .last()
+            .and_then(|id| self.text_client_around(id))
+            .filter(|id| self.editable_text_client(id) && !self.blocked(id))
+        {
+            let blurred = self.focus_with_visibility(&id, false);
+            let mut events = self.blur_events(blurred);
+            if self.focused.as_deref() != Some(id.as_str()) {
+                return (None, events);
+            }
+            events.extend(self.ime_finish());
+            return (Some(id), events);
+        }
         let Some(id) = self.hit_root(false).filter(|id| {
             self.text_field(id)
                 .is_some_and(|entry| !entry.node.read_only && !self.blocked(id))

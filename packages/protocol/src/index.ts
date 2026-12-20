@@ -594,7 +594,54 @@ export interface NativeNode {
   layout?: boolean;
   /** WAI-ARIA role, states, relations and live region, and the virtual accessible nodes of a custom-drawn node. */
   aria?: NativeAria;
+  /** An editor the app draws: typing, the IME, editing keys and the clipboard reach it as `textInput`, `composition` and `textCommand` events. */
+  textClient?: NativeTextClient;
 }
+/**
+ * A text client's state (`NativeNode.textClient`): an editor the app draws (a code or rich text
+ * editor), which Tarve types into with events instead of editing a value itself.
+ */
+export interface NativeTextClient {
+  /** The caret's box in the node's border box: where the IME puts its candidate window. */
+  caret?: { x: number; y: number; width: number; height: number };
+  /** Tab and Shift+Tab are commands (`insertTab`, `insertBacktab`) instead of moving focus. */
+  tab?: boolean;
+  /** It holds lines: assistive technology reads it as a multi-line text box. */
+  multiline?: boolean;
+  /** It takes no typing, composition, paste, cut or deletion: moves, selection and copy only. */
+  readOnly?: boolean;
+  /** The text assistive technology reads (for a large document, the lines around the caret). */
+  value?: string;
+  /** Where `value` starts in the document, UTF-16 (default 0). */
+  valueOffset?: number;
+  /** How long the document is, UTF-16 (default: `value`'s length). */
+  documentLength?: number;
+  /** The selection, in the document's UTF-16 offsets: where it started and where its caret is. */
+  selection?: { anchor: number; focus: number };
+  /**
+   * `value`'s lines (split at `\n`) as they show, in order: the text layout each is drawn from
+   * (its handle) placed at `x`, `y` in the node, `null` for one that does not show. Assistive
+   * technology finds each character there (a magnifier follows the caret).
+   */
+  lines?: ({ layout: number; x: number; y: number } | null)[];
+  /**
+   * `raw`: while it has focus, its keys reach it as they come (`textKey`, presses and releases) instead of
+   * commands. Tarve keeps the IME, open menus, Ctrl+Tab and Ctrl+Shift+Tab (focus moves on), the Menu key,
+   * the app's hotkeys and menu accelerators, and the system's keys.
+   */
+  keys?: "raw";
+}
+/**
+ * What a key, the edit menu or assistive technology asks of a text client. `extend` (Shift) moves
+ * the selection's end instead of the caret. Platform keys map to them (Ctrl+Left on Windows and
+ * Linux and Option+Left on macOS are `moveWordLeft`).
+ */
+export type TextCommand =
+  | "moveLeft" | "moveRight" | "moveUp" | "moveDown" | "moveWordLeft" | "moveWordRight"
+  | "moveLineStart" | "moveLineEnd" | "moveDocumentStart" | "moveDocumentEnd" | "movePageUp" | "movePageDown"
+  | "deleteBackward" | "deleteForward" | "deleteWordBackward" | "deleteWordForward" | "deleteToLineStart" | "deleteToLineEnd"
+  | "insertParagraph" | "insertLineBreak" | "insertTab" | "insertBacktab" | "submit"
+  | "selectAll" | "undo" | "redo" | "copy" | "cut" | "paste" | "setSelection";
 /** WAI-ARIA roles a node may take (`NativeAria.role`). */
 export type AriaRole =
   | "alert" | "alertdialog" | "application" | "article" | "banner" | "blockquote" | "button" | "caption" | "cell" | "checkbox"
@@ -975,10 +1022,11 @@ export type NativeCommand =
   | { type: "editAction"; action: EditMenuAction }
   /**
    * The app's first hotkey for `shortcut` (`registered`), or its last one gone, and again as `whileModal`
-   * changes: a key press that runs one does nothing else (no scroll, no click). `whileModal`: one also
-   * runs while a modal is open (then Escape no longer closes it).
+   * or `menuKey` changes: a key press that runs one does nothing else (no scroll, no click). `whileModal`:
+   * one also runs while a modal is open (then Escape no longer closes it). `menuKey`: they all open the
+   * menu bar (F10, the drawn bar's Alt access keys), so a text client taking raw keys gets the key instead.
    */
-  | { type: "hotkey"; shortcut: string; registered: boolean; whileModal?: boolean }
+  | { type: "hotkey"; shortcut: string; registered: boolean; whileModal?: boolean; menuKey?: boolean }
   | { type: "systemMedia"; session: NativeSystemMediaSession | null }
   /**
    * A system notification; its `notificationClick` carries the same `id` and `args`. `image` is an absolute path,
@@ -1017,6 +1065,8 @@ export type NativeCommand =
   | { type: "focus"; id: string; preventScroll?: boolean }
   /** Clears keyboard focus; with `id`, only when that node has it. */
   | { type: "blur"; id?: string }
+  /** Ends the IME's composition: `commit` types what it shows where it shows, else it is dropped. */
+  | { type: "endComposition"; commit: boolean }
   /** Screen readers speak `text` (a live region of the window), after what they are saying (`polite`, default) or at once (`assertive`). */
   | { type: "announce"; text: string; politeness?: "polite" | "assertive" }
   | { type: "capturePointer"; id: string | null }
@@ -1125,9 +1175,10 @@ export type NativeCommand =
    * `pointerType` (`mouse` by default, `touch`, `pen`): what moves and presses, as a finger's or a pen's input reaches the tree after the touch gestures (a tap is a move, a `down` and an `up`); `longPress` on a touch `down`: the finger was held still first (on text it selects the word).
    * `windowFocus`/`windowBlur`: the window becomes or stops being the active one, as when the system activates another (`windowFocus` events, `inactive` styles).
    * `wheel` is a plain delta; `scroll` a touchpad's pixels at the pointer, `phase` `start` beginning the gesture and `end` lifting it (overscroll springs back). `pinch`: a two-finger pinch step at the pointer, `delta` the scale change since the last one, `phase` `start`, `move` (by default), `end` or `cancel`.
-   * `key` `Copy`, `Cut` or `Paste` runs the clipboard as Ctrl+C, Ctrl+X or Ctrl+V does. `imePreedit` shows `text` composing in the focused field (an empty one ends the composition), `imeCommit` enters `text`, `imeCancel` drops the composition, as an IME does.
+   * `key` `Copy`, `Cut` or `Paste` runs the clipboard as Ctrl+C, Ctrl+X or Ctrl+V does.
+   * `imeEnable`, `imePreedit`, `imeCommit`, `imeCancel`, `imeDisable`: the IME's steps, as they reach the focused field or text client: `imePreedit` shows `text` composing (an empty one ends the composition) with the IME's caret or selection at `cursor` (UTF-8 bytes of `text`; at its end without one), `imeCommit` enters `text`, `imeCancel` drops the composition; `imeEnable` and `imeDisable` are the platform IME turning on and off for it.
    */
-  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "scroll" | "pinch" | "text" | "key" | "imePreedit" | "imeCommit" | "imeCancel" | "menu" | "dragOver" | "drop" | "dragLeave" | "windowFocus" | "windowBlur"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number; data?: NativeDragData; effects?: Exclude<DropEffect, "none">[]; pointerType?: "mouse" | "touch" | "pen"; longPress?: boolean; phase?: "start" | "move" | "end" | "cancel" }
+  | { type: "input"; action: "move" | "down" | "up" | "wheel" | "scroll" | "pinch" | "text" | "key" | "imeEnable" | "imePreedit" | "imeCommit" | "imeCancel" | "imeDisable" | "menu" | "dragOver" | "drop" | "dragLeave" | "windowFocus" | "windowBlur"; x?: number; y?: number; delta?: number; deltaX?: number; deltaY?: number; text?: string; button?: number; clickCount?: number; data?: NativeDragData; effects?: Exclude<DropEffect, "none">[]; pointerType?: "mouse" | "touch" | "pen"; longPress?: boolean; phase?: "start" | "move" | "end" | "cancel"; cursor?: [number, number] }
   /** Drags `id`'s data out to other apps while the press that started it is held; the picture under the pointer is `dragImage`, else `id` as it shows. Answered by `dragOut`. */
   | { type: "startDrag"; requestId: string; id: string; data: NativeDragData; dragImage?: NativeImageSource; effects?: Exclude<DropEffect, "none">[] };
 /**
@@ -1250,6 +1301,8 @@ export interface Snapshot {
   popupMenu?: PopupMenuSnapshot | null;
   /** The selection handles and toolbar of text a finger pressed, or null. */
   touchSelection?: TouchSelectionSnapshot | null;
+  /** The field or text client the IME composes in, whether the platform turned it on, and where its candidate window goes (window px); null with none. */
+  ime?: { target: string; enabled: boolean; cursorArea: { x: number; y: number; width: number; height: number } | null } | null;
 }
 /** Milliseconds of one phase over its recent samples (the last 600 frames or updates). */
 export interface PhaseSummary { count: number; p50: number; p95: number; p99: number; max: number }
@@ -1458,6 +1511,24 @@ type NativeEventBody =
   | { type: "key"; id: string; key: string }
   /** A focused `reportSelection` field's selection or caret moved (UTF-16 offsets). */
   | { type: "selectionChange"; id: string; start: number; end: number; direction: SelectionDirection }
+  /**
+   * Text typed into a text client, or committed by the IME: it replaces `range` (document UTF-16
+   * offsets) when it has one, else the open composition, else the selection.
+   */
+  | { type: "textInput"; id: string; text: string; range?: [number, number] }
+  /**
+   * The IME's composition in a text client (`text` empty: it ended); `cursor` its caret or
+   * selection in `text` (UTF-16), null when it shows none; `range` (document UTF-16 offsets), when
+   * it has one, the text it composes over.
+   */
+  | { type: "composition"; id: string; text: string; cursor: [number, number] | null; range?: [number, number] }
+  /** An editing command for a text client: `text` for `paste` (the clipboard's), `anchor` and `focus` for `setSelection` (UTF-16 offsets of its `value`). */
+  | { type: "textCommand"; id: string; command: TextCommand; extend: boolean; text?: string; anchor?: number; focus?: number }
+  /**
+   * A key going down or up in a text client taking raw keys (`keys: "raw"`), named as `keyboard` events name it;
+   * `text`: what a key going down types (none with Ctrl or Meta held, or for a key that types no character).
+   */
+  | { type: "textKey"; id: string; phase: "down" | "up"; key: string; code: string; text?: string; repeat: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
   | { type: "pointer"; phase: "down" | "up" | "wheel"; id: string | null; x: number; y: number; button?: number; deltaX?: number; deltaY?: number; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }
   /**
    * `shortcut` names the press as app hotkeys match it (`Ctrl+/` for a Russian layout's `.` on the
@@ -1480,8 +1551,11 @@ type NativeEventBody =
   | { type: "typeAhead"; id: string; query: string; target: string }
   /** An `image` node's source failed to load or decode. */
   | { type: "imageError"; id: string; src: string; message: string }
-  /** `fallback`: the US key's name, matched when `shortcut` (the layout's own) has no hotkey. `modal`: a modal is open. */
-  | { type: "shortcut"; shortcut: string; fallback?: string; modal?: boolean }
+  /**
+   * `fallback`: the US key's name, matched when `shortcut` (the layout's own) has no hotkey. `modal`: a modal is open.
+   * `rawKeys`: a text client taking raw keys has focus (the menu bar's F10 and Alt access keys run nothing).
+   */
+  | { type: "shortcut"; shortcut: string; fallback?: string; modal?: boolean; rawKeys?: boolean }
   /** `fatal: false`: the app stays usable (window finish such as corners); `ready` does not fail. `fatal: true`: it ended the window (`closed` follows). */
   | { type: "error"; message: string; fatal?: boolean }
   | { type: "inspect"; requestId: string; snapshot: Snapshot }

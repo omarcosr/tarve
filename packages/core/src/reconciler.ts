@@ -16,6 +16,7 @@ import {
 } from "./lifecycle";
 import { openExternal } from "./bridge";
 import { compileInline, type InlineContext, type InlineLabel } from "./inline-text";
+import { nativeTextClient } from "./text-layout";
 import type { MediaRequest } from "./media-element";
 import { labelControl, labelText, textOf, type FormContext, type LabelActivation } from "./html-elements";
 import { View } from "./components/layout";
@@ -126,13 +127,15 @@ const HANDLER_FLAGS = [
 ] as const;
 /** `NODE_KEYS`' mark of a prop `setAria` writes to the node's `aria`. */
 const ARIA = "\0aria";
+/** `NODE_KEYS`' mark of `textClient`, written as `nativeTextClient` gives it. */
+const TEXT_CLIENT = "\0textClient";
 
 /**
  * The node key each prop above writes. Written by key, not `node.name = …`: JavaScriptCore gives
  * every node a compile creates a slot per property name written to it by name, set or not, so a
  * prop few nodes carry would make them all bigger.
  */
-const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS, ...ARIA_PROPS.map(key => [key, ARIA] as const)]);
+const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS, ...ARIA_PROPS.map(key => [key, ARIA] as const), ["textClient", TEXT_CLIENT] as const]);
 /** Deletes the entries of `map` past its first `size` (the ones set since it had that many). */
 function trimMap(map: Map<string, unknown>, size: number): void {
   if (map.size <= size) return;
@@ -1201,8 +1204,8 @@ export function compileTree(
     if (p.onPointerMove || p.onPointerLeave) node.reportPointer = true;
     if (nodeHandlers) markEventFlags(node, nodeHandlers);
     // `focusable` on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
-    // the app, and Enter/Space are no clicks.
-    if (p.focusable === true && FOCUS_TARGET_KINDS.has(nativeType)) {
+    // the app, and Enter/Space are no clicks. A text client takes it too.
+    if ((p.focusable === true || p.textClient !== undefined) && FOCUS_TARGET_KINDS.has(nativeType)) {
       node.focusTarget = true;
       if (p.autoFocus === true && !p.disabled) autoFocus.push(id);
     }
@@ -1253,6 +1256,7 @@ export function compileTree(
       const value = p[key];
       if (target === key) { if (value !== undefined) optional[key] = value; }
       else if (target === ARIA) { if (value !== undefined) setAria(node, key, value); }
+      else if (target === TEXT_CLIENT) { if (value !== undefined) optional[key] = nativeTextClient(value); }
       else if (value && p[target] === undefined) optional[target] = true;
     }
     if (p.submitOnEnter !== undefined) node.submitOnEnter = p.submitOnEnter === true;

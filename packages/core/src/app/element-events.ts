@@ -1,5 +1,5 @@
 import type { NativeEvent, NativePointerDetail } from "../protocol";
-import type { DataDropEvent, ElementContextMenuEvent, ElementPointerEvent, ElementWheelEvent, PastePayload } from "../jsx-runtime";
+import type { DataDropEvent, ElementContextMenuEvent, ElementPointerEvent, ElementWheelEvent, PastePayload, TextCommandEvent, TextKeyEvent } from "../jsx-runtime";
 import type { Handlers } from "../reconciler";
 import { surfaceEvent } from "../surface";
 import { eventBytes } from "../bridge/bytes";
@@ -38,6 +38,24 @@ function dataDropEvent(event: Extract<NativeEvent, { type: "dataDrop" }>): DataD
     ...(event.urls ? { urls: [...event.urls] } : {}),
     ...(event.paths ? { paths: [...event.paths] } : {}),
     ...(event.image ? { image: { width: event.image.width, height: event.image.height, rgba: eventBytes(event.image.rgba) } } : {}),
+  };
+}
+
+/** A text client's command as `onTextCommand` gets it: what goes with it only where it has any. */
+function textCommandEvent(event: Extract<NativeEvent, { type: "textCommand" }>): TextCommandEvent {
+  return {
+    command: event.command, extend: event.extend,
+    ...(event.text !== undefined ? { text: event.text } : {}),
+    ...(event.anchor !== undefined && event.focus !== undefined ? { selection: { anchor: event.anchor, focus: event.focus } } : {}),
+  };
+}
+
+/** A raw key as `onTextKey` gets it: `text` only where the key types some. */
+function textKeyEvent(event: Extract<NativeEvent, { type: "textKey" }>): TextKeyEvent {
+  return {
+    phase: event.phase, key: event.key, code: event.code,
+    ...(event.text !== undefined ? { text: event.text } : {}),
+    repeat: event.repeat, ctrlKey: event.ctrlKey, altKey: event.altKey, shiftKey: event.shiftKey, metaKey: event.metaKey,
   };
 }
 
@@ -206,6 +224,13 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
         break;
       case "key": run("key", handlers?.onKeyDown as never, event.key); break;
       case "selectionChange": run("selectionChange", handlers?.onSelectionChange as never, { start: event.start, end: event.end, direction: event.direction }); break;
+      case "textInput": run("textInput", handlers?.onTextInput as never, event.range ? { text: event.text, range: { start: event.range[0], end: event.range[1] } } : { text: event.text }); break;
+      case "composition": run("composition", handlers?.onComposition as never, {
+        text: event.text, cursor: event.cursor ? { start: event.cursor[0], end: event.cursor[1] } : null,
+        ...(event.range ? { range: { start: event.range[0], end: event.range[1] } } : {}),
+      }); break;
+      case "textCommand": if (handlers?.onTextCommand) run("textCommand", handlers.onTextCommand as never, textCommandEvent(event)); break;
+      case "textKey": if (handlers?.onTextKey) run("textKey", handlers.onTextKey as never, textKeyEvent(event)); break;
       case "blur": run("blur", handlers?.onBlur); break;
       case "focus": run("focus", handlers?.onFocus); break;
       case "focusEnter": run("focusEnter", handlers?.onFocusEnter as never, { target: event.target, relatedTarget: event.relatedTarget ?? null }); break;

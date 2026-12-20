@@ -14,6 +14,8 @@ import {
   View,
   Window,
   createApp,
+  layoutText,
+  type TextLayoutStyle,
 } from "../packages/core/src/index";
 
 let email = "initial@example.com";
@@ -29,6 +31,13 @@ let barPresses = 0;
 let heldBarFocused = false;
 let menuOpen = false;
 
+// An editor the app draws: two lines of a 900-unit document starting at 300, its selection in
+// the document's offsets, each line drawn from a text layout.
+const editorStyle: TextLayoutStyle = { fontSize: 14, lineHeight: 1.5, fontFamily: "sans-serif", whiteSpace: "pre" };
+const editorLines = ["line 41", "line 42 text"];
+const editorLayouts = editorLines.map(line => layoutText(line, { style: editorStyle }));
+let editorSelection = { anchor: 308, focus: 315 };
+
 const gridRows = [
   { id: "alpha", name: "Alpha row" },
   { id: "beta", name: "Beta row" },
@@ -36,7 +45,7 @@ const gridRows = [
 
 function App() {
   return (
-    <Window title="Tarve Accessibility Smoke" width={760} height={860} minWidth={640} minHeight={560} position="center">
+    <Window title="Tarve Accessibility Smoke" width={760} height={930} minWidth={640} minHeight={560} position="center">
       <Column padding={24} gap={16} style={{ width: "100%", height: "100%" }}>
         <Text size={24} weight={700}>Accessibility smoke</Text>
 
@@ -51,6 +60,15 @@ function App() {
         <Field id="a11y-notes-field" label="Notes" description="Multiline bidirectional text." required>
           <TextArea id="a11y-notes" value={notes} onChange={(value) => { notes = value; }} style={{ height: 110 }} />
         </Field>
+
+        <View id="a11y-editor" aria-label="Smoke editor" style={{ height: 50, shrink: 0, background: "#20232a" }}
+          textClient={{ caret: { x: 4, y: 25, width: 1, height: 21 }, multiline: true, value: editorLines.join("\n"), valueOffset: 300, documentLength: 900,
+            selection: editorSelection, lines: editorLayouts.map((layout, index) => ({ layout, x: 4, y: 4 + index * 21 })) }}
+          onTextCommand={(event) => { if (event.command === "setSelection" && event.selection) editorSelection = event.selection; }}>
+          {editorLines.map((line, index) => (
+            <Text key={index} color="#d4d4d4" style={{ ...editorStyle, position: "absolute", left: 4, top: 4 + index * 21 }}>{line}</Text>
+          ))}
+        </View>
 
         <Button id="a11y-open-dialog" onClick={() => { dialogOpen = true; }}>
           Open accessibility dialog

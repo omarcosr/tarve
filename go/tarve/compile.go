@@ -611,7 +611,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		keys, autoFocus, disabled                   bool
 		drop, fileDrop, size, pointer, closeHandle  bool
 		selection, focusWithin, typeAhead, dataDrop bool
-		paste                                       bool
+		paste, textClient                           bool
 		hasDropTarget, hasFileDropTarget            bool
 		hasDataDropTarget                           bool
 		pointerHandlers                             int
@@ -642,6 +642,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		case "focusable":
 			notFocusable, focusableTrue = v == false, v == true
 			setField(k, v)
+		case "textClient":
+			textClient = true
+			setField(k, textClientValue(v))
 		case "autoFocus":
 			autoFocus = v == true
 		case "keepFocus":
@@ -916,8 +919,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		node.set("reportPaste", true)
 	}
 	// focusable on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
-	// the app, and Enter/Space are no clicks.
-	focusTarget := focusableTrue && focusTargetKinds[kind]
+	// the app, and Enter/Space are no clicks. A text client takes it too.
+	focusTarget := (focusableTrue || textClient) && focusTargetKinds[kind]
 	if focusTarget {
 		node.set("focusTarget", true)
 		if autoFocus && !disabled {

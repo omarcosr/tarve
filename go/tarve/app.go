@@ -435,6 +435,12 @@ func startWindow(view func() Child, options Options, bridge nativeBridge, host *
 		}
 		a.plugins = plugins
 	}
+	// The app's fonts, which text layouts made by the first view (before its window registers
+	// them) lay out with as well. One that cannot be read fails the start, as it did.
+	fonts, fontErr := a.fontFaces()
+	if fontErr == nil && len(fonts) > 0 && host == nil {
+		setTextLayoutFonts(fonts)
+	}
 	tree, err := a.compileView()
 	if err != nil {
 		a.endLifecycle()
@@ -462,9 +468,13 @@ func startWindow(view func() Child, options Options, bridge nativeBridge, host *
 	}
 	doc := a.encodeDocument(tree)
 	trace("encoded")
-	fonts, err := a.fontFaces()
+	err = fontErr
 	if err == nil {
 		err = startBridge(bridge, doc, a.windowIcon, fonts)
+		// Native registered them as it started.
+		if len(fonts) > 0 {
+			setTextLayoutFonts(nil)
+		}
 	}
 	a.windowIcon = nil
 	if err != nil {
@@ -1378,10 +1388,10 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		if fallback, ok := ev["fallback"].(string); ok && len(a.hotkeys[name]) == 0 {
 			name = fallback
 		}
-		modal := ev["modal"] == true
+		modal, rawKeys := ev["modal"] == true, ev["rawKeys"] == true
 		succeeded := false
 		for _, h := range append([]*hotkey{}, a.hotkeys[name]...) {
-			if modal && !h.whileModal {
+			if (modal && !h.whileModal) || (rawKeys && h.menuKey) {
 				continue
 			}
 			if a.invoke("hotkey", name, h.run) {
@@ -1751,6 +1761,19 @@ func (a *App) Blur(id ...string) {
 	a.sendAfterRender(c)
 }
 
+// CommitComposition ends the IME's composition where it shows (a text client gets onComposition
+// with empty text, then onTextInput with what it showed; a field takes it as typed), as focus
+// leaving does: before an editor's own change (a find and replace, a save) touches the text.
+func (a *App) CommitComposition() {
+	a.sendAfterRender(S{"type": "endComposition", "commit": true})
+}
+
+// CancelComposition drops the IME's composition (a text client gets onComposition with empty
+// text; a field shows what it had).
+func (a *App) CancelComposition() {
+	a.sendAfterRender(S{"type": "endComposition", "commit": false})
+}
+
 // TextSelection is where a text field's selection is (DOM selectionStart, selectionEnd,
 // selectionDirection): UTF-16 offsets into its value, as the TypeScript API and the DOM count
 // them (utf16.Encode([]rune(value)) indexes them). Direction is "forward", "backward" or "none".
@@ -1952,20 +1975,27 @@ type HotkeyOptions struct {
 	WhileModal bool
 }
 
+// hotkey is a registered hotkey: menuKey opens the menu bar (F10, an Alt access key), so a text
+// client taking raw keys gets the key instead.
 type hotkey struct {
-	run        func()
-	whileModal bool
+	run                 func()
+	whileModal, menuKey bool
 }
 
 // RegisterHotkey runs handler on the shortcut, instead of the key's own action (a scroll, a
 // click), not while a modal is open unless options say WhileModal; the returned func removes it.
 // On a non-Latin layout a key also means the US key at its place.
 func (a *App) RegisterHotkey(shortcut string, handler func(), options ...HotkeyOptions) func() {
-	name := NormalizeHotkey(shortcut)
 	entry := &hotkey{run: handler}
 	for _, o := range options {
 		entry.whileModal = entry.whileModal || o.WhileModal
 	}
+	return a.addHotkey(shortcut, entry)
+}
+
+// addHotkey runs entry on the shortcut; the returned func removes it.
+func (a *App) addHotkey(shortcut string, entry *hotkey) func() {
+	name := NormalizeHotkey(shortcut)
 	was := a.nativeHotkey(name)
 	a.hotkeys[name] = append(a.hotkeys[name], entry)
 	a.tellNativeHotkey(name, was)
@@ -1982,14 +2012,16 @@ func (a *App) RegisterHotkey(shortcut string, handler func(), options ...HotkeyO
 	}
 }
 
-// nativeHotkeyState is what native knows of a shortcut's hotkeys: whether it has any, and whether
-// one of them runs while a modal is open.
-type nativeHotkeyState struct{ registered, whileModal bool }
+// nativeHotkeyState is what native knows of a shortcut's hotkeys: whether it has any, whether
+// one of them runs while a modal is open, and whether they all open the menu bar.
+type nativeHotkeyState struct{ registered, whileModal, menuKey bool }
 
 func (a *App) nativeHotkey(name string) nativeHotkeyState {
 	state := nativeHotkeyState{registered: len(a.hotkeys[name]) > 0}
+	state.menuKey = state.registered
 	for _, h := range a.hotkeys[name] {
 		state.whileModal = state.whileModal || h.whileModal
+		state.menuKey = state.menuKey && h.menuKey
 	}
 	return state
 }
@@ -2004,6 +2036,9 @@ func (a *App) tellNativeHotkey(name string, was nativeHotkeyState) {
 	command := S{"type": "hotkey", "shortcut": name, "registered": now.registered}
 	if now.whileModal {
 		command["whileModal"] = true
+	}
+	if now.menuKey {
+		command["menuKey"] = true
 	}
 	a.sendPublic(command)
 }

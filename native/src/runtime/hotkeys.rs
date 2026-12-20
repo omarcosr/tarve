@@ -5,24 +5,32 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Each shortcut with a hotkey, and whether one of its hotkeys also runs while a modal is open.
+/// Each shortcut with a hotkey: whether one of its hotkeys also runs while a modal is open, and
+/// whether they all open the menu bar (`menuKey`: F10 and the drawn bar's Alt access keys).
 #[derive(Default)]
-pub(crate) struct Hotkeys(HashMap<String, bool>);
+pub(crate) struct Hotkeys(HashMap<String, (bool, bool)>);
 
 impl Hotkeys {
     /// The app's hotkeys for `shortcut`: some (`registered`), one of them running while a modal is
-    /// open (`while_modal`), or none.
-    pub(crate) fn set(&mut self, shortcut: String, registered: bool, while_modal: bool) {
+    /// open (`while_modal`), all of them opening the menu bar (`menu_key`), or none.
+    pub(crate) fn set(
+        &mut self,
+        shortcut: String,
+        registered: bool,
+        while_modal: bool,
+        menu_key: bool,
+    ) {
         if registered {
-            self.0.insert(shortcut, while_modal);
+            self.0.insert(shortcut, (while_modal, menu_key));
         } else {
             self.0.remove(&shortcut);
         }
     }
 
     /// Whether the key press that sends `shortcut` (a `shortcut` event) runs a hotkey, matched
-    /// as the app matches it: by its name, else by its US key (`fallback`), and not while a
-    /// `modal` holds it unless one of the hotkeys runs then too.
+    /// as the app matches it: by its name, else by its US key (`fallback`), not while a `modal`
+    /// holds it unless one of the hotkeys runs then too, and not one opening the menu bar while
+    /// a text client takes the keys as they come (`rawKeys`).
     pub(crate) fn runs(&self, shortcut: &Value) -> bool {
         if self.0.is_empty() {
             return false;
@@ -33,9 +41,12 @@ impl Hotkeys {
                 .and_then(Value::as_str)
                 .and_then(|name| self.0.get(name))
         };
+        let flag = |field: &str| shortcut.get(field) == Some(&true.into());
         hotkey("shortcut")
             .or_else(|| hotkey("fallback"))
-            .is_some_and(|&while_modal| while_modal || shortcut.get("modal") != Some(&true.into()))
+            .is_some_and(|&(while_modal, menu_key)| {
+                (while_modal || !flag("modal")) && !(menu_key && flag("rawKeys"))
+            })
     }
 }
 
@@ -53,14 +64,14 @@ mod tests {
         .unwrap();
         assert!(matches!(
             command,
-            Command::Hotkey { shortcut, registered: true, while_modal: true } if shortcut == "Ctrl+K"
+            Command::Hotkey { shortcut, registered: true, while_modal: true, menu_key: false } if shortcut == "Ctrl+K"
         ));
         let command =
             Command::from_json(br#"{"type":"hotkey","shortcut":"Space","registered":false}"#)
                 .unwrap();
         assert!(matches!(
             command,
-            Command::Hotkey { shortcut, registered: false, while_modal: false } if shortcut == "Space"
+            Command::Hotkey { shortcut, registered: false, while_modal: false, menu_key: false } if shortcut == "Space"
         ));
     }
 
@@ -69,10 +80,10 @@ mod tests {
         let mut hotkeys = Hotkeys::default();
         let space = json!({"type":"shortcut", "shortcut":"Space"});
         assert!(!hotkeys.runs(&space));
-        hotkeys.set("Space".into(), true, false);
+        hotkeys.set("Space".into(), true, false, false);
         assert!(hotkeys.runs(&space));
         assert!(!hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Shift+Space"})));
-        hotkeys.set("Space".into(), false, false);
+        hotkeys.set("Space".into(), false, false, false);
         assert!(!hotkeys.runs(&space));
     }
 
@@ -80,19 +91,38 @@ mod tests {
     fn the_us_key_matches_when_the_layouts_own_has_no_hotkey() {
         let mut hotkeys = Hotkeys::default();
         let cyrillic_l = json!({"type":"shortcut", "shortcut":"Ctrl+Д", "fallback":"Ctrl+L"});
-        hotkeys.set("Ctrl+L".into(), true, false);
+        hotkeys.set("Ctrl+L".into(), true, false, false);
         assert!(hotkeys.runs(&cyrillic_l));
-        hotkeys.set("Ctrl+L".into(), false, false);
+        hotkeys.set("Ctrl+L".into(), false, false, false);
         assert!(!hotkeys.runs(&cyrillic_l));
     }
 
     #[test]
     fn a_modal_holds_a_hotkey_unless_it_runs_while_modal() {
         let mut hotkeys = Hotkeys::default();
-        hotkeys.set("Ctrl+S".into(), true, false);
-        hotkeys.set("Ctrl+K".into(), true, true);
+        hotkeys.set("Ctrl+S".into(), true, false, false);
+        hotkeys.set("Ctrl+K".into(), true, true, false);
         assert!(!hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+S", "modal":true})));
         assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+K", "modal":true})));
         assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+S"})));
+    }
+
+    #[test]
+    fn the_menu_bars_keys_run_nothing_while_a_text_client_takes_raw_keys() {
+        let command = Command::from_json(
+            br#"{"type":"hotkey","shortcut":"F10","registered":true,"menuKey":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Hotkey { shortcut, registered: true, while_modal: false, menu_key: true }
+                if shortcut == "F10"
+        ));
+        let mut hotkeys = Hotkeys::default();
+        hotkeys.set("F10".into(), true, false, true);
+        hotkeys.set("Ctrl+S".into(), true, false, false);
+        assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"F10"})));
+        assert!(!hotkeys.runs(&json!({"type":"shortcut", "shortcut":"F10", "rawKeys":true})));
+        assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+S", "rawKeys":true})));
     }
 }

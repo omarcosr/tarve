@@ -1112,6 +1112,35 @@ fn a_tab_is_as_wide_after_tabs_of_other_fonts_as_in_a_fresh_engine() {
     }
 }
 
+/// CSS tab stops: a tab reaches the next multiple of `tabSize` spaces from its line's start, so
+/// what follows lines up whatever came before the tab, in a text and a field alike.
+#[test]
+fn a_tab_reaches_the_next_tab_stop_in_texts_and_fields_alike() {
+    let mut engine = TextEngine::new();
+    for kind in ["text", "input", "textarea"] {
+        let mut x_of = |text: &str| {
+            let mut node: Node = serde_json::from_value(serde_json::json!({
+                "id":"tabbed", "kind":kind, "text":text,
+                // Stops every 8 spaces (the default `tabSize`): further than "abc".
+                "style":{"fontSize":16, "whiteSpace":"pre"}
+            }))
+            .unwrap();
+            if kind != "text" {
+                node.extra_mut().value = Some(text.to_string());
+            }
+            engine.prepare(&node);
+            engine.measure(node.key, None);
+            engine
+                .caret_rect(node.key, text.find('X').unwrap(), None)
+                .unwrap()
+                .x0
+        };
+        let (short, long) = (x_of("a\tX"), x_of("abc\tX"));
+        assert!((short - long).abs() < 0.01, "{kind}: {short} vs {long}");
+        assert!(x_of("abcdefg\tX") > short + 1.0, "{kind}: the next stop");
+    }
+}
+
 #[test]
 fn a_long_text_shapes_again_only_when_its_content_or_style_changes() {
     let long = |word: &str| -> String { (0..3_000).map(|i| format!("{word} {i}\n")).collect() };

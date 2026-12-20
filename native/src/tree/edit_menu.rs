@@ -834,6 +834,9 @@ impl Tree {
         if self.edit_menu_open() || self.popup_menu_open() {
             return Some(vec![]);
         }
+        if let Some(events) = self.text_client_clipboard(action, clipboard) {
+            return events;
+        }
         match action {
             EditAction::Paste => {
                 let text = clipboard.text().filter(|text| !text.is_empty())?;

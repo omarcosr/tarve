@@ -139,22 +139,22 @@ fn scripted_pinch_steps_report_their_phase_and_a_cumulative_scale() {
 fn scripted_ime_steps_compose_in_the_focused_field_and_commit_or_cancel() {
     let mut tree = field("ab");
 
-    assert!(tree.scripted_ime("imePreedit", "か").is_empty());
+    assert!(tree.scripted_ime("imePreedit", "か", None).is_empty());
     assert_eq!(tree.ime_display_text().as_deref(), Some("abか"));
-    assert!(tree.scripted_ime("imePreedit", "かん").is_empty());
+    assert!(tree.scripted_ime("imePreedit", "かん", None).is_empty());
     assert_eq!(tree.ime_display_text().as_deref(), Some("abかん"));
     assert_eq!(value(&tree), "ab", "a composition is no change yet");
 
-    let events = tree.scripted_ime("imeCommit", "漢");
+    let events = tree.scripted_ime("imeCommit", "漢", None);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "change");
     assert_eq!(events[0]["value"], "ab漢");
     assert_eq!(value(&tree), "ab漢");
     assert_eq!(tree.ime_display_text(), None);
 
-    tree.scripted_ime("imePreedit", "じ");
+    tree.scripted_ime("imePreedit", "じ", None);
     assert_eq!(tree.ime_display_text().as_deref(), Some("ab漢じ"));
-    assert!(tree.scripted_ime("imeCancel", "").is_empty());
+    assert!(tree.scripted_ime("imeCancel", "", None).is_empty());
     assert_eq!(tree.ime_display_text(), None);
     assert_eq!(value(&tree), "ab漢");
     // The caret is back where the composition began.
@@ -172,13 +172,13 @@ fn scripted_ime_steps_compose_again_in_a_field_focus_came_back_to() {
     let mut tree = Tree::new(root(vec![input("a"), input("b")]));
     tree.compute(240.0, 140.0).unwrap();
     let _ = tree.focus("a");
-    tree.scripted_ime("imePreedit", "x");
+    tree.scripted_ime("imePreedit", "x", None);
     // Focus leaving commits the composition there.
     let _ = tree.focus("b");
     let _ = tree.focus("a");
-    tree.scripted_ime("imePreedit", "y");
+    tree.scripted_ime("imePreedit", "y", None);
     assert_eq!(tree.ime_display_text().as_deref(), Some("xy"));
-    tree.scripted_ime("imeCommit", "y");
+    tree.scripted_ime("imeCommit", "y", None);
     assert_eq!(tree.entries["a"].node.extra().value.as_deref(), Some("xy"));
 }
 

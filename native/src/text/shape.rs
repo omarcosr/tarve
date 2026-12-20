@@ -265,11 +265,13 @@ impl TextEngine {
         offset: Option<(usize, bool)>,
     ) -> Layout<TextBrush> {
         // A tab has no glyph (fonts draw it as a missing-glyph box): shape it as a
-        // space, one byte as well so offsets stay those of `content`, widened to
-        // `tabSize` spaces (CSS `tab-size`, default 8).
-        let tab_spacing = content
-            .contains('\t')
-            .then(|| self.space_advance(node) * (node.number("tabSize", 8.0).max(1.0) - 1.0));
+        // space, one byte as well so offsets stay those of `content`, widened to the
+        // next tab stop, every `tabSize` spaces from its line's start (CSS `tab-size`,
+        // default 8).
+        let tab_spacing = content.contains('\t').then(|| {
+            let space = self.space_advance(node);
+            (space * node.number("tabSize", 8.0).max(1.0), space)
+        });
         let tabs: Vec<usize> = if tab_spacing.is_some() {
             content
                 .match_indices('\t')
@@ -322,33 +324,43 @@ impl TextEngine {
     }
 }
 
-/// Shapes `content` (tabs already spaces; their indices and extra spacing in `tabs`) with the
-/// node's text style, rich spans and runs. A free function so worker threads shape with their own contexts.
+/// Shapes `content` (tabs already spaces; the distance between tab stops, a space's advance and
+/// their indices in `tabs`) with the node's text style, rich spans and runs. A free function so
+/// worker threads shape with their own contexts.
 pub(super) fn shape_text(
     fonts: &mut FontContext,
     context: &mut LayoutContext<TextBrush>,
     node: &Node,
     content: &str,
     window: RunWindow,
-    tabs: Option<(f32, Vec<usize>)>,
+    tabs: Option<((f32, f32), Vec<usize>)>,
     offset: Option<(usize, bool)>,
 ) -> Layout<TextBrush> {
     let runs = window_runs(node, content, window);
     let chips = text_chips(&runs);
+    let mut tab_spacing: Vec<(usize, f32)> = Vec::new();
     let shape = |fonts: &mut FontContext,
                  context: &mut LayoutContext<TextBrush>,
+                 tab_spacing: &[(usize, f32)],
                  padding: &[(Range<usize>, ChipSpacing)]| {
         build_layout(
             fonts,
             context,
             node,
             (content, &runs),
-            tabs.as_ref(),
+            tab_spacing,
             offset,
             padding,
         )
     };
-    let mut layout = shape(fonts, context, &[]);
+    let mut layout = shape(fonts, context, &[], &[]);
+    if let Some((stops, tabs)) = &tabs {
+        // Where each tab starts on its line decides how far it reaches: measured as plain
+        // spaces, then shaped again widened to their stops.
+        layout.break_all_lines(None);
+        tab_spacing = tab_stops(&layout, tabs, *stops);
+        layout = shape(fonts, context, &tab_spacing, &[]);
+    }
     if chips.is_empty() {
         return layout;
     }
@@ -361,7 +373,46 @@ pub(super) fn shape_text(
     if padding.is_empty() {
         return layout;
     }
-    shape(fonts, context, &padding)
+    shape(fonts, context, &tab_spacing, &padding)
+}
+
+/// CSS tab stops: the extra spacing that takes each tab (index in `tabs`, a space in `layout`,
+/// broken only at its line breaks) to the next multiple of `interval` from its line's start, or
+/// the one after when that is less than half a `space` away.
+fn tab_stops(
+    layout: &Layout<TextBrush>,
+    tabs: &[usize],
+    (interval, space): (f32, f32),
+) -> Vec<(usize, f32)> {
+    let mut spacing = Vec::with_capacity(tabs.len());
+    let half_space = space / 2.0;
+    for line in layout.lines() {
+        let range = line.text_range();
+        let first = tabs.partition_point(|&tab| tab < range.start);
+        if tabs.get(first).is_none_or(|&tab| tab >= range.end) {
+            continue;
+        }
+        // The line's clusters in text order: how far each tab is from the line's start.
+        let mut clusters: Vec<(usize, f32)> = line
+            .runs()
+            .flat_map(|run| run.clusters())
+            .map(|cluster| (cluster.text_range().start, cluster.advance()))
+            .collect();
+        clusters.sort_unstable_by_key(|(start, _)| *start);
+        let mut pen = 0.0f32;
+        let mut next = first;
+        for (start, advance) in clusters {
+            if tabs.get(next) == Some(&start) {
+                let stop = (((pen + half_space) / interval).floor() + 1.0) * interval;
+                spacing.push((start, stop - pen - advance));
+                pen = stop;
+                next += 1;
+            } else {
+                pen += advance;
+            }
+        }
+    }
+    spacing
 }
 
 /// `shape_text` with the extra letter spacing that keeps padded run boxes clear (`chip_padding`).
@@ -370,7 +421,7 @@ fn build_layout(
     context: &mut LayoutContext<TextBrush>,
     node: &Node,
     (content, runs): (&str, &[TextRun<'_>]),
-    tabs: Option<&(f32, Vec<usize>)>,
+    tabs: &[(usize, f32)],
     offset: Option<(usize, bool)>,
     padding: &[(Range<usize>, ChipSpacing)],
 ) -> Layout<TextBrush> {
@@ -442,14 +493,12 @@ fn build_layout(
             (node.font_size(14.0), line_height),
         );
     }
-    if let Some((spacing, tabs)) = tabs {
-        let base = node.style["letterSpacing"].as_f64().unwrap_or(0.0) as f32;
-        for &index in tabs {
-            builder.push(
-                StyleProperty::LetterSpacing(base + spacing),
-                index..index + 1,
-            );
-        }
+    for &(index, spacing) in tabs {
+        let base = letter_spacing_at(node, runs, index);
+        builder.push(
+            StyleProperty::LetterSpacing(base + spacing),
+            index..index + 1,
+        );
     }
     for (range, amount) in padding {
         let base = letter_spacing_at(node, runs, range.start);

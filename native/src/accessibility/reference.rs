@@ -306,6 +306,16 @@ fn build(
             }
             _ => {}
         }
+        if let Some(client) = tarve_node.extra().text_client.as_deref() {
+            let origin = tree.visible_rect(native_id).map(|rect| (rect.x0, rect.y0));
+            builder.text_client(
+                native_id,
+                (client, origin),
+                &mut node,
+                &mut children,
+                &mut nodes,
+            );
+        }
 
         if !children.is_empty() {
             node.set_children(children);
@@ -399,6 +409,9 @@ fn build(
                 if tree.user_select_mode(native_id) != crate::tree::UserSelectMode::None {
                     node.add_action(Action::SetTextSelection);
                 }
+            }
+            if tarve_node.extra().text_client.is_some() {
+                node.add_action(Action::SetTextSelection);
             }
             if matches!(tarve_node.kind.as_str(), "slider" | "splitter") {
                 node.add_action(Action::SetValue);
@@ -563,6 +576,13 @@ fn row(index: usize, step: usize) -> serde_json::Value {
             "control":{"role":"tab","label":label,"selected":changed},"children":[]}),
     };
     let mut children = vec![content];
+    // An editor the app draws: its value read as a text box's.
+    if index % 16 == 13 {
+        children.push(json!({"id":id("client"),"kind":"view","focusTarget":true,
+            "textClient":{"multiline":true,"readOnly":read_only,"value":notes,
+                "selection":{"anchor":1,"focus":3 + step % 5}},
+            "style":{"width":160,"height":20},"children":[]}));
+    }
     if index % 16 == 12 {
         children.insert(
             0,
