@@ -90,6 +90,7 @@ export const SCENARIOS: Scenario[] = [
   bun("css-layout", "scripts/css-layout-parity.ts", ["layout", "parity"], { ...ex, args: ["check"], script: "test:css-layout" }),
   bun("canvas", "scripts/canvas-parity.ts", ["canvas", "parity"], { ...ex, args: ["check"], script: "test:canvas" }),
   bun("remote-image", "scripts/smoke-remote-image.tsx", ["image", "network"], { script: "smoke:remote-image" }),
+  bun("maps", "plugins/maps/scripts/smoke.tsx", ["plugins", "image", "network"], { script: "smoke:maps" }),
   bun("animated-image", "scripts/smoke-animated-image.tsx", ["image", "render", "motion"], { script: "smoke:animated-image" }),
   // Glass
   bun("glass", "scripts/smoke-glass.tsx", ["glass", "render"], { script: "smoke:glass" }),
@@ -208,4 +209,5 @@ export const SCENARIOS: Scenario[] = [
   bun("android-features", "scripts/android-features-smoke.ts", ["android", "manual"], { ...plain, script: "smoke:android-features" }),
   // Needs native/android/<abi>/libtarve_native.so (bun run build:native:android).
   bun("audio-capture-android", "plugins/audio-capture/scripts/android-smoke.ts", ["android", "plugins", "audio"], { ...plain, script: "smoke:audio-capture-android" }),
+  bun("maps-android", "plugins/maps/scripts/android-bench.ts", ["android", "plugins", "manual"], { ...plain, script: "bench:maps:android" }),
 ];

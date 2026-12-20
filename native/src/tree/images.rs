@@ -244,6 +244,31 @@ impl Tree {
         }
     }
 
+    /// A paint reaches `node` (its box `rect`, drawn by `transform`): it asks for the pixels it
+    /// has not got, or sharper ones, and tells a node reporting loads of the first it has.
+    pub(super) fn image_painted(
+        &mut self,
+        node: &Node,
+        key: &str,
+        rect: BoxRect,
+        transform: Affine,
+    ) {
+        let [a, b, c, d, ..] = transform.as_coeffs();
+        let device = (
+            rect.width() * (a * a + b * b).sqrt(),
+            rect.height() * (c * c + d * d).sqrt(),
+        );
+        if self.images.get(key).is_none() {
+            self.painted_without_pixels(node, key, device);
+        } else {
+            self.painted_with_pixels(node, key, device);
+        }
+        // A local image without pixels decodes just now, for this paint.
+        if node.extra().report_load && self.images.get(key).is_some() {
+            self.image_loaded(node, key);
+        }
+    }
+
     /// A paint draws `node` over `device` pixels without pixels for it: on screen, perhaps moved
     /// there by a transform the plan does not see. A local image decodes now, as it did with the
     /// update, so it never shows a placeholder; a remote one is asked for after the paint.
@@ -556,6 +581,26 @@ impl Tree {
                 "type":"imageError", "id":id, "src":src, "message":message
             }));
         }
+    }
+
+    /// A paint drew `node`'s pixels of `key` (or would have, but for `opacity: 0`): the first
+    /// time for this source, it tells the
+    /// node (`imageLoad`, `onLoad` in JS) with the image's natural size.
+    pub(super) fn image_loaded(&mut self, node: &Node, key: &str) {
+        if self
+            .image_loads
+            .get(&node.id)
+            .is_some_and(|reported| reported == key)
+        {
+            return;
+        }
+        let Some((width, height)) = self.images.natural(key) else {
+            return;
+        };
+        self.image_loads.insert(node.id.clone(), key.to_string());
+        self.pending_layout_events.push(json_event!({
+            "type":"imageLoad", "id":node.id, "src":node.extra().src, "width":width, "height":height
+        }));
     }
 
     /// Stores a fetched remote image and lays out the nodes showing it again.

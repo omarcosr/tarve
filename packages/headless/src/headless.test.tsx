@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
@@ -1068,6 +1068,29 @@ describe("@tarve/headless", () => {
     try {
       expect(errors).toEqual([]);
       expect(inkWithin(app.pixels(), 0, 0, 200, 120)).toBeGreaterThan(1000);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("an image's onLoad arrives with the frame that drew it", async () => {
+    const file = join(snapshots, "settings-card.png");
+    const header = readFileSync(file);
+    const natural = `${header.readUInt32BE(16)}x${header.readUInt32BE(20)}`;
+    const loads: string[] = [];
+    let shown = false;
+    const app = await createHeadlessApp(() => (
+      <Window width={200} height={120}>
+        {shown ? <Image src={file} width={200} height={120} onLoad={event => loads.push(`${event.width}x${event.height}`)} /> : null}
+      </Window>
+    ));
+    try {
+      shown = true;
+      app.update();
+      app.flush();
+      // One frame: it lays the image out, draws it and hands over what that frame reported.
+      app.pixels();
+      expect(loads).toEqual([natural]);
     } finally {
       app.close();
     }

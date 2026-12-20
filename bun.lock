@@ -113,6 +113,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/maps": {
+      "name": "@tarve/plugin-maps",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/terminal": {
       "name": "@tarve/plugin-terminal",
       "version": "0.16.0",
@@ -205,6 +212,8 @@
     "@tarve/mcp": ["@tarve/mcp@workspace:packages/mcp"],
 
     "@tarve/plugin-audio-capture": ["@tarve/plugin-audio-capture@workspace:plugins/audio-capture"],
+
+    "@tarve/plugin-maps": ["@tarve/plugin-maps@workspace:plugins/maps"],
 
     "@tarve/plugin-terminal": ["@tarve/plugin-terminal@workspace:plugins/terminal"],
 

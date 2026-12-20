@@ -561,6 +561,8 @@ export interface NativeNode {
   pinch?: boolean;
   /** Native sends `pointerMove` events with the pointer's position inside the node while it is over it. */
   reportPointer?: boolean;
+  /** An `image` node: native sends `imageLoad` the first time it draws the pixels of each source it shows. */
+  reportLoad?: boolean;
   /**
    * The element pointer events native sends for this node, while the pointer is over it or
    * anything in it, as bits (`POINTER_HANDLERS`): `pointerDown`/`pointerUp`/`pointerCancel`,
@@ -906,6 +908,8 @@ export interface SceneDocument {
   appIdentity?: { id: string; name: string; icon?: string };
   /** The app's command (`launchCommand()`, Windows): an app without `appIdentity` takes its AppUserModelID from it. */
   launch?: string[];
+  /** How the app names itself in the User-Agent of the runtime's remote image and media requests, which adds `(tarve/<version>)` after it. */
+  userAgent?: string;
   /** Window and taskbar icon: PNG, ICO, JPEG or WebP bytes. */
   windowIcon?: NativeByteData;
   /** The host takes the bytes of events (a pasted image, secureStore data) by handle (`tarve_bytes_take`), not as base64. */
@@ -1551,6 +1555,8 @@ type NativeEventBody =
   | { type: "typeAhead"; id: string; query: string; target: string }
   /** An `image` node's source failed to load or decode. */
   | { type: "imageError"; id: string; src: string; message: string }
+  /** An `image` node with `reportLoad` drew its source's pixels for the first time; `width`, `height`: its natural size. */
+  | { type: "imageLoad"; id: string; src: string; width: number; height: number }
   /**
    * `fallback`: the US key's name, matched when `shortcut` (the layout's own) has no hotkey. `modal`: a modal is open.
    * `rawKeys`: a text client taking raw keys has focus (the menu bar's F10 and Alt access keys run nothing).

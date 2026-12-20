@@ -4888,6 +4888,9 @@ impl App {
                 .push(paint_started.elapsed().as_secs_f64() * 1000.0);
         }
         profile_phase("paint", false);
+        // `imageLoad` of the images this paint drew the pixels of for the first time.
+        let paint_events = self.tree.take_layout_events();
+        self.emit(paint_events);
         if content_changed || self.surfaces_waiting {
             let boxes = self.tree.surface_boxes(scale);
             let host = surface_host(window, d3d11, self.gpu_upgrade);

@@ -2181,6 +2181,8 @@ pub struct Tree {
     animated_images: HashMap<String, f64>,
     /// The animated images the last paint showed playing or paused, by node id.
     image_animations: HashMap<String, image_animations::ImageAnimation>,
+    /// The source each `report_load` image node last reported `imageLoad` for, by node id.
+    image_loads: HashMap<String, String>,
     /// The window cannot be seen (covered by others, minimized): animated images hold their frame.
     image_animations_unseen: bool,
     /// Seen again since the last tick: the frames due show from then.
@@ -3350,6 +3352,7 @@ impl Tree {
             image_drawn: HashMap::default(),
             animated_images: HashMap::default(),
             image_animations: HashMap::default(),
+            image_loads: HashMap::default(),
             image_animations_unseen: false,
             image_animations_seen_again: false,
             video_frames: HashMap::default(),
@@ -4292,6 +4295,10 @@ impl Tree {
                     || entry.node.extra().src != node.extra().src
                     || entry.node.extra().image != node.extra().image
             });
+            // A node shown another source (or new) reports its next load, the same image's too.
+            if previous.is_none() || source_changed {
+                self.image_loads.remove(&node.id);
+            }
             // Remote sources load off the UI thread once painted (see paint_node_content).
             let known_failure =
                 previous.is_some() && !source_changed && self.failed_images.contains(&key);
@@ -8659,6 +8666,13 @@ impl Tree {
             }
         }
         if opacity <= 0.0001 {
+            // An image with `onLoad` loads while transparent too, so it can fade in once loaded.
+            if node.kind == "image"
+                && node.extra().report_load
+                && let Some(key) = image_cache_key(&node)
+            {
+                self.image_painted(&node, key, rect, target.node_transform() * transform);
+            }
             return;
         }
         let opacity_layer = opacity < 0.9999;
@@ -9314,16 +9328,7 @@ impl Tree {
         }
         if node.kind == "image" {
             if let Some(key) = image_cache_key(&node) {
-                let [a, b, c, d, ..] = (target.node_transform() * transform).as_coeffs();
-                let device = (
-                    rect.width() * (a * a + b * b).sqrt(),
-                    rect.height() * (c * c + d * d).sqrt(),
-                );
-                if self.images.get(key).is_none() {
-                    self.painted_without_pixels(&node, key, device);
-                } else {
-                    self.painted_with_pixels(&node, key, device);
-                }
+                self.image_painted(&node, key, rect, target.node_transform() * transform);
                 if !self.animated_images.is_empty() && self.paint_animation(&node, key) {
                     target.cache_taint();
                 }

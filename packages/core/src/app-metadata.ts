@@ -30,6 +30,17 @@ export function runtimeAppMetadata(): RuntimeAppMetadata {
   return cached;
 }
 
+/**
+ * How an app names itself in a User-Agent by default: `name/version` as HTTP product tokens
+ * (other characters become `-`), or undefined without a name.
+ */
+export function userAgentProduct(name: string | undefined, version: string | undefined): string | undefined {
+  const token = (text: string | undefined) => text?.replace(/[^A-Za-z0-9!#$%&'*+.^_`|~-]+/g, "-").replace(/^-+|-+$/g, "") || undefined;
+  const product = token(name);
+  const release = token(version);
+  return product && release ? `${product}/${release}` : product;
+}
+
 /** The bytes of an icon given as a path (including embedded `with { type: "file" }` imports) or a data URL. */
 export function iconBytes(icon: string): Uint8Array {
   if (icon.startsWith("data:")) {

@@ -310,6 +310,26 @@ pub(crate) fn prefetch(url: &str) {
 
 type Configure = fn(ConfigBuilder<AgentScope>) -> ConfigBuilder<AgentScope>;
 
+/// How the app names itself (`AppOptions.userAgent`): set from the first document, before a
+/// request goes out.
+static APP_AGENT: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn set_user_agent(app: Option<&str>) {
+    if let Some(app) = app.map(str::trim).filter(|app| !app.is_empty()) {
+        *lock(&APP_AGENT) = Some(app.to_string());
+    }
+}
+
+/// The User-Agent of the agents' requests (remote images, media): the app's name for itself,
+/// then the runtime's.
+fn user_agent() -> String {
+    let runtime = concat!("tarve/", env!("CARGO_PKG_VERSION"));
+    match lock(&APP_AGENT).as_deref() {
+        Some(app) => format!("{app} ({runtime})"),
+        None => runtime.to_string(),
+    }
+}
+
 /// An agent with `configure`'s settings whose connections follow the system's proxy settings
 /// and trust store. Its requests take no request-level config: a proxied connection is made
 /// with the agent's.
@@ -332,13 +352,15 @@ fn agent_with(
         ),
         tls: tls::Tls(tls),
     };
+    let user_agent = user_agent();
     ureq::Agent::with_parts(
-        configure(Config::builder()).build(),
+        configure(Config::builder().user_agent(&user_agent)).build(),
         Routed {
             router,
             links,
             configure,
             direct: configure(Config::builder()).proxy(None).build(),
+            user_agent,
         },
         Resolve,
     )
@@ -406,6 +428,8 @@ struct Routed {
     configure: Configure,
     /// The agent's settings without the environment's proxy.
     direct: Config,
+    /// `user_agent()` when the agent was made: a CONNECT to a proxy sends it too.
+    user_agent: String,
 }
 
 impl Connector for Routed {
@@ -499,7 +523,7 @@ impl Routed {
                 Ok(Box::new(Forward::new(transport, details.uri, proxy)))
             }
             Hop::Proxy(proxy) => {
-                let config = (self.configure)(Config::builder())
+                let config = (self.configure)(Config::builder().user_agent(&self.user_agent))
                     .proxy(Some(proxy.clone()))
                     .build();
                 // SOCKS4 and `socks5://` send the host's address.

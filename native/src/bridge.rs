@@ -740,6 +740,13 @@ fn validate_document(document: &Document) -> Result<(), String> {
     if w.modal && w.owner.is_none() {
         return Err("A modal window needs an owner".into());
     }
+    if document
+        .user_agent
+        .as_deref()
+        .is_some_and(|agent| agent.chars().any(|c| c != '\t' && (c < ' ' || c == '\u{7f}')))
+    {
+        return Err("userAgent must not hold control characters".into());
+    }
     if let Some(protocol::WindowPopup {
         anchor:
             protocol::PopupAnchor::Rect {
@@ -857,6 +864,8 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
         crate::d3d11::set_msaa(document.msaa);
         #[cfg(target_os = "windows")]
         crate::d3d11::set_text_rendering(document.text_rendering.as_deref());
+        #[cfg(feature = "net")]
+        crate::net::set_user_agent(document.user_agent.as_deref());
         crate::renderer::prewarm(document.renderer);
         let events = Arc::new(Events {
             byte_handles: document.byte_handles,

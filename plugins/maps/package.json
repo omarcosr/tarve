@@ -1,0 +1,49 @@
+{
+  "name": "@tarve/plugin-maps",
+  "version": "0.16.0",
+  "description": "Interactive slippy maps for Tarve apps: pan, fling, pinch and keyboard zoom, markers, shapes and fit-to-bounds over any tile server, cached on disk",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "map",
+    "maps",
+    "slippy-map",
+    "tiles",
+    "openstreetmap"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/maps#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/maps"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts"
+  }
+}

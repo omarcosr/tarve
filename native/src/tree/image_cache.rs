@@ -180,6 +180,14 @@ impl ImageCache {
 
 impl Tree {
     pub(super) fn prune_images(&mut self) {
+        if !self.image_loads.is_empty() {
+            let entries = &self.entries;
+            self.image_loads.retain(|id, _| {
+                entries.get(id).is_some_and(|entry| {
+                    entry.node.kind == "image" && entry.node.extra().report_load
+                })
+            });
+        }
         // Every image node is in `image_ids` (some there may be gone or changed kind).
         let used: HashSet<String> = self
             .image_ids

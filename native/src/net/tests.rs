@@ -656,6 +656,34 @@ fn this_computer_is_reached_without_a_proxy() {
 }
 
 #[test]
+fn requests_and_proxy_tunnels_name_the_app_then_the_runtime() {
+    set_user_agent(Some("TestApp/1.0 (+https://example.com/contact)"));
+    let expected = format!(
+        "TestApp/1.0 (+https://example.com/contact) (tarve/{})",
+        env!("CARGO_PKG_VERSION")
+    );
+    let ca = TestCa::new();
+    let proxy = TestProxy::new(Some(ca.server(&NAMES)), false);
+    let agent = agent_with(no_environment, naming(vec![proxy.hop()]), Some(ca.client()));
+    assert_eq!(get(&agent, &format!("http://{HOST}/tile.png")).unwrap(), "ok");
+    assert_eq!(get(&agent, &format!("https://{HOST}/tile.png")).unwrap(), "ok");
+    // Straight to a server that answers for itself, with no proxy on the way.
+    let origin = TestProxy::plain();
+    let direct = agent_with(no_environment, naming(vec![Hop::Direct]), None);
+    assert_eq!(get(&direct, &format!("http://{}/tile.png", origin.address)).unwrap(), "ok");
+    // The request in absolute form, the tunnel's CONNECT, then the direct one.
+    let heads = [proxy.heads(), origin.heads()].concat();
+    assert_eq!(heads.len(), 3);
+    for head in heads {
+        let sent = head.iter().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("user-agent").then(|| value.trim().to_string())
+        });
+        assert_eq!(sent.as_deref(), Some(expected.as_str()), "{head:?}");
+    }
+}
+
+#[test]
 fn https_goes_through_a_proxys_tunnel() {
     let ca = TestCa::new();
     let proxy = TestProxy::new(Some(ca.server(&NAMES)), false);

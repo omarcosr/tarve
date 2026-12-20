@@ -46,6 +46,12 @@ type Options struct {
 	// again; OnLastWindowClosed tells when it closed. Elsewhere it is reported as unsupported.
 	KeepRunning bool
 	AppIdentity *AppIdentity
+	// UserAgent is how the app names itself in the User-Agent of the runtime's remote image and
+	// media requests, which the runtime follows with "(tarve/<version>)"; fetch, the updater and
+	// WebSocket connections don't send it. Empty: the app's "name/version" (RuntimeAppMetadata's
+	// Name, else AppIdentity.Name, else RuntimeAppMetadata's AppID). Tile and API servers may ask
+	// for one that identifies the app and a contact ("MyMap/1.2 (+https://mymap.example/contact)").
+	UserAgent string
 	// Icon is the window, taskbar and tray icon (a PNG/ICO path).
 	Icon string
 	// OnError receives handler panics and native errors; nil logs them.
@@ -408,6 +414,10 @@ func newApp(view func() Child, options Options, bridge nativeBridge) *App {
 }
 
 func startApp(view func() Child, options Options, bridge nativeBridge) (*App, error) {
+	// An HTTP header value: no line breaks or other control characters (tabs aside).
+	if strings.ContainsFunc(options.UserAgent, func(r rune) bool { return r != '\t' && (r < ' ' || r == 0x7f) }) {
+		return nil, errors.New("tarve: UserAgent must not hold control characters")
+	}
 	return startWindow(view, options, bridge, nil, "")
 }
 
@@ -639,7 +649,35 @@ func (a *App) identityDocument() S {
 		}
 		a.identity["appIdentity"] = identity
 	}
+	agent := a.options.UserAgent
+	if agent == "" {
+		metadata := RuntimeAppMetadata()
+		name := metadata.Name
+		if name == "" && a.options.AppIdentity != nil {
+			name = a.options.AppIdentity.Name
+		}
+		if name == "" {
+			name = metadata.AppID
+		}
+		agent = userAgentProduct(name, metadata.Version)
+	}
+	if agent != "" {
+		a.identity["userAgent"] = agent
+	}
 	return a.identity
+}
+
+var nonToken = regexp.MustCompile("[^A-Za-z0-9!#$%&'*+.^_`|~-]+")
+
+// userAgentProduct is how an app names itself in a User-Agent by default: "name/version" as HTTP
+// product tokens (other characters become "-"), or "" without a name (@tarve/core's userAgentProduct).
+func userAgentProduct(name, version string) string {
+	token := func(text string) string { return strings.Trim(nonToken.ReplaceAllString(text, "-"), "-") }
+	product, release := token(name), token(version)
+	if product != "" && release != "" {
+		return product + "/" + release
+	}
+	return product
 }
 
 func iconFileForShell(icon string) string {

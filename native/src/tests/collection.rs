@@ -89,6 +89,34 @@ fn alt_with_a_letter_is_a_shortcut_not_type_ahead_except_on_macos_and_still_type
 }
 
 #[test]
+fn a_focus_target_hears_the_text_typed_on_it_only_with_its_own_type_ahead() {
+    let mut map = node("map", "view", json!({"width":200,"height":100}), vec![]);
+    map.focus_target = true;
+    let mut list = node("list", "column", json!({"width":200}), vec![map]);
+    list.extra_mut().report_type_ahead = true;
+    let mut tree = Tree::new(root(vec![list.clone()]));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("map");
+    tree.set_input_time(Some(1_000.0));
+    assert!(
+        tree.type_text("+").is_empty(),
+        "a focus target keeps its keys from its collection"
+    );
+
+    list.children[0].extra_mut().report_type_ahead = true;
+    tree.update(root(vec![list]));
+    tree.compute(300.0, 200.0).unwrap();
+    let _ = tree.focus("map");
+    let heard =
+        |query: &str| json_event!({"type":"typeAhead", "id":"map", "query":query, "target":"map"});
+    assert_eq!(tree.type_text("+"), vec![heard("+")]);
+    tree.set_input_time(Some(1_200.0));
+    assert_eq!(tree.type_text("+"), vec![heard("++")]);
+    tree.set_input_time(Some(2_000.0));
+    assert_eq!(tree.type_text("-"), vec![heard("-")]);
+}
+
+#[test]
 fn text_typed_in_a_field_inside_a_collection_goes_into_the_field() {
     let mut tree = type_ahead_list();
     let _ = tree.focus("field");

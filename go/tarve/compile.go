@@ -613,7 +613,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		selection, focusWithin, typeAhead, dataDrop bool
 		paste, textClient                           bool
 		hasDropTarget, hasFileDropTarget            bool
-		hasDataDropTarget                           bool
+		hasDataDropTarget, load                     bool
 		pointerHandlers                             int
 		uaMargin                                    float64
 		aria, ariaProps                             S
@@ -749,6 +749,8 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 					selection = true
 				case "onPasteText":
 					paste = true
+				case "onLoad":
+					load = true
 				case "onFocusEnter", "onFocusLeave":
 					focusWithin = true
 				case "onTypeAhead":
@@ -917,6 +919,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 	}
 	if paste && inputLike[kind] {
 		node.set("reportPaste", true)
+	}
+	if load && kind == "image" {
+		node.set("reportLoad", true)
 	}
 	// focusable on a node that is no control (a surface, a view): it takes keyboard focus, keys reach
 	// the app, and Enter/Space are no clicks. A text client takes it too.

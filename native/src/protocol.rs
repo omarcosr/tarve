@@ -619,6 +619,8 @@ pub struct NodeExtra {
     pub fit: String,
     /// An animated image holds the frame it shows instead of playing.
     pub paused: bool,
+    /// An image node emits `imageLoad` the first time it draws each source's pixels.
+    pub report_load: bool,
     pub svg: String,
     pub canvas: Option<Box<CanvasPayload>>,
     pub value: Option<String>,
@@ -673,6 +675,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     image: None,
     fit: String::new(),
     paused: false,
+    report_load: false,
     svg: String::new(),
     canvas: None,
     value: None,
@@ -1094,6 +1097,8 @@ struct NodeJson {
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
+    pub report_load: bool,
+    #[serde(default)]
     pub native: bool,
     #[serde(default)]
     pub svg: String,
@@ -1234,6 +1239,7 @@ impl From<NodeJson> for Node {
             image: json.image,
             fit: json.fit,
             paused: json.paused,
+            report_load: json.report_load,
             svg: json.svg,
             canvas: json.canvas,
             value: json.value,
@@ -1337,6 +1343,8 @@ struct NodeJsonRef<'a> {
     fit: &'a str,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     paused: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    report_load: bool,
     native: bool,
     svg: &'a str,
     canvas: &'a Option<Box<CanvasPayload>>,
@@ -1430,6 +1438,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             image: &extra.image,
             fit: &extra.fit,
             paused: extra.paused,
+            report_load: extra.report_load,
             native: node.native,
             svg: &extra.svg,
             canvas: &extra.canvas,
@@ -1854,6 +1863,11 @@ pub struct Document {
     #[serde(default)]
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub launch: Vec<String>,
+    /// How the app names itself in the User-Agent of the runtime's remote image and media requests (`AppOptions.userAgent`):
+    /// `crate::net::set_user_agent`.
+    #[serde(default, rename = "userAgent")]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub user_agent: Option<String>,
     /// Window and taskbar icon: PNG, ICO, JPEG or WebP bytes (base64 or a byte handle).
     #[serde(default, rename = "windowIcon")]
     pub window_icon: Option<Payload>,

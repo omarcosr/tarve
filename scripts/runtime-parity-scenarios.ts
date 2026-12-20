@@ -12,6 +12,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { tilePng } from "../examples/maps/demo-tiles";
 
 export interface Scenario {
   /** Directory under examples/ the entry is written to. Default `_runtime-parity`. */
@@ -367,6 +368,70 @@ await parity(app, async () => {
     unicode: findMatches("Ünïcode ÜNÏ ünï", { text: "\\p{Lu}{3}", caseSensitive: true, wholeWord: true, regex: true }).matches,
     folded: findMatches("Straße STRASSE straße", { text: "STRASSE", caseSensitive: false, wholeWord: false, regex: false }).matches.length,
   };
+  // @tarve/plugin-maps: tiles from a local server (the harness's, the same for every run) load
+  // through the runtime, then the keyboard pans (an arrow), typing + zooms and the wheel zooms at
+  // the pointer, each awaited by the view it settles on; those views must match Bun's. The
+  // stages leave out the tiles and their layers, which come and go as fast as each runtime loads.
+  maps: {
+    prepare: () => {
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(request) {
+          const match = new URL(request.url).pathname.match(/^\/(\d+)\/(\d+)\/(\d+)\.png$/);
+          if (!match) return new Response("", { status: 404 });
+          return new Response(tilePng(Number(match[1]), Number(match[2]), Number(match[3])), { headers: { "content-type": "image/png", "cache-control": "no-store" } });
+        },
+      });
+      server.unref();
+      process.env.TARVE_PARITY_TILES = `http://127.0.0.1:${server.port}/{z}/{x}/{y}.png`;
+    },
+    source: String.raw`import { Window, createApp, createRef } from "@tarve/core";
+import maps, { MapView, type MapController, type MapViewState } from "@tarve/plugin-maps";
+const map = createRef<MapController>();
+const views: string[] = [];
+let loads = 0;
+const view = (state: MapViewState) => [state.zoom.toFixed(6), state.center.lat.toFixed(6), state.center.lng.toFixed(6)].join(" ");
+/** Checks run on each tile load and each view the map settles on. */
+const waiting = new Set<() => void>();
+const heard = () => { for (const check of [...waiting]) check(); };
+function until(what: string, done: () => boolean): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { waiting.delete(check); reject(new Error("no " + what + " within 20 s (" + loads + " tiles, views " + views.join("; ") + ")")); }, 20_000);
+    const check = () => { if (!done()) return; clearTimeout(timer); waiting.delete(check); resolve(); };
+    waiting.add(check);
+    check();
+  });
+}
+const app = createApp(() => (
+  <Window title="Maps parity" width={512} height={384} resizable={false}>
+    <MapView id="map" ref={map} tiles={{ url: process.env.TARVE_PARITY_TILES!, attribution: "Parity tiles" }} center={[38.7223, -9.1393]} zoom={5}
+      onTileLoad={() => { loads++; heard(); }} onViewChange={state => { views.push(view(state)); heard(); }} />
+  </Window>
+), { renderer: "cpu", debug: true, plugins: [maps] });
+async function mapStage(name: string) {
+  stages[name] = nodes(await app.inspect()).filter((node: unknown[]) => !/^map-(tile|level)-/.test(String(node[0])));
+}
+/** Sends one input and waits for the view the map settles on after it. */
+async function moved(what: string, send: () => void) {
+  const before = views.length;
+  send();
+  await until("view after " + what, () => views.length > before);
+}
+await parity(app, async () => {
+  await app.ready;
+  // A 512x384 view at zoom 5 shows at least 2x2 tiles.
+  await until("first view and tiles", () => views.length > 0 && loads >= 4);
+  await mapStage("initial");
+  app.focus("map");
+  await moved("ArrowRight", () => app.debug({ type: "input", action: "key", text: "ArrowRight" }));
+  await moved("+", () => app.debug({ type: "input", action: "text", text: "+" }));
+  await moved("the wheel", () => {
+    app.debug({ type: "input", action: "move", x: 128, y: 96 });
+    app.debug({ type: "input", action: "wheel", deltaX: 0, deltaY: -240 });
+  });
+  await mapStage("after");
+  return { views, final: view(map.current!.view) };
 });
 `,
   },
