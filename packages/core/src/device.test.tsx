@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
-import type { NativeCommand, NativeEvent, PermissionState, SceneDocument } from "./protocol";
+import type { AppLifecycleState, NativeCommand, NativeEvent, PermissionState, SceneDocument } from "./protocol";
 import { createApp } from "./app";
 import type { NativeBridge } from "./bridge";
 import { View, Window } from "./components";
-import { authenticate, clipboard, getCurrentPosition, hapticFeedback, keepAlive, lockOrientation, moveToBackground, onShareReceived, pickMedia, readContent, secureStore, setSystemBars, share, unlockOrientation, vibrate, watchPosition, type SharedContent } from "./device";
+import { activeApp, authenticate, clipboard, getCurrentPosition, hapticFeedback, keepAlive, lockOrientation, moveToBackground, onShareReceived, pickMedia, readContent, secureStore, setSystemBars, share, unlockOrientation, vibrate, watchPosition, type SharedContent } from "./device";
 import type { OpenEvent } from "./app/open-requests";
 import { NativeBytes, rawBytePayloads } from "./bridge/bytes";
 import { viewport } from "./viewport";
@@ -384,6 +384,60 @@ describe("device services", () => {
     bridge.emit({ type: "shareReceived", mimeType: "image/*", files: ["/data/cache/opened/1/a.jpg", "/data/cache/opened/2/b.png"], initial: false });
     expect(early.at(-1)).toEqual([{ mimeType: "image/*", files: ["/data/cache/opened/1/a.jpg", "/data/cache/opened/2/b.png"] }, false]);
     expect(late).toHaveLength(2);
+    app.close();
+  });
+
+  test("onLifecycleChange hears the current state at once, then each change of the activity once", async () => {
+    const bridge = new DeviceBridge();
+    const errors: string[] = [];
+    const app = createApp(() => <Window />, { bridge, onError: event => errors.push(`${event.source}:${event.error.message}`) });
+    await app.ready;
+    expect(app.lifecycle()).toBe("active");
+    const heard: string[] = [];
+    app.onLifecycleChange(() => { throw new Error("a listener that fails"); });
+    const stop = app.onLifecycleChange(state => heard.push(`${state} (now ${app.lifecycle()})`));
+    app.onLifecycleChange(state => heard.push(`removed before the first: ${state}`))();
+    expect(heard).toEqual([]);
+    await tick();
+    expect(heard).toEqual(["active (now active)"]);
+    // Home: pause, then stop; back: start, then resume.
+    for (const state of ["inactive", "inactive", "background", "inactive", "active"] as const) bridge.emit({ type: "lifecycle", state });
+    expect(heard).toEqual(["active (now active)", "inactive (now inactive)", "background (now background)", "inactive (now inactive)", "active (now active)"]);
+    expect(errors).toEqual(Array(5).fill("listener:a listener that fails"));
+    // A change before the first call: the listener hears the state once, never the one before it.
+    const late: string[] = [];
+    app.onLifecycleChange(state => late.push(state));
+    bridge.emit({ type: "lifecycle", state: "inactive" });
+    await tick();
+    expect(late).toEqual(["inactive"]);
+    stop();
+    bridge.emit({ type: "lifecycle", state: "background" });
+    expect(heard).toHaveLength(6);
+    expect(app.lifecycle()).toBe("background");
+    app.close();
+  });
+
+  test("an app started behind another one renders and first hears the activity's state, not active", async () => {
+    // Home during the app's boot: the activity is stopped when the first view compiles.
+    class StartedBehind extends DeviceBridge {
+      lifecycle(): AppLifecycleState { return "background"; }
+    }
+    const bridge = new StartedBehind();
+    const rendered: AppLifecycleState[] = [];
+    const app = createApp(() => {
+      rendered.push(activeApp().lifecycle());
+      return <Window />;
+    }, { bridge });
+    await app.ready;
+    expect(rendered[0]).toBe("background");
+    const heard: AppLifecycleState[] = [];
+    app.onLifecycleChange(state => heard.push(state));
+    await tick();
+    expect(heard).toEqual(["background"]);
+    // Native sends the state again once the app started: no change. Then back in front.
+    bridge.emit({ type: "lifecycle", state: "background" });
+    bridge.emit({ type: "lifecycle", state: "active" });
+    expect(heard).toEqual(["background", "active"]);
     app.close();
   });
 

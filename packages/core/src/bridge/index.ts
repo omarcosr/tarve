@@ -1,4 +1,4 @@
-import { NATIVE_ABI_VERSION, type SceneDocument, type NativeCommand, type NativeEvent } from "../protocol";
+import { NATIVE_ABI_VERSION, type AppLifecycleState, type SceneDocument, type NativeCommand, type NativeEvent } from "../protocol";
 import { assertNativeAbiVersion, openLibrary, setStartedLibrary } from "./binding";
 import { nativePath } from "#tarve/runtime";
 import { createConnection, type Socket } from "node:net";
@@ -39,6 +39,13 @@ export interface NativeBridge {
    */
   contrast?(): SystemContrast | undefined;
   /**
+   * Whether the app is in front of the user (`app.lifecycle()`), synchronously, after `prewarm`
+   * and before the first view compiles: an app started behind another one (Home during its
+   * boot) renders as it is. Optional: without it the app starts "active"; either way `lifecycle`
+   * events bring each change once it started.
+   */
+  lifecycle?(): AppLifecycleState | undefined;
+  /**
    * Starts this program again with the arguments it was started with, from `cwd` (`app.relaunch()`),
    * once the app finished: after `join`. Throws when it cannot. Optional: without it there is no relaunch.
    */
@@ -54,6 +61,9 @@ export interface BunFfiBridgeOptions {
 }
 
 export { assertNativeAbiVersion };
+
+/** `tarve_lifecycle`'s answers, by number. */
+const LIFECYCLE_STATES: readonly AppLifecycleState[] = ["active", "inactive", "background"];
 
 function nativeLibraryError(library: ReturnType<typeof openLibrary>): Error {
   const bytes = new Uint8Array(4096);
@@ -377,6 +387,11 @@ export class BunFfiBridge implements NativeBridge {
     const ask = (this.library ?? this.prewarmed?.library)?.symbols.tarve_contrast;
     if (!ask || ask(this.sendBuffer, this.sendBuffer.length) === 0) return undefined;
     return this.askJson("contrast", "tarve_contrast") as SystemContrast | undefined;
+  }
+
+  lifecycle(): AppLifecycleState | undefined {
+    const state = (this.library ?? this.prewarmed?.library)?.symbols.tarve_lifecycle?.();
+    return state === undefined ? undefined : LIFECYCLE_STATES[state];
   }
 
   /**

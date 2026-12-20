@@ -49,6 +49,9 @@ const allSteps = [
   "smoke:ui-extra-runtimes",
   "smoke:runtime-parity",
   "test:visual",
+  // After `smoke` built the native library, which test/fake-app.test.ts runs against.
+  "test:plugins",
+  "smoke:plugin-sensors",
 ];
 const unknown = [...skipped].filter(step => !allSteps.includes(step));
 if (unknown.length > 0) throw new Error(`TARVE_VERIFY_SKIP names unknown steps: ${unknown.join(", ")}`);

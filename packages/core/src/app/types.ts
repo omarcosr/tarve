@@ -1,5 +1,5 @@
 import type { ImageSource } from "../components/image";
-import type { AppBarEdge, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, EditMenuAction, FocusNavigation, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
+import type { AppBarEdge, AppLifecycleState, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, EditMenuAction, FocusNavigation, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
 import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
@@ -909,6 +909,22 @@ export interface AppHandle {
    * Nothing on desktops, which offer no share target.
    */
   onShareReceived(listener: ShareReceivedListener): () => void;
+  /**
+   * Whether the app is in front of the user, as Android's activity reports it, from the app's
+   * first render on: `"active"` while resumed; `"inactive"` from its start until it resumes (a
+   * launch renders its first view `"inactive"`, then turns `"active"`) and from its pause (a
+   * system dialog such as a permission prompt in front, on the way out; on Android 9 and earlier
+   * also another app's pane having the focus in multi-window, where from Android 10 both panes
+   * stay resumed); `"background"` from its stop (another app or the home screen in
+   * front, the screen off, also one of the app's own full-screen activities such as the
+   * `webSignIn` page) and before its first start. Always `"active"` on desktops for now.
+   */
+  lifecycle(): AppLifecycleState;
+  /**
+   * Calls `listener` with `lifecycle()` right after this call (in a microtask) and with each
+   * change after that. Returns the unsubscribe.
+   */
+  onLifecycleChange(listener: (state: AppLifecycleState) => void): () => void;
   /** Android: the vibrator plays `pattern` (ms, vibrating and pausing in turn, fractions rounded up; `0` or `[]` stops it). `{ supported: false }` on desktops and devices without a vibrator. */
   vibrate(pattern: number | readonly number[]): Promise<DeviceResult>;
   /** Android: a system haptic (`HapticFeedbackConstants`) as the user's settings allow. `{ supported: false }` on desktops. */

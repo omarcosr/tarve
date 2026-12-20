@@ -239,7 +239,7 @@ jobs:
         run: cargo check --manifest-path native/Cargo.toml --locked
 
       - name: Rust formatting
-        run: cargo fmt --manifest-path native/Cargo.toml -- --check
+        run: cargo fmt --manifest-path native/Cargo.toml -- --check && cargo fmt --manifest-path plugins/sensors/native/Cargo.toml -- --check
 
       - name: Typecheck, lint and unit tests
         run: |
@@ -279,6 +279,11 @@ jobs:
       # Tests that need the native library the smokes above built (they skip without it).
       - name: Node runtime, hot-reload and pointerFunction tests
         run: xvfb-run -a -s "-screen 0 1280x800x24" bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts
+
+      # Official plugins: native tests (the Linux one against a fake iio-sensor-proxy on a bus of
+      # its own) and their TypeScript tests, with the native library the smokes built.
+      - name: Plugin tests
+        run: xvfb-run -a -s "-screen 0 1280x800x24" bun run test:plugins
 
       - name: Tray and notification smoke
         env:
@@ -355,7 +360,7 @@ jobs:
         run: cargo check --manifest-path native/Cargo.toml --locked
 
       - name: Rust formatting
-        run: cargo fmt --manifest-path native/Cargo.toml -- --check
+        run: cargo fmt --manifest-path native/Cargo.toml -- --check && cargo fmt --manifest-path plugins/sensors/native/Cargo.toml -- --check
 
       # With no GPU here the Vello GPU tests render on WARP, and the WARP built into this
       # image (10.0.26100) crashes in Vello's coarse shader. D3D12 loads d3d10warp.dll from the
@@ -387,9 +392,9 @@ jobs:
       - name: Full release gate
         env:
           TARVE_SMOKE_FORCED_WGPU: "0"
-          # smoke:runtime-parity, smoke:txiki-shims and smoke:headless-runtimes run beside this job
-          # (windows-x64-runtimes, windows-x64-headless-runtimes).
-          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:runtime-parity,smoke:txiki-shims,test:scene3d
+          # smoke:runtime-parity, smoke:txiki-shims, smoke:plugin-sensors and smoke:headless-runtimes
+          # run beside this job (windows-x64-runtimes, windows-x64-headless-runtimes).
+          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:runtime-parity,smoke:txiki-shims,smoke:plugin-sensors,test:scene3d
           # No one works on the runner: windows may take the foreground, so the
           # accessibility smoke (keyboard focus) runs too.
           TARVE_BACKGROUND: "0"
@@ -491,6 +496,8 @@ jobs:
           - { smoke: "smoke:runtime-parity", title: runtime parity 3/3, shard: "3/3", cache: windows-x64, save: false, profile: "" }
           # The shims do not depend on how the library is optimized: thin LTO halves its build.
           - { smoke: "smoke:txiki-shims", title: txiki.js shims, shard: "", cache: windows-x64-txiki, save: true, profile: release-dev }
+          # @tarve/plugin-sensors' fake sensors on Bun and as Node.js and txiki.js executables.
+          - { smoke: "smoke:plugin-sensors", title: plugin-sensors runtimes, shard: "", cache: windows-x64-txiki, save: false, profile: release-dev }
 
     steps:
       - name: Checkout

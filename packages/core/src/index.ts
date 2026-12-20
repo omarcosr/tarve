@@ -75,7 +75,7 @@ export type { PointerFunction, PointerReturnValue } from "./plugins/pointer";
 export { hostPluginTarget, pluginTargetForBuild } from "./plugins/targets";
 export type { PluginTarget } from "./plugins/targets";
 export type { DevOptions } from "./devtools/inspector";
-export type { PermissionState, SessionEndReason, SystemColors } from "./protocol";
+export type { AppLifecycleState, PermissionState, SessionEndReason, SystemColors } from "./protocol";
 export { TestRenderer, Locator, createTestRenderer, launchTestProcess, waitFor } from "./test-renderer";
 export { systemDragInput, type DragDataInput } from "./app/drag-data";
 export type { Point, RoleLocatorOptions, SystemDragOptions, TestProcess, TestProcessOptions, TestRendererOptions, TextLocatorOptions, WaitForOptions, WheelOptions } from "./test-renderer";

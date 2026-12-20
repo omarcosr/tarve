@@ -184,6 +184,8 @@ export const SCENARIOS: Scenario[] = [
   bun("plugin-lottie", "plugins/lottie/scripts/runtimes-smoke.ts", ["plugin", "runtime", "node", "txiki", "slow"], {
     platforms: ["win32", "linux"], setup: ["build:plugin:lottie"], script: "smoke:plugin:lottie",
   }),
+  // Official plugins: the fake sensors through @tarve/plugin-sensors on Bun, Node.js and txiki.js.
+  bun("plugin-sensors", "plugins/sensors/scripts/runtime-smoke.ts", ["plugins", "runtime", "node", "txiki", "slow"], { ...plain, script: "smoke:plugin-sensors" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Plugins
   // Windows sends real keys (SendInput) to the foreground window; Linux scripts its input.
@@ -225,4 +227,6 @@ export const SCENARIOS: Scenario[] = [
   bun("maps-android", "plugins/maps/scripts/android-bench.ts", ["android", "plugins", "manual"], { ...plain, script: "bench:maps:android" }),
   // Expects work/gamepad-smoke/GamepadSmoke.apk (built as plugins/gamepad/smoke/android.ts says).
   bun("gamepad-android", "plugins/gamepad/smoke/android.ts", ["android", "plugin", "gamepad", "manual"], plain),
+  // An emulator's virtual sensors, set from its console, through @tarve/plugin-sensors.
+  bun("plugin-sensors-android", "plugins/sensors/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:plugin-sensors:android" }),
 ];

@@ -18,6 +18,10 @@ int32_t tarve_system_appearance(uint8_t *buffer, uint32_t capacity);
    {"highContrast":bool,"forcedColors"?:{...}} while more contrast is asked for or a palette is
    forced, 0 bytes while neither is. Call after tarve_prewarm. Same returns. */
 int32_t tarve_contrast(uint8_t *buffer, uint32_t capacity);
+/* Whether the app is in front of the user, for the first view before the window opens:
+   0 active, 1 inactive, 2 background (Android's activity; always 0 elsewhere). Once the app
+   started, `lifecycle` events bring each change. */
+int32_t tarve_lifecycle(void);
 /* UTF-8 JSON document/command, explicit byte length, no NUL terminator. 0 = success. */
 int32_t tarve_start(const uint8_t *json, uint32_t length);
 int32_t tarve_send(const uint8_t *json, uint32_t length);

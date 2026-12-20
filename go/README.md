@@ -116,6 +116,10 @@ for links and files, `ShareReceivedEvent.Initial` for shares, as `{ initial }` i
 `VIBRATE` when a package of the app's module names `Vibrate` or `HapticFeedback`; list it in
 package.json `tarve.android.permissions` when another module vibrates for the app.
 `PickMedia` and `ReadContent` wait for the user: call them from a goroutine.
+`app.Lifecycle()` is `"active"` while the Android activity is resumed, `"inactive"` from its pause
+or start, `"background"` from its stop, from the app's start on (always `"active"` on desktops for
+now); `app.OnLifecycleChange(func(state string))` hears the current state right after it is added,
+then each change.
 
 Components with an instance, refs and error boundaries follow @tarve/core: `NewComponent(setup)`
 runs `setup(props)` once per instance (keyed items by key) and the `Component` it returns on every

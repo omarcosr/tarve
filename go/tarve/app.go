@@ -264,6 +264,10 @@ type App struct {
 	thumbnailHandlers  map[string]func()
 	thumbnailListeners []*func(string)
 	listeners          listenerList[func(map[string]any)]
+	// lifecycleState is Android's activity's state: tarve_lifecycle's at the start, then the last
+	// "lifecycle" event's; empty without either, which Lifecycle reports as "active".
+	lifecycleState     string
+	lifecycleListeners listenerList[*lifecycleListener]
 	// clipboardListeners are Clipboard.OnChange's, in order; native watches while there is one.
 	clipboardListeners []clipboardListener
 	clipboardNext      int
@@ -405,6 +409,15 @@ func (b *lazyBridge[T]) systemContrast() map[string]any {
 	return b.lib.systemContrast()
 }
 
+// lifecycleState is whether the app is in front of the user (tarve_lifecycle); empty when the
+// library did not load or has no answer.
+func (b *lazyBridge[T]) lifecycleState() string {
+	if b.load() != nil {
+		return ""
+	}
+	return b.lib.lifecycleState()
+}
+
 func newApp(view func() Child, options Options, bridge nativeBridge) *App {
 	a := &App{bridge: bridge, view: view, options: options, scope: newRenderScope(), loadedMedia: map[string]*MediaRequest{}, edited: map[string]bool{},
 		posted: make(chan func(), 1024), wake: make(chan struct{}, 1), events: make(chan map[string]any, 1024),
@@ -468,6 +481,11 @@ func startWindow(view func() Child, options Options, bridge nativeBridge, host *
 				return nil, err
 			}
 		}
+	}
+	// Whether the app is in front of the user: one started behind another app (Home during its
+	// boot) is not "active" until a "lifecycle" event says so.
+	if asker, ok := bridge.(interface{ lifecycleState() string }); ok && host == nil {
+		a.lifecycleState = asker.lifecycleState()
 	}
 	if a.rememberKey != "" {
 		tree.Window = applySavedState(tree.Window, windowStateStore().get(a.rememberKey))
@@ -1408,6 +1426,13 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		a.systemEvent(ev)
 	case "shareReceived":
 		a.launchedEvent(ev)
+	case "lifecycle":
+		if state, _ := ev["state"].(string); state != a.Lifecycle() && !a.ended {
+			a.lifecycleState = state
+			for _, l := range a.lifecycleListeners.snapshot() {
+				a.tellLifecycle(l)
+			}
+		}
 	case "systemMedia":
 		if a.mediaAction != nil {
 			action, _ := ev["action"].(string)
