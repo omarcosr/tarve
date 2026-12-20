@@ -166,6 +166,8 @@ export const SCENARIOS: Scenario[] = [
   bun("node-cli-package", "scripts/smoke-node-cli-package.ts", ["package", "node", "slow"], { ...plain, script: "smoke:node-cli-package" }),
   // Manual: needs a person in front of the machine
   bun("device-real", "scripts/smoke-device-real.tsx", ["device", "manual"]),
+  // A virtual controller: ViGEmBus on Windows, a writable /dev/uinput on Linux (neither installed by it).
+  bun("gamepad", "plugins/gamepad/smoke/smoke.ts", ["plugin", "gamepad", "runtime", "node", "txiki", "manual"], { platforms: ["win32", "linux"], script: "smoke:gamepad" }),
   // Android (an emulator or device on adb; same steps as .github/workflows/android.yml)
   bun("android-native", "scripts/build-android.ts", ["android", "slow"], { ...plain, args: ["--abi", "x86_64"] }),
   bun("android-ci-build", "packages/core/cli.ts", ["android", "slow"], {
@@ -179,4 +181,6 @@ export const SCENARIOS: Scenario[] = [
     ...plain, args: ["build", "scripts/android-bun-smoke.tsx", "--target", "android-x64", "--runtime", "bun", "--permission", "CAMERA"],
   }),
   bun("android-features", "scripts/android-features-smoke.ts", ["android", "manual"], { ...plain, script: "smoke:android-features" }),
+  // Expects work/gamepad-smoke/GamepadSmoke.apk (built as plugins/gamepad/smoke/android.ts says).
+  bun("gamepad-android", "plugins/gamepad/smoke/android.ts", ["android", "plugin", "gamepad", "manual"], plain),
 ];

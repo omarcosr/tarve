@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -55,6 +56,10 @@ public class TarveActivity extends NativeActivity {
     static native void nativeCompose(int session, String text);
     static native void nativeCommit(int session, String text);
     static native void nativeDelete(int session, int before, int after, boolean codePoints);
+    static native void nativeInputDevice(int change, int id);
+
+    /** Listens while a plugin library observes raw input (native/src/android/input_observer.rs). */
+    private static InputManager.InputDeviceListener inputDevices;
 
     /** The view the soft keyboard of a hinted field serves; made the first time one has focus. */
     private EditorView editor;
@@ -243,6 +248,31 @@ public class TarveActivity extends NativeActivity {
             if (open.length == 3) nativeOpen((String[]) open[0], (String[]) open[1], (Boolean) open[2]);
             else nativeShared((String) open[0], (String) open[1], (String) open[2], (String[]) open[3], (Boolean) open[4]);
         }
+    }
+
+    /**
+     * Called by the runtime when a plugin library starts (`watch`) or stops observing raw input:
+     * each input device present is reported as added (1), then every one added, removed (2) or
+     * changed (3), on the UI thread.
+     */
+    static void watchInputDevices(final Activity activity, final boolean watch) {
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                InputManager manager = (InputManager) activity.getSystemService(INPUT_SERVICE);
+                if (watch && inputDevices == null) {
+                    inputDevices = new InputManager.InputDeviceListener() {
+                        @Override public void onInputDeviceAdded(int id) { nativeInputDevice(1, id); }
+                        @Override public void onInputDeviceRemoved(int id) { nativeInputDevice(2, id); }
+                        @Override public void onInputDeviceChanged(int id) { nativeInputDevice(3, id); }
+                    };
+                    manager.registerInputDeviceListener(inputDevices, null);
+                    for (int id : manager.getInputDeviceIds()) nativeInputDevice(1, id);
+                } else if (!watch && inputDevices != null) {
+                    manager.unregisterInputDeviceListener(inputDevices);
+                    inputDevices = null;
+                }
+            }
+        });
     }
 
     /** Before API 30 the content rect already excludes the bars and the keyboard (no edge-to-edge). */

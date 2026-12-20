@@ -1,9 +1,37 @@
 use std::iter::FusedIterator;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bitflags::bitflags;
 
 pub use crate::activity_impl::input::*;
 use crate::InputStatus;
+
+/// Tarve: `unsafe extern "C" fn(event: *const AInputEvent) -> bool`, set while something in the
+/// process reads the raw events (`tarve_android_input_observer`); 0 for none.
+static RAW_INPUT_OBSERVER: AtomicUsize = AtomicUsize::new(0);
+
+/// Tarve: has `observer` see every key and motion event the input queue hands out, before the
+/// application handles it; `None` stops that. An event it returns true for is its alone: it is
+/// finished as handled, and the application never sees it.
+pub fn set_raw_input_observer(observer: Option<unsafe extern "C" fn(event: *const std::ffi::c_void) -> bool>) {
+    RAW_INPUT_OBSERVER.store(observer.map_or(0, |observer| observer as usize), Ordering::Release);
+}
+
+/// Tarve: hands `event` to the raw input observer, if one is set; true when the observer took it.
+pub(crate) fn observe_raw(event: &ndk::event::InputEvent) -> bool {
+    let observer = RAW_INPUT_OBSERVER.load(Ordering::Acquire);
+    if observer == 0 {
+        return false;
+    }
+    let raw = match event {
+        ndk::event::InputEvent::MotionEvent(event) => event.ptr(),
+        ndk::event::InputEvent::KeyEvent(event) => event.ptr(),
+        _ => return false,
+    };
+    // SAFETY: an observer `set_raw_input_observer` stored; the event lives for the call.
+    let observer: unsafe extern "C" fn(*const std::ffi::c_void) -> bool = unsafe { std::mem::transmute(observer) };
+    unsafe { observer(raw.as_ptr().cast()) }
+}
 
 mod sdk;
 pub use sdk::*;

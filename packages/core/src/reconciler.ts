@@ -1064,7 +1064,8 @@ export function compileTree(
     // CSS: `display: flex` lays a div's children in a row unless flex-direction says otherwise.
     if (isIntrinsicDiv && rawStyle.display === "flex" && rawStyle.direction === undefined) rawStyle.direction = "row";
     if (p.autoFocus === true && interactiveKinds.has(nativeType) && p.focusable !== false && !p.disabled) autoFocus.push(id);
-    if ((interactiveKinds.has(nativeType) && p.focusable !== false) || control?.role === "otpSlot") {
+    // A window's is the ring of a scroll area `navigateFocus` rests on, which styles none of its own.
+    if ((interactiveKinds.has(nativeType) && p.focusable !== false) || control?.role === "otpSlot" || nativeType === "window") {
       rawStyle.focusVisible = p.style?.focus === undefined && p.style?.focusVisible === undefined
         ? defaultFocusRing()
         : {

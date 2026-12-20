@@ -2385,6 +2385,9 @@ pub struct Tree {
     /// prop: they are found again once it is through (`recheck_layout_hosts`).
     layout_hosts_stale: bool,
     pub focused: Option<String>,
+    /// The scroll area `navigateFocus` left focus on, though it takes none itself: one showing
+    /// no control, as an Android ScrollView takes focus (`move_focus_toward`).
+    focus_stop: Option<String>,
     /// The node that had focus before it went, for the keys that scroll with nothing focused.
     last_focused: Option<String>,
     /// The text field focus last moved from to another node or out of the window, with its
@@ -2626,6 +2629,207 @@ fn rtl_scroll_shift(entry: &Entry) -> f64 {
     } else {
         0.0
     }
+}
+
+/// How `to` lies from `from` for a move `direction`: whether it is ahead that way, the gap along
+/// the move, the offset of the centres across it, and whether the two overlap across it; `None`
+/// for an action that is no direction.
+fn lying_toward(
+    direction: crate::protocol::FocusNavigation,
+    from: BoxRect,
+    to: BoxRect,
+) -> Option<(bool, f64, f64, bool)> {
+    use crate::protocol::FocusNavigation::{Down, Left, Right, Up};
+    Some(match direction {
+        Left => (
+            (from.x1 > to.x1 || from.x0 >= to.x1) && from.x0 > to.x0,
+            from.x0 - to.x1,
+            from.center().y - to.center().y,
+            to.y1 > from.y0 && to.y0 < from.y1,
+        ),
+        Right => (
+            (from.x0 < to.x0 || from.x1 <= to.x0) && from.x1 < to.x1,
+            to.x0 - from.x1,
+            from.center().y - to.center().y,
+            to.y1 > from.y0 && to.y0 < from.y1,
+        ),
+        Up => (
+            (from.y1 > to.y1 || from.y0 >= to.y1) && from.y0 > to.y0,
+            from.y0 - to.y1,
+            from.center().x - to.center().x,
+            to.x1 > from.x0 && to.x0 < from.x1,
+        ),
+        Down => (
+            (from.y0 < to.y0 || from.y1 <= to.y0) && from.y1 < to.y1,
+            to.y0 - from.y1,
+            from.center().x - to.center().x,
+            to.x1 > from.x0 && to.x0 < from.x1,
+        ),
+        _ => return None,
+    })
+}
+
+/// Where a move `direction` starts inside `rect` with nothing in it focused, as Android's
+/// FocusFinder starts it: the top left corner going down or right, else the bottom right.
+fn corner(rect: BoxRect, direction: crate::protocol::FocusNavigation) -> BoxRect {
+    use crate::protocol::FocusNavigation::{Down, Right};
+    let (x, y) = if matches!(direction, Down | Right) {
+        (rect.x0, rect.y0)
+    } else {
+        (rect.x1, rect.y1)
+    };
+    BoxRect::new(x, y, x, y)
+}
+
+/// What of `rect` shows in `clip`, if any does.
+fn clip_shown(rect: BoxRect, clip: BoxRect) -> Option<BoxRect> {
+    (rect.x0 < clip.x1 && clip.x0 < rect.x1 && rect.y0 < clip.y1 && clip.y0 < rect.y1)
+        .then(|| rect.intersect(clip))
+}
+
+/// What a `navigateFocus` direction moves among, as `Tree::focus_scan` found it, each node by
+/// its handle and its place in document order.
+struct FocusScan {
+    focused: Option<NodeKey>,
+    /// The roving group of the focused node.
+    focused_group: Option<NodeKey>,
+    /// The nodes that take focus, but those a virtual list parks.
+    takers: Vec<Taker>,
+    /// The scroll areas with room to scroll that hold no focused node and take no focus.
+    areas: Vec<Area>,
+    /// The focused node and the nodes holding it, from the root down.
+    around: Vec<Around>,
+}
+
+struct Taker {
+    key: NodeKey,
+    at: usize,
+    group: Option<NodeKey>,
+    /// Selected or checked: what Tab goes to of its group.
+    chosen: bool,
+    /// What of it shows, but for the clipping boxes holding the focused node.
+    shown: Option<BoxRect>,
+}
+
+struct Area {
+    key: NodeKey,
+    at: usize,
+    /// What of it shows, but for the clipping boxes holding the focused node.
+    rect: BoxRect,
+    /// It holds a node taking focus that shows.
+    holds: bool,
+}
+
+struct Around {
+    key: NodeKey,
+    at: usize,
+    /// The place past its last descendant.
+    end: usize,
+    /// What of it shows.
+    shown: Option<BoxRect>,
+}
+
+impl FocusScan {
+    /// `key`'s entry in `around`, if it is the focused node or holds it.
+    fn around(&self, key: NodeKey) -> Option<&Around> {
+        self.around.iter().find(|around| around.key == key)
+    }
+    /// Each node a direction may move focus to, with its place in document order and what of
+    /// it shows, in that order: those of the Tab order but the focused one (`focus_order`; a
+    /// group's members that show in place of the one Tab goes to when that one does not), and
+    /// each area showing no node that takes focus, which takes focus as an Android ScrollView
+    /// with nothing focusable in view does.
+    fn candidates(&self) -> Vec<(NodeKey, usize, BoxRect)> {
+        // The member Tab goes to of each group: the focused one, else the last chosen, else the first.
+        let mut tab_member = HashMap::<NodeKey, NodeKey>::default();
+        for taker in &self.takers {
+            if let Some(group) = taker.group {
+                let member = tab_member.entry(group).or_insert(taker.key);
+                if taker.chosen {
+                    *member = taker.key;
+                }
+            }
+        }
+        if let (Some(focused), Some(group)) = (self.focused, self.focused_group)
+            && let Some(member) = tab_member.get_mut(&group)
+        {
+            *member = focused;
+        }
+        let shown_groups: HashSet<NodeKey> = self
+            .takers
+            .iter()
+            .filter(|taker| {
+                Some(taker.key) != self.focused
+                    && taker.shown.is_some()
+                    && taker
+                        .group
+                        .is_some_and(|group| tab_member[&group] == taker.key)
+            })
+            .filter_map(|taker| taker.group)
+            .collect();
+        let takers = self
+            .takers
+            .iter()
+            .filter(|taker| {
+                Some(taker.key) != self.focused
+                    && taker.group.is_none_or(|group| {
+                        tab_member[&group] == taker.key || !shown_groups.contains(&group)
+                    })
+            })
+            .filter_map(|taker| Some((taker.key, taker.at, taker.shown?)));
+        let areas = self
+            .areas
+            .iter()
+            .filter(|area| !area.holds)
+            .map(|area| (area.key, area.at, area.rect));
+        let mut candidates: Vec<_> = takers.chain(areas).collect();
+        candidates.sort_unstable_by_key(|&(_, at, _)| at);
+        candidates
+    }
+}
+
+/// Of `candidates`, the one nearest `direction` from `from` that `area` holds, of what of it
+/// shows in `view`.
+fn nearest_in(
+    candidates: &[(NodeKey, usize, BoxRect)],
+    area: &Around,
+    view: BoxRect,
+    from: BoxRect,
+    direction: crate::protocol::FocusNavigation,
+) -> Option<NodeKey> {
+    let shown = candidates.iter().filter_map(|&(key, at, rect)| {
+        (area.at < at && at < area.end)
+            .then(|| clip_shown(rect, view))
+            .flatten()
+            .map(|rect| (key, rect))
+    });
+    nearest_toward(from, shown, direction)
+}
+
+/// Of `candidates` (each with its box on screen), the one nearest `direction` from box `from`,
+/// as Android's FocusFinder picks it: one overlapping `from` across the move first, then the
+/// smallest 13·along² + across² of the gap along the move and the offset of the centres
+/// across it.
+fn nearest_toward<T>(
+    from: BoxRect,
+    candidates: impl IntoIterator<Item = (T, BoxRect)>,
+    direction: crate::protocol::FocusNavigation,
+) -> Option<T> {
+    let mut best: Option<((bool, f64), T)> = None;
+    for (id, to) in candidates {
+        if to.width() <= 0.0 && to.height() <= 0.0 {
+            continue;
+        }
+        let Some((true, gap, across, overlaps)) = lying_toward(direction, from, to) else {
+            continue;
+        };
+        let gap = gap.max(0.0);
+        let rank = (!overlaps, 13.0 * gap * gap + across * across);
+        if best.as_ref().is_none_or(|(best, _)| rank < *best) {
+            best = Some((rank, id));
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 /// Left for Right and Right for Left: the key a right-to-left row means by `key`.
@@ -3431,6 +3635,7 @@ impl Tree {
             layout_hosts: HashSet::default(),
             layout_hosts_stale: false,
             focused: None,
+            focus_stop: None,
             last_focused: None,
             left_field: None,
             focus_gone: false,
@@ -8765,7 +8970,18 @@ impl Tree {
                 target.fill_ring(transform, &shape, border, border_color);
             }
         }
-        let outline_width = visual_number(&node, "outlineWidth", 0.0, state).max(0.0) as f64;
+        // The window's focus ring is only the source of a focus stop's (below), never its own.
+        let outline_state = if id == self.root {
+            VisualState {
+                focused: false,
+                focus_visible: false,
+                ..state
+            }
+        } else {
+            state
+        };
+        let outline_width =
+            visual_number(&node, "outlineWidth", 0.0, outline_state).max(0.0) as f64;
         if outline_width > 0.0 {
             paint_outline(
                 target,
@@ -8774,10 +8990,10 @@ impl Tree {
                 radius,
                 Outline {
                     width: outline_width,
-                    offset: visual_number(&node, "outlineOffset", 0.0, state) as f64,
-                    radius_override: visual_optional_number(&node, "outlineRadius", state),
-                    color: visual_string(&node, "outlineColor", "#a1a1aa", state),
-                    style: visual_string(&node, "outlineStyle", "solid", state),
+                    offset: visual_number(&node, "outlineOffset", 0.0, outline_state) as f64,
+                    radius_override: visual_optional_number(&node, "outlineRadius", outline_state),
+                    color: visual_string(&node, "outlineColor", "#a1a1aa", outline_state),
+                    style: visual_string(&node, "outlineStyle", "solid", outline_state),
                 },
             );
         }
@@ -9491,6 +9707,35 @@ impl Tree {
                     bar / 2.0,
                 ),
             );
+        }
+        // A scroll area `navigateFocus` rests on styles no ring, being no control: it gets the
+        // one a control gets from the theme, which the window carries in its `focusVisible`,
+        // inside its edge, over what it shows (a page-wide area has no room outside).
+        if self.focus_visible
+            && self.is_focus_stop(id)
+            && visual_number(&node, "outlineWidth", 0.0, state) <= 0.0
+        {
+            let window = &self.entries[&self.root].node;
+            let ring = VisualState {
+                focus_visible: true,
+                ..VisualState::default()
+            };
+            let width = visual_number(window, "outlineWidth", 0.0, ring).max(0.0) as f64;
+            if width > 0.0 {
+                paint_outline(
+                    target,
+                    transform,
+                    rect,
+                    radius,
+                    Outline {
+                        width,
+                        offset: -width,
+                        radius_override: visual_optional_number(window, "outlineRadius", ring),
+                        color: visual_string(window, "outlineColor", "#a1a1aa", ring),
+                        style: visual_string(window, "outlineStyle", "solid", ring),
+                    },
+                );
+            }
         }
         if let Some(mask) = &mask {
             target.pop_mask(transform, rect, mask);
@@ -10338,6 +10583,346 @@ impl Tree {
             .map(str::to_string)
             .collect()
     }
+    /// `navigateFocus`: each action presses the key it stands for, a direction as `key_toward`
+    /// takes its arrow: an open menu or Select takes it as the key; a control only along its own
+    /// axis and up to its end; a group (radios, tabs, a date grid, a tree, a navigation menu) to
+    /// its nearest member that way, without wrapping; a tree item only to open or close; the app
+    /// never as a key event; and what nothing takes moves focus that way, or scrolls the area
+    /// that shows nothing that way yet, resting on a scroll area that shows no control
+    /// (`move_focus_toward`).
+    pub fn navigate_focus(&mut self, action: crate::protocol::FocusNavigation) -> Vec<Event> {
+        use crate::protocol::FocusNavigation::{
+            Activate, Cancel, Down, Left, Next, Previous, Right, Up,
+        };
+        match action {
+            Next => self.key("Tab"),
+            Previous => self.key("ShiftTab"),
+            Activate => self.key("Enter"),
+            Cancel => self.escape(),
+            Up => self.key_toward("ArrowUp", Some(action)),
+            Down => self.key_toward("ArrowDown", Some(action)),
+            Left => self.key_toward("ArrowLeft", Some(action)),
+            Right => self.key_toward("ArrowRight", Some(action)),
+        }
+    }
+    /// An arrow of `navigateFocus` nothing took: focus moves to what lies nearest that way
+    /// (`nearest_toward`) of the candidates of `scan` (`FocusScan::candidates`, found here when
+    /// the caller found none), from the focused node, or from the window's corner the move
+    /// starts at when none has focus (`corner`). As in an Android ScrollView, a focused scroll
+    /// area gives focus to what it shows that way from its own corner first, and the nearest
+    /// scroll area around the focused node that can still move that way keeps the move to the
+    /// nodes it shows: while none of them lies that way, it scrolls on as that arrow key scrolls
+    /// it, so a far node takes focus only once it has come into view, and the area takes focus
+    /// once the focused node is out of it.
+    fn move_focus_toward(
+        &mut self,
+        direction: crate::protocol::FocusNavigation,
+        scan: Option<FocusScan>,
+    ) -> Vec<Event> {
+        use crate::protocol::FocusNavigation::{Down, Left, Right, Up};
+        let (key, horizontal, way) = match direction {
+            Left => ("ArrowLeft", true, -1.0),
+            Right => ("ArrowRight", true, 1.0),
+            Up => ("ArrowUp", false, -1.0),
+            Down => ("ArrowDown", false, 1.0),
+            _ => return vec![],
+        };
+        let how = FocusHow {
+            visible: true,
+            scroll: true,
+            select_all: true,
+        };
+        let scan = scan.unwrap_or_else(|| self.focus_scan());
+        let focused = self
+            .focused
+            .clone()
+            .and_then(|id| Some((self.visible_rect(&id)?, id)));
+        let candidates = scan.candidates();
+        let all = candidates.iter().map(|&(key, _, rect)| (key, rect));
+        let target = match focused {
+            None => nearest_toward(
+                corner(self.entries[&self.root].rect, direction),
+                all,
+                direction,
+            ),
+            Some((rect, focused)) => {
+                // A focused scroll area first yields focus to what it shows that way.
+                let own = (self.entries[&focused].node.kind == "scroll")
+                    .then(|| scan.around(self.entries.key(&focused)?))
+                    .flatten()
+                    .and_then(|own| {
+                        let view = own.shown?;
+                        nearest_in(&candidates, own, view, corner(view, direction), direction)
+                    });
+                let area = self
+                    .key_scroller(&focused, horizontal, way)
+                    .and_then(|area| {
+                        let around = scan.around(self.entries.key(&area)?)?;
+                        Some((around, around.shown?, area))
+                    });
+                match (own, area) {
+                    (Some(key), _) => Some(key),
+                    (None, Some((around, view, area))) => {
+                        let found = (area != focused)
+                            .then(|| nearest_in(&candidates, around, view, rect, direction))
+                            .flatten();
+                        match found {
+                            Some(key) => Some(key),
+                            None => {
+                                let mut events = self.scroll_for_key(Some(&focused), key);
+                                if area != focused
+                                    && self.entries[&area].node.kind == "scroll"
+                                    && !self.shows_once_scrolled(&focused, &area, view)
+                                {
+                                    self.focus_stop = Some(area.clone());
+                                    let blurred = self.focus_by(&area, how);
+                                    events.extend(self.blur_events(blurred));
+                                }
+                                return events;
+                            }
+                        }
+                    }
+                    (None, None) => nearest_toward(rect, all, direction),
+                }
+            }
+        };
+        let Some(target) = target.map(|key| self.entries.id(key).to_string()) else {
+            return vec![];
+        };
+        if !self.takes_focus(&target) {
+            self.focus_stop = Some(target.clone());
+        }
+        let blurred = self.focus_by(&target, how);
+        self.blur_events(blurred)
+    }
+    /// `FocusScan`, in one walk down the tree in document order: what shows of each node (its
+    /// box less the scroll around it, cut by the window, or the area its portal layer shows in,
+    /// and by the scroll areas and boxes clipping overflow around it) and whether it is enabled,
+    /// shown, in the active modal and parked by a virtual list come from what its parent passes
+    /// down, where `ancestor_scroll_offset`, `enabled_chain` and `is_virtual_parked` walk up
+    /// from one node.
+    fn focus_scan(&self) -> FocusScan {
+        #[derive(Clone, Copy)]
+        struct Passed {
+            /// How far its children show from where they are laid out, but for their own sticky
+            /// and portal shifts (`ancestor_scroll_offset`).
+            offset: Vec2,
+            /// What of its layer the boxes clipping its children leave (`None`: nothing).
+            clip: Option<BoxRect>,
+            /// The same, but for the boxes holding the focused node.
+            free: Option<BoxRect>,
+            /// The window, or the area the portal layer it is in shows in.
+            layer: BoxRect,
+            enabled: bool,
+            hidden: bool,
+            in_modal: bool,
+            parked: bool,
+            /// Where in `chain` its child holding the focused node is, if it holds it.
+            chain: Option<usize>,
+        }
+        enum Step {
+            Open(NodeKey, Passed),
+            /// The end of area `.0`'s subtree, `.1` shown nodes taking focus counted before it.
+            AreaEnd(usize, usize),
+            /// The end of the subtree of `around[.0]`.
+            AroundEnd(usize),
+        }
+        let focused = self.focused.as_deref().and_then(|id| self.entries.key(id));
+        let mut chain = Vec::new();
+        let mut holder = focused;
+        while let Some(key) = holder {
+            chain.push(key);
+            holder = self.entries[key].parent;
+        }
+        chain.reverse();
+        let modal = self
+            .active_modal()
+            .and_then(|modal| self.entries.key(modal));
+        let parked_rows: HashSet<NodeKey> = self
+            .index
+            .virtual_lists
+            .iter()
+            .filter_map(|list| self.virtual_parked_row_key(self.entries.key(list)?))
+            .collect();
+        let window = self.entries[&self.root].rect;
+        let mut scan = FocusScan {
+            focused,
+            focused_group: self
+                .focused
+                .as_deref()
+                .and_then(|id| self.roving_group(id))
+                .and_then(|group| self.entries.key(group)),
+            takers: Vec::new(),
+            areas: Vec::new(),
+            around: Vec::new(),
+        };
+        let mut shown_takers = 0;
+        let mut at = 0;
+        let mut stack: Vec<Step> = self
+            .entries
+            .key(&self.root)
+            .map(|root| {
+                Step::Open(
+                    root,
+                    Passed {
+                        offset: Vec2::ZERO,
+                        clip: Some(window),
+                        free: Some(window),
+                        layer: window,
+                        enabled: true,
+                        hidden: false,
+                        in_modal: modal.is_none(),
+                        parked: false,
+                        chain: Some(0),
+                    },
+                )
+            })
+            .into_iter()
+            .collect();
+        while let Some(step) = stack.pop() {
+            let (key, passed) = match step {
+                Step::Open(key, passed) => (key, passed),
+                Step::AreaEnd(area, before) => {
+                    scan.areas[area].holds = shown_takers > before;
+                    continue;
+                }
+                Step::AroundEnd(around) => {
+                    scan.around[around].end = at;
+                    continue;
+                }
+            };
+            let Some(entry) = self.entries.get(key) else {
+                continue;
+            };
+            let node = &entry.node;
+            let place = at;
+            at += 1;
+            let enabled = passed.enabled
+                && !node.disabled
+                && !node.inert
+                && node.string("display", "flex") != "none";
+            let hidden = self.own_hidden(entry).unwrap_or(passed.hidden);
+            let in_modal = passed.in_modal || Some(key) == modal;
+            let parked = passed.parked || (!parked_rows.is_empty() && parked_rows.contains(&key));
+            let around = passed.chain.filter(|&index| chain.get(index) == Some(&key));
+            let mut offset = passed.offset - self.sticky_shift(key);
+            let (mut clip, mut free, mut layer) = (passed.clip, passed.free, passed.layer);
+            if node.portal {
+                offset -= self.position_try_shift(&node.id);
+                if self.is_portal_root(&node.id) {
+                    layer = self.portal_clip(&node.id, window);
+                }
+                (clip, free) = (Some(layer), Some(layer));
+            }
+            let visible = entry.rect - offset;
+            let shown = clip.and_then(|clip| clip_shown(visible, clip));
+            let shown_free = free.and_then(|free| clip_shown(visible, free));
+            let usable = enabled && !hidden && in_modal && !parked;
+            if usable && node.takes_focus() {
+                shown_takers += usize::from(shown.is_some());
+                scan.takers.push(Taker {
+                    key,
+                    at: place,
+                    group: self
+                        .roving_group(&node.id)
+                        .and_then(|group| self.entries.key(group)),
+                    chosen: node.extra().control.as_ref().is_some_and(|control| {
+                        control.selected == Some(true) || control.checked == Some(true)
+                    }),
+                    shown: shown_free,
+                });
+            } else if usable
+                && around.is_none()
+                && node.kind == "scroll"
+                && let Some(rect) = shown_free
+            {
+                let (along_x, along_y) = wheel::axes(node);
+                if (along_x && entry.scroll_max_x > 0.0) || (along_y && entry.scroll_max > 0.0) {
+                    stack.push(Step::AreaEnd(scan.areas.len(), shown_takers));
+                    scan.areas.push(Area {
+                        key,
+                        at: place,
+                        rect,
+                        holds: false,
+                    });
+                }
+            }
+            if around.is_some() {
+                stack.push(Step::AroundEnd(scan.around.len()));
+                scan.around.push(Around {
+                    key,
+                    at: place,
+                    end: place,
+                    shown,
+                });
+            }
+            // Nothing in a disabled, inert or undisplayed box takes focus or rests it.
+            if !enabled && around.is_none() {
+                continue;
+            }
+            let clips = clips_overflow(node);
+            let passed = Passed {
+                offset: offset + Vec2::new(entry.scroll_x, entry.scroll),
+                clip: if clips { shown } else { clip },
+                free: if around.is_some() {
+                    Some(layer)
+                } else if clips {
+                    shown_free
+                } else {
+                    free
+                },
+                layer,
+                enabled,
+                hidden,
+                in_modal,
+                parked,
+                chain: around.map(|index| index + 1),
+            };
+            stack.extend(
+                entry
+                    .children
+                    .iter()
+                    .rev()
+                    .map(|&child| Step::Open(child, passed)),
+            );
+        }
+        scan
+    }
+    /// Whether `id` is the scroll area `navigateFocus` rests focus on (`focus_stop`).
+    pub(crate) fn is_focus_stop(&self, id: &str) -> bool {
+        self.focus_stop.as_deref() == Some(id) && self.focused.as_deref() == Some(id)
+    }
+    /// Whether some of `id` shows in `view`, what scroll area `area` shows, once the area's
+    /// scroll has eased to where it is headed.
+    fn shows_once_scrolled(&self, id: &str, area: &str, view: BoxRect) -> bool {
+        let entry = &self.entries[area];
+        let ahead = self.wheel_target(area, entry.scroll) - entry.scroll;
+        self.visible_rect(id)
+            .and_then(|rect| clip_shown(rect - Vec2::new(0.0, ahead), view))
+            .is_some()
+    }
+    /// Whether `id` is an item of a vertical menu (a dropdown's or a menu bar's open menu).
+    fn in_vertical_menu(&self, id: &str) -> bool {
+        self.entries
+            .get(id)
+            .and_then(|entry| entry.node.extra().control.as_ref())
+            .is_some_and(|control| control.role == "menuitem")
+            && self
+                .roving_group(id)
+                .and_then(|group| self.entries.get(group))
+                .and_then(|entry| entry.node.extra().control.as_ref())
+                .is_some_and(|group| group.orientation != "horizontal")
+    }
+    /// Whether focused `id` is an open popup's: a Select showing its list, or an open menu's
+    /// item. `navigateFocus`'s directions go to it as its arrow keys do.
+    fn in_open_popup(&self, id: &str) -> bool {
+        self.in_vertical_menu(id)
+            || self
+                .entries
+                .get(id)
+                .and_then(|entry| entry.node.extra().control.as_ref())
+                .is_some_and(|control| control.role == "select" && control.expanded == Some(true))
+    }
     fn set_focus_visible(&mut self, visible: bool) {
         if self.focus_visible != visible {
             self.focus_visible = visible;
@@ -10362,8 +10947,12 @@ impl Tree {
     fn focus_by(&mut self, id: &str, how: FocusHow) -> Option<String> {
         self.vertical_goal = None;
         self.pending_roving = None;
-        if !self.takes_focus(id) {
+        let stop = self.focus_stop.as_deref() == Some(id);
+        if !stop && !self.takes_focus(id) {
             return None;
+        }
+        if !stop {
+            self.focus_stop = None;
         }
         self.set_focus_visible(how.visible);
         let mut blurred = None;
@@ -10497,10 +11086,17 @@ impl Tree {
             .as_deref()
             .is_some_and(|id| self.interactive(id));
         let modal = self.active_modal().map(str::to_string);
-        let keep_focused = self
-            .focused
-            .as_deref()
-            .is_some_and(|id| self.takes_focus_in(id, modal.as_deref()));
+        let keep_focused = self.focused.as_deref().is_some_and(|id| {
+            self.takes_focus_in(id, modal.as_deref())
+                || (self.focus_stop.as_deref() == Some(id)
+                    && self.enabled_chain(id)
+                    && modal
+                        .as_deref()
+                        .is_none_or(|modal| self.is_descendant_of(id, modal)))
+        });
+        if !keep_focused {
+            self.focus_stop = None;
+        }
         let keep_pressed = self
             .pressed
             .as_deref()
@@ -11157,6 +11753,7 @@ impl Tree {
         let ended = self.ime_finish();
         self.ime_ended.extend(ended);
         self.remember_left_field();
+        self.focus_stop = None;
         let blurred = self.focused.take();
         if blurred.is_some() {
             self.last_focused.clone_from(&blurred);
@@ -11234,6 +11831,7 @@ impl Tree {
         self.text_dragging = false;
         let ended = self.ime_finish();
         self.ime_ended.extend(ended);
+        self.focus_stop = None;
         let blurred = self.focused.take();
         self.left_field = None;
         self.prune_touch_select();
@@ -12430,9 +13028,29 @@ impl Tree {
             .then(|| id.clone())
     }
     pub fn key(&mut self, key: &str) -> Vec<Event> {
+        self.key_toward(key, None)
+    }
+    /// `key`; with `toward` (`navigate_focus`'s direction), an arrow that nothing takes (no open
+    /// menu, focused control, group or text caret moves with it) moves focus that way
+    /// (`move_focus_toward`).
+    fn key_toward(
+        &mut self,
+        key: &str,
+        toward: Option<crate::protocol::FocusNavigation>,
+    ) -> Vec<Event> {
         if self.popup_menu_key(key) || self.edit_menu_key(key) {
             return vec![];
         }
+        // `toward` outside an open popup (`in_open_popup`, which takes it as its keys): a control
+        // takes it only along its own axis and up to its end, a group moves to its nearest member
+        // that way on screen, never wrapping, and the app never gets it as a key event (a
+        // widget's arrows could keep it), so a controller always gets out.
+        let bounded = toward.filter(|_| {
+            !self
+                .focused
+                .as_deref()
+                .is_some_and(|id| self.in_open_popup(id))
+        });
         self.dismiss_touch_select();
         if key == "ContextMenu" {
             return self.keyboard_context();
@@ -12450,11 +13068,13 @@ impl Tree {
         };
         let key = self.plain_mod_space(key);
         // `onKeyDown` of a focused field or focus target: queued, so it follows what the key did.
-        if let Some(id) = self.focused.as_deref().filter(|id| {
-            self.entries
-                .get(*id)
-                .is_some_and(|entry| entry.node.report_keys)
-        }) {
+        if bounded.is_none()
+            && let Some(id) = self.focused.as_deref().filter(|id| {
+                self.entries
+                    .get(*id)
+                    .is_some_and(|entry| entry.node.report_keys)
+            })
+        {
             self.pending_interaction_events
                 .push(json_event!({"type":"key", "id":id, "key":key}));
         }
@@ -12506,7 +13126,21 @@ impl Tree {
                     .focused
                     .as_ref()
                     .and_then(|id| ids.iter().position(|i| i == id));
-                let next = if key == "ShiftTab" {
+                // From a scroll area `navigateFocus` rests on, Tab goes on from where it is.
+                let stop = self
+                    .focused
+                    .as_deref()
+                    .filter(|id| index.is_none() && self.focus_stop.as_deref() == Some(*id));
+                let next = if let Some(stop) = stop {
+                    let after = ids.partition_point(|id| {
+                        self.document_order(id, stop) == std::cmp::Ordering::Less
+                    });
+                    if key == "ShiftTab" {
+                        (after + ids.len() - 1) % ids.len()
+                    } else {
+                        after % ids.len()
+                    }
+                } else if key == "ShiftTab" {
                     index.map_or(ids.len() - 1, |i| (i + ids.len() - 1) % ids.len())
                 } else {
                     index.map_or(0, |i| (i + 1) % ids.len())
@@ -12540,7 +13174,10 @@ impl Tree {
             return vec![];
         }
         let Some(id) = self.focused.clone() else {
-            return self.scroll_for_key(None, key);
+            return match toward {
+                Some(toward) => self.move_focus_toward(toward, None),
+                None => self.scroll_for_key(None, key),
+            };
         };
         if self.ime_target() == Some(id.as_str())
             && matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea")
@@ -12557,60 +13194,63 @@ impl Tree {
         if let Some(events) = self.multiselect_key(&id, key) {
             return events;
         }
-        if self.entries[&id]
-            .node
-            .extra()
-            .control
-            .as_ref()
-            .is_some_and(|control| control.role == "treeitem")
+        // `navigateFocus` gives a tree item only the Right that opens it and the Left that closes
+        // it (mirrored right to left, as its widget reads them).
+        if let Some(control) = self.entries[&id].node.extra().control.as_ref()
+            && control.role == "treeitem"
             && matches!(key, "ArrowLeft" | "ArrowRight")
+            && (bounded.is_none() || {
+                let along = if self.entries[&id].node.rtl() {
+                    mirrored_arrow(key)
+                } else {
+                    key
+                };
+                control.expanded == Some(along == "ArrowLeft")
+            })
         {
             return vec![json_event!({"type":"key", "id":id, "key":key})];
         }
         // A gridcell moves in two dimensions (a date grid: a day, a week, a month on): where
         // its keys go is its widget's to work out.
-        if matches!(
-            key,
-            "ArrowLeft"
-                | "ArrowRight"
-                | "ArrowUp"
-                | "ArrowDown"
-                | "Home"
-                | "End"
-                | "PageUp"
-                | "PageDown"
-        ) && self.entries[&id]
-            .node
-            .extra()
-            .control
-            .as_ref()
-            .is_some_and(|control| control.role == "gridcell")
+        if bounded.is_none()
+            && matches!(
+                key,
+                "ArrowLeft"
+                    | "ArrowRight"
+                    | "ArrowUp"
+                    | "ArrowDown"
+                    | "Home"
+                    | "End"
+                    | "PageUp"
+                    | "PageDown"
+            )
+            && self.entries[&id]
+                .node
+                .extra()
+                .control
+                .as_ref()
+                .is_some_and(|control| control.role == "gridcell")
         {
             return vec![json_event!({"type":"key", "id":id, "key":key})];
         }
         // Menus: a popup trigger (a button with `expanded`) opens on Up/Down, and an item
         // of a vertical menu moves to the next menu or into a submenu on Left/Right.
-        if let Some(control) = self.entries[&id].node.extra().control.as_ref() {
-            let vertical_menu = control.role == "menuitem"
-                && self
-                    .roving_group(&id)
-                    .and_then(|group| self.entries.get(group))
-                    .and_then(|entry| entry.node.extra().control.as_ref())
-                    .is_some_and(|group| group.orientation != "horizontal");
-            if (control.role == "button"
+        if bounded.is_none()
+            && let Some(control) = self.entries[&id].node.extra().control.as_ref()
+            && ((control.role == "button"
                 && control.expanded.is_some()
                 && matches!(key, "ArrowDown" | "ArrowUp"))
-                || (vertical_menu && matches!(key, "ArrowLeft" | "ArrowRight"))
-            {
-                return vec![json_event!({"type":"key", "id":id, "key":key})];
-            }
+                || (self.in_vertical_menu(&id) && matches!(key, "ArrowLeft" | "ArrowRight")))
+        {
+            return vec![json_event!({"type":"key", "id":id, "key":key})];
         }
-        if self.entries[&id]
-            .node
-            .extra()
-            .control
-            .as_ref()
-            .is_some_and(|control| control.role == "select")
+        if bounded.is_none()
+            && self.entries[&id]
+                .node
+                .extra()
+                .control
+                .as_ref()
+                .is_some_and(|control| control.role == "select")
             && matches!(key, "ArrowDown" | "ArrowUp" | "Home" | "End" | "Escape")
         {
             return vec![json_event!({"type":"key", "id":id, "key":key})];
@@ -12642,11 +13282,8 @@ impl Tree {
             let control = self.entries[&id].node.extra().control.as_ref().unwrap();
             // A browser's big step: a tenth of the range, never less than a step.
             let page = ((control.max - control.min) / 10.0).max(control.step);
-            let value = match if control.orientation == "vertical" {
-                key
-            } else {
-                along
-            } {
+            let vertical = control.orientation == "vertical";
+            let value = match if vertical { key } else { along } {
                 "ArrowRight" | "ArrowUp" => Some(control.value + control.step),
                 "ArrowLeft" | "ArrowDown" => Some(control.value - control.step),
                 "PageUp" => Some(control.value + page),
@@ -12655,8 +13292,14 @@ impl Tree {
                 "End" => Some(control.max),
                 _ => None,
             };
-            if let Some(value) = value {
-                return self.set_slider(&id, value);
+            // As an Android SeekBar: only the arrows along it, and one past its end moves focus.
+            let along_it = matches!(key, "ArrowUp" | "ArrowDown") == vertical;
+            if let Some(value) = value.filter(|_| bounded.is_none() || along_it) {
+                let events = self.set_slider(&id, value);
+                if let (true, Some(toward)) = (events.is_empty(), bounded) {
+                    return self.move_focus_toward(toward, None);
+                }
+                return events;
             }
         }
         if self.entries[&id].node.kind == "splitter" {
@@ -12673,10 +13316,15 @@ impl Tree {
                 _ => None,
             };
             if let Some(value) = value {
-                return self.set_slider(&id, value);
+                let events = self.set_slider(&id, value);
+                if let (true, Some(toward)) = (events.is_empty(), bounded) {
+                    return self.move_focus_toward(toward, None);
+                }
+                return events;
             }
         }
-        if let Some(control) = &self.entries[&id].node.extra().control
+        if bounded.is_none()
+            && let Some(control) = &self.entries[&id].node.extra().control
             && !control.group.is_empty()
             && matches!(control.role.as_str(), "radio" | "tab")
             && matches!(
@@ -12730,7 +13378,53 @@ impl Tree {
                 .and_then(|entry| entry.node.extra().control.as_ref())
                 .is_some_and(|control| control.role == "grid" && control.orientation == "vertical")
         {
-            return self.rove_grid(&id, &group, key);
+            let events = self.rove_grid(&id, &group, key);
+            // Past its first or last row (none left to mount), it leaves the grid.
+            if let Some(toward) = bounded
+                && events.is_empty()
+                && self.pending_roving.is_none()
+            {
+                return self.move_focus_toward(toward, None);
+            }
+            return events;
+        }
+        // `navigateFocus`'s direction in any other group (radios, tabs, a toggle group, a date
+        // grid's days, a tree's items, a navigation menu's triggers and open links): the nearest
+        // member that way on screen (`nearest_toward`), chosen as an arrow chooses a radio or a
+        // tab; with none that way, focus leaves the group.
+        if let Some(toward) = bounded
+            && let Some(group) = self
+                .roving_group(&id)
+                .and_then(|group| self.entries.key(group))
+        {
+            let scan = self.focus_scan();
+            let members = scan
+                .takers
+                .iter()
+                .filter(|member| member.group == Some(group) && Some(member.key) != scan.focused)
+                .filter_map(|member| Some((member.key, member.shown?)));
+            let target = self
+                .visible_rect(&id)
+                .and_then(|from| nearest_toward(from, members, toward))
+                .map(|key| self.entries.id(key).to_string());
+            let Some(target) = target else {
+                return self.move_focus_toward(toward, Some(scan));
+            };
+            let chooses = self.entries[&id]
+                .node
+                .extra()
+                .control
+                .as_ref()
+                .is_some_and(|control| {
+                    !control.group.is_empty() && matches!(control.role.as_str(), "radio" | "tab")
+                });
+            let blurred = self.focus(&target);
+            let mut events: Vec<Event> = chooses
+                .then(|| json_event!({"type":"click", "id":target}))
+                .into_iter()
+                .collect();
+            events.extend(blurred.map(|blurred| json_event!({"type":"blur", "id":blurred})));
+            return events;
         }
         if let Some(group) = self.roving_group(&id).map(str::to_string)
             && (self
@@ -12818,10 +13512,14 @@ impl Tree {
         }
         if !matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea") {
             // A focus target with `onKeyDown` takes its keys itself (a terminal, a game).
-            if self.entries[&id].node.report_keys {
+            if self.entries[&id].node.report_keys && bounded.is_none() {
                 return vec![];
             }
-            return self.scroll_for_key(Some(&id), key);
+            // What an open Select leaves of the D-pad does what its keys do.
+            return match bounded {
+                Some(toward) => self.move_focus_toward(toward, None),
+                None => self.scroll_for_key(Some(&id), key),
+            };
         }
         let user_select = self.user_select_mode(&id);
         let multiline = self.entries[&id].node.kind == "textarea";
@@ -12991,7 +13689,15 @@ impl Tree {
                 };
                 return self.commit_edit(id, value, origin, changed, kind, false);
             }
-            _ => return vec![],
+            _ => {
+                return toward.map_or_else(Vec::new, |toward| self.move_focus_toward(toward, None));
+            }
+        }
+        // A caret at the edge it moves toward leaves the field.
+        if let Some(toward) = toward
+            && (self.caret, self.selection_anchor) == origin
+        {
+            return self.move_focus_toward(toward, None);
         }
         if multiline {
             self.ensure_focused_textarea_caret_visible();

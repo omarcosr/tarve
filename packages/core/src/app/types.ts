@@ -1,5 +1,5 @@
 import type { ImageSource } from "../components/image";
-import type { AppBarEdge, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, EditMenuAction, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
+import type { AppBarEdge, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, EditMenuAction, FocusNavigation, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
 import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
@@ -549,6 +549,20 @@ export interface AppHandle {
    * when that node has focus (`app.blur("search")`). The node that had focus gets `onBlur`.
    */
   blur(id?: string): void;
+  /**
+   * Keyboard focus driven without a keyboard (a gamepad's D-pad, a TV remote): `up`, `down`,
+   * `left` and `right` go to an open menu or Select as its arrow key, move a focused control only
+   * along its own axis and up to its end (a slider a step, a text caret a character), move focus in
+   * a group (radio buttons, tabs, a toggle group, a date grid, a tree, a navigation menu) to the
+   * nearest member that way on screen, without wrapping, open a tree item on right and close it on
+   * left, never reach `onKeyDown`, and otherwise move focus to the nearest node that takes it that
+   * way on screen (from the window's top left or bottom right when none has focus), scrolling the
+   * area around it while it shows none that way yet and resting on a scroll area that shows no
+   * control, so a controller always gets out of a control and reads what scrolls; `next` and
+   * `previous` go along the Tab order, and `activate` and `cancel` press Enter and Escape (A opens
+   * a Select). The focus ring shows.
+   */
+  navigateFocus(action: FocusNavigation): void;
   /**
    * Screen readers speak `text` (a live region of the window): after what they are saying
    * (`politeness: "polite"`, default) or interrupting it (`"assertive"`). Nothing happens while no

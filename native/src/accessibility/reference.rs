@@ -384,7 +384,7 @@ fn build(
         }
 
         if !effectively_disabled(tree, native_id) && !effectively_inert(tree, native_id) {
-            if tarve_node.takes_focus() {
+            if tarve_node.takes_focus() || tree.is_focus_stop(native_id) {
                 node.add_action(Action::Focus);
             }
             let invokable = tarve_node.kind == "button"

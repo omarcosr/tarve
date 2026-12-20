@@ -315,7 +315,9 @@ taffy = { path = "vendor/taffy" }
 # LP64 layout as the Linux GNU bindings they are copied from (src/bindings/*-linux-android.rs).
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
 # android-activity 0.6.1 with one change: NativeActivity hover events (TalkBack's touch
-# exploration) are finished unhandled, so they reach the view AccessKit listens on.
+# exploration) are finished unhandled, so they reach the view AccessKit listens on. Also a raw
+# input observer (input.rs `set_raw_input_observer`, for plugins: game controllers) that sees each
+# key and motion event first and may take it.
 android-activity = { path = "vendor/android-activity" }
 # accesskit_android 0.8.0 with three changes: its JNI entry points catch a panic instead of aborting
 # the process (src/inject.rs), an event raised after accessibility turned off is dropped

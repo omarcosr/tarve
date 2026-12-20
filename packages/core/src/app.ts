@@ -1,4 +1,4 @@
-import type { AppBarEdge, AttentionKind, EditMenuAction, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
+import type { AppBarEdge, AttentionKind, EditMenuAction, FocusNavigation, TaskbarProgressState, ScreenInfo, SceneDocument, LayoutBox, NativeEvent, NativeCommand, NativeNode, NativeStats, SelectionDirection, SelectMode, Snapshot, WindowOptions, WindowPopup } from "./protocol";
 import type { TextSelectionRange } from "./components/input";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { appearanceEpoch, emitSystemAppearance, environmentKey, initialViewport, safeAreaKey, setEnvironment, setSafeArea, setSystemAppearance, setSystemAppearanceSource, setSystemContrast, trackViewport } from "./viewport";
@@ -152,6 +152,7 @@ import type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/typ
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
 import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, PopupMenuOptions, TaskbarResult } from "./app/types";
 const TASKBAR_PROGRESS_STATES = ["normal", "indeterminate", "error", "paused"] as const;
+const FOCUS_NAVIGATION = new Set<string>(["up", "down", "left", "right", "next", "previous", "activate", "cancel"] satisfies FocusNavigation[]);
 /** Where the taskbar button methods do something: Windows and Linux (crate::taskbar). */
 const taskbarSupported = (): boolean => process.platform === "win32" || process.platform === "linux";
 import { nativeDragData, imageOnly } from "./app/drag-data";
@@ -1684,6 +1685,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     blur(id?: string): void {
       if (!ended) sendAfterRender(id === undefined ? { type: "blur" } : { type: "blur", id });
+    },
+    navigateFocus(action: FocusNavigation): void {
+      if (!FOCUS_NAVIGATION.has(action)) throw new TypeError(`navigateFocus: unknown action ${String(action)}`);
+      if (!ended) sendAfterRender({ type: "navigateFocus", action });
     },
     announce(text: string, options?: AnnounceOptions): void {
       if (ended || text === "") return;

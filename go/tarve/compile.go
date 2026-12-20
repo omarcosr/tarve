@@ -795,7 +795,9 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		c.autoFocus = append(c.autoFocus, id)
 	}
 	focus := (interactiveKinds[kind] && !notFocusable) || role == "otpSlot"
-	custom := focus && (style["focus"] != nil || style["focusVisible"] != nil || role == "otpSlot")
+	// A window's is the ring of a scroll area NavigateFocus rests on, which styles none of its own.
+	ringed := focus || kind == "window"
+	custom := ringed && (style["focus"] != nil || style["focusVisible"] != nil || role == "otpSlot")
 	var entry *resolvedEntry
 	if custom {
 		raw := merge(style)
@@ -816,7 +818,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		class = 2
 	}
 	parentFont := c.font
-	d := c.derive(derivedKey{entry: entry, ring: focus && !custom, class: class, font: parentFont})
+	d := c.derive(derivedKey{entry: entry, ring: ringed && !custom, class: class, font: parentFont})
 	shared := d.style
 	resolved := shared.style
 	var kids []*NNode

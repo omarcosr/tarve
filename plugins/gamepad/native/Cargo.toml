@@ -1,0 +1,34 @@
+[package]
+name = "tarve_plugin_gamepad"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native library of @tarve/plugin-gamepad: game controllers through Windows.Gaming.Input or XInput, evdev and Android input"
+license = "Apache-2.0"
+
+# Standalone crate: not a member of native/'s workspace (or of any parent workspace).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Foundation", "Foundation_Collections", "Gaming_Input", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_WinRT"] }
+windows-core = "=0.62.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+jni = "0.21"
+
+# The virtual controller tests/virtual_pad.rs drives: ViGEmBus on Windows (uinput on Linux needs only libc).
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

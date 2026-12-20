@@ -1107,7 +1107,8 @@ impl AccessibilityTree {
                 // `aria-disabled`: assistive technology may focus, read and scroll to it, not
                 // operate it.
                 let operable = !inherited_here.aria_disabled;
-                if tarve_node.takes_focus() {
+                // A scroll area `navigateFocus` rests on holds focus as a control does.
+                if tarve_node.takes_focus() || tree.is_focus_stop(native_id) {
                     node.add_action(Action::Focus);
                 }
                 let invokable = tarve_node.kind == "button"
@@ -1782,6 +1783,37 @@ mod tests {
         assert!(!scroll.supports_action(Action::ScrollUp));
         assert!(!scroll.supports_action(Action::ScrollDown));
         assert!(scroll.supports_action(Action::SetScrollOffset));
+    }
+
+    #[test]
+    fn a_scroll_area_navigate_focus_rests_on_takes_focus_as_a_control_named_by_its_own_label() {
+        use crate::protocol::FocusNavigation::Down;
+        for label in [Some("Terms"), None] {
+            let mut page = json!({"id":"page","kind":"scroll","scrollOrientation":"vertical",
+                "style":{"width":200,"height":100},"children":[
+                    {"id":"terms","kind":"view","style":{"width":200,"height":1000,"shrink":0},"children":[]}]});
+            if let Some(label) = label {
+                page["aria"] = json!({"label":label});
+            }
+            let mut tree = Tree::new(node(json!({"id":"root","kind":"window","children":[page]})));
+            tree.compute(240.0, 200.0).unwrap();
+            let mut builder = AccessibilityTree::default();
+            let update = builder.build(&mut tree, "Example", 1.0);
+            let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+            assert!(
+                !by_id[&builder.ids["page"]].supports_action(Action::Focus),
+                "no control: no focus from the keyboard"
+            );
+
+            tree.navigate_focus(Down);
+            assert_eq!(tree.focused.as_deref(), Some("page"));
+            let update = builder.build(&mut tree, "Example", 1.0);
+            assert_eq!(update.focus, builder.ids["page"]);
+            let by_id: HashMap<_, _> = update.nodes.into_iter().collect();
+            let page = &by_id[&builder.ids["page"]];
+            assert!(page.supports_action(Action::Focus), "{label:?}");
+            assert_eq!(page.label(), label);
+        }
     }
 
     #[test]

@@ -575,6 +575,10 @@ impl InputIteratorInner<'_> {
             log::trace!("queue: got event: {ndk_event:?}");
 
             if let Some(ndk_event) = queue.pre_dispatch(ndk_event) {
+                if crate::input::observe_raw(&ndk_event) {
+                    queue.finish_event(ndk_event, true);
+                    return true;
+                }
                 let event = match ndk_event {
                     ndk::event::InputEvent::MotionEvent(e) => {
                         input::InputEvent::MotionEvent(input::MotionEvent::new(e))

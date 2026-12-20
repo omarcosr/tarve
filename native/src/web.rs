@@ -230,6 +230,10 @@ impl WebTree {
                     self.events.push(json_event!({"type":"blur", "id":blurred}));
                 }
             }
+            Command::NavigateFocus { action } => {
+                let events = self.tree.navigate_focus(action);
+                self.events.extend(events);
+            }
             Command::CapturePointer { id } => {
                 let events = self.tree.capture_pointer(id);
                 self.events.extend(events);

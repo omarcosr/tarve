@@ -29,6 +29,18 @@ test("app.blur clears focus, optionally only from one node", async () => {
   app.close();
 });
 
+test("app.navigateFocus sends its action and refuses one the protocol has not", async () => {
+  const bridge = new FocusBridge();
+  const app = createApp(() => <Window><Input id="search" /></Window>, { bridge });
+  await app.ready;
+  app.navigateFocus("down");
+  app.navigateFocus("activate");
+  expect(() => app.navigateFocus("sideways" as never)).toThrow("unknown action sideways");
+  await tick();
+  expect(bridge.commands.filter(command => command.type === "navigateFocus")).toEqual([{ type: "navigateFocus", action: "down" }, { type: "navigateFocus", action: "activate" }]);
+  app.close();
+});
+
 test("app.focus asks native not to scroll only with preventScroll", async () => {
   const bridge = new FocusBridge();
   const app = createApp(() => <Window><Input id="search" /></Window>, { bridge });
