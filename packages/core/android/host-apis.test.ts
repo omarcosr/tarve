@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 const calls: unknown[][] = [];
 let buffered = 0;
 let watchFailure: Error | undefined;
+let readAt = 0;
 (globalThis as Record<string, unknown>).__tarveHost = {
   encode: (text: string) => new TextEncoder().encode(text),
   decode: (bytes: Uint8Array) => new TextDecoder().decode(bytes),
@@ -19,6 +20,27 @@ let watchFailure: Error | undefined;
   },
   watchRef: (...args: unknown[]) => { calls.push(["watchRef", ...args]); },
   unwatch: (...args: unknown[]) => { calls.push(["unwatch", ...args]); },
+  open: (...args: unknown[]) => { calls.push(["open", ...args]); return 7; },
+  close: (fd: number) => {
+    calls.push(["close", fd]);
+    if (fd !== 7) throw new Error("EBADF: Bad file descriptor (os error 9), close");
+  },
+  fsync: (...args: unknown[]) => { calls.push(["fsync", ...args]); },
+  write: (fd: number, data: Uint8Array, position: number) => { calls.push(["write", fd, [...data], position]); return data.length; },
+  // A file of bytes 1 to 10; position -1 reads where the descriptor is, and moves it.
+  read: (fd: number, length: number, position: number) => {
+    calls.push(["read", fd, length, position]);
+    const start = position < 0 ? readAt : position;
+    const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).slice(start, start + length);
+    if (position < 0) readAt += bytes.length;
+    return bytes;
+  },
+  chmod: (...args: unknown[]) => { calls.push(["chmod", ...args]); },
+  chown: (...args: unknown[]) => { calls.push(["chown", ...args]); },
+  access: (path: string, mode: number) => {
+    calls.push(["access", path, mode]);
+    if (mode & 2) throw new Error(`EACCES: Permission denied (os error 13), access '${path}'`);
+  },
 };
 const { WebSocket, TarveBlob } = await import("./websocket");
 const fs = await import("./shims/fs");
@@ -282,5 +304,137 @@ describe("fs.watch on Android", () => {
 
     await expect(fsPromises.watch("/data/files/c", { overflow: "throw" as "error" }).next()).rejects.toMatchObject({ code: "ERR_INVALID_ARG_VALUE" });
     await expect(fsPromises.watch("/data/files/c", { maxQueue: 1.5 }).next()).rejects.toMatchObject({ code: "ERR_OUT_OF_RANGE" });
+  });
+});
+
+describe("node:fs descriptors and permissions on Android", () => {
+  test("Node's string flags reach open(2) as Linux's numbers, with the mode; unknown flags are refused", () => {
+    // Linux's O_WRONLY 1, O_RDWR 2, O_CREAT 0o100, O_EXCL 0o200, O_TRUNC 0o1000, O_APPEND 0o2000, O_SYNC 0o4010000.
+    const cases: [string, number][] = [["r", 0], ["r+", 2], ["rs+", 0o4010002], ["w", 0o1101], ["wx", 0o1301], ["w+", 0o1102], ["a", 0o2101], ["ax+", 0o2302], ["as", 0o4012101]];
+    for (const [flags, number] of cases) {
+      expect(fs.openSync("/data/files/a.txt", flags)).toBe(7);
+      expect(lastCall("open")).toEqual(["open", "/data/files/a.txt", number, 0o666]);
+    }
+    fs.openSync("/data/files/a.txt", fs.constants.O_RDWR | fs.constants.O_CREAT, "600");
+    expect(lastCall("open")).toEqual(["open", "/data/files/a.txt", 0o102, 0o600]);
+    expect(() => fs.openSync("/data/files/a.txt", "rw")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }));
+  });
+
+  test("write, read, fsync and close go to the descriptor; native's errors carry Node's code", () => {
+    expect(fs.writeSync(7, new Uint8Array([9, 8, 7, 6]), 1, 2, 10)).toBe(2);
+    expect(lastCall("write")).toEqual(["write", 7, [8, 7], 10]);
+    expect(fs.writeSync(7, "hi")).toBe(2);
+    expect(lastCall("write")).toEqual(["write", 7, [104, 105], -1]);
+    const buffer = new Uint8Array(5);
+    expect(fs.readSync(7, buffer, 1, 2, null)).toBe(2);
+    expect(lastCall("read")).toEqual(["read", 7, 2, -1]);
+    expect([...buffer]).toEqual([0, 1, 2, 0, 0]);
+    fs.fsyncSync(7);
+    expect(lastCall("fsync")).toEqual(["fsync", 7]);
+    fs.closeSync(7);
+    expect(() => fs.closeSync(8)).toThrow(expect.objectContaining({ code: "EBADF" }));
+  });
+
+  test("an offset or length outside the buffer throws Node's ERR_OUT_OF_RANGE, reading and writing nothing", () => {
+    readAt = 0;
+    const small = new Uint8Array(4);
+    // Node's messages (lib/internal/fs/utils.js, validateOffsetLengthRead and validateOffsetLengthWrite).
+    expect(() => fs.readSync(7, small, 0, 8, null)).toThrow(expect.objectContaining({ code: "ERR_OUT_OF_RANGE", message: 'The value of "length" is out of range. It must be <= 4. Received 8' }));
+    expect(() => fs.readSync(7, small, 3, 2, null)).toThrow(expect.objectContaining({ code: "ERR_OUT_OF_RANGE", message: 'The value of "length" is out of range. It must be <= 1. Received 2' }));
+    expect(() => fs.readSync(7, small, -1, 1, null)).toThrow(expect.objectContaining({ code: "ERR_OUT_OF_RANGE" }));
+    // Nothing was taken from the file: the next read starts at its first byte.
+    expect(fs.readSync(7, small, 0, 4, null)).toBe(4);
+    expect([...small]).toEqual([1, 2, 3, 4]);
+    const writes = calls.filter(call => call[0] === "write").length;
+    expect(() => fs.writeSync(7, small, 2, 3)).toThrow(expect.objectContaining({ code: "ERR_OUT_OF_RANGE", message: 'The value of "length" is out of range. It must be <= 2. Received 3' }));
+    expect(() => fs.writeSync(7, small, 5)).toThrow(expect.objectContaining({ code: "ERR_OUT_OF_RANGE", message: 'The value of "offset" is out of range. It must be <= 4. Received 5' }));
+    expect(calls.filter(call => call[0] === "write").length).toBe(writes);
+  });
+
+  // The errors and messages Node 26 gives for the same calls.
+  test("readSync refuses a position below -1, a non-integer position, offset or length, and a bad options argument as Node does, reading nothing", () => {
+    const buffer = new Uint8Array(4);
+    const refused: [unknown[], string, string][] = [
+      [[buffer, 0, 4, -2], "ERR_OUT_OF_RANGE", 'The value of "position" is out of range. It must be >= -1 && <= 9007199254740991. Received -2'],
+      [[buffer, 0, 0, -2], "ERR_OUT_OF_RANGE", 'The value of "position" is out of range. It must be >= -1 && <= 9007199254740991. Received -2'],
+      [[buffer, 0, 4, 2.5], "ERR_OUT_OF_RANGE", 'The value of "position" is out of range. It must be an integer. Received 2.5'],
+      [[buffer, 0, 2, -2n], "ERR_OUT_OF_RANGE", 'The value of "position" is out of range. It must be >= -1 && <= 9223372036854775805. Received -2n'],
+      [[buffer, 0, 1, 2 ** 64], "ERR_OUT_OF_RANGE", 'The value of "position" is out of range. It must be >= -1 && <= 9007199254740991. Received 18_446_744_073_709_552_000'],
+      [[buffer, 0, 2, "1"], "ERR_INVALID_ARG_TYPE", `The "position" argument must be of type bigint or integer. Received type string ('1')`],
+      [[buffer, 1.5, 1, null], "ERR_OUT_OF_RANGE", 'The value of "offset" is out of range. It must be an integer. Received 1.5'],
+      [[buffer, -1, 1, null], "ERR_OUT_OF_RANGE", 'The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1'],
+      [[buffer, "1", 2, null], "ERR_INVALID_ARG_TYPE", `The "offset" argument must be of type number. Received type string ('1')`],
+      [[buffer, 0, -1, null], "ERR_OUT_OF_RANGE", 'The value of "length" is out of range. It must be >= 0. Received -1'],
+      [[buffer, 1], "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object. Received type number (1)'],
+      [[buffer, [1]], "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object. Received an instance of Array'],
+      [[buffer, { offset: null }], "ERR_INVALID_ARG_TYPE", 'The "offset" argument must be of type number. Received null'],
+      [[new Uint8Array(0), 0, 1, null], "ERR_INVALID_ARG_VALUE", "The argument 'buffer' is empty and cannot be written. Received Uint8Array(0) []"],
+      [[Buffer.alloc(0), 0, 1, null], "ERR_INVALID_ARG_VALUE", "The argument 'buffer' is empty and cannot be written. Received <Buffer >"],
+      [["x", 0, 1, null], "ERR_INVALID_ARG_TYPE", `The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('x')`],
+    ];
+    const reads = calls.filter(call => call[0] === "read").length;
+    for (const [args, code, message] of refused) {
+      expect(() => (fs.readSync as (...args: unknown[]) => number)(7, ...args)).toThrow(expect.objectContaining({ code, message }));
+    }
+    expect(calls.filter(call => call[0] === "read").length).toBe(reads);
+  });
+
+  test("readSync takes Node's options object, and a length cut to an integer", () => {
+    readAt = 0;
+    const buffer = new Uint8Array(4);
+    expect(fs.readSync(7, buffer, { offset: 1, length: 2, position: 3 })).toBe(2);
+    expect([lastCall("read"), [...buffer]]).toEqual([["read", 7, 2, 3], [0, 4, 5, 0]]);
+    expect(fs.readSync(7, buffer)).toBe(4);
+    expect([lastCall("read"), [...buffer]]).toEqual([["read", 7, 4, -1], [1, 2, 3, 4]]);
+    expect(fs.readSync(7, buffer, null)).toBe(4);
+    expect([lastCall("read"), [...buffer]]).toEqual([["read", 7, 4, -1], [5, 6, 7, 8]]);
+    expect(fs.readSync(7, buffer, 0, 2.7, 2n)).toBe(2);
+    expect([lastCall("read"), [...buffer]]).toEqual([["read", 7, 2, 2], [3, 4, 7, 8]]);
+  });
+
+  test("writeSync refuses a non-integer offset or length as Node does, writing nothing, and takes its options object", () => {
+    const data = new Uint8Array([87, 88, 89, 90]);
+    const refused: [unknown[], string, string][] = [
+      [[data, 1.5, 1], "ERR_OUT_OF_RANGE", 'The value of "offset" is out of range. It must be an integer. Received 1.5'],
+      [[data, 0, 1.5], "ERR_OUT_OF_RANGE", 'The value of "length" is out of range. It must be an integer. Received 1.5'],
+      [[data, -1], "ERR_OUT_OF_RANGE", 'The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1'],
+      [[data, "1", 2], "ERR_INVALID_ARG_TYPE", `The "offset" argument must be of type number. Received type string ('1')`],
+      [[data, 0, 2 ** 40], "ERR_OUT_OF_RANGE", 'The value of "length" is out of range. It must be <= 4. Received 1_099_511_627_776'],
+      [[data, { offset: "1" }], "ERR_INVALID_ARG_TYPE", `The "offset" argument must be of type number. Received type string ('1')`],
+      [[5], "ERR_INVALID_ARG_TYPE", 'The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)'],
+    ];
+    const writes = calls.filter(call => call[0] === "write").length;
+    for (const [args, code, message] of refused) {
+      expect(() => (fs.writeSync as (...args: unknown[]) => number)(7, ...args)).toThrow(expect.objectContaining({ code, message }));
+    }
+    expect(calls.filter(call => call[0] === "write").length).toBe(writes);
+
+    expect(fs.writeSync(7, data, { offset: 1, length: 2, position: 0 })).toBe(2);
+    expect(lastCall("write")).toEqual(["write", 7, [88, 89], 0]);
+    expect(fs.writeSync(7, data, { offset: 1 })).toBe(3);
+    expect(lastCall("write")).toEqual(["write", 7, [88, 89, 90], -1]);
+    // A null offset takes Node's defaults: the whole buffer, whatever length says.
+    expect(fs.writeSync(7, data, null, 2)).toBe(4);
+    expect(lastCall("write")).toEqual(["write", 7, [87, 88, 89, 90], -1]);
+    // A position that is not a safe integer writes where the descriptor is, as Node's binding does.
+    for (const position of [2.5, 1n, "1"]) {
+      fs.writeSync(7, data, 0, 4, position as number);
+      expect(lastCall("write")).toEqual(["write", 7, [87, 88, 89, 90], -1]);
+      fs.writeSync(7, "hi", position as number);
+      expect(lastCall("write")).toEqual(["write", 7, [104, 105], -1]);
+    }
+  });
+
+  test("chmod and chown change the file, from node:fs and node:fs/promises; access checks the mode asked", async () => {
+    fs.chmodSync("/data/files/a.txt", "640");
+    expect(lastCall("chmod")).toEqual(["chmod", "/data/files/a.txt", 0o640]);
+    await fsPromises.chmod("/data/files/b.txt", 0o600);
+    expect(lastCall("chmod")).toEqual(["chmod", "/data/files/b.txt", 0o600]);
+    await fsPromises.chown("/data/files/b.txt", 10123, -1);
+    expect(lastCall("chown")).toEqual(["chown", "/data/files/b.txt", 10123, -1]);
+    fs.accessSync("/data/files/a.txt");
+    expect(lastCall("access")).toEqual(["access", "/data/files/a.txt", fs.constants.F_OK]);
+    expect(() => fs.accessSync("/data/files/a.txt", fs.constants.W_OK)).toThrow(expect.objectContaining({ code: "EACCES" }));
+    await expect(fsPromises.access("/data/files/a.txt", fs.constants.W_OK)).rejects.toMatchObject({ code: "EACCES" });
   });
 });

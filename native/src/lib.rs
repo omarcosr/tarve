@@ -65,6 +65,8 @@ mod exe_icon;
 #[cfg(not(target_arch = "wasm32"))]
 mod fatal_dialog;
 #[cfg(not(target_arch = "wasm32"))]
+mod file_lock;
+#[cfg(not(target_arch = "wasm32"))]
 mod files;
 #[cfg(not(target_arch = "wasm32"))]
 mod foreign_call;
@@ -102,6 +104,8 @@ mod message_window;
 mod mpris;
 #[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
 mod net;
+#[cfg(not(target_arch = "wasm32"))]
+mod node_error;
 #[cfg(not(target_arch = "wasm32"))]
 mod notification;
 mod paint;

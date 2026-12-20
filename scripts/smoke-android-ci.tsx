@@ -1,16 +1,19 @@
 // Android end-to-end smoke for CI (an emulator): build with
 //   bun packages/core/cli.ts build scripts/smoke-android-ci.tsx --target android-x64 --name CiSmoke --app-id dev.tarve.cismoke --outfile dist/CiSmoke.apk
 // and run scripts/android-ci-smoke.sh, which installs and launches it and reads `adb logcat -s tarve`.
-// The app checks render, layout, a click, a long press, timers, storage, <video> (metadata,
-// playback, seek) and <audio> from bundled files (scripts/assets), device APIs that answer
-// without a person (permission state, a notification, dictation's answer), and the Back key: it
-// logs "tarve-ci-smoke-ready-back", the script sends a real `adb shell input keyevent 4`, and
-// <Window onCloseRequest> must receive it (and keep the window). Then it logs one
-// "tarve-ci-smoke <json>" line, each check `true` or an error string, and closes.
+// The app checks render, layout, a click, a long press, timers, storage, @tarve/documents' runtime
+// scenarios (packages/documents/scripts/scenarios.ts; the script makes their links first, in the
+// app's data folder), <video> (metadata, playback, seek) and <audio> from bundled files
+// (scripts/assets), device APIs that answer without a person (permission state, a notification,
+// dictation's answer), and the Back key: it logs "tarve-ci-smoke-ready-back", the script sends a
+// real `adb shell input keyevent 4`, and <Window onCloseRequest> must receive it (and keep the
+// window). Then it logs one "tarve-ci-smoke <json>" line, each check `true` or an error string,
+// and closes.
 import { Button, Column, Input, Text, Window, createApp } from "@tarve/core";
 import { readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { runScenarios } from "../packages/documents/scripts/scenarios";
 // ffmpeg testsrc2 320x240 15 fps, 2 s, H.264 baseline + AAC; a 1 s 660 Hz 8 kHz PCM tone.
 import clip from "./assets/ci-clip.mp4" with { type: "file" };
 import tone from "./assets/ci-tone.wav" with { type: "file" };
@@ -77,6 +80,12 @@ await check("storage", () => {
   const path = join(tmpdir(), "tarve-ci-smoke.txt");
   writeFileSync(path, "ok");
   return readFileSync(path, "utf8") === "ok";
+});
+await check("documents", async () => {
+  // The links scripts/android-ci-smoke.sh made beside the files folder (the app's data folder).
+  const ran = await runScenarios(join(dirname(homedir()), "documents-fixtures"));
+  details.documents = ran;
+  return ran.runtime === "quickjs" || JSON.stringify(ran);
 });
 await check("layout", async () => {
   const snapshot = await app.inspect();

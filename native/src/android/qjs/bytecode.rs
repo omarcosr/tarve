@@ -121,25 +121,7 @@ pub(super) fn extract_assets(
     Ok(out)
 }
 
-pub(super) fn errno(error: &std::io::Error) -> &'static str {
-    match error.raw_os_error() {
-        Some(2) => "ENOENT",
-        Some(13) => "EACCES",
-        Some(1) => "EPERM",
-        Some(17) => "EEXIST",
-        Some(20) => "ENOTDIR",
-        Some(21) => "EISDIR",
-        Some(39) => "ENOTEMPTY",
-        Some(28) => "ENOSPC",
-        Some(30) => "EROFS",
-        _ => match error.kind() {
-            std::io::ErrorKind::NotFound => "ENOENT",
-            std::io::ErrorKind::PermissionDenied => "EACCES",
-            std::io::ErrorKind::AlreadyExists => "EEXIST",
-            _ => "EIO",
-        },
-    }
-}
+pub(super) use crate::node_error::code as errno;
 
 /// Node-style error: the shim reads the code before the colon.
 pub(super) fn io_error(
@@ -148,10 +130,7 @@ pub(super) fn io_error(
     path: &str,
     error: std::io::Error,
 ) -> rquickjs::Error {
-    Exception::throw_message(
-        ctx,
-        &format!("{}: {error}, {syscall} '{path}'", errno(&error)),
-    )
+    Exception::throw_message(ctx, &crate::node_error::message(&error, syscall, path))
 }
 
 pub(super) fn bytes_of<'a>(array: &'a TypedArray<'_, u8>) -> &'a [u8] {

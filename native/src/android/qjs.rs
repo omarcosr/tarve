@@ -28,6 +28,7 @@ mod bytecode;
 mod dev;
 mod fetch;
 mod ffi;
+mod posix;
 mod subtle;
 mod watch;
 mod websocket;
@@ -419,9 +420,21 @@ fn install<'js>(
     host.set(
         "stat",
         Function::new(ctx.clone(), |path: String| {
+            use std::os::unix::fs::MetadataExt;
             if crate::android::content::is_content(&path) {
                 let size = crate::android::content::size(&path).ok()?;
-                return Some(vec![1.0, size as f64, 0.0]);
+                // A document of a provider has no owner or permissions here: the app's own file.
+                // SAFETY: getuid and getgid only read the process's ids.
+                let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+                return Some(vec![
+                    1.0,
+                    size as f64,
+                    0.0,
+                    f64::from(0o100644_u32),
+                    f64::from(uid),
+                    f64::from(gid),
+                    1.0,
+                ]);
             }
             let metadata = std::fs::metadata(&path).ok()?;
             let kind = if metadata.is_file() {
@@ -436,7 +449,15 @@ fn install<'js>(
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0.0, |since| since.as_secs_f64() * 1000.0);
-            Some(vec![kind, metadata.len() as f64, modified])
+            Some(vec![
+                kind,
+                metadata.len() as f64,
+                modified,
+                f64::from(metadata.mode()),
+                f64::from(metadata.uid()),
+                f64::from(metadata.gid()),
+                metadata.nlink() as f64,
+            ])
         })?,
     )?;
     host.set(
@@ -582,6 +603,7 @@ fn install<'js>(
 
     websocket::install(ctx, &host)?;
     watch::install(ctx, &host)?;
+    posix::install(ctx, &host)?;
 
     // Plugins' native libraries (ctx.loadLibrary), and the function they report events through.
     ffi::install(ctx, &host)?;

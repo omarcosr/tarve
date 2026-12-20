@@ -101,6 +101,8 @@ export const SCENARIOS: Scenario[] = [
   // Reads the real window rect after Win32 moves: a background (off-screen) window has none.
   bun("window-state", "scripts/smoke-window-state.tsx", ["window"], { platforms: WIN, env: ON_SCREEN, script: "smoke:window-state" }),
   bun("menu-bar", "scripts/smoke-menu-bar.tsx", ["window", "os-input"], { platforms: WIN, foreground: true, script: "smoke:menu-bar" }),
+  // @tarve/documents: its File menu from the keyboard and its save-changes task dialog (UI Automation).
+  bun("documents", "scripts/smoke-documents.tsx", ["window", "os-input", "documents"], { platforms: WIN, foreground: true, script: "smoke:documents" }),
   // SendInput into another process's foreground window while the app's own stays hidden.
   bun("global-hotkeys", "scripts/smoke-global-hotkeys.tsx", ["hotkeys", "os-input"], { platforms: WIN, foreground: true, script: "smoke:global-hotkeys" }),
   bun("app-icon", "scripts/smoke-app-icon.tsx", ["window"], { platforms: WIN, script: "smoke:app-icon" }),
@@ -155,6 +157,7 @@ export const SCENARIOS: Scenario[] = [
   bun("txiki-apps", "scripts/smoke-txiki-apps.ts", ["runtime", "txiki", "examples", "slow"], { ...ex, timeoutMs: 90 * 60_000, script: "smoke:txiki-apps" }),
   bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
   bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),
+  bun("documents-runtimes", "scripts/smoke-documents-runtimes.ts", ["documents", "runtime", "node", "txiki", "slow"], { script: "smoke:documents-runtimes" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),

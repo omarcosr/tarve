@@ -35,8 +35,26 @@ export interface AndroidHost {
   /** Each throws an Error whose message starts with the errno name ("ENOENT: …"). */
   readFile(path: string): Uint8Array;
   writeFile(path: string, data: Uint8Array, append?: boolean): void;
-  /** [kind (1 file, 2 directory, 0 other), size, mtimeMs], or undefined when missing. */
-  stat(path: string): [number, number, number] | undefined;
+  /**
+   * [kind (1 file, 2 directory, 0 other), size, mtimeMs, mode, uid, gid, nlink], or undefined when
+   * missing. A `content://` document is a file of the app's (0644).
+   */
+  stat(path: string): [number, number, number, number, number, number, number] | undefined;
+  /** open(2) with numeric flags (Linux's, as Node's fs.constants) and a mode: the descriptor. */
+  open(path: string, flags: number, mode: number): number;
+  close(fd: number): void;
+  fsync(fd: number): void;
+  /** Writes `data` at `position`, or where the descriptor is when it is below 0: the bytes written. */
+  write(fd: number, data: Uint8Array, position: number): number;
+  /** At most `length` bytes from `position`, or from where the descriptor is when it is below 0. */
+  read(fd: number, length: number, position: number): Uint8Array;
+  chmod(path: string, mode: number): void;
+  /** -1 keeps the owner or the group. */
+  chown(path: string, uid: number, gid: number): void;
+  /** The path through every symbolic link; a `content://` document as it is. */
+  realpath(path: string): string;
+  /** access(2): F_OK, R_OK, W_OK, X_OK. */
+  access(path: string, mode: number): void;
   mkdir(path: string, recursive?: boolean): void;
   rename(from: string, to: string): void;
   copyFile(from: string, to: string): void;

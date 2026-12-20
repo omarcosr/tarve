@@ -6,12 +6,35 @@
 # one with ANDROID_SERIAL.
 set -euo pipefail
 package=dev.tarve.cismoke
+exec 3>&2
+# Every adb call is bounded (60 s, or adb_limit seconds): a wedged adb or emulator ends the run
+# at once instead of holding the device. In a $(...) or a pipeline the exit fails it under -e.
+adb() {
+  local limit=${adb_limit:-60} code=0
+  timeout -k 5 "$limit" adb "$@" || code=$?
+  if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+    echo "::error::adb $* gave no answer in ${limit}s" >&3
+    exit 1
+  fi
+  return "$code"
+}
 # A fresh install: permission answers from an earlier run would change what the app reads.
 adb uninstall "$package" >/dev/null 2>&1 || true
-adb install dist/CiSmoke.apk
+adb_limit=300 adb install dist/CiSmoke.apk
 # Media playback and app.notify ask for POST_NOTIFICATIONS (Android 13+): grant it so no
 # prompt covers the window and takes the Back key.
 adb shell pm grant "$package" android.permission.POST_NOTIFICATIONS || true
+# The documents check saves through a folder link and a hard-linked file (runScenarios in
+# packages/documents/scripts/scenarios.ts), which node:fs on Android does not make: made here as
+# root (a google_apis image) in the app's data folder, then given its owner and SELinux label.
+adb shell su 0 sh -c "'
+  data=/data/data/$package; fixtures=\$data/documents-fixtures
+  rm -rf \$fixtures && mkdir -p \$fixtures/real
+  printf v1 > \$fixtures/real/kept.txt && chmod 640 \$fixtures/real/kept.txt
+  ln -s \$fixtures/real \$fixtures/linked
+  printf shared > \$fixtures/twin.txt && ln \$fixtures/twin.txt \$fixtures/twin-link.txt
+  chown -hR \$(stat -c %u:%g \$data) \$fixtures && chcon -hR \$(stat -c %C \$data) \$fixtures
+'"
 adb logcat -c
 adb shell monkey -p "$package" -c android.intent.category.LAUNCHER 1 >/dev/null
 line=""

@@ -21,9 +21,11 @@ export const rename = (from: string, to: string) => later(() => fs.renameSync(fr
 export const copyFile = (from: string, to: string) => later(() => fs.copyFileSync(from, to));
 export const stat = (path: string) => later(() => fs.statSync(path));
 export const lstat = stat;
-export const access = (path: string) => later(() => fs.accessSync(path));
+export const access = (path: string, mode?: number) => later(() => fs.accessSync(path, mode));
 export const readdir = (path: string, options?: Parameters<typeof fs.readdirSync>[1]) => later(() => fs.readdirSync(path, options));
 export const realpath = (path: string) => later(() => fs.realpathSync(path));
+export const chmod = (path: string, mode: number | string) => later(() => fs.chmodSync(path, mode));
+export const chown = (path: string, uid: number, gid: number) => later(() => fs.chownSync(path, uid, gid));
 
 function abortError(reason: unknown): Error {
   return Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR", cause: reason });
@@ -77,4 +79,4 @@ export async function* watch(filename: string | URL, options: WatchOptions = {})
   }
 }
 
-export default { access, appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat, unlink, watch, writeFile };
+export default { access, appendFile, chmod, chown, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat, unlink, watch, writeFile };

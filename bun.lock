@@ -36,6 +36,13 @@
         "create-tarve": "./index.js",
       },
     },
+    "packages/documents": {
+      "name": "@tarve/documents",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "packages/headless": {
       "name": "@tarve/headless",
       "version": "0.16.0",
@@ -161,6 +168,8 @@
     "@tarve/core": ["@tarve/core@0.13.8", "", { "dependencies": { "esbuild": "0.25.0", "resedit": "3.1.0" }, "os": [ "linux", "win32", ], "cpu": "x64", "bin": { "tarve": "dist/npm/cli.js" } }, "sha512-cOxhblNU6IE/ayf6zTbaNBsUwx/AF6GPLVEd4aOdXqe6+rIn/+zi9Rjh6OuHbTuRsqGmSphCdjz4R8XZxHDbIQ=="],
 
     "@tarve/core-internal": ["@tarve/core-internal@workspace:packages/core"],
+
+    "@tarve/documents": ["@tarve/documents@workspace:packages/documents"],
 
     "@tarve/headless": ["@tarve/headless@workspace:packages/headless"],
 
