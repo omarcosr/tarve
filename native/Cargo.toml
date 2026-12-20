@@ -91,8 +91,7 @@ softbuffer = "=0.4.8"
 mimalloc = { version = "0.1", default-features = false, optional = true }
 # <audio>/<video> sound: WASAPI on Windows, ALSA on Linux; MP3, WAV, FLAC, Ogg Vorbis and AAC in MP4, all pure Rust.
 rodio = { workspace = true, features = ["playback", "mp3", "wav", "flac", "vorbis", "mp4"], optional = true }
-# Surround folded to stereo (the Windows video reader) and pitch-preserving playback rate.
-tarve-downmix = { workspace = true, optional = true }
+# Pitch-preserving playback rate.
 tarve-stretch = { workspace = true, optional = true }
 # <audio src="https://…">: range-request streaming over rustls (no system TLS library). SOCKS: the
 # proxies system settings and PAC scripts name. 3.5.2: a proxy URL's credentials are percent-decoded.
@@ -158,6 +157,8 @@ rayon = "=1.12.0"
 wasm-bindgen = "=0.2.129"
 
 [target.'cfg(windows)'.dependencies]
+# Surround folded to stereo (the Windows video reader).
+tarve-downmix = { workspace = true, optional = true }
 # `#[implement]` (the `<video>` engine callback) names this crate.
 windows-core = "=0.62.2"
 # DirectComposition video layers take a numerics matrix.
