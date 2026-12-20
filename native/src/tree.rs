@@ -13076,7 +13076,7 @@ impl Tree {
         match action {
             "imePreedit" => {
                 let end = text.len();
-                let cursor = cursor.or((end > 0).then_some((end, end)));
+                let cursor = cursor.or_else(|| (end > 0).then_some((end, end)));
                 self.ime_preedit(&target, text, cursor);
                 vec![]
             }
