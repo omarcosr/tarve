@@ -1,0 +1,60 @@
+{
+  "name": "@tarve/plugin-terminal",
+  "version": "0.16.0",
+  "description": "Terminal emulator for Tarve apps: alacritty_terminal's screen model on a canvas, programs on ConPTY or a Unix pseudo terminal",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "terminal",
+    "pty",
+    "conpty",
+    "xterm"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/terminal#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/terminal"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "native/target/release/tarve_plugin_terminal.dll",
+    "native/target/release/libtarve_plugin_terminal.so",
+    "native/target/aarch64-linux-android/release/libtarve_plugin_terminal.so",
+    "native/target/x86_64-linux-android/release/libtarve_plugin_terminal.so",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "cargo build --release --manifest-path native/Cargo.toml --target-dir native/target",
+    "test": "bun test test"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/target/release/tarve_plugin_terminal.dll",
+      "linux-x64": "./native/target/release/libtarve_plugin_terminal.so",
+      "android-arm64": "./native/target/aarch64-linux-android/release/libtarve_plugin_terminal.so",
+      "android-x64": "./native/target/x86_64-linux-android/release/libtarve_plugin_terminal.so"
+    }
+  }
+}

@@ -178,6 +178,9 @@ export const SCENARIOS: Scenario[] = [
   bun("audio-capture-runtimes", "plugins/audio-capture/scripts/runtime-parity.ts", ["plugins", "audio", "runtime", "node", "txiki", "slow"], { ...plain, script: "smoke:audio-capture-runtimes" }),
   bun("documents-runtimes", "scripts/smoke-documents-runtimes.ts", ["documents", "runtime", "node", "txiki", "slow"], { script: "smoke:documents-runtimes" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
+  // Plugins
+  // Windows sends real keys (SendInput) to the foreground window; Linux scripts its input.
+  bun("terminal", "scripts/smoke-terminal.tsx", ["plugins", "input", "os-input", "slow"], { platforms: ["win32", "linux"], foreground: true, setup: ["build:plugin-terminal"], script: "smoke:terminal" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
   bun("exe-txiki", "scripts/smoke-exe.ts", ["package", "txiki", "slow"], { ...plain, args: ["--runtime", "txiki"], script: "smoke:exe:txiki" }),
