@@ -1,9 +1,12 @@
 import type { AppHandle } from "../app";
 import type { CompiledTree } from "../reconciler";
-import type { LayoutBox, NativeEvent, NativeNode } from "../protocol";
+import type { LayoutBox, LayoutDetail, NativeEvent, NativeNode } from "../protocol";
 import { ComponentTracer } from "./trace";
-import { ancestorKeys, buildInspectorTree, expandToDepth, indexTree, hitTest, truncate, describeValue, type InspectorNode, type Rect } from "./tree";
-import { InspectorView } from "./view";
+import { ancestorKeys, buildInspectorTree, expandToDepth, indexTree, hitTest, isGeneratedId, truncate, describeValue, type InspectorNode, type Rect } from "./tree";
+import { applyStyleEdits, parseStyleValue, styleCode, styleEditError } from "./style-edit";
+import { overlayNodes, type OverlaySubject, type OverlayToggles } from "./overlay";
+import { renderedTheme } from "../theme";
+import { InspectorView, type InspectorViewModel } from "./view";
 
 export const INSPECTOR_WINDOW_ID = "tarve-inspector";
 /** Every node the inspector adds to the app's tree has an id with this prefix. */
@@ -11,6 +14,8 @@ export const INSPECTOR_ID_PREFIX = "__tarve-inspector";
 export const INSPECTOR_OVERLAY_ID = `${INSPECTOR_ID_PREFIX}-overlay`;
 export const INSPECTOR_CAPTURE_ID = `${INSPECTOR_ID_PREFIX}-capture`;
 export const INSPECTOR_HIGHLIGHT_ID = `${INSPECTOR_ID_PREFIX}-highlight`;
+/** The overlays drawn over the selected node (box model, flex lines, grid) have ids starting with this. */
+export const INSPECTOR_SELECTION_ID = "__tarve-inspector-selection";
 /** The app handle's (non-enumerable) slot holding its inspector, for smoke tests. */
 export const INSPECTOR_SLOT = Symbol.for("tarve.inspector");
 export const isInspectorId = (id: string): boolean => id.startsWith(INSPECTOR_ID_PREFIX);
@@ -39,6 +44,16 @@ export interface InspectorState {
   /** Native boxes by id, window coordinates, from the last `inspect` snapshot. */
   boxes: Map<string, Rect>;
   layout?: { id: string; box: LayoutBox | Rect; source: "layout" | "inspect" };
+  /** Native's layout detail (margin, border, padding, grid tracks) of the selected node and its children, by id. */
+  detail?: { id: string; boxes: Record<string, LayoutBox> };
+  /** Live style edits by native node id: applied to every render of the app, never saved. */
+  edits: Map<string, Record<string, unknown>>;
+  /** Why the last style edit was refused. */
+  editError?: string;
+  /** The last "copy as code" text, and why the clipboard did not take it. */
+  copied?: { code: string; error?: string };
+  /** Which overlays the selected node gets in the app window. */
+  overlays: OverlayToggles;
   events: LoggedEvent[];
   eventsTotal: number;
   /** Renders of the app the inspector has seen. */
@@ -52,8 +67,8 @@ export interface Inspector {
   readonly window: AppHandle | undefined;
   /** Runs the app's compile with the component trace installed. */
   compile<T>(compile: () => T): T;
-  /** Records the compiled tree and adds the highlight and picker overlay to it. */
-  decorate(tree: CompiledTree): void;
+  /** Records the compiled tree (compiled for `viewport`) and adds the style edits and the highlight and picker overlay to it. */
+  decorate(tree: CompiledTree, viewport: { width: number; height: number }): void;
   open(): AppHandle | undefined;
   select(key: string | undefined): void;
   toggle(key: string): void;
@@ -64,6 +79,20 @@ export interface Inspector {
   commitPick(): void;
   /** Re-reads the native boxes (inspect snapshot) used by the picker and the layout panel. */
   refreshBoxes(): Promise<void>;
+  /** Re-reads native's layout detail of the selected node and its children (the overlays' insets and tracks). */
+  refreshDetail(): Promise<void>;
+  /**
+   * Sets the style property `key` of native node `id` to the value `text` reads as (JSON, `{ top: 4 }`, else
+   * the text; empty removes it), from the next render on. False, with `state.editError`, when native cannot take it.
+   */
+  editStyle(id: string, key: string, text: string): boolean;
+  /** Drops the edit of `key` on node `id` (all of the node's edits without `key`). */
+  revertStyle(id: string, key?: string): void;
+  /** Drops every style edit. */
+  revertAll(): void;
+  /** The `style` prop node `id`'s source would need for its edits (its authored style with them), also copied to the clipboard. */
+  copyStyle(id: string): string;
+  setOverlay(name: keyof OverlayToggles, on: boolean): void;
   dispose(): void;
 }
 
@@ -86,6 +115,18 @@ export interface InspectorOptions {
   eventLimit?: number;
   /** Open the window when the app is ready. Default true. */
   autoOpen?: boolean;
+  /** A `layout` request with `detail` (the app's own): the overlays' margins, borders, paddings and grid tracks. */
+  layoutDetail?: (ids: string[]) => Promise<Record<string, LayoutBox> | undefined>;
+}
+
+/** The style prop of the component that rendered a host node: what its source says. */
+export function authoredStyle(index: InspectorState["index"], id: string): { owner: string; style: Record<string, unknown> } | undefined {
+  const parent = index.get(`h:${id}`)?.parent;
+  const owner = parent === undefined ? undefined : index.get(parent)?.node;
+  const frame = owner?.kind === "component" ? owner.frame : undefined;
+  if (!frame || !frame.roots.includes(id)) return undefined;
+  const style = frame.props.style;
+  return { owner: frame.name, style: style && typeof style === "object" && !Array.isArray(style) ? style as Record<string, unknown> : {} };
 }
 
 /**
@@ -96,9 +137,14 @@ export interface InspectorOptions {
 export function createInspector(app: AppHandle, options: InspectorOptions = {}): Inspector {
   const eventLimit = options.eventLimit ?? 300;
   const tracer = new ComponentTracer();
-  const state: InspectorState = { index: new Map(), expanded: new Set(), picking: false, boxes: new Map(), events: [], eventsTotal: 0, commits: 0 };
+  const state: InspectorState = {
+    index: new Map(), expanded: new Set(), picking: false, boxes: new Map(), events: [], eventsTotal: 0, commits: 0,
+    edits: new Map(), overlays: { boxModel: true, flex: true, grid: true },
+  };
   let expandedOnce = false;
   let appRoot: NativeNode | undefined;
+  /** The nodes of the last render as sent (style edits applied). */
+  let appNodes: ReadonlyMap<string, NativeNode> = new Map();
   let window: AppHandle | undefined;
   let disposed = false;
   /** The next app render is the inspector's own (a highlight move): it does not count as a component render. */
@@ -107,6 +153,12 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
   let boxesPending: Promise<void> | undefined;
   let boxesAgain = false;
   let boxesRead = 0;
+  let detailPending: Promise<void> | undefined;
+  let detailAgain = false;
+  /** The overlay nodes the app window has (JSON): drawn again only when they change. */
+  let drawnOverlay = "";
+  /** A style edit renders the app: the selected node's boxes are read again after it. */
+  let measureNext = false;
   /** Whether the last compile was the app's own render (counted), not a highlight move. */
   let lastCounted = true;
 
@@ -144,12 +196,10 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
         do {
           boxesAgain = false;
           boxesRead = Date.now();
-          const before = state.highlight === undefined ? undefined : state.boxes.get(state.highlight);
           const snapshot = await app.inspect();
           state.boxes = new Map(snapshot.nodes.map(node => [node.id, { x: node.x, y: node.y, width: node.width, height: node.height }]));
-          const after = state.highlight === undefined ? undefined : state.boxes.get(state.highlight);
-          // The highlight box moves with its node.
-          if (JSON.stringify(before) !== JSON.stringify(after)) renderApp();
+          // The highlight and the overlays move with their nodes.
+          redrawOverlay();
         } while (boxesAgain && !disposed);
         if (state.layout?.source !== "layout") readLayout();
         renderWindow();
@@ -160,6 +210,81 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
       }
     })();
     return boxesPending;
+  }
+
+  /** The selected node's native id and its children's, as the app has them now. */
+  function detailIds(): string[] | undefined {
+    const id = selectedNode()?.id;
+    const node = id === undefined ? undefined : appNodes.get(id);
+    return node && [node.id, ...node.children.map(child => child.id).filter(child => !isInspectorId(child))];
+  }
+
+  async function refreshDetail(): Promise<void> {
+    if (detailPending) { detailAgain = true; return detailPending; }
+    let settled = false;
+    const pending = (async () => {
+      try {
+        do {
+          detailAgain = false;
+          const ids = detailIds();
+          const boxes = ids && options.layoutDetail ? await options.layoutDetail(ids) : undefined;
+          state.detail = ids && boxes?.[ids[0]!]?.detail ? { id: ids[0]!, boxes } : undefined;
+        } while (detailAgain && !disposed);
+        redrawOverlay();
+        renderWindow();
+      } catch {
+        // The app closed while the request was pending.
+      } finally {
+        settled = true;
+        detailPending = undefined;
+      }
+    })();
+    // With nothing to request it settles before returning: no later call may wait on it.
+    if (!settled) detailPending = pending;
+    return pending;
+  }
+
+  /** Inherited `textDirection` at native node `id` (its own, else its nearest ancestor's). */
+  function rightToLeft(id: string): boolean {
+    for (let key: string | undefined = `h:${id}`; key !== undefined;) {
+      const entry = state.index.get(key);
+      if (!entry) break;
+      const direction = entry.node.id !== undefined && entry.node.kind === "host" ? appNodes.get(entry.node.id)?.style.textDirection : undefined;
+      if (direction) return direction === "rtl";
+      key = entry.parent;
+    }
+    return false;
+  }
+
+  /** The selected node for its overlays: its box, its layout detail and its children's. */
+  function overlaySubject(): OverlaySubject | undefined {
+    const id = selectedNode()?.id;
+    const node = id === undefined ? undefined : appNodes.get(id);
+    const box = id === undefined ? undefined : state.boxes.get(id);
+    const boxes = state.detail?.id === id ? state.detail?.boxes : undefined;
+    const detail: LayoutDetail | undefined = id === undefined ? undefined : boxes?.[id]?.detail;
+    if (!node || !box || !detail || !boxes) return undefined;
+    const children = node.children.flatMap(child => {
+      const childBox = state.boxes.get(child.id), margin = boxes[child.id]?.detail?.margin;
+      return childBox && margin && !isInspectorId(child.id) ? [{ node: child, box: childBox, margin }] : [];
+    });
+    const name = state.index.get(`h:${node.id}`)?.node.name ?? node.kind;
+    return { id: node.id, node, box, detail, children, rtl: rightToLeft(node.id), label: `${name}${isGeneratedId(node.id) ? "" : ` #${node.id}`}` };
+  }
+
+  /** What the overlay layer holds: the selected node's overlays (not while picking) and the highlight. */
+  function overlayChildren(): NativeNode[] {
+    const subject = state.picking ? undefined : overlaySubject();
+    const out = subject ? overlayNodes(INSPECTOR_SELECTION_ID, subject, state.overlays, overlayOrigin()) : [];
+    // The box model outlines the selected node already.
+    const highlight = subject && state.overlays.boxModel && state.highlight === subject.id ? undefined : highlightNode();
+    if (highlight) out.push(highlight);
+    return out;
+  }
+
+  /** Renders the app again (quietly) when the overlay layer would change. */
+  function redrawOverlay(): void {
+    if (JSON.stringify(overlayChildren()) !== drawnOverlay) renderApp();
   }
 
   function overlayOrigin(): { x: number; y: number } {
@@ -195,18 +320,20 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
   }
 
   function overlay(tree: CompiledTree): void {
-    const highlight = highlightNode();
-    if (!highlight && !state.picking) return;
+    const children = overlayChildren();
+    drawnOverlay = JSON.stringify(children);
+    if (!children.length && !state.picking) return;
+    // Drawn for the developer, not the app's users: assistive technology never reads it.
     const container: NativeNode = state.picking
       ? {
-        id: INSPECTOR_CAPTURE_ID, kind: "pressable", focusable: false, keepFocus: true, reportPointer: true,
+        id: INSPECTOR_CAPTURE_ID, kind: "pressable", focusable: false, keepFocus: true, reportPointer: true, aria: { hidden: true },
         style: { position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: 2_000_000_000, cursor: "crosshair", background: "#3b82f60d" },
-        children: highlight ? [highlight] : [],
+        children,
       }
       : {
-        id: INSPECTOR_OVERLAY_ID, kind: "view",
+        id: INSPECTOR_OVERLAY_ID, kind: "view", aria: { hidden: true },
         style: { position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: 2_000_000_000, pointerEvents: "none" },
-        children: highlight ? [highlight] : [],
+        children,
       };
     const root = tree.document.root;
     const decorated: NativeNode = { ...root, children: [...root.children, container] };
@@ -241,6 +368,19 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
     renderWindow();
   }
 
+  /** The host node whose style the details panel edits: the selected one, or a component's first. */
+  function styleTarget(): InspectorViewModel["style"] {
+    const id = selectedNode()?.id;
+    const node = id === undefined ? undefined : state.index.get(`h:${id}`)?.node.node;
+    if (id === undefined || !node) return undefined;
+    const detail = state.detail?.id === id ? state.detail.boxes[id]?.detail : undefined;
+    const authored = authoredStyle(state.index, id);
+    return {
+      id, node, edits: state.edits.get(id) ?? {}, ...(authored ? { authored } : {}), ...(detail ? { detail } : {}),
+      ...(state.editError !== undefined ? { error: state.editError } : {}), ...(state.copied ? { copied: state.copied } : {}),
+    };
+  }
+
   const view = () => InspectorView({
     title: "Tarve Inspector",
     ...(state.tree ? { tree: state.tree } : {}),
@@ -250,6 +390,9 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
     picking: state.picking,
     commits: state.commits,
     ...(state.layout ? { layout: state.layout } : {}),
+    ...(styleTarget() ? { style: styleTarget()! } : {}),
+    edited: state.edits,
+    overlays: state.overlays,
     events: state.events,
     eventsTotal: state.eventsTotal,
     onPick: () => inspector.setPicking(!state.picking),
@@ -259,7 +402,20 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
     onExpandAll: () => { if (state.tree) state.expanded = expandToDepth(state.tree, Infinity); },
     onCollapseAll: () => { if (state.tree) state.expanded = expandToDepth(state.tree, 1); },
     onClearEvents: () => { state.events = []; },
+    onEditStyle: (id, key, text) => { inspector.editStyle(id, key, text); },
+    onRevertStyle: (id, key) => inspector.revertStyle(id, key),
+    onRevertAll: () => inspector.revertAll(),
+    onCopyStyle: id => { inspector.copyStyle(id); },
+    onToggleOverlay: name => inspector.setOverlay(name, !state.overlays[name]),
   });
+
+  /** After a style edit: the app renders it, then the selected node's boxes are read again. */
+  function renderEdit(): void {
+    state.copied = undefined;
+    measureNext = true;
+    renderApp();
+    renderWindow();
+  }
 
   const unsubscribe = app.onEvent(logEvent);
 
@@ -272,19 +428,24 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
       quiet = false;
       return tracer.trace(compile, lastCounted);
     },
-    decorate(tree: CompiledTree): void {
-      appRoot = tree.document.root;
-      state.tree = buildInspectorTree(appRoot, tracer.frames, isInspectorId);
+    decorate(tree: CompiledTree, viewport: { width: number; height: number }): void {
+      // The tree shows what the app rendered; the app window gets it with the style edits.
+      state.tree = buildInspectorTree(tree.document.root, tracer.frames, isInspectorId);
       state.index = indexTree(state.tree);
       if (!expandedOnce) { state.expanded = expandToDepth(state.tree, 8); expandedOnce = true; }
       if (state.selected !== undefined && !state.index.has(state.selected)) state.selected = undefined;
+      // Called right after the app's own compile: the theme compiled last is the app's.
+      applyStyleEdits(tree, state.edits, renderedTheme, viewport);
+      appRoot = tree.document.root;
+      appNodes = tree.nodes;
       state.commits++;
       overlay(tree);
       renderWindow();
-      // The app changed: the highlighted or selected node may have moved.
-      if (lastCounted && (state.highlight !== undefined || state.selected !== undefined)) {
-        queueMicrotask(() => { readLayout(); void refreshBoxes(); });
+      // The app changed (or a style edit did): the highlighted or selected node may have moved.
+      if ((lastCounted || measureNext) && (state.highlight !== undefined || state.selected !== undefined)) {
+        queueMicrotask(() => { readLayout(); void refreshBoxes(); void refreshDetail(); });
       }
+      measureNext = false;
     },
     open(): AppHandle | undefined {
       if (window || disposed) return window;
@@ -300,10 +461,13 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
     select(key: string | undefined): void {
       state.selected = key !== undefined && state.index.has(key) ? key : undefined;
       if (state.selected !== undefined) reveal(state.selected);
+      state.editError = undefined;
+      state.copied = undefined;
       readLayout();
       updateHighlight();
       renderWindow();
       void refreshBoxes();
+      void refreshDetail();
     },
     toggle(key: string): void {
       if (state.expanded.has(key)) state.expanded.delete(key); else state.expanded.add(key);
@@ -337,6 +501,51 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
       else { state.highlight = undefined; renderWindow(); }
     },
     refreshBoxes,
+    refreshDetail,
+    editStyle(id: string, key: string, text: string): boolean {
+      const name = key.trim();
+      const value = parseStyleValue(text);
+      const error = styleEditError(name, value);
+      state.editError = error;
+      if (error !== undefined) { renderWindow(); return false; }
+      // Removing a property the app never set is no edit.
+      if (value === undefined && !(name in (state.index.get(`h:${id}`)?.node.node?.style ?? {}))) {
+        inspector.revertStyle(id, name);
+        return true;
+      }
+      state.edits.set(id, { ...state.edits.get(id), [name]: value });
+      renderEdit();
+      return true;
+    },
+    revertStyle(id: string, key?: string): void {
+      const edits = state.edits.get(id);
+      if (!edits) return;
+      const rest = { ...edits };
+      if (key !== undefined) delete rest[key];
+      if (key !== undefined && Object.keys(rest).length) state.edits.set(id, rest); else state.edits.delete(id);
+      renderEdit();
+    },
+    revertAll(): void {
+      if (!state.edits.size) return;
+      state.edits.clear();
+      renderEdit();
+    },
+    copyStyle(id: string): string {
+      const code = styleCode(authoredStyle(state.index, id)?.style, state.edits.get(id) ?? {}, rightToLeft(id));
+      const copied: NonNullable<InspectorState["copied"]> = { code };
+      state.copied = copied;
+      renderWindow();
+      app.clipboard.writeText(code).catch((error: unknown) => {
+        copied.error = error instanceof Error ? error.message : String(error);
+        renderWindow();
+      });
+      return code;
+    },
+    setOverlay(name: keyof OverlayToggles, on: boolean): void {
+      state.overlays = { ...state.overlays, [name]: on };
+      redrawOverlay();
+      renderWindow();
+    },
     dispose(): void {
       disposed = true;
       unsubscribe();

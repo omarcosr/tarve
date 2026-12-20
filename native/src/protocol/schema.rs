@@ -39,6 +39,8 @@ pub enum StyleValueKind {
     Enum,
     /// A number or `{ top?, right?, bottom?, left? }`.
     Insets,
+    /// `Insets` whose sides may be a percentage (of the containing block's width, as in CSS).
+    Paddings,
     /// `Insets` whose sides may be `"auto"` or a percentage.
     Margins,
     /// A number or `{ topLeft?, topRight?, bottomRight?, bottomLeft? }`.
@@ -167,7 +169,7 @@ style_schema! {
     Gap "gap" Node Number,
     RowGap "rowGap" Node Number,
     ColumnGap "columnGap" Node Number,
-    Padding "padding" Node Insets,
+    Padding "padding" Node Paddings,
     Margin "margin" Node Margins,
     Align "align" Node Enum("start", "center", "end", "stretch", "baseline", "flex-start", "flex-end"),
     Justify "justify" Node Enum("start", "center", "end", "between", "around", "evenly", "stretch", "flex-start", "flex-end"),
@@ -442,6 +444,7 @@ mod tests {
             StyleValueKind::Number => json!(1.5),
             StyleValueKind::Length
             | StyleValueKind::Insets
+            | StyleValueKind::Paddings
             | StyleValueKind::Margins
             | StyleValueKind::Radius => json!(4),
             StyleValueKind::String | StyleValueKind::Mixed => json!("1"),

@@ -2521,6 +2521,9 @@ pub enum Command {
         ids: Vec<String>,
         #[serde(rename = "requestId")]
         request_id: String,
+        /// Each box also carries its margin, border, padding and grid tracks (devtools).
+        #[serde(default)]
+        detail: bool,
     },
     /// Frame phase percentiles and process memory (`app.stats()`).
     Stats {

@@ -304,7 +304,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     compiledAppearance = appearance;
     // It asked the system for its look for the first time, and that changed what the theme resolves to.
     if (appearanceEpoch() !== appearance) queueMicrotask(update);
-    inspector?.decorate(tree);
+    inspector?.decorate(tree, size);
     // `viewport()` read the size: the root reports it, and any change re-renders.
     if (tracked.readSize) { tree.usesViewport = true; tree.readsViewportSize = true; tree.document.root.reportSize = true; }
     if (tracked.readEnvironment) tree.environment = environmentKey();
@@ -1560,6 +1560,19 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     sendInternal(EMPTY_PATCH, { source: "bridge", event: "patch" });
   }
 
+  /** `app.layoutAsync`; with `detail` (the inspector's), each box also carries what its overlays draw. */
+  async function requestLayout(ids: string[], detail?: boolean): Promise<Record<string, LayoutBox> | undefined> {
+    if (ended || closing) return undefined;
+    if (queued) renderQueued();
+    try {
+      const event = await requests.request({ type: "layout", ids, requestId: crypto.randomUUID(), ...(detail ? { detail } : {}) });
+      return event.type === "layout" ? event.boxes : undefined;
+    } catch (error) {
+      if (ended || closing) return undefined;
+      throw error;
+    }
+  }
+
   const app: AppHandle = {
     ready,
     closed: appClosed,
@@ -1582,17 +1595,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         return undefined;
       }
     },
-    async layoutAsync(ids: string[]): Promise<Record<string, LayoutBox> | undefined> {
-      if (ended || closing) return undefined;
-      if (queued) renderQueued();
-      try {
-        const event = await requests.request({ type: "layout", ids, requestId: crypto.randomUUID() });
-        return event.type === "layout" ? event.boxes : undefined;
-      } catch (error) {
-        if (ended || closing) return undefined;
-        throw error;
-      }
-    },
+    layoutAsync: requestLayout,
     textSelection(): { id: string; anchor: number; focus: number } | undefined {
       if (ended || closing || !bridge.requestSync) return undefined;
       try {
@@ -2118,7 +2121,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   };
 
   if (wantsInspector) {
-    inspector = createInspector(app);
+    inspector = createInspector(app, { layoutDetail: ids => requestLayout(ids, true) });
     // Not public API: smoke tests reach the inspector through this slot.
     Object.defineProperty(app, INSPECTOR_SLOT, { value: inspector });
   }

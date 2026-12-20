@@ -15,7 +15,7 @@ const SCHEMA = join(root, "native/src/protocol/schema.rs");
 const OUTPUT = join(root, "packages/protocol/src/generated/style-keys.ts");
 
 const SCOPES = ["State", "Node", "Folded", "Run"] as const;
-const KINDS = ["Number", "Length", "String", "Color", "Paint", "Bool", "Enum", "Insets", "Margins", "Radius", "Shadow", "Transform", "Array", "Object", "Mixed", "State", "Style"] as const;
+const KINDS = ["Number", "Length", "String", "Color", "Paint", "Bool", "Enum", "Insets", "Paddings", "Margins", "Radius", "Shadow", "Transform", "Array", "Object", "Mixed", "State", "Style"] as const;
 type Scope = (typeof SCOPES)[number];
 type Kind = (typeof KINDS)[number];
 export interface StyleKeyDef { variant: string; name: string; scope: Scope; kind: Kind; values: string[] }

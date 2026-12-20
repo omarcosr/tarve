@@ -6216,7 +6216,11 @@ impl ApplicationHandler<Command> for App {
                 self.emit(events);
                 accessibility_changed = true;
             }
-            Command::Layout { ids, request_id } => {
+            Command::Layout {
+                ids,
+                request_id,
+                detail,
+            } => {
                 let size = self
                     .window
                     .as_ref()
@@ -6238,7 +6242,11 @@ impl ApplicationHandler<Command> for App {
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
-                let boxes = self.tree.layout_boxes(&ids);
+                let boxes = if detail {
+                    self.tree.layout_details(&ids)
+                } else {
+                    self.tree.layout_boxes(&ids)
+                };
                 self.events
                     .push(json!({"type":"layout", "requestId":request_id, "boxes":boxes}));
             }

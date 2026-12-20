@@ -303,7 +303,8 @@ export function themeColorScheme(selected: ThemeDefinition): ColorScheme {
   return themed !== null && themed < 0.5 ? "dark" : "light";
 }
 
-let renderedTheme: ThemeDefinition = lightTheme;
+/** The theme of the window compiled last (`setRenderedTheme`). */
+export let renderedTheme: ThemeDefinition = lightTheme;
 
 /** Notes the theme the window renders with now (the reconciler, as it compiles the window). */
 export function setRenderedTheme(selected: ThemeDefinition): void {
@@ -632,6 +633,13 @@ function cssCalls(value: string, what: string): [string, string][] {
   return calls;
 }
 
+/** A `background` list's layers, top first, when it has several: the last paints as `background` under the others (`backgroundLayers`). */
+export function cssBackgroundLayers(value: string): string[] | undefined {
+  if (!value.includes("gradient(")) return undefined;
+  const parts = splitLayers(value);
+  return parts.length > 1 ? parts : undefined;
+}
+
 /**
  * CSS conveniences with a native form: `backdropBlur`/`backdropFilter` become a plain
  * glass blur (no lens, no rim) with its colour functions, `filter: "blur(…)"` an object or
@@ -687,12 +695,10 @@ function resolveCssLayers(style: StateStyle, selected: ThemeDefinition, state: b
     else delete style.maskImage;
   }
   let layers: (string | Gradient)[] | undefined = style.backgroundLayers ? [...style.backgroundLayers] : undefined;
-  if (typeof style.background === "string" && style.background.includes("gradient(")) {
-    const parts = splitLayers(style.background);
-    if (parts.length > 1) {
-      style.background = parts.at(-1)!;
-      layers = [...(layers ?? []), ...parts.slice(0, -1)];
-    }
+  const parts = typeof style.background === "string" ? cssBackgroundLayers(style.background) : undefined;
+  if (parts) {
+    style.background = parts.at(-1)!;
+    layers = [...(layers ?? []), ...parts.slice(0, -1)];
   }
   if (!layers) return;
   const colour = (value: string) => resolveThemeColor(cssColor(value), selected);

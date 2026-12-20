@@ -5318,6 +5318,95 @@ fn layout_boxes_answer_a_synchronous_layout_read() {
 }
 
 #[test]
+fn a_percentage_padding_is_of_the_containing_blocks_width_on_every_side() {
+    let card = node(
+        "card",
+        "view",
+        json!({"width":200,"height":100,"padding":"10%"}),
+        vec![node("inner", "view", json!({"height":10}), vec![])],
+    );
+    let side = node(
+        "side",
+        "view",
+        json!({"width":200,"padding":{"left":"4%","top":6}}),
+        vec![],
+    );
+    let parent = node("parent", "view", json!({"width":250}), vec![card, side]);
+    let mut tree = Tree::new(root(vec![parent]));
+    tree.compute(300.0, 200.0).unwrap();
+    let ids = ["card".to_string(), "side".to_string()];
+    let details = tree.layout_details(&ids);
+    assert_eq!(
+        details["card"]["detail"]["padding"],
+        json!({"top":25.0,"right":25.0,"bottom":25.0,"left":25.0}),
+        "10% of the parent's 250px width, the top and bottom too"
+    );
+    assert_eq!(
+        details["side"]["detail"]["padding"],
+        json!({"top":6.0,"right":0.0,"bottom":0.0,"left":10.0})
+    );
+    let card = tree.entries["card"].rect;
+    let inner = tree.entries["inner"].rect;
+    assert_eq!((inner.x0 - card.x0, inner.y0 - card.y0), (25.0, 25.0));
+}
+
+#[test]
+fn layout_details_add_the_box_model_and_a_grids_tracks_without_moving_anything() {
+    let grid = node(
+        "grid",
+        "view",
+        json!({
+            "display":"grid","columns":"40px 1fr","rows":"30px 20px","columnGap":10,"rowGap":4,
+            "padding":{"left":3,"top":2},"borderWidth":1,"width":200,"height":100,
+            "margin":{"left":12,"top":"10%"}
+        }),
+        vec![
+            node("a", "view", json!({}), vec![]),
+            node("b", "view", json!({"gridColumn":"span 2"}), vec![]),
+        ],
+    );
+    let parent = node("parent", "view", json!({"width":250}), vec![grid]);
+    let mut tree = Tree::new(root(vec![parent]));
+    tree.compute(300.0, 200.0).unwrap();
+    let ids = ["parent".to_string(), "grid".to_string(), "a".to_string()];
+    let before = (tree.layout_boxes(&ids), tree.snapshots());
+    let details = tree.layout_details(&ids);
+    let detail = &details["grid"]["detail"];
+    assert_eq!(
+        detail["margin"],
+        json!({"top":25.0,"right":0.0,"bottom":0.0,"left":12.0}),
+        "a percentage margin resolves against the parent's width"
+    );
+    assert_eq!(
+        detail["border"],
+        json!({"top":1.0,"right":1.0,"bottom":1.0,"left":1.0})
+    );
+    assert_eq!(
+        detail["padding"],
+        json!({"top":2.0,"right":0.0,"bottom":0.0,"left":3.0})
+    );
+    let grid = &detail["grid"];
+    // From the border box: border 1 + padding 3 to the left, 1 + 2 at the top; 1fr takes
+    // the 195px content width less 40 and the 10px gap.
+    assert_eq!(grid["columns"], json!([[4.0, 44.0], [54.0, 199.0]]));
+    assert_eq!(grid["rows"], json!([[3.0, 33.0], [37.0, 57.0]]));
+    assert_eq!(
+        grid["items"],
+        json!([
+            {"id":"a","x":4.0,"y":3.0,"width":40.0,"height":30.0},
+            {"id":"b","x":4.0,"y":37.0,"width":195.0,"height":20.0}
+        ])
+    );
+    assert!(details["a"]["detail"].get("grid").is_none(), "only grid containers carry tracks");
+    assert_eq!(details["grid"]["borderWidth"], before.0["grid"]["borderWidth"]);
+    assert_eq!(
+        (tree.layout_boxes(&ids), tree.snapshots()),
+        before,
+        "laying the grid out again moves nothing"
+    );
+}
+
+#[test]
 fn raw_rgba_updates_replace_pixels_under_a_stable_cache_key() {
     let mut dynamic = node("dynamic", "image", json!({"width":1,"height":1}), vec![]);
     dynamic.extra_mut().image = Some(

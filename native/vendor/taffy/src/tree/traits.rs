@@ -291,6 +291,16 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: DetailedGridInfo<Self::CustomIdent>) {
         debug_log!("LayoutGridContainer::set_detailed_grid_info called");
     }
+
+    /// Tarve patch: whether this grid's next layout hands its final tracks and item areas to
+    /// `set_grid_tracks` (a devtools overlay reads one grid when asked).
+    #[inline(always)]
+    fn wants_grid_tracks(&self, _node_id: NodeId) -> bool {
+        false
+    }
+
+    /// Tarve patch: what `wants_grid_tracks` asked for.
+    fn set_grid_tracks(&mut self, _node_id: NodeId, _tracks: crate::compute::GridTracks) {}
 }
 
 #[cfg(feature = "block_layout")]

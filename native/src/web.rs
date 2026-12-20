@@ -342,13 +342,21 @@ impl WebTree {
                     "activeMotions":self.tree.active_motion_count(), "glyphRasterizations":null
                 }}));
             }
-            Command::Layout { ids, request_id } => {
+            Command::Layout {
+                ids,
+                request_id,
+                detail,
+            } => {
                 self.tree
                     .compute(self.width, self.height)
                     .map_err(|error| JsError::new(&error))?;
                 let layout_events = self.tree.take_layout_events();
                 self.events.extend(layout_events);
-                let boxes = self.tree.layout_boxes(&ids);
+                let boxes = if detail {
+                    self.tree.layout_details(&ids)
+                } else {
+                    self.tree.layout_boxes(&ids)
+                };
                 self.events
                     .push(json_event!({"type":"layout", "requestId":request_id, "boxes":boxes}));
             }
