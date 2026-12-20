@@ -1,8 +1,8 @@
 //! `app.lifecycle()`: `dev.tarve.TarveActivity` reports its starts, resumes, pauses and stops
-//! (`active` from onResume, `inactive` from onStart and onPause, `background` from onStop and
-//! before its first start). The runtime follows them from android_main on, so the app's first
-//! view compiles against the activity's state (`tarve_lifecycle`); once the app started they
-//! reach it as `lifecycle` events, the first one the state at its start.
+//! (`active` from onResume, `inactive` from its creation, onStart and onPause, `background` from
+//! onStop). The runtime follows them from android_main on, so the app's first view compiles
+//! against the activity's state (`tarve_lifecycle`); once the app started they reach it as
+//! `lifecycle` events, the first one the state at its start.
 
 use super::permissions::load_class;
 use super::{LOG_WARN, log, with_env};

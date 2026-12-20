@@ -85,8 +85,8 @@ public class TarveActivity extends NativeActivity {
     private static final int ACTIVE = 0, INACTIVE = 1, BACKGROUND = 2;
     private static final Object lifecycleLock = new Object();
     private static boolean lifecycleAttached;
-    /** Not visible until its first start. */
-    private static int lifecycle = BACKGROUND;
+    /** Starting from its creation: NativeActivity's onCreate starts the runtime, whose first view can compile before onStart. */
+    private static int lifecycle = INACTIVE;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -96,8 +96,7 @@ public class TarveActivity extends NativeActivity {
         if (state == null) open(getIntent(), true);
     }
 
-    // Each state goes out before NativeActivity's callback, which waits for the runtime's loop:
-    // at launch that loop first polls once the app's first view compiled, which so reads `inactive`.
+    // Each state goes out before NativeActivity's callback, which waits for the runtime's loop.
     @Override protected void onStart() {
         lifecycle(INACTIVE);
         super.onStart();

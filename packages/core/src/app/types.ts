@@ -928,13 +928,13 @@ export interface AppHandle {
   onShareReceived(listener: ShareReceivedListener): () => void;
   /**
    * Whether the app is in front of the user, as Android's activity reports it, from the app's
-   * first render on: `"active"` while resumed; `"inactive"` from its start until it resumes (a
-   * launch renders its first view `"inactive"`, then turns `"active"`) and from its pause (a
-   * system dialog such as a permission prompt in front, on the way out; on Android 9 and earlier
-   * also another app's pane having the focus in multi-window, where from Android 10 both panes
-   * stay resumed); `"background"` from its stop (another app or the home screen in
+   * first render on: `"active"` while resumed; `"inactive"` from its creation or start until it
+   * resumes (a launch renders its first view `"inactive"`, then turns `"active"`) and from its
+   * pause (a system dialog such as a permission prompt in front, on the way out; on Android 9
+   * and earlier also another app's pane having the focus in multi-window, where from Android 10
+   * both panes stay resumed); `"background"` from its stop (another app or the home screen in
    * front, the screen off, also one of the app's own full-screen activities such as the
-   * `webSignIn` page) and before its first start. Always `"active"` on desktops for now.
+   * `webSignIn` page). Always `"active"` on desktops for now.
    */
   lifecycle(): AppLifecycleState;
   /**
