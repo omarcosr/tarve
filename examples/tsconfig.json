@@ -23,6 +23,7 @@
       "@tarve/plugin-maps": ["../plugins/maps/src/index.ts"],
       "@tarve/transitions": ["../packages/transitions/src/index.ts"],
       "@tarve/transitions/router": ["../packages/transitions/src/router.ts"],
+      "@tarve/plugin-camera": ["../plugins/camera/src/index.ts"],
       "@tarve/svelte": ["../packages/svelte/src/index.ts"],
       "@tarve/svelte/*": ["../packages/svelte/src/*"]
     }

@@ -1474,9 +1474,10 @@ type NativeEventBody =
   | { type: "size"; id: string; width: number; height: number; x?: number; y?: number; borderWidth?: number; borderHeight?: number }
   /**
    * A `<surface>`: `ready` once laid out and again when its way of presenting changes (`handle`, a decimal string:
-   * an `ISwapChainPanelNative*` of this process on Windows with the D3D11 renderer, a `tarve_surface_present` frames
-   * handle, or a native child's XID on X11), `resize`, `destroyed`, and `frame` for the frame its producer asked for
-   * with `tarve_surface_request_frame`. `width`/`height` in device pixels.
+   * on Windows with the D3D11 renderer the id `tarve_surface_target` turns into the producer's own reference to the
+   * `ISwapChainPanelNative`, a `tarve_surface_present` frames handle, or a native child's XID on X11), `resize`,
+   * `destroyed`, and `frame` for the frame its producer asked for with `tarve_surface_request_frame`. `width`/`height`
+   * in device pixels.
    */
   | NativeSurfaceEvent
   | NativeSceneEvent

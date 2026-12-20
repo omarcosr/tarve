@@ -188,6 +188,11 @@ export const SCENARIOS: Scenario[] = [
   // Plugins
   // Windows sends real keys (SendInput) to the foreground window; Linux scripts its input.
   bun("terminal", "scripts/smoke-terminal.tsx", ["plugins", "input", "os-input", "slow"], { platforms: ["win32", "linux"], foreground: true, setup: ["build:plugin-terminal"], script: "smoke:terminal" }),
+  // Plugins: @tarve/plugin-camera over its fake cameras (the library is built by build:camera)
+  bun("camera-runtimes", "plugins/camera/tests/runtimes.ts", ["plugins", "camera", "runtime", "node", "txiki", "slow"], { script: "test:camera:runtimes" }),
+  bun("camera-preview", "plugins/camera/tests/preview.tsx", ["plugins", "camera", "surface"], { platforms: ["win32", "linux"], setup: ["build:camera"], script: "smoke:camera" }),
+  // Windows: the composition swap chain is read from the screen, so the window comes to the front.
+  bun("camera-preview-gpu", "plugins/camera/tests/preview.tsx", ["plugins", "camera", "surface"], { args: ["--gpu"], platforms: ["win32", "linux"], foreground: true, setup: ["build:camera"], script: "smoke:camera" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
   bun("exe-txiki", "scripts/smoke-exe.ts", ["package", "txiki", "slow"], { ...plain, args: ["--runtime", "txiki"], script: "smoke:exe:txiki" }),

@@ -7,8 +7,9 @@
 //! - `ISwapChainPanelNative` (Windows, D3D11 renderer): the box is a DirectComposition visual
 //!   under the UI showing a composition swap chain its producer owns and presents on its own
 //!   thread, without a UI frame. The UI draws a hole for it, and whatever paints over the box
-//!   shows on top. The producer calls `SetSwapChain` on the handle as on a XAML panel, or the
-//!   app hands over an `IDXGISwapChain*` it exposes (libmpv's `display-swapchain`) with the
+//!   shows on top. The producer calls `SetSwapChain`, as on a XAML panel, on the panel
+//!   `tarve_surface_target` gives it for the handle (a reference of its own), or the app
+//!   hands over an `IDXGISwapChain*` it exposes (libmpv's `display-swapchain`) with the
 //!   `surface` command's `attach` action.
 //! - `TarveFrames` (Linux on X11 and Wayland, any renderer, wherever there is no swap chain
 //!   host, and every surface asking for `frames`): the producer hands pictures to
@@ -123,7 +124,7 @@ impl Presenter {
             #[cfg(all(target_os = "linux", feature = "vello-gpu"))]
             Presenter::Gl(gl) => gl.slot.close(),
             #[cfg(target_os = "windows")]
-            Presenter::Panel(panel) => panel.close(),
+            Presenter::Panel(panel) => drop(panel),
             #[cfg(target_os = "linux")]
             Presenter::Child(child) => child.close(),
         }
@@ -910,7 +911,9 @@ mod x11 {
 #[cfg(target_os = "windows")]
 #[allow(non_snake_case)]
 mod platform {
+    use std::collections::HashMap;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, Weak};
     use windows::Win32::Foundation::{E_NOINTERFACE, S_OK};
     use windows::Win32::Graphics::Dxgi::{IDXGISwapChain, IDXGISwapChain1};
@@ -920,24 +923,39 @@ mod platform {
     /// for XAML hosts already speak.
     #[interface("F92F19D2-3ADE-45A6-A20C-F6F1EA90554B")]
     pub(crate) unsafe trait ISwapChainPanelNative: IUnknown {
-        fn SetSwapChain(&self, swap_chain: *mut c_void) -> HRESULT;
+        pub(crate) fn SetSwapChain(&self, swap_chain: *mut c_void) -> HRESULT;
     }
 
-    /// What a producer does with the `ready` event's handle.
+    /// What a producer does with the `ready` event's handle: takes its own reference to the
+    /// panel, none once the surface is gone.
     #[cfg(test)]
-    pub(crate) unsafe fn producer_sets(handle: usize, chain: *mut c_void) -> HRESULT {
-        let raw = handle as *mut c_void;
-        let panel = unsafe { ISwapChainPanelNative::from_raw_borrowed(&raw) }.unwrap();
-        unsafe { panel.SetSwapChain(chain) }
+    pub(crate) fn producer_takes(handle: u64) -> Option<ISwapChainPanelNative> {
+        let raw = target(handle);
+        // SAFETY: a reference `target` handed over, or null.
+        (!raw.is_null()).then(|| unsafe { ISwapChainPanelNative::from_raw(raw) })
     }
 
-    /// A producer keeping the handle (an AddRef).
-    #[cfg(test)]
-    pub(crate) fn producer_keeps(handle: usize) -> ISwapChainPanelNative {
-        let raw = handle as *mut c_void;
-        unsafe { ISwapChainPanelNative::from_raw_borrowed(&raw) }
-            .unwrap()
-            .clone()
+    /// The panel objects are free-threaded: any thread takes and releases references.
+    struct Native(ISwapChainPanelNative);
+    unsafe impl Send for Native {}
+
+    /// The live elements' panels by handle, with a reference each: `target` hands out more
+    /// under this lock, and an element that goes (or its window) takes its panel out.
+    static PANELS: Mutex<Option<HashMap<u64, Native>>> = Mutex::new(None);
+    /// Apart from frames handles, which count from 1.
+    static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1 << 41);
+
+    fn panels() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Native>>> {
+        PANELS.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// A new reference to the panel of the live element whose handle is `handle`, for the
+    /// caller to release; null once the element is gone.
+    pub(crate) fn target(handle: u64) -> *mut c_void {
+        match panels().as_ref().and_then(|panels| panels.get(&handle)) {
+            Some(Native(panel)) => panel.clone().into_raw(),
+            None => std::ptr::null_mut(),
+        }
     }
 
     /// DXGI objects are free-threaded: a producer's thread hands the swap chain over.
@@ -996,10 +1014,10 @@ mod platform {
         }
     }
 
-    /// One element's panel: the COM object producers call, and what they gave it.
+    /// One element's panel: the COM object producers call (in `PANELS`), and what they gave it.
     pub(crate) struct Panel {
+        handle: u64,
         slot: Arc<Slot>,
-        native: ISwapChainPanelNative,
     }
 
     impl Panel {
@@ -1012,13 +1030,16 @@ mod platform {
                 slot: Arc::downgrade(&slot),
             }
             .into();
-            Self { slot, native }
+            let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+            panels()
+                .get_or_insert_with(HashMap::new)
+                .insert(handle, Native(native));
+            Self { handle, slot }
         }
 
-        /// The `ISwapChainPanelNative*` producers call (valid while the element lives;
-        /// a producer that keeps it AddRefs it).
-        pub(crate) fn handle(&self) -> usize {
-            self.native.as_raw() as usize
+        /// What producers hand `tarve_surface_target` for the panel.
+        pub(crate) fn handle(&self) -> u64 {
+            self.handle
         }
 
         pub(crate) fn chain(&self) -> Option<IDXGISwapChain1> {
@@ -1040,14 +1061,36 @@ mod platform {
             self.set(chain);
             Ok(())
         }
+    }
 
-        /// The element is gone: its swap chain is let go, the panel ignores later calls.
-        pub(crate) fn close(self) {
-            if let Ok(mut current) = self.slot.chain.lock() {
-                *current = None;
-            }
+    /// The element (or its window) is gone: its swap chain is let go, `tarve_surface_target`
+    /// no longer finds the panel, and the panel ignores producers still holding it.
+    impl Drop for Panel {
+        fn drop(&mut self) {
+            let native = panels()
+                .as_mut()
+                .and_then(|panels| panels.remove(&self.handle));
+            // Released outside the lock.
+            drop(native);
         }
     }
+}
+
+/// A reference of the caller's own to the native object of the `<surface>` whose `ready` handle
+/// is `handle`: the `ISwapChainPanelNative*` of an `ISwapChainPanelNative` surface (Windows),
+/// which the caller releases. Null once the surface is gone (destroyed, or its window closed) and
+/// for the other kinds, whose handles their own entry points take. Any thread.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_surface_target(handle: u64) -> *mut std::ffi::c_void {
+    platform::target(handle)
+}
+
+/// No surface kind here has a native object: always null.
+#[cfg(not(target_os = "windows"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_surface_target(_handle: u64) -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
 }
 
 #[cfg(test)]
@@ -1475,14 +1518,14 @@ mod tests {
             1.0,
             Host::Composition,
         );
-        let handle: usize = events[0]["handle"].as_str().unwrap().parse().unwrap();
+        let handle: u64 = events[0]["handle"].as_str().unwrap().parse().unwrap();
 
         // As a XAML producer would: through the panel interface.
-        let kept = platform::producer_keeps(handle);
-        assert!(unsafe { platform::producer_sets(handle, chain.as_raw()) }.is_ok());
+        let panel = platform::producer_takes(handle).unwrap();
+        assert!(unsafe { panel.SetSwapChain(chain.as_raw()) }.is_ok());
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert_eq!(surfaces.chains()[0].1.as_raw(), chain.as_raw());
-        assert!(unsafe { platform::producer_sets(handle, std::ptr::null_mut()) }.is_ok());
+        assert!(unsafe { panel.SetSwapChain(std::ptr::null_mut()) }.is_ok());
         assert!(surfaces.chains().is_empty());
 
         // As libmpv's `display-swapchain`: the app attaches the pointer.
@@ -1498,9 +1541,68 @@ mod tests {
 
         // Once the element is gone the panel ignores its producer.
         surfaces.sync(vec![], 1.0, Host::Composition);
-        assert!(unsafe { platform::producer_sets(handle, chain.as_raw()) }.is_ok());
-        drop(kept);
+        assert!(unsafe { panel.SetSwapChain(chain.as_raw()) }.is_ok());
+        drop(panel);
         assert_eq!(wakes.load(Ordering::SeqCst), 4);
+    }
+
+    /// The handle of a composition surface in a new `Surfaces`.
+    #[cfg(target_os = "windows")]
+    fn panel_surface(surfaces: &mut Surfaces) -> u64 {
+        let events = surfaces.sync(
+            vec![("player".into(), [0, 0, 64, 32], false)],
+            1.0,
+            Host::Composition,
+        );
+        assert_eq!(events[0]["handleType"], "ISwapChainPanelNative");
+        events[0]["handle"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// A producer asking after the element went, or its window closed, gets no panel (and takes
+    /// no reference to a freed one).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_surface_gone_before_its_producer_asks_has_no_target() {
+        let mut surfaces = Surfaces::new(|| {});
+        let destroyed = panel_surface(&mut surfaces);
+        assert_eq!(
+            surfaces.sync(vec![], 1.0, Host::Composition)[0]["event"],
+            "destroyed"
+        );
+        assert!(tarve_surface_target(destroyed).is_null());
+
+        // A window that closes takes its surfaces with it, without `destroyed` events.
+        let mut window = Surfaces::new(|| {});
+        let closed = panel_surface(&mut window);
+        drop(window);
+        assert!(tarve_surface_target(closed).is_null());
+    }
+
+    /// A live surface's target is a reference of the producer's own: each call takes one, and it
+    /// outlives the element until the producer releases it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_live_surfaces_target_is_the_producers_own_and_outlives_the_element() {
+        use windows::core::Interface;
+
+        let mut surfaces = Surfaces::new(|| {});
+        let handle = panel_surface(&mut surfaces);
+        let panel = platform::producer_takes(handle).unwrap();
+        let again = platform::producer_takes(handle).unwrap();
+        assert_eq!(panel.as_raw(), again.as_raw());
+        let references = || unsafe {
+            let raw = panel.as_raw();
+            (panel.vtable().base__.AddRef)(raw);
+            (panel.vtable().base__.Release)(raw)
+        };
+        assert_eq!(references(), 3, "the element's and one per call");
+        drop(again);
+        assert_eq!(references(), 2);
+
+        surfaces.sync(vec![], 1.0, Host::Composition);
+        assert_eq!(references(), 1, "the element is gone, the producer's reference is not");
+        assert!(unsafe { panel.SetSwapChain(std::ptr::null_mut()) }.is_ok());
+        assert!(tarve_surface_target(handle).is_null());
     }
 
     /// X11: a child window of the app's window per surface, following layout. Needs a display.

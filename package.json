@@ -119,7 +119,7 @@
     "pack:local": "bun run package:local && TARVE_SKIP_PREPACK=1 bun scripts/pack.ts --local",
     "start:example": "bun run setup:examples && bun examples/basic/basic.tsx",
     "check": "bun node_modules/typescript/bin/tsc --noEmit && bun scripts/tailwind-palette.ts --check && bun scripts/generate-txiki-intl.ts --check && bun scripts/generate-protocol.ts --check && bun scripts/generate-typeahead-fold.ts --check",
-    "lint": "cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/audio-capture/native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/terminal/native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/gamepad/native/Cargo.toml --all-targets -- -D warnings",
+    "lint": "cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/audio-capture/native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/terminal/native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/gamepad/native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path plugins/camera/native/Cargo.toml --target-dir plugins/camera/native/target --all-targets -- -D warnings",
     "setup:examples": "bun scripts/setup-examples.ts",
     "install:examples": "bun install --cwd examples --frozen-lockfile",
     "verify": "bun scripts/verify.ts",
@@ -148,6 +148,10 @@
     "smoke:plugin:lottie": "bun run build:native && bun run build:plugin:lottie && bun plugins/lottie/scripts/runtimes-smoke.ts",
     "bench:plugin:lottie": "bun run build:native && bun run build:plugin:lottie && bun plugins/lottie/scripts/bench.ts",
     "bench:plugin:lottie:android": "bun scripts/build-android.ts --abi x86_64 && bun plugins/lottie/scripts/build-native.ts android-x64 && bun packages/core/cli.ts build plugins/lottie/scripts/bench-app.tsx --target android-x64 --name LottieBench --app-id dev.tarve.lottiebench --outfile dist/LottieBench.apk && bun plugins/lottie/scripts/bench-android.ts",
+    "build:camera": "cargo build --release --manifest-path plugins/camera/native/Cargo.toml --target-dir plugins/camera/native/target",
+    "test:camera": "bun run build:native && bun run build:camera && bun test plugins/camera && cargo test --manifest-path plugins/camera/native/Cargo.toml --target-dir plugins/camera/native/target",
+    "test:camera:runtimes": "bun run build:native && bun plugins/camera/tests/runtimes.ts",
+    "smoke:camera": "bun run build:native && bun run build:camera && bun plugins/camera/tests/preview.tsx && bun plugins/camera/tests/preview.tsx --gpu",
     "test:package-clean": "bun test scripts/package-output.test.ts",
     "test:release-policy": "bun test scripts/version-policy.test.ts scripts/release-policy.test.ts",
     "test:visual": "bun run setup:examples && bun scripts/visual-regression.tsx",
@@ -246,7 +250,8 @@
     "bench:text-editing": "bun scripts/bench-text-editing.tsx",
     "bench:scene3d": "bun scripts/bench-scene3d.ts",
     "bench:svelte": "bun packages/svelte/bench/bench.ts",
-    "bench:transitions": "bun run build:native && bun packages/transitions/bench/frames.tsx"
+    "bench:transitions": "bun run build:native && bun packages/transitions/bench/frames.tsx",
+    "bench:camera": "bun run build:native && bun run build:camera && bun plugins/camera/tests/measure.tsx"
   },
   "type": "module",
   "workspaces": [

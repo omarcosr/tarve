@@ -37,6 +37,7 @@
     "editor-minimal": "tarve run editor-minimal/editor-minimal.tsx",
     "maps": "tarve run maps/maps.tsx",
     "transitions": "tarve run transitions/transitions.tsx",
+    "camera": "tarve run camera/camera.tsx",
     "overlay": "tarve run overlay/overlay.tsx",
     "popups": "tarve run popups/popups.tsx",
     "fox": "tarve run fox/fox.tsx",
