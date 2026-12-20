@@ -474,6 +474,42 @@ await parity(app, async () => {
     runtime: variant => ({ ffi: FFI[variant.split("-")[0]!], embedded: variant !== "bun" }),
   },
 
+  // plugins/terminal: output fed to a terminal drawn on its canvas (title, colours, wide cells), a
+  // program on the pseudo terminal and its exit code: the library's calls and its events
+  // (tarve_plugin_emit from its own threads) through each runtime's FFI.
+  "plugin-terminal": {
+    dir: "../plugins/terminal/_runtime-parity",
+    prepare: root => {
+      execFileSync("cargo", ["build", "--release", "--manifest-path", join(root, "plugins/terminal/native/Cargo.toml"), "--target-dir", join(root, "plugins/terminal/native/target")], { stdio: "inherit" });
+    },
+    source: String.raw`import { Window, createApp } from "@tarve/core";
+import terminal, { Terminal, type TerminalSession } from "../src/index";
+let session: TerminalSession | undefined;
+const app = createApp(() => (
+  <Window title="Plugin terminal" width={480} height={200}>
+    {session ? <Terminal id="term" session={session} style={{ flex: 1 }} /> : null}
+  </Window>
+), { renderer: "cpu", debug: true, plugins: [terminal] });
+await parity(app, async () => {
+  await settle(app);
+  session = await terminal.client(app).create({ cols: 40, rows: 6 });
+  session.feed("\x1b]0;parity title\x07\x1b[1;32mgreen\x1b[0m text\r\n\x1b[38;2;255;128;0mtrue colour\x1b[0m \u6f22\u5b57");
+  app.update();
+  for (let i = 0; i < 100 && !(await app.inspect()).nodes.some((n: any) => n.id === "term-canvas" && n.width > 0); i++) await wait(20);
+  await wait(400);
+  await stage(app, "fed");
+  const windows = process.platform === "win32";
+  const program = await terminal.client(app).open(windows ? { program: "cmd.exe", args: ["/d", "/c", "echo parity-pty&& exit 4"] } : { program: "/bin/sh", args: ["-c", "echo parity-pty; exit 4"] });
+  const code = await program.exited;
+  const ran = program.text(0, 24).includes("parity-pty");
+  program.close();
+  const embedded = (globalThis as any)[Symbol.for("tarve.pluginNatives")]?.["@tarve/plugin-terminal"];
+  return { text: session.text(0, 2), title: session.title ?? null, code, ran, runtime: { embedded: !!embedded } };
+});
+`,
+    runtime: variant => ({ embedded: variant !== "bun" }),
+  },
+
   // TARVE_INSPECTOR=1 (what `tarve dev --inspect` sets): the inspector window opens beside the
   // app with its component tree, render counts and the selected node's details.
   inspector: {

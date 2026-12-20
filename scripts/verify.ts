@@ -10,6 +10,7 @@ const allSteps = [
   "check",
   "lint",
   "test",
+  "test:terminal",
   // Every 3D scene test makes a GPU device and a Bevy app: minutes on a software GPU, so CI
   // runs them in a job of their own (ci.yml, scene3d).
   "test:scene3d",
@@ -38,7 +39,7 @@ const allSteps = [
   "smoke:animated-image",
   ...(process.platform === "win32" ? ["smoke:app-icon"] : []),
   ...(process.platform === "win32" && process.arch === "x64" ? ["smoke:accessibility"] : []),
-  ...(process.platform === "win32" ? ["smoke:menus-input"] : []),
+  ...(process.platform === "win32" ? ["smoke:menus-input", "smoke:terminal"] : []),
   "pack",
   "smoke:package",
   "smoke:exe",
@@ -58,7 +59,7 @@ const steps = allSteps.filter(step => !skipped.has(step));
 const stepEnvironment = { TARVE_BACKGROUND: "1", TARVE_GPU_DAMAGE_CHECK: "1", TARVE_REDUCED_MOTION: "0", ...process.env };
 // Steps that need the keyboard focus (UI Automation focus checks, real input): run only with
 // TARVE_BACKGROUND=0.
-const foregroundOnly = new Set(["smoke:accessibility", "smoke:menus-input"]);
+const foregroundOnly = new Set(["smoke:accessibility", "smoke:menus-input", "smoke:terminal"]);
 const background = stepEnvironment.TARVE_BACKGROUND !== "0";
 const deferred = background ? steps.filter(step => foregroundOnly.has(step)) : [];
 for (const step of steps) {

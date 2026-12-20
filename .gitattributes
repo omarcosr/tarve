@@ -3,3 +3,5 @@
 # Bash, in WSL too, reads a carriage return as part of each line.
 *.sh text eol=lf
 *.dxbc binary
+# Terminal output recorded byte for byte: carriage returns are part of it.
+plugins/terminal/test/recordings/*.vt binary
