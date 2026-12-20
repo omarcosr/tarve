@@ -1,8 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { assertAvailable, fuse, txikiPayload } from "./txiki-build";
+import { bundleAndroidJs } from "./android-bundle";
+import { hostBuildTarget, targetConfig } from "./targets";
+import { NODE_SHIMS, assertAvailable, bundleQuickJs, fuse, txikiPayload } from "./txiki-build";
 import { Buffer as ShimBuffer } from "./txiki/shims/buffer";
+
+const txiki = process.env.TARVE_TXIKI ?? Bun.which("tjs");
 
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const u32 = (bytes: Uint8Array, offset: number) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, true);
@@ -60,6 +68,92 @@ describe("txiki.js build guard", () => {
   test("rejects a reachable unavailable API or an unguarded Bun global", () => {
     expect(() => assertAvailable('x=unavailable("tarve-txiki-unavailable:node:fs.watch")')).toThrow("node:fs.watch");
     expect(() => assertAvailable("await Bun.sleep(1)")).toThrow("Bun.sleep");
+  });
+});
+
+/**
+ * One app per way of importing node:fs, each also holding an import() of `sibling`, which reaches
+ * the fs shim: esbuild then runs the shim's top level in a lazy init. `use` gets the prefix of fs's
+ * names and the app's folder.
+ */
+function fsImportApps(dir: string, names: readonly string[], sibling: string, use: (fs: string, folder: string) => string[]): Record<string, string> {
+  const forms = {
+    named: [`import { ${names.join(", ")} } from "node:fs";`, ""],
+    namespace: [`import * as fs from "node:fs";`, "fs."],
+    default: [`import fs from "node:fs";`, "fs."],
+  } as const;
+  return Object.fromEntries(Object.entries(forms).map(([form, [line, fs]]) => {
+    const folder = join(dir, form);
+    mkdirSync(folder);
+    writeFileSync(join(folder, "app.ts"), [line, `(globalThis as Record<string, unknown>).later = () => import(${JSON.stringify(sibling)});`, ...use(fs, folder)].join("\n"));
+    return [form, join(folder, "app.ts")];
+  }));
+}
+
+/** What the app printed, else the error it threw. */
+async function outcome(command: string[]): Promise<string> {
+  const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return stdout.trim() || (/\w*Error: .*/.exec(stderr)?.[0] ?? stderr);
+}
+
+/** `__tarveHost` (android/host.ts) as far as the app reaches it: /data/app is a directory, and the console prints to stdout. */
+const ANDROID_HOST = `import { writeSync } from "node:fs";
+globalThis.__tarveHost = {
+  arch: "x86_64", filesDir: "/data/app", cacheDir: "/data/cache", now: () => performance.now(), env: () => ({}),
+  log: (level, message) => writeSync(1, message + "\\n"),
+  encode: text => new TextEncoder().encode(text), decode: bytes => new TextDecoder().decode(bytes),
+  stat: path => path === "/data/app" ? [2, 0, 0] : undefined,
+  watch() {}, watchRef() {}, unwatch() {},
+};`;
+
+describe("node:* shims in QuickJS bundles", () => {
+  test("Android: node:fs works through named, namespace and default imports when an import() reaches its shim", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tarve-android-shims-"));
+    try {
+      const apps = fsImportApps(dir, ["FSWatcher", "constants", "lstatSync", "watch"], "node:fs/promises", fs => [
+        `const watcher = ${fs}watch("/data/app", () => {});`,
+        `console.log(JSON.stringify([watcher instanceof ${fs}FSWatcher, ${fs}lstatSync("/data/app").isDirectory(), ${fs}constants.F_OK]));`,
+        "watcher.close();",
+      ]);
+      const outcomes = await Promise.all(Object.entries(apps).map(async ([form, app]) => {
+        const { bundle } = await bundleAndroidJs({ entrypoint: app }, {}, dirname(app));
+        const run = join(dirname(app), "run.mjs");
+        writeFileSync(run, `${ANDROID_HOST}\nawait import(${JSON.stringify(pathToFileURL(bundle).href)});\n`);
+        return [form, await outcome([process.execPath, run])];
+      }));
+      expect(Object.fromEntries(outcomes)).toEqual({ named: "[true,true,0]", namespace: "[true,true,0]", default: "[true,true,0]" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!txiki)("txiki.js: node:fs works through named, namespace and default imports when an import() reaches its shim", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tarve-txiki-shims-"));
+    try {
+      const root = import.meta.dirname;
+      const config = targetConfig(hostBuildTarget()!);
+      // node:os imports the fs shim.
+      const apps = fsImportApps(dir, ["WriteStream", "constants", "createWriteStream"], "node:os", (fs, folder) => [
+        `const stream = ${fs}createWriteStream(${JSON.stringify(join(folder, "out.txt"))});`,
+        `console.log(JSON.stringify([stream instanceof ${fs}WriteStream, ${fs}constants.F_OK]));`,
+        "stream.end();",
+      ]);
+      const outcomes = await Promise.all(Object.entries(apps).map(async ([form, app]) => {
+        const { bundle } = await bundleQuickJs({ entrypoint: app }, {
+          label: "txiki.js",
+          prelude: join(root, "txiki/prelude.ts"),
+          runtimeModule: join(root, "txiki/runtime.ts"),
+          shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
+          tjs: "external",
+          define: { TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform), TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName) },
+        }, dirname(app));
+        return [form, await outcome([txiki!, "run", bundle])];
+      }));
+      expect(Object.fromEntries(outcomes)).toEqual({ named: "[true,0]", namespace: "[true,0]", default: "[true,0]" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

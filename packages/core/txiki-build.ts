@@ -165,6 +165,7 @@ export async function bundleQuickJs(
   // node:* names the app imports that no shim provides, found by a first bundle attempt.
   const missing = new Map<string, Set<string>>();
   const importers = new Map<string, Set<string>>();
+  let shimExports: Promise<Record<string, string[]>> | undefined;
   const runtime: Plugin = {
     name: "tarve-txiki-runtime",
     setup(build) {
@@ -200,14 +201,21 @@ export async function bundleQuickJs(
       });
       // node:<name>: the shim's exports plus an unavailable() placeholder per name it lacks.
       // Tooling the app never reaches (test-renderer, visual-testing) tree-shakes away with them.
-      build.onLoad({ filter: /.*/, namespace: "tarve-node" }, args => {
-        const shim = flavor.shims[args.path] && JSON.stringify(flavor.shims[args.path]);
+      // Each name is re-exported on its own: through `export *` of this side-effect-free module,
+      // esbuild drops the init call of a shim it wraps for an import() (evanw/esbuild#4601).
+      build.onLoad({ filter: /.*/, namespace: "tarve-node" }, async args => {
+        const shim = flavor.shims[args.path];
         const placeholder = (api: string) => `/* @__PURE__ */ unavailable(${JSON.stringify(`${UNAVAILABLE}node:${api}`)})`;
+        const placeholders = [
+          ...shim ? [] : [`export default ${placeholder(args.path)};`],
+          ...[...missing.get(args.path) ?? []].map(name => `export const ${name} = ${placeholder(`${args.path}.${name}`)};`),
+        ];
         return {
           contents: [
-            `import { unavailable } from ${JSON.stringify(join(root, "txiki/unavailable.ts"))};`,
-            ...shim ? [`export * from ${shim};`, `export { default } from ${shim};`] : [`export default ${placeholder(args.path)};`],
-            ...[...missing.get(args.path) ?? []].map(name => `export const ${name} = ${placeholder(`${args.path}.${name}`)};`),
+            // Only for a placeholder: the bundle keeps this import, and its init call, wherever the module is used.
+            ...placeholders.length ? [`import { unavailable } from ${JSON.stringify(join(root, "txiki/unavailable.ts"))};`] : [],
+            ...shim ? [`export { ${(await (shimExports ??= moduleExports(flavor.shims)))[args.path]!.join(", ")} } from ${JSON.stringify(shim)};`] : [],
+            ...placeholders,
           ].join("\n"),
           loader: "js",
           resolveDir: root,
@@ -287,6 +295,23 @@ export async function bundleQuickJs(
   }
   assertAvailable(readFileSync(bundle, "utf8"), importers, flavor.label);
   return { bundle, assets };
+}
+
+/** The names each module exports (with what it re-exports), by the key it has in `modules`. */
+async function moduleExports(modules: Record<string, string>): Promise<Record<string, string[]>> {
+  const { build } = await import("esbuild");
+  const { metafile } = await build({
+    entryPoints: modules,
+    outdir: "exports",
+    bundle: true,
+    packages: "external",
+    write: false,
+    metafile: true,
+    format: "esm",
+    platform: "neutral",
+    logLevel: "silent",
+  });
+  return Object.fromEntries(Object.keys(modules).map(name => [name, metafile.outputs[`exports/${name}.js`]!.exports]));
 }
 
 /** Fails the build when a placeholder for a missing Node API survived tree shaking: the app would throw at run time. */
