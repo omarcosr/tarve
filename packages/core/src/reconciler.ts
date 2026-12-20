@@ -129,13 +129,16 @@ const HANDLER_FLAGS = [
 const ARIA = "\0aria";
 /** `NODE_KEYS`' mark of `textClient`, written as `nativeTextClient` gives it. */
 const TEXT_CLIENT = "\0textClient";
+/** `NODE_KEYS`' mark of a `<surface>` opt-in (`native`, `frames`): set on a surface only, by `true` only. */
+const SURFACE_FLAG = "\0surface";
 
 /**
  * The node key each prop above writes. Written by key, not `node.name = …`: JavaScriptCore gives
  * every node a compile creates a slot per property name written to it by name, set or not, so a
  * prop few nodes carry would make them all bigger.
  */
-const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS, ...ARIA_PROPS.map(key => [key, ARIA] as const), ["textClient", TEXT_CLIENT] as const]);
+const NODE_KEYS: ReadonlyMap<string, string> = new Map([...COPIED_PROPS.map(key => [key, key] as const), ...HANDLER_FLAGS, ...ARIA_PROPS.map(key => [key, ARIA] as const), ["textClient", TEXT_CLIENT] as const,
+  ["native", SURFACE_FLAG] as const, ["frames", SURFACE_FLAG] as const]);
 /** Deletes the entries of `map` past its first `size` (the ones set since it had that many). */
 function trimMap(map: Map<string, unknown>, size: number): void {
   if (map.size <= size) return;
@@ -1243,8 +1246,6 @@ export function compileTree(
     }
     // CSS object-fit: a video keeps its ratio inside its box by default.
     if (nativeType === "video") node.fit = p.fit ?? "contain";
-    if (nativeType === "surface" && p.native === true) node.native = true;
-    if (nativeType === "surface" && p.frames === true) node.frames = true;
     if (SCENE_KINDS.has(nativeType)) compileSceneNode(node, p);
     if (imageSource && "path" in imageSource) {
       node.src = nativeAssetPath(imageSource.path);
@@ -1261,6 +1262,7 @@ export function compileTree(
       if (target === key) { if (value !== undefined) optional[key] = value; }
       else if (target === ARIA) { if (value !== undefined) setAria(node, key, value); }
       else if (target === TEXT_CLIENT) { if (value !== undefined) optional[key] = nativeTextClient(value); }
+      else if (target === SURFACE_FLAG) { if (value === true && nativeType === "surface") optional[key] = true; }
       else if (value && p[target] === undefined) optional[target] = true;
     }
     if (p.submitOnEnter !== undefined) node.submitOnEnter = p.submitOnEnter === true;

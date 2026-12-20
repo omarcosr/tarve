@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Surface, Window, createApp, type NativeBridge, type SurfaceEvent } from "./index";
+import { jsx } from "./jsx-runtime";
 import { compileTree } from "./reconciler";
 import { surfaceController, trackSurfaceHandles } from "./surface";
 import type { NativeCommand, NativeEvent } from "./protocol";
@@ -18,6 +19,12 @@ describe("<surface>", () => {
     expect(tree.handlers.get("player")?.onSurface).toBe(onSurface);
     expect(tree.nodes.get("player")?.native).toBeUndefined();
     expect(tree.nodes.get("game")?.native).toBe(true);
+    // Surface opt-ins only: a view given them, or a surface given them as anything but true, takes neither.
+    const ignored = compileTree(<Window title="t">
+      {jsx("view", { id: "plain", native: true, frames: true })}
+      {jsx("surface", { id: "unset", native: 1, frames: "true" })}
+    </Window>).nodes;
+    expect(["plain", "unset"].map(id => [ignored.get(id)?.native, ignored.get(id)?.frames])).toEqual([[undefined, undefined], [undefined, undefined]]);
   });
 
   test("the controller attaches a swap chain pointer and detaches it", () => {
