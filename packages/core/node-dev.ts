@@ -2,6 +2,7 @@ import { fork, type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { context, build } from "esbuild";
 import { nativePath } from "#tarve/runtime";
 import type { Plugin } from "esbuild";
@@ -22,14 +23,14 @@ const installedBuildApi: Plugin = {
   },
 };
 
-/** `tarve dev` on Node.js; resolves with the app's exit code once it ended by closing or a stop signal. */
-export async function devNode(entrypoint: string, execArgv: string[] = []): Promise<number> {
+/** `tarve dev` on Node.js, the app given `args`; resolves with the app's exit code once it ended by closing or a stop signal. */
+export async function devNode(entrypoint: string, execArgv: string[] = [], args: readonly string[] = [], node = nodeExecutable()): Promise<number> {
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-dev-"));
   const app = join(directory, "app.mjs");
   const bootstrap = join(directory, "bootstrap.mjs");
+  // The bundle's URL is in the bootstrap, so the app's argv is the bootstrap and its own arguments.
   writeFileSync(bootstrap, `
-import { pathToFileURL } from "node:url";
-const entry = pathToFileURL(process.argv[2]).href;
+const entry = ${JSON.stringify(pathToFileURL(app).href)};
 let version = 0;
 async function load() {
   await import(entry + "?v=" + version++);
@@ -76,8 +77,8 @@ process.on("disconnect", () => process.exit(0));
     const env = { ...process.env, TARVE_DEV: "1", TARVE_HOT: "1", TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) };
     return await runRelaunched(async env => {
       readyToReload = false;
-      const running = fork(bootstrap, [app], {
-        execPath: nodeExecutable(),
+      const running = fork(bootstrap, [...args], {
+        execPath: node,
         stdio: ["inherit", "inherit", "inherit", "ipc"],
         execArgv: ["--disable-warning=ExperimentalWarning", ...execArgv],
         env,
@@ -108,9 +109,9 @@ process.on("disconnect", () => process.exit(0));
     rmSync(directory, { recursive: true, force: true });
   }
 }
-/** The Node.js executable for Node apps, also when the CLI itself runs under Bun. */
-export function nodeExecutable(): string {
-  return runtimeHost().which("node") ?? "node";
+/** The Node.js executable for Node apps, also when the CLI itself runs under Bun: `given` (--node), else node on PATH. */
+export function nodeExecutable(given?: string): string {
+  return given ?? runtimeHost().which("node") ?? "node";
 }
 /** The bundle `tarve run --runtime node` runs: `entrypoint` and its imports in one ES module, `outfile`, the files they import beside it. */
 export async function bundleNode(entrypoint: string, outfile: string): Promise<void> {
@@ -124,13 +125,13 @@ export async function bundleNode(entrypoint: string, outfile: string): Promise<v
   });
 }
 
-export async function runNode(entrypoint: string, execArgv: string[] = []): Promise<number> {
+export async function runNode(entrypoint: string, execArgv: string[] = [], args: readonly string[] = [], node = nodeExecutable()): Promise<number> {
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-run-"));
   try {
     const app = join(directory, "app.mjs");
     await bundleNode(entrypoint, app);
     return await runRelaunched(async env => {
-      const child = spawn(nodeExecutable(), ["--disable-warning=ExperimentalWarning", ...execArgv, app], { stdio: "inherit", env });
+      const child = spawn(node, ["--disable-warning=ExperimentalWarning", ...execArgv, app, ...args], { stdio: "inherit", env });
       const unsupervise = superviseStop(child);
       try {
         return await new Promise<number>((resolveCode, reject) => {

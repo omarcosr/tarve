@@ -9,6 +9,7 @@
 
 use super::{LOG_ERROR, LOG_INFO, LOG_WARN, log, read_asset, wait_host};
 use fetch::{IN_FLIGHT, deliver_fetches, start_fetch};
+use ndk::asset::AssetManager;
 use rquickjs::prelude::Opt;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
@@ -18,9 +19,8 @@ use rquickjs::{
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use winit::platform::android::activity::AndroidApp;
 
 #[cfg(feature = "mimalloc")]
 mod alloc;
@@ -44,20 +44,65 @@ struct State {
     closed: Cell<bool>,
 }
 
-pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
-    let dev = dev::dev_directory(app);
+/// What runs the bundle: the activity (android_main), or a headless run (TarveHeadless).
+pub(super) struct Launch {
+    pub(super) assets: AssetManager,
+    pub(super) files_dir: PathBuf,
+    pub(super) external_dir: Option<PathBuf>,
+    /// After the bundle in `process.argv`.
+    pub(super) args: Vec<String>,
+    /// No activity: `process.exit` ends the run with its code instead of ending the process.
+    pub(super) headless: bool,
+}
+
+thread_local! {
+    /// The code a headless run's `process.exit` gave: the loop ends with it.
+    // Already `const`: clippy misreads the expansion on targets without native TLS (Android).
+    #[allow(clippy::missing_const_for_thread_local)]
+    static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// A headless run's stop request (TarveHeadless.stop), from any thread.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Asks the headless run to end, as systemd asks a service it stops: `process` emits "SIGTERM".
+pub(super) fn request_stop() {
+    STOP.store(true, Ordering::Release);
+    super::notify_host();
+}
+
+fn emit_stop(context: &Context) {
+    context.with(|ctx| {
+        let emitted = ctx
+            .globals()
+            .get::<_, Object>("process")
+            .and_then(|process| process.get::<_, Function>("emit"))
+            .and_then(|emit| emit.call::<_, Value>(("SIGTERM", "SIGTERM")));
+        if let Err(error) = emitted {
+            log(LOG_ERROR, &exception(&ctx, error));
+        }
+    });
+}
+
+fn exit_code() -> Option<i32> {
+    EXIT.with(Cell::get)
+}
+
+/// Runs the bundle until it ends: its exit code (`process.exit`, else `process.exitCode`).
+pub(super) fn run(launch: &Launch) -> Result<i32, String> {
+    let dev = dev::dev_directory(&launch.assets, launch.external_dir.as_deref());
     let bundle = match &dev {
         Some(directory) => {
             std::fs::read(directory.join("app.js")).map_err(|e| format!("dev/app.js: {e}"))?
         }
-        None => read_asset(app, "tarve/app.js").ok_or(
-            "this APK carries no app: neither assets/tarve/app.js nor libtarveapp.so is present",
-        )?,
+        None => read_asset(&launch.assets, "tarve/app.js").ok_or(if launch.headless {
+            "TarveHeadless runs a JavaScript app on QuickJS: this APK carries a Go or Bun app"
+        } else {
+            "this APK carries no app: neither assets/tarve/app.js nor libtarveapp.so is present"
+        })?,
     };
-    let files_dir = app
-        .internal_data_path()
-        .ok_or("the activity has no internal data directory")?;
-    let mut assets = extract_assets(app, &files_dir)?;
+    let files_dir = &launch.files_dir;
+    let mut assets = extract_assets(&launch.assets, files_dir)?;
     if let Some(directory) = &dev {
         dev::add_dev_assets(directory, &mut assets);
     }
@@ -87,13 +132,21 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     let state = Rc::new(State::default());
     context.with(|ctx| {
-        install(&ctx, &state, &assets, &files_dir).map_err(|error| exception(&ctx, error))
+        install(&ctx, &state, &assets, files_dir, launch).map_err(|error| exception(&ctx, error))
     })?;
     // A pushed bundle changes on every save: no bytecode cache for it.
     let cache = dev
         .is_none()
-        .then(|| bytecode_cache(&files_dir, &bundle))
+        .then(|| bytecode_cache(files_dir, &bundle))
         .flatten();
+    // A headless run's `process.exit` ends it there: nothing after it runs.
+    macro_rules! exited {
+        () => {
+            if let Some(code) = exit_code() {
+                return Ok(code);
+            }
+        };
+    }
     let module = context.with(|ctx| {
         let declared =
             declare_bundle(&ctx, bundle, cache.as_deref()).map_err(|e| exception(&ctx, e))?;
@@ -101,7 +154,9 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
             Ok((_, promise)) => Ok(Persistent::save(&ctx, promise)),
             Err(error) => Err(exception(&ctx, error)),
         }
-    })?;
+    });
+    exited!();
+    let module = module?;
     crate::stats::trace("bundle");
     if dev.is_some() {
         // `tarve dev` times the reload by this line.
@@ -124,19 +179,31 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
         })
     };
     loop {
+        if launch.headless && STOP.swap(false, Ordering::AcqRel) {
+            emit_stop(&context);
+            exited!();
+        }
         run_jobs(&runtime);
+        exited!();
         deliver_fetches(&context);
+        exited!();
         websocket::deliver(&context);
+        exited!();
         watch::deliver(&context);
+        exited!();
         run_jobs(&runtime);
+        exited!();
         let mut next = tick(&context, true);
         // Timers ran jobs (an `await` resuming); a timer one of them set must be in the wait
         // below, or the loop sleeps until the next native event. Due timers run on the next
         // pass, after native events: rerunning them here starves events under load.
         while runtime.is_job_pending() {
+            exited!();
             run_jobs(&runtime);
+            exited!();
             next = tick(&context, false);
         }
+        exited!();
         if !module_settled {
             module_settled = context.with(|ctx| {
                 let Ok(promise) = module.clone().restore(&ctx) else {
@@ -183,13 +250,24 @@ pub(super) fn run(app: &AndroidApp) -> Result<(), String> {
                     log(LOG_ERROR, &exception(&ctx, error));
                 }
             });
+            exited!();
         }
     }
-    Ok(())
+    Ok(context.with(|ctx| {
+        ctx.globals()
+            .get::<_, Object>("process")
+            .and_then(|process| process.get::<_, Option<i32>>("exitCode"))
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }))
 }
 
 fn run_jobs(runtime: &Runtime) {
     loop {
+        if exit_code().is_some() {
+            return;
+        }
         match runtime.execute_pending_job() {
             Ok(true) => {}
             Ok(false) => return,
@@ -201,6 +279,10 @@ fn run_jobs(runtime: &Runtime) {
 }
 
 fn describe(_ctx: &Ctx, value: Value) -> String {
+    // A headless run's process.exit unwinding: no error to log (log() writes nothing for "").
+    if value.is_uncatchable_error() && exit_code().is_some() {
+        return String::new();
+    }
     if let Some(error) = value.as_exception() {
         let message = error.message().unwrap_or_default();
         return match error.stack() {
@@ -227,10 +309,12 @@ fn install<'js>(
     state: &Rc<State>,
     assets: &[(String, String)],
     files_dir: &Path,
+    launch: &Launch,
 ) -> rquickjs::Result<()> {
     let host = Object::new(ctx.clone())?;
     let epoch = Instant::now();
     host.set("arch", std::env::consts::ARCH)?;
+    host.set("args", launch.args.clone())?;
     host.set("filesDir", files_dir.to_string_lossy().into_owned())?;
     host.set(
         "cacheDir",
@@ -261,10 +345,29 @@ fn install<'js>(
             Ok::<_, rquickjs::Error>(env)
         })?,
     )?;
-    host.set(
-        "exit",
-        Function::new(ctx.clone(), |code: i32| -> () { std::process::exit(code) })?,
-    )?;
+    if launch.headless {
+        host.set(
+            "exit",
+            Function::new(
+                ctx.clone(),
+                |ctx: Ctx<'js>, code: i32| -> rquickjs::Result<()> {
+                    EXIT.with(|exit| exit.set(Some(code)));
+                    // Uncatchable, as an interrupt is: no catch or finally of the app runs.
+                    let error = Exception::from_message(ctx.clone(), "process.exit")?;
+                    // SAFETY: a live Error object of this context.
+                    unsafe {
+                        rquickjs::qjs::JS_SetUncatchableError(ctx.as_raw().as_ptr(), error.as_raw())
+                    };
+                    Err(error.throw())
+                },
+            )?,
+        )?;
+    } else {
+        host.set(
+            "exit",
+            Function::new(ctx.clone(), |code: i32| -> () { std::process::exit(code) })?,
+        )?;
+    }
 
     // The native runtime, through its C ABI.
     host.set(

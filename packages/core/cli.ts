@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { resolveAppMetadata, runtimeMetadata } from "./package-metadata";
 import { build, smolExecArgv } from "./build";
-import { devNode, runNode } from "./node-dev";
+import { devNode, nodeExecutable, runNode } from "./node-dev";
 import { runRelaunched, superviseStop } from "./supervise";
 import { selectRuntime } from "./runtime-select";
 import { frameworkPreloads } from "./framework-plugins";
@@ -22,6 +22,7 @@ function usage(target?: BuildTarget): string {
   const output = `dist/App${target ? targetConfig(target).executableSuffix : ""}`;
   return [
     "Usage: tarve <run|dev|build> <app.tsx> [options]",
+    "       tarve <run|dev> <app.tsx> [options] -- [the app's arguments]",
     "       tarve snapshot <app.tsx> [--outfile app.png] [--script \"click:Save;key:Enter\"] [--tree tree.json] [--keep]",
     "       tarve skill [--outfile .claude/skills/tarve/SKILL.md]",
     "       tarve keygen",
@@ -30,8 +31,8 @@ function usage(target?: BuildTarget): string {
     "       tarve package <dist/App | dist/App.app | app.tsx> --format deb|rpm|tar|zip|msix|app-zip|setup [options]",
     "       tarve doctor [app.tsx] [--target windows-x64,linux-x64,android]",
     "",
-    "  run      run the app",
-    "  dev      run with hot reload into the same window (--inspect: open the visual inspector window);",
+    "  run      run the app; what follows -- goes to the app (its process.argv), not to tarve",
+    "  dev      run with hot reload into the same window (--inspect: open the visual inspector window; -- as run);",
     "           --target android*: install a dev APK once, then push the rebundled JS on every save and restart the app",
     "  build    compile a standalone executable (a .app bundle for darwin-* targets)",
     "  snapshot run the app, play --script once the first frame is drawn, save the last frame as a PNG",
@@ -49,6 +50,8 @@ function usage(target?: BuildTarget): string {
     "Options:",
     "  --runtime bun|node|txiki        defaults to the runtime that launched tarve; txiki: build only",
     "                                  android: quickjs (default, = txiki) or bun (the app as a Bun executable; build with Bun)",
+    "  --node path/to/node             run, dev, snapshot (--runtime node): the Node.js executable (default: node on PATH);",
+    "                                  tarve run records the one it used for a scheduler to start the app again",
     `  --target ${BUILD_TARGETS.join("|")}  build: target OS (cross-compiles)`,
     `  --target ${ANDROID_TARGETS.join("|")}  build: an APK or AAB (app.tsx on QuickJS-ng, or a Go main package directory)`,
     "  --format apk|aab                build (android): installable APK (default) or App Bundle for Google Play (.aab outfile picks aab)",
@@ -127,14 +130,15 @@ function androidRuntime(runtime: string | undefined): "quickjs" | "bun" {
 }
 
 async function main(): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals: words, tokens } = parseArgs({
     args: process.argv.slice(2),
     allowPositionals: true,
+    tokens: true,
     options: {
       outfile: { type: "string" }, name: { type: "string" }, version: { type: "string" },
       icon: { type: "string" }, "app-id": { type: "string" }, description: { type: "string" },
       publisher: { type: "string" }, copyright: { type: "string" }, "macos-minimum-version": { type: "string" },
-      target: { type: "string" }, runtime: { type: "string" }, "compile-jsx": { type: "boolean" }, smol: { type: "boolean" }, trim: { type: "boolean" }, aot: { type: "boolean" },
+      target: { type: "string" }, runtime: { type: "string" }, node: { type: "string" }, "compile-jsx": { type: "boolean" }, smol: { type: "boolean" }, trim: { type: "boolean" }, aot: { type: "boolean" },
       "native-features": { type: "string" },
       "target-executable": { type: "string" }, keystore: { type: "string" },
       permission: { type: "string", multiple: true }, format: { type: "string" }, bundletool: { type: "string" },
@@ -149,6 +153,11 @@ async function main(): Promise<number> {
       help: { type: "boolean", short: "h" },
     },
   });
+  const args = process.argv.slice(2);
+  // tarve run|dev <app> [options] -- <the app's arguments>
+  const end = tokens.find(token => token.kind === "option-terminator")?.index;
+  const appArgs = end !== undefined && (words[0] === "run" || words[0] === "dev") ? args.slice(end + 1) : [];
+  const positionals = words.slice(0, words.length - appArgs.length);
   const [command, entrypoint] = positionals;
   if (values.help || positionals.length === 0) {
     console.log(usage(values.target && isBuildTarget(values.target) ? values.target : hostBuildTarget()));
@@ -207,6 +216,7 @@ async function main(): Promise<number> {
   }
   if (values.target !== undefined && isAndroidTarget(values.target)) {
     if (command === "run" || command === "snapshot") throw new Error("Android targets are supported by tarve build and tarve dev.");
+    if (appArgs.length) throw new Error("tarve dev --target android passes no arguments to the app: drop what follows --.");
     // Bun or Node.js only bundles: on the device the app runs on the runtime's QuickJS-ng (or as Go).
     const android = {
       entrypoint, outfile: values.outfile, name: values.name, version: values.version,
@@ -233,7 +243,8 @@ async function main(): Promise<number> {
   const runtime = txiki ? "txiki" : selectRuntime(values.runtime);
   // Bun apps need Bun: when bunx or `bun run` started this CLI under Node, hand over to Bun.
   if (runtime === "bun" && runtimeHost().kind !== "bun") {
-    return forward("bun", [process.argv[1]!, ...process.argv.slice(2), "--runtime", "bun"]);
+    const own = end === undefined ? args.length : end;
+    return forward("bun", [process.argv[1]!, ...args.slice(0, own), "--runtime", "bun", ...args.slice(own)]);
   }
   if (command === "build") {
     console.log(await build({
@@ -256,6 +267,8 @@ async function main(): Promise<number> {
   // The app reads its name, id and icon from here (a built executable has them baked in).
   const metadata = resolveAppMetadata(entrypoint, { name: values.name, icon: values.icon, appId: values["app-id"] });
   process.env.TARVE_APP_METADATA = runtimeMetadata(metadata, metadata.icon);
+  const node = runtime === "node" ? nodeExecutable(values.node === undefined ? undefined : resolve(values.node)) : undefined;
+  if (command !== "snapshot") process.env.TARVE_RUN_COMMAND = runCommand(entrypoint, tokens, end, node);
   // The app opens its inspector window (component tree, picker, render counts, events) from this.
   // Not TARVE_INSPECT: that one is the automation's path for the node tree (app/automation.ts).
   if (values.inspect) process.env.TARVE_INSPECTOR = "1";
@@ -265,21 +278,40 @@ async function main(): Promise<number> {
     for (const key of Object.keys(process.env)) if (!(key in snapshot.env)) delete process.env[key];
     Object.assign(process.env, snapshot.env);
     const code = runtime === "node"
-      ? await runNode(entrypoint, values.smol ? smolExecArgv("node") : [])
+      ? await runNode(entrypoint, values.smol ? smolExecArgv("node") : [], [], node)
       : await forward(process.execPath, [...(values.smol ? smolExecArgv("bun") : []), ...frameworkPreloads(resolve(entrypoint)), resolve(entrypoint)], bunRunEnv());
     if (code === 0 && existsSync(snapshot.outfile)) console.log(`snapshot: ${snapshot.outfile}`);
     return code;
   }
   if (runtime === "node") {
-    if (command === "dev") return devNode(entrypoint, values.smol ? smolExecArgv("node") : []);
-    return runNode(entrypoint, values.smol ? smolExecArgv("node") : []);
+    if (command === "dev") return devNode(entrypoint, values.smol ? smolExecArgv("node") : [], appArgs, node);
+    return runNode(entrypoint, values.smol ? smolExecArgv("node") : [], appArgs, node);
   }
   const app = resolve(entrypoint);
   const smol = values.smol ? smolExecArgv("bun") : [];
   const env = bunRunEnv();
   return command === "dev"
-    ? runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), "--hot", app], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
-    : runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), app], env), env);
+    ? runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), "--hot", app, ...appArgs], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
+    : runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), app, ...appArgs], env), env);
+}
+
+/**
+ * TARVE_RUN_COMMAND for the app process of `tarve run|dev`: how to start the app again once this
+ * run has ended, as a system scheduler does: `tarve run` of the same entry and flags by this CLI,
+ * from `cwd`, ending in `--`, so arguments put after it go to the app. Under Node.js the app's
+ * process runs a temporary bundle that goes with this run, and `node` (this run's Node.js) goes in
+ * as --node, so a scheduler's PATH need not have it. The app takes it out of its environment as it
+ * reads it, so the processes it starts do not get it.
+ */
+function runCommand(entrypoint: string, tokens: readonly { kind: string; index: number; name?: string; inlineValue?: boolean }[], end: number | undefined, node: string | undefined): string {
+  const left = new Set(tokens.filter(token => token.kind === "positional").map(token => token.index));
+  if (node !== undefined) {
+    for (const token of tokens) if (token.kind === "option" && token.name === "node") left.add(token.index).add(token.inlineValue ? -1 : token.index + 1);
+  }
+  const flags = process.argv.slice(2, end === undefined ? undefined : 2 + end).filter((_, index) => !left.has(index));
+  const entry = resolve(entrypoint);
+  const nodeFlag = node !== undefined && isAbsolute(node) ? [`--node=${node}`] : [];
+  return JSON.stringify({ command: [process.execPath, resolve(process.argv[1]!), "run", entry, ...flags, ...nodeFlag, "--"], cwd: process.cwd(), entry });
 }
 
 /**

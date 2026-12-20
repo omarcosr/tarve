@@ -46,7 +46,10 @@ try {
     if (url.pathname === "/slow") { await Bun.sleep(3000); return new Response("late"); }
     return new Response("missing", { status: 404, statusText: "Not Found" });
   } });
-  const child = Bun.spawn([executable, report, `http://127.0.0.1:${server.port}`, otherDevice, refused ? readOnly : ""], { stdout: "inherit", stderr: "inherit" });
+  // Node.js, whose error codes the node:fs shim gives.
+  const node = Bun.which("node");
+  if (!node) throw new Error("node is not on PATH: the txiki.js shim checks compare node:fs with it");
+  const child = Bun.spawn([executable, report, `http://127.0.0.1:${server.port}`, otherDevice, refused ? readOnly : "", node], { stdout: "inherit", stderr: "inherit" });
   const exited = await child.exited;
   server.stop(true);
   if (otherDevice && otherDevice !== directory) await rm(otherDevice, { recursive: true, force: true });

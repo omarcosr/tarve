@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// The pushed Go app's copy to load, for a dev APK the CLI pushed one to; an error when it cannot
 /// be copied, as running the APK's own build instead would hide the save.
 pub(super) fn dev_library(app: &AndroidApp) -> Result<Option<CString>, String> {
-    let dev_build = read_asset(app, "tarve/dev").is_some();
+    let dev_build = read_asset(&app.asset_manager(), "tarve/dev").is_some();
     let Some(pushed) = pushed_library(dev_build, app.external_data_path().as_deref()) else {
         return Ok(None);
     };

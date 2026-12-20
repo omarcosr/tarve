@@ -186,6 +186,9 @@ export const SCENARIOS: Scenario[] = [
   }),
   // Official plugins: the fake sensors through @tarve/plugin-sensors on Bun, Node.js and txiki.js.
   bun("plugin-sensors", "plugins/sensors/scripts/runtime-smoke.ts", ["plugins", "runtime", "node", "txiki", "slow"], { ...plain, script: "smoke:plugin-sensors" }),
+  // Registers real Task Scheduler tasks (\Tarve\<app>) or systemd user timers, which run the app
+  // with no window: Windows needs the signed-in user's session, Linux a systemd user manager.
+  bun("background-tasks", "plugins/background-tasks/scripts/smoke.ts", ["plugins", "runtime", "txiki", "node", "slow"], { platforms: ["win32", "linux"], script: "smoke:background-tasks" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Plugins
   // Windows sends real keys (SendInput) to the foreground window; Linux scripts its input.
@@ -234,4 +237,5 @@ export const SCENARIOS: Scenario[] = [
   bun("plugin-sensors-android", "plugins/sensors/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:plugin-sensors:android" }),
   // @tarve/plugin-push: simulated FCM deliveries (foreground, background, taps, a closed app) through its debug receiver.
   bun("android-push", "plugins/push/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:android-push" }),
+  bun("android-background-tasks", "plugins/background-tasks/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:background-tasks:android" }),
 ];
