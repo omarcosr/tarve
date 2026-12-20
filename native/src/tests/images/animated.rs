@@ -110,6 +110,112 @@ fn an_animated_image_shows_each_frame_for_its_delay_as_many_times_as_it_plays_th
     }
 }
 
+/// The colour of frame `index` of `ramp`.
+fn colour(index: u32) -> [u8; 4] {
+    [index as u8 * 4, 0, 255 - index as u8 * 4, 255]
+}
+
+/// A 50 fps ramp GIF: frame i in a colour of its own for 20 ms, 60 frames, looping.
+fn ramp(name: &str) -> String {
+    let frames: Vec<TestFrame> = (0..60)
+        .map(|index| whole(SIZE, colour(index), 20))
+        .collect();
+    temp_file(name, &gif(SIZE, &frames, Some(gif::Repeat::Infinite)))
+}
+
+#[test]
+fn an_animation_faster_than_the_ticks_shows_the_frame_due_by_time_skipping_the_rest() {
+    let src = ramp("ramp-50fps.gif");
+    let mut tree = tree_of(vec![animated_image("anim", &src)]);
+    assert_eq!(shown(&mut tree), [colour(0)]);
+    // Ticked at 30 fps, as a video steps it: each tick shows the frame its time falls in.
+    let mut clock = 0.0;
+    for tick in 1..=30 {
+        let ms = f64::from(tick) * 1000.0 / 30.0;
+        clock += ms - clock;
+        let due = (ms / 20.0).floor() as u32 % 60;
+        assert_eq!(
+            at(&mut tree, clock),
+            (true, vec![colour(due)]),
+            "at {ms} ms"
+        );
+    }
+    assert_eq!(shown(&mut tree), [colour(50)], "frame 50 at 1.000 s");
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn after_a_long_gap_an_animated_image_shows_its_next_frame_at_the_cost_of_one_decode() {
+    let src = ramp("ramp-gap.gif");
+    let mut tree = tree_of(vec![animated_image("anim", &src)]);
+    shown(&mut tree);
+    assert_eq!(at(&mut tree, 40.0).1, [colour(2)]);
+    // No tick for half a minute (the thread was busy): by time, frame 1505 (5 of the loop) is due.
+    assert_eq!(
+        at(&mut tree, 30_110.0),
+        (true, vec![colour(3)]),
+        "the frame after the one shown, the only one decoded"
+    );
+    assert_eq!(
+        tree.next_clock_tick_ms(),
+        Some(30_130.0),
+        "its delay counts from now"
+    );
+    assert_eq!(
+        at(&mut tree, 30_530.0).1,
+        [colour(24)],
+        "a tick within a second catches up by time again"
+    );
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn an_animated_image_seen_again_shows_its_next_frame_not_those_nobody_saw() {
+    let src = ramp("ramp-unseen.gif");
+    let mut tree = tree_of(vec![animated_image("anim", &src)]);
+    shown(&mut tree);
+    assert_eq!(at(&mut tree, 40.0).1, [colour(2)]);
+    // Covered or minimized, then seen again: no tick moved the clock meanwhile, the next one does.
+    tree.set_image_animations_unseen(true);
+    tree.set_image_animations_unseen(false);
+    assert_eq!(
+        at(&mut tree, 540.0),
+        (true, vec![colour(3)]),
+        "the frame after the one shown, not frame 27, due by time"
+    );
+    assert_eq!(
+        tree.next_clock_tick_ms(),
+        Some(560.0),
+        "its delay counts from then"
+    );
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn a_window_restored_with_no_resize_plays_its_animated_images_again_once_focused_or_drawn() {
+    use crate::runtime::{rereads_minimized, spins_paused};
+    use winit::event::WindowEvent;
+    let src = ramp("ramp-restored.gif");
+    for restore in [WindowEvent::Focused(true), WindowEvent::RedrawRequested] {
+        let mut tree = tree_of(vec![animated_image("anim", &src)]);
+        shown(&mut tree);
+        assert_eq!(at(&mut tree, 40.0).1, [colour(2)]);
+        // Minimized, then shown again (`Occluded(false)`) before it reports itself restored.
+        tree.set_image_animations_unseen(spins_paused(true, true));
+        tree.set_image_animations_unseen(spins_paused(false, true));
+        // Restored with no `Resized`: as `sync_unseen` does, reading the window, minimized no longer.
+        if rereads_minimized(&restore) {
+            tree.set_image_animations_unseen(spins_paused(false, false));
+        }
+        assert_eq!(
+            at(&mut tree, 540.0),
+            (true, vec![colour(3)]),
+            "after {restore:?}, the frame after the one shown"
+        );
+    }
+    let _ = std::fs::remove_file(src);
+}
+
 #[test]
 fn animated_images_play_from_a_file_a_data_url_bytes_or_the_network() {
     use crate::byte_handles::{put, release};
@@ -171,6 +277,39 @@ fn an_animated_image_wants_no_frames_once_off_screen_and_plays_on_from_its_frame
         "with the 200 ms the green frame had left"
     );
     assert_eq!(at(&mut tree, 1200.0).1, [BLUE]);
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn an_animated_image_scrolled_away_and_covered_plays_on_with_the_time_its_frame_had_left() {
+    let src = temp_file("scrolled-covered.gif", &played_twice()[0].1);
+    let place = |top: f64| {
+        root(vec![image_node(
+            "anim",
+            &src,
+            json!({"position":"absolute","top":top,"width":4,"height":4}),
+        )])
+    };
+    let mut tree = Tree::new(place(0.0));
+    tree.compute(100.0, 100.0).unwrap();
+    shown(&mut tree);
+    assert_eq!(at(&mut tree, 150.0).1, [GREEN]);
+    tree.update(place(1000.0));
+    tree.compute(100.0, 100.0).unwrap();
+    assert!(shown(&mut tree).is_empty(), "scrolled away");
+    tree.set_image_animations_unseen(true);
+    tree.advance_motion(5000.0);
+    tree.set_image_animations_unseen(false);
+    tree.advance_motion(6000.0);
+    tree.update(place(0.0));
+    tree.compute(100.0, 100.0).unwrap();
+    assert_eq!(shown(&mut tree), [GREEN], "back: on the frame it left");
+    assert_eq!(
+        tree.next_clock_tick_ms(),
+        Some(6150.0),
+        "with the 150 ms the green frame had left"
+    );
+    assert_eq!(at(&mut tree, 6150.0).1, [BLUE]);
     let _ = std::fs::remove_file(src);
 }
 
@@ -364,6 +503,37 @@ fn a_paused_animated_image_holds_its_frame_and_plays_on_where_it_was() {
         "the 200 ms green had all of it left"
     );
     assert_eq!(at(&mut tree, 5200.0).1, [BLUE]);
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn a_paused_animated_image_covered_meanwhile_plays_on_with_the_time_its_frame_had_left() {
+    let src = temp_file("paused-covered.gif", &played_twice()[0].1);
+    let paused = |paused: bool| {
+        let mut node = animated_image("anim", &src);
+        node.extra_mut().paused = paused;
+        root(vec![node])
+    };
+    let mut tree = Tree::new(paused(false));
+    tree.compute(100.0, 100.0).unwrap();
+    shown(&mut tree);
+    assert_eq!(at(&mut tree, 150.0).1, [GREEN]);
+    tree.update(paused(true));
+    tree.compute(100.0, 100.0).unwrap();
+    shown(&mut tree);
+    tree.set_image_animations_unseen(true);
+    tree.advance_motion(5000.0);
+    tree.set_image_animations_unseen(false);
+    assert_eq!(at(&mut tree, 6000.0), (false, vec![GREEN]), "still paused");
+    tree.update(paused(false));
+    tree.compute(100.0, 100.0).unwrap();
+    assert_eq!(shown(&mut tree), [GREEN]);
+    assert_eq!(
+        tree.next_clock_tick_ms(),
+        Some(6150.0),
+        "with the 150 ms the green frame had left when paused"
+    );
+    assert_eq!(at(&mut tree, 6150.0).1, [BLUE]);
     let _ = std::fs::remove_file(src);
 }
 

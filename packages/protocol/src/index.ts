@@ -1556,7 +1556,11 @@ type NativeEventBody =
   /** `uris`: what was picked, none when the picker was dismissed. */
   | { type: "pickMedia"; requestId: string; supported: boolean; uris: string[]; error?: string }
   | { type: "readContent"; requestId: string; supported: boolean; data?: NativeEventBytes; error?: string }
-  | { type: "frame"; frames: number };
+  /**
+   * `time`: the frame's time (ms) on the clock that steps it, when that is not the process's own
+   * (a headless app's stepped clock); `requestAnimationFrame` callbacks get it instead of `performance.now()`.
+   */
+  | { type: "frame"; frames: number; time?: number };
 /** A runtime permission's state: "prompt" until the user has answered Android's dialog; always "granted" on desktops. */
 export type PermissionState = "granted" | "prompt" | "denied";
 /** A location fix, like the DOM `GeolocationCoordinates` plus its time (ms since the epoch); null when the source does not know. */

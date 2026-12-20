@@ -986,7 +986,7 @@ export interface AppHandle {
   /**
    * Calls `callback` once, as this window's next frame starts (the browser's
    * `requestAnimationFrame`): on the display's vsync, at its refresh rate, with the time
-   * (`performance.now()`) all of that frame's callbacks share. Changes made in it (signals,
+   * (`performance.now()`; a headless app's stepped clock: its own time) all of that frame's callbacks share. Changes made in it (signals,
    * renders) are drawn in the frame after; request again from the callback to animate. No
    * frames come while the window is hidden or minimized. Returns the handle
    * `cancelAnimationFrame` takes.

@@ -129,6 +129,22 @@ func TestAnimationFrameCallbacks(t *testing.T) {
 	}
 }
 
+// A frame event with a time (a stepped clock's) gives the callbacks that time, not the process's.
+func TestAnimationFrameCallbacksTakeTheFrameTime(t *testing.T) {
+	times := make(chan time.Duration, 1)
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, nil)
+	onApp(t, a, func() { a.RequestAnimationFrame(func(at time.Duration) { times <- at }) })
+	bridge.events <- `{"type":"frame","frames":1,"time":1250.5}`
+	select {
+	case got := <-times:
+		if want := 1250500 * time.Microsecond; got != want {
+			t.Fatalf("frame time %v, want %v", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the frame callback did not run")
+	}
+}
+
 // An Escape no overlay or focused control takes runs the OnBack listeners marked Escape, highest
 // priority first, until one returns true; a removed one stops.
 func TestOnBackEscapeListenersRunByPriority(t *testing.T) {

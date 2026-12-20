@@ -148,6 +148,10 @@ export const SCENARIOS: Scenario[] = [
   bun("video-short-audio", "scripts/smoke-video-short-audio.tsx", ["video", "audio", "ffmpeg"]),
   bun("video-url", "scripts/smoke-video-url.tsx", ["video", "ffmpeg", "network"]),
   bun("media", "scripts/smoke-media.tsx", ["video", "audio"], { script: "smoke:media" }),
+  // @tarve/plugin-video-render's scenarios on Node.js and txiki.js (Bun: bun run test:plugin:video-render).
+  bun("plugin-video-render", "plugins/video-render/scripts/runtimes-smoke.ts", ["plugin", "video", "runtime", "node", "txiki", "slow"], {
+    platforms: ["win32", "linux"], setup: ["build:wasm", "build:plugin:video-render"], script: "smoke:plugin:video-render",
+  }),
   // Same Alt-pressing screenshots.
   bun("surface", "scripts/smoke-surface.tsx", ["video", "surface"], { platforms: WIN, foreground: true, script: "smoke:surface" }),
   bun("surface-mpv", "scripts/smoke-surface-mpv.tsx", ["video", "surface", "slow"], { platforms: ["win32", "linux"], foreground: true, script: "smoke:surface-mpv" }),

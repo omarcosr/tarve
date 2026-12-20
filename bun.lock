@@ -113,6 +113,14 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/video-render": {
+      "name": "@tarve/plugin-video-render",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+        "@tarve/headless": "^0.16.0",
+      },
+    },
   },
   "packages": {
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.25.0", "", { "os": "aix", "cpu": "ppc64" }, "sha512-O7vun9Sf8DFjH2UtqK8Ku3LkquL9SZL8OLY1T5NZkA34+wG3OQF7cl4Ql8vdNzM6fzBbYfLaiRLIOZ+2FOCgBQ=="],
@@ -190,6 +198,7 @@
     "@tarve/mcp": ["@tarve/mcp@workspace:packages/mcp"],
 
     "@tarve/plugin-audio-capture": ["@tarve/plugin-audio-capture@workspace:plugins/audio-capture"],
+    "@tarve/plugin-video-render": ["@tarve/plugin-video-render@workspace:plugins/video-render"],
 
     "@tarve/protocol": ["@tarve/protocol@workspace:packages/protocol"],
 

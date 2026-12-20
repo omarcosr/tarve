@@ -463,6 +463,40 @@ describe("@tarve/headless", () => {
     }
   });
 
+  test("a stepped clock runs requestAnimationFrame callbacks once per advanceMotion, at the clock's time", async () => {
+    const times: number[] = [];
+    const width = signal(0);
+    const app = await createHeadlessApp(() => (
+      <Window width={100} height={20} style={{ background: "#000000" }}>
+        <View style={{ width, height: 20, background: "#ffffff" }} />
+      </Window>
+    ), { clock: "stepped" });
+    try {
+      const tick = (time: number) => {
+        times.push(time);
+        width.value = time / 10;
+        app.requestAnimationFrame(tick);
+      };
+      app.requestAnimationFrame(tick);
+      await app.settle();
+      expect(times).toEqual([]);
+      await app.advanceMotion(0);
+      await app.advanceMotion(250);
+      const painted = (await app.inspect()).frames;
+      await app.advanceMotion(250.5);
+      await app.settle();
+      expect(times).toEqual([0, 250, 500.5]);
+      // The callbacks ran before the step's paint: one paint draws what they changed.
+      expect((await app.inspect()).frames).toBe(painted + 1);
+      // 50.05 px of white.
+      const image = app.pixels();
+      expect(pixel(image, 49, 10)).toEqual([255, 255, 255]);
+      expect(pixel(image, 51, 10)).toEqual([0, 0, 0]);
+    } finally {
+      app.close();
+    }
+  });
+
   test("a realtime app's fps falls to zero once it has been idle for a second", async () => {
     const clock = installClock();
     const app = await createHeadlessApp(
@@ -1068,6 +1102,40 @@ describe("@tarve/headless", () => {
       await app.settle();
       await app.advanceMotion(100);
       expect(shown()).toEqual([0, 255, 0]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("a stepped clock slower than an animated GIF shows the frame due at each step: frame 50 of a 50 fps GIF at 1 s", async () => {
+    // 1x1, 60 frames of 20 ms, frame i in colour i of a 64-colour table, looping. Each frame's
+    // pixels are three 7-bit LZW codes: clear (64), the colour, end (65).
+    const colours = Array.from({ length: 64 }, (_, index) => [index * 4, 0, 255 - index * 4]);
+    const frame = (index: number) => {
+      const codes = 64 | index << 7 | 65 << 14;
+      return [0x21, 0xf9, 4, 0, 2, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 6, 3, codes & 0xff, codes >> 8 & 0xff, codes >> 16, 0];
+    };
+    const gif = Uint8Array.from([
+      ...Buffer.from("GIF89a"), 1, 0, 1, 0, 0x85, 0, 0, ...colours.flat(),
+      0x21, 0xff, 11, ...Buffer.from("NETSCAPE2.0"), 3, 1, 0, 0, 0,
+      ...Array.from({ length: 60 }, (_, index) => frame(index)).flat(), 0x3b,
+    ]);
+    const app = await createHeadlessApp(() => (
+      <Window width={20} height={20}>
+        <Image src={gif} width={20} height={20} />
+      </Window>
+    ), { clock: "stepped" });
+    try {
+      expect(pixel(app.pixels(), 10, 10)).toEqual([0, 0, 255]);
+      // As a 30 fps video steps: each step lands on its frame's time exactly.
+      let clock = 0;
+      for (let step = 1; step <= 30; step++) {
+        const at = step * 1000 / 30;
+        await app.advanceMotion(at - clock);
+        clock += at - clock;
+        expect([at, ...pixel(app.pixels(), 10, 10)]).toEqual([at, ...colours[Math.floor(at / 20) % 60]!]);
+      }
+      expect(pixel(app.pixels(), 10, 10)).toEqual([200, 0, 55]);
     } finally {
       app.close();
     }

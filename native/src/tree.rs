@@ -2180,8 +2180,10 @@ pub struct Tree {
     animated_images: HashMap<String, f64>,
     /// The animated images the last paint showed playing or paused, by node id.
     image_animations: HashMap<String, image_animations::ImageAnimation>,
-    /// The window cannot be seen (covered by others): animated images hold their frame.
+    /// The window cannot be seen (covered by others, minimized): animated images hold their frame.
     image_animations_unseen: bool,
+    /// Seen again since the last tick: the frames due show from then.
+    image_animations_seen_again: bool,
     /// The current picture of each `<video>`, by node id (set by the runtime).
     video_frames: HashMap<String, crate::video::VideoFrame>,
     /// Device pixels each `<video>` picture covered in the last paint.
@@ -3344,6 +3346,7 @@ impl Tree {
             animated_images: HashMap::default(),
             image_animations: HashMap::default(),
             image_animations_unseen: false,
+            image_animations_seen_again: false,
             video_frames: HashMap::default(),
             video_display: HashMap::default(),
             video_painted: HashSet::default(),

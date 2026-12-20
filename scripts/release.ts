@@ -57,6 +57,9 @@ const svelte = join(root, "dist", svelteName);
 // as-is too; the docs tell users to install them, so every release publishes them with @tarve/core.
 // @tarve/mcp also ships dist/ (its bin, for Node.js), built here: packing ignores scripts.
 await run([bun, "packages/mcp/build.ts"]);
+// Official plugins ship their native library for each target (package.json `tarve.native`):
+// Windows' is built here, Linux's comes from the workflow's Linux job.
+await run([bun, "run", "build:plugin:video-render"]);
 const extras = [
   { name: "@tarve/router", dir: "packages/router", file: `tarve-router-${policy.version}.tgz`, peers: ["@tarve/core"] },
   { name: "@tarve/ui-extra", dir: "packages/ui-extra", file: `tarve-ui-extra-${policy.version}.tgz`, peers: ["@tarve/core"] },
@@ -64,6 +67,7 @@ const extras = [
   { name: "@tarve/test", dir: "packages/test", file: `tarve-test-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/headless"] },
   { name: "@tarve/mcp", dir: "packages/mcp", file: `tarve-mcp-${policy.version}.tgz`, peers: ["@tarve/core"] },
   { name: "create-tarve", dir: "packages/create-tarve", file: `create-tarve-${policy.version}.tgz`, peers: [] },
+  { name: "@tarve/plugin-video-render", dir: "plugins/video-render", file: `tarve-plugin-video-render-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/headless"] },
 ] as const;
 for (const extra of extras) {
   await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, extra.dir));
@@ -121,8 +125,8 @@ try {
       if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its bin ${path}`);
     }
     const natives = (packed as { tarve?: { native?: Record<string, string> } }).tarve?.native;
-    for (const path of Object.values(natives ?? {})) {
-      if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its native library ${path}`);
+    for (const [target, path] of Object.entries(natives ?? {})) {
+      if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its ${target} library ${path}`);
     }
   }
   const manifest = {

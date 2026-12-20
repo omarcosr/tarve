@@ -69,13 +69,19 @@ The default `clock: "manual"` freezes time: transitions, `spin`, animated images
 move with `app.advanceMotion(ms)`, so a capture taken mid-animation is reproducible.
 `clock: "realtime"` follows `performance.now()` like a window.
 
+`clock: "stepped"` is `"manual"` with frames: `app.requestAnimationFrame` callbacks run only when
+the clock moves, once per `advanceMotion(ms)`, and get the clock's time (ms from 0) instead of
+`performance.now()`. Under `"manual"` they run 60 times a second of real time. Each step is then
+one whole frame and nothing on screen follows real time, which is what a video renderer needs
+([`@tarve/plugin-video-render`](../../plugins/video-render)).
+
 ## Options
 
 | Option | Default | |
 |---|---|---|
 | `width`, `height` | the Window's size | Logical size of the render target |
 | `scale` | `1` | Device pixel ratio of the pixels |
-| `clock` | `"manual"` | `"manual"` or `"realtime"` |
+| `clock` | `"manual"` | `"manual"`, `"stepped"` or `"realtime"` |
 | `assetRoot` | `process.cwd()` | Where relative `Image` paths are read from |
 | `fonts` | — | Extra fonts (`{ data, families }`), e.g. CJK or emoji |
 

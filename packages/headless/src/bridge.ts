@@ -101,9 +101,12 @@ export interface HeadlessBridgeOptions {
   /**
    * `manual` (default): time stands still and only `advanceMotion` moves it, so transitions,
    * spinners and the caret are frozen and every capture is reproducible.
+   * `stepped`: `manual`, and `requestAnimationFrame` callbacks run only when the clock moves too:
+   * once per `advanceMotion`, with the clock's time (ms from 0), instead of 60 times a second of
+   * real time. Nothing moves with real time: each step is one frame (a video renderer's clock).
    * `realtime`: the clock follows `performance.now()`, as in a window.
    */
-  clock?: "manual" | "realtime";
+  clock?: "manual" | "stepped" | "realtime";
   /** Directory relative `Image` paths (and web-style `/…` paths) are read from. Default `process.cwd()`. */
   assetRoot?: string;
   /** The system's look when the app starts; `setSystemAppearance` changes it. Default: light, no accent, no contrast setting. */
@@ -137,6 +140,9 @@ export class HeadlessBridge implements NativeBridge {
   /** Emits the next `frame` while `requestAnimationFrame` callbacks wait (`frameCallbacks`). */
   private frameTimer?: ReturnType<typeof setTimeout>;
   private frames = 0;
+  /** `stepped`: the clock's time (ms), and whether `requestAnimationFrame` callbacks wait. */
+  private steppedTime = 0;
+  private steppedCallbacks = false;
   private epoch = performance.now();
   private closed = false;
   /** `keepRunning`: closing the window leaves the app running, as on a desktop; `windowClosed` until it is shown again. */
@@ -387,7 +393,8 @@ export class HeadlessBridge implements NativeBridge {
       case "frameCallbacks":
         clearTimeout(this.frameTimer);
         this.frameTimer = undefined;
-        if (command.enabled) this.scheduleFrame();
+        if (this.options.clock === "stepped") this.steppedCallbacks = command.enabled;
+        else if (command.enabled) this.scheduleFrame();
         return;
       case "clipboard":
         this.emitSoon(headlessClipboard.answer(command));
@@ -442,10 +449,31 @@ export class HeadlessBridge implements NativeBridge {
       this.syncEnvironment(this.tree);
       this.tree.advanceClock(this.now());
       this.tree.command(this.json(command));
+      if (command.type === "motionAdvance" && this.options.clock === "stepped" && Number.isFinite(command.milliseconds) && command.milliseconds >= 0 && command.milliseconds <= 60_000) {
+        // The tree's motion clock moved by the same amount: the step's frame runs at its time.
+        this.steppedTime += command.milliseconds;
+        if (this.steppedCallbacks) {
+          this.stepFrame();
+          return;
+        }
+      }
     } catch (error) {
       this.emitSoon({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }
     this.queueFlush();
+  }
+
+  /**
+   * A stepped clock's frame, as a browser runs one: the `requestAnimationFrame` callbacks first,
+   * then what they changed (their signals and renders go out in microtasks), then one paint.
+   */
+  private stepFrame(): void {
+    // Held until the timer: commands sent meanwhile queue no paint of their own.
+    this.flushQueued = true;
+    queueMicrotask(() => {
+      if (!this.closed) this.onEvent?.({ type: "frame", frames: ++this.frames, time: this.steppedTime });
+    });
+    setTimeout(() => this.flush(), 0);
   }
 
   /**

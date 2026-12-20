@@ -6,6 +6,12 @@
 use super::image_frames::FrameDecoder;
 use super::*;
 
+/// A frame overdue by up to this long (a tick of a display or a video slower than the animation)
+/// is caught up by decoding the frames that fell due before it. One overdue by more (the thread
+/// was busy) shows the next frame, its delay counted from now: decoding every frame missed would
+/// hold the tick up.
+const CATCH_UP_MS: f64 = 1000.0;
+
 /// One image node's animation: from its second frame on, the decoder compositing its frames and
 /// the frame it shows.
 pub(crate) struct ImageAnimation {
@@ -195,21 +201,36 @@ impl Tree {
             .any(|animation| animation.playing && !animation.ended)
     }
 
-    /// The window is covered by others (or no longer): animated images hold their frame while
-    /// nobody can see them.
+    /// The window is covered by others or minimized (or no longer): animated images hold their
+    /// frame while nobody can see them. Seen again, a frame that fell due meanwhile shows, and its
+    /// delay counts from then instead of replaying the frames nobody saw.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn set_image_animations_unseen(&mut self, unseen: bool) {
+        // From the next tick: no tick moved the motion clock while nobody saw the window.
+        self.image_animations_seen_again |= self.image_animations_unseen && !unseen;
         self.image_animations_unseen = unseen;
     }
 
-    /// Moves each animated image playing on screen on to the frame due at the motion clock: one
-    /// frame per tick at most. A frame overdue by more than its own delay (the window was hidden,
-    /// the thread busy) shows, and its delay counts from now instead of replaying the backlog.
+    /// Moves each animated image playing on screen on to the frame due at the motion clock, by
+    /// the time gone by: a tick longer than its frames' delays (a display or a video slower than
+    /// the animation) skips the frames that fell between, as a browser does.
     pub(super) fn advance_image_animations(&mut self) {
-        if self.image_animations.is_empty() || self.image_animations_unseen {
+        if self.image_animations_unseen {
+            return;
+        }
+        let seen_again = std::mem::take(&mut self.image_animations_seen_again);
+        if self.image_animations.is_empty() {
             return;
         }
         let now = self.motion_time_ms;
+        if seen_again {
+            // Paused or off screen meanwhile, they count the time they held when they play on.
+            for animation in self.image_animations.values_mut() {
+                if animation.held_at.is_none() {
+                    animation.next_at = animation.next_at.max(now);
+                }
+            }
+        }
         let due: Vec<String> = self
             .image_animations
             .iter()
@@ -252,8 +273,8 @@ impl Tree {
         Ok(())
     }
 
-    /// Shows `id`'s next frame: false when the frame shown stays (the last play ended, or its
-    /// frames failed to decode).
+    /// Shows the frame of `id` due at `now`, decoding (not drawing) those due before it: false
+    /// when the frame shown stays (the last play ended, or its frames failed to decode).
     fn step_animation(&mut self, id: &str, now: f64) -> bool {
         let started = self.start_decoder(id);
         let Some(animation) = self.image_animations.get_mut(id) else {
@@ -264,29 +285,36 @@ impl Tree {
             animation.index = 0;
             return false;
         };
-        let mut next = decoder.next_frame();
-        if matches!(next, Ok(None)) {
-            animation.plays += 1;
-            if decoder
-                .plays()
-                .is_some_and(|plays| animation.plays >= plays)
-            {
-                animation.ended = true;
-                return false;
+        let catch_up = now - animation.next_at <= CATCH_UP_MS;
+        let mut moved = false;
+        // Every delay is over 10 ms (shown_delay): the loop ends.
+        while animation.next_at <= now {
+            let mut next = decoder.next_frame();
+            if matches!(next, Ok(None)) {
+                animation.plays += 1;
+                if decoder
+                    .plays()
+                    .is_some_and(|plays| animation.plays >= plays)
+                {
+                    animation.ended = true;
+                    break;
+                }
+                next = decoder.restart().and_then(|()| decoder.next_frame());
             }
-            next = decoder.restart().and_then(|()| decoder.next_frame());
+            let Ok(Some(delay)) = next else {
+                animation.ended = true;
+                break;
+            };
+            animation.next_at += delay;
+            if !catch_up && animation.next_at <= now {
+                animation.next_at = now + delay;
+            }
+            moved = true;
         }
-        let Ok(Some(delay)) = next else {
-            animation.ended = true;
-            return false;
-        };
-        animation.index = decoder.played() - 1;
-        animation.frame = Some(drawn_frame(decoder));
-        animation.next_at = if animation.next_at + delay > now {
-            animation.next_at + delay
-        } else {
-            now + delay
-        };
-        true
+        if moved {
+            animation.index = decoder.played() - 1;
+            animation.frame = Some(drawn_frame(decoder));
+        }
+        moved
     }
 }

@@ -1135,12 +1135,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     sendInternal({ type: "frameCallbacks", enabled: wanted }, { source: "bridge", event: "frameCallbacks" });
   }
 
-  function runFrameCallbacks(): void {
+  function runFrameCallbacks(time = performance.now()): void {
     if (!frameCallbacks.size) return;
     const due = frameCallbacks;
     frameCallbacks = new Map();
     runningFrameCallbacks = due;
-    const time = performance.now();
     for (const [handle, callback] of due) {
       if (!due.delete(handle)) continue;
       try { callback(time); } catch (error) { reportError(error, { source: "listener", event: "frame" }); }
@@ -1215,7 +1214,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
   function dispatchNativeEvent(event: NativeEvent): void {
     (globalThis as Record<symbol, unknown>)[ACTIVE_APP_KEY] = app;
-    if (event.type === "frame") runFrameCallbacks();
+    if (event.type === "frame") runFrameCallbacks(event.time);
     if (event.type === "ready") {
       if (event.handle) windowHandle = event.handle;
       settleReadySuccess();
