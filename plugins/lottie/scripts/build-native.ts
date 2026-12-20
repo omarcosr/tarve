@@ -1,6 +1,6 @@
 // Builds the plugin's native library and stages it where package.json `tarve.native` points
 // (native/<target>/), for the host or the targets named:
-//   bun plugins/lottie/scripts/build-native.ts [win32-x64|linux-x64|android-arm64|android-x64 ...]
+//   bun plugins/lottie/scripts/build-native.ts [[--target] win32-x64|linux-x64|android-arm64|android-x64 ...]
 // Android needs cargo-ndk and the NDK (ANDROID_NDK_HOME, or ndk/<version> in the SDK).
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
@@ -19,7 +19,7 @@ const TARGETS = {
 type Target = keyof typeof TARGETS;
 
 const host: Target | undefined = process.platform === "win32" && process.arch === "x64" ? "win32-x64" : process.platform === "linux" && process.arch === "x64" ? "linux-x64" : undefined;
-const requested = process.argv.slice(2);
+const requested = process.argv.slice(2).filter(argument => argument !== "--target");
 const targets = requested.length ? requested : host ? [host] : [];
 if (!targets.length) throw new Error(`No library for ${process.platform}-${process.arch}: @tarve/plugin-lottie runs on Windows, Linux and Android`);
 for (const target of targets) {

@@ -126,25 +126,34 @@ jobs:
             native/android/arm64-v8a/libtarve_native.so
             native/android/x86_64/libtarve_native.so
 
-      # The official plugins' Android libraries (plugins/<name>/native/bin/android-*).
+      # Every official plugin's Android libraries (package.json `tarve.native`), staged as
+      # <plugin>/<path> for windows-x64-release to unpack into plugins/.
       - name: Build plugin Android libraries
-        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" bun scripts/plugin-natives.ts --target android-arm64 --target android-x64
+        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" bun scripts/plugin-natives.ts --target android-arm64 --target android-x64 --stage dist/plugin-natives
 
       - name: Upload plugin Android libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tarve-plugin-android-native
+          name: tarve-plugin-natives-android
           if-no-files-found: error
           retention-days: 1
-          path: plugins/*/native/bin/android-*/*.so
+          path: dist/plugin-natives/
 
-  # @tarve/plugin-video-render ships a library per target; Linux's is built and tested here, on the
-  # tagged sources, with GStreamer and ffmpeg (GStreamer is opened at run time: nothing links
-  # against it). Windows' is built and tested in windows-x64-release, before anything is published.
-  video-render-linux:
-    name: Video-render plugin's Linux library
+  # Every official plugin's Linux library (package.json `tarve.native`), built from the tagged
+  # sources and tested before it is packed: bun run test:plugins builds each plugin's library,
+  # then runs its native and Bun tests, against the Linux runtime CI built for this commit and
+  # the WebAssembly runtime built here, on a virtual X display, with GStreamer and ffmpeg (opened
+  # at run time: nothing links against them) and D-Bus. Windows' are built and tested in
+  # windows-x64-release, before anything is published.
+  plugin-natives-linux:
+    name: Plugin Linux libraries
+    needs: ci-runtimes
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # read: CI's Linux runtime from its run.
+      actions: read
 
     steps:
       - name: Checkout
@@ -162,39 +171,46 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
-          components: clippy
 
-      # The scenarios draw with the WebAssembly runtime @tarve/headless ships.
       - name: Install wasm-bindgen
         run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
 
-      - name: Install GStreamer and ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly ffmpeg
+      # What ci.yml's Linux gate runs plugin tests with, and GStreamer and ffmpeg.
+      - name: Install Linux, virtual display and media dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly ffmpeg
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
 
+      - name: Download Linux runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tarve-ci-linux-x64-native-*
+          merge-multiple: true
+          path: native/linux-x64
+          run-id: ${{ needs.ci-runtimes.outputs.run-id }}
+          github-token: ${{ github.token }}
+
       - name: Build the WebAssembly runtime
         run: bun run build:wasm
 
-      - name: Lint the native crate
-        run: bun run lint:plugin:video-render
+      - name: Build and test the plugins
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" bun run test:plugins
 
-      # Builds the library (build:plugin:video-render), then its tests and the scenarios with it.
-      - name: Build and test the library
-        run: bun run test:plugin:video-render
+      - name: Stage plugin Linux libraries
+        run: bun scripts/plugin-natives.ts --target linux-x64 --stage dist/plugin-natives
 
-      - name: Upload the video-render plugin's Linux library
+      - name: Upload plugin Linux libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tarve-plugin-video-render-linux-x64
+          name: tarve-plugin-natives-linux-x64
           if-no-files-found: error
           retention-days: 1
-          path: plugins/video-render/native/linux-x64/libtarve_plugin_video_render.so
+          path: dist/plugin-natives/
 
   windows-x64-release:
     name: Windows x64 release
-    needs: [ci-runtimes, android-native, video-render-linux]
+    needs: [ci-runtimes, android-native, plugin-natives-linux]
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -218,7 +234,6 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
-          components: clippy
 
       # The WebAssembly runtime and the example builds compile against CI's package job cache.
       - name: Cache Cargo
@@ -255,16 +270,12 @@ jobs:
           name: tarve-android-native
           path: native/android
 
-      - name: Download the video-render plugin's Linux library
+      # Staged as <plugin>/<path>: unpacked into plugins/, each where its plugin packs it.
+      - name: Download plugin Linux and Android libraries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: tarve-plugin-video-render-linux-x64
-          path: plugins/video-render/native/linux-x64
-
-      - name: Download plugin Android libraries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: tarve-plugin-android-native
+          pattern: tarve-plugin-natives-*
+          merge-multiple: true
           path: plugins
 
       - name: Download Windows runtime
@@ -302,13 +313,11 @@ jobs:
           TARVE_NATIVE_PREBUILT: "1"
         run: bun run release:build
 
-      # The Windows library release:build packed, its crate's lint and tests, and the scenarios with
-      # Media Foundation on the WebAssembly runtime it built: before anything is published.
-      - name: Lint the video-render plugin's crate
-        run: bun run lint:plugin:video-render
-
-      - name: Test the video-render plugin
-        run: bun run test:plugin:video-render
+      # The plugins' Windows libraries release:build packed (build:native finds them up to date),
+      # tested against CI's Windows runtime and the WebAssembly runtime release:build built: before
+      # anything is published.
+      - name: Test the plugins
+        run: bun run test:plugins
 
       # The YouTube Music demo executables ship from their own repository (omarcosr/youtube-music).
       - name: Upload release artifacts
@@ -317,20 +326,9 @@ jobs:
           name: tarve-${{ github.ref_name }}-windows-x64
           if-no-files-found: error
           retention-days: 30
+          # Every package release:build packed and verified (dist/release-manifest.json lists them).
           path: |
-            dist/tarve-core-*.tgz
-            dist/tarve-react-icons-*.tgz
-            dist/tarve-headless-*.tgz
-            dist/tarve-svelte-*.tgz
-            dist/tarve-router-*.tgz
-            dist/tarve-ui-extra-*.tgz
-            dist/tarve-documents-*.tgz
-            dist/tarve-transitions-*.tgz
-            dist/tarve-test-*.tgz
-            dist/tarve-mcp-*.tgz
-            dist/tarve-update-ui-*.tgz
-            dist/create-tarve-*.tgz
-            dist/tarve-plugin-*.tgz
+            dist/*.tgz
             dist/release-manifest.json
             native/win32-x64/tarve_native.dll
             native/win32-x64/runtime.json
@@ -351,19 +349,6 @@ jobs:
           if (-not $tarball) { throw "Release tarball is missing." }
           $arguments = @(
             "release", "create", "$env:GITHUB_REF_NAME",
-            $tarball,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-react-icons-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-headless-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-svelte-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-router-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-ui-extra-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-documents-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-transitions-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-test-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-mcp-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-update-ui-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "create-tarve-*.tgz" -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -LiteralPath dist -Filter "tarve-plugin-video-render-*.tgz" -File | Select-Object -First 1).FullName,
             "dist/release-manifest.json",
             "native/win32-x64/tarve_native.dll",
             "native/linux-x64/libtarve_native.so",
@@ -373,7 +358,7 @@ jobs:
             "--generate-notes",
             "--title", "Tarve $env:GITHUB_REF_NAME"
           )
-          $arguments += @(Get-ChildItem -LiteralPath dist -Filter "tarve-plugin-*.tgz" -File | ForEach-Object { $_.FullName })
+          $arguments += @(Get-ChildItem -LiteralPath dist -Filter "*.tgz" -File | ForEach-Object { $_.FullName })
           if ($env:GITHUB_REF_NAME -match "-") { $arguments += "--prerelease" }
           & gh @arguments
           if ($LASTEXITCODE -ne 0) { throw "GitHub release creation failed." }
@@ -414,17 +399,16 @@ jobs:
           version="${TAG#v}"
           dist_tag=latest
           case "${version}" in *-*) dist_tag=next ;; esac
-          # @tarve/core first, then @tarve/headless: the other packages declare them as peers.
-          # The official plugins (@tarve/plugin-<name>) come last.
-          pairs=("@tarve/core:tarve-core" "@tarve/headless:tarve-headless" "@tarve/react-icons:tarve-react-icons" "@tarve/svelte:tarve-svelte" "@tarve/router:tarve-router" "@tarve/ui-extra:tarve-ui-extra" "@tarve/documents:tarve-documents" "@tarve/transitions:tarve-transitions" "@tarve/test:tarve-test" "@tarve/mcp:tarve-mcp" "@tarve/update-ui:tarve-update-ui" "create-tarve:create-tarve")
-          for tarball in release/dist/tarve-plugin-*-"${version}".tgz; do
-            [ -f "${tarball}" ] || continue
-            file="$(basename "${tarball}" "-${version}.tgz")"
-            pairs+=("@tarve/${file#tarve-}:${file}")
-          done
-          for pair in "${pairs[@]}"; do
+          # The packages release:build verified, in its manifest's order: @tarve/core first, each
+          # package after the Tarve packages it peers on.
+          pairs="$(node -e 'for (const artifact of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).artifacts) if (artifact.package) console.log(`${artifact.package}:${artifact.file}`)' release/dist/release-manifest.json)"
+          if [ -z "${pairs}" ]; then
+            echo "::error::release/dist/release-manifest.json lists no packages." >&2
+            exit 1
+          fi
+          for pair in ${pairs}; do
             name="${pair%%:*}"
-            tarball="release/dist/${pair#*:}-${version}.tgz"
+            tarball="release/dist/${pair#*:}"
             if [ ! -f "${tarball}" ]; then
               echo "::error::Expected ${tarball}; found: $(find release -name '*.tgz')" >&2
               exit 1

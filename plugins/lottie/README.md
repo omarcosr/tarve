@@ -236,7 +236,7 @@ reference, and one with warnings must not, so a warning that stops being true fa
 
 ```sh
 bun run build:plugin:lottie     # the host's library into native/<target>/
-bun run test:plugin:lottie      # fixtures check, native tests, bun test
+bun run test:plugins lottie     # the library, fixtures check, native tests, bun test
 bun run smoke:plugin:lottie     # the same scenarios on Node.js and txiki.js
 bun run lint:plugin:lottie      # clippy
 bun run bench:plugin:lottie     # CPU/GPU per animation on a Windows desktop

@@ -19,11 +19,6 @@ export interface ProductVersionState {
   mcp: string;
   updateUi: string;
   createTarve: string;
-  pluginVideoRender: string;
-  pluginCamera: string;
-  pluginCameraSource: string;
-  pluginCameraNative: string;
-  pluginCameraCargoLock: string;
   bunCore: string;
   bunProtocol: string;
   bunReactIcons: string;
@@ -37,19 +32,18 @@ export interface ProductVersionState {
   bunMcp: string;
   bunUpdateUi: string;
   bunCreateTarve: string;
-  bunPluginVideoRender: string;
   native: string;
   cargoLock: string;
   /**
    * Official plugins (plugins/<name>): their package.json and bun.lock versions, and where they
-   * have them, their native crate's (native/Cargo.toml and Cargo.lock) and the `const VERSION`
-   * their src/index.ts hands definePlugin.
+   * have them, their native crate's (native/Cargo.toml and Cargo.lock) and, per source file under
+   * src/ that states it (`pluginSource:<name>/<file>`), the version they hand definePlugin.
    */
   [plugin: `${"plugin" | "bunPlugin" | "pluginCrate" | "pluginCrateLock" | "pluginSource"}:${string}`]: string;
 }
 
-/** The version a plugin's src/index.ts hands definePlugin. */
-const PLUGIN_SOURCE_VERSION = /(\bconst VERSION = ")([^"]+)(")/;
+/** How a plugin's sources state the version they hand definePlugin: in its call, or as `const VERSION`. */
+const PLUGIN_SOURCE_VERSIONS = [/(definePlugin\(\{[^}]*?\bversion: ")([^"]+)(")/, /(\bconst VERSION = ")([^"]+)(")/];
 
 /** The official plugins' directories (`plugins/<name>` with a package.json), relative to the root. */
 async function pluginDirectories(root: string): Promise<string[]> {
@@ -100,22 +94,30 @@ function replaceCargoLockVersion(source: string, version: string, crate = "tarve
 }
 
 /** A plugin's files that carry a version besides its package.json, each read and rewritten by `version`. */
-function pluginVersionFiles(root: string, path: string): { key: "pluginCrate" | "pluginCrateLock" | "pluginSource"; file: string; read(text: string, crate: string): string | undefined; write(text: string, crate: string, version: string): string }[] {
-  const files = [
-    { key: "pluginCrate", file: "native/Cargo.toml", read: (text: string) => cargoPackageValue(text, "version"), write: (text: string, _: string, version: string) => replaceCargoPackageValue(text, "version", version) },
-    { key: "pluginCrateLock", file: "native/Cargo.lock", read: (text: string, crate: string) => cargoLockPattern(crate).exec(text)?.[2], write: (text: string, crate: string, version: string) => replaceCargoLockVersion(text, version, crate) },
-    { key: "pluginSource", file: "src/index.ts", read: (text: string) => PLUGIN_SOURCE_VERSION.exec(text)?.[2], write: (text: string, _: string, version: string) => text.replace(PLUGIN_SOURCE_VERSION, `$1${version}$3`) },
+async function pluginVersionFiles(root: string, path: string): Promise<{ key: keyof ProductVersionState; file: string; read(text: string, crate: string): string | undefined; write(text: string, crate: string, version: string): string }[]> {
+  const name = path.slice("plugins/".length);
+  const crate = [
+    { key: `pluginCrate:${name}`, file: "native/Cargo.toml", read: (text: string) => cargoPackageValue(text, "version"), write: (text: string, _: string, version: string) => replaceCargoPackageValue(text, "version", version) },
+    { key: `pluginCrateLock:${name}`, file: "native/Cargo.lock", read: (text: string, crate: string) => cargoLockPattern(crate).exec(text)?.[2], write: (text: string, crate: string, version: string) => replaceCargoLockVersion(text, version, crate) },
   ] as const;
-  return files.filter(({ key, file }) => existsSync(join(root, path, file)) && (key !== "pluginSource" || PLUGIN_SOURCE_VERSION.test(readFileSync(join(root, path, file), "utf8"))));
+  const sources = (await readdir(join(root, path, "src"), { recursive: true }).catch(() => [] as string[]))
+    .map(file => `src/${file.replaceAll("\\", "/")}`)
+    .filter(file => /\.tsx?$/.test(file) && !/\.test\.tsx?$/.test(file))
+    .sort()
+    .filter(file => PLUGIN_SOURCE_VERSIONS.some(pattern => pattern.test(readFileSync(join(root, path, file), "utf8"))))
+    .map(file => ({
+      key: `pluginSource:${name}/${file}` as const,
+      file,
+      read: (text: string) => PLUGIN_SOURCE_VERSIONS.map(pattern => pattern.exec(text)?.[2]).find(version => version !== undefined),
+      write: (text: string, _: string, version: string) => PLUGIN_SOURCE_VERSIONS.reduce((next, pattern) => next.replace(pattern, `$1${version}$3`), text),
+    }));
+  return [...crate.filter(({ file }) => existsSync(join(root, path, file))), ...sources];
 }
 
 async function pluginCrate(root: string, path: string): Promise<string> {
   const toml = join(root, path, "native/Cargo.toml");
   return existsSync(toml) ? cargoPackageValue(await readFile(toml, "utf8"), "name") ?? "" : "";
 }
-
-/** definePlugin's `version` in a plugin's entry. */
-const DEFINE_PLUGIN_VERSION = /(definePlugin\(\{[^}]*?\bversion: ")([^"]+)(")/;
 
 function bunWorkspaceVersion(source: string, workspace: string): string | undefined {
   const marker = '"' + workspace + '"';
@@ -165,21 +167,7 @@ const MANIFESTS = [
   { path: "packages/mcp", key: "mcp", lock: "bunMcp" },
   { path: "packages/update-ui", key: "updateUi", lock: "bunUpdateUi" },
   { path: "packages/create-tarve", key: "createTarve", lock: "bunCreateTarve" },
-  { path: "plugins/video-render", key: "pluginVideoRender", lock: "bunPluginVideoRender" },
-  // Plugins are not workspaces: bun.lock has no entry for them.
-  { path: "plugins/camera", key: "pluginCamera" },
-] as const satisfies readonly { path: string; key: keyof ProductVersionState; lock?: keyof ProductVersionState }[];
-
-/** Plugins state the version again in their entry (definePlugin) and native crate (Cargo.toml, Cargo.lock). */
-const PLUGIN_COPIES = [
-  { path: "plugins/camera", crate: "tarve_plugin_camera", source: "pluginCameraSource", native: "pluginCameraNative", cargoLock: "pluginCameraCargoLock" },
-] as const satisfies readonly { path: string; crate: string; source: keyof ProductVersionState; native: keyof ProductVersionState; cargoLock: keyof ProductVersionState }[];
-
-const pluginFiles = (plugin: (typeof PLUGIN_COPIES)[number]) => ({
-  source: `${plugin.path}/src/index.ts`,
-  cargoToml: `${plugin.path}/native/Cargo.toml`,
-  cargoLock: `${plugin.path}/native/Cargo.lock`,
-});
+] as const satisfies readonly { path: string; key: keyof ProductVersionState; lock: keyof ProductVersionState }[];
 
 export async function readProductVersions(root: string): Promise<ProductVersionState> {
   const [rootPackage, bunLock, cargoToml, cargoLock, ...manifests] = await Promise.all([
@@ -196,21 +184,14 @@ export async function readProductVersions(root: string): Promise<ProductVersionS
   } as ProductVersionState;
   MANIFESTS.forEach((manifest, index) => {
     state[manifest.key] = manifests[index]!.version ?? "";
-    if ("lock" in manifest) state[manifest.lock] = bunWorkspaceVersion(bunLock, manifest.path) ?? "";
+    state[manifest.lock] = bunWorkspaceVersion(bunLock, manifest.path) ?? "";
   });
-  for (const plugin of PLUGIN_COPIES) {
-    const files = pluginFiles(plugin);
-    const [source, toml, lock] = await Promise.all([files.source, files.cargoToml, files.cargoLock].map(file => readFile(join(root, file), "utf8")));
-    state[plugin.source] = source!.match(DEFINE_PLUGIN_VERSION)?.[2] ?? "";
-    state[plugin.native] = cargoPackageValue(toml!, "version") ?? "";
-    state[plugin.cargoLock] = lock!.match(cargoLockPattern(plugin.crate))?.[2] ?? "";
-  }
   for (const path of await pluginDirectories(root)) {
     const name = path.slice("plugins/".length);
     state[`plugin:${name}`] = (await Bun.file(join(root, path, "package.json")).json() as { version?: string }).version ?? "";
     state[`bunPlugin:${name}`] = bunWorkspaceVersion(bunLock, path) ?? "";
     const crate = await pluginCrate(root, path);
-    for (const { key, file, read } of pluginVersionFiles(root, path)) state[`${key}:${name}`] = read(await readFile(join(root, path, file), "utf8"), crate) ?? "";
+    for (const { key, file, read } of await pluginVersionFiles(root, path)) state[key] = read(await readFile(join(root, path, file), "utf8"), crate) ?? "";
   }
   return state;
 }
@@ -244,7 +225,7 @@ export async function setProductVersion(root: string, version: string): Promise<
   await writeFile(bunLockPath, bunLock);
   for (const path of plugins) {
     const crate = await pluginCrate(root, path);
-    for (const { file, write } of pluginVersionFiles(root, path)) {
+    for (const { file, write } of await pluginVersionFiles(root, path)) {
       const target = join(root, path, file);
       await writeFile(target, write(await readFile(target, "utf8"), crate, version));
     }
@@ -253,14 +234,6 @@ export async function setProductVersion(root: string, version: string): Promise<
   await writeFile(cargoTomlPath, replaceCargoPackageValue(await readFile(cargoTomlPath, "utf8"), "version", version));
   const cargoLockPath = join(root, "native/Cargo.lock");
   await writeFile(cargoLockPath, replaceCargoLockVersion(await readFile(cargoLockPath, "utf8"), version));
-  for (const plugin of PLUGIN_COPIES) {
-    const files = pluginFiles(plugin);
-    const source = await readFile(join(root, files.source), "utf8");
-    if (!DEFINE_PLUGIN_VERSION.test(source)) throw new Error(`${files.source} has no definePlugin version`);
-    await writeFile(join(root, files.source), source.replace(DEFINE_PLUGIN_VERSION, `$1${version}$3`));
-    await writeFile(join(root, files.cargoToml), replaceCargoPackageValue(await readFile(join(root, files.cargoToml), "utf8"), "version", version));
-    await writeFile(join(root, files.cargoLock), replaceCargoLockVersion(await readFile(join(root, files.cargoLock), "utf8"), version, plugin.crate));
-  }
   assertVersionsSynchronized(await readProductVersions(root));
 }
 

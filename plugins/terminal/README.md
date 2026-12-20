@@ -108,8 +108,8 @@ bun run --cwd plugins/terminal build:native     # native/target/release (the tar
 cd plugins/terminal/native && cargo ndk -t arm64-v8a -t x86_64 -P 26 build --release --target-dir target   # Android
 ```
 
-`tarve build` embeds it in executables. Tests: `bun run test:terminal` (the crate's tests, then
-the TypeScript tests over the built library: recorded output in `test/recordings`, frames,
+`tarve build` embeds it in executables. Tests: `bun run test:plugins terminal` (the library, the
+crate's tests, then the TypeScript tests over it: recorded output in `test/recordings`, frames,
 programs on the pseudo terminal); `bun run smoke:terminal` drives the component in a window
 (real keys on Windows, committed text elsewhere), measures `type`/`cat` of a 50 MB file (frame
 intervals, rows per frame, input latency) and checks that the idle terminal presents nothing and

@@ -66,7 +66,7 @@ Os dois foram separados com `git subtree split` (histórico preservado: 49 e 5 c
 - **Release:** `release.yml` reaproveita os runtimes do CI do commit da tag. Se esse commit não teve CI (só mexeu em pastas ignoradas), o release dispara `ci.yml` na tag (`gh workflow run`, permissão `actions: write`) e espera ficar verde.
 - **TypeScript:** `tsconfig.json` inclui apenas `packages` e `scripts`; `go/` e `bench/` não entram.
 - **Workspace Bun:** `workspaces: ["packages/*", "plugins/*"]`.
-- **Testes:** `bun run test` lista caminhos explícitos (`packages/core`, `packages/svelte`, `packages/mcp`) e roda `test:audio-capture` (cargo test, a biblioteca do plugin e `bun test plugins/audio-capture`); nada de `bench/` ou `go/`. `bunfig.toml` ignora `work/`, `dist/` e `native/target/`.
+- **Testes:** `bun run test` lista caminhos explícitos (`packages/core`, `packages/svelte`, `packages/mcp`, `packages/documents`); nada de `bench/` ou `go/`. `bun run test:plugins [nome…]` (`scripts/test-plugins.ts`) testa cada plugin de `plugins/`: a biblioteca que `tarve.native` declara para a máquina (`build:native`), os testes nativos (`test:native` do plugin, ou `cargo test` de `native/Cargo.toml`) e `bun test plugins/<nome>`. `bunfig.toml` ignora `work/`, `dist/` e `native/target/`.
 - **Pacote npm:** `files` publica só `dist/npm`, `dist/types`, `native/{win32-x64,linux-x64,android}`, `README.md`, `CHANGELOG.md` e `LICENSE`; `bun run test:package-clean` verifica.
 
 ## Plano para as próximas separações

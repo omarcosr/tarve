@@ -39,7 +39,7 @@
     "README.md"
   ],
   "scripts": {
-    "build:native": "cargo build --release --manifest-path native/Cargo.toml --target-dir native/target",
+    "build:native": "bun ../../scripts/build-plugin-crate.ts",
     "build:native:android": "cd native && cargo ndk -t arm64-v8a -t x86_64 -P 26 build --release --target-dir target",
     "test": "bun test"
   },

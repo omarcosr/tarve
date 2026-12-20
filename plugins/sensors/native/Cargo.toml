@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_sensors"
-version = "0.1.0"
+version = "0.16.0"
 edition = "2024"
 publish = false
 description = "Native library of @tarve/plugin-sensors: Android's sensor manager, Windows.Devices.Sensors and iio-sensor-proxy behind one C ABI"

@@ -41,7 +41,7 @@
     "README.md"
   ],
   "scripts": {
-    "build:native": "cargo build --release --manifest-path native/Cargo.toml --target-dir native/target",
+    "build:native": "bun ../../scripts/build-plugin-crate.ts",
     "test": "bun test",
     "demo": "bun ../../packages/core/cli.ts run examples/level-meter.tsx"
   },

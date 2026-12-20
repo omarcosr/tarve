@@ -1,8 +1,11 @@
 import { strict as assert } from "node:assert";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, cp, mkdir, mkdtemp, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import { hostPluginTarget } from "../packages/core/src/plugins/targets";
 import { hostBuildTarget, targetConfig } from "../packages/core/targets";
+import { buildPluginNatives, officialPlugins } from "./plugin-natives";
 
 const root = resolve(import.meta.dir, "..");
 const hostTarget = hostBuildTarget();
@@ -79,25 +82,21 @@ async function run(command: string[], cwd = directory, runtimeEnv = env, timeout
 }
 const INSTALL_TIMEOUT_MS = 240_000;
 await run([process.execPath, "add", "./tarve.tgz"]);
-const reactIconsPackage = await Bun.file(join(root, "packages/react-icons/package.json")).json() as { version: string };
-await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], join(root, "packages/react-icons"));
-await run([process.execPath, "add", `./tarve-react-icons-${reactIconsPackage.version}.tgz`]);
-// examples/svelte imports @tarve/svelte (and its .svelte module types come with svelte).
-const sveltePackage = await Bun.file(join(root, "packages/svelte/package.json")).json() as { version: string };
-await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], join(root, "packages/svelte"));
-await run([process.execPath, "add", `./tarve-svelte-${sveltePackage.version}.tgz`], directory, env, 240_000);
-// examples/router imports @tarve/router.
-const routerPackage = await Bun.file(join(root, "packages/router/package.json")).json() as { version: string };
-await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], join(root, "packages/router"));
-await run([process.execPath, "add", `./tarve-router-${routerPackage.version}.tgz`]);
-// examples/ui-extra imports @tarve/ui-extra.
-const uiExtraPackage = await Bun.file(join(root, "packages/ui-extra/package.json")).json() as { version: string };
-await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], join(root, "packages/ui-extra"));
-await run([process.execPath, "add", `./tarve-ui-extra-${uiExtraPackage.version}.tgz`]);
-// examples/transitions imports @tarve/transitions.
-const transitionsPackage = await Bun.file(join(root, "packages/transitions/package.json")).json() as { version: string };
-await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], join(root, "packages/transitions"));
-await run([process.execPath, "add", `./tarve-transitions-${transitionsPackage.version}.tgz`]);
+// The examples import the published workspace packages examples/tsconfig.json maps to their
+// sources; the consumer installs each from its packed tarball instead, a plugin with its library
+// for this machine, which `tarve build` embeds (packing ignores scripts: built here).
+const examplePaths = (Bun.JSONC.parse(await Bun.file(join(root, "examples/tsconfig.json")).text()) as { compilerOptions: { paths: Record<string, string[]> } }).compilerOptions.paths;
+const imported = new Set(Object.keys(examplePaths).map(specifier => specifier.split("/").slice(0, 2).join("/")));
+const companions = ["packages", "plugins"].flatMap(folder => readdirSync(join(root, folder)).map(entry => join(root, folder, entry)))
+  .filter(source => existsSync(join(source, "package.json")))
+  .map(source => ({ source, manifest: JSON.parse(readFileSync(join(source, "package.json"), "utf8")) as { name: string; version: string; private?: boolean } }))
+  .filter(({ manifest }) => imported.has(manifest.name) && manifest.private !== true);
+const pluginTarget = hostPluginTarget();
+if (pluginTarget) buildPluginNatives(root, [pluginTarget], officialPlugins(root).filter(plugin => companions.some(({ source }) => source === plugin.directory)));
+for (const { source, manifest } of companions) {
+  await run([process.execPath, "pm", "pack", "--ignore-scripts", "--destination", directory], source);
+  await run([process.execPath, "add", `./${manifest.name.replace(/^@/, "").replace("/", "-")}-${manifest.version}.tgz`], directory, env, INSTALL_TIMEOUT_MS);
+}
 const bunTypes = await Bun.file(join(root, "node_modules/@types/bun/package.json")).json();
 const typescript = await Bun.file(join(root, "node_modules/typescript/package.json")).json();
 const examplePackage = await Bun.file(join(root, "examples/package.json")).json() as {

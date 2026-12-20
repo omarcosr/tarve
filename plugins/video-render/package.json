@@ -41,6 +41,7 @@
   ],
   "scripts": {
     "build:native": "bun scripts/build-native.ts",
+    "test:native": "cargo test --release --manifest-path native/Cargo.toml",
     "test": "bun test",
     "example": "bun example/intro.tsx"
   },

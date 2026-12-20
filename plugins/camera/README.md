@@ -123,7 +123,7 @@ shared D3D11 texture or an `AHardwareBuffer`.
 
 ## Tests
 
-- `bun run test:camera` (repository root): the native library's unit tests (on Windows a recording
+- `bun run test:plugins camera` (repository root, after `bun run build:native`): the library, its unit tests (on Windows a recording
   through the system's H.264 encoder) and `tests/camera.test.tsx` over the fake cameras: listing,
   format choice, PNG pixels upright through EXIF, JPEG orientations for mirror and device turns,
   a camera opening while the app closes, errors.

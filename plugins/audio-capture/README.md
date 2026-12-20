@@ -102,7 +102,7 @@ cargo ndk -t arm64-v8a -t x86_64 -P 26 build --release \
 ## Tests
 
 ```sh
-bun run test:audio-capture                        # from the repository root: cargo tests, the library, bun tests
+bun run test:plugins audio-capture               # from the repository root: the library, cargo tests, bun tests
 bun run smoke:audio-capture-runtimes              # the same checks on Bun, a Node.js and a txiki.js executable
 bun run smoke:audio-capture-device [--device X]   # a real input: 3 s of capture, latency and CPU, a WAV file
 ```

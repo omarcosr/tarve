@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,9 +8,11 @@ import { verifyHeadlessPack } from "../packages/headless/scripts/verify-pack";
 import { buildPluginNatives, officialPlugins } from "./plugin-natives";
 import { assertReleasePolicy } from "./release-policy";
 
-// Builds the npm release tarball from the staged Windows and Linux runtimes and
-// verifies it. Tarve ships a framework, not an application: Authenticode signing
-// belongs to the applications built with `tarve build`, not to this package.
+// Builds the npm release tarballs and verifies them: @tarve/core from the staged Windows, Linux and
+// Android runtimes, and every other published package (each packages/<name> that is not private,
+// and each official plugin, plugins/<name>, with the native libraries it declares) from the tagged
+// sources. Tarve ships a framework, not an application: Authenticode signing belongs to the
+// applications built with `tarve build`, not to these packages.
 const root = resolve(import.meta.dir, "..");
 const windowsNativeRelative = nativeRelativePath("windows-x64");
 const linuxNativeRelative = nativeRelativePath("linux-x64");
@@ -35,55 +37,54 @@ const tag = tagIndex >= 0 ? args[tagIndex + 1] : process.env.TARVE_RELEASE_TAG ?
 if (!tag) throw new Error("A release tag is required via --tag, TARVE_RELEASE_TAG, or a GitHub tag ref.");
 const policy = await assertReleasePolicy(root, tag);
 
+interface Manifest {
+  name: string;
+  version: string;
+  private?: boolean;
+  bin?: string | Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  tarve?: { plugin?: string; native?: Record<string, string> };
+}
+const manifestOf = (directory: string) => JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as Manifest;
+// bun pm pack names scoped packages <scope>-<name>-<version>.tgz.
+const tarballOf = (name: string) => `${name.replace(/^@/, "").replace("/", "-")}-${policy.version}.tgz`;
+const packageDirectories = readdirSync(join(root, "packages")).sort().map(entry => join(root, "packages", entry))
+  .filter(directory => existsSync(join(directory, "package.json")) && manifestOf(directory).private !== true);
+const published = [...packageDirectories, ...officialPlugins(root).map(plugin => plugin.directory)].map(directory => {
+  const manifest = manifestOf(directory);
+  return { directory, manifest, file: tarballOf(manifest.name) };
+});
+
 const bun = Bun.which("bun") ?? "bun";
 await run([bun, "run", "package"]);
 await run([bun, "run", "pack"]);
-// @tarve/react-icons ships TypeScript sources as-is (Bun-only, like @tarve/core).
-const iconsName = `tarve-react-icons-${policy.version}.tgz`;
-await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, "packages/react-icons"));
-const icons = join(root, "dist", iconsName);
-// @tarve/headless ships the WebAssembly runtime, built here from the tagged sources.
+// Packing ignores scripts, so what packages ship besides their sources is built here from the
+// tagged sources: @tarve/headless's WebAssembly runtime, @tarve/mcp's dist/ (its bin, for
+// Node.js) and the plugins' Windows libraries. Their Linux and Android libraries come from the
+// workflow's plugin jobs (bun scripts/plugin-natives.ts --target <target> --stage).
 await run([bun, "run", "build:wasm"]);
-const headlessName = `tarve-headless-${policy.version}.tgz`;
-await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, "packages/headless"));
-const headless = join(root, "dist", headlessName);
-await verifyHeadlessPack(headless);
-
-// @tarve/svelte ships TypeScript sources as-is, like @tarve/react-icons.
-const svelteName = `tarve-svelte-${policy.version}.tgz`;
-await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, "packages/svelte"));
-const svelte = join(root, "dist", svelteName);
-
-// @tarve/router, @tarve/ui-extra, @tarve/documents, @tarve/transitions, @tarve/test, @tarve/update-ui and
-// create-tarve ship their sources as-is too; the docs tell users to install them, so every release
-// publishes them with @tarve/core.
-// @tarve/mcp also ships dist/ (its bin, for Node.js), built here: packing ignores scripts.
 await run([bun, "packages/mcp/build.ts"]);
-// Official plugins ship their native library for each target (package.json `tarve.native`):
-// Windows' is built here, Linux's comes from the workflow's Linux job.
-await run([bun, "run", "build:plugin:video-render"]);
-const extras = [
-  { name: "@tarve/router", dir: "packages/router", file: `tarve-router-${policy.version}.tgz`, peers: ["@tarve/core"] },
-  { name: "@tarve/ui-extra", dir: "packages/ui-extra", file: `tarve-ui-extra-${policy.version}.tgz`, peers: ["@tarve/core"] },
-  { name: "@tarve/documents", dir: "packages/documents", file: `tarve-documents-${policy.version}.tgz`, peers: ["@tarve/core"] },
-  { name: "@tarve/transitions", dir: "packages/transitions", file: `tarve-transitions-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/router"] },
-  { name: "@tarve/test", dir: "packages/test", file: `tarve-test-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/headless"] },
-  { name: "@tarve/mcp", dir: "packages/mcp", file: `tarve-mcp-${policy.version}.tgz`, peers: ["@tarve/core"] },
-  { name: "@tarve/update-ui", dir: "packages/update-ui", file: `tarve-update-ui-${policy.version}.tgz`, peers: ["@tarve/core"] },
-  { name: "create-tarve", dir: "packages/create-tarve", file: `create-tarve-${policy.version}.tgz`, peers: [] },
-  { name: "@tarve/plugin-video-render", dir: "plugins/video-render", file: `tarve-plugin-video-render-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/headless"] },
-] as const;
-for (const extra of extras) {
-  await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, extra.dir));
-}
-// The official plugins (plugins/<name>) ship their native libraries: the Windows ones are built
-// here, the Android ones by the android-native job (bun scripts/plugin-natives.ts).
 buildPluginNatives(root, ["win32-x64"]);
-const plugins = officialPlugins(root).map(plugin => ({ ...plugin, file: `${plugin.name.replace(/^@/, "").replace("/", "-")}-${policy.version}.tgz` }));
-for (const plugin of plugins) {
-  const missing = Object.entries(plugin.native).filter(([, path]) => !existsSync(join(plugin.directory, path)));
-  if (missing.length) throw new Error(`${plugin.name} lacks its native libraries ${missing.map(([target, path]) => `${target} (${path})`).join(", ")}: the android-native job builds the Android ones.`);
-  await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], plugin.directory);
+for (const { directory, manifest } of published) {
+  const missing = Object.entries(manifest.tarve?.native ?? {}).filter(([, path]) => !existsSync(join(directory, path)));
+  if (missing.length) throw new Error(`${manifest.name} lacks its native libraries ${missing.map(([target, path]) => `${target} (${path})`).join(", ")}: release.yml's plugin jobs build the Linux and Android ones.`);
+  await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], directory);
+}
+await verifyHeadlessPack(join(root, "dist", tarballOf("@tarve/headless")));
+
+// Each package after the Tarve packages it peers on (@tarve/core first): a publish that stops
+// partway never leaves a package on npm whose Tarve peers are not.
+const publishOrder: typeof published = [];
+const ordered = new Set<string>();
+const releasedNames = new Set(published.map(({ manifest }) => manifest.name));
+for (let pending = published; pending.length;) {
+  const ready = pending.filter(({ manifest }) => Object.keys(manifest.peerDependencies ?? {}).every(peer => !releasedNames.has(peer) || ordered.has(peer)));
+  if (!ready.length) throw new Error(`Tarve peer cycle among ${pending.map(({ manifest }) => manifest.name).join(", ")}`);
+  for (const entry of ready) {
+    publishOrder.push(entry);
+    ordered.add(entry.manifest.name);
+  }
+  pending = pending.filter(entry => !ready.includes(entry));
 }
 
 const library = fromRoot(windowsNativeRelative);
@@ -93,8 +94,7 @@ const missingAndroid = androidNativeRelatives.filter((_, index) => !existsSync(a
 if (missingAndroid.length) {
   throw new Error(`The release package must contain the Android runtimes. Missing: ${missingAndroid.join(", ")}. Build them with \`bun run build:native:android\`.`);
 }
-// bun pm pack names scoped packages <scope>-<name>-<version>.tgz.
-const tarballName = `tarve-core-${policy.version}.tgz`;
+const tarballName = tarballOf("@tarve/core");
 const tarball = join(root, "dist", tarballName);
 
 const extraction = await mkdtemp(join(tmpdir(), "tarve-release-verify-"));
@@ -115,44 +115,24 @@ try {
   if (packedManifest.version !== policy.version) {
     throw new Error(`Packed version ${packedManifest.version} does not match ${policy.version}.`);
   }
-  for (const [file, name] of [[icons, "@tarve/react-icons"], [svelte, "@tarve/svelte"]] as const) {
-    const directory = join(extraction, name.replace("@tarve/", ""));
+  // Every other package: its name and the product version, ^version for each Tarve package it
+  // peers on (a plugin peers on @tarve/core), its bins, and the very libraries staged for it.
+  for (const { directory: source, manifest, file } of published) {
+    const directory = join(extraction, file);
     await mkdir(directory, { recursive: true });
-    await run(["tar", "-xzf", file, "-C", directory]);
-    const packed = await Bun.file(join(directory, "package", "package.json")).json() as { name: string; version: string; peerDependencies?: Record<string, string> };
-    if (packed.name !== name || packed.version !== policy.version || packed.peerDependencies?.["@tarve/core"] !== `^${policy.version}`) {
-      throw new Error(`Packed ${name} is ${packed.name}@${packed.version} (peer @tarve/core ${packed.peerDependencies?.["@tarve/core"]}), expected ${name}@${policy.version} with ^${policy.version}.`);
+    await run(["tar", "-xzf", join(root, "dist", file), "-C", directory]);
+    const packed = await Bun.file(join(directory, "package", "package.json")).json() as Manifest;
+    const peers = { ...(packed.tarve?.plugin ? { "@tarve/core": "<missing>" } : {}), ...packed.peerDependencies };
+    const badPeers = Object.entries(peers).filter(([name, range]) => name.startsWith("@tarve/") && range !== `^${policy.version}`);
+    if (packed.name !== manifest.name || packed.version !== policy.version || badPeers.length) {
+      throw new Error(`Packed ${manifest.name} is ${packed.name}@${packed.version}${badPeers.length ? ` (peers ${badPeers.map(([name, range]) => `${name} ${range}`).join(", ")})` : ""}, expected ${manifest.name}@${policy.version} with ^${policy.version} Tarve peers.`);
     }
-  }
-  for (const extra of extras) {
-    const directory = join(extraction, extra.name.replace(/^@tarve\//, "tarve-"));
-    await mkdir(directory, { recursive: true });
-    await run(["tar", "-xzf", join(root, "dist", extra.file), "-C", directory]);
-    const packed = await Bun.file(join(directory, "package", "package.json")).json() as { name: string; version: string; peerDependencies?: Record<string, string> };
-    const badPeer = extra.peers.find(peer => packed.peerDependencies?.[peer] !== `^${policy.version}`);
-    if (packed.name !== extra.name || packed.version !== policy.version || badPeer) {
-      throw new Error(`Packed ${extra.name} is ${packed.name}@${packed.version}${badPeer ? ` (peer ${badPeer} ${packed.peerDependencies?.[badPeer]})` : ""}, expected ${extra.name}@${policy.version}.`);
+    for (const path of typeof packed.bin === "string" ? [packed.bin] : Object.values(packed.bin ?? {})) {
+      if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${manifest.name} lacks its bin ${path}`);
     }
-    const bin = (packed as { bin?: Record<string, string> }).bin;
-    for (const path of Object.values(bin ?? {})) {
-      if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its bin ${path}`);
-    }
-    const natives = (packed as { tarve?: { native?: Record<string, string> } }).tarve?.native;
-    for (const [target, path] of Object.entries(natives ?? {})) {
-      if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its ${target} library ${path}`);
-    }
-  }
-  for (const plugin of plugins) {
-    const directory = join(extraction, plugin.file);
-    await mkdir(directory, { recursive: true });
-    await run(["tar", "-xzf", join(root, "dist", plugin.file), "-C", directory]);
-    const packed = await Bun.file(join(directory, "package", "package.json")).json() as { name: string; version: string; peerDependencies?: Record<string, string> };
-    if (packed.name !== plugin.name || packed.version !== policy.version || packed.peerDependencies?.["@tarve/core"] !== `^${policy.version}`) {
-      throw new Error(`Packed ${plugin.name} is ${packed.name}@${packed.version} (peer @tarve/core ${packed.peerDependencies?.["@tarve/core"]}), expected ${plugin.name}@${policy.version} with ^${policy.version}.`);
-    }
-    for (const [target, path] of Object.entries(plugin.native)) {
+    for (const [target, path] of Object.entries(packed.tarve?.native ?? {})) {
       const library = join(directory, "package", path);
-      if (!existsSync(library) || await sha256(library) !== await sha256(join(plugin.directory, path))) throw new Error(`Packed ${plugin.name} lacks its ${target} library ${path}`);
+      if (!existsSync(library) || await sha256(library) !== await sha256(join(source, path))) throw new Error(`Packed ${manifest.name} lacks its ${target} library ${path}`);
     }
   }
   const manifest = {
@@ -169,12 +149,9 @@ try {
       { file: windowsNativeRelative, sha256: await sha256(library) },
       { file: linuxNativeRelative, sha256: await sha256(linuxLibrary) },
       ...await Promise.all(androidNativeRelatives.map(async (file, index) => ({ file, sha256: await sha256(androidLibraries[index]!) }))),
-      { file: tarballName, sha256: await sha256(tarball) },
-      { file: iconsName, sha256: await sha256(icons) },
-      { file: headlessName, sha256: await sha256(headless) },
-      { file: svelteName, sha256: await sha256(svelte) },
-      ...await Promise.all(extras.map(async extra => ({ file: extra.file, sha256: await sha256(join(root, "dist", extra.file)) }))),
-      ...await Promise.all(plugins.map(async plugin => ({ file: plugin.file, sha256: await sha256(join(root, "dist", plugin.file)) }))),
+      // The npm packages, in the order release.yml publishes them.
+      { file: tarballName, sha256: await sha256(tarball), package: "@tarve/core" },
+      ...await Promise.all(publishOrder.map(async ({ manifest, file }) => ({ file, sha256: await sha256(join(root, "dist", file)), package: manifest.name }))),
     ],
   };
   await writeFile(join(root, "dist/release-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);

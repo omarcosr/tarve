@@ -153,7 +153,7 @@ export const SCENARIOS: Scenario[] = [
   bun("video-short-audio", "scripts/smoke-video-short-audio.tsx", ["video", "audio", "ffmpeg"]),
   bun("video-url", "scripts/smoke-video-url.tsx", ["video", "ffmpeg", "network"]),
   bun("media", "scripts/smoke-media.tsx", ["video", "audio"], { script: "smoke:media" }),
-  // @tarve/plugin-video-render's scenarios on Node.js and txiki.js (Bun: bun run test:plugin:video-render).
+  // @tarve/plugin-video-render's scenarios on Node.js and txiki.js (Bun: bun run test:plugins video-render).
   bun("plugin-video-render", "plugins/video-render/scripts/runtimes-smoke.ts", ["plugin", "video", "runtime", "node", "txiki", "slow"], {
     platforms: ["win32", "linux"], setup: ["build:wasm", "build:plugin:video-render"], script: "smoke:plugin:video-render",
   }),
@@ -180,7 +180,7 @@ export const SCENARIOS: Scenario[] = [
   // @tarve/plugin-audio-capture over fake devices on Bun, a Node.js and a txiki.js executable.
   bun("audio-capture-runtimes", "plugins/audio-capture/scripts/runtime-parity.ts", ["plugins", "audio", "runtime", "node", "txiki", "slow"], { ...plain, script: "smoke:audio-capture-runtimes" }),
   bun("documents-runtimes", "scripts/smoke-documents-runtimes.ts", ["documents", "runtime", "node", "txiki", "slow"], { script: "smoke:documents-runtimes" }),
-  // @tarve/plugin-lottie's scenarios on Node.js and txiki.js (Bun: bun run test:plugin:lottie).
+  // @tarve/plugin-lottie's scenarios on Node.js and txiki.js (Bun: bun run test:plugins lottie).
   bun("plugin-lottie", "plugins/lottie/scripts/runtimes-smoke.ts", ["plugin", "runtime", "node", "txiki", "slow"], {
     platforms: ["win32", "linux"], setup: ["build:plugin:lottie"], script: "smoke:plugin:lottie",
   }),

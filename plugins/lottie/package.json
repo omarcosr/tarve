@@ -40,6 +40,7 @@
   ],
   "scripts": {
     "build:native": "bun scripts/build-native.ts",
+    "test:native": "bun scripts/busy-fixture.ts --check && cargo test --release --manifest-path native/Cargo.toml",
     "test": "bun test",
     "example": "bun ../../packages/core/cli.ts run example/lottie-example.tsx"
   },

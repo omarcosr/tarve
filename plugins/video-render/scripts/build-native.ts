@@ -1,7 +1,7 @@
 // Builds the plugin's native library for this machine (Windows x64 or Linux x64) and copies it to
 // the path package.json `tarve.native` lists for it. Honors CARGO_TARGET_DIR: the artifact's path
 // comes from cargo's own report.
-//   bun plugins/video-render/scripts/build-native.ts      (bun run build:plugin:video-render)
+//   bun plugins/video-render/scripts/build-native.ts [--target <this machine's target>]   (bun run build:plugin:video-render)
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -10,6 +10,9 @@ import { hostPluginTarget, readPluginManifest } from "@tarve/core";
 const root = resolve(import.meta.dirname, "..");
 const manifest = readPluginManifest(root);
 const target = hostPluginTarget();
+const args = process.argv.slice(2);
+const others = args.flatMap((argument, index) => args[index - 1] === "--target" && argument !== target ? [argument] : []);
+if (others.length) throw new Error(`@tarve/plugin-video-render builds its library on the machine it is for: not ${others.join(", ")} on ${target ?? `${process.platform}-${process.arch}`}`);
 const destination = target ? manifest?.native[target] : undefined;
 if (!manifest || !destination) {
   throw new Error(`@tarve/plugin-video-render has no native library for ${process.platform}-${process.arch}; it builds for ${Object.keys(manifest?.native ?? {}).join(", ")}`);

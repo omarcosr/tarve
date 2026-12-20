@@ -10,7 +10,6 @@ const allSteps = [
   "check",
   "lint",
   "test",
-  "test:terminal",
   // Every 3D scene test makes a GPU device and a Bevy app: minutes on a software GPU, so CI
   // runs them in a job of their own (ci.yml, scene3d).
   "test:scene3d",
@@ -49,7 +48,8 @@ const allSteps = [
   "smoke:ui-extra-runtimes",
   "smoke:runtime-parity",
   "test:visual",
-  // After `smoke` built the native library, which test/fake-app.test.ts runs against.
+  // After `smoke` built the native library and smoke:ui-extra-runtimes the WebAssembly runtime,
+  // which plugin tests run against.
   "test:plugins",
   "smoke:plugin-sensors",
 ];

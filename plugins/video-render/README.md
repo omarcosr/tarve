@@ -227,7 +227,7 @@ target into the paths package.json `tarve.native` lists:
 
 ```sh
 bun run build:plugin:video-render   # cargo build --release, copied to native/<target>/
-bun run test:plugin:video-render    # cargo test + bun test plugins/video-render
+bun run test:plugins video-render   # the library, cargo test, bun test plugins/video-render
 bun run smoke:plugin:video-render   # the same scenarios on Node.js and txiki.js
 bun plugins/video-render/scripts/bench.tsx [frames] [--scale 2]
 ```

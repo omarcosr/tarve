@@ -1,5 +1,5 @@
 // The plugin over its native library's fake cameras (no hardware): build the library first,
-// `bun run --cwd plugins/camera build:native` (the root `bun run test:camera` does).
+// `bun run --cwd plugins/camera build:native` (the root `bun run test:plugins camera` does).
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { Text, Window, createApp, definePlugin, hostPluginTarget, readPluginManifest, type AppHandle, type NativeBridge, type PluginContext } from "@tarve/core";
