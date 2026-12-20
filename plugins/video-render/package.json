@@ -1,0 +1,63 @@
+{
+  "name": "@tarve/plugin-video-render",
+  "version": "0.16.0",
+  "description": "Render a Tarve view to an MP4 (H.264) or WebM video: offscreen, at a fixed size, scale and frame rate, on a deterministic clock",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "video",
+    "render",
+    "mp4",
+    "h264",
+    "webm",
+    "media-foundation",
+    "gstreamer"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/video-render#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/video-render"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "native/win32-x64",
+    "native/linux-x64",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "bun scripts/build-native.ts",
+    "test": "bun test",
+    "example": "bun example/intro.tsx"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0",
+    "@tarve/headless": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/win32-x64/tarve_plugin_video_render.dll",
+      "linux-x64": "./native/linux-x64/libtarve_plugin_video_render.so"
+    }
+  }
+}

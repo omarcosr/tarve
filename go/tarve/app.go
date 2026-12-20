@@ -1231,7 +1231,12 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 	}
 	switch kind {
 	case "frame":
-		a.runFrameCallbacks()
+		now := time.Since(processStart)
+		// A frame stepped by a clock of its own (a headless app's) carries its time.
+		if ms, ok := num(ev["time"]); ok {
+			now = time.Duration(ms * float64(time.Millisecond))
+		}
+		a.runFrameCallbacks(now)
 	case "ready":
 		if handle, ok := ev["handle"].(string); ok && handle != "" {
 			a.window.handle = handle

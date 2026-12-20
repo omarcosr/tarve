@@ -2646,6 +2646,16 @@ pub(crate) fn spins_paused(occluded: bool, minimized: bool) -> bool {
     occluded || minimized
 }
 
+/// Events, besides `Resized` and `Occluded` (which do on their own), that read again whether the
+/// window is minimized (`sync_unseen`): a restore sends no `Resized` everywhere (macOS, X11) and may
+/// show the window before it reports itself restored, but it focuses the window or asks for a frame.
+pub(crate) fn rereads_minimized(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::Focused(_) | WindowEvent::RedrawRequested
+    )
+}
+
 /// A frame waits while input holds it for the app's answer (`input_hold`).
 pub(crate) fn frame_held(input_hold: Option<Instant>, now: Instant) -> bool {
     input_hold.is_some_and(|until| until > now)
@@ -3160,8 +3170,7 @@ impl App {
     /// scene frames and spinners hold still while nobody can see it.
     fn set_occluded(&mut self, occluded: bool, event_loop: &ActiveEventLoop) {
         self.occluded = occluded;
-        self.tree.set_image_animations_unseen(occluded);
-        self.sync_spin_pause();
+        self.sync_unseen();
         if occluded {
             self.presentation_retry_at = None;
             self.sync_control_flow(event_loop);
@@ -3176,12 +3185,13 @@ impl App {
             self.set_occluded(unseen, event_loop);
         }
     }
-    /// Spinners DWM turns hold still while nobody can see them: the window minimized or
-    /// occluded (`spins_paused`), and turn again once both end.
-    fn sync_spin_pause(&mut self) {
-        let paused = spins_paused(self.occluded, self.minimized());
+    /// Animated images, and spinners DWM turns, hold still while nobody can see them: the window
+    /// minimized or occluded (`spins_paused`), and play on once both end.
+    fn sync_unseen(&mut self) {
+        let unseen = spins_paused(self.occluded, self.minimized());
+        self.tree.set_image_animations_unseen(unseen);
         if let GraphicsState::Ready(graphics) = &mut self.graphics {
-            graphics.pause_spins(paused);
+            graphics.pause_spins(unseen);
         }
     }
     /// The refresh interval of the window's monitor, at which spinners the compositor
@@ -3437,10 +3447,10 @@ impl App {
     /// pages it touched go back to the system, as for a parked window.
     fn iconify(&mut self, event_loop: &ActiveEventLoop) {
         self.tree.close_popup_menu();
+        self.sync_unseen();
         if self.parked || self.iconic || !matches!(self.graphics, GraphicsState::Ready(_)) {
             return;
         }
-        self.sync_spin_pause();
         // Restoring builds the device again (tens of ms, then the first frame);
         // only `lowPower` apps trade that for the memory. A JS collection rebuilds nothing on
         // restore, so every app gets one per minimize.
@@ -3460,7 +3470,7 @@ impl App {
     }
     fn deiconify(&mut self) {
         self.minimized_collected = false;
-        self.sync_spin_pause();
+        self.sync_unseen();
         if !self.iconic {
             return;
         }
@@ -4608,7 +4618,7 @@ impl App {
     fn prepare(&mut self) -> Result<bool, RenderError> {
         // A renderer made again (a lost device, a restore) starts with spinners turning.
         if self.occluded {
-            self.sync_spin_pause();
+            self.sync_unseen();
         }
         if self.overlay_area_stale() {
             self.sync_overlay_area();
@@ -6853,6 +6863,9 @@ impl ApplicationHandler<Command> for App {
         self.end_press_if_capture_lost();
         if !joins_pending_wheel(&event) {
             self.flush_wheel();
+        }
+        if rereads_minimized(&event) {
+            self.sync_unseen();
         }
         match event {
             WindowEvent::CloseRequested => self.request_close(event_loop),

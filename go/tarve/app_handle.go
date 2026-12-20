@@ -446,8 +446,8 @@ type frameCallback struct {
 var processStart = time.Now()
 
 // RequestAnimationFrame calls callback once, as this window's next frame starts (the browser's
-// requestAnimationFrame): on the display's vsync, with the time (since the process started) all of
-// that frame's callbacks share. Changes made in it are drawn in the frame after; request again from
+// requestAnimationFrame): on the display's vsync, with the time (since the process started, or the
+// frame event's own time from a clock that steps it) all of that frame's callbacks share. Changes made in it are drawn in the frame after; request again from
 // the callback to animate. No frames come while the window is hidden or minimized. It returns the
 // handle CancelAnimationFrame takes.
 func (a *App) RequestAnimationFrame(callback func(time.Duration)) int {
@@ -494,14 +494,13 @@ func (a *App) syncFrameCallbacks() {
 	a.sendInternal(S{"type": "frameCallbacks", "enabled": wanted})
 }
 
-func (a *App) runFrameCallbacks() {
+func (a *App) runFrameCallbacks(now time.Duration) {
 	if len(a.frames.next) == 0 {
 		return
 	}
 	due := a.frames.next
 	a.frames.next = nil
 	a.frames.running = due
-	now := time.Since(processStart)
 	for i := range due {
 		run := a.frames.running[i].run
 		if run == nil {

@@ -172,5 +172,17 @@ describe("development runtime tooling", () => {
     expect(toggles()).toHaveLength(4);
     app.close();
   });
+
+  test("a frame that carries its own time (a stepped clock's) gives every callback of the frame that time", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const times: number[] = [];
+    app.requestAnimationFrame(time => times.push(time));
+    app.requestAnimationFrame(time => times.push(time));
+    bridge.emit({ type: "frame", frames: 1, time: 1250.5 });
+    expect(times).toEqual([1250.5, 1250.5]);
+    app.close();
+  });
 });
 

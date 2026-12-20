@@ -112,18 +112,23 @@ process.on("disconnect", () => process.exit(0));
 export function nodeExecutable(): string {
   return runtimeHost().which("node") ?? "node";
 }
+/** The bundle `tarve run --runtime node` runs: `entrypoint` and its imports in one ES module, `outfile`, the files they import beside it. */
+export async function bundleNode(entrypoint: string, outfile: string): Promise<void> {
+  const frameworks = await frameworkPlugins(entrypoint);
+  await build({
+    entryPoints: [resolve(entrypoint)], outfile,
+    bundle: true, platform: "node", format: "esm", target: "node26",
+    jsx: "automatic", jsxImportSource: "@tarve/core",
+    loader: { ".png": "file", ".jpg": "file", ".jpeg": "file", ".webp": "file", ".gif": "file", ".svg": "file" },
+    plugins: [installedBuildApi, fileImportAttributes, ...frameworks],
+  });
+}
+
 export async function runNode(entrypoint: string, execArgv: string[] = []): Promise<number> {
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-run-"));
   try {
     const app = join(directory, "app.mjs");
-    const frameworks = await frameworkPlugins(entrypoint);
-    await build({
-      entryPoints: [resolve(entrypoint)], outfile: app,
-      bundle: true, platform: "node", format: "esm", target: "node26",
-      jsx: "automatic", jsxImportSource: "@tarve/core",
-      loader: { ".png": "file", ".jpg": "file", ".jpeg": "file", ".webp": "file", ".gif": "file", ".svg": "file" },
-      plugins: [installedBuildApi, fileImportAttributes, ...frameworks],
-    });
+    await bundleNode(entrypoint, app);
     return await runRelaunched(async env => {
       const child = spawn(nodeExecutable(), ["--disable-warning=ExperimentalWarning", ...execArgv, app], { stdio: "inherit", env });
       const unsupervise = superviseStop(child);

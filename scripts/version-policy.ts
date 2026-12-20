@@ -14,6 +14,7 @@ export interface ProductVersionState {
   test: string;
   mcp: string;
   createTarve: string;
+  pluginVideoRender: string;
   bunCore: string;
   bunProtocol: string;
   bunReactIcons: string;
@@ -23,6 +24,7 @@ export interface ProductVersionState {
   bunTest: string;
   bunMcp: string;
   bunCreateTarve: string;
+  bunPluginVideoRender: string;
   native: string;
   cargoLock: string;
 }
@@ -111,6 +113,7 @@ const MANIFESTS = [
   { path: "packages/test", key: "test", lock: "bunTest" },
   { path: "packages/mcp", key: "mcp", lock: "bunMcp" },
   { path: "packages/create-tarve", key: "createTarve", lock: "bunCreateTarve" },
+  { path: "plugins/video-render", key: "pluginVideoRender", lock: "bunPluginVideoRender" },
 ] as const satisfies readonly { path: string; key: keyof ProductVersionState; lock: keyof ProductVersionState }[];
 
 export async function readProductVersions(root: string): Promise<ProductVersionState> {

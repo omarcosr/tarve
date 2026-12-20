@@ -638,6 +638,14 @@ jobs:
           TARVE_SMOKE_FORCED_WGPU: "0"
         run: bun scripts/smoke-headless-runtimes.ts
 
+      # @tarve/plugin-video-render's scenarios on Node.js and txiki.js, with Media Foundation
+      # (smoke:plugin:video-render without its build:native and build:wasm).
+      - name: Build the video-render plugin's library
+        run: bun run build:plugin:video-render
+
+      - name: Video-render plugin on Node.js and txiki.js
+        run: bun plugins/video-render/scripts/runtimes-smoke.ts
+
   # Packaging takes seconds once both runtimes exist (--prebuilt), so each group of package
   # smokes packages on its own and they run side by side.
   windows-x64-package:
@@ -868,6 +876,81 @@ jobs:
           if-no-files-found: ignore
           path: packages/headless/__snapshots__/*.actual.png
           retention-days: 14
+
+  # @tarve/plugin-video-render on Bun: its native crate's lint and tests, then its scenarios with
+  # the encoders each OS has (Media Foundation on Windows; GStreamer and ffmpeg on Linux). macOS
+  # renders no video: there the scenarios check that every way in answers unsupported. Node.js and
+  # txiki.js run the scenarios in windows-x64-headless-runtimes.
+  plugin-video-render:
+    name: Video-render plugin (${{ matrix.os }})
+    needs: wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: plugins/video-render/native
+          prefix-key: v1-rust
+          shared-key: video-render-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      # The OS encoders the scenarios use on Linux (openh264 in -bad, x264 in -ugly), and ffmpeg.
+      - name: Install GStreamer and ffmpeg
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly ffmpeg
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download the WebAssembly runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-headless-wasm
+          path: packages/headless/wasm
+
+      - name: Lint the native crate
+        run: bun run lint:plugin:video-render
+
+      - name: Native crate and scenario tests
+        if: runner.os != 'macOS'
+        run: bun run test:plugin:video-render
+
+      # No library is built for macOS: the crate's tests, and the scenarios' unsupported answers.
+      - name: Native crate tests and unsupported answers
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --release --manifest-path plugins/video-render/native/Cargo.toml
+          bun test plugins/video-render
 
   # Known vulnerabilities in the locked dependency graphs. Unmaintained/yanked
   # advisories only warn; cargo audit fails on a vulnerability.

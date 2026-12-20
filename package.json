@@ -131,6 +131,10 @@
     "test": "bun test packages/core packages/svelte packages/mcp && cargo test --manifest-path native/Cargo.toml -- --skip scene3d::tests::",
     "test:scene3d": "cargo test --manifest-path native/Cargo.toml --lib scene3d::tests::",
     "test:headless": "bun test packages/headless packages/test",
+    "build:plugin:video-render": "bun plugins/video-render/scripts/build-native.ts",
+    "test:plugin:video-render": "bun run build:plugin:video-render && cargo test --release --manifest-path plugins/video-render/native/Cargo.toml && bun test plugins/video-render",
+    "lint:plugin:video-render": "cargo clippy --manifest-path plugins/video-render/native/Cargo.toml --all-targets -- -D warnings",
+    "smoke:plugin:video-render": "bun run build:native && bun run build:wasm && bun run build:plugin:video-render && bun plugins/video-render/scripts/runtimes-smoke.ts",
     "test:package-clean": "bun test scripts/package-output.test.ts",
     "test:release-policy": "bun test scripts/version-policy.test.ts scripts/release-policy.test.ts",
     "test:visual": "bun run setup:examples && bun scripts/visual-regression.tsx",
@@ -214,7 +218,8 @@
   },
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "plugins/*"
   ],
   "peerDependencies": {
     "typescript": "^7.0.0"
