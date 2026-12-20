@@ -200,6 +200,14 @@ pub struct TaffyTree<NodeContext = ()> {
     /// Tarve patch: the nodes with a `NodeData::round_change`, so clearing them costs as many
     /// steps as there are.
     round_changed: Vec<DefaultKey>,
+
+    /// Tarve patch: the grid whose next layout records its tracks (`TaffyTree::request_grid_tracks`).
+    #[cfg(feature = "grid")]
+    grid_tracks_for: Option<NodeId>,
+
+    /// Tarve patch: what that layout recorded.
+    #[cfg(feature = "grid")]
+    grid_tracks: Option<crate::compute::GridTracks>,
 }
 
 impl Default for TaffyTree {
@@ -667,6 +675,15 @@ where
     fn set_detailed_grid_info(&mut self, node_id: NodeId, detailed_grid_info: DetailedGridInfo) {
         self.taffy.nodes[node_id.into()].detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
     }
+
+    #[inline(always)]
+    fn wants_grid_tracks(&self, node_id: NodeId) -> bool {
+        self.taffy.grid_tracks_for == Some(node_id)
+    }
+
+    fn set_grid_tracks(&mut self, _node_id: NodeId, tracks: crate::compute::GridTracks) {
+        self.taffy.grid_tracks = Some(tracks);
+    }
 }
 
 // RoundTree impl for TaffyView
@@ -719,7 +736,25 @@ impl<NodeContext> TaffyTree<NodeContext> {
             reuse_rounding: false,
             rounded_root: None,
             round_changed: Vec::new(),
+            #[cfg(feature = "grid")]
+            grid_tracks_for: None,
+            #[cfg(feature = "grid")]
+            grid_tracks: None,
         }
+    }
+
+    /// Tarve patch: the next layout of `node` (a grid container) records its final tracks and
+    /// its items' areas for `take_grid_tracks`; `None` stops recording.
+    #[cfg(feature = "grid")]
+    pub fn request_grid_tracks(&mut self, node: Option<NodeId>) {
+        self.grid_tracks_for = node;
+        self.grid_tracks = None;
+    }
+
+    /// Tarve patch: what the grid `request_grid_tracks` named recorded in its last layout.
+    #[cfg(feature = "grid")]
+    pub fn take_grid_tracks(&mut self) -> Option<crate::compute::GridTracks> {
+        self.grid_tracks.take()
     }
 
     /// Tarve patch: whether a layout of the root rounded last rounds again only the nodes whose

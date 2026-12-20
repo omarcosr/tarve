@@ -6264,24 +6264,7 @@ impl Tree {
             "a change never reached the layout tree"
         );
         self.prune_dirty_entries();
-        let text = &mut self.text;
-        let nodes = &self.entries;
-        let images = &self.images;
-        let videos = &self.video_frames;
-        let measure_calls = &mut self.measure_calls;
-        self.layout
-            .compute_layout_with_measure(
-                root,
-                Size {
-                    width: AvailableSpace::Definite(width),
-                    height: AvailableSpace::Definite(height),
-                },
-                |inputs, _, context, style, inline| {
-                    *measure_calls += 1;
-                    measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
-                },
-            )
-            .map_err(|e| e.to_string())?;
+        self.compute_from_root(root, width, height)?;
         self.positions(
             root_key,
             (f64::from(self.viewport.0), f64::from(self.viewport.1)),
@@ -6311,6 +6294,28 @@ impl Tree {
         self.dirty.full = false;
         self.laid_out_size = Some((width, height));
         Ok(())
+    }
+
+    /// Taffy's layout of the tree from `root` in a `width` × `height` window.
+    fn compute_from_root(&mut self, root: NodeId, width: f32, height: f32) -> Result<(), String> {
+        let text = &mut self.text;
+        let nodes = &self.entries;
+        let images = &self.images;
+        let videos = &self.video_frames;
+        let measure_calls = &mut self.measure_calls;
+        self.layout
+            .compute_layout_with_measure(
+                root,
+                Size {
+                    width: AvailableSpace::Definite(width),
+                    height: AvailableSpace::Definite(height),
+                },
+                |inputs, _, context, style, inline| {
+                    *measure_calls += 1;
+                    measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
+                },
+            )
+            .map_err(|e| e.to_string())
     }
 
     /// Marks the way from every changed entry up to the root (`subtree_dirty`), so a build
@@ -6444,6 +6449,75 @@ impl Tree {
             boxes.insert(id.clone(), layout_box);
         }
         boxes
+    }
+    /// `layout_boxes` with what devtools draw over a node (`detail`): its margin, border and
+    /// padding as laid out, and a grid container's track edges and in-flow items' areas from
+    /// the top-left corner of its border box. Taffy keeps no tracks, so the grid lays out once
+    /// more, with the way down to it, recording them; the boxes come out as they were.
+    pub fn layout_details(&mut self, ids: &[String]) -> serde_json::Map<String, Value> {
+        let round = |value: f32| (f64::from(value) * 100.0).round() / 100.0;
+        let sides = |rect: taffy::geometry::Rect<f32>| {
+            json!({"top":round(rect.top),"right":round(rect.right),"bottom":round(rect.bottom),"left":round(rect.left)})
+        };
+        let mut boxes = self.layout_boxes(ids);
+        for id in ids {
+            let Some(layout_id) = self.entries.get(id).and_then(|entry| entry.layout_id) else {
+                continue;
+            };
+            let Ok(layout) = self.layout.layout(layout_id) else {
+                continue;
+            };
+            let mut detail = json!({
+                "margin":sides(layout.margin), "border":sides(layout.border), "padding":sides(layout.padding)
+            });
+            let grid = self
+                .layout
+                .style(layout_id)
+                .is_ok_and(|style| style.display == Display::Grid);
+            if let Some(tracks) = grid.then(|| self.grid_tracks(layout_id)).flatten() {
+                detail["grid"] = tracks;
+            }
+            if let Some(layout_box) = boxes.get_mut(id) {
+                layout_box["detail"] = detail;
+            }
+        }
+        boxes
+    }
+    /// The grid `layout_id`'s tracks and items' areas (`layout_details`), from a layout of the
+    /// root with it marked dirty: the same inputs as the last layout, so the same boxes.
+    fn grid_tracks(&mut self, layout_id: NodeId) -> Option<Value> {
+        let (width, height) = self.laid_out_size?;
+        let root = self.entries.get(self.root_key())?.layout_id?;
+        self.layout.request_grid_tracks(Some(layout_id));
+        let computed = self
+            .layout
+            .mark_dirty(layout_id)
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.compute_from_root(root, width, height));
+        let tracks = self.layout.take_grid_tracks();
+        self.layout.request_grid_tracks(None);
+        computed.ok()?;
+        let tracks = tracks?;
+        let round = |value: f32| (f64::from(value) * 100.0).round() / 100.0;
+        let edges = |lines: &[taffy::geometry::Line<f32>]| {
+            lines
+                .iter()
+                .map(|line| json!([round(line.start), round(line.end)]))
+                .collect::<Vec<_>>()
+        };
+        let items: Vec<Value> = tracks
+            .items
+            .iter()
+            .filter_map(|(node, area)| {
+                let key = *self.layout.get_node_context(*node)?;
+                let entry = self.entries.get(key)?;
+                Some(json!({
+                    "id":entry.node.id, "x":round(area.left), "y":round(area.top),
+                    "width":round(area.right - area.left), "height":round(area.bottom - area.top)
+                }))
+            })
+            .collect();
+        Some(json!({"columns":edges(&tracks.columns), "rows":edges(&tracks.rows), "items":items}))
     }
     /// `size` events for nodes that asked for their size, like a ResizeObserver
     /// on the content box: sent on first layout and whenever it changes.

@@ -614,25 +614,44 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items };
 
+    // Tracks are stored in logical order. In RTL the physical offsets are assigned
+    // right-to-left, so an item's physical left edge is derived from its logical end
+    // line and its physical right edge from its logical start line.
+    let item_area = |item: &types::GridItem| Rect {
+        top: rows[item.row_indexes.start as usize + 1].offset,
+        bottom: rows[item.row_indexes.end as usize].offset,
+        left: if direction.is_rtl() {
+            columns[item.column_indexes.end as usize - 1].offset
+        } else {
+            columns[item.column_indexes.start as usize + 1].offset
+        },
+        right: if direction.is_rtl() {
+            columns[item.column_indexes.start as usize].offset
+        } else {
+            columns[item.column_indexes.end as usize].offset
+        },
+    };
+
+    // Tarve patch: a devtools overlay asked for this grid's tracks and item areas.
+    if tree.wants_grid_tracks(node) {
+        let edges = |tracks: &[GridTrack]| {
+            tracks
+                .iter()
+                .filter(|track| track.kind == types::GridTrackKind::Track)
+                .map(|track| Line { start: track.offset, end: track.offset + track.base_size })
+                .collect()
+        };
+        let tracks = GridTracks {
+            columns: edges(&columns),
+            rows: edges(&rows),
+            items: items.iter().map(|item| (item.node, item_area(item))).collect(),
+        };
+        tree.set_grid_tracks(node, tracks);
+    }
+
     // Position in-flow children (stored in items vector)
     for (index, item) in items.iter_mut().enumerate() {
-        // Tracks are stored in logical order. In RTL the physical offsets are assigned
-        // right-to-left, so an item's physical left edge is derived from its logical end
-        // line and its physical right edge from its logical start line.
-        let grid_area = Rect {
-            top: rows[item.row_indexes.start as usize + 1].offset,
-            bottom: rows[item.row_indexes.end as usize].offset,
-            left: if direction.is_rtl() {
-                columns[item.column_indexes.end as usize - 1].offset
-            } else {
-                columns[item.column_indexes.start as usize + 1].offset
-            },
-            right: if direction.is_rtl() {
-                columns[item.column_indexes.start as usize].offset
-            } else {
-                columns[item.column_indexes.end as usize].offset
-            },
-        };
+        let grid_area = item_area(item);
         #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
         let (overflow_contribution, y_position, height) = align_and_position_item(
             tree,
@@ -884,6 +903,18 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         scrollable_overflow_rect,
         Baselines::from_first(grid_container_baseline),
     )
+}
+
+/// Tarve patch: a grid's final tracks and its in-flow items' areas, from the top-left corner
+/// of its border box (`LayoutGridContainer::wants_grid_tracks`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GridTracks {
+    /// Each column's left and right edge, in logical order.
+    pub columns: Vec<Line<f32>>,
+    /// Each row's top and bottom edge.
+    pub rows: Vec<Line<f32>>,
+    /// Each in-flow item and its grid area (the tracks it spans, without the gaps around them).
+    pub items: Vec<(NodeId, Rect<f32>)>,
 }
 
 /// Information from the computation of grid

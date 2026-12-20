@@ -13,6 +13,9 @@ export type SvgNode =
   | readonly [SvgElementName, SvgAttributes]
   | readonly [SvgElementName, SvgAttributes, readonly (SvgNode | string)[]];
 export type Insets = number | { top?: number; right?: number; bottom?: number; left?: number };
+/** A padding side: px, or a percentage of the containing block's width (on every side, as in CSS). */
+export type PaddingSide = number | `${number}%` | ViewportLength;
+export type Paddings = PaddingSide | { top?: PaddingSide; right?: PaddingSide; bottom?: PaddingSide; left?: PaddingSide };
 /** A margin side: px, a percentage of the container, or `"auto"` (CSS auto margins centre a box or push it aside). */
 export type MarginSide = number | `${number}%` | "auto" | ViewportLength;
 export type Margins = MarginSide | { top?: MarginSide; right?: MarginSide; bottom?: MarginSide; left?: MarginSide };

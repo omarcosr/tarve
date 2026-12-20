@@ -6,7 +6,7 @@ export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4, contextMen
 export * from "./values";
 import type { STYLE_KEYS, STATE_STYLE_KEYS, RUN_STYLE_KEYS, STYLE_ENUMS, NUMERIC_MOTION_PROPERTIES, MOTION_PROPERTIES, MOTION_EASINGS } from "./generated/style-keys";
 export type { StyleKey, StateStyleKey, RunStyleKey } from "./generated/style-keys";
-import type { Length, NodeKind, Insets, Margins, CornerRadius, OutlineStyle, BorderStyle, TextShadow, Transform, BoxShadow, Gradient, UserSelect, TextDecoration, SyntaxTheme, TextHighlight } from "./values";
+import type { Length, NodeKind, Insets, Margins, Paddings, CornerRadius, OutlineStyle, BorderStyle, TextShadow, Transform, BoxShadow, Gradient, UserSelect, TextDecoration, SyntaxTheme, TextHighlight } from "./values";
 import type { NativeScene3d } from "./values";
 export type Renderer = "auto" | "gpu" | "cpu";
 /** Numeric properties: usable in `motionFrom` and AnimatePresence enter/exit values. */
@@ -222,7 +222,7 @@ export interface Style extends StateStyle {
   order?: number;
   /** CSS `row-gap` / `column-gap`; each falls back to `gap`. */
   rowGap?: number; columnGap?: number;
-  padding?: Insets; margin?: Margins; align?: "start" | "center" | "end" | "stretch" | "baseline" | "flex-start" | "flex-end";
+  padding?: Paddings; margin?: Margins; align?: "start" | "center" | "end" | "stretch" | "baseline" | "flex-start" | "flex-end";
   /** CSS `justify-content`: `around` and `evenly` are `space-around` / `space-evenly`. */
   justify?: "start" | "center" | "end" | "between" | "around" | "evenly" | "stretch" | "flex-start" | "flex-end";
   /** CSS `align-self`, `align-content`, `justify-items`, `justify-self`. */
@@ -1037,8 +1037,8 @@ export type NativeCommand =
    * selection; one undoable edit that sends `change` as typing does.
    */
   | { type: "replaceText"; id: string; text: string; start?: number; end?: number; selectMode?: SelectMode }
-  /** Lay the window out now and answer with these nodes' boxes (a synchronous layout read). */
-  | { type: "layout"; requestId: string; ids: string[] }
+  /** Lay the window out now and answer with these nodes' boxes (a synchronous layout read); `detail` adds `LayoutBox.detail`. */
+  | { type: "layout"; requestId: string; ids: string[]; detail?: boolean }
   | { type: "stats"; requestId: string; reset?: boolean }
   | { type: "resize"; width: number; height: number }
   | { type: "capture"; path: string; requestId: string }
@@ -1202,6 +1202,21 @@ export interface LayoutBox {
   width: number; height: number; x: number; y: number; borderWidth: number; borderHeight: number;
   /** A scroll area's offsets and how far each axis scrolls (DOM scrollTop, scrollHeight − clientHeight). */
   scrollX?: number; scrollY?: number; scrollMaxX?: number; scrollMaxY?: number;
+  /** With a `detail` layout request: what the devtools overlays draw. */
+  detail?: LayoutDetail;
+}
+export interface LayoutSides { top: number; right: number; bottom: number; left: number }
+/** A node's margin, border and padding as laid out, in px; a grid container's tracks and items' areas from the top-left corner of its border box. */
+export interface LayoutDetail {
+  margin: LayoutSides; border: LayoutSides; padding: LayoutSides;
+  grid?: {
+    /** Each column's left and right edge, in logical order. */
+    columns: [number, number][];
+    /** Each row's top and bottom edge. */
+    rows: [number, number][];
+    /** Each in-flow item's grid area: the tracks it spans, without the gaps around them. */
+    items: { id: string; x: number; y: number; width: number; height: number }[];
+  };
 }
 export interface NodeSnapshot {
   id: string; kind: NodeKind; x: number; y: number; width: number; height: number;

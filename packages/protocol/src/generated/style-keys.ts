@@ -372,7 +372,7 @@ export const STYLE_KEY_KINDS = {
   gap: "number",
   rowGap: "number",
   columnGap: "number",
-  padding: "insets",
+  padding: "paddings",
   margin: "margins",
   align: "enum",
   justify: "enum",

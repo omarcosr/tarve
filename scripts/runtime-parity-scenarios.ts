@@ -536,17 +536,25 @@ await parity(app, async () => {
   await wait(300);
   inspector.select("h:bump");
   await inspector.refreshBoxes();
+  await inspector.refreshDetail();
+  // A live style edit, and the box model overlay over the selected button.
+  const edited = inspector.editStyle("bump", "padding", "12");
+  // A refused edit says why in the checker's words, never a JavaScript engine's.
+  const refused = inspector.editStyle("bump", "boxShadow", "{ y: 2 }") ? "accepted" : inspector.state.editError;
+  await inspector.refreshBoxes();
+  await inspector.refreshDetail();
   // The event log shows wall-clock times: compare its count, not its rows.
   const events = inspector.state.eventsTotal;
   inspector.state.events = [];
   panel.update();
   await wait(500);
-  await stage(app, "app");
+  const overlays = (await stage(app, "app")).nodes.filter((n: any) => n.id.startsWith("__tarve-inspector-selection-")).map((n: any) => n.id.replace(/-\d+$/, "")).sort();
   await stage(panel, "inspector");
   const texts = (await panel.inspect()).nodes.map((n: any) => n.text).filter(Boolean).join("\n");
   return {
-    tree: /<Counter>/.test(texts), renders: /×2/.test(texts), style: /Style \(resolved\)/.test(texts),
+    tree: /<Counter>/.test(texts), renders: /×2/.test(texts), style: /Computed style/.test(texts),
     selected: inspector.state.selected, layout: !!inspector.state.layout, events,
+    edited, refused, marked: /padding \*/.test(texts), padding: inspector.state.detail?.boxes.bump?.detail?.padding, overlays: [...new Set(overlays)],
   };
 });
 `,

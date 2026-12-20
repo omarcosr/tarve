@@ -106,6 +106,8 @@ pub use crate::compute::compute_flexbox_layout;
 #[cfg(feature = "grid")]
 #[doc(inline)]
 pub use crate::compute::compute_grid_layout;
+#[cfg(feature = "grid")]
+pub use crate::compute::GridTracks;
 #[cfg(feature = "detailed_layout_info")]
 pub use crate::compute::detailed_info::*;
 #[doc(inline)]
