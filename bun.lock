@@ -113,6 +113,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/gamepad": {
+      "name": "@tarve/plugin-gamepad",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/maps": {
       "name": "@tarve/plugin-maps",
       "version": "0.16.0",
@@ -212,6 +219,8 @@
     "@tarve/mcp": ["@tarve/mcp@workspace:packages/mcp"],
 
     "@tarve/plugin-audio-capture": ["@tarve/plugin-audio-capture@workspace:plugins/audio-capture"],
+
+    "@tarve/plugin-gamepad": ["@tarve/plugin-gamepad@workspace:plugins/gamepad"],
 
     "@tarve/plugin-maps": ["@tarve/plugin-maps@workspace:plugins/maps"],
 
