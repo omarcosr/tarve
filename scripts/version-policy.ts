@@ -17,6 +17,7 @@ export interface ProductVersionState {
   transitions: string;
   test: string;
   mcp: string;
+  updateUi: string;
   createTarve: string;
   pluginVideoRender: string;
   pluginCamera: string;
@@ -34,6 +35,7 @@ export interface ProductVersionState {
   bunTransitions: string;
   bunTest: string;
   bunMcp: string;
+  bunUpdateUi: string;
   bunCreateTarve: string;
   bunPluginVideoRender: string;
   native: string;
@@ -161,6 +163,7 @@ const MANIFESTS = [
   { path: "packages/transitions", key: "transitions", lock: "bunTransitions" },
   { path: "packages/test", key: "test", lock: "bunTest" },
   { path: "packages/mcp", key: "mcp", lock: "bunMcp" },
+  { path: "packages/update-ui", key: "updateUi", lock: "bunUpdateUi" },
   { path: "packages/create-tarve", key: "createTarve", lock: "bunCreateTarve" },
   { path: "plugins/video-render", key: "pluginVideoRender", lock: "bunPluginVideoRender" },
   // Plugins are not workspaces: bun.lock has no entry for them.

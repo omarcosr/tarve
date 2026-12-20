@@ -152,6 +152,36 @@ test("downloadUpdate rejects tampered, short, oversized and non-executable files
   expect(readFileSync(await attempt(body))).toEqual(body);
 });
 
+test("downloadUpdate rejects when it cannot create its file, without an unhandled stream error", async () => {
+  const body = native("payload");
+  const update: Update = { kind: "executable", url: "https://cdn.test/a.bin", sha256: sha(body), size: body.length, version: "2.0.0", currentVersion: "1.0.0", pubDate: "", platform: host };
+  await expect(downloadUpdate(update, { path: join(dir, "no such folder", "dl"), fetch: serve({ "a.bin": body }) })).rejects.toThrow("ENOENT");
+});
+
+test("downloadUpdate leaves no file when the body fails before its first byte", async () => {
+  const body = native("payload");
+  const update: Update = { kind: "executable", url: "https://cdn.test/a.bin", sha256: sha(body), size: body.length, version: "2.0.0", currentVersion: "1.0.0", pubDate: "", platform: host };
+  const path = join(dir, "reset.download");
+  const reset = (async () => new Response(new ReadableStream({ start(controller) { controller.error(new Error("connection reset")); } }), {
+    headers: { "content-length": String(body.length) },
+  })) as unknown as typeof fetch;
+  // The download's file stream, to wait for it to close however the download ended.
+  const create = fs.createWriteStream;
+  let closed: Promise<unknown> | undefined;
+  const streams = spyOn(fs, "createWriteStream").mockImplementation(((...args: Parameters<typeof fs.createWriteStream>) => {
+    const stream = create(...args);
+    closed = new Promise(resolve => stream.once("close", resolve));
+    return stream;
+  }) as typeof fs.createWriteStream);
+  try {
+    await expect(downloadUpdate(update, { path, fetch: reset })).rejects.toThrow("connection reset");
+  } finally {
+    streams.mockRestore();
+  }
+  await closed;
+  expect(existsSync(path)).toBe(false);
+});
+
 test("installUpdate refuses runtimes, missing files and non-executables", () => {
   const installed = join(dir, "Keep.exe");
   writeFileSync(installed, native("keep"));

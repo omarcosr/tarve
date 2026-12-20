@@ -54,9 +54,9 @@ const svelteName = `tarve-svelte-${policy.version}.tgz`;
 await run([bun, "pm", "pack", "--ignore-scripts", "--destination", join(root, "dist")], join(root, "packages/svelte"));
 const svelte = join(root, "dist", svelteName);
 
-// @tarve/router, @tarve/ui-extra, @tarve/documents, @tarve/transitions, @tarve/test and create-tarve ship
-// their sources as-is too; the docs tell users to install them, so every release publishes them with
-// @tarve/core.
+// @tarve/router, @tarve/ui-extra, @tarve/documents, @tarve/transitions, @tarve/test, @tarve/update-ui and
+// create-tarve ship their sources as-is too; the docs tell users to install them, so every release
+// publishes them with @tarve/core.
 // @tarve/mcp also ships dist/ (its bin, for Node.js), built here: packing ignores scripts.
 await run([bun, "packages/mcp/build.ts"]);
 // Official plugins ship their native library for each target (package.json `tarve.native`):
@@ -69,6 +69,7 @@ const extras = [
   { name: "@tarve/transitions", dir: "packages/transitions", file: `tarve-transitions-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/router"] },
   { name: "@tarve/test", dir: "packages/test", file: `tarve-test-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/headless"] },
   { name: "@tarve/mcp", dir: "packages/mcp", file: `tarve-mcp-${policy.version}.tgz`, peers: ["@tarve/core"] },
+  { name: "@tarve/update-ui", dir: "packages/update-ui", file: `tarve-update-ui-${policy.version}.tgz`, peers: ["@tarve/core"] },
   { name: "create-tarve", dir: "packages/create-tarve", file: `create-tarve-${policy.version}.tgz`, peers: [] },
   { name: "@tarve/plugin-video-render", dir: "plugins/video-render", file: `tarve-plugin-video-render-${policy.version}.tgz`, peers: ["@tarve/core", "@tarve/headless"] },
 ] as const;

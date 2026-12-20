@@ -877,6 +877,89 @@ func TestMenuBarAndToastsReachEveryKindOfRoot(t *testing.T) {
 	}
 }
 
+// ReportError hands an error to OnError as the app's own: source "app", or "listener" when given,
+// then the event after a colon.
+func TestReportErrorReachesOnError(t *testing.T) {
+	reported := make(chan string, 3)
+	a, _ := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{OnError: func(source string, err error) {
+		reported <- source + ": " + err.Error()
+	}}, nil)
+	for _, err := range []error{
+		a.ReportError(errors.New("disk full"), ReportErrorOptions{Event: "update-ui:saveSettings"}),
+		a.ReportError(errors.New("a listener broke"), ReportErrorOptions{Source: "listener", Event: "updates"}),
+		a.ReportError(errors.New("plain"), ReportErrorOptions{Source: "app"}),
+	} {
+		if err != nil {
+			t.Fatalf("ReportError returned %v", err)
+		}
+	}
+	got := []string{receive(t, reported, "a report"), receive(t, reported, "a report"), receive(t, reported, "a report")}
+	want := []string{"app:update-ui:saveSettings: disk full", "listener:updates: a listener broke", "app: plain"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OnError heard %q, want %q", got, want)
+	}
+}
+
+// ReportError with any other source returns an error and reports nothing: OnError does not hear
+// it, and in dev mode the overlay that is up still shows the next real error.
+func TestReportErrorRefusesOtherSources(t *testing.T) {
+	dev := true
+	failure := ""
+	var heard sync.Mutex
+	var reported []string
+	a, _ := liveApp(t, func() Child {
+		if failure != "" {
+			panic(failure)
+		}
+		return Window(Props{"title": "t"})
+	}, Options{Dev: &dev, OnError: func(source string, err error) {
+		heard.Lock()
+		defer heard.Unlock()
+		reported = append(reported, source+": "+err.Error())
+	}}, nil)
+	// shown is the error the overlay shows, "" while none is up.
+	shown := func() string {
+		var message string
+		onApp(t, a, func() {})
+		onApp(t, a, func() {
+			a.Flush()
+			for _, node := range a.committed.Nodes {
+				if text, _ := node.F["text"].(string); strings.HasPrefix(text, "Error: ") {
+					message = strings.TrimPrefix(text, "Error: ")
+				}
+			}
+		})
+		return message
+	}
+	onApp(t, a, func() {
+		failure = "a render bug"
+		a.Update()
+	})
+	if got := shown(); got != "a render bug" {
+		t.Fatalf("the overlay shows %q, want the render panic", got)
+	}
+	onApp(t, a, func() {
+		for _, source := range []string{"render", "native", "process", "startup", "event-handler"} {
+			if err := a.ReportError(errors.New("claims to be "+source), ReportErrorOptions{Source: source}); err == nil {
+				t.Errorf("ReportError with source %q returned no error", source)
+			}
+		}
+		if err := a.ReportError(errors.New("a listener broke"), ReportErrorOptions{Source: "listener"}); err != nil {
+			t.Errorf("ReportError with source \"listener\" returned %v", err)
+		}
+	})
+	if got := shown(); got != "a listener broke" {
+		t.Fatalf("after the refused reports the overlay shows %q, want the listener's error", got)
+	}
+	heard.Lock()
+	defer heard.Unlock()
+	for _, report := range reported {
+		if strings.Contains(report, "claims to be") {
+			t.Fatalf("OnError heard %q", report)
+		}
+	}
+}
+
 // In dev mode an error reported on another goroutine (a listener's, a request's) puts the error
 // overlay up through the app goroutine.
 func TestDevErrorFromAnotherGoroutineShowsTheOverlay(t *testing.T) {

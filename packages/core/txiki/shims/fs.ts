@@ -2,7 +2,7 @@
  * Synchronous node:fs over the C runtime, through tjs:ffi: txiki.js only has an
  * asynchronous file API, and the core reads icons, fonts and assets synchronously.
  */
-import { dlopen, read as readMemory } from "tjs:ffi";
+import { dlopen, errno, read as readMemory } from "tjs:ffi";
 import { Buffer } from "./buffer";
 import { EventEmitter } from "./events";
 
@@ -39,6 +39,8 @@ function load() {
     }).symbols;
     const kernel = dlopen("kernel32.dll", {
       MoveFileExW: { args: ["buffer", "buffer", "u32"], returns: "i32" },
+      CreateHardLinkW: { args: ["buffer", "buffer", "u64"], returns: "i32" },
+      GetLastError: { args: [], returns: "u32" },
       FindFirstFileW: { args: ["buffer", "buffer"], returns: "ptr" },
       FindNextFileW: { args: ["ptr", "buffer"], returns: "i32" },
       FindClose: { args: ["ptr"], returns: "i32" },
@@ -69,6 +71,8 @@ function load() {
       rmdir: (path: string) => c._wrmdir(wide(path)),
       // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED, like Node's renameSync.
       rename: (from: string, to: string) => kernel.MoveFileExW(wide(from), wide(to), 3) !== 0 ? 0 : -1,
+      /** 0, or the Windows error. */
+      link: (existing: string, path: string): number => kernel.CreateHardLinkW(wide(path), wide(existing), 0) !== 0 ? 0 : kernel.GetLastError(),
       chmod: (_path: string, _mode: number) => 0,
       // WIN32_FIND_DATAW: dwFileAttributes at 0, cFileName (WCHAR[260]) at 44.
       readdir(path: string): { name: string; directory: boolean }[] | undefined {
@@ -101,6 +105,7 @@ function load() {
     remove: { args: ["string"], returns: "i32" },
     rmdir: { args: ["string"], returns: "i32" },
     rename: { args: ["string", "string"], returns: "i32" },
+    link: { args: ["string", "string"], returns: "i32" },
     chmod: { args: ["string", "u32"], returns: "i32" },
     opendir: { args: ["string"], returns: "ptr" },
     readdir: { args: ["ptr"], returns: "ptr" },
@@ -138,6 +143,8 @@ function load() {
     },
     mkdir: (path: string) => c.mkdir(path, 0o777),
     remove: c.remove, rmdir: c.rmdir, rename: c.rename,
+    /** 0, or the errno. */
+    link: (existing: string, path: string): number => c.link(existing, path) === 0 ? 0 : errno(),
     chmod: c.chmod,
     // x86-64 and arm64 glibc struct dirent: d_type a u8 at 18, d_name (NUL-terminated) at 19.
     readdir(path: string): { name: string; directory: boolean }[] | undefined {
@@ -165,9 +172,15 @@ function load() {
 let native: ReturnType<typeof load> | undefined;
 const crt = () => (native ??= load());
 
-function failure(code: string, syscall: string, path: string): Error {
-  return Object.assign(new Error(`${code}: ${syscall} '${path}'`), { code, syscall, path });
+function failure(code: string, syscall: string, path: string, dest?: string): Error {
+  const error = new Error(`${code}: ${syscall} '${path}'${dest === undefined ? "" : ` -> '${dest}'`}`);
+  return Object.assign(error, { code, syscall, path }, dest === undefined ? {} : { dest });
 }
+
+/** libuv's names for the errors a link gets (uv_translate_sys_error on Windows, errno on Linux), as Node.js reports them. */
+const LINK_ERRORS: Record<number, string> = windows
+  ? { 2: "ENOENT", 3: "ENOENT", 5: "EPERM", 17: "EXDEV", 19: "EROFS", 32: "EBUSY", 80: "EEXIST", 112: "ENOSPC", 123: "ENOENT", 183: "EEXIST", 206: "ENAMETOOLONG", 1142: "EMLINK" }
+  : { 1: "EPERM", 2: "ENOENT", 5: "EIO", 13: "EACCES", 17: "EEXIST", 18: "EXDEV", 20: "ENOTDIR", 28: "ENOSPC", 30: "EROFS", 31: "EMLINK", 36: "ENAMETOOLONG", 40: "ELOOP" };
 
 function isNull(pointer: unknown): boolean {
   return pointer == null || pointer === 0 || pointer === 0n || (typeof pointer === "object" && (pointer as { isNull?: boolean }).isNull === true);
@@ -299,6 +312,12 @@ export function chmodSync(path: string, mode: number): void {
 
 export function unlinkSync(path: string): void {
   if (crt().remove(path) !== 0) throw failure("ENOENT", "unlink", path);
+}
+
+/** A hard link `path` to `existing` (the updater keeps the running executable this way). */
+export function linkSync(existing: string, path: string): void {
+  const code = crt().link(existing, path);
+  if (code !== 0) throw failure(LINK_ERRORS[code] ?? "EIO", "link", existing, path);
 }
 
 /** node:fs.constants: the access modes (the same numbers on every platform) and COPYFILE_EXCL. */
@@ -453,6 +472,6 @@ export function createWriteStream(path: string, options?: { flags?: string; mode
 }
 
 export default {
-  accessSync, chmodSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  accessSync, chmodSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync, WriteStream,
 };

@@ -37,7 +37,7 @@ its components: `Window`, `TitleBar` (glass too), `View`, `Row`, `Column`, `Pres
 `Button`, `Input`, `Switch`, `Toggle`, `ToggleGroup` and `Select`, `<canvas>` with an HTML 2D context
 (`Canvas`, `App.Canvas(id)`, `Path2D`, `ImageData`), `<surface>` (`App.Surface`) and `<scene>`; plus the
 app API of `AppHandle` (windows: `OpenWindow`, bounds, opacity, AppBar, screens, focus and full screen;
-`RequestAnimationFrame`, `OnBack`, `Remount`, `Capture`, `Stats`/`Performance`, notifications, share,
+`RequestAnimationFrame`, `OnBack`, `Remount`, `ReportError`, `Capture`, `Stats`/`Performance`, notifications, share,
 location, biometric authentication, dictation, keep-alive, secure store, `app.Clipboard()` (text, HTML,
 images and file lists, sensitive writes and `OnChange`, as `app.clipboard` in TSX), web sign-in,
 `OnOpenUrl`/`OnOpenFiles`, `MenuBar` (drawn or native), `TextField`, tray icons with `ID`s, `Rect()` and right

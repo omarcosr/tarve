@@ -456,28 +456,52 @@ async function fetchVerified(url: string, path: string, size: number, sha256: st
   }
   const hash = createHash("sha256");
   const out = createWriteStream(path, { mode });
+  // The stream's errors fail the download: unheard, an 'error' event (an open that failed, a write
+  // still under way when the download stops) would end the process.
+  let failure: Error | undefined;
+  let closed = false;
+  out.on("error", error => { failure ??= error; });
+  const close = new Promise<void>(resolve => out.on("close", () => { closed = true; resolve(); }));
+  /** Waits for `event` (or an error) of the stream; throws its error. */
+  const streamEvent = async (event: string) => {
+    await new Promise<void>(resolve => {
+      const done = () => {
+        out.off(event, done);
+        out.off("error", done);
+        resolve();
+      };
+      out.on(event, done);
+      out.on("error", done);
+    });
+    if (failure) throw failure;
+  };
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let received = 0;
   try {
-    const reader = response.body.getReader();
+    // Open before the first byte: a stream destroyed while it opens creates the file after the removal below.
+    await streamEvent("open");
+    reader = response.body.getReader();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       received += value.byteLength;
-      if (received > size) {
-        await reader.cancel();
-        throw new Error("Update download is larger than the manifest says");
-      }
+      if (received > size) throw new Error("Update download is larger than the manifest says");
       hash.update(value);
-      if (!out.write(value)) await new Promise(resolve => out.once("drain", resolve));
+      if (!out.write(value)) await streamEvent("drain");
+      if (failure) throw failure;
       options.onProgress?.(received, size);
     }
     await new Promise<void>((resolve, reject) => out.end((error?: Error | null) => error ? reject(error) : resolve()));
+    if (failure) throw failure;
     if (received !== size) throw new Error("Update download is incomplete");
     if (hash.digest("hex") !== sha256.toLowerCase()) throw new Error("Update download failed its SHA-256 check");
     // On disk before anything renames it into place.
     await syncFileAsync(path);
   } catch (error) {
+    void (reader ?? response.body).cancel().catch(() => {});
     out.destroy();
+    // Closed first: Windows keeps a file being deleted while a handle to it is open, and a new download to it would fail.
+    if (!closed) await close;
     rmSync(path, { force: true });
     throw error;
   }
