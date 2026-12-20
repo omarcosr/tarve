@@ -1,5 +1,5 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
-export const NATIVE_ABI_VERSION = 14;
+export const NATIVE_ABI_VERSION = 15;
 export const PROTOCOL_VERSION = 73;
 /** Bits of `NativeNode.pointerHandlers`. */
 export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4, contextMenu: 8 } as const;

@@ -27,7 +27,7 @@ import (
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
 const (
 	ProtocolVersion  = 73
-	NativeABIVersion = 14
+	NativeABIVersion = 15
 )
 
 // AppIdentity names the app in media controls, notifications and the taskbar (Windows AppUserModelID).
