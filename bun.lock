@@ -131,6 +131,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/background-tasks": {
+      "name": "@tarve/plugin-background-tasks",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/camera": {
       "name": "@tarve/plugin-camera",
       "version": "0.16.0",
@@ -272,6 +279,8 @@
     "@tarve/mcp": ["@tarve/mcp@workspace:packages/mcp"],
 
     "@tarve/plugin-audio-capture": ["@tarve/plugin-audio-capture@workspace:plugins/audio-capture"],
+
+    "@tarve/plugin-background-tasks": ["@tarve/plugin-background-tasks@workspace:plugins/background-tasks"],
 
     "@tarve/plugin-camera": ["@tarve/plugin-camera@workspace:plugins/camera"],
 
