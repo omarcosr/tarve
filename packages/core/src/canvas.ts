@@ -417,6 +417,21 @@ function measureNative(font: FontSpec, text: string, style: TextStyle = PLAIN_TE
   const key = `${font.size}|${font.weight}|${font.italic ? 1 : 0}|${style.join()}|${font.family}|${text}`;
   const known = measured.get(key);
   if (known) return known;
+  const metrics = measureUncached(font, text, style);
+  if (measured.size >= 4096) measured.clear();
+  measured.set(key, metrics);
+  return metrics;
+}
+
+/**
+ * How wide `text` lays out in `family` at `size` px and `weight`, as a `Text` of it does: its
+ * advance, shaped natively. Not kept: a column's thousands of values would push out a canvas's.
+ */
+export function textAdvance(text: string, size: number, weight: number, family: string): number {
+  return measureUncached({ size, weight, italic: false, family, smallCaps: false, stretch: "normal" }, text, PLAIN_TEXT)[0]!;
+}
+
+function measureUncached(font: FontSpec, text: string, style: TextStyle): Float32Array {
   const family = encoder.encode(font.family);
   const body = encoder.encode(text);
   const padded = (family.length + 3) & ~3;
@@ -434,10 +449,7 @@ function measureNative(font: FontSpec, text: string, style: TextStyle = PLAIN_TE
   input.set(body, 32 + padded);
   const out = new Uint8Array(28);
   if (canvasMeasureSymbol()(input, input.length, out) !== 0) throw new Error(`measureText failed for font ${JSON.stringify(font.family)}`);
-  const metrics = new Float32Array(out.buffer);
-  if (measured.size >= 4096) measured.clear();
-  measured.set(key, metrics);
-  return metrics;
+  return new Float32Array(out.buffer);
 }
 
 /** The font's ascent and descent scaled to sum to its size: the em box `top`, `middle` and `bottom` sit on. */

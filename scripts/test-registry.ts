@@ -73,6 +73,8 @@ export const SCENARIOS: Scenario[] = [
   bun("diff-example", "scripts/smoke-diff-example.ts", ["ui", "examples"], ex),
   bun("studio", "scripts/smoke-studio.tsx", ["ui", "examples"], { ...ex, script: "smoke:studio" }),
   bun("slider", "scripts/smoke-slider.tsx", ["ui", "controls"], { script: "smoke:slider" }),
+  // SendInput's drags, double clicks and keys, which only reach the foreground window.
+  bun("data-grid", "scripts/smoke-data-grid.tsx", ["ui", "controls", "os-input"], { platforms: WIN, foreground: true, script: "smoke:data-grid" }),
   bun("motion", "scripts/smoke-motion.tsx", ["ui", "motion"], { script: "smoke:motion" }),
   // Text
   bun("rich-content", "scripts/smoke-rich-content.ts", ["text", "ui"], { script: "smoke:rich-content" }),

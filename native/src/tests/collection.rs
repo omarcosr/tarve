@@ -47,6 +47,28 @@ fn text_typed_on_an_item_reaches_its_collection_as_one_string_until_half_a_secon
 }
 
 #[test]
+fn a_key_that_types_nothing_a_press_or_focus_coming_into_a_field_ends_the_type_ahead_string() {
+    let mut tree = type_ahead_list();
+    let _ = tree.focus("ant");
+    tree.set_input_time(Some(1_000.0));
+    assert_eq!(tree.type_text("5"), vec![type_ahead("5", "ant")]);
+    // A grid's edit taking the text into its field, and back.
+    let _ = tree.focus("field");
+    let _ = tree.focus("ant");
+    assert_eq!(tree.type_text("6"), vec![type_ahead("6", "ant")]);
+    tree.key("Enter");
+    assert_eq!(tree.type_text("7"), vec![type_ahead("7", "ant")]);
+    tree.pointer_move(10.0, 30.0);
+    tree.pointer_down();
+    tree.pointer_up();
+    assert_eq!(tree.focused.as_deref(), Some("bee"));
+    assert_eq!(tree.type_text("8"), vec![type_ahead("8", "bee")]);
+    // Focus moving to the item the string names keeps it going.
+    let _ = tree.focus("ant");
+    assert_eq!(tree.type_text("9"), vec![type_ahead("89", "ant")]);
+}
+
+#[test]
 fn space_or_shift_space_while_a_string_is_typed_is_part_of_it_and_otherwise_presses_the_item() {
     for space in ["Space", "ShiftSpace"] {
         let mut tree = type_ahead_list();

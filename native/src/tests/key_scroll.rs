@@ -88,6 +88,9 @@ fn the_window_keys_take_the_names_the_tree_scrolls_by() {
         Some("ShiftEnd")
     );
     assert_eq!(named(NamedKey::Escape, none), None);
+    // A grid's edit key, alone.
+    assert_eq!(named(NamedKey::F2, none), Some("F2"));
+    assert_eq!(named(NamedKey::F2, ModifiersState::CONTROL), None);
 }
 
 #[test]

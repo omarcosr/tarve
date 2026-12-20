@@ -426,6 +426,25 @@ export const fixtures: Record<string, () => unknown> = {
       <DataGrid columns={[{ key: "x", header: "X" }]} rows={[]} rowKey={(_, index) => index} />
     </Window>
   ),
+  dataGrid: () => {
+    const rows = [{ id: 1, name: "alpha", size: 3 }, { id: 2, name: "beta", size: 10 }, { id: 3, name: "Gamma", size: 2 }];
+    return (
+      <Window title="data grid" width={800} height={600}>
+        <DataGrid id="wide" height={160} rowHeight={30} rowKey={row => row.id} rows={rows} selectionMode="single" selectedKeys={[2]}
+          sort={{ column: "name", direction: "asc" }}
+          columns={[
+            { key: "size", header: "Size", width: 70, frozen: "end", align: "end" },
+            { key: "name", header: "Name", width: 120, frozen: "start", sortable: true, resizable: true, minWidth: 60, maxWidth: 300 },
+            { key: "id", header: "Id", reorderable: true },
+            { key: "note", header: "Note", width: 200, resizable: true, reorderable: true },
+          ]} />
+        <DataGrid id="edit" height={160} rowHeight={30} rowKey={row => row.id} rows={rows} selectionMode="multiple" selectedKeys={[1]}
+          style={{ textDirection: "rtl" }}
+          columns={[{ key: "name", header: "Name", editable: true, frozen: "start", width: 100 }, { key: "size", header: "Size", sortable: true }]} />
+        <DataGrid height={120} rowKey={(row: { id: number }) => row.id} rows={[]} columns={[{ key: "name", header: "Name", width: 90, resizable: true }]} />
+      </Window>
+    );
+  },
   misc: () => (
     <Window title="misc" width={800} height={600}>
       <Portal id="layer"><Text>Over</Text></Portal>

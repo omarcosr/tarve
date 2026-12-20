@@ -1003,9 +1003,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
   function renderQueuedUpdate(): void {
     queued = false;
-    // The focus request of the handler behind this render: applied only if it commits, so a
-    // render that throws does not leave it for a later, unrelated commit.
-    const requestedFocus = takeFocusRequest(renderScope);
+    // The focus request of the handler behind this render, and then one a component made as it
+    // rendered (a grid whose edited row went), which wins: applied only if the render commits, so
+    // a render that throws does not leave them for a later, unrelated commit.
+    const handlerFocus = takeFocusRequest(renderScope);
     if (ended || closing || !committed || !observed) return;
     const updateStarted = performance.now();
 
@@ -1016,11 +1017,13 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         throw new Error("Adding or removing TitleBar after the native window has been created is not supported. Recreate the Window instead.");
       }
     } catch (error) {
+      takeFocusRequest(renderScope);
       abandonLifecycle();
       reportError(error, { source: "render", event: "update" });
       restoreCommitted();
       return;
     }
+    const requestedFocus = takeFocusRequest(renderScope) ?? handlerFocus;
 
     // Nodes whose text alone changed go first, set in place as signals set them
     // (reconciliationCommands): a frame native draws between the two never shows the rest without them.
@@ -1509,7 +1512,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       last = id;
     }
     // Several appeared together: the last one in document order wins, as in a browser.
-    // A component's focus request (made by the handler behind this commit) comes after them.
+    // A component's focus request (made by the handler behind this commit or as it rendered) comes after them.
     if (requested !== undefined && committed.nodes.has(requested)) last = requested;
     if (last !== undefined) sendInternal({ type: "focus", id: last }, { source: "bridge", event: "autoFocus", targetId: last });
   }

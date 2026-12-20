@@ -821,6 +821,8 @@ pub(crate) fn key_name(key: &Key, modifiers: ModifiersState, mac: bool) -> Optio
         }
         Key::Named(NamedKey::ContextMenu) => "ContextMenu",
         Key::Named(NamedKey::F10) if modifiers == ModifiersState::SHIFT => "ContextMenu",
+        // A grid's edit key (WAI-ARIA): its focused cell gets it (`Tree::key`).
+        Key::Named(NamedKey::F2) if modifiers.is_empty() => "F2",
         Key::Character(value) if edit_command && value.eq_ignore_ascii_case("a") => "SelectAll",
         Key::Character(value) if edit_command && value.eq_ignore_ascii_case("z") => {
             pick("Redo", "Undo")

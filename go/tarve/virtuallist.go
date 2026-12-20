@@ -77,8 +77,13 @@ func viewportStyle(style S, height float64, fill bool) S {
 // VirtualList renders only the rows in view.
 // Props: id, count (item count), itemHeight (fixed) or estimatedItemHeight (variable), height (unset: fills its parent),
 // offset, overscan (2), keyForItem func(int) any, renderItem func(int) Child, header Child and headerHeight
-// (fixed lists: a header that stays at the top while the rows scroll under it),
-// onScroll func(offset, max float64, info ScrollInfo), alignment, followTail, style; other props go to the Scroll.
+// (fixed lists: a header that stays at the top while the rows scroll under it), contentWidth (fixed
+// lists: the rows' and header's width in px, the list scrolling sideways too while they are wider
+// than it and filled by them while narrower; a sideways scroll alone paints natively and calls no
+// onScroll), keepMounted (fixed lists: the index of an item kept
+// mounted while it is out of view, parked out of sight, so what it holds, an edit under way or the
+// focus, stays as the list scrolls), onScroll func(offset, max float64, info ScrollInfo),
+// alignment, followTail, style; other props go to the Scroll.
 // typeAheadLabel func(int) string with itemFocusId func(int) string: typing while an item has focus
 // moves it to the next item, mounted or not, whose name (typeAheadLabel; "" skips the item, a
 // disabled one) starts with the text, as TypeAheadMatch finds it; itemFocusId names the node in an
@@ -126,7 +131,7 @@ func listRest(p Props) Props {
 	for k, v := range p {
 		switch k {
 		case "count", "itemHeight", "estimatedItemHeight", "height", "offset", "overscan", "keyForItem", "renderItem", "onScroll", "alignment", "followTail", "header", "headerHeight", "style",
-			"typeAheadLabel", "itemFocusId":
+			"typeAheadLabel", "itemFocusId", "contentWidth", "keepMounted":
 		default:
 			rest[k] = v
 		}
@@ -185,6 +190,10 @@ func fixedVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 	if headerHeight < 0 {
 		panic("tarve: VirtualList requires a nonnegative headerHeight")
 	}
+	contentWidth, wide := num(p["contentWidth"])
+	if wide && (!finite(contentWidth) || contentWidth < 0) {
+		panic("tarve: VirtualList contentWidth must be a nonnegative number")
+	}
 	keyFor, _ := p["keyForItem"].(func(int) any)
 	render, _ := p["renderItem"].(func(int) Child)
 	total := headerHeight + float64(count)*itemHeight
@@ -201,35 +210,65 @@ func fixedVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 	} else {
 		children = append(children, nil)
 	}
-	for i := start; i < end; i++ {
+	row := func(i int) *VNode {
 		var key any = i
 		if keyFor != nil {
 			key = keyFor(i)
 		}
-		children = append(children, Row(Props{"key": key, "style": S{"width": "100%", "height": itemHeight, "shrink": 0}, "children": render(i)}))
+		return Row(Props{"key": key, "style": S{"width": "100%", "height": itemHeight, "shrink": 0}, "children": render(i)})
+	}
+	for i := start; i < end; i++ {
+		children = append(children, row(i))
 	}
 	if end < count {
 		children = append(children, Row(Props{"key": "after", "style": S{"height": float64(count-end) * itemHeight, "shrink": 0}}))
 	} else {
 		children = append(children, nil)
 	}
+	if k, ok := num(p["keepMounted"]); ok && k == math.Trunc(k) && k >= 0 && int(k) < count && (int(k) < start || int(k) >= end) {
+		children = append(children, parkedRow(row(int(k))))
+	} else {
+		children = append(children, nil)
+	}
 	q := listRest(p)
 	q["onScroll"] = p["onScroll"]
-	// An item out of view scrolls in, as focus would scroll it: the least that shows it, which the
-	// offset the owner keeps takes before the item is focused.
+	onScroll, _ := p["onScroll"].(func(float64, float64, ScrollInfo))
 	if onTypeAhead := listTypeAhead(scope, p, count, start, end, -1, func(index int) {
-		top := float64(index) * itemHeight
-		next := math.Min(math.Max(scroll, headerHeight+top+itemHeight-height), top)
-		if onScroll, ok := p["onScroll"].(func(float64, float64, ScrollInfo)); ok && next != scroll {
-			onScroll(next, math.Max(0, total-height), ScrollInfo{Source: "program"})
-		}
+		revealFixedItem(count, index, itemHeight, height, offset, headerHeight, onScroll)
 	}); onTypeAhead != nil {
 		q["onTypeAhead"] = onTypeAhead
 	}
 	q["control"] = S{"role": "virtualList", "value": scroll}
 	q["style"] = viewportStyle(styleOf(p), height, fill)
-	q["children"] = Column(Props{"style": S{"width": "100%"}, "children": children})
+	inner := S{"width": "100%"}
+	if wide {
+		q["orientation"] = "both"
+		inner = S{"width": contentWidth, "minWidth": "100%"}
+	}
+	q["children"] = Column(Props{"style": inner, "children": children})
 	return Scroll(q)
+}
+
+// parkedRow is row mounted out of sight, out of the flow (variableVirtualList's retained row, a
+// fixed list's keepMounted one).
+func parkedRow(r *VNode) *VNode {
+	r.Props = copyProps(r.Props)
+	r.Props["style"] = merge(styleOf(r.Props), S{"position": "absolute", "top": -1_000_000, "left": 0, "width": "100%", "shrink": 0})
+	return r
+}
+
+// revealFixedItem scrolls item index of a fixed-height list of count items into view as focus
+// would: the least that shows it below the header, which the offset the owner keeps takes before
+// the item is focused. It returns that offset.
+func revealFixedItem(count, index int, itemHeight, height, offset, headerHeight float64, onScroll func(float64, float64, ScrollInfo)) float64 {
+	total := headerHeight + float64(count)*itemHeight
+	scroll := math.Min(offset, math.Max(0, total-height))
+	top := float64(index) * itemHeight
+	next := math.Min(math.Max(scroll, headerHeight+top+itemHeight-height), top)
+	if onScroll != nil && next != scroll {
+		onScroll(next, math.Max(0, total-height), ScrollInfo{Source: "program"})
+	}
+	return next
 }
 
 func (s *variableListStore) state(id string, epoch int) *variableListState {
@@ -378,10 +417,7 @@ func variableVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 	retainedKey, retained := "", -1
 	if i, ok := unique[st.focusedKey]; ok && st.focusedKey != "" && (i < start || i >= end) {
 		retainedKey, retained = st.focusedKey, i
-		r := row(i)
-		r.Props = copyProps(r.Props)
-		r.Props["style"] = merge(styleOf(r.Props), S{"position": "absolute", "top": -1_000_000, "left": 0, "width": "100%", "shrink": 0})
-		children = append(children, r)
+		children = append(children, parkedRow(row(i)))
 	} else {
 		children = append(children, nil)
 	}

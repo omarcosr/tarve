@@ -7,9 +7,110 @@ import (
 	"strconv"
 )
 
-// Drag and drop with other apps, as in the TypeScript API: data drop targets (dataDropTarget,
-// dropEffect, onDataDragEnter, onDataDragOver, onDataDragLeave, onDataDrop), the file drop
-// events (onFileDragEnter, onFileDragLeave, onFileDrop) and dragging out (App.StartDrag).
+// Drag and drop, as in the TypeScript API: a draggable node's drags inside the window
+// (draggable, onDragStart, onDragMove, onDragEnd; a drop target's onDragEnter, onDragLeave and
+// onDrop), with other apps data drop targets (dataDropTarget, dropEffect, onDataDragEnter,
+// onDataDragOver, onDataDragLeave, onDataDrop), the file drop events (onFileDragEnter,
+// onFileDragLeave, onFileDrop) and dragging out (App.StartDrag).
+
+// DragPosition is where a drag is (window px): onDragStart's.
+type DragPosition struct{ X, Y float64 }
+
+// DragMoveEvent is the pointer while dragging (onDragMove) and the drop target under it, nil for none.
+type DragMoveEvent struct {
+	X, Y float64
+	Over *string
+}
+
+// DragEndEvent ends each drag once (onDragEnd): Target is the accepting drop target, nil for none;
+// Cancelled when Escape or the window losing focus ended it.
+type DragEndEvent struct {
+	X, Y      float64
+	Target    *string
+	Cancelled bool
+}
+
+// DropEvent is a drag dropped on a drop target (onDrop): Source is the dragged node's id.
+type DropEvent struct {
+	X, Y   float64
+	Source string
+}
+
+// elementDrag is a drag in flight: the pointer's last position, the drop target under it and the
+// source's handlers at its start, so a render that removes or re-keys the source mid-drag still
+// gets its onDragMove and onDragEnd.
+type elementDrag struct {
+	x, y     float64
+	over     string
+	handlers Handlers
+}
+
+func optionalID(id string) *string {
+	if id == "" {
+		return nil
+	}
+	return &id
+}
+
+// elementDragEvent runs the handlers of a pointer drag's dragStart, dragMove, drop or dragCancel
+// on its source (and the drop targets it enters, leaves and drops on).
+func (a *App) elementDragEvent(kind, source string, ev map[string]any, handlers Handlers, run func(string, string, func())) {
+	if a.drags == nil {
+		a.drags = map[string]*elementDrag{}
+	}
+	target := func(id, name string) any { return a.committed.Handlers[id][name] }
+	if kind == "dragStart" {
+		a.drags[source] = &elementDrag{x: fnum(ev["x"]), y: fnum(ev["y"]), handlers: handlers}
+		if f, ok := handlers["onDragStart"].(func(DragPosition)); ok {
+			run(kind, source, func() { f(DragPosition{fnum(ev["x"]), fnum(ev["y"])}) })
+		}
+		return
+	}
+	state := a.drags[source]
+	if state == nil {
+		state = &elementDrag{}
+	}
+	if handlers != nil {
+		state.handlers = handlers
+	}
+	if kind == "dragMove" {
+		over, _ := ev["over"].(string)
+		was := state.over
+		state.x, state.y, state.over = fnum(ev["x"]), fnum(ev["y"]), over
+		a.drags[source] = state
+		if was != over {
+			if f, ok := target(was, "onDragLeave").(func(string)); ok && was != "" {
+				run("dragLeave", was, func() { f(source) })
+			}
+			if f, ok := target(over, "onDragEnter").(func(string)); ok && over != "" {
+				run("dragEnter", over, func() { f(source) })
+			}
+		}
+		if f, ok := state.handlers["onDragMove"].(func(DragMoveEvent)); ok {
+			e := DragMoveEvent{X: state.x, Y: state.y, Over: optionalID(over)}
+			run(kind, source, func() { f(e) })
+		}
+		return
+	}
+	delete(a.drags, source)
+	dropped, x, y := "", state.x, state.y
+	if kind == "drop" {
+		dropped, _ = ev["target"].(string)
+		x, y = fnum(ev["x"]), fnum(ev["y"])
+	}
+	if state.over != "" && state.over != dropped {
+		if f, ok := target(state.over, "onDragLeave").(func(string)); ok {
+			run("dragLeave", state.over, func() { f(source) })
+		}
+	}
+	if f, ok := target(dropped, "onDrop").(func(DropEvent)); ok && dropped != "" {
+		run("drop", dropped, func() { f(DropEvent{X: x, Y: y, Source: source}) })
+	}
+	if f, ok := state.handlers["onDragEnd"].(func(DragEndEvent)); ok {
+		e := DragEndEvent{X: x, Y: y, Target: optionalID(dropped), Cancelled: kind == "dragCancel"}
+		run("dragEnd", source, func() { f(e) })
+	}
+}
 
 // FileDropEvent is files dropped on a node from the system (onFileDrop): the paths and where (window px).
 type FileDropEvent struct {

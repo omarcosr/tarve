@@ -362,16 +362,43 @@ type DataGridSort struct{ Column, Direction string }
 // DataGridColumn is a DataGrid column: a cell shows Render(row, index), else Value(row, index),
 // else the row's Key (a map key or struct field). Searchable defaults to true; Compare replaces the
 // sort's comparison of values.
+//
+// Resizable: its width changes (onColumnResize) as its header's end edge is dragged, to fit its
+// widest text when the edge is double-clicked, or by 10 px with Ctrl+Left/Right (Option on macOS)
+// while its header has focus; it needs a numeric Width, and the grid then scrolls sideways.
+// MinWidth (48 by default) and MaxWidth (nil or a number) bound a resize; MinWidth is also the
+// width of a column without a numeric Width in a grid that scrolls sideways. Frozen ("start" or
+// "end") keeps it at that edge while the other columns scroll sideways under it; frozen columns
+// show first and last, and need a numeric Width. Reorderable: its header drags onto another
+// column's to move it there, or Shift+Left/Right moves it while its header has focus
+// (onColumnReorder), among the columns frozen as it is.
+//
+// Editable (true, or func(row any, index int) bool): its cells edit in place: F2, Enter, a double
+// click or typing starts an edit, Escape cancels it, Enter and Tab commit it (onCommit) and move
+// on; cells then take focus one by one, as a spreadsheet's do. EditValue is the value an edit
+// starts from (the column's value by default); Validate checks a value before it commits (a
+// message refuses it, keeping the edit open with that error shown; "" takes it; refused as focus
+// leaves the field, a press elsewhere or Tab, the edit ends as Escape ends it, the message said);
+// Editor renders the edit in place of the default text field, its field taking DataGridEditor.ID.
 type DataGridColumn struct {
-	Key        string
-	Header     Child
-	Value      func(row any, index int) any
-	Render     func(row any, index int) Child
-	Width      any
-	Align      string
-	Sortable   bool
-	Searchable *bool
-	Compare    func(a, b any) int
+	Key         string
+	Header      Child
+	Value       func(row any, index int) any
+	Render      func(row any, index int) Child
+	Width       any
+	Align       string
+	Sortable    bool
+	Searchable  *bool
+	Compare     func(a, b any) int
+	Resizable   bool
+	MinWidth    any
+	MaxWidth    any
+	Frozen      string
+	Reorderable bool
+	Editable    any
+	EditValue   func(row any, index int) any
+	Validate    func(value, row any, index int) string
+	Editor      func(editor DataGridEditor) Child
 }
 
 type gridEntry struct {
@@ -490,7 +517,11 @@ func gridToken(key any) string { return fmt.Sprintf("%T:%v", key, key) }
 // any), height (360), rowHeight (40), offset (0), overscan (3), sort (*DataGridSort), sortMode
 // ("local", "manual"), filter, filterMode ("local", "manual"), selectionMode ("none", "single",
 // "multiple"), selectedKeys ([]any), empty ("No results."), onSortChange(func(*DataGridSort)),
-// onSelectionChange([]any), onRowActivate(func(row any, index int)), onScroll, id, style.
+// onSelectionChange([]any), onRowActivate(func(row any, index int)), onScroll,
+// onColumnResize(func(column string, width float64)): a resizable column's new width, rounded to
+// a pixel within its MinWidth and MaxWidth; onColumnReorder(func(columns []string)): every
+// column's key in its new order; onCommit(func(DataGridCommit)): an editable cell committed a
+// value Validate took; id, style.
 func DataGrid(p Props) *VNode { return jsx(dataGridType, p) }
 
 // DataGrid renders where the compiler reaches it, so it has its own path and direction; it calls
@@ -514,6 +545,7 @@ func dataGrid(p Props, at place) Child {
 		}
 		seenKeys[k] = true
 	}
+	wide, editing, reordering := gridColumnFeatures(columns)
 	height, rowHeight, offset, overscanF := numOr(p, "height", 360), numOr(p, "rowHeight", 40), numOr(p, "offset", 0), numOr(p, "overscan", 3)
 	if !finite(height, rowHeight, offset, overscanF) || height <= 0 || rowHeight <= 0 || offset < 0 || overscanF < 0 || overscanF != math.Trunc(overscanF) {
 		panic("tarve: DataGrid requires positive height/rowHeight, nonnegative offset and integer overscan")
@@ -569,9 +601,13 @@ func dataGrid(p Props, at place) Child {
 	if onScroll == nil {
 		onScroll = func(float64, float64, ScrollInfo) {}
 	}
+	onColumnResize, _ := p["onColumnResize"].(func(column string, width float64))
+	onColumnReorder, _ := p["onColumnReorder"].(func(columns []string))
+	onCommit, _ := p["onCommit"].(func(DataGridCommit))
 	id, style := str(p, "id"), styleOf(p)
 	without(p, "columns", "rows", "rowKey", "height", "rowHeight", "offset", "overscan", "sort", "sortMode", "filter", "filterMode",
-		"selectionMode", "selectedKeys", "empty", "onSortChange", "onSelectionChange", "onRowActivate", "onScroll", "style")
+		"selectionMode", "selectedKeys", "empty", "onSortChange", "onSelectionChange", "onRowActivate", "onScroll", "onColumnResize",
+		"onColumnReorder", "onCommit", "style")
 	if id == "" {
 		delete(p, "id")
 	}
@@ -649,6 +685,13 @@ func dataGrid(p Props, at place) Child {
 		if onSelectionChange != nil {
 			onSelectionChange(keys)
 		}
+	}
+	if wide || editing || reordering {
+		return gridWithColumnFeatures(gridFeatures{p: p, id: id, base: base, style: style, at: at, columns: columns, visible: visible,
+			selectedTokens: selectedTokens, selectWith: selectWith, wide: wide, editing: editing, reordering: reordering,
+			height: height, rowHeight: rowHeight, offset: offset, overscan: int(overscanF), sort: sort, selectionMode: selectionMode,
+			empty: empty, onSortChange: onSortChange, onRowActivate: onRowActivate, onScroll: onScroll,
+			onResize: onColumnResize, onReorder: onColumnReorder, onCommit: onCommit})
 	}
 	headers := make([]Child, len(columns))
 	for i, column := range columns {

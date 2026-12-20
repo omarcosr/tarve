@@ -2869,6 +2869,71 @@ fn bidirectional_scroll_tracks_trackpad_axes_and_snapshot_positions() {
 }
 
 #[test]
+fn a_virtual_list_scrolled_sideways_paints_at_once_and_scrolled_down_with_the_rows_js_answers() {
+    let content = node(
+        "content",
+        "view",
+        json!({"width":500,"height":2000,"shrink":0}),
+        vec![],
+    );
+    let mut list = node(
+        "list",
+        "scroll",
+        json!({"width":120,"height":90}),
+        vec![content],
+    );
+    list.scroll_orientation = "both".into();
+    list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
+    let mut tree = Tree::new(root(vec![list]));
+    tree.compute(240.0, 160.0).unwrap();
+    tree.pointer_move(40.0, 30.0);
+    tree.scene(1.0);
+    tree.wheel_2d(0.0, 36.0);
+    assert_eq!(tree.entries["list"].scroll, 36.0);
+    assert!(!tree.dirty.paint, "the rows come with the update");
+    tree.wheel_2d(24.0, 0.0);
+    assert_eq!(tree.entries["list"].scroll_x, 24.0);
+    assert!(tree.dirty.paint, "the rows in view move sideways now");
+}
+
+#[test]
+fn a_virtual_list_tells_js_of_a_scroll_down_not_of_one_sideways() {
+    let content = node(
+        "content",
+        "view",
+        json!({"width":500,"height":2000,"shrink":0}),
+        vec![],
+    );
+    let mut list = node(
+        "list",
+        "scroll",
+        json!({"width":120,"height":90}),
+        vec![content],
+    );
+    list.scroll_orientation = "both".into();
+    list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":0})).unwrap());
+    let mut tree = Tree::new(root(vec![list]));
+    tree.compute(240.0, 160.0).unwrap();
+    tree.pointer_move(40.0, 30.0);
+    assert!(
+        tree.wheel_2d(24.0, 0.0)
+            .iter()
+            .all(|event| event["type"] != "scroll"),
+        "JS picks the rows by the vertical offset alone: no render for a sideways scroll"
+    );
+    assert_eq!(tree.entries["list"].scroll_x, 24.0);
+    let events = tree.wheel_2d(0.0, 36.0);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "scroll" && event["offsetY"] == 36.0),
+        "{events:?}"
+    );
+}
+
+#[test]
 fn horizontal_scrollbar_drag_and_focus_scroll_into_view_use_x_axis() {
     let spacer = node(
         "spacer",
@@ -6821,6 +6886,112 @@ fn a_date_grid_leaves_its_arrow_and_page_keys_to_the_widget() {
         );
         assert_eq!(tree.focused.as_deref(), Some("day-5"));
     }
+    // A day gives no column: Ctrl/Cmd+Home and End are its Home and End.
+    for (key, plain) in [("ModHome", "Home"), ("ModEnd", "End")] {
+        assert_eq!(
+            tree.key(key),
+            vec![json_event!({"type":"key", "id":"day-5", "key":plain})]
+        );
+    }
+}
+
+/// A multiselectable data grid: a header row of column headers over rows of cells, every one in
+/// the grid's roving group and giving its column.
+fn data_grid() -> Tree {
+    let cell = |id: String, role: &str| {
+        let mut cell = node(&id, "pressable", json!({"width":40,"height":20}), vec![]);
+        cell.extra_mut().control =
+            Some(serde_json::from_value(json!({"role":role,"group":"grid"})).unwrap());
+        cell.extra_mut().roving_group = "grid".into();
+        let column = id.rsplit('-').next().unwrap().parse::<f64>().unwrap() + 1.0;
+        cell.extra_mut().aria = Some(Box::new(
+            serde_json::from_value(json!({"colIndex":column})).unwrap(),
+        ));
+        cell
+    };
+    let row = |id: String, cells: Vec<Node>| node(&id, "row", json!({"height":20}), cells);
+    let mut rows = vec![row(
+        "header".into(),
+        (0..3)
+            .map(|c| cell(format!("head-{c}"), "columnheader"))
+            .collect(),
+    )];
+    rows.extend((0..3).map(|r| {
+        row(
+            format!("row-{r}"),
+            (0..3)
+                .map(|c| cell(format!("cell-{r}-{c}"), "gridcell"))
+                .collect(),
+        )
+    }));
+    let mut grid = node("grid", "column", json!({}), rows);
+    grid.extra_mut().control = Some(
+        serde_json::from_value(
+            json!({"role":"grid","orientation":"vertical","multiselectable":true}),
+        )
+        .unwrap(),
+    );
+    let mut tree = Tree::new(root(vec![grid]));
+    tree.compute(300.0, 200.0).unwrap();
+    tree
+}
+
+#[test]
+fn a_data_grid_leaves_its_cells_shift_and_edit_keys_and_its_headers_resize_keys_to_the_widget() {
+    let mut tree = data_grid();
+    let _ = tree.focus("cell-1-1");
+    // Shift with a moving key is the widget's range, not the rows' roving (`multiselect_key`).
+    for key in [
+        "ShiftArrowDown",
+        "ShiftArrowUp",
+        "ShiftArrowLeft",
+        "ShiftEnd",
+        "ShiftPageDown",
+        "F2",
+        "ArrowDown",
+    ] {
+        assert_eq!(
+            tree.key(key),
+            vec![json_event!({"type":"key", "id":"cell-1-1", "key":key})]
+        );
+        assert_eq!(tree.focused.as_deref(), Some("cell-1-1"));
+    }
+    // Ctrl/Cmd+Space and Select All still reach the item as a multiselectable collection's.
+    assert_eq!(
+        tree.key("ModSpace"),
+        vec![json_event!({"type":"key", "id":"cell-1-1", "key":"ModSpace"})]
+    );
+    // A cell takes Ctrl+Left as Left; a column header takes it as itself.
+    assert_eq!(
+        tree.key("WordLeft"),
+        vec![json_event!({"type":"key", "id":"cell-1-1", "key":"ArrowLeft"})]
+    );
+    let _ = tree.focus("head-1");
+    for key in ["WordLeft", "WordRight", "ShiftArrowRight", "ArrowDown"] {
+        assert_eq!(
+            tree.key(key),
+            vec![json_event!({"type":"key", "id":"head-1", "key":key})]
+        );
+        assert_eq!(tree.focused.as_deref(), Some("head-1"));
+    }
+}
+
+#[test]
+fn a_data_grid_cell_takes_ctrl_home_and_end_to_go_to_the_grid_s_first_and_last_cell() {
+    let mut tree = data_grid();
+    let _ = tree.focus("cell-1-1");
+    for key in ["ModHome", "ModEnd"] {
+        assert_eq!(
+            tree.key(key),
+            vec![json_event!({"type":"key", "id":"cell-1-1", "key":key})]
+        );
+    }
+    // A column header takes them as Home and End.
+    let _ = tree.focus("head-1");
+    assert_eq!(
+        tree.key("ModHome"),
+        vec![json_event!({"type":"key", "id":"head-1", "key":"Home"})]
+    );
 }
 
 #[test]

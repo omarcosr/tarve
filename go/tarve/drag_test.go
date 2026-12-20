@@ -3,6 +3,7 @@ package tarve
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -78,6 +79,71 @@ func TestDataAndFileDropEventsReachTheirHandlers(t *testing.T) {
 	}
 }
 
+// element-events.test.ts "a drag enters and leaves drop targets as the pointer moves", "a
+// cancelled drag leaves the hovered target and ends cancelled" and "a drag source removed or
+// re-keyed mid-drag still gets its onDragEnd".
+func TestPointerDragsReachTheSourceAndTheDropTargets(t *testing.T) {
+	var log []string
+	removed := false
+	view := func() Child {
+		kids := []Child{
+			View(Props{"id": "a", "onDragEnter": func(source string) { log = append(log, "enter a from "+source) }, "onDragLeave": func(string) { log = append(log, "leave a") }}),
+			View(Props{"id": "b", "onDrop": func(e DropEvent) { log = append(log, fmt.Sprintf("drop b at %v,%v from %s", e.X, e.Y, e.Source)) }}),
+		}
+		if !removed {
+			kids = append(kids, Pressable(Props{"id": "card", "draggable": true,
+				"onDragStart": func(e DragPosition) { log = append(log, fmt.Sprintf("start %v", e.X)) },
+				"onDragMove": func(e DragMoveEvent) {
+					over := "none"
+					if e.Over != nil {
+						over = *e.Over
+					}
+					log = append(log, fmt.Sprintf("move %v over %s", e.X, over))
+					// A render drops the node: its id has no handlers any more.
+					removed = e.X == 9
+				},
+				"onDragEnd": func(e DragEndEvent) {
+					target := "none"
+					if e.Target != nil {
+						target = *e.Target
+					}
+					log = append(log, fmt.Sprintf("end %s %v", target, e.Cancelled))
+				}}))
+		}
+		return Window(Props{"title": "d"}, kids...)
+	}
+	bridge := &recordingBridge{scriptedBridge: scriptedBridge{events: []string{
+		`{"type":"ready"}`,
+		`{"type":"dragStart","id":"card","x":0,"y":0}`,
+		`{"type":"dragMove","id":"card","x":1,"y":1,"over":"a"}`,
+		`{"type":"dragMove","id":"card","x":2,"y":2,"over":"b"}`,
+		`{"type":"drop","id":"card","target":"b","x":3,"y":3}`,
+		`{"type":"dragStart","id":"card","x":0,"y":0}`,
+		`{"type":"dragMove","id":"card","x":1,"y":1,"over":"a"}`,
+		`{"type":"dragCancel","id":"card"}`,
+		`{"type":"dragStart","id":"card","x":0,"y":0}`,
+		`{"type":"dragMove","id":"card","x":9,"y":9,"over":null}`,
+		`{"type":"dragMove","id":"card","x":5,"y":5,"over":null}`,
+		`{"type":"drop","id":"card","target":null,"x":6,"y":6}`,
+		`{"type":"closed"}`,
+	}}}
+	a, err := startApp(view, Options{}, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"start 0", "enter a from card", "move 1 over a", "leave a", "move 2 over b", "drop b at 3,3 from card", "end b false",
+		"start 0", "enter a from card", "move 1 over a", "leave a", "end none true",
+		"start 0", "move 9 over none", "move 5 over none", "end none false",
+	}
+	if !reflect.DeepEqual(log, want) {
+		t.Fatalf("log %q\nwant %q", log, want)
+	}
+}
+
 // StartDrag sends what it drags out (the image as encoded bytes) and returns the effect the
 // target took.
 func TestStartDragSendsTheDataAndReturnsTheEffect(t *testing.T) {
@@ -124,4 +190,3 @@ func TestStartDragSendsTheDataAndReturnsTheEffect(t *testing.T) {
 		t.Fatal("dragging nothing is refused")
 	}
 }
-

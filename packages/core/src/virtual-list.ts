@@ -39,6 +39,18 @@ export interface VirtualListProps<T> extends BaseProps {
    */
   header?: Child;
   headerHeight?: number;
+  /**
+   * Width of the rows (and the header) in px: the list scrolls sideways too while they are wider
+   * than it, and they fill it while they are narrower. Rows that keep to the start or end side as
+   * it scrolls (`position: sticky` with `left`/`right`) stay inside it. A sideways scroll alone
+   * paints natively and calls no `onScroll`.
+   */
+  contentWidth?: number;
+  /**
+   * The index of an item kept mounted while it is out of view, parked out of sight: what it holds
+   * (an edit under way, the focus) stays as the list scrolls.
+   */
+  keepMounted?: number;
 }
 
 /**
@@ -77,15 +89,26 @@ function fixedWindow(count: number, itemHeight: number, height: number, offset: 
  */
 export function fixedListTypeAhead(count: number, starts: (index: number, needle: string) => boolean, focusId: (index: number) => string,
   { itemHeight, height, offset, overscan, onScroll, headerHeight = 0 }: Pick<VirtualListProps<unknown>, "itemHeight" | "offset" | "onScroll" | "headerHeight"> & { height: number; overscan: number }): (event: TypeAheadEvent) => void {
-  const { total, scroll, start, end } = fixedWindow(count, itemHeight, height, offset, overscan, headerHeight);
-  return listTypeAhead(count, starts, focusId, start, end, -1, index => {
-    const top = index * itemHeight;
-    const next = Math.min(Math.max(scroll, headerHeight + top + itemHeight - height), top);
-    if (next !== scroll) onScroll(next, Math.max(0, total - height), { source: "program" });
-  });
+  const { start, end } = fixedWindow(count, itemHeight, height, offset, overscan, headerHeight);
+  return listTypeAhead(count, starts, focusId, start, end, -1, index => revealFixedItem(count, index, { itemHeight, height, offset, onScroll, headerHeight }));
 }
 
-export interface VariableVirtualListProps<T> extends Omit<VirtualListProps<T>, "itemHeight" | "keyForItem" | "header" | "headerHeight"> {
+/**
+ * Scrolls item `index` of a fixed-height list of `count` into view as focus would: the least that
+ * shows it below the header, which the offset the owner keeps takes before the item is focused.
+ * Returns that offset.
+ */
+export function revealFixedItem(count: number, index: number,
+  { itemHeight, height, offset, onScroll, headerHeight = 0 }: Pick<VirtualListProps<unknown>, "itemHeight" | "offset" | "onScroll" | "headerHeight"> & { height: number }): number {
+  const total = headerHeight + count * itemHeight;
+  const scroll = Math.min(offset, Math.max(0, total - height));
+  const top = index * itemHeight;
+  const next = Math.min(Math.max(scroll, headerHeight + top + itemHeight - height), top);
+  if (next !== scroll) onScroll(next, Math.max(0, total - height), { source: "program" });
+  return next;
+}
+
+export interface VariableVirtualListProps<T> extends Omit<VirtualListProps<T>, "itemHeight" | "keyForItem" | "header" | "headerHeight" | "contentWidth" | "keepMounted"> {
   /** Stable list id is required so measured heights survive rerenders. */
   id: string;
   itemHeight?: never;
@@ -145,31 +168,36 @@ function viewportStyle(style: BaseProps["style"], height: number): BaseProps["st
 }
 
 function fixedVirtualList<T>({
-  items, itemHeight, height = FILL_ESTIMATE, offset, overscan = 2, keyForItem, renderItem, onScroll, typeAheadLabel, itemFocusId, header, headerHeight = 0, style, ...props
+  items, itemHeight, height = FILL_ESTIMATE, offset, overscan = 2, keyForItem, renderItem, onScroll, typeAheadLabel, itemFocusId, header, headerHeight = 0, contentWidth, keepMounted, style, ...props
 }: VirtualListProps<T>): VNode {
   if (![itemHeight, height, offset, overscan, headerHeight].every(Number.isFinite)
     || itemHeight <= 0 || height <= 0 || offset < 0 || overscan < 0 || !Number.isInteger(overscan) || headerHeight < 0) {
     throw new RangeError("VirtualList requires positive fixed heights, a nonnegative offset and headerHeight and integer overscan");
   }
-  const { scroll, start, end } = fixedWindow(items.length, itemHeight, height, offset, overscan, headerHeight);
-  const rows: VNode[] = [];
-  for (let index = start; index < end; index++) {
-    const item = items[index];
-    rows.push(jsx(Row, {
-      style: { width: "100%", height: itemHeight, shrink: 0 },
-      children: renderItem(item, index),
-    }, keyForItem?.(item, index) ?? index));
+  if (contentWidth !== undefined && !(Number.isFinite(contentWidth) && contentWidth >= 0)) {
+    throw new RangeError("VirtualList contentWidth must be a nonnegative number");
   }
+  const { scroll, start, end } = fixedWindow(items.length, itemHeight, height, offset, overscan, headerHeight);
+  const row = (index: number) => jsx(Row, {
+    style: { width: "100%", height: itemHeight, shrink: 0 },
+    children: renderItem(items[index]!, index),
+  }, keyForItem?.(items[index]!, index) ?? index);
+  const rows: VNode[] = [];
+  for (let index = start; index < end; index++) rows.push(row(index));
+  const kept = keepMounted !== undefined && Number.isInteger(keepMounted) && keepMounted >= 0 && keepMounted < items.length
+    && (keepMounted < start || keepMounted >= end) ? parkedRow(row(keepMounted)) : null;
   const onTypeAhead = typeAheadLabel && itemFocusId
     ? fixedListTypeAhead(items.length, typeAheadNames(items, componentPath(), index => typeAheadLabel(items[index]!, index)),
       index => itemFocusId(items[index]!, index), { itemHeight, height, offset, overscan, onScroll, headerHeight })
     : undefined;
-  return jsx(Scroll, { ...props, onScroll, ...(onTypeAhead ? { onTypeAhead } : {}), control: { role: "virtualList", value: scroll }, style: viewportStyle(style, height),
-    children: jsx(Column, { style: { width: "100%" }, children: [
+  return jsx(Scroll, { ...props, onScroll, ...(onTypeAhead ? { onTypeAhead } : {}), ...(contentWidth === undefined ? {} : { orientation: "both" }),
+    control: { role: "virtualList", value: scroll }, style: viewportStyle(style, height),
+    children: jsx(Column, { style: contentWidth === undefined ? { width: "100%" } : { width: contentWidth, minWidth: "100%" }, children: [
       ...(header === undefined ? [] : [jsx(Row, { style: { position: "sticky", top: 0, width: "100%", height: headerHeight, shrink: 0 }, children: header }, "header")]),
       start > 0 ? jsx(Row, { style: { height: start * itemHeight, shrink: 0 } }, "before") : null,
       ...rows,
       end < items.length ? jsx(Row, { style: { height: (items.length - end) * itemHeight, shrink: 0 } }, "after") : null,
+      kept,
     ] }),
   });
 }

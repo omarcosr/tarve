@@ -35,7 +35,7 @@ export { Attachment, Bubble, Marker, Message, MessageScroller } from "./chat-con
 export type { AttachmentStatus, AttachmentProps, BubbleSide, BubbleVariant, BubbleProps, MarkerProps, MessageProps, MessageScrollerProps } from "./chat-controls";
 export { TreeView, DataGrid } from "./desktop-controls";
 export { typeAheadMatch } from "./typeahead";
-export type { TreeNode, TreeViewProps, DataGridKey, DataGridSortDirection, DataGridSort, DataGridColumn, DataGridProps } from "./desktop-controls";
+export type { TreeNode, TreeViewProps, DataGridKey, DataGridSortDirection, DataGridSort, DataGridColumn, DataGridProps, DataGridEditor, DataGridEditMove, DataGridCommit } from "./desktop-controls";
 export { normalizeHotkey } from "./hotkeys";
 export { createTextSearchController, findRanges } from "./text-search";
 export type { FindRangesOptions, TextSearchOptions, TextSearchController, TextSearchSnapshot } from "./text-search";

@@ -255,6 +255,8 @@ type App struct {
 	global      globalHotkeys
 	trays       map[string]*trayIcon
 	mediaAction func(action string, time *float64)
+	// drags are the pointer drags in flight, by source id (elementDrag).
+	drags map[string]*elementDrag
 	// notifyListeners run on every notification click (OnNotificationClick).
 	notifyListeners []*func(NotificationClick)
 	// thumbnailHandlers are the OnClick of the thumbnail buttons by id; thumbnailListeners run
@@ -1069,6 +1071,11 @@ func (a *App) renderQueued() {
 	var t UpdateTiming
 	t0 := time.Now()
 	next, err := a.compileView()
+	// One a component made as it rendered (a grid whose edited row went) wins; a render that fails
+	// drops it too.
+	if rendered := a.scope.takeFocusRequest(); rendered != "" {
+		requested = rendered
+	}
 	t1 := time.Now()
 	t.Render = t1.Sub(t0)
 	if err != nil {

@@ -10501,8 +10501,10 @@ impl Tree {
             let ended = self.ime_finish();
             self.ime_ended.extend(ended);
             self.remember_left_field();
+            // Text goes into a field now: a type-ahead string ends (a grid's edit started).
             if matches!(self.entries[id].node.kind.as_str(), "input" | "textarea") {
                 self.left_field = None;
+                self.type_ahead = None;
             }
             blurred = self.focused.replace(id.to_string());
             // The subtrees focus left and came into hear it before the node that took it (the
@@ -11461,6 +11463,7 @@ impl Tree {
         if self.touch_select_press() {
             return vec![];
         }
+        self.type_ahead = None;
         self.press.unit = None;
         self.focus_gone = false;
         let target = self.hit_root(false);
@@ -11961,6 +11964,7 @@ impl Tree {
         if (next_x - entry.scroll_x).abs() < 1e-6 && (next_y - entry.scroll).abs() < 1e-6 {
             return vec![];
         }
+        let moved_y = (next_y - entry.scroll).abs() >= 1e-6;
         entry.scroll_x = next_x;
         entry.scroll = next_y;
         self.hover_after_scroll = true;
@@ -11975,15 +11979,22 @@ impl Tree {
                 && (next_y - entry.scroll_max).abs() <= 0.5;
             entry.rare_mut().virtual_following_tail = following_tail;
         }
-        if !entry
+        // A virtual list's vertical scroll paints with the rows JS answers it with; sideways its
+        // rows are all there already, and JS, which picks them by the vertical offset alone,
+        // hears nothing.
+        let virtual_rows = entry
             .node
             .extra()
             .control
             .as_ref()
-            .is_some_and(|control| control.role == "virtualList")
-        {
+            .is_some_and(|control| control.role == "virtualList");
+        if !moved_y || !virtual_rows {
             self.dirty.paint = true;
             self.dirty.full_paint = true;
+        }
+        if !moved_y && virtual_rows {
+            self.finish_scrolled_in_subtrees();
+            return vec![];
         }
         // CSS `scrollLeft`: from the start edge, negative leftwards right to left.
         let scroll_left = next_x - rtl_scroll_shift(entry);
@@ -12662,6 +12673,10 @@ impl Tree {
             "ShiftModTab" => "ShiftTab",
             _ => key,
         };
+        // A key that types no character ends the type-ahead string (Space goes on with it).
+        if !matches!(key, "Space" | "ShiftSpace") {
+            self.type_ahead = None;
+        }
         if self.popup_menu_key(key) || self.edit_menu_key(key) {
             return vec![];
         }
@@ -12723,6 +12738,7 @@ impl Tree {
             self.vertical_goal = None;
             return events;
         }
+        let named = key;
         let key = if !editable_focus && matches!(key, "ShiftEnter" | "ModEnter") {
             "Enter"
         } else if !editable_focus {
@@ -12799,6 +12815,58 @@ impl Tree {
                 self.ime_cancel();
             }
         }
+        // A grid's cell or column header moves in two dimensions (a date grid: a day, a week, a
+        // month on; a data grid's rows and columns): where its keys go is its widget's to work
+        // out, with Shift too (a range, a column moved), and F2 (edit the cell). A column header
+        // also takes the word modifier with Left and Right (resize the column), and a cell that
+        // gives its column (`aria.colIndex`: a data grid's) Ctrl/Cmd with Home and End (the
+        // grid's first and last cell); a date grid's day takes those as Home and End.
+        if let Some(role) = self.entries[&id]
+            .node
+            .extra()
+            .control
+            .as_ref()
+            .map(|control| control.role.as_str())
+            .filter(|role| matches!(*role, "gridcell" | "columnheader"))
+        {
+            let forwarded = if (role == "columnheader" && matches!(named, "WordLeft" | "WordRight"))
+                || (role == "gridcell"
+                    && matches!(named, "ModHome" | "ModEnd")
+                    && self.entries[&id]
+                        .node
+                        .extra()
+                        .aria
+                        .as_deref()
+                        .is_some_and(|aria| aria.col_index.is_some()))
+            {
+                Some(named)
+            } else {
+                matches!(
+                    key,
+                    "ArrowLeft"
+                        | "ArrowRight"
+                        | "ArrowUp"
+                        | "ArrowDown"
+                        | "Home"
+                        | "End"
+                        | "PageUp"
+                        | "PageDown"
+                        | "ShiftArrowLeft"
+                        | "ShiftArrowRight"
+                        | "ShiftArrowUp"
+                        | "ShiftArrowDown"
+                        | "ShiftHome"
+                        | "ShiftEnd"
+                        | "ShiftPageUp"
+                        | "ShiftPageDown"
+                        | "F2"
+                )
+                .then_some(key)
+            };
+            if let Some(key) = forwarded {
+                return vec![json_event!({"type":"key", "id":id, "key":key})];
+            }
+        }
         if let Some(events) = self.multiselect_key(&id, key) {
             return events;
         }
@@ -12809,27 +12877,6 @@ impl Tree {
             .as_ref()
             .is_some_and(|control| control.role == "treeitem")
             && matches!(key, "ArrowLeft" | "ArrowRight")
-        {
-            return vec![json_event!({"type":"key", "id":id, "key":key})];
-        }
-        // A gridcell moves in two dimensions (a date grid: a day, a week, a month on): where
-        // its keys go is its widget's to work out.
-        if matches!(
-            key,
-            "ArrowLeft"
-                | "ArrowRight"
-                | "ArrowUp"
-                | "ArrowDown"
-                | "Home"
-                | "End"
-                | "PageUp"
-                | "PageDown"
-        ) && self.entries[&id]
-            .node
-            .extra()
-            .control
-            .as_ref()
-            .is_some_and(|control| control.role == "gridcell")
         {
             return vec![json_event!({"type":"key", "id":id, "key":key})];
         }

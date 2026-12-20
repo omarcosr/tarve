@@ -253,6 +253,123 @@ await parity(app, async () => {
 `,
   },
 
+  // DataGrid's opt-in columns: a header's Ctrl+Right resize and Shift+Right move, a double click
+  // on its edge fitting its widest text, cell edits (F2, a value validate refuses, Escape, Enter,
+  // typing, Tab) and a sideways scroll under the columns frozen at each side.
+  "data-grid": {
+    source: String.raw`import { DataGrid, Window, createApp, type DataGridColumn } from "@tarve/core";
+type Person = { id: number; name: string; city: string; age: number; note: string };
+const rows: Person[] = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, name: "Person " + (i + 1), city: i === 1 ? "Llanfairpwllgwyngyll" : "Rio", age: 20 + i, note: "Note " + (i + 1) }));
+const all: Record<string, DataGridColumn<Person>> = {
+  name: { key: "name", header: "Name", width: 100, frozen: "start" },
+  city: { key: "city", header: "City", width: 90, resizable: true, reorderable: true },
+  age: { key: "age", header: "Age", width: 70, reorderable: true, editable: true, editValue: row => String(row.age),
+    validate: value => /^\d+$/.test(String(value)) ? undefined : "Age must be a whole number" },
+  note: { key: "note", header: "Note", width: 260 },
+  id: { key: "id", header: "Id", width: 50, frozen: "end" },
+};
+let order = ["name", "city", "age", "note", "id"];
+const widths: Record<string, number> = {};
+const log: unknown[] = [];
+const seen: any[] = [];
+const waiters = new Set<() => boolean>();
+const record = (entry: any) => { seen.push(entry); for (const done of [...waiters]) if (done()) waiters.delete(done); };
+/** Resolves with what found finds among what happens from now on; fails after 5 s. */
+function after(label: string, found: (entry: any) => unknown): Promise<any> {
+  const from = seen.length;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label + ": timed out")), 5000);
+    waiters.add(() => {
+      for (const entry of seen.slice(from)) {
+        const value = found(entry);
+        if (value !== undefined) { clearTimeout(timer); resolve(value); return true; }
+      }
+      return false;
+    });
+  });
+}
+const app = createApp(() => (
+  <Window title="DataGrid parity" width={420} height={300} resizable={false} style={{ background: "#ffffff" }}>
+    <DataGrid id="g" rows={rows} rowKey={row => row.id} height={280} rowHeight={30}
+      onColumnResize={(column, width) => { widths[column] = width; log.push(["resize", column, width]); record({ type: "resize", column, width }); }}
+      onColumnReorder={next => { order = next; log.push(["reorder", next]); record({ type: "reorder" }); }}
+      onCommit={({ row, key, column, value }) => { if (column === "age") row.age = Number(value); log.push(["commit", key, column, value]); record({ type: "commit" }); }}
+      columns={order.map(key => widths[key] === undefined ? all[key]! : { ...all[key]!, width: widths[key] })} />
+  </Window>
+), { renderer: "cpu", debug: true });
+app.onEvent((event: any) => record(event));
+const key = (text: string) => app.debug({ type: "input", action: "key", text });
+const type = (text: string) => app.debug({ type: "input", action: "text", text });
+const focusOf = (id: string) => (entry: any) => entry.type === "focus" && entry.id === id ? true : undefined;
+const happened = (type: string) => (entry: any) => entry.type === type ? true : undefined;
+/** The node once the window shows it as wanted, looked at again after each frame. */
+async function shown(id: string, wanted: (node: any, nodes: any[]) => boolean) {
+  for (;;) {
+    const painted = after("a frame showing " + id, happened("frame"));
+    const nodes = (await app.inspect()).nodes;
+    const node = nodes.find((n: any) => n.id === id);
+    if (node && wanted(node, nodes)) { painted.catch(() => {}); return node; }
+    await painted;
+  }
+}
+await parity(app, async () => {
+  await settle(app);
+  await stage(app, "initial");
+  let focused = after("the City header", focusOf("g-head-city"));
+  app.focus("g-head-city");
+  await focused;
+  let changed = after("Ctrl+Right", happened("resize"));
+  key("WordRight");
+  await changed;
+  changed = after("Shift+Right", happened("reorder"));
+  key("ShiftArrowRight");
+  await changed;
+  const edge = await shown("g-resize-city", (node, nodes) => node.x > nodes.find((n: any) => n.id === "g-head-age").x);
+  changed = after("the fit", entry => entry.type === "resize" && entry.width !== 100 ? true : undefined);
+  app.debug({ type: "input", action: "move", ...centre(edge) });
+  for (const action of ["down", "up", "down", "up"]) app.debug({ type: "input", action });
+  await changed;
+  focused = after("the Age cell", focusOf("g-cell-3-age"));
+  app.focus("g-cell-3-age");
+  await focused;
+  focused = after("the editor from F2", focusOf("g-editor"));
+  key("F2");
+  await focused;
+  key("SelectAll");
+  type("x");
+  key("Enter");
+  focused = after("the cell after Escape", focusOf("g-cell-3-age"));
+  key("Escape");
+  await focused;
+  focused = after("the editor from F2 again", focusOf("g-editor"));
+  key("F2");
+  await focused;
+  changed = after("Enter's commit", happened("commit"));
+  focused = after("the cell below", focusOf("g-cell-4-age"));
+  key("SelectAll");
+  type("42");
+  key("Enter");
+  await changed;
+  await focused;
+  focused = after("the editor from typing", focusOf("g-editor"));
+  type("7");
+  await focused;
+  changed = after("Tab's commit", happened("commit"));
+  focused = after("the next cell", focusOf("g-cell-4-city"));
+  key("Tab");
+  await changed;
+  await focused;
+  const body = await shown("g-body", () => true);
+  app.debug({ type: "input", action: "move", ...centre(body) });
+  app.debug({ type: "input", action: "wheel", deltaX: 120, deltaY: 0 });
+  const name = await shown("g-head-name", () => true);
+  await shown("g-head-age", node => node.x < name.x + name.width);
+  await stage(app, "after");
+  return { log, order, widths };
+});
+`,
+  },
+
   // @tarve/router: <Link> pushes, a button pushes, Escape goes back, a button pops to the root,
   // a tab switch keeps each stack (screens kept alive), a relative link inside the Settings layout,
   // router.back() and forward() from code, and a guard redirecting a link.
