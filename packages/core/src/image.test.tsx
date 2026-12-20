@@ -57,6 +57,23 @@ describe("dynamic image sources", () => {
     expect(plain.handlers.get("plain")?.onError).toBeFunction();
   });
 
+  test("onLoad asks native for load reports, and only on the images that have it", () => {
+    const loads: unknown[] = [];
+    const tree = compileTree(<Window>
+      <Image id="tile" src="https://tiles.test/3/1/2.png" width={256} height={256} onLoad={event => loads.push(event)}/>
+      <Image id="plain" src="https://tiles.test/3/1/3.png" width={256} height={256}/>
+    </Window>);
+    expect(tree.nodes.get("tile")?.reportLoad).toBe(true);
+    expect(tree.nodes.get("plain")?.reportLoad).toBeUndefined();
+    tree.handlers.get("tile")?.onLoad?.({ src: "https://tiles.test/3/1/2.png", width: 256, height: 256 });
+    expect(loads).toEqual([{ src: "https://tiles.test/3/1/2.png", width: 256, height: 256 }]);
+    const mutations = diffTreeMutations(tree, compileTree(<Window>
+      <Image id="tile" src="https://tiles.test/3/1/2.png" width={256} height={256}/>
+      <Image id="plain" src="https://tiles.test/3/1/3.png" width={256} height={256}/>
+    </Window>));
+    expect(mutations!.map(m => m.type === "patch" ? [m.node.id, m.node.reportLoad ?? false] : m.type)).toEqual([["tile", false]]);
+  });
+
   test("paused reaches an Image or img node, and playing it again patches the node", () => {
     const view = (paused: boolean) => (
       <Window>

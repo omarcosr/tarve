@@ -65,6 +65,14 @@ describe("createElementDispatcher", () => {
     expect(seen).toEqual([{ src: "a.png", message: "missing" }]);
   });
 
+  test("imageLoad runs onLoad with the source and its natural size", () => {
+    const seen: unknown[] = [];
+    const { dispatch, calls } = harness({ img: { onLoad: event => { seen.push(event); } } });
+    expect(dispatch({ type: "imageLoad", id: "img", src: "https://example.com/7/3/2.png", width: 256, height: 256 })).toEqual({ handled: true, succeeded: true });
+    expect(calls).toEqual(["imageLoad@img"]);
+    expect(seen).toEqual([{ src: "https://example.com/7/3/2.png", width: 256, height: 256 }]);
+  });
+
   test("pointer events give their handlers the pointer's details, with clickCount as detail", () => {
     const seen: unknown[] = [];
     const detail = {

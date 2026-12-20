@@ -264,6 +264,11 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 			// No handler: the failure is the app's, as before nodes heard it.
 			a.reportError("native", fmt.Errorf("Image '%s': %s", str("src"), str("message")))
 		}
+	case "imageLoad":
+		if f, ok := h("onLoad").(func(ImageLoadEvent)); ok {
+			e := ImageLoadEvent{Src: str("src"), Width: int(fnum(ev["width"])), Height: int(fnum(ev["height"]))}
+			run(kind, func() { f(e) })
+		}
 	}
 	switch {
 	case !succeeded && kind == "motionComplete":

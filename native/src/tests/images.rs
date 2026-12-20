@@ -274,6 +274,58 @@ fn a_picture_that_fails_to_decode_tells_its_node_when_it_is_drawn() {
     let _ = std::fs::remove_file(src);
 }
 
+#[test]
+fn an_image_reporting_loads_tells_its_node_once_per_source_when_its_pixels_are_drawn() {
+    let (a, b) = (photo("load-a.jpg"), photo("load-b.jpg"));
+    let loads = |tree: &mut Tree| -> Vec<Event> {
+        tree.take_layout_events()
+            .into_iter()
+            .filter(|event| event.kind() == "imageLoad")
+            .collect()
+    };
+    let page = |src: &str| {
+        let mut reporting = image_node("tile", src, json!({"width":40,"height":30}));
+        reporting.extra_mut().report_load = true;
+        root(vec![
+            reporting,
+            image_node("quiet", &a, json!({"width":40,"height":30})),
+        ])
+    };
+    let mut tree = Tree::new(page(&a));
+    tree.compute(200.0, 200.0).unwrap();
+    assert!(loads(&mut tree).is_empty(), "nothing is drawn yet");
+    repaint(&mut tree, 1.0);
+    assert_eq!(
+        loads(&mut tree),
+        vec![json_event!({"type":"imageLoad", "id":"tile", "src":a, "width":400, "height":300})]
+    );
+    repaint(&mut tree, 1.0);
+    assert!(loads(&mut tree).is_empty(), "once per source");
+    tree.update(page(&b));
+    tree.compute(200.0, 200.0).unwrap();
+    repaint(&mut tree, 1.0);
+    assert_eq!(
+        loads(&mut tree),
+        vec![json_event!({"type":"imageLoad", "id":"tile", "src":b, "width":400, "height":300})]
+    );
+    // Shown a source that never draws, then the last one again: that load is told again.
+    tree.update(page("https://example.com/never-arrives.png"));
+    tree.compute(200.0, 200.0).unwrap();
+    repaint(&mut tree, 1.0);
+    assert!(loads(&mut tree).is_empty());
+    tree.update(page(&b));
+    tree.compute(200.0, 200.0).unwrap();
+    repaint(&mut tree, 1.0);
+    repaint(&mut tree, 1.0);
+    assert_eq!(
+        loads(&mut tree),
+        vec![json_event!({"type":"imageLoad", "id":"tile", "src":b, "width":400, "height":300})]
+    );
+    for src in [a, b] {
+        let _ = std::fs::remove_file(src);
+    }
+}
+
 /// A grey progressive JPEG (one component, a DC scan and an AC scan of end-of-band runs):
 /// the image encoder writes baseline ones only.
 fn progressive_jpeg(width: u16, height: u16) -> Vec<u8> {
@@ -380,6 +432,29 @@ fn an_image_a_transform_moves_on_screen_is_drawn_in_its_first_frame() {
 }
 
 #[test]
+fn an_image_a_transform_moves_on_screen_reports_its_load_with_the_frame_that_decodes_it() {
+    let src = photo("moved-load.jpg");
+    // Beyond the planner's page, as above: the paint decodes it, and no later paint is due.
+    let style = json!({"position":"absolute","left":2000,"top":0,"width":40,"height":30,
+        "transform":{"x":-2000}});
+    let mut moved = image_node("moved", &src, style);
+    moved.extra_mut().report_load = true;
+    let mut tree = Tree::new(root(vec![moved]));
+    tree.compute(200.0, 100.0).unwrap();
+    repaint(&mut tree, 1.0);
+    let loads: Vec<Event> = tree
+        .take_layout_events()
+        .into_iter()
+        .filter(|event| event.kind() == "imageLoad")
+        .collect();
+    assert_eq!(
+        loads,
+        vec![json_event!({"type":"imageLoad", "id":"moved", "src":src, "width":400, "height":300})]
+    );
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
 fn a_sharper_copy_of_a_remote_image_decodes_from_its_bytes_without_a_new_request() {
     let url = "https://example.com/photo.jpg";
     let jpeg = encoded(&gradient(400, 300), image::ImageFormat::Jpeg);
@@ -454,6 +529,50 @@ fn idle_remote_images_stay_as_long_as_their_whole_decode_would_and_are_not_fetch
         tree.take_remote_image_requests()
             .is_none_or(|jobs| jobs.is_empty()),
         "shown again, nothing is fetched"
+    );
+}
+
+#[test]
+fn a_transparent_image_reporting_loads_is_fetched_and_reports_its_load_so_it_can_fade_in() {
+    let png = encoded(&gradient(40, 30), image::ImageFormat::Png);
+    let transparent = |id: &str, report_load: bool| {
+        let mut image = image_node(
+            id,
+            &format!("https://example.com/{id}.png"),
+            json!({"width":40,"height":30,"opacity":0}),
+        );
+        image.extra_mut().report_load = report_load;
+        image
+    };
+    let mut tree = Tree::new(root(vec![
+        transparent("fading", true),
+        transparent("hidden", false),
+    ]));
+    tree.compute(200.0, 200.0).unwrap();
+    repaint(&mut tree, 1.0);
+    let jobs = tree.take_remote_image_requests().unwrap_or_default();
+    let urls: Vec<&str> = jobs.iter().map(|job| job.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec!["https://example.com/fading.png"],
+        "a plain transparent image waits"
+    );
+    for job in jobs {
+        let decoded = decode_remote_sized(&png, job.target);
+        tree.finish_remote_image(job.url, decoded);
+    }
+    tree.compute(200.0, 200.0).unwrap();
+    repaint(&mut tree, 1.0);
+    let loads: Vec<Event> = tree
+        .take_layout_events()
+        .into_iter()
+        .filter(|event| event.kind() == "imageLoad")
+        .collect();
+    assert_eq!(
+        loads,
+        vec![
+            json_event!({"type":"imageLoad", "id":"fading", "src":"https://example.com/fading.png", "width":40, "height":30})
+        ]
     );
 }
 

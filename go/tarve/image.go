@@ -11,9 +11,17 @@ var failedImages sync.Map
 // ClearFailedImages forgets the failures, so fallbackSrc images try their src again.
 func ClearFailedImages() { failedImages.Clear() }
 
+// ImageLoadEvent is what an image's onLoad hears: the source drawn and its natural size in pixels.
+type ImageLoadEvent struct {
+	Src           string
+	Width, Height int
+}
+
 // Image props: src, width, height, fit, style, onError(src, message string) when the source
-// fails to load, and fallbackSrc shown instead once a string src failed. An animated GIF, APNG
-// or WebP plays while it is on screen; paused: true holds the frame it shows.
+// fails to load, onLoad(ImageLoadEvent) the first time its pixels of each source are drawn
+// (at opacity 0 too, which then loads it so it can fade in),
+// and fallbackSrc shown instead once a string src failed. An animated GIF, APNG or WebP plays
+// while it is on screen; paused: true holds the frame it shows.
 func Image(p Props) *VNode {
 	rest := Props{}
 	for k, v := range p {

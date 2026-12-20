@@ -46,6 +46,13 @@ export interface ImageProps extends BaseProps {
   paused?: boolean;
   /** The source failed to load or decode (HTML `onerror`): a missing file, a bad image, an HTTP error. */
   onError?: (event: ImageErrorEvent) => void;
+  /**
+   * The image drew its source's pixels for the first time (HTML `onload`, as the image shows):
+   * once per source, also for one already cached. A URL loads once painted, so an image off
+   * screen does not load; one with this handler at `opacity: 0` loads (and reports it) as if
+   * shown, so it can fade in once loaded. Only images with the handler report it.
+   */
+  onLoad?: (event: ImageLoadEvent) => void;
   /** Shown instead of a string `src` once it fails (an `onerror` swap to a placeholder), until `clearImageSourceCache()`. */
   fallbackSrc?: ImageSource;
 }
@@ -54,6 +61,14 @@ export interface ImageErrorEvent {
   /** The source that failed (a path or URL; empty for bytes and pixels). */
   src: string;
   message: string;
+}
+
+export interface ImageLoadEvent {
+  /** The source drawn (a path or URL; empty for bytes and pixels). */
+  src: string;
+  /** Its natural size in pixels. */
+  width: number;
+  height: number;
 }
 
 /** String sources that failed, for `fallbackSrc`. */

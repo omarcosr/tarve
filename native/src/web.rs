@@ -516,6 +516,9 @@ impl WebTree {
             self.tree.paint(self.scale, &mut target);
             target.finish();
         }
+        // `imageLoad` of the images this paint drew the pixels of for the first time.
+        let paint_events = self.tree.take_layout_events();
+        self.events.extend(paint_events);
         let painted: Vec<String> = self.tree.painted_remote_images().cloned().collect();
         for url in painted {
             if self.remote_requested.insert(url.clone()) {

@@ -14,6 +14,7 @@ import type { VNode } from "./jsx-runtime";
 import { AnimatePresence } from "./motion";
 import { darkTheme, lightTheme } from "./theme";
 import { launchCommand } from "./associations";
+import { userAgentProduct } from "./app-metadata";
 
 class FakeBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -180,6 +181,24 @@ describe("controlled native reconciliation", () => {
     await identified.ready;
     expect(named.document?.launch).toBeUndefined();
     identified.close();
+  });
+
+  test("the runtime's requests name the app: its userAgent, else its name and version", async () => {
+    const explicit = new FakeBridge();
+    const app = createApp(() => <Window><Text>x</Text></Window>, { bridge: explicit, userAgent: "MyMap/1.2 (+https://mymap.example/contact)" });
+    await app.ready;
+    expect(explicit.document?.userAgent).toBe("MyMap/1.2 (+https://mymap.example/contact)");
+    app.close();
+    const named = new FakeBridge();
+    const identified = createApp(() => <Window><Text>x</Text></Window>, { bridge: named, appIdentity: { id: "Acme.Notes", name: "Acme Notes" } });
+    await identified.ready;
+    expect(named.document?.userAgent).toBe("Acme-Notes");
+    identified.close();
+    // HTTP product tokens: a space or a letter outside them becomes a dash.
+    expect(userAgentProduct("Acme Notes", "1.2.0")).toBe("Acme-Notes/1.2.0");
+    expect(userAgentProduct("Café ☕", "2.0 beta")).toBe("Caf/2.0-beta");
+    expect(userAgentProduct(undefined, "1.0")).toBeUndefined();
+    expect(() => createApp(() => <Window><Text>x</Text></Window>, { bridge: new FakeBridge(), userAgent: "a\r\nX-Injected: 1" })).toThrow(TypeError);
   });
 
   test("notification options and clicks reach onNotificationClick with id and args", async () => {

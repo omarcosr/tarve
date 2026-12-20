@@ -128,7 +128,7 @@
     "release:build": "bun scripts/release.ts",
     "version:check": "bun scripts/version-policy.ts --check",
     "version:set": "bun scripts/version-policy.ts --set",
-    "test": "bun test packages/core packages/svelte packages/mcp && cargo test --manifest-path native/Cargo.toml -- --skip scene3d::tests::",
+    "test": "bun test packages/core packages/svelte packages/mcp ./plugins && cargo test --manifest-path native/Cargo.toml -- --skip scene3d::tests::",
     "test:scene3d": "cargo test --manifest-path native/Cargo.toml --lib scene3d::tests::",
     "test:headless": "bun test packages/headless packages/test",
     "test:package-clean": "bun test scripts/package-output.test.ts",
@@ -186,6 +186,9 @@
     "smoke:video-formats": "bun run build:native && bun scripts/smoke-video-formats.tsx",
     "smoke:media": "bun run build:native && bun scripts/smoke-media.tsx",
     "smoke:remote-image": "bun run build:native && bun scripts/smoke-remote-image.tsx",
+    "smoke:maps": "bun run build:native && bun plugins/maps/scripts/smoke.tsx",
+    "bench:maps": "bun run build:native && bun plugins/maps/scripts/bench.tsx",
+    "bench:maps:android": "bun plugins/maps/scripts/android-bench.ts",
     "smoke:animated-image": "bun run build:native && bun scripts/smoke-animated-image.tsx",
     "smoke:app-icon": "bun run build:native && bun scripts/smoke-app-icon.tsx",
     "smoke:studio": "bun run build:native && bun run setup:examples && bun scripts/smoke-studio.tsx",
@@ -214,7 +217,8 @@
   },
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "plugins/*"
   ],
   "peerDependencies": {
     "typescript": "^7.0.0"

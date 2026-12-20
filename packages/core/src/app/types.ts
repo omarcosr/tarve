@@ -231,6 +231,15 @@ export interface AppOptions {
    */
   appIdentity?: { id: string; name: string; icon?: string };
   /**
+   * How the app names itself in the User-Agent of the runtime's remote image and media
+   * requests, which the runtime follows with `(tarve/<version>)`; `fetch`, the updater and
+   * WebSocket connections don't send it. By default the app's `name/version` (package.json
+   * under `tarve run`/`dev`/`build`, else `appIdentity.name`, else package.json `tarve.appId`).
+   * Tile and API servers may ask for one that identifies the app and a contact
+   * (`"MyMap/1.2 (+https://mymap.example/contact)"`).
+   */
+  userAgent?: string;
+  /**
    * Window and taskbar icon: a .png/.ico/.jpg/.webp path (or `import icon from "./icon.png" with { type: "file" }`)
    * or a data URL. Defaults to the `tarve.icon` of the app's package.json under `tarve run`/`dev`/`build`.
    */

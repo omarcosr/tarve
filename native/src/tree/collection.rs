@@ -44,9 +44,11 @@ impl Tree {
 
     /// Text typed while `id`, no text field, has focus: added to the type-ahead string of the
     /// collection holding it, which gets the whole string (`typeAhead`). A focus target takes
-    /// its keys itself, and a space alone is no string: it presses the item.
+    /// its keys itself (its text reaches only its own `report_type_ahead`), and a space alone
+    /// is no string: it presses the item.
     pub(super) fn type_ahead(&mut self, id: &str, text: &str) -> Vec<Event> {
-        if self.entries[id].node.focus_target {
+        let node = &self.entries[id].node;
+        if node.focus_target && !node.extra().report_type_ahead {
             return vec![];
         }
         let Some(holder) = self.type_ahead_holder(id).map(str::to_string) else {

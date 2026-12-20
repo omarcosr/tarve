@@ -26,7 +26,7 @@ func sceneKind(kind string) int8 {
 var handlerProps = set("onClick", "onMarkdownLink", "onToggleFile", "onShowMore", "onLineClick", "onHighlight", "onContextMenu", "onOutsideClick", "onChange", "onSubmit",
 	"onPaste", "onValueChange", "onScroll", "onScrollPosition", "onVirtualListLayout", "onVirtualListScrollToItem", "onVirtualListFocus", "onEscape", "onKeyDown", "onBlur", "onFocus",
 	"onFocusEnter", "onFocusLeave", "onTypeAhead", "onCloseRequest", "onTransitionEnd", "onDragStart", "onDragMove", "onDragEnd", "onDragEnter", "onDragLeave", "onDrop", "onFileDragEnter", "onFileDragLeave", "onFileDrop", "onDataDragEnter", "onDataDragOver", "onDataDragLeave", "onDataDrop",
-	"onSize", "onPointerMove", "onPointerLeave", "onHover", "onError", "onPointerDown", "onPointerUp", "onPointerCancel", "onDoubleClick", "onWheel",
+	"onSize", "onPointerMove", "onPointerLeave", "onHover", "onError", "onLoad", "onPointerDown", "onPointerUp", "onPointerCancel", "onDoubleClick", "onWheel",
 	"onSelectionChange", "onAccessibleAction", "onLongPress", "onPinch", "onSurface", "onSceneLoad", "onSceneError")
 var inheritedFont = []string{"fontFamily", "fontStyle", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontSize", "fontWeight", "lineHeight", "foreground", "textAlign", "textTransform", "whiteSpace", "wordBreak", "overflowWrap", "textIndent"}
 

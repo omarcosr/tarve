@@ -45,7 +45,7 @@ const HELD_PROMISE_MS = 10;
 
 import { PhaseSamples } from "./app/stats";
 import { DevErrorOverlay } from "./dev-overlay";
-import { iconBytes, iconFileForShell, runtimeAppMetadata } from "./app-metadata";
+import { iconBytes, iconFileForShell, runtimeAppMetadata, userAgentProduct } from "./app-metadata";
 export { render } from "./app/render";
 import { applySavedState, useAppIdentity, windowStateStore } from "./window-state";
 import { nativeAssetPath } from "./embedded-assets";
@@ -194,6 +194,10 @@ function asError(value: unknown): Error {
 
 export function createApp(view: () => VNode, options: AppOptions = {}): AppHandle {
   useAppIdentity(options.appIdentity?.id);
+  // An HTTP header value: no line breaks or other control characters (tabs aside).
+  if (options.userAgent !== undefined && (typeof options.userAgent !== "string" || /[\0-\x08\n-\x1f\x7f]/.test(options.userAgent))) {
+    throw new TypeError("userAgent must be a string without control characters");
+  }
   const automation = options.bridge || automationClaimed ? undefined : readAutomation();
   if (automation) {
     automationClaimed = true;
@@ -249,21 +253,23 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   const overlayScope = {};
   let appWindow: CompiledTree["document"]["window"] | undefined;
   // Read once: the window is created from the first document only.
-  let identityDocument: Pick<CompiledTree["document"], "windowIcon" | "appIdentity" | "launch"> | undefined;
+  let identityDocument: Pick<CompiledTree["document"], "windowIcon" | "appIdentity" | "launch" | "userAgent"> | undefined;
   /** The app's own icon: `createApp({ icon })`, else package.json `tarve.icon`. */
   const appIcon = (): string | undefined => options.icon ?? runtimeAppMetadata().icon;
-  function appIdentityDocument(): Pick<CompiledTree["document"], "windowIcon" | "appIdentity" | "launch"> {
+  function appIdentityDocument(): Pick<CompiledTree["document"], "windowIcon" | "appIdentity" | "launch" | "userAgent"> {
     if (identityDocument) return identityDocument;
     const metadata = runtimeAppMetadata();
     const icon = appIcon();
     // package.json `tarve.appId` names the app to Windows without code; an explicit appIdentity wins.
     const identity = options.appIdentity ?? (metadata.appId ? { id: metadata.appId, name: metadata.name ?? metadata.appId, ...(icon ? { icon } : {}) } : undefined);
     const shellIcon = identity?.icon ? iconFileForShell(identity.icon) : undefined;
+    const userAgent = options.userAgent ?? userAgentProduct(metadata.name ?? identity?.name, metadata.version);
     identityDocument = {
       ...(icon ? { windowIcon: new NativeBytes(iconBytes(icon), undefined, true) } : {}),
       ...(identity ? { appIdentity: { id: identity.id, name: identity.name, ...(shellIcon ? { icon: shellIcon } : {}) } } : {}),
       // Without an identity, Windows names the app by its script (`process.argv[1]`), not by bun.exe.
       ...(!identity && process.platform === "win32" ? { launch: launchCommand() } : {}),
+      ...(userAgent ? { userAgent } : {}),
     };
     return identityDocument;
   }

@@ -67,6 +67,37 @@ func TestKeyboardPointerAndMemoryTrimOptionsReachTheDocument(t *testing.T) {
 	}
 }
 
+// UserAgent goes into the document as createApp's userAgent; without it, the app's name (else its
+// app id) as an HTTP product token. One with a line break is refused.
+func TestUserAgentReachesTheDocument(t *testing.T) {
+	for _, c := range []struct {
+		options Options
+		want    any
+	}{
+		{Options{UserAgent: "MyMap/1.2 (+https://mymap.example/contact)"}, "MyMap/1.2 (+https://mymap.example/contact)"},
+		{Options{AppIdentity: &AppIdentity{ID: "Acme.Notes", Name: "Acme Notes"}}, "Acme-Notes"},
+		{Options{}, nil},
+	} {
+		bridge := &documentBridge{}
+		runOnBridge(t, plainWindow, c.options, bridge, nil)
+		if got := bridge.document["userAgent"]; got != c.want {
+			t.Errorf("%+v: document userAgent = %v, want %v", c.options, got, c.want)
+		}
+	}
+	t.Setenv("TARVE_APP_METADATA", `{"appId":"dev.notes","version":"1.2.3"}`)
+	bridge := &documentBridge{}
+	runOnBridge(t, plainWindow, Options{}, bridge, nil)
+	if got := bridge.document["userAgent"]; got != "dev.notes/1.2.3" {
+		t.Errorf("metadata with an app id and no name: document userAgent = %v, want dev.notes/1.2.3", got)
+	}
+	if got := userAgentProduct("Café ☕", "2.0 beta"); got != "Caf/2.0-beta" {
+		t.Errorf("userAgentProduct = %q, want Caf/2.0-beta", got)
+	}
+	if _, err := startApp(plainWindow, Options{UserAgent: "a\r\nX-Injected: 1"}, &documentBridge{}); err == nil {
+		t.Fatal("a UserAgent with a line break was taken")
+	}
+}
+
 // keyboard and pointer events go to OnEvent listeners, which see the key and button.
 func TestKeyboardAndPointerEventsReachOnEvent(t *testing.T) {
 	var heard []map[string]any
