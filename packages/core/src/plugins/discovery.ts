@@ -5,7 +5,7 @@
 //     "tarvePluginApi": 1,
 //     "plugin": "./dist/plugin.js",
 //     "native": { "win32-x64": "./native/hello.dll", "linux-x64": "./native/libhello.so" },
-//     "android": { "permissions": ["CAMERA"], "application": ["<meta-data android:name=\"…\" android:value=\"…\"/>"] }
+//     "android": { "permissions": ["CAMERA"], "application": ["<meta-data android:name=\"…\" android:value=\"…\"/>"], "java": ["./android/java"] }
 //   }
 //
 // Used by `tarve build` (to embed the target's libraries), by `ctx.loadLibrary()` without
@@ -36,14 +36,27 @@ export interface PluginManifest {
 
 /**
  * `tarve.android` of a plugin: `{ "permissions": ["CAMERA"], "manifest": ["<uses-feature …/>"],
- * "application": ["<meta-data …/>"] }`. `manifest` entries go inside `<manifest>`, `application`
- * entries inside `<application>`; `tarve build --target android` merges them into the app's.
+ * "application": ["<meta-data …/>"], "java": ["./android/java"], "libraries": [{ "maven":
+ * "com.example:lib:1.0.0@aar", "sha256": "…" }] }`. `manifest` entries go inside `<manifest>`,
+ * `application` entries inside `<application>` (`${applicationId}` stands for the app's package
+ * name); `java` directories are compiled into the APK's code with Tarve's own; `libraries` (Maven
+ * artifacts, downloaded once and checked against their sha256, or `{ "path": "./x.aar" }`) are
+ * compiled against and packed, an .aar's resources and manifest merged into the app's.
+ * `tarve build --target android` merges them into the app's.
  */
 export interface PluginAndroidManifest {
   permissions: string[];
   manifest: string[];
   application: string[];
+  /** Absolute directories of Java sources. */
+  java: string[];
+  libraries: PluginAndroidLibrary[];
 }
+
+/** A Maven artifact (`group:artifact:version`, `@aar` for an Android library) and its sha256, or a local .jar/.aar (absolute). */
+export type PluginAndroidLibrary = { maven: string; sha256: string } | { path: string };
+
+const MAVEN = /^[\w.-]+:[\w.-]+:[\w.+-]+(?:@(?:aar|jar))?$/;
 
 const XML_NAME = /[A-Za-z_][\w.:-]*/y;
 const XML_SPACE = /[ \t\r\n]*/y;
@@ -104,10 +117,29 @@ export function isSingleXmlElement(text: string): boolean {
   return element(0) && at === text.length;
 }
 
-function readAndroid(value: unknown, name: string): PluginAndroidManifest {
-  const android: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
+function readAndroid(value: unknown, name: string, directory: string): PluginAndroidManifest {
+  const android: PluginAndroidManifest = { permissions: [], manifest: [], application: [], java: [], libraries: [] };
   if (value === undefined) return android;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${name}: tarve.android must be an object`);
+  const { java, libraries } = value as Record<string, unknown>;
+  if (java !== undefined) {
+    if (!Array.isArray(java) || java.some(item => typeof item !== "string" || !item.trim())) throw new TypeError(`${name}: tarve.android.java must be an array of directories`);
+    android.java = (java as string[]).map(item => resolve(directory, item));
+  }
+  if (libraries !== undefined) {
+    if (!Array.isArray(libraries)) throw new TypeError(`${name}: tarve.android.libraries must be an array`);
+    android.libraries = libraries.map((library: unknown): PluginAndroidLibrary => {
+      const { maven, sha256, path } = (library ?? {}) as Record<string, unknown>;
+      if (typeof path === "string" && path.trim() && maven === undefined) {
+        if (!/\.(?:aar|jar)$/i.test(path)) throw new TypeError(`${name}: tarve.android.libraries path ${JSON.stringify(path)} must be an .aar or a .jar`);
+        return { path: resolve(directory, path) };
+      }
+      if (typeof maven !== "string" || !MAVEN.test(maven) || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(sha256)) {
+        throw new TypeError(`${name}: each tarve.android.libraries entry is { "maven": "group:artifact:version[@aar]", "sha256": "<64 hex digits>" } or { "path": "./lib.aar" }, got ${JSON.stringify(library)}`);
+      }
+      return { maven, sha256: sha256.toLowerCase() };
+    });
+  }
   for (const key of ["permissions", "manifest", "application"] as const) {
     const list = (value as Record<string, unknown>)[key];
     if (list === undefined) continue;
@@ -208,7 +240,7 @@ export function readPluginManifest(directory: string, pkg: PackageJson | undefin
     apiVersion,
     entry: resolve(directory, tarve.plugin),
     native,
-    android: readAndroid(tarve.android, name),
+    android: readAndroid(tarve.android, name, directory),
   };
 }
 

@@ -13,6 +13,8 @@ import { basename, dirname, resolve } from "node:path";
 import { discoverPlugins, type PluginAndroidManifest } from "./src/plugins/discovery";
 import { pluginTargetForBuild, type PluginTarget } from "./src/plugins/targets";
 
+export type { PluginAndroidLibrary, PluginAndroidManifest } from "./src/plugins/discovery";
+
 export interface PluginNativeEmbed {
   /** Plugin package name (the registry key `ctx.loadLibrary` looks up). */
   plugin: string;
@@ -120,16 +122,33 @@ export function pluginNativeRuntimeLines(embeds: readonly PluginNativeEmbed[], l
 }
 
 /**
- * What the app's plugins add to its Android manifest (their package.json `tarve.android`):
- * permissions, and elements for `<manifest>` and `<application>`, each kept once.
+ * What the app's plugins add to its Android app (their package.json `tarve.android`):
+ * permissions, elements for `<manifest>` and `<application>`, Java source directories and
+ * libraries, each kept once. Two plugins that need one Maven artifact at different versions
+ * (or with different checksums) are refused.
  */
 export function androidPluginManifest(entrypoint: string): PluginAndroidManifest {
   const { plugins, problems } = discoverPlugins({ root: dirname(resolve(entrypoint)) });
   if (problems.length) throw new Error(`Tarve plugins: ${problems.map(problem => `${problem.package}: ${problem.message}`).join("; ")}`);
-  const merged: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
+  const merged: PluginAndroidManifest = { permissions: [], manifest: [], application: [], java: [], libraries: [] };
+  const artifacts = new Map<string, { maven: string; sha256: string; plugin: string }>();
   for (const plugin of plugins) {
-    for (const key of ["permissions", "manifest", "application"] as const) {
+    for (const key of ["permissions", "manifest", "application", "java"] as const) {
       for (const item of plugin.android[key]) if (!merged[key].includes(item)) merged[key].push(item);
+    }
+    for (const library of plugin.android.libraries) {
+      if ("path" in library) {
+        if (!merged.libraries.some(other => "path" in other && other.path === library.path)) merged.libraries.push(library);
+        continue;
+      }
+      const key = library.maven.split(":").slice(0, 2).join(":");
+      const other = artifacts.get(key);
+      if (other && (other.maven !== library.maven || other.sha256 !== library.sha256)) {
+        throw new Error(`Plugins ${other.plugin} and ${plugin.name} need ${key} as ${other.maven} (sha256 ${other.sha256}) and ${library.maven} (sha256 ${library.sha256}); they must agree on one.`);
+      }
+      if (other) continue;
+      artifacts.set(key, { ...library, plugin: plugin.name });
+      merged.libraries.push(library);
     }
   }
   return merged;

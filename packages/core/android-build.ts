@@ -12,12 +12,13 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { metadataOverrides, type BuildOptions } from "./build";
 import { buildMetadata } from "./package-metadata";
 import { cacheRoot } from "./node-target";
 import { bundleAndroidJs, type AndroidBundle } from "./android-bundle";
 import { androidPluginManifest, androidPluginNatives, pluginNativeRuntimeLines, type PluginNativeEmbed } from "./plugins-build";
+import { androidLibraryParts, mergeApplicationEntries } from "./android-libraries";
 import { androidFileIntentFilters, androidIntentFilters, type FileTypeAssociation } from "./src/associations";
 import { resolveAppAssociations } from "./associations-config";
 import { appSource } from "./native-features";
@@ -271,7 +272,8 @@ export function abisOf(target: AndroidTarget = "android"): AndroidAbi[] {
 
 /**
  * The APK's AndroidManifest.xml. `manifestEntries` (elements inside `<manifest>`) and
- * `applicationEntries` (inside `<application>`) come from plugins (`androidPluginManifest`).
+ * `applicationEntries` (inside `<application>`) come from plugins (`androidPluginManifest`) and
+ * their libraries; `${applicationId}` in them is the package name.
  */
 export function androidManifest(options: {
   packageName: string; label: string; versionCode: number; versionName: string; icon: boolean; permissions?: readonly string[]; cleartextTraffic?: boolean; bundle?: boolean;
@@ -285,7 +287,7 @@ export function androidManifest(options: {
   const permissions = [...new Set([
     ...DEFAULT_ANDROID_PERMISSIONS, ...options.haptics ? ["android.permission.VIBRATE"] : [], ...(options.permissions ?? []).map(androidPermissionName),
   ])];
-  const entries = (list: readonly string[] | undefined, indent: string) => (list ?? []).map(entry => `${indent}${entry}\n`).join("");
+  const entries = (list: readonly string[] | undefined, indent: string) => (list ?? []).map(entry => `${indent}${entry.replaceAll("${applicationId}", options.packageName)}\n`).join("");
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="${options.packageName}"
@@ -500,20 +502,25 @@ function nativeLibrary(options: AndroidBuildOptions, abi: AndroidAbi): string {
 }
 
 /**
- * classes.dex with the runtime's Java side (packages/core/android/java): the background
- * playback service. javac against the platform's android.jar, then d8 from the build-tools.
+ * The APK's dex files with the runtime's Java side (packages/core/android/java: the background
+ * playback service…) and what plugins add (`tarve.android.java` sources, `libraries` jars, the R
+ * classes of their .aar packages from `generated`). javac against the platform's android.jar,
+ * then d8 from the build-tools; past 64K methods d8 writes classes2.dex and on.
  */
-function compileJava(options: { javac: string; java: string; tools: string; androidJar: string; temporary: string }): Uint8Array {
-  const sources = join(import.meta.dirname, "android/java");
-  const files: string[] = [];
-  const walk = (directory: string) => {
+function compileJava(options: { javac: string; java: string; tools: string; androidJar: string; temporary: string; sources?: readonly string[]; jars?: readonly string[] }): ZipEntry[] {
+  const walk = (directory: string, extension: string, into: string[] = []): string[] => {
     for (const name of readdirSync(directory)) {
       const path = join(directory, name);
-      if (statSync(path).isDirectory()) walk(path);
-      else if (name.endsWith(".java")) files.push(path);
+      if (statSync(path).isDirectory()) walk(path, extension, into);
+      else if (name.endsWith(extension)) into.push(path);
     }
+    return into;
   };
-  walk(sources);
+  const files = [join(import.meta.dirname, "android/java"), ...options.sources ?? []].flatMap(directory => {
+    if (!existsSync(directory)) throw new Error(`Java sources not found: ${directory}`);
+    return walk(directory, ".java");
+  });
+  const jars = options.jars ?? [];
   const classes = join(options.temporary, "classes");
   const dex = join(options.temporary, "dex");
   mkdirSync(classes, { recursive: true });
@@ -522,21 +529,25 @@ function compileJava(options: { javac: string; java: string; tools: string; andr
     try {
       execFileSync(command, args, { stdio: "pipe" });
     } catch (error) {
-      throw new Error(`${what} failed: ${String((error as { stderr?: Uint8Array }).stderr ?? error)}`);
+      const failure = error as { stdout?: Uint8Array; stderr?: Uint8Array };
+      throw new Error(`${what} failed: ${String(failure.stderr?.length ? failure.stderr : failure.stdout ?? error)}`);
     }
   };
-  run(options.javac, ["-source", "8", "-target", "8", "-Xlint:-options", "-encoding", "UTF-8", "-bootclasspath", options.androidJar, "-d", classes, ...files], "javac");
-  const compiled: string[] = [];
-  const collect = (directory: string) => {
-    for (const name of readdirSync(directory)) {
-      const path = join(directory, name);
-      if (statSync(path).isDirectory()) collect(path);
-      else if (name.endsWith(".class")) compiled.push(path);
-    }
-  };
-  collect(classes);
-  run(options.java, ["-cp", join(options.tools, "lib", "d8.jar"), "com.android.tools.r8.D8", "--release", "--min-api", String(MIN_SDK), "--lib", options.androidJar, "--output", dex, ...compiled], "d8");
-  return readFileSync(join(dex, "classes.dex"));
+  // Argument files: the sources and jars of a few libraries pass Windows' command-line limit.
+  const quoted = (value: string) => `"${value.replaceAll("\\", "/")}"`;
+  const javacArgs = join(options.temporary, "javac.args");
+  writeFileSync(javacArgs, [
+    "-source", "8", "-target", "8", "-Xlint:-options", "-encoding", "UTF-8", "-bootclasspath", quoted(options.androidJar),
+    ...jars.length ? ["-classpath", quoted(jars.join(delimiter))] : [], "-d", quoted(classes), ...files.map(quoted),
+  ].join("\n"));
+  run(options.javac, [`@${javacArgs}`], "javac");
+  const compiled = join(options.temporary, "classes.jar");
+  writeFileSync(compiled, writeZip(walk(classes, ".class").map(path => zipEntry(relative(classes, path).replaceAll("\\", "/"), readFileSync(path), false)), () => 1));
+  const d8Args = join(options.temporary, "d8.args");
+  writeFileSync(d8Args, ["--release", "--min-api", String(MIN_SDK), "--lib", options.androidJar, "--output", dex, compiled, ...jars].join("\n"));
+  run(options.java, ["-cp", join(options.tools, "lib", "d8.jar"), "com.android.tools.r8.D8", `@${d8Args}`], "d8");
+  return readdirSync(dex).filter(name => /^classes\d*\.dex$/.test(name)).sort((a, b) => a.length - b.length || a.localeCompare(b))
+    .map(name => zipEntry(name, readFileSync(join(dex, name)), true));
 }
 const BUNDLETOOL_VERSION = "1.18.1";
 
@@ -734,7 +745,8 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
     for (const [abi, library] of libraries) entries.push(zipEntry(`lib/${abi}/libtarve_native.so`, readFileSync(library), false));
     // Plugins' native libraries (ctx.loadLibrary), stored like the runtime; Bun's are extracted with its executable.
     for (const { abi, embed } of pluginNatives) entries.push(zipEntry(`lib/${abi}/${embed.fileName}`, readFileSync(embed.path), bun));
-    entries.push(zipEntry("classes.dex", compileJava({ javac, java, tools, androidJar, temporary }), true));
+    // Plugins' Android libraries (tarve.android.libraries): their code, resources and manifests.
+    const androidLibraries = pluginManifest?.libraries.length ? await androidLibraryParts(pluginManifest.libraries, temporary) : undefined;
 
     // Manifest and the launcher icon through aapt2.
     const manifest = join(temporary, "AndroidManifest.xml");
@@ -744,9 +756,9 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
       versionCode: androidVersionCode(metadata.version),
       versionName: metadata.version ?? "1.0",
       icon: !!images?.png || !!config.adaptiveIcon,
-      permissions: [...permissions, ...pluginManifest?.permissions ?? []],
-      manifestEntries: pluginManifest?.manifest,
-      applicationEntries: pluginManifest?.application,
+      permissions: [...permissions, ...pluginManifest?.permissions ?? [], ...androidLibraries?.permissions ?? []],
+      manifestEntries: androidLibraries ? [...new Set([...pluginManifest!.manifest, ...androidLibraries.manifest])] : pluginManifest?.manifest,
+      applicationEntries: androidLibraries ? mergeApplicationEntries([...pluginManifest!.application, ...androidLibraries.application]) : pluginManifest?.application,
       cleartextTraffic: config.cleartextTraffic,
       bundle,
       extractNativeLibs: bun,
@@ -766,13 +778,32 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
     else writeFileSync(join(resources, "drawable", "tarve_notification.xml"), NOTIFICATION_ICON);
     const compiled = join(temporary, "res.zip");
     execFileSync(aapt2, ["compile", "--dir", resources, "-o", compiled], { stdio: "pipe" });
+    // Libraries' resources overlay the app's; each library's code finds them through the R class of its package.
+    const overlays = (androidLibraries?.resources ?? []).map((library, index) => {
+      const output = join(temporary, `library-res-${index}.zip`);
+      try {
+        execFileSync(aapt2, ["compile", "--dir", library.directory, "-o", output], { stdio: "pipe" });
+      } catch (error) {
+        throw new Error(`aapt2 compile of ${library.package}'s resources failed: ${String((error as { stderr?: Uint8Array }).stderr ?? error)}`);
+      }
+      return output;
+    });
+    const generated = join(temporary, "generated");
+    const rClasses = overlays.length
+      ? ["--auto-add-overlay", ...overlays.flatMap(overlay => ["-R", overlay]), "--java", generated, "--extra-packages", [...new Set(androidLibraries!.resources.map(library => library.package))].join(":")]
+      : [];
     // An App Bundle takes the manifest and resources in protobuf form.
-    const link = ["link", "-o", join(temporary, "base.apk"), "-I", androidJar, "--manifest", manifest, ...bundle ? ["--proto-format"] : [], compiled];
+    const link = ["link", "-o", join(temporary, "base.apk"), "-I", androidJar, "--manifest", manifest, ...bundle ? ["--proto-format"] : [], ...rClasses, compiled];
     try {
       execFileSync(aapt2, link, { stdio: "pipe" });
     } catch (error) {
       throw new Error(`aapt2 link failed: ${String((error as { stderr?: Uint8Array }).stderr ?? error)}`);
     }
+    entries.push(...compileJava({
+      javac, java, tools, androidJar, temporary,
+      sources: [...pluginManifest?.java ?? [], ...overlays.length ? [generated] : []],
+      jars: androidLibraries?.jars,
+    }));
     const base = readZip(readFileSync(join(temporary, "base.apk")));
     if (bundle) {
       const key = signingKey(keytool, options.keystore);

@@ -179,4 +179,6 @@ export const SCENARIOS: Scenario[] = [
     ...plain, args: ["build", "scripts/android-bun-smoke.tsx", "--target", "android-x64", "--runtime", "bun", "--permission", "CAMERA"],
   }),
   bun("android-features", "scripts/android-features-smoke.ts", ["android", "manual"], { ...plain, script: "smoke:android-features" }),
+  // @tarve/plugin-push: simulated FCM deliveries (foreground, background, taps, a closed app) through its debug receiver.
+  bun("android-push", "plugins/push/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:android-push" }),
 ];

@@ -92,6 +92,8 @@ describe("Android APK metadata", () => {
         permissions: ["CAMERA", "VIBRATE", "NFC"],
         manifest: ['<uses-feature android:name="android.hardware.camera" android:required="false"/>', '<uses-feature android:name="android.hardware.nfc"/>'],
         application: ['<meta-data android:name="com.scanner.KEY" android:value="abc"/>'],
+        java: [],
+        libraries: [],
       });
       const manifest = androidManifest({
         packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false,

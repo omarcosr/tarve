@@ -419,6 +419,41 @@ await parity(app, async () => {
     runtime: variant => ({ ffi: FFI[variant.split("-")[0]!], embedded: variant !== "bun" }),
   },
 
+  // plugins/push: on Windows its library answers through the runtime's FFI (push_support's
+  // buffer) why WNS cannot work in an unpackaged process; on Linux the plugin says why itself.
+  "plugin-push": {
+    dir: "../plugins/push/_runtime-parity",
+    prepare: root => {
+      if (process.platform === "win32") {
+        const native = join(root, "plugins/push/native");
+        execFileSync("cargo", ["build", "--release", "--manifest-path", join(native, "Cargo.toml"), "--target-dir", join(native, "target")], { stdio: "inherit" });
+      }
+    },
+    source: String.raw`import { Column, Text, Window, createApp } from "@tarve/core";
+import push from "../src/index.ts";
+let shown = "Asking";
+function View() {
+  return (
+    <Window title="Plugin push" width={520} height={200}>
+      <Column padding={24}><Text size={14}>{shown}</Text></Column>
+    </Window>
+  );
+}
+const app = createApp(View, { renderer: "cpu", debug: true, plugins: [push] });
+await parity(app, async () => {
+  await settle(app);
+  const client = push.client(app);
+  const support = await client.support();
+  const register = await client.register();
+  shown = support.supported ? "supported" : support.reason;
+  app.update();
+  await wait(300);
+  await stage(app, "answered");
+  return { support, register };
+});
+`,
+  },
+
   // TARVE_INSPECTOR=1 (what `tarve dev --inspect` sets): the inspector window opens beside the
   // app with its component tree, render counts and the selected node's details.
   inspector: {
