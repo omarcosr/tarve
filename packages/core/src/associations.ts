@@ -228,6 +228,12 @@ export function fileTypeUnregistryCommands(type: FileTypeAssociation, progId: st
   ];
 }
 
+/** Clears the extension's default only when it is still `progId`: another app may have taken it since. `run` is `reg.exe` answering its output. */
+export function removeFileTypeDefault(type: FileTypeAssociation, progId: string, run: (args: string[]) => string): void {
+  const key = `${CLASSES}\\.${normalizeExtension(type.ext)}`;
+  if (run(["query", key, "/ve"]).includes(progId)) run(["delete", key, "/ve", "/f"]);
+}
+
 function reg(args: string[], check = true): string {
   const result = spawnSync("reg.exe", args, { encoding: "utf8", windowsHide: true });
   if (check && (result.error || result.status !== 0)) throw new Error(`reg ${args[0]} failed: ${result.error?.message ?? (result.stderr || result.stdout).trim()}`);
@@ -369,9 +375,7 @@ export function unregisterFileType(type: FileTypeAssociation, options: Pick<File
   if (process.platform === "win32") {
     const progId = options.progId ?? fileTypeProgId(appIdOf(), ext);
     for (const args of fileTypeUnregistryCommands(type, progId)) reg(args, false);
-    // The extension's default only when it is still ours.
-    const current = reg(["query", `${CLASSES}\\.${ext}`, "/ve"], false);
-    if (current.includes(progId)) reg(["delete", `${CLASSES}\\.${ext}`, "/ve", "/f"], false);
+    removeFileTypeDefault(type, progId, args => reg(args, false));
     return;
   }
   if (process.platform === "linux") {

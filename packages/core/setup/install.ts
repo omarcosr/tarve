@@ -7,10 +7,10 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { fileTypeProgId, fileTypeRegistryCommands, fileTypeUnregistryCommands, protocolRegistryCommands, protocolUnregistryCommands, quote } from "../src/associations";
+import { fileTypeProgId, fileTypeRegistryCommands, fileTypeUnregistryCommands, protocolRegistryCommands, protocolUnregistryCommands, quote, removeFileTypeDefault } from "../src/associations";
 import { createShellLink } from "../src/shell-link";
 import { writeWithoutOverlay } from "../src/exe-overlay";
-import { SETUP_STATE_NAME, UNINSTALLER_NAME, UNINSTALL_ROOT, installSizeKb, readSetupState, writeSetupState, type SetupState } from "../src/install-record";
+import { SETUP_STATE_NAME, UNINSTALLER_NAME, UNINSTALL_ROOT, installSizeKb, readRegistryKey, readSetupState, writeSetupState, type SetupState } from "../src/install-record";
 
 export { SETUP_STATE_NAME, UNINSTALLER_NAME, readSetupState, type SetupState };
 import { installFolderName, type SetupManifest } from "./manifest";
@@ -33,12 +33,14 @@ export interface SetupSystem {
   self: string;
   /** `reg.exe` with these arguments; status and output. */
   reg(args: readonly string[]): { status: number | null; output: string };
+  /** `reg add` argument lists, and `reg delete` ones of whole keys, applied by one `reg import`; its status and output. */
+  regImport(commands: readonly (readonly string[])[]): { status: number | null; output: string };
   /** Runs `executable` with `args` and waits for its exit code. */
   run(executable: string, args: readonly string[], options?: { cwd?: string }): Promise<number | null>;
   /** Starts `executable` with `args` and lets it live on after the installer. */
   launch(executable: string, args: readonly string[], options?: { cwd?: string }): void;
   /** Deletes the jump list of the AppUserModelID `appId` (`ICustomDestinationList::DeleteList`). */
-  deleteJumpList(appId: string): void;
+  deleteJumpList(appId: string): Promise<void>;
 }
 
 /** Where the installer reports progress: a step (a text key) and how far along (0–1). */
@@ -57,15 +59,92 @@ const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const STARTUP_APPROVED_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 const SHELL_FOLDERS = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
 
+/** `text` as UTF-16LE bytes. */
+function utf16le(text: string): Uint8Array {
+  const bytes = new Uint8Array(text.length * 2);
+  for (let index = 0; index < text.length; index++) {
+    const unit = text.charCodeAt(index);
+    bytes[index * 2] = unit & 0xff;
+    bytes[index * 2 + 1] = unit >> 8;
+  }
+  return bytes;
+}
+
+const REGISTRY_ROOTS: Record<string, string> = { HKCU: "HKEY_CURRENT_USER", HKLM: "HKEY_LOCAL_MACHINE", HKCR: "HKEY_CLASSES_ROOT", HKU: "HKEY_USERS", HKCC: "HKEY_CURRENT_CONFIG" };
+
+/** `text` and its terminating NUL as a `.reg` file's `hex(n):` bytes. */
+function registryHex(text: string): string {
+  return Array.from(utf16le(`${text}\0`), byte => byte.toString(16).padStart(2, "0")).join(",");
+}
+
+function registryQuoted(text: string): string {
+  return `"${text.replace(/[\\"]/g, "\\$&")}"`;
+}
+
+function registryData(type: string, data: string): string {
+  switch (type.toUpperCase()) {
+    // A quoted string cannot hold a line break.
+    case "REG_SZ": return /[\r\n\0]/.test(data) ? `hex(1):${registryHex(data)}` : registryQuoted(data);
+    case "REG_EXPAND_SZ": return `hex(2):${registryHex(data)}`;
+    case "REG_DWORD": {
+      const value = Number(data);
+      if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new Error(`REG_DWORD ${JSON.stringify(data)} is not a 32-bit number`);
+      return `dword:${value.toString(16).padStart(8, "0")}`;
+    }
+    case "REG_NONE": if (data === "") return "hex(0):";
+  }
+  throw new Error(`reg add /t ${type} /d ${JSON.stringify(data)} has no .reg form here`);
+}
+
+/**
+ * The `.reg` file `reg import` applies for `reg add` argument lists and `reg delete` ones of whole
+ * keys (`["add", key, "/v", name, "/t", type, "/d", data, "/f"]`, `["delete", key, "/f"]`).
+ */
+export function registryFile(commands: readonly (readonly string[])[]): string {
+  const lines = ["Windows Registry Editor Version 5.00"];
+  for (const command of commands) {
+    const [verb, key = "", ...rest] = command;
+    const root = key.split("\\", 1)[0]!;
+    const path = (REGISTRY_ROOTS[root.toUpperCase()] ?? root) + key.slice(root.length);
+    let name: string | null | undefined;
+    let type = "REG_SZ";
+    let data = "";
+    for (let index = 0; index < rest.length; index++) {
+      const flag = rest[index];
+      if (flag === "/ve") name = null;
+      else if (flag === "/v" && index + 1 < rest.length) name = rest[++index];
+      else if (flag === "/t" && index + 1 < rest.length) type = rest[++index]!;
+      else if (flag === "/d" && index + 1 < rest.length) data = rest[++index]!;
+      else if (flag !== "/f") throw new Error(`reg ${command.join(" ")} has no .reg form`);
+    }
+    if (verb === "delete" && name === undefined) lines.push("", `[-${path}]`);
+    else if (verb === "add") lines.push("", `[${path}]`, ...(name === undefined ? [] : [`${name === null ? "@" : registryQuoted(name)}=${registryData(type, data)}`]));
+    else throw new Error(`reg ${command.join(" ")} has no .reg form`);
+  }
+  return lines.join("\r\n") + "\r\n";
+}
+
 /** The registry and processes of the machine the installer runs on. */
 export function defaultSystem(): SetupSystem {
+  const reg = (args: readonly string[]) => {
+    const result = spawnSync("reg.exe", args as string[], { encoding: "utf8", windowsHide: true });
+    if (result.error) throw result.error;
+    return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
+  };
   return {
     env: process.env,
     self: process.execPath,
-    reg(args) {
-      const result = spawnSync("reg.exe", args as string[], { encoding: "utf8", windowsHide: true });
-      if (result.error) throw result.error;
-      return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
+    reg,
+    regImport(commands) {
+      const directory = mkdtempSync(join(tmpdir(), "tarve-setup-reg-"));
+      try {
+        const file = join(directory, "setup.reg");
+        // What regedit writes and reg import reads: UTF-16LE after a byte order mark.
+        writeFileSync(file, utf16le(`\ufeff${registryFile(commands)}`));
+        return reg(["import", file]);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
     },
     run(executable, args, options) {
       return new Promise((resolveExit, reject) => {
@@ -85,17 +164,19 @@ export function defaultSystem(): SetupSystem {
         `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; [ComImport, Guid("6332DEBF-87B5-4670-90C0-5E57B408A49E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface ICustomDestinationList { void SetAppID(IntPtr a); void BeginList(IntPtr a, IntPtr b, IntPtr c); void AppendCategory(IntPtr a, IntPtr b); void AppendKnownCategory(int a); void AddUserTasks(IntPtr a); void CommitList(); void GetRemovedDestinations(IntPtr a, IntPtr b); void DeleteList([MarshalAs(UnmanagedType.LPWStr)] string appId); void AbortList(); } public static class JumpList { public static void Delete(string appId) { ((ICustomDestinationList)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("77F10CF0-3DB5-4966-B520-B7C54FD35ED6")))).DeleteList(appId); } }'`,
         `[JumpList]::Delete('${appId.replaceAll("'", "''")}')`,
       ].join("; ");
-      const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true });
-      if (result.error) throw result.error;
-      if (result.status !== 0) throw new Error(`deleting the jump list failed: ${(result.stderr || result.stdout).trim()}`);
+      return new Promise((resolveDeleted, reject) => {
+        const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { stdio: "ignore", windowsHide: true });
+        child.once("error", reject);
+        child.once("exit", code => code === 0 ? resolveDeleted() : reject(new Error(`deleting the jump list failed: powershell exited with ${code}`)));
+      });
     },
   };
 }
 
 /**
- * What the app wrote about itself while it ran, under its AppUserModelID: its jump list, and its
- * notification activator (the COM class `CustomActivator` names, which starts the app for a click
- * on a notification after it exited) with the rest of `HKCU\Software\Classes\AppUserModelId\<id>`.
+ * What the app wrote about itself while it ran, under its AppUserModelID (its jump list aside):
+ * its notification activator (the COM class `CustomActivator` names, which starts the app for a
+ * click on a notification after it exited) with the rest of `HKCU\Software\Classes\AppUserModelId\<id>`.
  */
 function removeShellRecords(system: SetupSystem, appId: string): void {
   const key = `HKCU\\Software\\Classes\\AppUserModelId\\${appId}`;
@@ -103,8 +184,6 @@ function removeShellRecords(system: SetupSystem, appId: string): void {
   const activator = query.status === 0 ? /CustomActivator\s+REG_SZ\s+(\{[0-9A-Fa-f-]{36}\})/.exec(query.output)?.[1] : undefined;
   if (activator) regDelete(system, `HKCU\\Software\\Classes\\CLSID\\${activator}`);
   regDelete(system, key);
-  // The list is the shell's cache of links into the removed app: removing it is best effort.
-  try { system.deleteJumpList(appId); } catch { /* no jump list, or COM unavailable */ }
 }
 
 function expandEnvironment(value: string, env: SetupSystem["env"]): string {
@@ -153,9 +232,8 @@ export function directoryProblem(directory: string): SetupStringKey | undefined 
 /** The desktop folder as Windows has it (OneDrive may redirect it); `%USERPROFILE%\Desktop` without an answer. */
 export function desktopFolder(system: SetupSystem): string | undefined {
   try {
-    const result = system.reg(["query", SHELL_FOLDERS, "/v", "Desktop"]);
-    const match = /Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m.exec(result.output);
-    if (result.status === 0 && match) return expandEnvironment(match[1]!, system.env);
+    const desktop = readRegistryKey(SHELL_FOLDERS, args => system.reg(args))?.get("Desktop");
+    if (desktop) return expandEnvironment(desktop, system.env);
   } catch { /* no registry (tests, other OSes): fall through */ }
   return system.env.USERPROFILE ? join(system.env.USERPROFILE, "Desktop") : undefined;
 }
@@ -181,16 +259,75 @@ export function setupPaths(manifest: SetupManifest, directory: string, system: S
   };
 }
 
-/** The choices the wizard starts from: the manifest's defaults and the default folder. */
-export function defaultChoices(manifest: SetupManifest, system: SetupSystem, language: string): SetupChoices {
+/**
+ * The choices the wizard starts from: the manifest's defaults and the default folder, or over an
+ * install already there its folder and the choices its setup recorded.
+ */
+export function defaultChoices(manifest: SetupManifest, system: SetupSystem, language: string, installed?: InstalledApp): SetupChoices {
+  const recorded = installed?.state;
   return {
-    directory: defaultDirectory(manifest, system.env),
+    directory: installed?.directory ?? defaultDirectory(manifest, system.env),
     language,
-    desktopShortcut: manifest.options.desktopShortcut.enabled && manifest.options.desktopShortcut.default,
-    startup: manifest.options.startup.enabled && manifest.options.startup.default,
+    desktopShortcut: manifest.options.desktopShortcut.enabled && (recorded?.desktopShortcut ?? manifest.options.desktopShortcut.default),
+    startup: manifest.options.startup.enabled && (recorded ? recorded.startup : manifest.options.startup.default),
     launch: manifest.options.launch.enabled && manifest.options.launch.default,
-    custom: Object.fromEntries(manifest.options.custom.map(option => [option.id, option.default])),
+    custom: Object.fromEntries(manifest.options.custom.map(option => [option.id, recorded?.custom[option.id] ?? option.default])),
   };
+}
+
+/** The app as an earlier setup installed it: its folder, the version there when known, and the setup's record. */
+export interface InstalledApp {
+  directory: string;
+  version?: string;
+  state?: SetupState;
+}
+
+/**
+ * The install of this app already on the computer, which this setup updates: the folder its Apps &
+ * features entry names, else the default folder, when the app (or a record of this setup) is there.
+ */
+export function installedApp(manifest: SetupManifest, system: SetupSystem): InstalledApp | undefined {
+  let entry: Map<string, string> | undefined;
+  try { entry = readRegistryKey(`${UNINSTALL_ROOT}\\${manifest.appId}`, args => system.reg(args)); } catch { /* no registry: the default folder below */ }
+  const location = entry?.get("InstallLocation");
+  const folders = location ? [{ directory: resolve(location), version: entry!.get("DisplayVersion") }] : [];
+  try { folders.push({ directory: defaultDirectory(manifest, system.env), version: undefined }); } catch { /* no LOCALAPPDATA */ }
+  for (const folder of folders) {
+    const state = readSetupState(folder.directory);
+    if (!existsSync(join(folder.directory, manifest.executable)) && state?.appId !== manifest.appId) continue;
+    const version = state?.version || folder.version;
+    return { directory: folder.directory, ...(version ? { version } : {}), ...(state ? { state } : {}) };
+  }
+  return undefined;
+}
+
+/** -1, 0 or 1 as version `a` is older than, the same as or newer than `b`: dotted numbers in order, a pre-release (`-beta.2`) before its release. */
+export function compareVersions(a: string, b: string): number {
+  const split = (version: string) => {
+    const plain = version.trim().replace(/^v/i, "").replace(/\+.*$/s, "");
+    const dash = plain.indexOf("-");
+    return { core: (dash < 0 ? plain : plain.slice(0, dash)).split("."), pre: dash < 0 ? undefined : plain.slice(dash + 1).split(".") };
+  };
+  const identifier = (x: string, y: string) => {
+    const numeric = /^\d+$/.test(x);
+    if (numeric !== /^\d+$/.test(y)) return numeric ? -1 : 1;
+    if (numeric) return Math.sign(Number(x) - Number(y));
+    return x < y ? -1 : x > y ? 1 : 0;
+  };
+  const left = split(a);
+  const right = split(b);
+  for (let index = 0; index < Math.max(left.core.length, right.core.length); index++) {
+    const order = identifier(left.core[index] ?? "0", right.core[index] ?? "0");
+    if (order) return order;
+  }
+  if (!left.pre || !right.pre) return left.pre ? -1 : right.pre ? 1 : 0;
+  for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index++) {
+    if (left.pre[index] === undefined) return -1;
+    if (right.pre[index] === undefined) return 1;
+    const order = identifier(left.pre[index]!, right.pre[index]!);
+    if (order) return order;
+  }
+  return 0;
 }
 
 /** The installer's command line: `/S` or `--silent`, `--dir=`, `--lang=`, `--no-<option>` / `--<option>`, `--uninstall`. */
@@ -234,9 +371,13 @@ export function applyArgs(choices: SetupChoices, args: SetupArgs): SetupChoices 
   };
 }
 
-function regAdd(system: SetupSystem, key: string, name: string | undefined, value: string, type: "REG_SZ" | "REG_DWORD" | "REG_EXPAND_SZ" = "REG_SZ"): void {
-  const result = system.reg(["add", key, ...(name === undefined ? ["/ve"] : ["/v", name]), "/t", type, "/d", value, "/f"]);
-  if (result.status !== 0) throw new SetupError("failedText", {}, `reg add ${key}${name ? ` /v ${name}` : ""} failed: ${result.output.trim()}`);
+function regAddArgs(key: string, name: string, value: string, type = "REG_SZ"): string[] {
+  return ["add", key, "/v", name, "/t", type, "/d", value, "/f"];
+}
+
+function regImport(system: SetupSystem, commands: readonly (readonly string[])[]): void {
+  const result = system.regImport(commands);
+  if (result.status !== 0) throw new SetupError("failedText", {}, `reg import failed: ${result.output.trim()}`);
 }
 
 function regDelete(system: SetupSystem, key: string, name?: string): void {
@@ -244,11 +385,9 @@ function regDelete(system: SetupSystem, key: string, name?: string): void {
   system.reg(["delete", key, ...(name === undefined ? [] : ["/v", name]), "/f"]);
 }
 
-function regRun(system: SetupSystem, commands: readonly (readonly string[])[], check: boolean): void {
-  for (const args of commands) {
-    const result = system.reg(args);
-    if (check && result.status !== 0) throw new SetupError("failedText", {}, `reg ${args.join(" ")} failed: ${result.output.trim()}`);
-  }
+/** Runs each argument list; one that fails (a key or value already gone) leaves the rest to run. */
+function regRun(system: SetupSystem, commands: readonly (readonly string[])[]): void {
+  for (const args of commands) system.reg(args);
 }
 
 async function runHooks(system: SetupSystem, executable: string, commands: readonly (readonly string[])[] | undefined, failure: SetupStringKey): Promise<void> {
@@ -331,7 +470,7 @@ export async function install(manifest: SetupManifest, payload: string, choices:
       const wizard = join(staging, UNINSTALLER_NAME);
       replaceFile(paths.uninstaller, writeWithoutOverlay(system.self, wizard) ? wizard : system.self);
     }
-    writeSetupState(directory, { appId: manifest.appId, version: manifest.version, language: choices.language, startup: choices.startup, custom: choices.custom });
+    writeSetupState(directory, { appId: manifest.appId, version: manifest.version, language: choices.language, startup: choices.startup, custom: choices.custom, desktopShortcut: choices.desktopShortcut });
     progress("stepShortcuts", 0.6);
     const link = createShellLink({
       target: paths.executable, workingDirectory: directory, description: manifest.description ?? manifest.name,
@@ -352,27 +491,28 @@ export async function install(manifest: SetupManifest, payload: string, choices:
       regDelete(system, `HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${key}`);
     }
     const uninstall = `${quote(paths.uninstaller)} --uninstall`;
-    regAdd(system, paths.uninstallKey, "DisplayName", manifest.name);
-    regAdd(system, paths.uninstallKey, "DisplayVersion", manifest.version);
-    regAdd(system, paths.uninstallKey, "DisplayIcon", `${paths.executable},0`);
-    regAdd(system, paths.uninstallKey, "InstallLocation", directory);
-    regAdd(system, paths.uninstallKey, "InstallDate", dateStamp());
-    regAdd(system, paths.uninstallKey, "UninstallString", uninstall);
-    regAdd(system, paths.uninstallKey, "QuietUninstallString", `${uninstall} --silent`);
-    regAdd(system, paths.uninstallKey, "NoModify", "1", "REG_DWORD");
-    regAdd(system, paths.uninstallKey, "NoRepair", "1", "REG_DWORD");
-    regAdd(system, paths.uninstallKey, "EstimatedSize", String(installSizeKb(directory, paths.executable, manifest.files.map(file => file.name))), "REG_DWORD");
-    if (manifest.publisher) regAdd(system, paths.uninstallKey, "Publisher", manifest.publisher);
-    if (manifest.homepage) regAdd(system, paths.uninstallKey, "URLInfoAbout", manifest.homepage);
+    const entry = (name: string, value: string, type = "REG_SZ") => regAddArgs(paths.uninstallKey, name, value, type);
     const command = [paths.executable];
-    for (const scheme of manifest.protocols) regRun(system, protocolRegistryCommands(scheme, { name: manifest.name, command, icon: `${paths.executable},0` }), true);
-    for (const type of manifest.fileTypes) {
-      regRun(system, fileTypeRegistryCommands({ ...type, icon: type.icon ?? `${paths.executable},0` }, { progId: fileTypeProgId(manifest.appId, type.ext), command }), true);
-    }
-    if (manifest.options.startup.enabled && !manifest.options.startup.command) {
-      if (choices.startup) regAdd(system, RUN_KEY, manifest.appId, [quote(paths.executable), ...manifest.options.startup.args.map(quote)].join(" "));
-      else regDelete(system, RUN_KEY, manifest.appId);
-    }
+    const runEntry = manifest.options.startup.enabled && !manifest.options.startup.command;
+    // One reg.exe for every value: starting one per value took most of the install.
+    regImport(system, [
+      entry("DisplayName", manifest.name),
+      entry("DisplayVersion", manifest.version),
+      entry("DisplayIcon", `${paths.executable},0`),
+      entry("InstallLocation", directory),
+      entry("InstallDate", dateStamp()),
+      entry("UninstallString", uninstall),
+      entry("QuietUninstallString", `${uninstall} --silent`),
+      entry("NoModify", "1", "REG_DWORD"),
+      entry("NoRepair", "1", "REG_DWORD"),
+      entry("EstimatedSize", String(installSizeKb(directory, paths.executable, manifest.files.map(file => file.name))), "REG_DWORD"),
+      ...(manifest.publisher ? [entry("Publisher", manifest.publisher)] : []),
+      ...(manifest.homepage ? [entry("URLInfoAbout", manifest.homepage)] : []),
+      ...manifest.protocols.flatMap(scheme => protocolRegistryCommands(scheme, { name: manifest.name, command, icon: `${paths.executable},0` })),
+      ...manifest.fileTypes.flatMap(type => fileTypeRegistryCommands({ ...type, icon: type.icon ?? `${paths.executable},0` }, { progId: fileTypeProgId(manifest.appId, type.ext), command })),
+      ...(runEntry && choices.startup ? [regAddArgs(RUN_KEY, manifest.appId, [quote(paths.executable), ...manifest.options.startup.args.map(quote)].join(" "))] : []),
+    ]);
+    if (runEntry && !choices.startup) regDelete(system, RUN_KEY, manifest.appId);
     progress("stepHooks", 0.85);
     await runHooks(system, paths.executable, manifest.hooks.afterInstall, "hookFailed");
     if (manifest.options.startup.enabled && manifest.options.startup.command) {
@@ -409,12 +549,24 @@ export async function uninstall(manifest: SetupManifest, directory: string, syst
     for (const option of manifest.options.custom) await runHook(system, paths.executable, state?.custom[option.id] ? option.undo : undefined, "hookFailed");
   }
   progress("stepRegistry", 0.4);
+  // The jump list is the shell's cache of links into the removed app: removing it is best effort,
+  // and the PowerShell that does it is slow to start, so it runs while the rest goes. txiki.js
+  // resumes a hidden child in a promise continuation: the yield lets it start before the steps
+  // below hold this thread.
+  const jumpList = system.deleteJumpList(manifest.appId).catch(() => { /* no jump list, or COM unavailable */ });
+  await new Promise(resolve => setTimeout(resolve, 0));
   regDelete(system, RUN_KEY, manifest.appId);
   regDelete(system, STARTUP_APPROVED_KEY, manifest.appId);
-  for (const scheme of manifest.protocols) regRun(system, protocolUnregistryCommands(scheme), false);
-  for (const type of manifest.fileTypes) regRun(system, fileTypeUnregistryCommands(type, fileTypeProgId(manifest.appId, type.ext)), false);
+  for (const scheme of manifest.protocols) regRun(system, protocolUnregistryCommands(scheme));
+  for (const type of manifest.fileTypes) {
+    const progId = fileTypeProgId(manifest.appId, type.ext);
+    regRun(system, fileTypeUnregistryCommands(type, progId));
+    removeFileTypeDefault(type, progId, args => system.reg(args).output);
+  }
   regDelete(system, paths.uninstallKey);
   removeShellRecords(system, manifest.appId);
+  // The wizard's own window registered this identity (app.tsx, appIdentity).
+  regDelete(system, `HKCU\\Software\\Classes\\AppUserModelId\\${manifest.appId}.Setup`);
   progress("stepShortcuts", 0.6);
   rmSync(paths.startMenuShortcut, { force: true });
   if (paths.desktopShortcut) rmSync(paths.desktopShortcut, { force: true });
@@ -428,6 +580,7 @@ export async function uninstall(manifest: SetupManifest, directory: string, syst
     rmSync(join(folder, "packs"), { recursive: true, force: true });
     try { if (readdirSync(folder).length === 0) rmSync(folder, { recursive: true, force: true }); } catch { /* not there */ }
   }
+  await jumpList;
   progress("stepCleanup", 1);
 }
 

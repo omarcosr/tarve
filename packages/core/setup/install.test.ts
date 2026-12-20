@@ -5,11 +5,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { readShellLink } from "../src/shell-link";
-import { syncInstallRecord } from "../src/install-record";
-import { applyArgs, defaultChoices, defaultDirectory, directoryProblem, directoryWritable, effectiveSetupArgv, install, installedDirectory, launchInstalled, parseSetupArgs, readSetupState, relaunchUninstallerFromTemp, setupPaths, uninstall, type SetupSystem } from "./install";
+import { readRegistryKey, registryExportValues, syncInstallRecord } from "../src/install-record";
+import { applyArgs, compareVersions, defaultChoices, defaultDirectory, defaultSystem, directoryProblem, directoryWritable, effectiveSetupArgv, install, installedApp, installedDirectory, launchInstalled, parseSetupArgs, readSetupState, registryFile, relaunchUninstallerFromTemp, setupPaths, uninstall, type SetupSystem } from "./install";
 import { parseInstallerConfig, type SetupManifest } from "./manifest";
+import { runSetup } from "./app";
 
 const windows = process.platform === "win32";
+const SHELL_FOLDERS = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
 const root = mkdtempSync(join(tmpdir(), "tarve-setup-test-"));
 const locked: string[] = [];
 afterAll(() => {
@@ -51,7 +53,7 @@ function fakeSystem(name: string): FakeSystem {
   const self = join(home, "Downloads", "App-Setup.exe");
   mkdirSync(join(home, "Downloads"), { recursive: true });
   writeFileSync(self, "SETUP");
-  const registry = new Map<string, Map<string, string>>();
+  const registry = new Map<string, Map<string, string>>([[SHELL_FOLDERS, new Map([["Desktop", "%USERPROFILE%\\Área de Trabalho"]])]]);
   const system: FakeSystem = {
     registry, runs: [], launches: [], exitCodes: {}, jumpListsDeleted: [],
     env: { LOCALAPPDATA: join(home, "AppData", "Local"), APPDATA: join(home, "AppData", "Roaming"), USERPROFILE: home },
@@ -68,18 +70,34 @@ function fakeSystem(name: string): FakeSystem {
       }
       if (verb === "delete") {
         if (!registry.has(key!)) return { status: 1, output: "ERROR: The system was unable to find the specified registry key or value." };
-        if (rest[0] === "/v") registry.get(key!)!.delete(rest[1]!); else registry.delete(key!);
+        if (rest[0] === "/v") registry.get(key!)!.delete(rest[1]!);
+        else if (rest[0] === "/ve") registry.get(key!)!.delete("");
+        else registry.delete(key!);
         return { status: 0, output: "" };
       }
-      if (verb === "query" && key === "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders") {
-        return { status: 0, output: "\r\n" + key + "\r\n    Desktop    REG_EXPAND_SZ    %USERPROFILE%\\Área de Trabalho\r\n" };
+      const value = rest[0] === "/ve" ? "" : rest[0] === "/v" ? rest[1]! : undefined;
+      if (verb === "query" && value !== undefined && registry.get(key!)?.has(value)) {
+        return { status: 0, output: `\r\n${key}\r\n    ${value || "(Default)"}    REG_SZ    ${registry.get(key!)!.get(value)}\r\n\r\n` };
       }
-      if (verb === "query" && rest[0] === "/v" && registry.get(key!)?.has(rest[1]!)) {
-        return { status: 0, output: `\r\n${key}\r\n    ${rest[1]}    REG_SZ    ${registry.get(key!)!.get(rest[1]!)}\r\n\r\n` };
+      if (verb === "export" && registry.has(key!)) {
+        // What reg export writes: UTF-16, the key once with its values under it (the shell folders' are REG_EXPAND_SZ).
+        const type = key === SHELL_FOLDERS ? "REG_EXPAND_SZ" : "REG_SZ";
+        const values = [...registry.get(key!)!].map(([name, data]) => ["add", key!, ...(name ? ["/v", name] : ["/ve"]), "/t", type, "/d", data, "/f"]);
+        const lines = registryFile([["add", key!, "/f"], ...values]).split("\r\n");
+        const text = [...lines.slice(0, 3), ...lines.slice(3).filter(line => line && !line.startsWith("[")), ""].join("\r\n");
+        writeFileSync(rest[0]!, Buffer.from(`\ufeff${text}`, "utf16le"));
+        return { status: 0, output: "" };
       }
       return { status: 1, output: "" };
     },
-    deleteJumpList(appId) {
+    regImport(commands) {
+      for (const args of commands) {
+        const result = system.reg(args);
+        if (result.status !== 0) return result;
+      }
+      return { status: 0, output: "" };
+    },
+    async deleteJumpList(appId) {
       system.jumpListsDeleted.push(appId);
     },
     async run(executable, args) {
@@ -157,7 +175,7 @@ describe.skipIf(!windows)("install and uninstall", () => {
     expect(readFileSync(paths.uninstaller, "utf8")).toBe("SETUP");
     expect(existsSync(join(choices.directory, "unins000.exe"))).toBe(false);
     expect(existsSync(join(system.env.APPDATA!, "Microsoft", "Windows", "Start Menu", "Programs", "Acme Notes Old.lnk"))).toBe(false);
-    expect(readSetupState(choices.directory)).toEqual({ appId: "Acme.Notes", version: "1.2.3", language: "pt-BR", startup: true, custom: { menu: true } });
+    expect(readSetupState(choices.directory)).toEqual({ appId: "Acme.Notes", version: "1.2.3", language: "pt-BR", startup: true, custom: { menu: true }, desktopShortcut: true });
     expect(steps).toEqual(["stepPrepare", "stepStop", "stepCopy", "stepShortcuts", "stepRegistry", "stepHooks"]);
     // Shortcuts: Start menu always, the desktop one (from the shell folders) by choice.
     const link = readShellLink(new Uint8Array(readFileSync(paths.startMenuShortcut)));
@@ -200,6 +218,9 @@ describe.skipIf(!windows)("install and uninstall", () => {
     // The user turned start at login off in Task Manager since (app.setStartAtLogin reads this too).
     const approved = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
     system.registry.set(approved, new Map([["Acme.Notes", "03 00 00 00"], ["Other.App", "02 00 00 00"]]));
+    // The wizard's window registered its own identity.
+    system.registry.set("HKCU\\Software\\Classes\\AppUserModelId\\Acme.Notes.Setup", new Map([["DisplayName", "Acme Notes Setup"]]));
+    expect(system.registry.get("HKCU\\Software\\Classes\\.acmenote")!.get("")).toBe("Acme.Notes.acmenote");
     // Uninstall from the install folder: the hook, the option's undo, then everything goes.
     const uninstallSystem: FakeSystem = { ...system, self: paths.uninstaller };
     expect(installedDirectory(m, uninstallSystem)).toBe(choices.directory);
@@ -216,6 +237,9 @@ describe.skipIf(!windows)("install and uninstall", () => {
     expect(system.registry.get("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")!.has("Acme.Notes")).toBe(false);
     expect([...system.registry.get(approved)!.keys()]).toEqual(["Other.App"]);
     expect(system.registry.has("HKCU\\Software\\Classes\\acmenotes")).toBe(false);
+    // The extension no longer names the ProgID that went, and the wizard's identity goes too.
+    expect(system.registry.get("HKCU\\Software\\Classes\\.acmenote")?.has("")).toBe(false);
+    expect(system.registry.has("HKCU\\Software\\Classes\\AppUserModelId\\Acme.Notes.Setup")).toBe(false);
     // Packs go; the app's own data beside them stays.
     expect(existsSync(join(system.env.LOCALAPPDATA!, "Acme.Notes", "packs"))).toBe(false);
     expect(existsSync(join(system.env.LOCALAPPDATA!, "Acme.Notes", "settings.json"))).toBe(true);
@@ -251,14 +275,7 @@ describe.skipIf(!windows)("install and uninstall", () => {
     const choices = defaultChoices(m, system, "en");
     const paths = setupPaths(m, choices.directory, system);
     await install(m, payload("sync"), { ...choices, launch: false }, system);
-    const registry = (args: readonly string[]) => {
-      if (args[0] === "query") {
-        const values = system.registry.get(args[1]!);
-        const value = values?.get(args[3]!);
-        return value === undefined ? { status: 1, output: "" } : { status: 0, output: `\r\n${args[1]}\r\n    ${args[3]}    REG_SZ    ${value}\r\n` };
-      }
-      return system.reg(args);
-    };
+    const registry = (args: readonly string[]) => system.reg(args);
     expect(syncInstallRecord("1.2.3", paths.executable, registry)).toBe(false);
     expect(syncInstallRecord("1.3.0", paths.executable, registry)).toBe(true);
     expect(system.registry.get(paths.uninstallKey)!.get("DisplayVersion")).toBe("1.3.0");
@@ -335,5 +352,108 @@ describe.skipIf(!windows)("install and uninstall", () => {
     expect(effectiveSetupArgv(m, [], installed)).toEqual(["--uninstall"]);
     expect(effectiveSetupArgv(m, ["--uninstall", "--silent"], installed)).toEqual(["--uninstall", "--silent"]);
     expect(effectiveSetupArgv(m, ["--silent"], system)).toEqual(["--silent"]);
+  });
+
+  test("an install already there is found and updated where it is, with the choices made for it", async () => {
+    const system = fakeSystem("update");
+    const m = manifest({}, { options: { startup: true, custom: [{ id: "menu", label: "Menu", default: true }] } });
+    const folder = join(root, "update", "Aplicações", "Acme Notes");
+    expect(installedApp(m, system)).toBeUndefined();
+    await install(m, payload("update-1"), { ...defaultChoices(m, system, "pt-BR"), directory: folder, desktopShortcut: false, startup: true, custom: { menu: false }, launch: false }, system);
+    const found = installedApp(m, system)!;
+    expect(found).toMatchObject({ directory: folder, version: "1.2.3" });
+    expect(defaultChoices(m, system, "en", found)).toMatchObject({ directory: folder, desktopShortcut: false, startup: true, custom: { menu: false } });
+    // The next version, installed silently without --dir: into the app's folder, not the default one.
+    expect(await runSetup({ ...m, version: "1.3.0" }, { payload: payload("update-2"), argv: ["/S", "--no-launch"], system })).toBe(0);
+    const paths = setupPaths(m, folder, system);
+    expect(readFileSync(paths.executable, "utf8")).toBe("MZ-fake-app-update-2");
+    expect(existsSync(defaultDirectory(m, system.env))).toBe(false);
+    expect(system.registry.get(paths.uninstallKey)!.get("DisplayVersion")).toBe("1.3.0");
+    expect(readSetupState(folder)).toMatchObject({ version: "1.3.0", language: "pt-BR", desktopShortcut: false, startup: true, custom: { menu: false } });
+    expect(existsSync(paths.desktopShortcut!)).toBe(false);
+  });
+
+  test("an Apps & features entry whose folder lost the app is no install; the default folder with the app is one", () => {
+    const system = fakeSystem("stale-entry");
+    const m = manifest();
+    system.registry.set("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme.Notes", new Map([["InstallLocation", join(root, "stale-entry", "gone")], ["DisplayVersion", "1.0.0"]]));
+    expect(installedApp(m, system)).toBeUndefined();
+    const folder = defaultDirectory(m, system.env);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "AcmeNotes.exe"), "app");
+    expect(installedApp(m, system)).toEqual({ directory: folder });
+  });
+});
+
+describe("versions and registry files", () => {
+  test("versions compare by their numbers, a pre-release before its release", () => {
+    expect(compareVersions("1.2.3", "1.10.0")).toBe(-1);
+    expect(compareVersions("1.10.0", "1.2.3")).toBe(1);
+    expect(compareVersions("2.0", "2.0.0")).toBe(0);
+    expect(compareVersions("v1.0.0", "1.0.0")).toBe(0);
+    expect(compareVersions("1.0.0-beta.2", "1.0.0")).toBe(-1);
+    expect(compareVersions("1.0.0-beta.2", "1.0.0-beta.10")).toBe(-1);
+    expect(compareVersions("1.0.0-alpha", "1.0.0-alpha.1")).toBe(-1);
+    expect(compareVersions("1.0.0-rc.1", "1.0.0-beta.9")).toBe(1);
+    expect(compareVersions("1.0.0+build.5", "1.0.0")).toBe(0);
+  });
+
+  test("reg add and key reg delete argument lists become the .reg file reg import reads", () => {
+    const key = "HKCU\\Software\\Acme";
+    expect(registryFile([
+      ["add", key, "/v", "Path", "/t", "REG_SZ", "/d", 'C:\\Apps "x"', "/f"],
+      ["add", key, "/ve", "/d", "Acme", "/f"],
+      ["add", key, "/v", "Size", "/t", "REG_DWORD", "/d", "70000", "/f"],
+      ["add", `${key}\\OpenWithProgids`, "/v", "Acme.note", "/t", "REG_NONE", "/f"],
+      ["add", key, "/v", "Lines", "/d", "a\nb", "/f"],
+      ["delete", `${key}\\Old`, "/f"],
+    ])).toBe([
+      "Windows Registry Editor Version 5.00",
+      "", "[HKEY_CURRENT_USER\\Software\\Acme]", '"Path"="C:\\\\Apps \\"x\\""',
+      "", "[HKEY_CURRENT_USER\\Software\\Acme]", '@="Acme"',
+      "", "[HKEY_CURRENT_USER\\Software\\Acme]", '"Size"=dword:00011170',
+      "", "[HKEY_CURRENT_USER\\Software\\Acme\\OpenWithProgids]", '"Acme.note"=hex(0):',
+      "", "[HKEY_CURRENT_USER\\Software\\Acme]", '"Lines"=hex(1):61,00,0a,00,62,00,00,00',
+      "", "[-HKEY_CURRENT_USER\\Software\\Acme\\Old]",
+      "",
+    ].join("\r\n"));
+    // A value's deletion has no .reg form that leaves a missing key missing.
+    expect(() => registryFile([["delete", key, "/v", "Path", "/f"]])).toThrow();
+  });
+
+  test("a reg export file reads back as the first key's values, accents and wrapped hex lines included", () => {
+    const text = [
+      "Windows Registry Editor Version 5.00", "",
+      "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders]",
+      '"Desktop"=hex(2):25,00,55,00,53,00,45,00,52,00,50,00,52,00,4f,00,46,00,49,00,\\',
+      "  4c,00,45,00,25,00,5c,00,c1,00,72,00,65,00,61,00,00,00",
+      '@="C:\\\\José \\"x\\""',
+      '"Size"=dword:00011170',
+      "", "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\\Sub]",
+      '"Other"="no"', "",
+    ].join("\r\n");
+    expect(Object.fromEntries(registryExportValues(text))).toEqual({ Desktop: "%USERPROFILE%\\Área", "": 'C:\\José "x"', Size: "70000" });
+  });
+});
+
+describe.skipIf(!windows)("the Windows registry", () => {
+  test("reg import writes what reg add would, and the values read back whole, accents included", () => {
+    const system = defaultSystem();
+    const key = `HKCU\\Software\\TarveSetupTest-${process.pid}-${Date.now()}`;
+    try {
+      const path = 'C:\\Users\\José\\Área de Trabalho\\"Ação"';
+      expect(system.regImport([
+        ["add", key, "/v", "Path", "/t", "REG_SZ", "/d", path, "/f"],
+        ["add", key, "/ve", "/d", "Acme", "/f"],
+        ["add", key, "/v", "Size", "/t", "REG_DWORD", "/d", "70000", "/f"],
+        ["add", `${key}\\OpenWithProgids`, "/v", "Acme.note", "/t", "REG_NONE", "/f"],
+      ]).status).toBe(0);
+      expect(Object.fromEntries(readRegistryKey(key)!)).toEqual({ Path: path, "": "Acme", Size: "70000" });
+      expect(system.reg(["query", `${key}\\OpenWithProgids`, "/v", "Acme.note"]).output).toContain("REG_NONE");
+      expect(system.regImport([["delete", key, "/f"]]).status).toBe(0);
+      expect(readRegistryKey(key)).toBeUndefined();
+    } finally {
+      system.reg(["delete", key, "/f"]);
+    }
   });
 });

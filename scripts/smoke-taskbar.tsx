@@ -124,12 +124,11 @@ let presser: { kill(): void } | undefined;
 const watchdog = setTimeout(() => {
   console.error(`[smoke-taskbar] stuck at: ${stage}${lastProblem ? `\nlast failed check: ${lastProblem}` : ""}`);
   presser?.kill();
-  cleanUp();
-  process.exit(1);
+  void cleanUp().finally(() => process.exit(1));
 }, 300_000);
 
 /** Removes what the run made: activators of this script, the app ids' keys and toast histories, the jump list and the work files. */
-function cleanUp(): void {
+async function cleanUp(): Promise<void> {
   if (!windows) return;
   const script = import.meta.path;
   try {
@@ -150,7 +149,7 @@ function cleanUp(): void {
   } catch (error) {
     console.error(`[smoke-taskbar] registry cleanup: ${error instanceof Error ? error.message : String(error)}`);
   }
-  try { defaultSystem().deleteJumpList(IDENTITY); } catch { /* none written */ }
+  await defaultSystem().deleteJumpList(IDENTITY).catch(() => { /* none written */ });
   for (const file of [ACTIVATED, ACTIVATED_LOG, JUMPED]) rmSync(file, { force: true });
 }
 
@@ -194,7 +193,7 @@ function postMessage(hwnd: string, message: string, wparam: number): void {
 }
 
 const errors: string[] = [];
-cleanUp();
+await cleanUp();
 try {
   step("open the window");
   const app = createApp(() => <Window title={TITLE} width={360} height={200}><Text>taskbar</Text></Window>, {
@@ -306,9 +305,9 @@ try {
       const late = new Promise<never>((_, reject) => {
         timer = setTimeout(() => { presser.kill(); reject(new Error("UI Automation did not answer the message box within 30 s")); }, 30_000);
       });
-      const result = await Promise.race([box, failed, late]).catch((error: unknown) => {
+      const result = await Promise.race([box, failed, late]).catch(async (error: unknown) => {
         console.error(`[smoke-taskbar] ${error instanceof Error ? error.message : String(error)}`);
-        cleanUp();
+        await cleanUp();
         process.exit(1);
       });
       clearTimeout(timer);
@@ -416,7 +415,7 @@ try {
     assert.ok(!readFileSync(latest).includes(utf16("Smoke stale")), "the later list stays");
     second.close();
     await second.closed;
-    defaultSystem().deleteJumpList(IDENTITY);
+    await defaultSystem().deleteJumpList(IDENTITY);
     await until("the installer's DeleteList removes it", 10_000, () => listFile("Smoke task") ? undefined : true);
     jumpList = { file, categoriesHidden, links: described.length, task: { target: task.TargetPath, arguments: task.Arguments }, started: jumped };
 
@@ -495,6 +494,6 @@ try {
   console.error(`[smoke-taskbar] failed at: ${stage}\n${error instanceof Error ? error.stack ?? error.message : String(error)}`);
   process.exitCode = 1;
 } finally {
-  cleanUp();
+  await cleanUp();
 }
 process.exit(process.exitCode ?? 0);

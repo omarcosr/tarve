@@ -10,7 +10,7 @@ import { Button, Checkbox, Column, Image, Input, Progress, Row, Select, Text, Ti
 import type { AppHandle } from "../src/app/types";
 import type { ThemeDefinition } from "../src/theme";
 import type { Child, VNode } from "../src/jsx-runtime";
-import { appFileNames, applyArgs, defaultChoices, defaultSystem, directoryProblem, directoryWritable, effectiveSetupArgv, install, installedDirectory, launchInstalled, parseSetupArgs, relaunchUninstallerFromTemp, sweepUninstallerCopies, uninstall, SetupError, type InstallResult, type SetupSystem } from "./install";
+import { appFileNames, applyArgs, compareVersions, defaultChoices, defaultSystem, directoryProblem, directoryWritable, effectiveSetupArgv, install, installedApp, installedDirectory, launchInstalled, parseSetupArgs, relaunchUninstallerFromTemp, sweepUninstallerCopies, uninstall, SetupError, type InstallResult, type SetupSystem } from "./install";
 import { localizedText, parseSetupManifest } from "./manifest";
 import { LANGUAGE_NAMES, formatSize, pickLanguage, setupText, type SetupStringKey } from "./strings";
 
@@ -27,16 +27,6 @@ function systemLocale(system: SetupSystem): string | undefined {
     if (result.status === 0 && match) return match[1];
   } catch { /* no registry: Intl below */ }
   try { return Intl.DateTimeFormat().resolvedOptions().locale; } catch { return undefined; }
-}
-
-/** Whether Windows apps are in dark mode (Settings → Personalization → Colors). */
-function systemDark(system: SetupSystem): boolean {
-  try {
-    const result = system.reg(["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"]);
-    return result.status === 0 && /AppsUseLightTheme\s+REG_DWORD\s+0x0\b/.test(result.output);
-  } catch {
-    return false;
-  }
 }
 
 function hexColor(value: string | undefined): string | undefined {
@@ -85,11 +75,17 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
   const args = parseSetupArgs(argv);
   if (args.mode === "uninstall" && relaunchUninstallerFromTemp(manifest, argv, system)) return 0;
   if (args.mode === "install") sweepUninstallerCopies();
-  const language = args.language && manifest.languages.includes(args.language) ? args.language : pickLanguage(manifest, systemLocale(system));
+  // An install already there is updated in place, with the choices made for it.
+  const installed = args.mode === "install" ? installedApp(manifest, system) : undefined;
+  const recordedLanguage = installed?.state?.language;
+  const language = args.language && manifest.languages.includes(args.language) ? args.language
+    : recordedLanguage && manifest.languages.includes(recordedLanguage) ? recordedLanguage
+    : pickLanguage(manifest, systemLocale(system));
+  const relation = !installed ? undefined : installed.version === undefined ? "update" : (["update", "reinstall", "downgrade"] as const)[compareVersions(installed.version, manifest.version) + 1]!;
   const t = (key: SetupStringKey, params?: Record<string, string | number>) => setupText(manifest, state.choices.language, key, params);
   const state = {
     page: (args.mode === "uninstall" ? "uninstall" : "welcome") as Page,
-    choices: applyArgs(defaultChoices(manifest, system, language), args),
+    choices: applyArgs(defaultChoices(manifest, system, language, installed), args),
     step: "stepPrepare" as SetupStringKey,
     fraction: 0,
     error: undefined as string | undefined,
@@ -114,7 +110,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
   }
 
   const icon = options.icon && existsSync(options.icon) ? readFileSync(options.icon) : undefined;
-  const wizard = wizardTheme(manifest.accent, systemDark(system));
+  const wizard = { light: wizardTheme(manifest.accent, false), dark: wizardTheme(manifest.accent, true) };
   const c = theme.colors;
   let app!: AppHandle;
 
@@ -138,19 +134,27 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
     }
   };
 
+  /** Renders the state now: install and uninstall steps hold this thread, and native paints the page meanwhile. */
+  const show = () => {
+    app.update();
+    app.flush();
+  };
+  const showProgress = (step: SetupStringKey, fraction: number) => {
+    state.step = step;
+    state.fraction = fraction;
+    show();
+  };
+
   const startInstall = async () => {
     state.page = "installing";
+    state.step = "stepPrepare";
     state.fraction = 0;
-    app.update();
+    show();
     try {
       const payload = payloadFile(options, system);
       let result: InstallResult;
       try {
-        result = await install(manifest, payload.path, state.choices, system, (step, fraction) => {
-          state.step = step;
-          state.fraction = fraction;
-          app.update();
-        });
+        result = await install(manifest, payload.path, state.choices, system, showProgress);
       } finally {
         payload.dispose();
       }
@@ -169,14 +173,11 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
 
   const startUninstall = async () => {
     state.page = "uninstalling";
+    state.step = "stepStop";
     state.fraction = 0;
-    app.update();
+    show();
     try {
-      await uninstall(manifest, state.uninstallDirectory!, system, (step, fraction) => {
-        state.step = step;
-        state.fraction = fraction;
-        app.update();
-      });
+      await uninstall(manifest, state.uninstallDirectory!, system, showProgress);
       state.page = "uninstalled";
     } catch (error) {
       state.error = describeError(error);
@@ -185,7 +186,8 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
     app.update();
   };
 
-  const pages: Page[] = ["welcome", ...(manifest.options.directory ? ["directory" as Page] : []), "options"];
+  // An update goes where the app is: moving it would leave the old copy behind.
+  const pages: Page[] = ["welcome", ...(manifest.options.directory && !installed ? ["directory" as Page] : []), "options"];
   const hasOptions = manifest.options.desktopShortcut.enabled || manifest.options.startup.enabled || manifest.options.launch.enabled || manifest.options.custom.length > 0;
   const flow = hasOptions ? pages : pages.filter(page => page !== "options");
   const go = (delta: number) => {
@@ -197,6 +199,13 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
     else if (delta > 0) void startInstall();
   };
   const last = () => flow.indexOf(state.page) === flow.length - 1;
+  const action: SetupStringKey = relation === "update" ? "update" : relation === "reinstall" ? "reinstall" : "install";
+  const updating = relation === "update";
+  const welcomeText = (): string => {
+    if (!installed) return t("welcomeText");
+    if (relation === "update") return installed.version === undefined ? t("updateUnknownText") : t("updateText", { installed: installed.version });
+    return t(relation === "reinstall" ? "reinstallText" : "downgradeText", { installed: installed.version ?? "" });
+  };
 
   const Header = ({ title, text }: { title: string; text?: string }) => (
     <Column gap={6}>
@@ -237,8 +246,15 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
       case "welcome":
         return (
           <Column flex={1} gap={20}>
-            <Header title={t("welcomeTitle")} text={t("welcomeText")} />
-            {manifest.description ? <Text size={13}>{manifest.description}</Text> : null}
+            <Header title={t("welcomeTitle")} text={welcomeText()} />
+            {installed ? (
+              <Column gap={2} style={{ padding: 12, radius: 8, background: c.muted, borderWidth: 1, borderColor: c.border }}>
+                <Text size={12} color={c.mutedForeground}>{t("installedIn")}</Text>
+                <Text size={12} style={{ userSelect: "text", wordBreak: "break-all" }}>{installed.directory}</Text>
+              </Column>
+            ) : null}
+            {/* Over an install the notice and its folder take the description's room: the window does not grow. */}
+            {manifest.description && !installed ? <Text size={13}>{manifest.description}</Text> : null}
             <View flex={1} />
             {manifest.options.language && manifest.languages.length > 1 ? (
               <Row gap={10} align="center">
@@ -251,7 +267,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
             <Text size={12} color={c.mutedForeground}>{t("spaceRequired", { size: formatSize(manifest.size) })}</Text>
             <Footer>
               <Button id="setup-cancel" variant="outline" onClick={() => app.close()}>{t("cancel")}</Button>
-              <Button id="setup-next" onClick={() => go(1)}>{last() ? t("install") : t("next")}</Button>
+              <Button id="setup-next" onClick={() => go(1)}>{last() ? t(action) : t("next")}</Button>
             </Footer>
           </Column>
         );
@@ -273,7 +289,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
             <Text size={12} color={c.mutedForeground}>{t("spaceRequired", { size: formatSize(manifest.size) })}</Text>
             <Footer>
               <Button id="setup-back" variant="outline" onClick={() => go(-1)}>{t("back")}</Button>
-              <Button id="setup-next" disabled={!!state.directoryProblem} onClick={() => go(1)}>{last() ? t("install") : t("next")}</Button>
+              <Button id="setup-next" disabled={!!state.directoryProblem} onClick={() => go(1)}>{last() ? t(action) : t("next")}</Button>
             </Footer>
           </Column>
         );
@@ -293,7 +309,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
             <View flex={1} />
             <Footer>
               <Button id="setup-back" variant="outline" onClick={() => go(-1)}>{t("back")}</Button>
-              <Button id="setup-next" onClick={() => go(1)}>{last() ? t("install") : t("next")}</Button>
+              <Button id="setup-next" onClick={() => go(1)}>{last() ? t(action) : t("next")}</Button>
             </Footer>
           </Column>
         );
@@ -301,7 +317,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
       case "uninstalling":
         return (
           <Column flex={1} gap={20}>
-            <Header title={t(page === "installing" ? "installingTitle" : "uninstallingTitle")} text={t("installingText")} />
+            <Header title={t(page === "uninstalling" ? "uninstallingTitle" : updating ? "updatingTitle" : "installingTitle")} text={t("installingText")} />
             <View flex={1} />
             <Column gap={10}>
               <Text size={13}>{t(state.step)}</Text>
@@ -316,7 +332,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
       case "done":
         return (
           <Column flex={1} gap={20}>
-            <Header title={t("doneTitle")} text={t("doneText", { folder: choices.directory })} />
+            <Header title={t(updating ? "updatedTitle" : "doneTitle")} text={t("doneText", { folder: choices.directory })} />
             <View flex={1} />
             <Footer>
               <Button id="setup-finish" onClick={() => app.close()}>{t("finish")}</Button>
@@ -327,7 +343,7 @@ export async function runSetup(manifestValue: unknown, options: RunSetupOptions)
       case "uninstallFailed":
         return (
           <Column flex={1} gap={20}>
-            <Header title={t(page === "failed" ? "failedTitle" : "uninstallFailedTitle")} text={page === "failed" ? t("failedText") : undefined} />
+            <Header title={t(page === "failed" ? "failedTitle" : "uninstallFailedTitle")} text={page === "failed" ? t(updating ? "updateFailedText" : "failedText") : undefined} />
             <View style={{ padding: 12, radius: 8, background: c.muted, borderWidth: 1, borderColor: c.border }}>
               <Text size={12} color={c.destructiveText} style={{ userSelect: "text" }}>{state.error ?? ""}</Text>
             </View>

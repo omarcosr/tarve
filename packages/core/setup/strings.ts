@@ -1,6 +1,6 @@
-// The installer's own texts, English and Brazilian Portuguese. `{name}`, `{version}`, `{size}`
-// and `{folder}` are filled in. An app overrides any key or adds a language with
-// `tarve.installer.strings`.
+// The installer's own texts, English and Brazilian Portuguese. `{name}`, `{version}`, `{size}`,
+// `{folder}` and `{installed}` (the version already installed) are filled in. An app overrides any
+// key or adds a language with `tarve.installer.strings`.
 import type { SetupManifest } from "./manifest";
 
 export type SetupStringKey =
@@ -10,7 +10,9 @@ export type SetupStringKey =
   | "stepPrepare" | "stepStop" | "stepCopy" | "stepShortcuts" | "stepRegistry" | "stepHooks" | "stepCleanup"
   | "doneTitle" | "doneText" | "failedTitle" | "failedText" | "retry"
   | "uninstallTitle" | "uninstallText" | "uninstall" | "uninstallingTitle" | "uninstalledTitle" | "uninstalledText" | "uninstallFailedTitle"
-  | "stopFailed" | "hookFailed" | "spaceRequired" | "version" | "publisher" | "close";
+  | "stopFailed" | "hookFailed" | "spaceRequired" | "version" | "publisher" | "close"
+  | "updateText" | "updateUnknownText" | "reinstallText" | "downgradeText" | "installedIn" | "update" | "reinstall"
+  | "updatingTitle" | "updatedTitle" | "updateFailedText";
 
 export const SETUP_STRINGS: Record<"en" | "pt-BR", Record<SetupStringKey, string>> = {
   en: {
@@ -61,6 +63,16 @@ export const SETUP_STRINGS: Record<"en" | "pt-BR", Record<SetupStringKey, string
     version: "Version {version}",
     publisher: "{publisher}",
     close: "Close",
+    updateText: "{name} {installed} is already installed. This wizard updates it to version {version}; your settings and data stay.",
+    updateUnknownText: "{name} is already installed. This wizard updates it to version {version}; your settings and data stay.",
+    reinstallText: "{name} {version} is already installed. This wizard installs it again; your settings and data stay.",
+    downgradeText: "A newer version of {name} ({installed}) is installed. This wizard replaces it with version {version}; your settings and data stay.",
+    installedIn: "Installed in",
+    update: "Update",
+    reinstall: "Reinstall",
+    updatingTitle: "Updating {name}",
+    updatedTitle: "{name} is updated",
+    updateFailedText: "{name} was not updated.",
   },
   "pt-BR": {
     title: "Instalação do {name}",
@@ -110,6 +122,16 @@ export const SETUP_STRINGS: Record<"en" | "pt-BR", Record<SetupStringKey, string
     version: "Versão {version}",
     publisher: "{publisher}",
     close: "Fechar",
+    updateText: "O {name} {installed} já está instalado. Este assistente vai atualizá-lo para a versão {version}; suas configurações e dados são mantidos.",
+    updateUnknownText: "O {name} já está instalado. Este assistente vai atualizá-lo para a versão {version}; suas configurações e dados são mantidos.",
+    reinstallText: "O {name} {version} já está instalado. Este assistente vai instalá-lo de novo; suas configurações e dados são mantidos.",
+    downgradeText: "Uma versão mais nova do {name} ({installed}) está instalada. Este assistente vai substituí-la pela versão {version}; suas configurações e dados são mantidos.",
+    installedIn: "Instalado em",
+    update: "Atualizar",
+    reinstall: "Reinstalar",
+    updatingTitle: "Atualizando o {name}",
+    updatedTitle: "{name} atualizado",
+    updateFailedText: "O {name} não foi atualizado.",
   },
 };
 
