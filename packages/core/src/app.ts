@@ -7,7 +7,7 @@ import { BunFfiBridge, type NativeBridge } from "./bridge";
 import { NativeBytes, eventBytes } from "./bridge/bytes";
 import { boundControlValue, boundLabel, boundText, compileTree, resolveBoundStyle, type CompiledTree, type NodeBinding, invalidateMemos } from "./reconciler";
 import { layoutInline, layoutPlain, type BoundInline } from "./inline-text";
-import { setAppFonts } from "./text-layout";
+import { setAppFonts } from "./text-layout-link";
 import type { Owner, Signal } from "./signal";
 import { NodeSetsCommand } from "./app/node-sets";
 import { collectInBackground, noteFlushedValues, noteUpdate } from "./app/gc-pacer";
@@ -55,8 +55,8 @@ export { render } from "./app/render";
 import { applySavedState, useAppIdentity, windowStateStore } from "./window-state";
 import { nativeAssetPath } from "./embedded-assets";
 import { readAutomation, runAutomation } from "./app/automation";
-import { createInspector, INSPECTOR_SLOT, type Inspector } from "./devtools/inspector";
-import { attachControl, readControlAddress } from "./devtools/control";
+import type { Inspector } from "./devtools/inspector";
+import { loadDevtools, readControlAddress } from "./devtools/load";
 export type { DevOptions } from "./devtools/inspector";
 
 /** Bridges of windows opened with `openWindow`: they never get an inspector of their own. */
@@ -2184,6 +2184,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   };
 
   if (wantsInspector) {
+    const { createInspector, INSPECTOR_SLOT } = loadDevtools();
     inspector = createInspector(app, { layoutDetail: ids => requestLayout(ids, true) });
     // Not public API: smoke tests reach the inspector through this slot.
     Object.defineProperty(app, INSPECTOR_SLOT, { value: inspector });
@@ -2269,7 +2270,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
   if (!ended) commitLifecycle(committed.refs);
   if (!ended && !openedWindow) quitOnSignal(() => lifecycle.quit("signal"), appFinished(app));
-  if (controlAddress && !ended) attachControl(controlAddress, { app, root: () => committed?.document.root });
+  if (controlAddress && !ended) loadDevtools().attachControl(controlAddress, { app, root: () => committed?.document.root });
   if (automation && !ended) void runAutomation(app, automation);
   return app;
 }

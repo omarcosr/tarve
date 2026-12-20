@@ -16,7 +16,7 @@ import {
 } from "./lifecycle";
 import { openExternal } from "./bridge";
 import { compileInline, type InlineContext, type InlineLabel } from "./inline-text";
-import { nativeTextClient } from "./text-layout";
+import { nativeTextClient } from "./text-layout-link";
 import type { MediaRequest } from "./media-element";
 import { labelControl, labelText, textOf, type FormContext, type LabelActivation } from "./html-elements";
 import { View } from "./components/layout";

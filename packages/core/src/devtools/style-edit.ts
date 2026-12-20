@@ -1,9 +1,8 @@
 import type { NativeNode, Style } from "../protocol";
 import type { CompiledTree } from "../reconciler";
-import { STYLE_KEYS } from "../bridge/wire-keys";
-import { GRADIENT } from "../css-shadow";
-import { foldsAt, foldVariants, logicalSide, type VariantContext } from "../reconciler/variants";
-import { STATE_KEYS, cssBackgroundLayers, lightTheme, resolveThemeStyle, type ThemeDefinition } from "../theme";
+import type { VariantContext } from "../reconciler/variants";
+import type { ThemeDefinition } from "../theme";
+import { GRADIENT, STATE_KEYS, STYLE_KEYS, cssBackgroundLayers, foldsAt, foldVariants, lightTheme, logicalSide, resolveThemeStyle } from "./core";
 
 /**
  * The inspector's live style edits: per native node id, the style properties it sets over what

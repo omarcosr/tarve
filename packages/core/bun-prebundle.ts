@@ -51,6 +51,54 @@ export async function bundleWithUpdateBoot<T extends { metafile: Metafile }>(boo
 }
 
 /**
+ * The devtools (src/devtools/entry.ts) in a file of their own in `directory`, embedded in the
+ * executable, and the module that replaces src/devtools/evaluate.ts with what reads and runs that
+ * file: the app's bundle and its bytecode hold none of their code. They take the core from
+ * kit.ts, as load.ts hands it over.
+ */
+async function devtoolsModule(devtools: string, directory: string): Promise<string> {
+  const outfile = join(directory, "tarve-devtools.js");
+  const protocolTables = resolve(devtools, "../../../protocol/src/generated");
+  const { build } = await import("esbuild");
+  await build({
+    entryPoints: [join(devtools, "entry.ts")],
+    outfile,
+    bundle: true,
+    format: "cjs",
+    platform: "neutral",
+    target: "esnext",
+    minify: true,
+    keepNames: true,
+    logLevel: "silent",
+    banner: { js: '"use strict";' },
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    plugins: [{
+      name: "tarve-devtools-core",
+      setup(build) {
+        build.onResolve({ filter: /^\./ }, args => {
+          if (resolve(args.resolveDir) !== devtools) return undefined;
+          if (args.path === "./core") return { path: "core", external: true };
+          // A core module bundled here would be a second copy of it, with state of its own; the protocol's generated tables are data.
+          const path = resolve(devtools, args.path);
+          if (dirname(path) === devtools || dirname(path) === protocolTables) return undefined;
+          return { errors: [{ text: `src/devtools imports ${args.path}: the devtools take the core from ./core (kit.ts)` }] };
+        });
+      },
+    }],
+  });
+  return [
+    `import file from ${JSON.stringify(outfile)} with { type: "file" };`,
+    `import { readFileSync } from "node:fs";`,
+    `import * as kit from ${JSON.stringify(join(devtools, "kit.ts"))};`,
+    `export function evaluateDevtools() {`,
+    `  const module = { exports: {} };`,
+    `  new Function("require", "module", "exports", readFileSync(file, "utf8"))(() => kit, module, module.exports);`,
+    `  return module.exports;`,
+    `}`,
+  ].join("\n");
+}
+
+/**
  * Bun does not honor `keepNames` (1.4.3 and 1.4.4 rename functions under `minify.identifiers`, and
  * Function.name with them: component names in the inspector, error names). So a Bun app is
  * bundled by esbuild with `keepNames`, the bundler and options Node.js and txiki.js executables use,
@@ -63,6 +111,7 @@ export async function bundleWithUpdateBoot<T extends { metafile: Metafile }>(boo
 export async function prebundleForBun(options: BunPrebundleOptions): Promise<string> {
   const sourceDirectory = join(import.meta.dirname, "src");
   const repositorySource = existsSync(join(sourceDirectory, "index.ts"));
+  const devtools = join(sourceDirectory, "devtools");
   const plugin: Plugin = {
     name: "tarve-bun-prebundle",
     setup(build) {
@@ -73,6 +122,11 @@ export async function prebundleForBun(options: BunPrebundleOptions): Promise<str
         });
       }
       build.onResolve({ filter: /^(?:#tarve\/runtime|bun|bun:.*)$/ }, args => ({ path: args.path, external: true }));
+      if (repositorySource) {
+        build.onLoad({ filter: /[\\/]devtools[\\/]evaluate\.ts$/ }, async args => resolve(args.path) === join(devtools, "evaluate.ts")
+          ? { contents: await devtoolsModule(devtools, options.directory), loader: "js", resolveDir: devtools }
+          : undefined);
+      }
       build.onResolve({ filter: /.*/ }, async args => {
         if (args.pluginData === OWN || args.kind === "entry-point") return undefined;
         const attributed = Object.keys(args.with).length > 0;

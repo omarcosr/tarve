@@ -98,12 +98,14 @@ próprio inspetor (mover o destaque, entrar/sair do picker, o clique do picker) 
   componentes é do reconciler TypeScript).
 - Árvore limitada a 600 linhas visíveis (colapsar para ver o resto); log guarda 300 eventos (`frame` e
   respostas de requisições são omitidos).
-- O inspetor entra no bundle do core (import estático, ~1500 linhas com edição de estilo e overlays, +22 KB
-  minificado sobre a main); só é instanciado quando pedido. Um `import()` dinâmico não o tiraria: esbuild e
-  `Bun.build` sem `splitting` põem o módulo no mesmo arquivo, e `TARVE_INSPECTOR=1` precisa dele nos
-  executáveis compilados (txiki só roda compilado). Nada dele roda na partida: as cores dos overlays e da
-  janela e a tabela de tipos por chave são feitas no primeiro uso, e `STYLE_KEY_KINDS` vem por `require` de
-  `devtools/style-kinds.ts` (os bundlers o embrulham e só o avaliam no primeiro `editStyle`).
+- O inspetor e o controle remoto carregam no primeiro uso (`devtools/load.ts`): `createApp` só chama
+  `loadDevtools()` com o inspetor pedido ou `TARVE_CONTROL` definido. Os módulos de `devtools/` pegam o core
+  de `devtools/core.ts` (preenchido por `load.ts` com `devtools/kit.ts`), nunca dos módulos do core: um
+  `require` preguiçoso faria o esbuild e o `Bun.build` embrulharem em inicialização preguiçosa tudo o que eles
+  importam (82 módulos do core). Nos bundles do Node, txiki e Android o código fica no arquivo, embrulhado e
+  sem rodar na partida; o executável Bun (`bun-prebundle.ts`) os põe num arquivo à parte, embutido, lido e
+  avaliado no primeiro uso: o bundle do app mínimo foi de 516 KB para 466 KB (pré-wave 4: 478 KB).
+  `bun-prebundle.test.ts` falha se o bundle voltar a conter código do devtools.
 - Editar `textDirection` ao vivo não refaz as chaves lógicas nem as variantes `rtl`/`ltr` (dobradas ao
   compilar); o código copiado, sim, as resolve com a nova direção. Edições num contêiner não chegam ao texto
   dos filhos pelas fontes herdadas que o reconciler grava em cada nó de texto.

@@ -1,6 +1,7 @@
 import type { NativeTextClient, Style, TextRun } from "./protocol";
 import { textLayoutSymbols, type TextLayoutSymbols } from "./bridge/binding";
 import { layoutStyledText } from "./inline-text";
+import { setLayoutHandle, takeAppFonts } from "./text-layout-link";
 import { readEnvironment } from "./viewport";
 
 /**
@@ -62,8 +63,6 @@ interface Native {
   values: Float64Array;
 }
 let native: Native | undefined;
-/** The app's fonts (`createApp`'s `fontFaces`) before its window registered them: the first layout does. */
-let appFonts: readonly Uint8Array[] | undefined;
 /** App fonts registered through layouts: a summary read before one was is stale. */
 let fontEpoch = 0;
 
@@ -76,8 +75,8 @@ function connect(): Native {
   const args = new Float64Array(4);
   native = { symbols: textLayoutSymbols(), encoder: new TextEncoder(), args, argBytes: new Uint8Array(args.buffer), out: new Uint8Array(0), values: new Float64Array(0) };
   grow(1024);
+  const appFonts = takeAppFonts(registerFonts);
   if (appFonts) registerFonts(appFonts);
-  appFonts = undefined;
   return native;
 }
 function fail(): never {
@@ -110,24 +109,12 @@ function registerFonts(fonts: readonly Uint8Array[]): void {
   }
 }
 
-/**
- * @internal `createApp`: the app's fonts, which layouts made before its window registered them
- * use too (`undefined` once the window has them).
- */
-export function setAppFonts(fonts: readonly Uint8Array[] | undefined): void {
-  if (native && fonts) registerFonts(fonts);
-  else appFonts = fonts;
-}
-
 /** Layouts collected without `free()` give their handle back. */
 let collected: FinalizationRegistry<number> | undefined;
-let handleOf: (layout: TextLayout) => number;
+let handleOf: ((layout: TextLayout) => number) | undefined;
 
 /** A laid-out paragraph (see `layoutText`). */
 export class TextLayout {
-  static {
-    handleOf = layout => layout.#handle;
-  }
   #handle: number;
   /** The text as given; `#text` is it laid out. */
   #source: string;
@@ -151,6 +138,8 @@ export class TextLayout {
     this.#read();
     collected ??= new FinalizationRegistry<number>(handle => native!.symbols.tarve_text_layout(OP.free, handle, native!.argBytes, 0, native!.out, 0));
     collected.register(this, this.#handle, this);
+    // Here rather than in a static block, which would keep this module in bundles that never lay text out.
+    if (!handleOf) setLayoutHandle(handleOf = layout => layout.#handle);
   }
 
   /** The spec native lays out: the text as a `<Text>` lays it out (white space, text transform), with its runs in UTF-8 bytes. */
@@ -286,16 +275,10 @@ export function layoutText(text: string, options: TextLayoutOptions = {}): TextL
 
 /** @internal A layout's native handle (a text client's `lines`). */
 export function textLayoutHandle(layout: TextLayout): number {
-  return handleOf(layout);
+  return handleOf!(layout);
 }
 
 /** A line of a text client's `value` as it shows: the layout it is drawn from, placed at `x`, `y` in the client. */
 export interface TextClientLine { layout: TextLayout; x: number; y: number }
 /** A text client's state (`textClient`), its `lines` as the layouts they are drawn from (`null` for a line that does not show). */
 export type TextClientState = Omit<NativeTextClient, "lines"> & { lines?: readonly (TextClientLine | null)[] };
-
-/** @internal The `textClient` a node carries: its lines' layouts as their handles. */
-export function nativeTextClient(client: TextClientState): NativeTextClient {
-  if (!client.lines) return client as NativeTextClient;
-  return { ...client, lines: client.lines.map(line => line && { layout: handleOf(line.layout), x: line.x, y: line.y }) };
-}

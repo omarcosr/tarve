@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AppHandle } from "../app";
 import type { NativeEvent, NativeNode, Snapshot } from "../protocol";
-import { attachControl, controlTree, readControlAddress } from "./control";
+import { attachControl, controlTree } from "./control";
 import { INSPECTOR_OVERLAY_ID } from "./inspector";
+import { readControlAddress } from "./load";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });

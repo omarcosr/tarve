@@ -1,9 +1,8 @@
-import { connect, type Socket } from "node:net";
+import type { Socket } from "node:net";
 import type { AppHandle } from "../app";
-import { settle } from "../app/automation";
 import type { NativeCommand, NativeEvent, NativeNode } from "../protocol";
+import { connect, runtimeHost, settle } from "./core";
 import { isInspectorId } from "./inspector";
-import { runtimeHost } from "../host";
 
 /**
  * Remote control of a running app for development tools (`@tarve/mcp`): when `TARVE_CONTROL`
@@ -16,12 +15,7 @@ import { runtimeHost } from "../host";
  * `{ type: "hello", token, pid, runtime }`, `{ id, result }` or `{ id, error }`,
  * `{ type: "event", event }` and `{ type: "closed" }` when the app closes.
  */
-export const CONTROL_ENV = "TARVE_CONTROL";
 export const CONTROL_TOKEN_ENV = "TARVE_CONTROL_TOKEN";
-
-export function readControlAddress(env: Record<string, string | undefined> = globalThis.process?.env ?? {}): string | undefined {
-  return env[CONTROL_ENV] || undefined;
-}
 
 export interface ControlTarget {
   app: AppHandle;

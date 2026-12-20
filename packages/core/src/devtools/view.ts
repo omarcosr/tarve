@@ -1,13 +1,6 @@
 import type { VNode } from "../jsx-runtime";
 import type { LayoutBox, LayoutDetail, LayoutSides, NativeNode } from "../protocol";
-import { Button } from "../components/button";
-import { Input } from "../components/input";
-import { Column, Row } from "../components/layout";
-import { Pressable } from "../components/pressable";
-import { Scroll } from "../components/scroll";
-import { Text } from "../components/text";
-import { Window } from "../components/window";
-import { darkTheme } from "../theme";
+import { Button, Column, Input, Pressable, Row, Scroll, Text, Window, darkTheme } from "./core";
 import { describeEntries, describeValue, flattenTree, nativeFields, type InspectorNode, type Rect } from "./tree";
 import type { LoggedEvent } from "./inspector";
 import type { OverlayToggles } from "./overlay";

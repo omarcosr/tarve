@@ -5,7 +5,7 @@ import { ComponentTracer } from "./trace";
 import { ancestorKeys, buildInspectorTree, expandToDepth, indexTree, hitTest, isGeneratedId, truncate, describeValue, type InspectorNode, type Rect } from "./tree";
 import { applyStyleEdits, parseStyleValue, styleCode, styleEditError } from "./style-edit";
 import { overlayNodes, type OverlaySubject, type OverlayToggles } from "./overlay";
-import { renderedTheme } from "../theme";
+import { currentTheme } from "./core";
 import { InspectorView, type InspectorViewModel } from "./view";
 
 export const INSPECTOR_WINDOW_ID = "tarve-inspector";
@@ -435,7 +435,7 @@ export function createInspector(app: AppHandle, options: InspectorOptions = {}):
       if (!expandedOnce) { state.expanded = expandToDepth(state.tree, 8); expandedOnce = true; }
       if (state.selected !== undefined && !state.index.has(state.selected)) state.selected = undefined;
       // Called right after the app's own compile: the theme compiled last is the app's.
-      applyStyleEdits(tree, state.edits, renderedTheme, viewport);
+      applyStyleEdits(tree, state.edits, currentTheme(), viewport);
       appRoot = tree.document.root;
       appNodes = tree.nodes;
       state.commits++;

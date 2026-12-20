@@ -1,7 +1,8 @@
 import type { NativeNode } from "../protocol";
 import type { Component } from "../jsx-runtime";
-import { MEMO, type MemoInfo } from "../memo";
-import { setComponentTrace, type ComponentTrace } from "../reconciler";
+import type { MemoInfo } from "../memo";
+import type { ComponentTrace } from "../reconciler";
+import { MEMO, setComponentTrace } from "./core";
 
 /** One function component of a traced render: what it rendered and the components inside it. */
 export interface ComponentFrame {
