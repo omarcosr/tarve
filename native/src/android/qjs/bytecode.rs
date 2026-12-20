@@ -63,7 +63,8 @@ pub(super) fn declare_bundle<'js>(
     Ok(module)
 }
 
-/// Writes the cache atomically and drops the caches of earlier bundles.
+/// Writes the cache atomically and drops the caches of earlier bundles, and the temporaries of
+/// writes whose process ended before renaming them.
 pub(super) fn write_bytecode(path: &Path, bytecode: &[u8]) {
     let Some(directory) = path.parent() else {
         return;
@@ -79,26 +80,37 @@ pub(super) fn write_bytecode(path: &Path, bytecode: &[u8]) {
             }
         }
     }
+    crate::system_state::remove_left_temporaries(
+        directory,
+        "tarve-app-",
+        crate::system_state::process_runs,
+    );
     let mut data = Vec::with_capacity(bytecode.len() + 8);
     data.extend_from_slice(&checksum(bytecode).to_le_bytes());
     data.extend_from_slice(bytecode);
-    let temporary = path.with_extension("tmp");
+    let temporary = crate::system_state::temporary_beside(path);
     if std::fs::write(&temporary, &data).is_ok() && std::fs::rename(&temporary, path).is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
 }
 
 pub(super) fn extract_assets(
-    app: &AndroidApp,
+    apk: &AssetManager,
     files_dir: &Path,
 ) -> Result<Vec<(String, String)>, String> {
-    let Some(index) = read_asset(app, "tarve/files.json") else {
+    let Some(index) = read_asset(apk, "tarve/files.json") else {
         return Ok(Vec::new());
     };
     let index: Vec<serde_json::Value> =
         serde_json::from_slice(&index).map_err(|e| format!("tarve/files.json: {e}"))?;
     let directory = files_dir.join("tarve-assets");
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    // Every file there is a copied asset, its temporaries of a copy whose process ended included.
+    crate::system_state::remove_left_temporaries(
+        &directory,
+        "",
+        crate::system_state::process_runs,
+    );
     let mut out = Vec::new();
     for entry in index {
         let Some(name) = entry["name"].as_str() else {
@@ -110,9 +122,9 @@ pub(super) fn extract_assets(
         let target = directory.join(name);
         let size = entry["size"].as_u64().unwrap_or(u64::MAX);
         if std::fs::metadata(&target).map(|m| m.len()).ok() != Some(size) {
-            let bytes = read_asset(app, &format!("tarve/files/{name}"))
+            let bytes = read_asset(apk, &format!("tarve/files/{name}"))
                 .ok_or_else(|| format!("asset {name} is missing from the APK"))?;
-            let temporary = directory.join(format!("{name}.tmp"));
+            let temporary = crate::system_state::temporary_beside(&target);
             std::fs::write(&temporary, &bytes).map_err(|e| e.to_string())?;
             std::fs::rename(&temporary, &target).map_err(|e| e.to_string())?;
         }

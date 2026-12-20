@@ -5,7 +5,7 @@
 //     "tarvePluginApi": 1,
 //     "plugin": "./dist/plugin.js",
 //     "native": { "win32-x64": "./native/hello.dll", "linux-x64": "./native/libhello.so" },
-//     "android": { "permissions": ["CAMERA"], "application": ["<meta-data android:name=\"…\" android:value=\"…\"/>"] }
+//     "android": { "permissions": ["CAMERA"], "application": ["<meta-data android:name=\"…\" android:value=\"…\"/>"], "java": "./android/java" }
 //   }
 //
 // Used by `tarve build` (to embed the target's libraries), by `ctx.loadLibrary()` without
@@ -36,13 +36,17 @@ export interface PluginManifest {
 
 /**
  * `tarve.android` of a plugin: `{ "permissions": ["CAMERA"], "manifest": ["<uses-feature …/>"],
- * "application": ["<meta-data …/>"] }`. `manifest` entries go inside `<manifest>`, `application`
- * entries inside `<application>`; `tarve build --target android` merges them into the app's.
+ * "application": ["<meta-data …/>"], "java": "./android/java" }`. `manifest` entries go inside
+ * `<manifest>`, `application` entries inside `<application>`; `tarve build --target android`
+ * merges them into the app's, and compiles the `.java` files under each `java` directory (one
+ * path or a list, relative to the package) into the APK with the runtime's own classes.
  */
 export interface PluginAndroidManifest {
   permissions: string[];
   manifest: string[];
   application: string[];
+  /** Absolute directories of Java sources. */
+  java: string[];
 }
 
 const XML_NAME = /[A-Za-z_][\w.:-]*/y;
@@ -104,10 +108,18 @@ export function isSingleXmlElement(text: string): boolean {
   return element(0) && at === text.length;
 }
 
-function readAndroid(value: unknown, name: string): PluginAndroidManifest {
-  const android: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
+function readAndroid(value: unknown, name: string, directory: string): PluginAndroidManifest {
+  const android: PluginAndroidManifest = { permissions: [], manifest: [], application: [], java: [] };
   if (value === undefined) return android;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${name}: tarve.android must be an object`);
+  const java = (value as Record<string, unknown>).java;
+  if (java !== undefined) {
+    const list = typeof java === "string" ? [java] : java;
+    if (!Array.isArray(list) || !list.length || list.some(item => typeof item !== "string" || !item.trim())) {
+      throw new TypeError(`${name}: tarve.android.java must be a directory of Java sources, or a list of them`);
+    }
+    android.java = (list as string[]).map(path => isAbsolute(path) ? path : resolve(directory, path));
+  }
   for (const key of ["permissions", "manifest", "application"] as const) {
     const list = (value as Record<string, unknown>)[key];
     if (list === undefined) continue;
@@ -208,7 +220,7 @@ export function readPluginManifest(directory: string, pkg: PackageJson | undefin
     apiVersion,
     entry: resolve(directory, tarve.plugin),
     native,
-    android: readAndroid(tarve.android, name),
+    android: readAndroid(tarve.android, name, directory),
   };
 }
 

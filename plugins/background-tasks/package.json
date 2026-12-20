@@ -1,0 +1,58 @@
+{
+  "name": "@tarve/plugin-background-tasks",
+  "version": "0.16.0",
+  "description": "Background tasks for Tarve apps: handlers the OS runs with no window while the app is in the background or closed (JobScheduler, Task Scheduler, systemd user timers)",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "background",
+    "jobscheduler",
+    "task-scheduler",
+    "systemd"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/background-tasks#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/background-tasks"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "android",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "android": {
+      "java": "./android/java",
+      "permissions": [
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.ACCESS_NETWORK_STATE"
+      ],
+      "application": [
+        "<service android:name=\"dev.tarve.backgroundtasks.BackgroundTaskService\" android:permission=\"android.permission.BIND_JOB_SERVICE\" android:process=\":tarve_background\" android:exported=\"false\"/>"
+      ]
+    }
+  }
+}

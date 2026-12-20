@@ -681,20 +681,65 @@ pub(crate) fn with_keys(entry: &str, keys: &[(&str, &str)]) -> String {
     lines.join("\n")
 }
 
+/// A file beside `path` for one write to rename over it, its own among every process's writes:
+/// processes of one app (Android's app and background job) write the same files at once.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android", test)), allow(dead_code))]
+pub(crate) fn temporary_beside(path: &std::path::Path) -> std::path::PathBuf {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let write = WRITES.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}.{write}.tmp", std::process::id()))
+}
+
+/// Removes the temporaries `temporary_beside` made in `directory` for files named `prefix…` whose
+/// process no longer runs (`running`): it ended between its write and its rename. A running
+/// writer's stays.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn remove_left_temporaries(
+    directory: &std::path::Path,
+    prefix: &str,
+    running: impl Fn(u32) -> bool,
+) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let writer = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('.')?.strip_suffix(".tmp"))
+            .filter(|rest| rest.starts_with(prefix))
+            .and_then(|rest| {
+                let mut parts = rest.rsplitn(3, '.');
+                parts.next()?.parse::<u64>().ok()?;
+                parts.next()?.parse::<u32>().ok()
+            });
+        if writer.is_some_and(|pid| !running(pid)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The process `pid` runs: /proc has it (Linux, Android; there an app sees its own processes).
+#[cfg_attr(
+    not(any(target_os = "android", all(test, target_os = "linux"))),
+    allow(dead_code)
+)]
+pub(crate) fn process_runs(pid: u32) -> bool {
+    std::path::Path::new("/proc").join(pid.to_string()).exists()
+}
+
 /// Writes `path` whole or not at all: a file of this write's own beside it, flushed to disk,
 /// renamed over it. A link at `path` stays one: the file it leads to is written so.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn write_atomically(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
-    static WRITES: AtomicU64 = AtomicU64::new(0);
     let path = if path.is_symlink() {
         std::fs::canonicalize(path)?
     } else {
         path.to_path_buf()
     };
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let write = WRITES.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(".{name}.{}.{write}.tmp", std::process::id()));
+    let temporary = temporary_beside(&path);
     let written = std::fs::File::create(&temporary)
         .and_then(|mut file| {
             file.write_all(contents.as_bytes())?;

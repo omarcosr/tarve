@@ -155,6 +155,9 @@ export const SCENARIOS: Scenario[] = [
   bun("txiki-apps", "scripts/smoke-txiki-apps.ts", ["runtime", "txiki", "examples", "slow"], { ...ex, timeoutMs: 90 * 60_000, script: "smoke:txiki-apps" }),
   bun("runtime-parity", "scripts/smoke-runtime-parity.ts", ["runtime", "parity", "examples", "slow"], { ...ex, script: "smoke:runtime-parity" }),
   bun("svelte", "scripts/smoke-svelte.ts", ["svelte", "runtime"], { ...plain, script: "smoke:svelte" }),
+  // Registers real Task Scheduler tasks (\Tarve\<app>) or systemd user timers, which run the app
+  // with no window: Windows needs the signed-in user's session, Linux a systemd user manager.
+  bun("background-tasks", "plugins/background-tasks/scripts/smoke.ts", ["plugins", "runtime", "txiki", "node", "slow"], { platforms: ["win32", "linux"], script: "smoke:background-tasks" }),
   bun("svelte-input", "scripts/smoke-svelte-input.ts", ["svelte", "input", "os-input"], { ...plain, platforms: WIN, foreground: true, script: "smoke:svelte-input" }),
   // Packaging (smoke:package and node-package expect `bun run pack`; node-cli-package `bun run package:local`)
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
@@ -179,4 +182,5 @@ export const SCENARIOS: Scenario[] = [
     ...plain, args: ["build", "scripts/android-bun-smoke.tsx", "--target", "android-x64", "--runtime", "bun", "--permission", "CAMERA"],
   }),
   bun("android-features", "scripts/android-features-smoke.ts", ["android", "manual"], { ...plain, script: "smoke:android-features" }),
+  bun("android-background-tasks", "plugins/background-tasks/scripts/android-smoke.ts", ["android", "plugins", "slow"], { ...plain, script: "smoke:background-tasks:android" }),
 ];

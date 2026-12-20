@@ -500,11 +500,11 @@ function nativeLibrary(options: AndroidBuildOptions, abi: AndroidAbi): string {
 }
 
 /**
- * classes.dex with the runtime's Java side (packages/core/android/java): the background
- * playback service. javac against the platform's android.jar, then d8 from the build-tools.
+ * classes.dex with the runtime's Java side (packages/core/android/java) and the plugins' Java
+ * sources (`plugins`, their `tarve.android.java` directories), compiled together so a plugin's
+ * classes can use the runtime's. javac against the platform's android.jar, then d8 from the build-tools.
  */
-function compileJava(options: { javac: string; java: string; tools: string; androidJar: string; temporary: string }): Uint8Array {
-  const sources = join(import.meta.dirname, "android/java");
+function compileJava(options: { javac: string; java: string; tools: string; androidJar: string; temporary: string; plugins: readonly string[] }): Uint8Array {
   const files: string[] = [];
   const walk = (directory: string) => {
     for (const name of readdirSync(directory)) {
@@ -513,7 +513,7 @@ function compileJava(options: { javac: string; java: string; tools: string; andr
       else if (name.endsWith(".java")) files.push(path);
     }
   };
-  walk(sources);
+  for (const sources of [join(import.meta.dirname, "android/java"), ...options.plugins]) walk(sources);
   const classes = join(options.temporary, "classes");
   const dex = join(options.temporary, "dex");
   mkdirSync(classes, { recursive: true });
@@ -734,7 +734,7 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
     for (const [abi, library] of libraries) entries.push(zipEntry(`lib/${abi}/libtarve_native.so`, readFileSync(library), false));
     // Plugins' native libraries (ctx.loadLibrary), stored like the runtime; Bun's are extracted with its executable.
     for (const { abi, embed } of pluginNatives) entries.push(zipEntry(`lib/${abi}/${embed.fileName}`, readFileSync(embed.path), bun));
-    entries.push(zipEntry("classes.dex", compileJava({ javac, java, tools, androidJar, temporary }), true));
+    entries.push(zipEntry("classes.dex", compileJava({ javac, java, tools, androidJar, temporary, plugins: pluginManifest?.java ?? [] }), true));
 
     // Manifest and the launcher icon through aapt2.
     const manifest = join(temporary, "AndroidManifest.xml");

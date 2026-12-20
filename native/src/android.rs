@@ -18,6 +18,8 @@ use winit::platform::android::activity::AndroidApp;
 mod bun_host;
 pub(crate) mod file_dialog;
 mod go_dev;
+mod headless;
+mod java_call;
 mod qjs;
 pub(crate) mod system_bars;
 
@@ -76,7 +78,10 @@ fn android_main(app: AndroidApp) {
     }
     forward_stdio();
     let _ = APP.set(app.clone());
-    configure_environment(&app);
+    configure_environment(
+        app.internal_data_path()
+            .map(|path| path.to_string_lossy().into_owned()),
+    );
     insets::attach();
     editor::attach();
     let (tx, rx) = mpsc::channel();
@@ -186,7 +191,16 @@ fn run_app(app: &AndroidApp) -> Result<(), String> {
         unsafe { main() };
         return Ok(());
     }
-    qjs::run(app)
+    qjs::run(&qjs::Launch {
+        assets: app.asset_manager(),
+        files_dir: app
+            .internal_data_path()
+            .ok_or("the activity has no internal data directory")?,
+        external_dir: app.external_data_path(),
+        args: Vec::new(),
+        headless: false,
+    })
+    .map(|_| ())
 }
 
 unsafe extern "C" {
@@ -275,10 +289,8 @@ fn forward_stdio() {
 }
 
 /// HOME, TMPDIR and LANG as a desktop process has them; TARVE_NATIVE names the loaded runtime.
-fn configure_environment(app: &AndroidApp) {
-    let files = app
-        .internal_data_path()
-        .map(|path| path.to_string_lossy().into_owned());
+/// `files`: the app's internal files directory.
+fn configure_environment(files: Option<String>) {
     let cache = with_env(|env, activity| {
         let dir = env
             .call_method(activity, "getCacheDir", "()Ljava/io/File;", &[])?
@@ -644,10 +656,10 @@ pub(crate) fn double_tap() -> Option<(i32, i32)> {
     .ok()
 }
 
-pub(crate) fn read_asset(app: &AndroidApp, name: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_asset(assets: &ndk::asset::AssetManager, name: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     let name = CString::new(name).ok()?;
-    let mut asset = app.asset_manager().open(&name)?;
+    let mut asset = assets.open(&name)?;
     let mut bytes = Vec::new();
     asset.read_to_end(&mut bytes).ok()?;
     Some(bytes)

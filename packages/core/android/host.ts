@@ -5,11 +5,14 @@
 export interface AndroidHost {
   /** Rust's std::env::consts::ARCH: "aarch64" or "x86_64". */
   arch: string;
+  /** What `process.argv` has after the bundle: a headless run's arguments (dev.tarve.TarveHeadless). */
+  args: string[];
   filesDir: string;
   cacheDir: string;
   now(): number;
   log(level: 0 | 1 | 2, message: string): void;
   env(): Record<string, string>;
+  /** Ends the process; in a headless run, ends the run with `code` (nothing of the app runs after it). */
   exit(code: number): never;
 
   abi(): number;

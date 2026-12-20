@@ -92,6 +92,7 @@ describe("Android APK metadata", () => {
         permissions: ["CAMERA", "VIBRATE", "NFC"],
         manifest: ['<uses-feature android:name="android.hardware.camera" android:required="false"/>', '<uses-feature android:name="android.hardware.nfc"/>'],
         application: ['<meta-data android:name="com.scanner.KEY" android:value="abc"/>'],
+        java: [],
       });
       const manifest = androidManifest({
         packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false,
@@ -130,6 +131,27 @@ describe("Android APK metadata", () => {
       expect(androidPluginManifest(app).application).toContain('<service android:name="s" android:exported="false">\n  <intent-filter><action android:name="a.b&amp;c"/></intent-filter>\n  text &#x41;\n</service>');
       plugin("nfc", { permissions: "NFC" });
       expect(() => androidPluginManifest(app)).toThrow("array of strings");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("plugins add their Java source directories, resolved against the plugin's package", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tarve-android-plugin-java-"));
+    const plugin = (name: string, android: object) => {
+      mkdirSync(join(directory, "node_modules", name, "android", "java"), { recursive: true });
+      writeFileSync(join(directory, "node_modules", name, "package.json"), JSON.stringify({ name, version: "1.0.0", tarve: { plugin: "./index.js", android } }));
+    };
+    try {
+      writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "app", dependencies: { jobs: "1", scanner: "1" } }));
+      plugin("jobs", { java: "./android/java" });
+      plugin("scanner", { java: ["android/java"] });
+      const app = join(directory, "app.tsx");
+      expect(androidPluginManifest(app).java).toEqual([join(directory, "node_modules", "jobs", "android", "java"), join(directory, "node_modules", "scanner", "android", "java")]);
+      plugin("scanner", { java: "./missing" });
+      expect(() => androidPluginManifest(app)).toThrow(`Plugin scanner: tarve.android.java directory is missing: ${join(directory, "node_modules", "scanner", "missing")}`);
+      plugin("scanner", { java: [] });
+      expect(() => androidPluginManifest(app)).toThrow("tarve.android.java must be a directory of Java sources");
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

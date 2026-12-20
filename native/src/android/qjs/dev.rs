@@ -6,9 +6,9 @@
 use super::*;
 
 /// The directory of the pushed bundle, for a dev APK that has one.
-pub(super) fn dev_directory(app: &AndroidApp) -> Option<PathBuf> {
-    let dev_build = read_asset(app, "tarve/dev").is_some();
-    select_dev_directory(dev_build, app.external_data_path().as_deref())
+pub(super) fn dev_directory(assets: &AssetManager, external: Option<&Path>) -> Option<PathBuf> {
+    let dev_build = read_asset(assets, "tarve/dev").is_some();
+    select_dev_directory(dev_build, external)
 }
 
 /// `<external>/dev` when this is a dev build and the CLI pushed `app.js` there.

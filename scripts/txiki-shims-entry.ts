@@ -2,7 +2,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { accessSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, freemem, release, tmpdir, totalmem } from "node:os";
 import { createServer, connect } from "node:net";
@@ -26,6 +26,38 @@ try {
   let exclusive = false;
   try { writeFileSync(join(root, "a", "g.txt"), "x", { flag: "wx" }); } catch { exclusive = true; }
   check("fs.writeFileSync wx", exclusive);
+  // The error codes of a failed open or unlink are the call's own, as Node.js answers them (its
+  // node:fs run on the same file): "wx" creates only a new file, in one step, never through a link
+  // at the path, even one to nothing (there the file is absent, the open fails all the same).
+  const node = process.argv[4]!;
+  const viaNode = (operation: "wx" | "unlink", path: string) => spawnSync(node, ["-e", `const fs = require("node:fs"); try { ${operation === "wx" ? "fs.closeSync(fs.openSync(process.argv[1], 'wx'))" : "fs.unlinkSync(process.argv[1])"}; console.log("done"); } catch (error) { console.log(error.code); }`, path], { encoding: "utf8", windowsHide: true }).stdout.trim();
+  const viaShim = (operation: "wx" | "unlink", path: string) => {
+    try {
+      if (operation === "wx") closeSync(openSync(path, "wx"));
+      else unlinkSync(path);
+      return "done";
+    } catch (error) {
+      return (error as { code?: string }).code ?? "thrown";
+    }
+  };
+  const existing = { node: viaNode("wx", join(root, "a", "g.txt")), shim: viaShim("wx", join(root, "a", "g.txt")) };
+  let linked = { node: "not a link", shim: "not a link", target: false };
+  if (process.platform !== "win32") {
+    spawnSync("ln", ["-s", join(root, "a", "target.txt"), join(root, "a", "link.txt")]);
+    linked = { node: viaNode("wx", join(root, "a", "link.txt")), shim: viaShim("wx", join(root, "a", "link.txt")), target: existsSync(join(root, "a", "target.txt")) };
+  }
+  check("fs.openSync wx", existing.node === "EEXIST" && existing.shim === existing.node && readFileSync(join(root, "a", "g.txt"), "utf8") === "héllo" && linked.shim === linked.node && !linked.target, { existing, linked });
+  // A file open here (the C runtime shares no deletion: on Windows it cannot be deleted meanwhile).
+  const heldUnlink = (via: typeof viaShim) => {
+    writeFileSync(join(root, "a", "held.txt"), "x");
+    const held = openSync(join(root, "a", "held.txt"), "r");
+    const answer = via("unlink", join(root, "a", "held.txt"));
+    closeSync(held);
+    return { answer, left: existsSync(join(root, "a", "held.txt")) };
+  };
+  const unlinked = { node: heldUnlink(viaNode), shim: heldUnlink(viaShim) };
+  check("fs.unlinkSync open file", unlinked.node.answer !== "" && JSON.stringify(unlinked.shim) === JSON.stringify(unlinked.node), unlinked);
+  if (existsSync(join(root, "a", "held.txt"))) unlinkSync(join(root, "a", "held.txt"));
   let missingDirectory = "";
   try { readdirSync(join(root, "missing")); } catch (error) { missingDirectory = (error as { code?: string }).code ?? "thrown"; }
   check("fs.readdirSync missing", missingDirectory === "ENOENT", missingDirectory);

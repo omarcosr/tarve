@@ -549,7 +549,7 @@ globals.process = {
   platform: "android",
   arch,
   env,
-  argv: [`${host.filesDir}/app`, `${host.filesDir}/app.js`],
+  argv: [`${host.filesDir}/app`, `${host.filesDir}/app.js`, ...host.args],
   argv0: "app",
   execArgv: [],
   execPath: `${host.filesDir}/app`,

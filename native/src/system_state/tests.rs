@@ -454,6 +454,84 @@ fn autostart_requests_at_once_each_write_the_entry_whole() {
     );
 }
 
+/// Run by `every_process_writes_a_file_through_a_temporary_of_its_own` in a process of its own:
+/// prints this process's temporary for the path in TARVE_TEMPORARY_FOR.
+#[test]
+#[expect(clippy::print_stdout, reason = "the test that runs it reads its output")]
+fn prints_the_temporary_of_this_process() {
+    if let Ok(path) = std::env::var("TARVE_TEMPORARY_FOR") {
+        let temporary = temporary_beside(std::path::Path::new(&path));
+        println!("TEMPORARY {}", temporary.display());
+    }
+}
+
+#[test]
+fn every_process_writes_a_file_through_a_temporary_of_its_own() {
+    // Android's app and its background job's process write the same bytecode cache and assets.
+    let path = std::env::temp_dir().join("tarve-app-0123.qbc");
+    let other = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "system_state::tests::prints_the_temporary_of_this_process",
+            "--nocapture",
+        ])
+        .env("TARVE_TEMPORARY_FOR", &path)
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&other.stdout);
+    let theirs = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("TEMPORARY "))
+        .expect("the other process prints its temporary");
+    let (first, second) = (temporary_beside(&path), temporary_beside(&path));
+    for ours in [&first, &second] {
+        assert_ne!(ours.to_string_lossy(), theirs);
+        assert_ne!(ours, &path);
+        assert_eq!(ours.parent(), path.parent(), "beside the file: renamed on one file system");
+    }
+    assert_ne!(first, second);
+}
+
+#[test]
+fn temporaries_left_by_ended_processes_are_removed_and_a_running_writers_stay() {
+    let root = TempDir::new("left-temporaries");
+    let running = |pid: u32| pid == 4242;
+    let names = [
+        // An ended process's write of the bytecode cache, twice.
+        ".tarve-app-0123.qbc.977.0.tmp",
+        ".tarve-app-4567.qbc.978.12.tmp",
+        // A running process's, the cache itself, another file's temporary, names that are not temporaries.
+        ".tarve-app-0123.qbc.4242.3.tmp",
+        "tarve-app-0123.qbc",
+        ".notes.json.977.0.tmp",
+        ".tarve-app-0123.qbc.x.0.tmp",
+        ".tarve-app-0123.qbc.977.tmp",
+        "tarve-app-0123.qbc.977.0.tmp",
+    ];
+    for name in names {
+        std::fs::write(root.0.join(name), b"x").unwrap();
+    }
+    remove_left_temporaries(&root.0, "tarve-app-", running);
+    let mut left: Vec<String> = std::fs::read_dir(&root.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let mut kept: Vec<String> = names[2..].iter().map(|name| (*name).to_owned()).collect();
+    kept.sort();
+    assert_eq!(left, kept);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_runs_while_proc_has_it() {
+    assert!(process_runs(std::process::id()));
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    let pid = ended.id();
+    ended.wait().unwrap();
+    assert!(!process_runs(pid));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_autostart_entry_that_is_a_link_stays_one() {

@@ -120,15 +120,19 @@ export function pluginNativeRuntimeLines(embeds: readonly PluginNativeEmbed[], l
 }
 
 /**
- * What the app's plugins add to its Android manifest (their package.json `tarve.android`):
- * permissions, and elements for `<manifest>` and `<application>`, each kept once.
+ * What the app's plugins add to its Android APK (their package.json `tarve.android`):
+ * permissions, elements for `<manifest>` and `<application>`, and directories of Java sources,
+ * each kept once.
  */
 export function androidPluginManifest(entrypoint: string): PluginAndroidManifest {
   const { plugins, problems } = discoverPlugins({ root: dirname(resolve(entrypoint)) });
   if (problems.length) throw new Error(`Tarve plugins: ${problems.map(problem => `${problem.package}: ${problem.message}`).join("; ")}`);
-  const merged: PluginAndroidManifest = { permissions: [], manifest: [], application: [] };
+  const merged: PluginAndroidManifest = { permissions: [], manifest: [], application: [], java: [] };
   for (const plugin of plugins) {
-    for (const key of ["permissions", "manifest", "application"] as const) {
+    for (const directory of plugin.android.java) {
+      if (!existsSync(directory)) throw new Error(`Plugin ${plugin.name}: tarve.android.java directory is missing: ${directory}`);
+    }
+    for (const key of ["permissions", "manifest", "application", "java"] as const) {
       for (const item of plugin.android[key]) if (!merged[key].includes(item)) merged[key].push(item);
     }
   }

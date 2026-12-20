@@ -2,7 +2,7 @@
  * Synchronous node:fs over the C runtime, through tjs:ffi: txiki.js only has an
  * asynchronous file API, and the core reads icons, fonts and assets synchronously.
  */
-import { dlopen, read as readMemory } from "tjs:ffi";
+import { dlopen, errno, read as readMemory } from "tjs:ffi";
 import { Buffer } from "./buffer";
 import { EventEmitter } from "./events";
 
@@ -16,9 +16,15 @@ const S_IFREG = 0x8000;
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_CREAT = 0o100;
+const O_EXCL = 0o200;
 const O_TRUNC = 0o1000;
 const O_APPEND = 0o2000;
 const O_CLOEXEC = 0o2000000;
+
+/** Node.js's codes for Linux errno values. */
+const LINUX_ERRORS: Record<number, string> = { 1: "EPERM", 2: "ENOENT", 13: "EACCES", 16: "EBUSY", 17: "EEXIST", 20: "ENOTDIR", 21: "EISDIR", 24: "EMFILE", 28: "ENOSPC", 30: "EROFS", 36: "ENAMETOOLONG", 40: "ELOOP" };
+/** Node.js's (libuv's) codes for Windows errors. */
+const WINDOWS_ERRORS: Record<number, string> = { 2: "ENOENT", 3: "ENOENT", 4: "EMFILE", 5: "EPERM", 19: "EROFS", 32: "EBUSY", 39: "ENOSPC", 80: "EEXIST", 112: "ENOSPC", 123: "ENOENT", 145: "ENOTEMPTY", 183: "EEXIST", 206: "ENAMETOOLONG" };
 
 function load() {
   if (windows) {
@@ -36,6 +42,7 @@ function load() {
       fflush: { args: ["ptr"], returns: "i32" },
       _fileno: { args: ["ptr"], returns: "i32" },
       _commit: { args: ["i32"], returns: "i32" },
+      _get_doserrno: { args: ["buffer"], returns: "i32" },
     }).symbols;
     const kernel = dlopen("kernel32.dll", {
       MoveFileExW: { args: ["buffer", "buffer", "u32"], returns: "i32" },
@@ -50,9 +57,15 @@ function load() {
     };
     return {
       open: (path: string, mode: string) => c._wfopen(wide(path), wide(mode)),
-      /** Windows has no permission bits to create a file with (like Node.js, `mode` is ignored). */
-      create: (path: string, mode: string, _permissions: number) => c._wfopen(wide(path), wide(mode)),
+      /** Windows has no permission bits to create a file with (like Node.js, `mode` is ignored); "x": only a new file. */
+      create: (path: string, mode: string, _permissions: number, exclusive: boolean) => c._wfopen(wide(path), wide(exclusive ? `${mode}x` : mode)),
       close: c.fclose, read: c.fread, write: c.fwrite,
+      /** The code of the C runtime's last failed call, from its Windows error. */
+      error() {
+        const value = new Uint8Array(4);
+        c._get_doserrno(value);
+        return WINDOWS_ERRORS[new DataView(value.buffer).getUint32(0, true)] ?? "EIO";
+      },
       seek: (file: unknown, position: number) => c._fseeki64(file, position, 0),
       sync: (file: unknown) => c.fflush(file) === 0 ? c._commit(c._fileno(file)) : -1,
       // _waccess knows F_OK, W_OK and R_OK; X_OK is F_OK on Windows, as in libuv.
@@ -117,15 +130,17 @@ function load() {
   const utf8 = new TextDecoder();
   return {
     open: c.fopen, close: c.fclose, read: c.fread, write: c.fwrite,
-    /** A file for writing ("w"/"a" modes) created with `permissions` (less the umask), as node:fs does. */
-    create(path: string, mode: string, permissions: number) {
-      const flags = (mode.includes("+") ? O_RDWR : O_WRONLY) | O_CREAT | O_CLOEXEC | (mode.startsWith("a") ? O_APPEND : O_TRUNC);
+    /** A file for writing ("w"/"a" modes) created with `permissions` (less the umask), as node:fs does; `exclusive`: only a new file. */
+    create(path: string, mode: string, permissions: number, exclusive: boolean) {
+      const flags = (mode.includes("+") ? O_RDWR : O_WRONLY) | O_CREAT | O_CLOEXEC | (mode.startsWith("a") ? O_APPEND : O_TRUNC) | (exclusive ? O_EXCL : 0);
       const fd = c.open(path, flags, permissions);
       if (fd < 0) return null;
       const file = c.fdopen(fd, mode);
       if (isNull(file)) c.close(fd);
       return file;
     },
+    /** The code of the last failed call. */
+    error: () => LINUX_ERRORS[errno()] ?? "EIO",
     seek: (file: unknown, position: number) => c.fseeko(file, position, 0),
     sync: (file: unknown) => c.fflush(file) === 0 ? c.fsync(c.fileno(file)) : -1,
     access: c.access,
@@ -298,7 +313,7 @@ export function chmodSync(path: string, mode: number): void {
 }
 
 export function unlinkSync(path: string): void {
-  if (crt().remove(path) !== 0) throw failure("ENOENT", "unlink", path);
+  if (crt().remove(path) !== 0) throw failure(crt().error(), "unlink", path);
 }
 
 /** node:fs.constants: the access modes (the same numbers on every platform) and COPYFILE_EXCL. */
@@ -309,7 +324,7 @@ export function accessSync(path: string, mode: number = constants.F_OK): void {
   throw failure(existsSync(path) ? (windows ? "EPERM" : "EACCES") : "ENOENT", "access", path);
 }
 
-/** C stdio modes of node:fs's string flags ("x" is checked first; "s" needs nothing more from stdio). */
+/** C stdio modes of node:fs's string flags ("x" creates only a new file, in one step; "s" needs nothing more from stdio). */
 const STDIO_MODES: Record<string, string> = { r: "rb", "r+": "r+b", w: "wb", "w+": "w+b", a: "ab", "a+": "a+b" };
 
 /** Descriptors openSync hands out, each a C FILE. */
@@ -325,11 +340,11 @@ function fileOf(fd: number): unknown {
 export function openSync(path: string, flags: string = "r", mode = 0o666): number {
   const stdio = typeof flags === "string" ? STDIO_MODES[flags.replace(/[xs]/g, "")] : undefined;
   if (!stdio) throw Object.assign(new TypeError(`fs.openSync: flags ${String(flags)} are not supported in the Tarve txiki.js runtime; use "r", "r+", "w", "w+", "a" or "a+" (with x/s)`), { code: "ERR_INVALID_ARG_VALUE" });
-  if (flags.includes("x") && existsSync(path)) throw failure("EEXIST", "open", path);
+  const exclusive = flags.includes("x");
   const reading = stdio.startsWith("r");
   if (reading && !existsSync(path)) throw failure("ENOENT", "open", path);
-  const file = reading ? crt().open(path, stdio) : crt().create(path, stdio, mode);
-  if (isNull(file)) throw failure(existsSync(path) ? "EACCES" : "ENOENT", "open", path);
+  const file = reading ? crt().open(path, stdio) : crt().create(path, stdio, mode, exclusive);
+  if (isNull(file)) throw failure(crt().error(), "open", path);
   const fd = nextDescriptor++;
   descriptors.set(fd, file);
   return fd;

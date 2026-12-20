@@ -45,7 +45,7 @@ describe("registry", () => {
     for (const item of SCENARIOS.filter(entry => entry.script)) {
       const body = scripts[item.script!];
       expect(body, item.script).toBeDefined();
-      const file = item.command.find(part => part.startsWith("scripts/"))!;
+      const file = item.command.find(part => /\.(tsx?|ps1|sh)$/.test(part))!;
       expect(body).toContain(file);
       if (body!.includes("build:native")) expect(item.needsNative, item.name).toBe(true);
       if (body!.includes("setup:examples")) expect(item.needsExamples, item.name).toBe(true);
