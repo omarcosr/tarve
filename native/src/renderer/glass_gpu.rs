@@ -653,7 +653,7 @@ mod tests {
         let mut scene = vello::Scene::new();
         let mut seen = false;
         for (change, root, passes) in frames {
-            tree.update(root.clone());
+            tree.update(root);
             tree.compute(300.0, 200.0).unwrap();
             let frame =
                 crate::glass::paint_scene(&mut tree, 1.0, (300, 200), &mut seen, &mut scene);

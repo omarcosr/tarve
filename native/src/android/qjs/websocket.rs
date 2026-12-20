@@ -46,8 +46,10 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> rquickjs::Resu
             ctx.clone(),
             |id: u32, url: String, protocols: Vec<String>, headers: Vec<String>| {
                 let headers = headers
-                    .chunks_exact(2)
-                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[name, value]| (name.clone(), value.clone()))
                     .collect();
                 let connected = crate::websocket::connect(
                     &url,

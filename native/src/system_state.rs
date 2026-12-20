@@ -307,7 +307,7 @@ impl SystemState {
         SystemState {
             watches: Vec::new(),
             locale: None,
-            keep_awake: platform::KeepAwake::default(),
+            keep_awake: Default::default(),
         }
     }
 

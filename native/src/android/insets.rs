@@ -56,6 +56,7 @@ pub(crate) fn safe_area_event(scale: f64) -> Option<serde_json::Value> {
         return None;
     }
     *sent = current;
+    drop(sent);
     Some(crate::device::safe_area_event(insets, scale))
 }
 
