@@ -152,6 +152,13 @@
         "@tarve/core": "^0.16.0",
       },
     },
+    "plugins/sensors": {
+      "name": "@tarve/plugin-sensors",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+      },
+    },
     "plugins/terminal": {
       "name": "@tarve/plugin-terminal",
       "version": "0.16.0",
@@ -252,6 +259,8 @@
     "@tarve/plugin-lottie": ["@tarve/plugin-lottie@workspace:plugins/lottie"],
 
     "@tarve/plugin-maps": ["@tarve/plugin-maps@workspace:plugins/maps"],
+
+    "@tarve/plugin-sensors": ["@tarve/plugin-sensors@workspace:plugins/sensors"],
 
     "@tarve/plugin-terminal": ["@tarve/plugin-terminal@workspace:plugins/terminal"],
 
