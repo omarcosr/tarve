@@ -20,6 +20,7 @@ import { customFileTypes, desktopMimeTypes, fileTypeMime, mimeIconName, msixExte
 import { resolveAppAssociations, type AppAssociations } from "./associations-config";
 import { desktopActions, resolveDesktopActions, type DesktopAction } from "./desktop-actions";
 import { createRpm, type RpmFile } from "./rpm-format";
+import { windowsPluginDeviceCapabilities } from "./plugins-build";
 import { findPackageRoot } from "./src/plugins/discovery";
 import { discardAfter, moveOver, signWindowsFile, signedWindowsBytes, windowsSignConfig, type SignRunner, type WindowsSignOptions } from "./windows-sign";
 
@@ -554,8 +555,10 @@ export const STARTUP_TASK_ID = "TarveStartAtLogin";
 /**
  * The MSIX AppxManifest.xml for a full-trust desktop app. `startupTask`: it declares the StartupTask
  * `app.setStartAtLogin` turns on and off (off until then; Settings > Apps > Startup lists it).
+ * `deviceCapabilities`: what the app's plugins use (`microphone`…); Windows asks for and lists
+ * each one under the app's own privacy switch.
  */
-export function appxManifest(fields: { identity: string; publisher: string; publisherDisplayName: string; version: string; arch: "x64" | "arm64"; displayName: string; description: string; executable: string; applicationId: string; protocols?: readonly string[]; fileTypes?: readonly (FileTypeAssociation & { logo?: string })[]; startupTask?: boolean }): string {
+export function appxManifest(fields: { identity: string; publisher: string; publisherDisplayName: string; version: string; arch: "x64" | "arm64"; displayName: string; description: string; executable: string; applicationId: string; protocols?: readonly string[]; fileTypes?: readonly (FileTypeAssociation & { logo?: string })[]; startupTask?: boolean; deviceCapabilities?: readonly string[] }): string {
   const startup = fields.startupTask ? [
     `        <desktop:Extension Category="windows.startupTask" Executable="${xml(fields.executable)}" EntryPoint="Windows.FullTrustApplication">`,
     `          <desktop:StartupTask TaskId="${STARTUP_TASK_ID}" Enabled="false" DisplayName="${xml(fields.displayName)}" />`,
@@ -592,7 +595,7 @@ ${extensions}    </Application>
   </Applications>
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
-  </Capabilities>
+${(fields.deviceCapabilities ?? []).map(name => `    <DeviceCapability Name="${xml(name)}" />\n`).join("")}  </Capabilities>
 </Package>
 `;
 }
@@ -647,6 +650,7 @@ function packageMsix(context: Context): PackageArtifact {
     identity, publisher, publisherDisplayName: publisherName.replace(/^CN=/i, ""), version, arch: context.info.arch === "arm64" ? "arm64" : "x64",
     displayName: metadata.name, description: metadata.description ?? metadata.name, executable: exe, applicationId,
     protocols: context.associations.protocols, fileTypes, startupTask: context.associations.startAtLogin,
+    deviceCapabilities: windowsPluginDeviceCapabilities(context.options.entrypoint ?? context.executable),
   }));
   const signing = `sign it with a certificate whose subject is exactly ${publisher}: set package.json tarve.windows.sign (or --certificate) and package again`;
   const makeappx = findMakeAppx(context.options.makeappx);

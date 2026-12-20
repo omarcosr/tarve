@@ -1,0 +1,40 @@
+[package]
+name = "tarve_plugin_audio_capture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native library of @tarve/plugin-audio-capture: microphone capture (WASAPI, PulseAudio/PipeWire, AAudio)"
+license = "Apache-2.0"
+
+# Standalone crate: not a member of native/'s workspace (or of any parent workspace).
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Devices_FunctionDiscovery",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_Multimedia",
+  "Win32_Security",
+  "Win32_Storage_Packaging_Appx",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

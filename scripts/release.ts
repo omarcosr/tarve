@@ -119,6 +119,10 @@ try {
     for (const path of Object.values(bin ?? {})) {
       if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its bin ${path}`);
     }
+    const natives = (packed as { tarve?: { native?: Record<string, string> } }).tarve?.native;
+    for (const path of Object.values(natives ?? {})) {
+      if (!existsSync(join(directory, "package", path))) throw new Error(`Packed ${extra.name} lacks its native library ${path}`);
+    }
   }
   const manifest = {
     product: "@tarve/core",
