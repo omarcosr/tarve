@@ -45,7 +45,7 @@
     "tarvePluginApi": 1,
     "plugin": "./src/index.ts",
     "android": {
-      "java": "./android/java",
+      "java": ["./android/java"],
       "permissions": [
         "android.permission.RECEIVE_BOOT_COMPLETED",
         "android.permission.ACCESS_NETWORK_STATE"
