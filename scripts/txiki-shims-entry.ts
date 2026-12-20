@@ -2,7 +2,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { accessSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, copyFileSync, createWriteStream, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, freemem, release, tmpdir, totalmem } from "node:os";
 import { createServer, connect } from "node:net";
@@ -51,6 +51,37 @@ try {
   let copyExclusive = "";
   try { copyFileSync(join(root, "h.bin"), join(root, "copy.bin"), constants.COPYFILE_EXCL); } catch (error) { copyExclusive = (error as { code?: string }).code ?? "thrown"; }
   check("fs.copyFileSync", readFileSync(join(root, "copy.bin"), "utf8") === "0123456789" && copyExclusive === "EEXIST", copyExclusive);
+  linkSync(join(root, "copy.bin"), join(root, "link.bin"));
+  let linkExisting = "";
+  try { linkSync(join(root, "copy.bin"), join(root, "link.bin")); } catch (error) { linkExisting = (error as { code?: string }).code ?? "thrown"; }
+  // One file under two names: a write through one name shows through the other.
+  writeFileSync(join(root, "copy.bin"), "linked");
+  check("fs.linkSync", readFileSync(join(root, "link.bin"), "utf8") === "linked" && linkExisting === "EEXIST", linkExisting);
+  // Node.js's errors: path is the existing file, dest the new name; a folder this user may not
+  // write to is EACCES, but EPERM on Windows (libuv's name for ERROR_ACCESS_DENIED).
+  const [otherDevice, readOnly] = [process.argv[4]!, process.argv[5]!];
+  const linkError = (existing: string, path: string) => {
+    try {
+      linkSync(existing, path);
+      return "linked";
+    } catch (error) {
+      const { code, path: from, dest } = error as { code?: string; path?: string; dest?: string };
+      return from === existing && dest === path ? code : `${code} path=${from} dest=${dest}`;
+    }
+  };
+  const linkErrors = {
+    "missing file": linkError(join(root, "missing.bin"), join(root, "missing-link.bin")),
+    "missing folder": linkError(join(root, "copy.bin"), join(root, "missing", "link.bin")),
+    "existing name": linkError(join(root, "copy.bin"), join(root, "link.bin")),
+    ...(readOnly ? { "read-only folder": linkError(join(root, "copy.bin"), join(readOnly, "link.bin")) } : {}),
+    ...(otherDevice ? { "other device": linkError(join(root, "copy.bin"), join(otherDevice, "link.bin")) } : {}),
+  };
+  const linkExpected = {
+    "missing file": "ENOENT", "missing folder": "ENOENT", "existing name": "EEXIST",
+    ...(readOnly ? { "read-only folder": process.platform === "win32" ? "EPERM" : "EACCES" } : {}),
+    ...(otherDevice ? { "other device": "EXDEV" } : {}),
+  };
+  check("fs.linkSync errors", JSON.stringify(linkErrors) === JSON.stringify(linkExpected), linkErrors);
   const stream = createWriteStream(join(root, "stream.bin"), { mode: 0o755 });
   const writes = [stream.write("ab"), stream.write(Buffer.from("cd"))];
   await new Promise<void>((resolve, reject) => stream.end((error?: Error | null) => error ? reject(error) : resolve()));

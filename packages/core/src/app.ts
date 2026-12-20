@@ -144,13 +144,13 @@ export function appFinished(app: AppHandle): Promise<void> {
 let automationClaimed = false;
 
 export type { TrayAvailability, TrayIconRect, TrayMenuItem, TrayOptions, TrayHandle, TrayPointerEvent } from "./app/tray";
-export type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, NotificationClick, TaskbarResult, MessageBoxOptions, MessageBoxResult, FocusOptions, AnnounceOptions, PopupMenuOptions } from "./app/types";
+export type { AppErrorSource, AppErrorEvent, ReportErrorOptions, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, NotificationClick, TaskbarResult, MessageBoxOptions, MessageBoxResult, FocusOptions, AnnounceOptions, PopupMenuOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent } from "./app/quit";
 export type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
 import type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
-import type { AppErrorSource, AppErrorEvent, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, PopupMenuOptions, TaskbarResult } from "./app/types";
+import type { AppErrorSource, AppErrorEvent, ReportErrorOptions, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, PopupMenuOptions, TaskbarResult } from "./app/types";
 const TASKBAR_PROGRESS_STATES = ["normal", "indeterminate", "error", "paused"] as const;
 /** Where the taskbar button methods do something: Windows and Linux (crate::taskbar). */
 const taskbarSupported = (): boolean => process.platform === "win32" || process.platform === "linux";
@@ -1565,6 +1565,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     closed: appClosed,
     get error() {
       return terminalError;
+    },
+    reportError(error: unknown, options?: ReportErrorOptions): void {
+      const source = options?.source === undefined ? "app" : options.source;
+      if (source !== "app" && source !== "listener") throw new TypeError(`app.reportError: source must be "app" or "listener", not ${JSON.stringify(String(source))}`);
+      reportError(error, { source, ...(options?.event === undefined ? {} : { event: options.event }) });
     },
     update,
     flush(): void {

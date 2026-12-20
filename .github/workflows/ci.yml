@@ -638,6 +638,9 @@ jobs:
           TARVE_SMOKE_FORCED_WGPU: "0"
         run: bun scripts/smoke-headless-runtimes.ts
 
+      - name: "@tarve/update-ui on Node.js and txiki.js"
+        run: bun scripts/smoke-update-ui-runtimes.ts
+
   # Packaging takes seconds once both runtimes exist (--prebuilt), so each group of package
   # smokes packages on its own and they run side by side.
   windows-x64-package:

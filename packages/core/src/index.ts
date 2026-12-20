@@ -45,12 +45,14 @@ export { registerUrlScheme, requestSingleInstance, unregisterUrlScheme } from ".
 export { registerProtocol, unregisterProtocol, registerFileType, unregisterFileType, parseOpenArgs, protocolRegistryCommands, fileTypeRegistryCommands, fileTypeProgId } from "./associations";
 export type { FileTypeAssociation, FileTypeRegistrationOptions, OpenRequest, RegistrationOptions } from "./associations";
 export { appConfigDirectory } from "./window-state";
+export { runtimeAppMetadata } from "./app-metadata";
+export type { RuntimeAppMetadata } from "./app-metadata";
 export { AppMenuBar } from "./menu-bar";
 export type { AppMenuBarProps } from "./menu-bar";
 export type { InstanceLaunch, SingleInstance, SingleInstanceOptions, UrlSchemeOptions } from "./instance";
 export { checkForUpdate, downloadUpdate, installUpdate, canInstallUpdate, cleanupUpdate, confirmUpdate, compareVersions, verifyUpdateManifest, validateUpdateManifest, isValidVersion, assertUpdateUrl, updatePlatform } from "./updates";
 export type { Update, UpdateArtifact, UpdateDelta, UpdatePack, UpdateManifest, SignedUpdateManifest, CheckForUpdateOptions, DownloadUpdateOptions, InstallUpdateOptions } from "./updates";
-export type { AppErrorEvent, AppErrorSource, AppHandle, AppJsStats, AppOptions, AppPerformance, AppStats, SyncRequestStats, TextFieldHandle, WindowFocusChange, WindowChange, FocusOptions, AnnounceOptions, GlobalHotkeyErrorCode, GlobalHotkeyOptions, GlobalHotkeyResult, MenuBarItem, MenuBarOptions, MenuRoleItem, NotifyOptions, NotifyResult, NotificationPlace, OpenEvent, OpenFilesListener, OpenUrlListener, OpenWindowOptions, PopupMenuOptions, QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent, SystemMediaSession, TrayAvailability, TrayHandle, TrayIconRect, TrayMenuItem, TrayOptions, TrayPointerEvent } from "./app";
+export type { AppErrorEvent, AppErrorSource, ReportErrorOptions, AppHandle, AppJsStats, AppOptions, AppPerformance, AppStats, SyncRequestStats, TextFieldHandle, WindowFocusChange, WindowChange, FocusOptions, AnnounceOptions, GlobalHotkeyErrorCode, GlobalHotkeyOptions, GlobalHotkeyResult, MenuBarItem, MenuBarOptions, MenuRoleItem, NotifyOptions, NotifyResult, NotificationPlace, OpenEvent, OpenFilesListener, OpenUrlListener, OpenWindowOptions, PopupMenuOptions, QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent, SystemMediaSession, TrayAvailability, TrayHandle, TrayIconRect, TrayMenuItem, TrayOptions, TrayPointerEvent } from "./app";
 export type { WebSignInOptions } from "./app/requests";
 export { textField } from "./text-field";
 export { share, getCurrentPosition, watchPosition, authenticate, recognizeSpeech, keepAlive, moveToBackground, secureStore, clipboard, onShareReceived, vibrate, hapticFeedback, lockOrientation, unlockOrientation, setSystemBars, pickMedia, readContent } from "./device";

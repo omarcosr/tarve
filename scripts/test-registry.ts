@@ -160,6 +160,9 @@ export const SCENARIOS: Scenario[] = [
   bun("exe", "scripts/smoke-exe.ts", ["package", "slow"], { ...plain, script: "smoke:exe" }),
   bun("exe-txiki", "scripts/smoke-exe.ts", ["package", "txiki", "slow"], { ...plain, args: ["--runtime", "txiki"], script: "smoke:exe:txiki" }),
   bun("update", "scripts/smoke-update.ts", ["package", "slow"], { ...plain, script: "smoke:update" }),
+  // @tarve/update-ui: built v1.0.0 offers v1.0.1 in its update window, installs it and relaunches into it.
+  bun("update-ui", "scripts/smoke-update-ui.ts", ["package", "update-ui", "slow"], { ...plain, script: "smoke:update-ui" }),
+  bun("update-ui-runtimes", "scripts/smoke-update-ui-runtimes.ts", ["runtime", "update-ui", "node", "txiki", "slow"], { setup: ["build:wasm"], script: "smoke:update-ui-runtimes" }),
   bun("pack", "scripts/smoke-pack.ts", ["package", "slow"], { ...plain, script: "smoke:pack" }),
   bun("package", "scripts/smoke-package.ts", ["package", "slow"], { ...plain, script: "smoke:package" }),
   bun("node-package", "scripts/smoke-node-package.ts", ["package", "node", "slow"], plain),

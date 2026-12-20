@@ -13,6 +13,7 @@ export interface ProductVersionState {
   router: string;
   test: string;
   mcp: string;
+  updateUi: string;
   createTarve: string;
   bunCore: string;
   bunProtocol: string;
@@ -22,6 +23,7 @@ export interface ProductVersionState {
   bunRouter: string;
   bunTest: string;
   bunMcp: string;
+  bunUpdateUi: string;
   bunCreateTarve: string;
   native: string;
   cargoLock: string;
@@ -110,6 +112,7 @@ const MANIFESTS = [
   { path: "packages/router", key: "router", lock: "bunRouter" },
   { path: "packages/test", key: "test", lock: "bunTest" },
   { path: "packages/mcp", key: "mcp", lock: "bunMcp" },
+  { path: "packages/update-ui", key: "updateUi", lock: "bunUpdateUi" },
   { path: "packages/create-tarve", key: "createTarve", lock: "bunCreateTarve" },
 ] as const satisfies readonly { path: string; key: keyof ProductVersionState; lock: keyof ProductVersionState }[];
 

@@ -38,7 +38,9 @@ export type AppErrorSource =
   /** A component's effect, `onMount` or cleanup, or a `ref` callback, that no ErrorBoundary caught. */
   | "lifecycle"
   /** An error nothing caught: process "uncaughtException" (event) or "unhandledRejection". */
-  | "process";
+  | "process"
+  /** An error the app, or a package it uses, caught and passed to `app.reportError`. */
+  | "app";
 
 /** An image read from the clipboard: straight (not premultiplied) RGBA rows. */
 export interface ClipboardImage {
@@ -132,6 +134,14 @@ export interface AppErrorEvent {
   source: AppErrorSource;
   event?: string;
   targetId?: string;
+}
+
+/** What `onError` hears with an error passed to `app.reportError`. */
+export interface ReportErrorOptions {
+  /** `"app"` (the default), or `"listener"` for a callback the app called that threw. */
+  source?: "app" | "listener";
+  /** What failed, as `AppErrorEvent.event`. */
+  event?: string;
 }
 
 export interface AppOptions {
@@ -454,6 +464,13 @@ export interface AppHandle {
    * throws it once the window is gone, so the process does not exit with code 0.
    */
   readonly error: Error | undefined;
+  /**
+   * Reports an error the app, or a package it uses, caught but cannot handle, as the app's own
+   * errors are: `onError` hears it with `source` `"app"` or `"listener"`, or without `onError` it
+   * is logged; a `"listener"` one puts up the dev error overlay as a listener's error does. Any
+   * other `source` throws a TypeError, and nothing is reported.
+   */
+  reportError(error: unknown, options?: ReportErrorOptions): void;
   update(): void;
   /** Renders a queued `update()` now instead of at the end of the task. */
   flush(): void;

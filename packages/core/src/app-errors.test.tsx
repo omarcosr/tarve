@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { NativeCommand, NativeEvent, SceneDocument } from "./protocol";
-import { createApp, render, type AppErrorEvent } from "./app";
+import { createApp, render, type AppErrorEvent, type ReportErrorOptions } from "./app";
 import type { NativeBridge } from "./bridge";
 import { Image, Text, Window } from "./components";
 
@@ -113,6 +113,70 @@ describe("errors nothing caught", () => {
     const app = createApp(() => <Window><Text>hi</Text></Window>, { bridge });
     await app.ready;
     expect(process.listenerCount("unhandledRejection")).toBe(before);
+    bridge.emit({ type: "closed" });
+    await app.closed;
+  });
+});
+
+describe("app.reportError", () => {
+  test("onError hears it as source \"app\", or \"listener\" when given, with the event given", async () => {
+    const bridge = new FakeBridge();
+    const errors: AppErrorEvent[] = [];
+    const app = createApp(() => <Window><Text>hi</Text></Window>, { bridge, onError: event => errors.push(event) });
+    await app.ready;
+    app.reportError(new Error("disk full"), { event: "update-ui:saveSettings" });
+    app.reportError("a listener broke", { source: "listener", event: "updates" });
+    app.reportError(new Error("plain"), { source: "app" });
+    expect(errors.map(event => [event.source, event.event, event.error.message])).toEqual([
+      ["app", "update-ui:saveSettings", "disk full"],
+      ["listener", "updates", "a listener broke"],
+      ["app", undefined, "plain"],
+    ]);
+    bridge.emit({ type: "closed" });
+    await app.closed;
+  });
+
+  test("any other source throws a TypeError and reaches neither onError nor the dev error overlay", async () => {
+    const bridge = new FakeBridge();
+    const errors: AppErrorEvent[] = [];
+    let failure = "";
+    const app = createApp(() => {
+      if (failure) throw new Error(failure);
+      return <Window><Text>fine</Text></Window>;
+    }, { bridge, dev: true, onError: event => errors.push(event) });
+    await app.ready;
+    failure = "a render bug";
+    app.update();
+    app.flush();
+    app.flush();
+    expect(JSON.stringify(bridge.commands.at(-1))).toContain("a render bug");
+    for (const source of ["render", "native", "process", "startup", "event-handler", null]) {
+      const options = { source } as unknown as ReportErrorOptions;
+      expect(() => app.reportError(new Error(`claims to be ${source}`), options)).toThrow(TypeError);
+    }
+    app.reportError(new Error("a listener broke"), { source: "listener" });
+    app.flush();
+    expect(JSON.stringify(bridge.commands.at(-1))).toContain("a listener broke");
+    expect(errors.map(event => [event.source, event.error.message])).toEqual([
+      ["render", "a render bug"],
+      ["listener", "a listener broke"],
+    ]);
+    app.close();
+  });
+
+  test("without onError it is logged as the app's own errors are", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window><Text>hi</Text></Window>, { bridge });
+    await app.ready;
+    const logged: unknown[][] = [];
+    const log = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args); };
+    try {
+      app.reportError(new Error("disk full"), { event: "update-ui:saveSettings" });
+    } finally {
+      console.error = log;
+    }
+    expect(logged.map(([label, error]) => [label, (error as Error).message])).toEqual([["[tarve] app:update-ui:saveSettings", "disk full"]]);
     bridge.emit({ type: "closed" });
     await app.closed;
   });
