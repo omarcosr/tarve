@@ -20,14 +20,6 @@ func askingSystem(t *testing.T, answer map[string]any) *int {
 	t.Cleanup(func() {
 		setSystemAppearanceSource(nil)
 		setEnvironment(map[string]any{"fontScale": 1.0, "pointer": defaultPointer()})
-		// No system colour resolved yet: themes stay themselves, not copies a later test's
-		// renders would each start their style tables over for.
-		environmentMu.Lock()
-		systemColorsUsed, appearanceEpochNow = false, 0
-		environmentMu.Unlock()
-		themeMu.Lock()
-		clear(systemColoredTheme)
-		themeMu.Unlock()
 	})
 	return &asked
 }
