@@ -78,7 +78,13 @@ pub struct Device {
 
 impl Device {
     /// The listed formats from its modes: one entry per size and pixel format, frame rates descending.
-    pub fn with_modes(id: String, name: String, facing: Facing, orientation: u32, mut modes: Vec<Mode>) -> Device {
+    pub fn with_modes(
+        id: String,
+        name: String,
+        facing: Facing,
+        orientation: u32,
+        mut modes: Vec<Mode>,
+    ) -> Device {
         modes.sort_by(|a, b| {
             (b.width * b.height)
                 .cmp(&(a.width * a.height))
@@ -91,15 +97,31 @@ impl Device {
         for mode in &modes {
             let fps = (mode.fps * 100.0).round() / 100.0;
             match formats.last_mut() {
-                Some(last) if last.width == mode.width && last.height == mode.height && last.pixel_format == mode.pixel.name() => {
+                Some(last)
+                    if last.width == mode.width
+                        && last.height == mode.height
+                        && last.pixel_format == mode.pixel.name() =>
+                {
                     if !last.fps.contains(&fps) {
                         last.fps.push(fps);
                     }
                 }
-                _ => formats.push(Format { width: mode.width, height: mode.height, fps: vec![fps], pixel_format: mode.pixel.name() }),
+                _ => formats.push(Format {
+                    width: mode.width,
+                    height: mode.height,
+                    fps: vec![fps],
+                    pixel_format: mode.pixel.name(),
+                }),
             }
         }
-        Device { id, name, facing, orientation, formats, modes }
+        Device {
+            id,
+            name,
+            facing,
+            orientation,
+            formats,
+            modes,
+        }
     }
 }
 
@@ -149,7 +171,10 @@ pub struct Error {
 
 impl Error {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Error {
-        Error { code, message: message.into() }
+        Error {
+            code,
+            message: message.into(),
+        }
     }
 
     pub fn failed(message: impl Into<String>) -> Error {
@@ -193,7 +218,12 @@ mod tests {
 
     #[test]
     fn formats_group_modes_by_size_and_pixel_format() {
-        let mode = |width, height, fps, pixel| Mode { width, height, fps, pixel };
+        let mode = |width, height, fps, pixel| Mode {
+            width,
+            height,
+            fps,
+            pixel,
+        };
         let device = Device::with_modes(
             "a".into(),
             "A".into(),
@@ -207,7 +237,11 @@ mod tests {
                 mode(1280, 720, 30.0, PixelFormat::Nv12),
             ],
         );
-        let formats: Vec<_> = device.formats.iter().map(|f| (f.width, f.height, f.pixel_format, f.fps.clone())).collect();
+        let formats: Vec<_> = device
+            .formats
+            .iter()
+            .map(|f| (f.width, f.height, f.pixel_format, f.fps.clone()))
+            .collect();
         assert_eq!(
             formats,
             vec![

@@ -457,7 +457,10 @@ fn autostart_requests_at_once_each_write_the_entry_whole() {
 /// Run by `every_process_writes_a_file_through_a_temporary_of_its_own` in a process of its own:
 /// prints this process's temporary for the path in TARVE_TEMPORARY_FOR.
 #[test]
-#[expect(clippy::print_stdout, reason = "the test that runs it reads its output")]
+#[expect(
+    clippy::print_stdout,
+    reason = "the test that runs it reads its output"
+)]
 fn prints_the_temporary_of_this_process() {
     if let Ok(path) = std::env::var("TARVE_TEMPORARY_FOR") {
         let temporary = temporary_beside(std::path::Path::new(&path));
@@ -487,7 +490,11 @@ fn every_process_writes_a_file_through_a_temporary_of_its_own() {
     for ours in [&first, &second] {
         assert_ne!(ours.to_string_lossy(), theirs);
         assert_ne!(ours, &path);
-        assert_eq!(ours.parent(), path.parent(), "beside the file: renamed on one file system");
+        assert_eq!(
+            ours.parent(),
+            path.parent(),
+            "beside the file: renamed on one file system"
+        );
     }
     assert_ne!(first, second);
 }

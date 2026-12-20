@@ -38,15 +38,42 @@ fn failed(what: &str, status: impl std::fmt::Display) -> Error {
 impl Recorder {
     /// An encoder of `width`×`height` at `fps` and `bitrate` writing to the MP4 at `path`, turned
     /// `orientation` degrees for players; a failure while it runs is a `recordError` of `session`.
-    pub fn start(path: &str, width: u32, height: u32, fps: f64, bitrate: u32, orientation: u32, session: u32) -> Result<Recorder> {
-        let c_path = CString::new(path).map_err(|_| Error::new(ErrorCode::Failed, "recording: the path has a NUL"))?;
+    pub fn start(
+        path: &str,
+        width: u32,
+        height: u32,
+        fps: f64,
+        bitrate: u32,
+        orientation: u32,
+        session: u32,
+    ) -> Result<Recorder> {
+        let c_path = CString::new(path)
+            .map_err(|_| Error::new(ErrorCode::Failed, "recording: the path has a NUL"))?;
         // SAFETY: a NUL-terminated path; the descriptor is the recorder's.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_TRUNC | libc::O_RDWR | libc::O_CLOEXEC, 0o644) };
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_TRUNC | libc::O_RDWR | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
         if fd < 0 {
-            return Err(Error::failed(format!("recording: {path}: {}", std::io::Error::last_os_error())));
+            return Err(Error::failed(format!(
+                "recording: {path}: {}",
+                std::io::Error::last_os_error()
+            )));
         }
-        let mut recorder =
-            Recorder { codec: std::ptr::null_mut(), muxer: std::ptr::null_mut(), window: std::ptr::null_mut(), fd, path: path.into(), width, height, thread: None, written: None };
+        let mut recorder = Recorder {
+            codec: std::ptr::null_mut(),
+            muxer: std::ptr::null_mut(),
+            window: std::ptr::null_mut(),
+            fd,
+            path: path.into(),
+            width,
+            height,
+            thread: None,
+            written: None,
+        };
         // SAFETY: the NDK's encoder setup on objects this recorder owns (freed by its Drop).
         unsafe {
             recorder.muxer = AMediaMuxer_new(fd, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
@@ -56,7 +83,10 @@ impl Recorder {
             AMediaMuxer_setOrientationHint(recorder.muxer, orientation as c_int);
             recorder.codec = AMediaCodec_createEncoderByType(c"video/avc".as_ptr());
             if recorder.codec.is_null() {
-                return Err(Error::new(ErrorCode::Unsupported, "recording: this device has no H.264 encoder"));
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "recording: this device has no H.264 encoder",
+                ));
             }
             let format = AMediaFormat_new();
             AMediaFormat_setString(format, c"mime".as_ptr(), c"video/avc".as_ptr());
@@ -66,7 +96,13 @@ impl Recorder {
             AMediaFormat_setInt32(format, c"frame-rate".as_ptr(), fps.round().max(1.0) as i32);
             AMediaFormat_setInt32(format, c"i-frame-interval".as_ptr(), 1);
             AMediaFormat_setInt32(format, c"color-format".as_ptr(), COLOR_FORMAT_SURFACE);
-            let status = AMediaCodec_configure(recorder.codec, format, std::ptr::null_mut(), std::ptr::null_mut(), AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+            let status = AMediaCodec_configure(
+                recorder.codec,
+                format,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
+            );
             AMediaFormat_delete(format);
             if status != 0 {
                 return Err(failed("AMediaCodec_configure", status));
@@ -85,7 +121,13 @@ impl Recorder {
             std::thread::Builder::new()
                 .name("tarve-camera-record".into())
                 // SAFETY: the codec and muxer outlive the thread (joined before they are freed).
-                .spawn(move || unsafe { drain(codec as *mut AMediaCodec, muxer as *mut AMediaMuxer, session) })
+                .spawn(move || unsafe {
+                    drain(
+                        codec as *mut AMediaCodec,
+                        muxer as *mut AMediaMuxer,
+                        session,
+                    )
+                })
                 .map_err(|error| Error::failed(error.to_string()))?,
         );
         Ok(recorder)
@@ -109,12 +151,20 @@ impl Recorder {
             Some(error) => Err(error),
             None => stopped,
         };
-        let recording = Recording { path: self.path.clone(), frames: written.frames, duration_ms: written.duration_ms, width: self.width, height: self.height };
+        let recording = Recording {
+            path: self.path.clone(),
+            frames: written.frames,
+            duration_ms: written.duration_ms,
+            width: self.width,
+            height: self.height,
+        };
         crate::backend::finished(recording, closed)
     }
 
     fn end(&mut self) {
-        let Some(thread) = self.thread.take() else { return };
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
         // SAFETY: the running encoder: its last output carries END_OF_STREAM, which ends the thread.
         unsafe { AMediaCodec_signalEndOfInputStream(self.codec) };
         self.written = thread.join().ok();
@@ -128,12 +178,20 @@ impl Recorder {
         let started = self.written.as_ref().is_some_and(|written| written.started);
         // SAFETY: the muxer this recorder made; the drain thread that wrote to it is joined.
         let status = unsafe {
-            let status = if started { AMediaMuxer_stop(self.muxer) } else { 0 };
+            let status = if started {
+                AMediaMuxer_stop(self.muxer)
+            } else {
+                0
+            };
             AMediaMuxer_delete(self.muxer);
             status
         };
         self.muxer = std::ptr::null_mut();
-        if status == 0 { Ok(()) } else { Err(format!("AMediaMuxer_stop failed ({status})")) }
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("AMediaMuxer_stop failed ({status})"))
+        }
     }
 }
 
@@ -172,7 +230,12 @@ unsafe fn drain(codec: *mut AMediaCodec, muxer: *mut AMediaMuxer, session: u32) 
 /// # Safety
 /// As `drain`.
 unsafe fn write(codec: *mut AMediaCodec, muxer: *mut AMediaMuxer) -> Written {
-    let mut written = Written { frames: 0, duration_ms: 0.0, started: false, error: None };
+    let mut written = Written {
+        frames: 0,
+        duration_ms: 0.0,
+        started: false,
+        error: None,
+    };
     let mut track: Option<usize> = None;
     let mut first: Option<i64> = None;
     loop {

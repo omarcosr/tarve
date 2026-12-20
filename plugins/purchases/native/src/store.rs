@@ -13,21 +13,27 @@ use windows::Services::Store::{
     StoreConsumableStatus, StoreContext, StoreDurationUnit, StoreLicense, StoreProduct,
     StoreProductQueryResult, StorePurchaseResult, StorePurchaseStatus, StoreSku,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WAIT_FAILED, WAIT_TIMEOUT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WAIT_FAILED, WAIT_TIMEOUT,
+    WPARAM,
+};
 use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenThread, SetEvent, WaitForMultipleObjects, THREAD_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThreadId, OpenThread, SetEvent, WaitForMultipleObjects,
+    THREAD_SYNCHRONIZE,
+};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Shell::IInitializeWithWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetWindowThreadProcessId, IsWindow, PostThreadMessageW, RegisterWindowMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, HHOOK, MSG, PM_REMOVE, WH_GETMESSAGE,
+    CallNextHookEx, GetWindowThreadProcessId, IsWindow, PostThreadMessageW, RegisterWindowMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, MSG, PM_REMOVE, WH_GETMESSAGE,
 };
-use windows_core::{w, Interface, GUID, HRESULT, HSTRING, PCWSTR};
 use windows_collections::IIterable;
+use windows_core::{w, Interface, GUID, HRESULT, HSTRING, PCWSTR};
 use windows_future::IAsyncOperation;
 
 const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
@@ -91,7 +97,15 @@ fn failure(error: windows_core::Error) -> Failure {
         };
     }
     let message = error.message();
-    Failure { code: "error", message: if message.is_empty() { format!("{:?}", error.code()) } else { message }, response_code }
+    Failure {
+        code: "error",
+        message: if message.is_empty() {
+            format!("{:?}", error.code())
+        } else {
+            message
+        },
+        response_code,
+    }
 }
 
 fn extended(error: HRESULT) -> Result<(), Failure> {
@@ -106,7 +120,10 @@ fn handle(request: &Value) -> Result<Value, Failure> {
     if !packaged() {
         return Err(Failure::new("unsupported", UNPACKAGED));
     }
-    let window = request["window"].as_str().and_then(|window| window.parse::<isize>().ok()).unwrap_or(0);
+    let window = request["window"]
+        .as_str()
+        .and_then(|window| window.parse::<isize>().ok())
+        .unwrap_or(0);
     let context = context(window).map_err(failure)?;
     match request["op"].as_str().unwrap_or_default() {
         "connect" => Ok(Value::Null),
@@ -117,7 +134,10 @@ fn handle(request: &Value) -> Result<Value, Failure> {
         "acknowledge" => Ok(Value::Null),
         "consume" => consume(&context, &request["purchase"]),
         "storeIdKey" => store_id_key(&context, request),
-        op => Err(Failure::new("developer-error", format!("Unknown request {op}"))),
+        op => Err(Failure::new(
+            "developer-error",
+            format!("Unknown request {op}"),
+        )),
     }
 }
 
@@ -158,7 +178,10 @@ fn license_changes() -> u64 {
 fn license_changed_since(seen: u64, deadline: Instant) -> bool {
     let changes = LICENSES.0.lock().unwrap_or_else(PoisonError::into_inner);
     let timeout = deadline.saturating_duration_since(Instant::now());
-    let (changes, _) = LICENSES.1.wait_timeout_while(changes, timeout, |changes| *changes == seen).unwrap_or_else(PoisonError::into_inner);
+    let (changes, _) = LICENSES
+        .1
+        .wait_timeout_while(changes, timeout, |changes| *changes == seen)
+        .unwrap_or_else(PoisonError::into_inner);
     *changes != seen
 }
 
@@ -190,7 +213,10 @@ static TOKENS: AtomicIsize = AtomicIsize::new(1);
 
 fn wait_for_ui(job: Job) -> isize {
     let token = TOKENS.fetch_add(1, Ordering::Relaxed);
-    WAITING.lock().unwrap_or_else(PoisonError::into_inner).push((token, job));
+    WAITING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((token, job));
     token
 }
 
@@ -244,7 +270,11 @@ impl Drop for Hook {
 /// is posted to that thread and a hook there, set for this call only, runs it as the thread's
 /// message loop takes it: outside any message another thread sent, where COM refuses calls out
 /// of the UI thread's apartment (0x8001010D). Waits `wait` at most for the thread to take it.
-pub(crate) fn on_window_thread<T: Send + 'static>(window: HWND, wait: Duration, work: impl FnOnce() -> T + Send + 'static) -> windows_core::Result<T> {
+pub(crate) fn on_window_thread<T: Send + 'static>(
+    window: HWND,
+    wait: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> windows_core::Result<T> {
     let closed = |reason: &str| windows_core::Error::new(INVALID_WINDOW_HANDLE, reason);
     // SAFETY: any handle; 0 when it is no window.
     let thread = unsafe { GetWindowThreadProcessId(window, None) };
@@ -258,23 +288,37 @@ pub(crate) fn on_window_thread<T: Send + 'static>(window: HWND, wait: Duration, 
     // SAFETY: a thread of this process, opened to learn when it ends.
     let ended = Kernel(unsafe { OpenThread(THREAD_SYNCHRONIZE, false, thread) }?);
     // SAFETY: an unnamed manual-reset event, not set.
-    let done = Arc::new(Kernel(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?));
+    let done = Arc::new(Kernel(unsafe {
+        CreateEventW(None, true, false, PCWSTR::null())
+    }?));
     let (sender, receiver) = mpsc::channel();
     let (owner, signal) = (window.0 as isize, Arc::clone(&done));
     let token = wait_for_ui(Box::new(move || {
         // SAFETY: any handle.
         let open = unsafe { IsWindow(Some(HWND(owner as *mut _))) }.as_bool();
-        let _ = sender.send(if open { Ok(work()) } else { Err(closed("the window closed before it took the request")) });
+        let _ = sender.send(if open {
+            Ok(work())
+        } else {
+            Err(closed("the window closed before it took the request"))
+        });
         // SAFETY: the event this work shares with its call.
         let _ = unsafe { SetEvent(signal.0) };
     }));
     let waited = (|| {
         // SAFETY: run_hook is in this library, which stays loaded (open pins it).
-        let _hook = Hook(unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(run_hook), Some(HINSTANCE(this_module()?.0)), thread) }?);
+        let _hook = Hook(unsafe {
+            SetWindowsHookExW(
+                WH_GETMESSAGE,
+                Some(run_hook),
+                Some(HINSTANCE(this_module()?.0)),
+                thread,
+            )
+        }?);
         // SAFETY: a thread with a message queue (it owns a window).
         unsafe { PostThreadMessageW(thread, run_message(), WPARAM(0), LPARAM(token)) }?;
         // SAFETY: handles this call owns.
-        match unsafe { WaitForMultipleObjects(&[done.0, ended.0], false, wait.as_millis() as u32) } {
+        match unsafe { WaitForMultipleObjects(&[done.0, ended.0], false, wait.as_millis() as u32) }
+        {
             WAIT_FAILED => Err(windows_core::Error::from_thread()),
             waited => Ok(waited),
         }
@@ -283,24 +327,48 @@ pub(crate) fn on_window_thread<T: Send + 'static>(window: HWND, wait: Duration, 
     drop(take(token));
     match (receiver.try_recv(), waited?) {
         (Ok(result), _) => result,
-        (Err(_), WAIT_TIMEOUT) => Err(windows_core::Error::new(TIMEOUT, format!("The window's UI thread did not take the purchase request within {} s", wait.as_secs()))),
-        (Err(_), _) => Err(closed("the window's thread ended before it took the request")),
+        (Err(_), WAIT_TIMEOUT) => Err(windows_core::Error::new(
+            TIMEOUT,
+            format!(
+                "The window's UI thread did not take the purchase request within {} s",
+                wait.as_secs()
+            ),
+        )),
+        (Err(_), _) => Err(closed(
+            "the window's thread ended before it took the request",
+        )),
     }
 }
 
 fn kinds() -> IIterable<HSTRING> {
-    IIterable::from(vec![HSTRING::from("Consumable"), HSTRING::from("UnmanagedConsumable"), HSTRING::from("Durable")])
+    IIterable::from(vec![
+        HSTRING::from("Consumable"),
+        HSTRING::from("UnmanagedConsumable"),
+        HSTRING::from("Durable"),
+    ])
 }
 
-fn query(result: StoreProductQueryResult) -> windows_core::Result<Result<Vec<StoreProduct>, Failure>> {
+fn query(
+    result: StoreProductQueryResult,
+) -> windows_core::Result<Result<Vec<StoreProduct>, Failure>> {
     if let Err(error) = extended(result.ExtendedError()?) {
         return Ok(Err(error));
     }
-    Ok(Ok(result.Products()?.First()?.map(|pair| pair.Value()).collect::<windows_core::Result<Vec<_>>>()?))
+    Ok(Ok(result
+        .Products()?
+        .First()?
+        .map(|pair| pair.Value())
+        .collect::<windows_core::Result<Vec<_>>>()?))
 }
 
 fn associated(context: &StoreContext) -> Result<Vec<StoreProduct>, Failure> {
-    query(context.GetAssociatedStoreProductsAsync(&kinds()).and_then(|operation| operation.join()).map_err(failure)?).map_err(failure)?
+    query(
+        context
+            .GetAssociatedStoreProductsAsync(&kinds())
+            .and_then(|operation| operation.join())
+            .map_err(failure)?,
+    )
+    .map_err(failure)?
 }
 
 fn consumable(kind: &str) -> bool {
@@ -363,7 +431,11 @@ fn product_json(product: &StoreProduct) -> windows_core::Result<Value> {
 
 /// Whether `product` is the one the app calls `id`: its in-app offer token, else its Store ID.
 fn matches(product: &StoreProduct, id: &str) -> bool {
-    product.InAppOfferToken().map(|token| token == id).unwrap_or(false) || product.StoreId().map(|store| store == id).unwrap_or(false)
+    product
+        .InAppOfferToken()
+        .map(|token| token == id)
+        .unwrap_or(false)
+        || product.StoreId().map(|store| store == id).unwrap_or(false)
 }
 
 fn products(context: &StoreContext, requests: &Value) -> Result<Value, Failure> {
@@ -386,59 +458,102 @@ fn find_product(context: &StoreContext, store_id: &str) -> Result<StoreProduct, 
             return Ok(product);
         }
     }
-    Err(Failure::new("item-unavailable", format!("The Microsoft Store does not sell {store_id} to this app")))
+    Err(Failure::new(
+        "item-unavailable",
+        format!("The Microsoft Store does not sell {store_id} to this app"),
+    ))
 }
 
-fn purchase(context: &StoreContext, window: isize, product: &Value, options: &Value) -> Result<Value, Failure> {
+fn purchase(
+    context: &StoreContext,
+    window: isize,
+    product: &Value,
+    options: &Value,
+) -> Result<Value, Failure> {
     let id = product["id"].as_str().unwrap_or_default().to_owned();
     let store_id = product["storeId"].as_str().unwrap_or(&id).to_owned();
     if window == 0 {
-        return Err(Failure::new("developer-error", "The Microsoft Store's purchase dialog needs an open window of the app."));
+        return Err(Failure::new(
+            "developer-error",
+            "The Microsoft Store's purchase dialog needs an open window of the app.",
+        ));
     }
     let offer = options["offer"].as_str().map(str::to_owned);
     let sku = match &offer {
         Some(offer) => {
-            let mut skus = find_product(context, &store_id)?.Skus().map_err(failure)?.into_iter();
-            Some(skus.find(|sku| sku.StoreId().is_ok_and(|sku| sku == offer.as_str())).ok_or_else(|| Failure::new("item-unavailable", format!("{id} has no offer {offer}")))?)
+            let mut skus = find_product(context, &store_id)?
+                .Skus()
+                .map_err(failure)?
+                .into_iter();
+            Some(
+                skus.find(|sku| sku.StoreId().is_ok_and(|sku| sku == offer.as_str()))
+                    .ok_or_else(|| {
+                        Failure::new("item-unavailable", format!("{id} has no offer {offer}"))
+                    })?,
+            )
         }
         None => None,
     };
     let requested = {
         let (context, store_id) = (context.clone(), HSTRING::from(store_id.as_str()));
-        on_window_thread(HWND(window as *mut _), UI_WAIT, move || -> windows_core::Result<IAsyncOperation<StorePurchaseResult>> {
-            match sku {
-                Some(sku) => sku.RequestPurchaseAsync(),
-                None => context.RequestPurchaseAsync(&store_id),
-            }
-        })
+        on_window_thread(
+            HWND(window as *mut _),
+            UI_WAIT,
+            move || -> windows_core::Result<IAsyncOperation<StorePurchaseResult>> {
+                match sku {
+                    Some(sku) => sku.RequestPurchaseAsync(),
+                    None => context.RequestPurchaseAsync(&store_id),
+                }
+            },
+        )
     };
-    let result = requested.and_then(|operation| operation?.join()).map_err(failure)?;
+    let result = requested
+        .and_then(|operation| operation?.join())
+        .map_err(failure)?;
     let status = result.Status().map_err(failure)?;
     let failed = |code: &'static str, message: &str| {
-        let error = result.ExtendedError().map(|error| i64::from(error.0)).unwrap_or(0);
+        let error = result
+            .ExtendedError()
+            .map(|error| i64::from(error.0))
+            .unwrap_or(0);
         json!({ "status": "failed", "productId": id, "code": code, "message": message, "responseCode": error })
     };
     Ok(match status {
         StorePurchaseStatus::Succeeded => {
             let listed = || -> Result<Vec<Value>, Failure> {
-                Ok(owned(context)?.into_iter().filter(|purchase| purchase["verification"]["storeId"] == json!(store_id)).map(|mut purchase| {
-                    purchase["productId"] = json!(id);
-                    purchase
-                }).collect())
+                Ok(owned(context)?
+                    .into_iter()
+                    .filter(|purchase| purchase["verification"]["storeId"] == json!(store_id))
+                    .map(|mut purchase| {
+                        purchase["productId"] = json!(id);
+                        purchase
+                    })
+                    .collect())
             };
             let answered = || unlisted(context, &id, &store_id, offer.as_deref());
             json!({ "status": "purchased", "purchases": succeeded(listed, answered, Instant::now() + LICENSE_WAIT)? })
         }
-        StorePurchaseStatus::AlreadyPurchased => failed("already-owned", &format!("{id} is already owned")),
+        StorePurchaseStatus::AlreadyPurchased => {
+            failed("already-owned", &format!("{id} is already owned"))
+        }
         StorePurchaseStatus::NotPurchased => json!({ "status": "cancelled", "productId": id }),
-        StorePurchaseStatus::NetworkError => failed("network", "The Microsoft Store could not be reached"),
-        _ => failed("service-unavailable", "The Microsoft Store answered with a server error"),
+        StorePurchaseStatus::NetworkError => {
+            failed("network", "The Microsoft Store could not be reached")
+        }
+        _ => failed(
+            "service-unavailable",
+            "The Microsoft Store answered with a server error",
+        ),
     })
 }
 
 /// The purchases a flow the Store answered Succeeded made: as the Store lists them, waiting while
 /// it does not yet for its licenses to change, until `deadline`; then as the flow made it. Never none.
-fn succeeded(mut listed: impl FnMut() -> Result<Vec<Value>, Failure>, unlisted: impl FnOnce() -> Result<Value, Failure>, deadline: Instant) -> Result<Vec<Value>, Failure> {
+fn succeeded(
+    mut listed: impl FnMut() -> Result<Vec<Value>, Failure>,
+    unlisted: impl FnOnce() -> Result<Value, Failure>,
+    deadline: Instant,
+) -> Result<Vec<Value>, Failure> {
     loop {
         let seen = license_changes();
         let found = listed()?;
@@ -453,7 +568,12 @@ fn succeeded(mut listed: impl FnMut() -> Result<Vec<Value>, Failure>, unlisted: 
 
 /// A paid purchase of add-on `store_id` the Store does not list yet, with the token its license
 /// will have: the offer's SKU, else the add-on's (one SKU), or the add-on for a Store-managed consumable.
-fn unlisted(context: &StoreContext, id: &str, store_id: &str, offer: Option<&str>) -> Result<Value, Failure> {
+fn unlisted(
+    context: &StoreContext,
+    id: &str,
+    store_id: &str,
+    offer: Option<&str>,
+) -> Result<Value, Failure> {
     let product = find_product(context, store_id)?;
     let read = || -> windows_core::Result<Value> {
         let kind = product.ProductKind()?.to_string();
@@ -465,7 +585,9 @@ fn unlisted(context: &StoreContext, id: &str, store_id: &str, offer: Option<&str
             Some(offer) => offer.to_owned(),
             None => skus.GetAt(0)?.StoreId()?.to_string(),
         };
-        let subscription = skus.into_iter().any(|sku| sku.IsSubscription().unwrap_or(false));
+        let subscription = skus
+            .into_iter()
+            .any(|sku| sku.IsSubscription().unwrap_or(false));
         Ok(purchase_json(id, store_id, &kind, &sku, subscription))
     };
     read().map_err(failure)
@@ -477,7 +599,13 @@ pub(crate) fn unix_ms(time: DateTime) -> i64 {
 }
 
 /// A licensed add-on (durable, subscription, developer-managed consumable) as a StorePurchase: its token is the SKU's Store ID.
-pub(crate) fn purchase_json(id: &str, store_id: &str, kind: &str, sku: &str, subscription: bool) -> Value {
+pub(crate) fn purchase_json(
+    id: &str,
+    store_id: &str,
+    kind: &str,
+    sku: &str,
+    subscription: bool,
+) -> Value {
     json!({
         "productId": id, "kind": if subscription { "subscription" } else { kind_type(kind) }, "state": "purchased",
         "token": sku, "quantity": 1, "finished": !consumable(kind),
@@ -495,14 +623,29 @@ pub(crate) fn consumable_json(id: &str, store_id: &str, quantity: u32, tracking:
 
 /// The tracking id a fulfillment reports: the purchase's own, so a retried fulfillment is the same one.
 pub(crate) fn tracking_id(purchase: &Value) -> windows_core::Result<GUID> {
-    match purchase["verification"]["trackingId"].as_str().and_then(|text| GUID::try_from(text).ok()) {
+    match purchase["verification"]["trackingId"]
+        .as_str()
+        .and_then(|text| GUID::try_from(text).ok())
+    {
         Some(tracking) => Ok(tracking),
         None => GUID::new(),
     }
 }
 
-fn license_json(id: String, store_id: String, kind: &str, license: &StoreLicense, subscription: bool) -> windows_core::Result<Value> {
-    let mut value = purchase_json(&id, &store_id, kind, &license.SkuStoreId()?.to_string(), subscription);
+fn license_json(
+    id: String,
+    store_id: String,
+    kind: &str,
+    license: &StoreLicense,
+    subscription: bool,
+) -> windows_core::Result<Value> {
+    let mut value = purchase_json(
+        &id,
+        &store_id,
+        kind,
+        &license.SkuStoreId()?.to_string(),
+        subscription,
+    );
     if subscription {
         value["expiresAt"] = json!(unix_ms(license.ExpirationDate()?));
     }
@@ -519,28 +662,65 @@ fn kind_type(kind: &str) -> &'static str {
 
 /// The user's add-ons: active durables and subscriptions, and consumables not yet fulfilled.
 fn owned(context: &StoreContext) -> Result<Vec<Value>, Failure> {
-    let collection = query(context.GetUserCollectionAsync(&kinds()).and_then(|operation| operation.join()).map_err(failure)?).map_err(failure)??;
-    let licenses = context.GetAppLicenseAsync().and_then(|operation| operation.join()).and_then(|license| license.AddOnLicenses()).map_err(failure)?;
+    let collection = query(
+        context
+            .GetUserCollectionAsync(&kinds())
+            .and_then(|operation| operation.join())
+            .map_err(failure)?,
+    )
+    .map_err(failure)??;
+    let licenses = context
+        .GetAppLicenseAsync()
+        .and_then(|operation| operation.join())
+        .and_then(|license| license.AddOnLicenses())
+        .map_err(failure)?;
     let mut purchases = Vec::new();
     for product in collection {
         let read = || -> windows_core::Result<Option<Value>> {
             let kind = product.ProductKind()?.to_string();
             let store_id = product.StoreId()?.to_string();
             let token = product.InAppOfferToken()?.to_string();
-            let id = if token.is_empty() { store_id.clone() } else { token };
+            let id = if token.is_empty() {
+                store_id.clone()
+            } else {
+                token
+            };
             if kind == "Consumable" {
                 // Store-managed: the balance the user bought and the app has not fulfilled.
-                let balance = context.GetConsumableBalanceRemainingAsync(&HSTRING::from(store_id.as_str()))?.join()?;
-                if balance.Status()? != StoreConsumableStatus::Succeeded || balance.BalanceRemaining()? == 0 {
+                let balance = context
+                    .GetConsumableBalanceRemainingAsync(&HSTRING::from(store_id.as_str()))?
+                    .join()?;
+                if balance.Status()? != StoreConsumableStatus::Succeeded
+                    || balance.BalanceRemaining()? == 0
+                {
                     return Ok(None);
                 }
-                return Ok(Some(consumable_json(&id, &store_id, balance.BalanceRemaining()?, GUID::new()?)));
+                return Ok(Some(consumable_json(
+                    &id,
+                    &store_id,
+                    balance.BalanceRemaining()?,
+                    GUID::new()?,
+                )));
             }
-            let subscription = product.Skus()?.into_iter().any(|sku| sku.IsSubscription().unwrap_or(false));
+            let subscription = product
+                .Skus()?
+                .into_iter()
+                .any(|sku| sku.IsSubscription().unwrap_or(false));
             for pair in licenses.First()? {
                 let license = pair.Value()?;
-                if license.IsActive()? && license.SkuStoreId()?.to_string().starts_with(store_id.as_str()) {
-                    return Ok(Some(license_json(id, store_id, &kind, &license, subscription)?));
+                if license.IsActive()?
+                    && license
+                        .SkuStoreId()?
+                        .to_string()
+                        .starts_with(store_id.as_str())
+                {
+                    return Ok(Some(license_json(
+                        id,
+                        store_id,
+                        &kind,
+                        &license,
+                        subscription,
+                    )?));
                 }
             }
             Ok(None)
@@ -553,17 +733,31 @@ fn owned(context: &StoreContext) -> Result<Vec<Value>, Failure> {
 }
 
 fn consume(context: &StoreContext, purchase: &Value) -> Result<Value, Failure> {
-    let store_id = purchase["verification"]["storeId"].as_str().unwrap_or_default();
+    let store_id = purchase["verification"]["storeId"]
+        .as_str()
+        .unwrap_or_default();
     let quantity = purchase["quantity"].as_u64().unwrap_or(1) as u32;
     let tracking = tracking_id(purchase).map_err(failure)?;
-    let result = context.ReportConsumableFulfillmentAsync(&HSTRING::from(store_id), quantity, tracking).and_then(|operation| operation.join()).map_err(failure)?;
+    let result = context
+        .ReportConsumableFulfillmentAsync(&HSTRING::from(store_id), quantity, tracking)
+        .and_then(|operation| operation.join())
+        .map_err(failure)?;
     match result.Status().map_err(failure)? {
         StoreConsumableStatus::Succeeded => Ok(Value::Null),
-        StoreConsumableStatus::InsufficentQuantity => Err(Failure::new("not-owned", format!("{store_id} has less than {quantity} left to fulfill"))),
-        StoreConsumableStatus::NetworkError => Err(Failure::new("network", "The Microsoft Store could not be reached")),
+        StoreConsumableStatus::InsufficentQuantity => Err(Failure::new(
+            "not-owned",
+            format!("{store_id} has less than {quantity} left to fulfill"),
+        )),
+        StoreConsumableStatus::NetworkError => Err(Failure::new(
+            "network",
+            "The Microsoft Store could not be reached",
+        )),
         _ => {
             extended(result.ExtendedError().map_err(failure)?)?;
-            Err(Failure::new("service-unavailable", "The Microsoft Store answered with a server error"))
+            Err(Failure::new(
+                "service-unavailable",
+                "The Microsoft Store answered with a server error",
+            ))
         }
     }
 }
@@ -574,9 +768,16 @@ fn store_id_key(context: &StoreContext, request: &Value) -> Result<Value, Failur
     let operation = match request["kind"].as_str() {
         Some("collections") => context.GetCustomerCollectionsIdAsync(&ticket, &user),
         Some("purchase") => context.GetCustomerPurchaseIdAsync(&ticket, &user),
-        _ => return Err(Failure::new("developer-error", "storeIdKey kind is \"collections\" or \"purchase\"")),
+        _ => {
+            return Err(Failure::new(
+                "developer-error",
+                "storeIdKey kind is \"collections\" or \"purchase\"",
+            ))
+        }
     };
-    let key = operation.and_then(|operation| operation.join()).map_err(failure)?;
+    let key = operation
+        .and_then(|operation| operation.join())
+        .map_err(failure)?;
     Ok(Value::String(key.to_string()))
 }
 
@@ -590,8 +791,18 @@ mod tests {
         assert_eq!(iso_period(7, StoreDurationUnit::Day), "P7D");
         assert_eq!(iso_period(1, StoreDurationUnit::Year), "P1Y");
         assert_eq!(iso_period(30, StoreDurationUnit::Minute), "PT30M");
-        assert_eq!(unix_ms(DateTime { UniversalTime: 116_444_736_000_000_000 }), 0);
-        assert_eq!(unix_ms(DateTime { UniversalTime: 116_444_736_000_000_000 + 10_000 }), 1);
+        assert_eq!(
+            unix_ms(DateTime {
+                UniversalTime: 116_444_736_000_000_000
+            }),
+            0
+        );
+        assert_eq!(
+            unix_ms(DateTime {
+                UniversalTime: 116_444_736_000_000_000 + 10_000
+            }),
+            1
+        );
     }
 
     #[test]
@@ -603,15 +814,18 @@ mod tests {
         assert_eq!(answer.message, UNPACKAGED);
     }
 
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use windows::Win32::Foundation::E_NOTIMPL;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IDispatch_Impl, IGlobalInterfaceTable, ITypeInfo, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IDispatch_Impl,
+        IGlobalInterfaceTable, ITypeInfo, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        COINIT_MULTITHREADED, DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO,
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW, WaitMessage, HWND_MESSAGE, PM_NOREMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW, WaitMessage,
+        HWND_MESSAGE, PM_NOREMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT,
     };
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use windows_core::implement;
 
     /// CLSID_StdGlobalInterfaceTable.
@@ -629,10 +843,27 @@ mod tests {
         fn GetTypeInfo(&self, _: u32, _: u32) -> windows_core::Result<ITypeInfo> {
             Err(E_NOTIMPL.into())
         }
-        fn GetIDsOfNames(&self, _: *const GUID, _: *const PCWSTR, _: u32, _: u32, _: *mut i32) -> windows_core::Result<()> {
+        fn GetIDsOfNames(
+            &self,
+            _: *const GUID,
+            _: *const PCWSTR,
+            _: u32,
+            _: u32,
+            _: *mut i32,
+        ) -> windows_core::Result<()> {
             Err(E_NOTIMPL.into())
         }
-        fn Invoke(&self, _: i32, _: *const GUID, _: u32, _: DISPATCH_FLAGS, _: *const DISPPARAMS, _: *mut VARIANT, _: *mut EXCEPINFO, _: *mut u32) -> windows_core::Result<()> {
+        fn Invoke(
+            &self,
+            _: i32,
+            _: *const GUID,
+            _: u32,
+            _: DISPATCH_FLAGS,
+            _: *const DISPPARAMS,
+            _: *mut VARIANT,
+            _: *mut EXCEPINFO,
+            _: *mut u32,
+        ) -> windows_core::Result<()> {
             Err(E_NOTIMPL.into())
         }
     }
@@ -673,8 +904,24 @@ mod tests {
                 // SAFETY: a single-threaded apartment, as winit's UI thread is (OleInitialize), and a
                 // message-only window of a system class, both closed on this thread.
                 unsafe {
-                    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().expect("a single-threaded apartment");
-                    let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).expect("a message-only window");
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                        .ok()
+                        .expect("a single-threaded apartment");
+                    let window = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("STATIC"),
+                        w!(""),
+                        WINDOW_STYLE(0),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("a message-only window");
                     let before = match before {
                         Before::Run(setup) => {
                             setup();
@@ -682,7 +929,9 @@ mod tests {
                         }
                         before => before,
                     };
-                    sender.send((window.0 as isize, GetCurrentThreadId())).expect("the test waits");
+                    sender
+                        .send((window.0 as isize, GetCurrentThreadId()))
+                        .expect("the test waits");
                     let mut message = MSG::default();
                     match before {
                         Before::Nothing | Before::Run(_) => {}
@@ -690,7 +939,15 @@ mod tests {
                             let _ = held.recv();
                         }
                         Before::CloseOnRequest | Before::EndOnRequest => {
-                            while !PeekMessageW(&mut message, None, run_message(), run_message(), PM_NOREMOVE).as_bool() {
+                            while !PeekMessageW(
+                                &mut message,
+                                None,
+                                run_message(),
+                                run_message(),
+                                PM_NOREMOVE,
+                            )
+                            .as_bool()
+                            {
                                 WaitMessage().expect("a message arrives");
                             }
                             DestroyWindow(window).expect("the window closes");
@@ -708,7 +965,12 @@ mod tests {
                 }
             });
             let (window, thread) = receiver.recv().expect("the window opened");
-            TestWindow { window, thread, release, pump: Some(pump) }
+            TestWindow {
+                window,
+                thread,
+                release,
+                pump: Some(pump),
+            }
         }
 
         fn handle(&self) -> HWND {
@@ -736,12 +998,24 @@ mod tests {
         let token = wait_for_ui(Box::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
         }));
-        let stale = wait_for_ui(Box::new(|| panic!("a call that stopped waiting took its work back")));
+        let stale = wait_for_ui(Box::new(|| {
+            panic!("a call that stopped waiting took its work back")
+        }));
         drop(take(stale));
         let read = |lparam: isize| {
-            let mut message = MSG { message: run_message(), lParam: LPARAM(lparam), ..MSG::default() };
+            let mut message = MSG {
+                message: run_message(),
+                lParam: LPARAM(lparam),
+                ..MSG::default()
+            };
             // SAFETY: a message as WH_GETMESSAGE hands it.
-            unsafe { run_hook(0, WPARAM(PM_REMOVE.0 as usize), LPARAM(&mut message as *mut MSG as isize)) };
+            unsafe {
+                run_hook(
+                    0,
+                    WPARAM(PM_REMOVE.0 as usize),
+                    LPARAM(&mut message as *mut MSG as isize),
+                )
+            };
         };
         // Any thread can post the message, with any lParam.
         for lparam in [0, -1, isize::MIN, stale, &runs as *const _ as isize] {
@@ -760,18 +1034,32 @@ mod tests {
         let (answer, answered) = mpsc::channel();
         let (handle, flag) = (window.window, Arc::clone(&ran));
         std::thread::spawn(move || {
-            let _ = answer.send(on_window_thread(HWND(handle as *mut _), Duration::ZERO, move || flag.store(true, Ordering::SeqCst)).map_err(|error| error.code()));
+            let _ = answer.send(
+                on_window_thread(HWND(handle as *mut _), Duration::ZERO, move || {
+                    flag.store(true, Ordering::SeqCst)
+                })
+                .map_err(|error| error.code()),
+            );
         });
         // Without its bound the call would wait for the held thread forever.
-        assert_eq!(answered.recv_timeout(Duration::from_secs(5)).expect("the call answers"), Err(TIMEOUT));
+        assert_eq!(
+            answered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the call answers"),
+            Err(TIMEOUT)
+        );
         window.release();
         // The thread reads its queue in order: once it ran this, it read the request that timed out.
-        assert_eq!(on_window_thread(window.handle(), UI_WAIT, || ()).map_err(|error| error.code()), Ok(()));
+        assert_eq!(
+            on_window_thread(window.handle(), UI_WAIT, || ()).map_err(|error| error.code()),
+            Ok(())
+        );
         assert!(!ran.load(Ordering::SeqCst));
     }
 
     #[test]
-    fn a_window_that_closes_or_a_ui_thread_that_ends_before_taking_the_request_is_a_developer_error() {
+    fn a_window_that_closes_or_a_ui_thread_that_ends_before_taking_the_request_is_a_developer_error(
+    ) {
         for before in [Before::CloseOnRequest, Before::EndOnRequest] {
             let window = TestWindow::with(before, None);
             let answer = on_window_thread(window.handle(), UI_WAIT, || ()).unwrap_err();
@@ -785,8 +1073,14 @@ mod tests {
         let window = TestWindow::open();
         // SAFETY: no arguments.
         let ran_on = || unsafe { GetCurrentThreadId() };
-        assert_eq!(on_window_thread(window.handle(), UI_WAIT, ran_on).unwrap(), window.thread);
-        assert_eq!(on_window_thread(window.handle(), UI_WAIT, ran_on).unwrap(), window.thread);
+        assert_eq!(
+            on_window_thread(window.handle(), UI_WAIT, ran_on).unwrap(),
+            window.thread
+        );
+        assert_eq!(
+            on_window_thread(window.handle(), UI_WAIT, ran_on).unwrap(),
+            window.thread
+        );
         assert_ne!(window.thread, ran_on());
     }
 
@@ -795,12 +1089,25 @@ mod tests {
         // COM refuses calls out of an apartment made while it handles a message another thread
         // sent (0x8001010D, RPC_E_CANTCALLOUT_ININPUTSYNCCALL).
         // SAFETY: this test's thread joins the MTA, the object's apartment, and stays in it.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().unwrap();
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .unwrap();
         // SAFETY: the system's global interface table, an in-process free-threaded object.
-        let table = || unsafe { CoCreateInstance::<_, IGlobalInterfaceTable>(&GLOBAL_INTERFACE_TABLE, None, CLSCTX_INPROC_SERVER) };
+        let table = || unsafe {
+            CoCreateInstance::<_, IGlobalInterfaceTable>(
+                &GLOBAL_INTERFACE_TABLE,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+        };
         let object: IDispatch = Elsewhere.into();
         // SAFETY: an IDispatch registered as one.
-        let cookie = unsafe { table().unwrap().RegisterInterfaceInGlobal(&object, &IDispatch::IID) }.unwrap();
+        let cookie = unsafe {
+            table()
+                .unwrap()
+                .RegisterInterfaceInGlobal(&object, &IDispatch::IID)
+        }
+        .unwrap();
         thread_local! {
             static PROXY: std::cell::RefCell<Option<IDispatch>> = const { std::cell::RefCell::new(None) };
         }
@@ -809,18 +1116,31 @@ mod tests {
             Before::Run(Box::new(move || {
                 let mut proxy: Option<IDispatch> = None;
                 // SAFETY: the cookie names an IDispatch; Option<IDispatch> has the layout of its pointer.
-                unsafe { table().unwrap().GetInterfaceFromGlobal(cookie, &IDispatch::IID, &mut proxy as *mut Option<IDispatch> as *mut *mut std::ffi::c_void) }.expect("a proxy");
+                unsafe {
+                    table().unwrap().GetInterfaceFromGlobal(
+                        cookie,
+                        &IDispatch::IID,
+                        &mut proxy as *mut Option<IDispatch> as *mut *mut std::ffi::c_void,
+                    )
+                }
+                .expect("a proxy");
                 PROXY.with(|slot| *slot.borrow_mut() = proxy);
             })),
             None,
         );
         let called = on_window_thread(window.handle(), UI_WAIT, || {
-            let proxy = PROXY.with(|slot| slot.take()).expect("the window thread's proxy");
+            let proxy = PROXY
+                .with(|slot| slot.take())
+                .expect("the window thread's proxy");
             // SAFETY: a call through the proxy into the MTA.
             unsafe { proxy.GetTypeInfoCount() }
         })
         .and_then(|count| count);
-        assert_eq!(called.as_ref().map_err(windows_core::Error::code), Ok(&1), "{called:?}");
+        assert_eq!(
+            called.as_ref().map_err(windows_core::Error::code),
+            Ok(&1),
+            "{called:?}"
+        );
     }
 
     #[test]
@@ -828,7 +1148,10 @@ mod tests {
         let error = on_window_thread(HWND(std::ptr::dangling_mut()), UI_WAIT, || ()).unwrap_err();
         assert_eq!(error.code(), INVALID_WINDOW_HANDLE);
         let answer = failure(error);
-        assert_eq!((answer.code, answer.response_code), ("developer-error", Some(i64::from(INVALID_WINDOW_HANDLE.0))));
+        assert_eq!(
+            (answer.code, answer.response_code),
+            ("developer-error", Some(i64::from(INVALID_WINDOW_HANDLE.0)))
+        );
         assert!(answer.message.contains("0x80070578"), "{}", answer.message);
     }
 
@@ -854,9 +1177,15 @@ mod tests {
             Ok(vec![license.clone()])
         };
         let far = Instant::now() + Duration::from_secs(3600);
-        assert_eq!(succeeded(listed, || panic!("the license was listed"), far).unwrap(), vec![license.clone()]);
+        assert_eq!(
+            succeeded(listed, || panic!("the license was listed"), far).unwrap(),
+            vec![license.clone()]
+        );
         let answered = purchase_json("remove_ads", "9N", "Durable", "9N/0010", false);
-        assert_eq!(succeeded(|| Ok(vec![]), || Ok(answered.clone()), Instant::now()).unwrap(), vec![answered]);
+        assert_eq!(
+            succeeded(|| Ok(vec![]), || Ok(answered.clone()), Instant::now()).unwrap(),
+            vec![answered]
+        );
     }
 
     #[test]

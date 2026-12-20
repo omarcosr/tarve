@@ -5501,8 +5501,14 @@ fn layout_details_add_the_box_model_and_a_grids_tracks_without_moving_anything()
             {"id":"b","x":4.0,"y":37.0,"width":195.0,"height":20.0}
         ])
     );
-    assert!(details["a"]["detail"].get("grid").is_none(), "only grid containers carry tracks");
-    assert_eq!(details["grid"]["borderWidth"], before.0["grid"]["borderWidth"]);
+    assert!(
+        details["a"]["detail"].get("grid").is_none(),
+        "only grid containers carry tracks"
+    );
+    assert_eq!(
+        details["grid"]["borderWidth"],
+        before.0["grid"]["borderWidth"]
+    );
     assert_eq!(
         (tree.layout_boxes(&ids), tree.snapshots()),
         before,

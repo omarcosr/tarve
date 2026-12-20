@@ -36,7 +36,9 @@ fn failed(context: &str) -> impl Fn(zbus::Error) -> Error + '_ {
 
 impl Dbus {
     pub fn connect() -> Option<Box<dyn Bus>> {
-        Some(Box::new(Dbus { connection: Connection::session().ok()? }))
+        Some(Box::new(Dbus {
+            connection: Connection::session().ok()?,
+        }))
     }
 
     fn camera(&self) -> Result<Proxy<'_>> {
@@ -50,29 +52,63 @@ impl Bus for Dbus {
     }
 
     fn present(&self) -> bool {
-        self.camera().is_ok_and(|camera| camera.get_property::<bool>("IsCameraPresent").unwrap_or(false))
+        self.camera().is_ok_and(|camera| {
+            camera
+                .get_property::<bool>("IsCameraPresent")
+                .unwrap_or(false)
+        })
     }
 
     /// Answered by the request's `Response` signal (subscribed to before the call, at the path
     /// the portal derives from this connection's name and the token).
     fn access(&self) -> Result<Permission> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let token = format!("tarve_camera_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let sender = self.connection.unique_name().ok_or_else(|| Error::failed("camera portal: no bus name"))?.trim_start_matches(':').replace('.', "_");
+        let token = format!(
+            "tarve_camera_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let sender = self
+            .connection
+            .unique_name()
+            .ok_or_else(|| Error::failed("camera portal: no bus name"))?
+            .trim_start_matches(':')
+            .replace('.', "_");
         let path = format!("{PATH}/request/{sender}/{token}");
-        let request = Proxy::new(&self.connection, DESTINATION, path.as_str(), "org.freedesktop.portal.Request").map_err(failed("request"))?;
-        let mut responses = request.receive_signal("Response").map_err(failed("request"))?;
+        let request = Proxy::new(
+            &self.connection,
+            DESTINATION,
+            path.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .map_err(failed("request"))?;
+        let mut responses = request
+            .receive_signal("Response")
+            .map_err(failed("request"))?;
         let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
-        let _: OwnedObjectPath = self.camera()?.call("AccessCamera", &(options,)).map_err(failed("AccessCamera"))?;
-        let message = responses.next().ok_or_else(|| Error::failed("camera portal: the request ended without an answer"))?;
-        let (response, _): (u32, HashMap<String, OwnedValue>) = message.body().deserialize().map_err(failed("response"))?;
+        let _: OwnedObjectPath = self
+            .camera()?
+            .call("AccessCamera", &(options,))
+            .map_err(failed("AccessCamera"))?;
+        let message = responses
+            .next()
+            .ok_or_else(|| Error::failed("camera portal: the request ended without an answer"))?;
+        let (response, _): (u32, HashMap<String, OwnedValue>) =
+            message.body().deserialize().map_err(failed("response"))?;
         // 0 granted, 1 the user said no, 2 anything else (no camera, the portal failed).
-        Ok(if response == 0 { Permission::Granted } else { Permission::Denied })
+        Ok(if response == 0 {
+            Permission::Granted
+        } else {
+            Permission::Denied
+        })
     }
 
     fn remote(&self) -> Result<OwnedFd> {
         let options: HashMap<&str, Value> = HashMap::new();
-        let fd: zvariant::OwnedFd = self.camera()?.call("OpenPipeWireRemote", &(options,)).map_err(failed("OpenPipeWireRemote"))?;
+        let fd: zvariant::OwnedFd = self
+            .camera()?
+            .call("OpenPipeWireRemote", &(options,))
+            .map_err(failed("OpenPipeWireRemote"))?;
         Ok(fd.into())
     }
 }
@@ -93,7 +129,11 @@ pub struct Portal {
 
 impl Portal {
     pub const fn new(connect: fn() -> Option<Box<dyn Bus>>) -> Portal {
-        Portal { connect, bus: Mutex::new(None), answer: Mutex::new(None) }
+        Portal {
+            connect,
+            bus: Mutex::new(None),
+            answer: Mutex::new(None),
+        }
     }
 
     /// The connection, made when there is none yet or the last one was dropped.
@@ -102,7 +142,8 @@ impl Portal {
         if bus.as_ref().is_none_or(|bus| bus.closed()) {
             *bus = (self.connect)().map(Arc::from);
         }
-        bus.clone().ok_or_else(|| Error::failed("camera portal: no session bus"))
+        bus.clone()
+            .ok_or_else(|| Error::failed("camera portal: no session bus"))
     }
 
     /// Whether the portal sees a camera.
@@ -125,7 +166,10 @@ impl Portal {
     /// not had it.
     pub fn remote(&self) -> Result<OwnedFd> {
         if self.permission(true)? != Permission::Granted {
-            return Err(Error::new(ErrorCode::Permission, "camera access was denied"));
+            return Err(Error::new(
+                ErrorCode::Permission,
+                "camera access was denied",
+            ));
         }
         self.bus()?.remote()
     }

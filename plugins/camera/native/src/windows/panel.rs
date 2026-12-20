@@ -32,7 +32,8 @@ unsafe fn slot(object: usize, slot: usize) -> usize {
 unsafe fn set_swap_chain(panel: usize, chain: *mut c_void) -> HRESULT {
     // SAFETY: SetSwapChain(this, IDXGISwapChain*) of a live panel.
     unsafe {
-        let call: unsafe extern "system" fn(usize, *mut c_void) -> HRESULT = std::mem::transmute(slot(panel, SET_SWAP_CHAIN));
+        let call: unsafe extern "system" fn(usize, *mut c_void) -> HRESULT =
+            std::mem::transmute(slot(panel, SET_SWAP_CHAIN));
         call(panel, chain)
     }
 }
@@ -54,7 +55,11 @@ impl PanelRef {
     pub fn of_surface(target: crate::runtime::Target, handle: u64) -> Option<PanelRef> {
         // SAFETY: tarve_surface_target takes any handle and hands over a reference of its own, or null.
         let panel = unsafe { target(handle) } as usize;
-        (panel != 0).then(|| PanelRef { panel, target, handle })
+        (panel != 0).then(|| PanelRef {
+            panel,
+            target,
+            handle,
+        })
     }
 
     /// False once the surface is gone, also when its window closed (which sends no `destroyed`).
@@ -67,7 +72,8 @@ impl Drop for PanelRef {
     fn drop(&mut self) {
         // SAFETY: Release(this) of the reference `of_surface` was handed.
         unsafe {
-            let release: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(slot(self.panel, RELEASE));
+            let release: unsafe extern "system" fn(usize) -> u32 =
+                std::mem::transmute(slot(self.panel, RELEASE));
             release(self.panel);
         }
     }
@@ -121,39 +127,66 @@ fn device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool), String> {
         let mut device = None;
         let mut context = None;
         // SAFETY: out pointers for a new hardware device.
-        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)) }
-            .ok()
-            .and_then(|()| Some((device?, context?)))
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .ok()
+        .and_then(|()| Some((device?, context?)))
     };
-    if let Some((device, context)) = create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT) {
+    if let Some((device, context)) =
+        create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+    {
         return Ok((device, context, true));
     }
     // No video processor on this adapter: the CPU draws every frame.
-    create(D3D11_CREATE_DEVICE_BGRA_SUPPORT).map(|(device, context)| (device, context, false)).ok_or_else(|| "D3D11CreateDevice failed".into())
+    create(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+        .map(|(device, context)| (device, context, false))
+        .ok_or_else(|| "D3D11CreateDevice failed".into())
 }
 
 impl Panel {
     pub fn new(spec: &TargetSpec, keep: Keep) -> Result<Panel, String> {
-        let keep = keep.ok_or("no panel: the Tarve runtime has no tarve_surface_target (camera_init)")?;
-        let panel = keep.downcast::<PanelRef>().map_err(|_| "the surface's hold is not a panel")?;
+        let keep =
+            keep.ok_or("no panel: the Tarve runtime has no tarve_surface_target (camera_init)")?;
+        let panel = keep
+            .downcast::<PanelRef>()
+            .map_err(|_| "the surface's hold is not a panel")?;
         let (device, context, has_video) = device()?;
-        let video = has_video.then(|| -> Option<Video> {
-            Some(Video {
-                device: device.cast().ok()?,
-                context: context.cast().ok()?,
-                mirror: context.cast().ok(),
+        let video = has_video
+            .then(|| -> Option<Video> {
+                Some(Video {
+                    device: device.cast().ok()?,
+                    context: context.cast().ok()?,
+                    mirror: context.cast().ok(),
+                })
             })
-        }).flatten();
+            .flatten();
         let (width, height) = (spec.width.max(1), spec.height.max(1));
         // SAFETY: DXGI calls on live objects.
         let chain = unsafe {
             let dxgi: IDXGIDevice = device.cast().map_err(hr("IDXGIDevice"))?;
-            let factory: IDXGIFactory2 = dxgi.GetAdapter().and_then(|adapter| adapter.GetParent()).map_err(hr("DXGI factory"))?;
+            let factory: IDXGIFactory2 = dxgi
+                .GetAdapter()
+                .and_then(|adapter| adapter.GetParent())
+                .map_err(hr("DXGI factory"))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
@@ -161,16 +194,42 @@ impl Panel {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
-            factory.CreateSwapChainForComposition(&device, &desc, None).map_err(hr("CreateSwapChainForComposition"))?
+            factory
+                .CreateSwapChainForComposition(&device, &desc, None)
+                .map_err(hr("CreateSwapChainForComposition"))?
         };
         // SAFETY: the panel `panel` holds.
-        unsafe { set_swap_chain(panel.panel, chain.as_raw()) }.ok().map_err(|error| format!("SetSwapChain: {}", error.message()))?;
-        Ok(Panel { panel, device, context, video, chain, width, height, processor: None, input: None, output: None, staging: Vec::new(), scaler: Scaler::default() })
+        unsafe { set_swap_chain(panel.panel, chain.as_raw()) }
+            .ok()
+            .map_err(|error| format!("SetSwapChain: {}", error.message()))?;
+        Ok(Panel {
+            panel,
+            device,
+            context,
+            video,
+            chain,
+            width,
+            height,
+            processor: None,
+            input: None,
+            output: None,
+            staging: Vec::new(),
+            scaler: Scaler::default(),
+        })
     }
 
     /// The upload texture of `width`×`height` `format`, and its input view once the processor exists.
-    fn input(&mut self, width: u32, height: u32, format: DXGI_FORMAT) -> Result<&mut Input, String> {
-        if self.input.as_ref().is_none_or(|input| input.key != (width, height, format)) {
+    fn input(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<&mut Input, String> {
+        if self
+            .input
+            .as_ref()
+            .is_none_or(|input| input.key != (width, height, format))
+        {
             self.input = None;
             // Only the video processor reads it: no bind flags, which every driver takes for an input
             // view (AMD and NVIDIA refuse one of a texture bound only as a shader resource).
@@ -180,21 +239,33 @@ impl Panel {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_DEFAULT,
                 ..Default::default()
             };
             let mut texture = None;
             // SAFETY: a new texture of this device.
-            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(hr("camera texture"))?;
-            self.input = Some(Input { key: (width, height, format), texture: texture.ok_or("no camera texture")?, view: None });
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+                .map_err(hr("camera texture"))?;
+            self.input = Some(Input {
+                key: (width, height, format),
+                texture: texture.ok_or("no camera texture")?,
+                view: None,
+            });
         }
         Ok(self.input.as_mut().unwrap())
     }
 
     fn processor(&mut self, width: u32, height: u32, format: DXGI_FORMAT) -> Result<(), String> {
         let key = (width, height, format, self.width, self.height);
-        if self.processor.as_ref().is_some_and(|processor| processor.key == key) {
+        if self
+            .processor
+            .as_ref()
+            .is_some_and(|processor| processor.key == key)
+        {
             return Ok(());
         }
         self.processor = None;
@@ -205,30 +276,51 @@ impl Panel {
         let video = self.video.as_ref().ok_or("no video processor")?;
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 30,
+                Denominator: 1,
+            },
             InputWidth: width,
             InputHeight: height,
-            OutputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 30,
+                Denominator: 1,
+            },
             OutputWidth: self.width,
             OutputHeight: self.height,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         // SAFETY: video processor objects of this device.
         unsafe {
-            let enumerator = video.device.CreateVideoProcessorEnumerator(&desc).map_err(hr("video processor"))?;
-            let input = enumerator.CheckVideoProcessorFormat(format).map_err(hr("video processor input"))?;
-            let output = enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM).map_err(hr("video processor output"))?;
-            if input as i32 & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 == 0 || output as i32 & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 == 0 {
+            let enumerator = video
+                .device
+                .CreateVideoProcessorEnumerator(&desc)
+                .map_err(hr("video processor"))?;
+            let input = enumerator
+                .CheckVideoProcessorFormat(format)
+                .map_err(hr("video processor input"))?;
+            let output = enumerator
+                .CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(hr("video processor output"))?;
+            if input as i32 & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 == 0
+                || output as i32 & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 == 0
+            {
                 return Err("the video processor does not convert this format".into());
             }
             let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
-            enumerator.GetVideoProcessorCaps(&mut caps).map_err(hr("video processor caps"))?;
-            let processor = video.device.CreateVideoProcessor(&enumerator, 0).map_err(hr("video processor"))?;
+            enumerator
+                .GetVideoProcessorCaps(&mut caps)
+                .map_err(hr("video processor caps"))?;
+            let processor = video
+                .device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(hr("video processor"))?;
             self.processor = Some(Processor {
                 key,
                 enumerator,
                 processor,
-                rotation: caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32 != 0,
+                rotation: caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32
+                    != 0,
             });
         }
         Ok(())
@@ -240,9 +332,15 @@ impl Panel {
         let rows = image.height as usize;
         match image.planes {
             Planes::Yuyv { data, stride } => Some((DXGI_FORMAT_YUY2, data.as_ptr(), stride as u32)),
-            Planes::Nv12 { y, y_stride, uv, uv_stride } => {
+            Planes::Nv12 {
+                y,
+                y_stride,
+                uv,
+                uv_stride,
+            } => {
                 // SAFETY: only compares addresses.
-                let joined = y_stride == uv_stride && unsafe { y.as_ptr().add(y_stride * rows) } == uv.as_ptr();
+                let joined = y_stride == uv_stride
+                    && unsafe { y.as_ptr().add(y_stride * rows) } == uv.as_ptr();
                 if joined {
                     return Some((DXGI_FORMAT_NV12, y.as_ptr(), y_stride as u32));
                 }
@@ -251,11 +349,13 @@ impl Panel {
                 let row = width.next_multiple_of(2);
                 self.staging.resize(row * (rows + chroma_rows), 0);
                 for line in 0..rows {
-                    self.staging[line * row..line * row + width].copy_from_slice(&y[line * y_stride..line * y_stride + width]);
+                    self.staging[line * row..line * row + width]
+                        .copy_from_slice(&y[line * y_stride..line * y_stride + width]);
                 }
                 for line in 0..chroma_rows {
                     let at = (rows + line) * row;
-                    self.staging[at..at + row].copy_from_slice(&uv[line * uv_stride..line * uv_stride + row]);
+                    self.staging[at..at + row]
+                        .copy_from_slice(&uv[line * uv_stride..line * uv_stride + row]);
                 }
                 Some((DXGI_FORMAT_NV12, self.staging.as_ptr(), row as u32))
             }
@@ -290,9 +390,15 @@ impl Panel {
             return Ok(false);
         }
         let (processor, enumerator) = (processor.processor.clone(), processor.enumerator.clone());
-        let Some((_, bytes, pitch)) = self.upload(image) else { return Ok(false) };
+        let Some((_, bytes, pitch)) = self.upload(image) else {
+            return Ok(false);
+        };
         let video = self.video.as_ref().unwrap();
-        let (video_device, video_context, mirror_context) = (video.device.clone(), video.context.clone(), video.mirror.clone());
+        let (video_device, video_context, mirror_context) = (
+            video.device.clone(),
+            video.context.clone(),
+            video.mirror.clone(),
+        );
         let context = self.context.clone();
         let input = self.input(width, height, format)?;
         // SAFETY: `bytes` holds the frame's rows at `pitch` (both planes for NV12, one block).
@@ -301,23 +407,46 @@ impl Panel {
             let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
             };
             let mut view = None;
             // SAFETY: a view of this device's texture.
-            unsafe { video_device.CreateVideoProcessorInputView(&input.texture, &enumerator, &desc, Some(&mut view)) }.map_err(hr("input view"))?;
+            unsafe {
+                video_device.CreateVideoProcessorInputView(
+                    &input.texture,
+                    &enumerator,
+                    &desc,
+                    Some(&mut view),
+                )
+            }
+            .map_err(hr("input view"))?;
             input.view = view;
         }
         let input_view = input.view.clone().ok_or("no input view")?;
         if self.output.is_none() {
             let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
             };
             let back = self.back_buffer()?;
             let mut view = None;
             // SAFETY: a view of the chain's back buffer.
-            unsafe { video_device.CreateVideoProcessorOutputView(&back, &enumerator, &desc, Some(&mut view)) }.map_err(hr("output view"))?;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &back,
+                    &enumerator,
+                    &desc,
+                    Some(&mut view),
+                )
+            }
+            .map_err(hr("output view"))?;
             self.output = view;
         }
         let output = self.output.clone().ok_or("no output view")?;
@@ -326,18 +455,51 @@ impl Panel {
         let nominal = if image.range == Range::Full { 2 } else { 1 };
         // SAFETY: video processing on this device's objects.
         unsafe {
-            video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
             // BT.601, the camera's nominal range (bits 4-5); the output is full-range RGB.
-            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: nominal << 4 });
-            video_context.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
+            video_context.VideoProcessorSetStreamColorSpace(
+                &processor,
+                0,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: nominal << 4,
+                },
+            );
+            video_context.VideoProcessorSetOutputColorSpace(
+                &processor,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 },
+            );
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest));
             video_context.VideoProcessorSetOutputTargetRect(&processor, false, None);
-            let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
             video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
-            video_context.VideoProcessorSetStreamRotation(&processor, 0, placement.rotation != 0, rotation);
+            video_context.VideoProcessorSetStreamRotation(
+                &processor,
+                0,
+                placement.rotation != 0,
+                rotation,
+            );
             if let Some(mirror) = &mirror_context {
-                mirror.VideoProcessorSetStreamMirror(&processor, 0, placement.mirror, placement.mirror, false);
+                mirror.VideoProcessorSetStreamMirror(
+                    &processor,
+                    0,
+                    placement.mirror,
+                    placement.mirror,
+                    false,
+                );
             } else if placement.mirror {
                 return Ok(false);
             }
@@ -357,11 +519,26 @@ impl Panel {
     fn cpu(&mut self, image: &Image<'_>, placement: Placement) -> Result<(), String> {
         let stride = self.width as usize * 4;
         self.staging.resize(stride * self.height as usize, 0);
-        let mut target = Target { data: &mut self.staging, width: self.width, height: self.height, stride, order: Order::Bgra };
+        let mut target = Target {
+            data: &mut self.staging,
+            width: self.width,
+            height: self.height,
+            stride,
+            order: Order::Bgra,
+        };
         self.scaler.draw(image, placement, &mut target);
         let back = self.back_buffer()?;
         // SAFETY: `staging` holds the back buffer's rows at `stride`.
-        unsafe { self.context.UpdateSubresource(&back, 0, None, self.staging.as_ptr().cast(), stride as u32, 0) };
+        unsafe {
+            self.context.UpdateSubresource(
+                &back,
+                0,
+                None,
+                self.staging.as_ptr().cast(),
+                stride as u32,
+                0,
+            )
+        };
         Ok(())
     }
 }
@@ -370,24 +547,48 @@ impl Panel {
 /// that place a `width`×`height` picture turned `placement.rotation` in `out_w`×`out_h`.
 fn rects(width: u32, height: u32, out_w: u32, out_h: u32, placement: Placement) -> (RECT, RECT) {
     let turned = placement.rotation % 180 == 90;
-    let (shown_w, shown_h) = if turned { (f64::from(height), f64::from(width)) } else { (f64::from(width), f64::from(height)) };
+    let (shown_w, shown_h) = if turned {
+        (f64::from(height), f64::from(width))
+    } else {
+        (f64::from(width), f64::from(height))
+    };
     let (ow, oh) = (f64::from(out_w), f64::from(out_h));
-    let full = |w: f64, h: f64| RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    let full = |w: f64, h: f64| RECT {
+        left: 0,
+        top: 0,
+        right: w as i32,
+        bottom: h as i32,
+    };
     let centered = |w: f64, h: f64, inner_w: f64, inner_h: f64| {
         let (x, y) = (((w - inner_w) / 2.0).round(), ((h - inner_h) / 2.0).round());
-        RECT { left: x as i32, top: y as i32, right: (x + inner_w.round()) as i32, bottom: (y + inner_h.round()) as i32 }
+        RECT {
+            left: x as i32,
+            top: y as i32,
+            right: (x + inner_w.round()) as i32,
+            bottom: (y + inner_h.round()) as i32,
+        }
     };
     match placement.fit {
         Fit::Fill => (full(f64::from(width), f64::from(height)), full(ow, oh)),
         Fit::Contain => {
             let scale = (ow / shown_w).min(oh / shown_h);
-            (full(f64::from(width), f64::from(height)), centered(ow, oh, shown_w * scale, shown_h * scale))
+            (
+                full(f64::from(width), f64::from(height)),
+                centered(ow, oh, shown_w * scale, shown_h * scale),
+            )
         }
         Fit::Cover => {
             let scale = (ow / shown_w).max(oh / shown_h);
             let (visible_w, visible_h) = (ow / scale, oh / scale);
-            let (source_w, source_h) = if turned { (visible_h, visible_w) } else { (visible_w, visible_h) };
-            (centered(f64::from(width), f64::from(height), source_w, source_h), full(ow, oh))
+            let (source_w, source_h) = if turned {
+                (visible_h, visible_w)
+            } else {
+                (visible_w, visible_h)
+            };
+            (
+                centered(f64::from(width), f64::from(height), source_w, source_h),
+                full(ow, oh),
+            )
         }
     }
 }
@@ -423,7 +624,17 @@ impl Presenter for Panel {
             input.view = None;
         }
         // SAFETY: no view of the old buffers is left.
-        if unsafe { self.chain.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) }.is_ok() {
+        if unsafe {
+            self.chain.ResizeBuffers(
+                0,
+                width,
+                height,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        }
+        .is_ok()
+        {
             self.width = width;
             self.height = height;
         }
@@ -447,12 +658,22 @@ mod tests {
 
     #[test]
     fn rects_cover_contain_and_fill() {
-        let place = |fit, rotation| Placement { rotation, mirror: false, fit };
+        let place = |fit, rotation| Placement {
+            rotation,
+            mirror: false,
+            fit,
+        };
         // 1280x720 into a 720x720 square: cover crops the middle, contain letterboxes.
         let (source, dest) = rects(1280, 720, 720, 720, place(Fit::Cover, 0));
-        assert_eq!((r(source), r(dest)), ([280, 0, 1000, 720], [0, 0, 720, 720]));
+        assert_eq!(
+            (r(source), r(dest)),
+            ([280, 0, 1000, 720], [0, 0, 720, 720])
+        );
         let (source, dest) = rects(1280, 720, 720, 720, place(Fit::Contain, 0));
-        assert_eq!((r(source), r(dest)), ([0, 0, 1280, 720], [0, 158, 720, 563]));
+        assert_eq!(
+            (r(source), r(dest)),
+            ([0, 0, 1280, 720], [0, 158, 720, 563])
+        );
         let (source, dest) = rects(1280, 720, 640, 480, place(Fit::Fill, 0));
         assert_eq!((r(source), r(dest)), ([0, 0, 1280, 720], [0, 0, 640, 480]));
         // Turned a quarter, a 1280x720 picture is 720 wide: covering 720x1280 takes all of it.
@@ -493,20 +714,48 @@ mod tests {
             unsafe { add_ref(panel) };
             panel as *mut c_void
         }
-        let vtable = [uncalled as *const () as usize, add_ref as *const () as usize, release as *const () as usize, accept as *const () as usize];
+        let vtable = [
+            uncalled as *const () as usize,
+            add_ref as *const () as usize,
+            release as *const () as usize,
+            accept as *const () as usize,
+        ];
         let panel = [vtable.as_ptr() as usize];
         PANEL.store(panel.as_ptr() as usize, Ordering::SeqCst);
 
-        let spec = TargetSpec { kind: TargetKind::Panel, handle: 7, width: 64, height: 48, fit: Fit::Cover, mirror: Some(false) };
+        let spec = TargetSpec {
+            kind: TargetKind::Panel,
+            handle: 7,
+            width: 64,
+            height: 48,
+            fit: Fit::Cover,
+            mirror: Some(false),
+        };
         let held = PanelRef::of_surface(target, 7).unwrap();
         let mut preview = Panel::new(&spec, Some(Arc::new(held))).unwrap();
         let pixels = vec![128u8; 64 * 48 * 4];
-        let image = Image { width: 64, height: 48, planes: Planes::Bgrx { data: &pixels, stride: 64 * 4 }, range: Range::Full };
-        let placement = Placement { rotation: 0, mirror: false, fit: Fit::Cover };
+        let image = Image {
+            width: 64,
+            height: 48,
+            planes: Planes::Bgrx {
+                data: &pixels,
+                stride: 64 * 4,
+            },
+            range: Range::Full,
+        };
+        let placement = Placement {
+            rotation: 0,
+            mirror: false,
+            fit: Fit::Cover,
+        };
         assert!(matches!(preview.present(&image, placement), Status::Shown));
         CLOSED.store(true, Ordering::SeqCst);
         assert!(matches!(preview.present(&image, placement), Status::Gone));
         drop(preview);
-        assert_eq!(REFERENCES.load(Ordering::SeqCst), 1, "every reference the preview took is released");
+        assert_eq!(
+            REFERENCES.load(Ordering::SeqCst),
+            1,
+            "every reference the preview took is released"
+        );
     }
 }

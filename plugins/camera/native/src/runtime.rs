@@ -3,9 +3,9 @@
 //! `tarve_surface_target` and the `tarve_surface_gl_*` entry points are looked up in the same
 //! loaded library, so this crate links nothing of Tarve's.
 
-use std::ffi::{CStr, c_char};
 #[cfg(any(windows, target_os = "linux"))]
 use std::ffi::c_void;
+use std::ffi::{CStr, c_char};
 use std::sync::RwLock;
 
 pub type Emit = unsafe extern "C" fn(*const c_char, *const u8, usize) -> i32;
@@ -83,15 +83,20 @@ pub unsafe fn resolve(emit: usize) -> Runtime {
     }
     // SAFETY: the caller promises tarve_plugin_emit's address.
     let emit_fn = unsafe { std::mem::transmute::<usize, Emit>(emit) };
-    let mut runtime = Runtime { emit: Some(emit_fn), ..Runtime::default() };
+    let mut runtime = Runtime {
+        emit: Some(emit_fn),
+        ..Runtime::default()
+    };
     // SAFETY: the address lies in the runtime's loaded library.
     let symbol = unsafe { lookup(emit) };
     // SAFETY: each symbol of that library has the signature its name documents.
     unsafe {
-        runtime.present = symbol(c"tarve_surface_present").map(|f| std::mem::transmute::<usize, Present>(f));
+        runtime.present =
+            symbol(c"tarve_surface_present").map(|f| std::mem::transmute::<usize, Present>(f));
         #[cfg(windows)]
         {
-            runtime.target = symbol(c"tarve_surface_target").map(|f| std::mem::transmute::<usize, Target>(f));
+            runtime.target =
+                symbol(c"tarve_surface_target").map(|f| std::mem::transmute::<usize, Target>(f));
         }
         #[cfg(target_os = "linux")]
         if let (Some(make_current), Some(get_proc_address), Some(begin), Some(end)) = (
@@ -101,9 +106,17 @@ pub unsafe fn resolve(emit: usize) -> Runtime {
             symbol(c"tarve_surface_gl_end"),
         ) {
             runtime.gl = Some(Gl {
-                make_current: std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(make_current),
-                get_proc_address: std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>(get_proc_address),
-                begin: std::mem::transmute::<usize, unsafe extern "C" fn(u64, *mut u32, *mut u32, *mut u32) -> i32>(begin),
+                make_current: std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(
+                    make_current,
+                ),
+                get_proc_address: std::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+                >(get_proc_address),
+                begin: std::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(u64, *mut u32, *mut u32, *mut u32) -> i32,
+                >(begin),
                 end: std::mem::transmute::<usize, unsafe extern "C" fn(u64) -> i32>(end),
             });
         }
@@ -116,7 +129,8 @@ pub unsafe fn resolve(emit: usize) -> Runtime {
 unsafe fn lookup(address: usize) -> impl Fn(&CStr) -> Option<usize> {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetProcAddress,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW, GetProcAddress,
     };
     use windows::core::{PCSTR, PCWSTR};
     let mut module = HMODULE::default();
@@ -143,7 +157,9 @@ unsafe fn lookup(address: usize) -> impl Fn(&CStr) -> Option<usize> {
 unsafe fn lookup(address: usize) -> impl Fn(&CStr) -> Option<usize> {
     // SAFETY: dladdr fills `info` for an address inside a loaded object.
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-    let handle = if unsafe { libc::dladdr(address as *const libc::c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
+    let handle = if unsafe { libc::dladdr(address as *const libc::c_void, &mut info) } != 0
+        && !info.dli_fname.is_null()
+    {
         // SAFETY: the object's own path; RTLD_NOLOAD only takes a reference to the loaded copy.
         unsafe { libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NOLOAD) }
     } else {

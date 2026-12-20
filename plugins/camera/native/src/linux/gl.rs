@@ -42,7 +42,14 @@ impl Functions {
         let get = |name: &CStr| -> Result<usize, String> {
             // SAFETY: eglGetProcAddress through Tarve's entry point, with Tarve's context current.
             let address = unsafe { (entry.get_proc_address)(std::ptr::null_mut(), name.as_ptr()) };
-            if address.is_null() { Err(format!("no {} in Tarve's GL context", name.to_string_lossy())) } else { Ok(address as usize) }
+            if address.is_null() {
+                Err(format!(
+                    "no {} in Tarve's GL context",
+                    name.to_string_lossy()
+                ))
+            } else {
+                Ok(address as usize)
+            }
         };
         macro_rules! load {
             ($name:literal) => {
@@ -82,7 +89,9 @@ pub struct GlPresenter {
 
 impl GlPresenter {
     pub fn new(spec: &TargetSpec) -> Result<GlPresenter, String> {
-        let entry = crate::runtime::get().gl.ok_or("the Tarve runtime's tarve_surface_gl_* entry points were not found (camera_init)")?;
+        let entry = crate::runtime::get().gl.ok_or(
+            "the Tarve runtime's tarve_surface_gl_* entry points were not found (camera_init)",
+        )?;
         // SAFETY: Tarve's entry point; it makes this thread's context current.
         if unsafe { (entry.make_current)() } != 0 {
             return Err("tarve_surface_gl_make_current failed".into());
@@ -94,7 +103,17 @@ impl GlPresenter {
             (gl.gen_textures)(1, &mut texture);
             (gl.gen_framebuffers)(1, &mut framebuffer);
         }
-        Ok(GlPresenter { handle: spec.handle, entry, gl, texture, framebuffer, size: (0, 0), pixels: Vec::new(), scaler: Scaler::default(), thread: std::thread::current().id() })
+        Ok(GlPresenter {
+            handle: spec.handle,
+            entry,
+            gl,
+            texture,
+            framebuffer,
+            size: (0, 0),
+            pixels: Vec::new(),
+            scaler: Scaler::default(),
+            thread: std::thread::current().id(),
+        })
     }
 
     /// Sizes the texture (and its framebuffer) to the surface's framebuffer.
@@ -113,9 +132,25 @@ impl GlPresenter {
             (gl.bind_texture)(TEXTURE_2D, self.texture);
             (gl.tex_parameteri)(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST);
             (gl.tex_parameteri)(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST);
-            (gl.tex_image_2d)(TEXTURE_2D, 0, RGBA8 as i32, width as i32, height as i32, 0, RGBA, UNSIGNED_BYTE, std::ptr::null());
+            (gl.tex_image_2d)(
+                TEXTURE_2D,
+                0,
+                RGBA8 as i32,
+                width as i32,
+                height as i32,
+                0,
+                RGBA,
+                UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
             (gl.bind_framebuffer)(READ_FRAMEBUFFER, self.framebuffer);
-            (gl.framebuffer_texture_2d)(READ_FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, self.texture, 0);
+            (gl.framebuffer_texture_2d)(
+                READ_FRAMEBUFFER,
+                COLOR_ATTACHMENT0,
+                TEXTURE_2D,
+                self.texture,
+                0,
+            );
         }
     }
 }
@@ -138,16 +173,43 @@ impl Presenter for GlPresenter {
                 return Status::Skipped;
             }
             self.fit(width, height);
-            let mut target = Target { data: &mut self.pixels, width, height, stride: width as usize * 4, order: Order::Rgba };
+            let mut target = Target {
+                data: &mut self.pixels,
+                width,
+                height,
+                stride: width as usize * 4,
+                order: Order::Rgba,
+            };
             self.scaler.draw(image, placement, &mut target);
             let gl = &self.gl;
             (gl.bind_texture)(TEXTURE_2D, self.texture);
             (gl.pixel_storei)(UNPACK_ALIGNMENT, 4);
-            (gl.tex_sub_image_2d)(TEXTURE_2D, 0, 0, 0, width as i32, height as i32, RGBA, UNSIGNED_BYTE, self.pixels.as_ptr().cast());
+            (gl.tex_sub_image_2d)(
+                TEXTURE_2D,
+                0,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                RGBA,
+                UNSIGNED_BYTE,
+                self.pixels.as_ptr().cast(),
+            );
             (gl.bind_framebuffer)(READ_FRAMEBUFFER, self.framebuffer);
             (gl.bind_framebuffer)(DRAW_FRAMEBUFFER, fbo);
             // Both first rows are the picture's top: a straight copy.
-            (gl.blit_framebuffer)(0, 0, width as i32, height as i32, 0, 0, width as i32, height as i32, COLOR_BUFFER_BIT, NEAREST as u32);
+            (gl.blit_framebuffer)(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                COLOR_BUFFER_BIT,
+                NEAREST as u32,
+            );
             match (self.entry.end)(self.handle) {
                 0 => Status::Shown,
                 -1 => Status::Gone,

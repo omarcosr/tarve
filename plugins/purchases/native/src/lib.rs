@@ -18,7 +18,8 @@ mod store;
 pub const PURCHASES_ABI_VERSION: u32 = 1;
 
 /// `tarve_plugin_emit`, whose address the plugin hands over (`ctx.emitAddress()`).
-type Emit = unsafe extern "C" fn(channel: *const std::ffi::c_char, data: *const u8, len: usize) -> i32;
+type Emit =
+    unsafe extern "C" fn(channel: *const std::ffi::c_char, data: *const u8, len: usize) -> i32;
 
 static EMIT: AtomicUsize = AtomicUsize::new(0);
 
@@ -47,7 +48,11 @@ pub(crate) struct Failure {
 
 impl Failure {
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Failure { code, message: message.into(), response_code: None }
+        Failure {
+            code,
+            message: message.into(),
+            response_code: None,
+        }
     }
 }
 
@@ -56,7 +61,8 @@ pub(crate) fn reply_message(id: u64, result: Result<Value, Failure>) -> Value {
     match result {
         Ok(value) => json!({ "id": id, "ok": true, "value": value }),
         Err(failure) => {
-            let mut message = json!({ "id": id, "ok": false, "code": failure.code, "message": failure.message });
+            let mut message =
+                json!({ "id": id, "ok": false, "code": failure.code, "message": failure.message });
             if let Some(code) = failure.response_code {
                 message["responseCode"] = json!(code);
             }
@@ -123,7 +129,13 @@ pub unsafe extern "C" fn purchases_request(ptr: *const u8, len: u32) -> i32 {
     #[cfg(target_os = "android")]
     android::request(id, text);
     #[cfg(not(any(windows, target_os = "android")))]
-    reply(id, Err(Failure::new("unsupported", "In-app purchases are not available on this platform.")));
+    reply(
+        id,
+        Err(Failure::new(
+            "unsupported",
+            "In-app purchases are not available on this platform.",
+        )),
+    );
     0
 }
 
@@ -134,8 +146,15 @@ mod tests {
     #[test]
     fn answers_carry_the_id_and_the_error_code() {
         assert_eq!(purchases_abi_version(), 1);
-        assert_eq!(reply_message(4, Ok(json!([1]))), json!({ "id": 4, "ok": true, "value": [1] }));
-        let failure = Failure { code: "network", message: "offline".into(), response_code: Some(12) };
+        assert_eq!(
+            reply_message(4, Ok(json!([1]))),
+            json!({ "id": 4, "ok": true, "value": [1] })
+        );
+        let failure = Failure {
+            code: "network",
+            message: "offline".into(),
+            response_code: Some(12),
+        };
         assert_eq!(
             reply_message(5, Err(failure)),
             json!({ "id": 5, "ok": false, "code": "network", "message": "offline", "responseCode": 12 })
@@ -143,6 +162,9 @@ mod tests {
         assert_eq!(purchases_open(0), -1);
         let bad = b"{\"op\":\"owned\"}";
         // SAFETY: a live slice.
-        assert_eq!(unsafe { purchases_request(bad.as_ptr(), bad.len() as u32) }, -1);
+        assert_eq!(
+            unsafe { purchases_request(bad.as_ptr(), bad.len() as u32) },
+            -1
+        );
     }
 }

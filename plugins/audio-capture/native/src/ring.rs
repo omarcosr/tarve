@@ -20,7 +20,9 @@ impl Ring {
     pub fn new(frames: usize, frame_bytes: usize) -> Ring {
         let frame_bytes = frame_bytes.max(1);
         Ring {
-            data: (0..frames.max(1) * frame_bytes).map(|_| AtomicU8::new(0)).collect(),
+            data: (0..frames.max(1) * frame_bytes)
+                .map(|_| AtomicU8::new(0))
+                .collect(),
             frame_bytes,
             read: AtomicU64::new(0),
             write: AtomicU64::new(0),
@@ -52,7 +54,10 @@ impl Ring {
         let mut read = self.read.load(Ordering::Acquire);
         while write + len - read > capacity as u64 {
             let to = write + len - capacity as u64;
-            match self.read.compare_exchange_weak(read, to, Ordering::AcqRel, Ordering::Acquire) {
+            match self
+                .read
+                .compare_exchange_weak(read, to, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => {
                     dropped += to - read;
                     break;
@@ -90,14 +95,21 @@ impl Ring {
             }
             let start = (read % capacity) as usize;
             let first = len.min(capacity as usize - start);
-            for (byte, slot) in out[..first].iter_mut().zip(&self.data[start..start + first]) {
+            for (byte, slot) in out[..first]
+                .iter_mut()
+                .zip(&self.data[start..start + first])
+            {
                 *byte = slot.load(Ordering::Relaxed);
             }
             for (byte, slot) in out[first..len].iter_mut().zip(self.data.iter()) {
                 *byte = slot.load(Ordering::Relaxed);
             }
             // Fails only when the producer dropped frames meanwhile: the copy may hold newer bytes.
-            if self.read.compare_exchange(read, read + len as u64, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if self
+                .read
+                .compare_exchange(read, read + len as u64, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 return len;
             }
         }
@@ -141,7 +153,8 @@ mod tests {
             let ring = ring.clone();
             std::thread::spawn(move || {
                 for chunk in (0..FRAMES).collect::<Vec<_>>().chunks(7) {
-                    let bytes: Vec<u8> = chunk.iter().flat_map(|frame| frame.to_le_bytes()).collect();
+                    let bytes: Vec<u8> =
+                        chunk.iter().flat_map(|frame| frame.to_le_bytes()).collect();
                     ring.push(&bytes);
                 }
             })
@@ -154,7 +167,10 @@ mod tests {
             let bytes = ring.pop(&mut out);
             for frame in out[..bytes].as_chunks::<4>().0 {
                 let frame = u32::from_le_bytes(*frame);
-                assert!(last.is_none_or(|last| frame > last), "{frame} after {last:?}");
+                assert!(
+                    last.is_none_or(|last| frame > last),
+                    "{frame} after {last:?}"
+                );
                 last = Some(frame);
                 seen += 1;
             }

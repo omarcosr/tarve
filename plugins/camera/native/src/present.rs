@@ -45,8 +45,17 @@ pub struct Frames {
 
 impl Frames {
     pub fn new(spec: &TargetSpec) -> Result<Frames, String> {
-        let present = crate::runtime::get().present.ok_or("the Tarve runtime's tarve_surface_present was not found (camera_init)")?;
-        let mut frames = Frames { handle: spec.handle, width: 0, height: 0, pixels: Vec::new(), scaler: Scaler::default(), present };
+        let present = crate::runtime::get()
+            .present
+            .ok_or("the Tarve runtime's tarve_surface_present was not found (camera_init)")?;
+        let mut frames = Frames {
+            handle: spec.handle,
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+            scaler: Scaler::default(),
+            present,
+        };
         frames.resize(spec.width, spec.height);
         Ok(frames)
     }
@@ -58,10 +67,25 @@ impl Presenter for Frames {
             return Status::Skipped;
         }
         let stride = self.width as usize * 4;
-        let mut target = Target { data: &mut self.pixels, width: self.width, height: self.height, stride, order: Order::Bgra };
+        let mut target = Target {
+            data: &mut self.pixels,
+            width: self.width,
+            height: self.height,
+            stride,
+            order: Order::Bgra,
+        };
         self.scaler.draw(image, placement, &mut target);
         // SAFETY: `pixels` holds stride × height bytes; the runtime copies them before returning.
-        let code = unsafe { (self.present)(self.handle, self.pixels.as_ptr(), self.width, self.height, stride as u32, crate::runtime::PRESENT_BGRX) };
+        let code = unsafe {
+            (self.present)(
+                self.handle,
+                self.pixels.as_ptr(),
+                self.width,
+                self.height,
+                stride as u32,
+                crate::runtime::PRESENT_BGRX,
+            )
+        };
         match code {
             0 => Status::Shown,
             -1 => Status::Gone,
@@ -73,6 +97,7 @@ impl Presenter for Frames {
         // The runtime refuses pictures above 16384 a side.
         self.width = width.min(16384);
         self.height = height.min(16384);
-        self.pixels.resize(self.width as usize * self.height as usize * 4, 0);
+        self.pixels
+            .resize(self.width as usize * self.height as usize * 4, 0);
     }
 }

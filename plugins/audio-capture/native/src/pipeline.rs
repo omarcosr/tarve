@@ -70,13 +70,19 @@ impl Request {
     pub fn format(&self, device_rate: u32, device_channels: u16) -> Result<Format, Error> {
         let rate = self.rate.unwrap_or(device_rate);
         if !(8_000..=384_000).contains(&rate) {
-            return Err(Error::new("format", format!("sampleRate {rate} is outside 8000-384000")));
+            return Err(Error::new(
+                "format",
+                format!("sampleRate {rate} is outside 8000-384000"),
+            ));
         }
         let channels = self
             .channels
             .unwrap_or_else(|| device_channels.clamp(1, MAX_CHANNELS as u16));
         if !(1..=MAX_CHANNELS as u16).contains(&channels) {
-            return Err(Error::new("format", format!("channels {channels} is outside 1-{MAX_CHANNELS}")));
+            return Err(Error::new(
+                "format",
+                format!("channels {channels} is outside 1-{MAX_CHANNELS}"),
+            ));
         }
         let batch = self.batch.unwrap_or(rate / 100);
         if !(16..=rate).contains(&batch) {
@@ -89,10 +95,18 @@ impl Request {
         if queue < batch || u64::from(queue) > u64::from(rate) * 60 {
             return Err(Error::new(
                 "format",
-                format!("queueFrames {queue} must be between bufferFrames ({batch}) and 60 seconds"),
+                format!(
+                    "queueFrames {queue} must be between bufferFrames ({batch}) and 60 seconds"
+                ),
             ));
         }
-        Ok(Format { rate, channels, sample: self.sample, batch, queue })
+        Ok(Format {
+            rate,
+            channels,
+            sample: self.sample,
+            batch,
+            queue,
+        })
     }
 }
 
@@ -253,10 +267,9 @@ impl Queue {
         if bytes == 0 || capacity == 0 {
             return (0, 0.0);
         }
-        let waited = self
-            .arrivals
-            .front()
-            .map_or(0.0, |(_, at)| now.saturating_duration_since(*at).as_micros() as f64 / 1000.0);
+        let waited = self.arrivals.front().map_or(0.0, |(_, at)| {
+            now.saturating_duration_since(*at).as_micros() as f64 / 1000.0
+        });
         let start = (self.head % capacity as u64) as usize;
         let first = bytes.min(capacity - start);
         out[..first].copy_from_slice(&self.buffer[start..start + first]);
@@ -272,7 +285,11 @@ impl Queue {
             self.arrivals.clear();
             return;
         }
-        while self.arrivals.get(1).is_some_and(|(start, _)| *start <= self.head) {
+        while self
+            .arrivals
+            .get(1)
+            .is_some_and(|(start, _)| *start <= self.head)
+        {
             self.arrivals.pop_front();
         }
     }
@@ -302,7 +319,13 @@ impl Shared {
             fault: AtomicI32::new(0),
             pipe: OnceLock::new(),
             inner: Mutex::new(Inner {
-                format: Format { rate: 48_000, channels: 1, sample: Sample::F32, batch: 480, queue: 480 },
+                format: Format {
+                    rate: 48_000,
+                    channels: 1,
+                    sample: Sample::F32,
+                    batch: 480,
+                    queue: 480,
+                },
                 queue: Queue::default(),
                 error: None,
                 reported: false,
@@ -330,7 +353,12 @@ impl Shared {
     /// The negotiated format, before the device starts: allocates the ring (room for the worker
     /// to fall a quarter second, at least four batches, behind) and starts the worker.
     /// `describe` turns the backend's `fault` codes into errors.
-    pub fn configure(self: &Arc<Self>, format: Format, latency_frames: u32, describe: fn(i32) -> Error) -> Result<(), Error> {
+    pub fn configure(
+        self: &Arc<Self>,
+        format: Format,
+        latency_frames: u32,
+        describe: fn(i32) -> Error,
+    ) -> Result<(), Error> {
         let frames = (format.batch as usize * 4).max(format.rate as usize / 4);
         let pipe = Pipe {
             format,
@@ -342,13 +370,18 @@ impl Shared {
         };
         self.lock().format = format;
         if self.pipe.set(pipe).is_err() {
-            return Err(Error::new("failed", "The audio stream is already configured"));
+            return Err(Error::new(
+                "failed",
+                "The audio stream is already configured",
+            ));
         }
         let shared = self.clone();
         let worker = std::thread::Builder::new()
             .name("tarve-audio-worker".into())
             .spawn(move || shared.work())
-            .map_err(|error| Error::new("failed", format!("Cannot start the audio worker: {error}")))?;
+            .map_err(|error| {
+                Error::new("failed", format!("Cannot start the audio worker: {error}"))
+            })?;
         if let Some(pipe) = self.pipe.get() {
             let _ = pipe.worker.set(worker.thread().clone());
         }
@@ -368,7 +401,12 @@ impl Shared {
     pub fn set_state(&self, state: State) {
         let mut current = self.state.load(Ordering::Acquire);
         while current != State::Failed as u8 {
-            match self.state.compare_exchange_weak(current, state as u8, Ordering::AcqRel, Ordering::Acquire) {
+            match self.state.compare_exchange_weak(
+                current,
+                state as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return,
                 Err(actual) => current = actual,
             }
@@ -379,7 +417,8 @@ impl Shared {
         let error = self.lock().error.clone();
         error.or_else(|| {
             let pipe = self.pipe.get()?;
-            (self.state() == State::Failed).then(|| (pipe.describe)(self.fault.load(Ordering::Acquire)))
+            (self.state() == State::Failed)
+                .then(|| (pipe.describe)(self.fault.load(Ordering::Acquire)))
         })
     }
 
@@ -407,14 +446,19 @@ impl Shared {
         if self.state() != State::Running {
             return 0;
         }
-        let Some(pipe) = self.pipe.get() else { return 0 };
+        let Some(pipe) = self.pipe.get() else {
+            return 0;
+        };
         let frames = data.len() / pipe.format.frame_bytes();
         if frames == 0 {
             return 0;
         }
         self.captured.fetch_add(frames as u64, Ordering::Relaxed);
         pipe.ring.push(data);
-        let unwoken = pipe.unwoken.load(Ordering::Relaxed).saturating_add(frames as u32);
+        let unwoken = pipe
+            .unwoken
+            .load(Ordering::Relaxed)
+            .saturating_add(frames as u32);
         if unwoken >= pipe.format.batch {
             pipe.unwoken.store(0, Ordering::Relaxed);
             pipe.wake();
@@ -433,7 +477,9 @@ impl Shared {
     /// which the worker turns into the stream's error (`configure`'s `describe`).
     #[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(dead_code))]
     pub fn fault(&self, code: i32) {
-        let _ = self.fault.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self
+            .fault
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
         self.state.store(State::Failed as u8, Ordering::Release);
         if let Some(pipe) = self.pipe.get() {
             pipe.wake();
@@ -466,7 +512,10 @@ impl Shared {
         let ticket = control.asked;
         pipe.wake();
         while control.answered < ticket && !control.exited {
-            control = self.changed.wait(control).unwrap_or_else(|poisoned| poisoned.into_inner());
+            control = self
+                .changed
+                .wait(control)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 
@@ -488,7 +537,11 @@ impl Shared {
         loop {
             let (asked, discard, closing) = {
                 let mut control = lock(&self.control);
-                (control.asked, std::mem::take(&mut control.discard), control.closing)
+                (
+                    control.asked,
+                    std::mem::take(&mut control.discard),
+                    control.closing,
+                )
             };
             loop {
                 let bytes = pipe.ring.pop(&mut chunk);
@@ -559,7 +612,10 @@ impl Shared {
             return;
         }
         // Failed without an error: an audio thread's `fault`.
-        let error = inner.error.get_or_insert_with(|| (pipe.describe)(self.fault.load(Ordering::Acquire))).clone();
+        let error = inner
+            .error
+            .get_or_insert_with(|| (pipe.describe)(self.fault.load(Ordering::Acquire)))
+            .clone();
         inner.reported = true;
         drop(inner);
         notify(ERROR, self.id, error.json().as_bytes());
@@ -630,23 +686,33 @@ impl Shared {
         stats[stat::STATE] = f64::from(self.state() as u8);
         stats[stat::FRAMES] = frames as f64;
         stats[stat::PEAK] = f64::from(inner.peak[..channels].iter().copied().fold(0.0, f32::max));
-        stats[stat::RMS] = if samples > 0.0 { (total / (samples * channels as f64)).sqrt() } else { 0.0 };
+        stats[stat::RMS] = if samples > 0.0 {
+            (total / (samples * channels as f64)).sqrt()
+        } else {
+            0.0
+        };
         stats[stat::CAPTURED] = self.captured.load(Ordering::Relaxed) as f64;
         stats[stat::DROPPED] = (inner.dropped + ring_dropped) as f64;
         stats[stat::QUEUED] = (inner.queue.len / format.frame_bytes()) as f64;
         stats[stat::GLITCHES] = self.glitches.load(Ordering::Relaxed) as f64;
-        stats[stat::DEVICE_LATENCY_MS] = f64::from(latency_frames) * 1000.0 / f64::from(format.rate);
+        stats[stat::DEVICE_LATENCY_MS] =
+            f64::from(latency_frames) * 1000.0 / f64::from(format.rate);
         stats[stat::DELIVERY_LATENCY_MS] = waited_ms;
-        stats[stat::RECORDED] = inner.recorder.as_ref().map_or(0.0, |recorder| recorder.frames() as f64);
-        stats[stat::RECORD_DROPPED] = inner
+        stats[stat::RECORDED] = inner
             .recorder
             .as_ref()
-            .map_or(0.0, |recorder| (recorder.dropped() + ring_dropped - inner.record_base) as f64);
+            .map_or(0.0, |recorder| recorder.frames() as f64);
+        stats[stat::RECORD_DROPPED] = inner.recorder.as_ref().map_or(0.0, |recorder| {
+            (recorder.dropped() + ring_dropped - inner.record_base) as f64
+        });
         stats[stat::LEVEL_FRAMES] = samples;
         stats[stat::CHANNELS] = channels as f64;
         for channel in 0..MAX_CHANNELS {
             let (peak, rms) = if channel < channels && samples > 0.0 {
-                (f64::from(inner.peak[channel]), (inner.squares[channel] / samples).sqrt())
+                (
+                    f64::from(inner.peak[channel]),
+                    (inner.squares[channel] / samples).sqrt(),
+                )
             } else {
                 (0.0, 0.0)
             };
@@ -659,8 +725,10 @@ impl Shared {
 impl Inner {
     /// A batch is in (or, paused, whatever is left), JavaScript read the last one and wants some.
     fn take_notification(&mut self, state: State) -> bool {
-        let due = self.since >= u64::from(self.format.batch) || (state == State::Paused && self.since > 0);
-        let ready = self.armed && self.levels_on && matches!(state, State::Running | State::Paused) && due;
+        let due = self.since >= u64::from(self.format.batch)
+            || (state == State::Paused && self.since > 0);
+        let ready =
+            self.armed && self.levels_on && matches!(state, State::Running | State::Paused) && due;
         if ready {
             self.armed = false;
         }
@@ -735,13 +803,28 @@ mod tests {
 
     fn stream(channels: u16, sample: Sample, batch: u32, queue: u32) -> Stream {
         let shared = Arc::new(Shared::new(7));
-        shared.configure(Format { rate: 48_000, channels, sample, batch, queue }, 0, unknown_fault).unwrap();
+        shared
+            .configure(
+                Format {
+                    rate: 48_000,
+                    channels,
+                    sample,
+                    batch,
+                    queue,
+                },
+                0,
+                unknown_fault,
+            )
+            .unwrap();
         shared.set_state(State::Running);
         Stream(shared)
     }
 
     fn f32_bytes(values: &[f32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
     }
 
     #[test]
@@ -829,11 +912,14 @@ mod tests {
     }
 
     #[test]
-    fn stopping_records_what_the_worker_had_not_taken_and_the_recording_counts_what_the_ring_dropped() {
+    fn stopping_records_what_the_worker_had_not_taken_and_the_recording_counts_what_the_ring_dropped()
+     {
         let path = std::env::temp_dir().join(format!("tarve-stop-test-{}.wav", std::process::id()));
         let shared = stream(1, Sample::F32, 64, 64);
         let format = shared.format();
-        shared.record(Recorder::create(path.to_str().unwrap(), &format, 7).unwrap()).unwrap();
+        shared
+            .record(Recorder::create(path.to_str().unwrap(), &format, 7).unwrap())
+            .unwrap();
         // The ring holds a quarter second (configure): one push 16 frames longer drops 16.
         let room = format.rate as usize / 4;
         shared.push(&f32_bytes(&vec![0.25; room + 16]));
@@ -847,7 +933,10 @@ mod tests {
         let finished = shared.take_recorder().unwrap().finish();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(stats[stat::CAPTURED], (room + 26) as f64);
-        assert_eq!((stats[stat::RECORDED], stats[stat::RECORD_DROPPED]), ((room + 10) as f64, 16.0));
+        assert_eq!(
+            (stats[stat::RECORDED], stats[stat::RECORD_DROPPED]),
+            ((room + 10) as f64, 16.0)
+        );
         assert_eq!(finished.unwrap(), (room as u64 + 10, 16));
     }
 
@@ -870,12 +959,18 @@ mod tests {
         shared.fault(-899);
         shared.set_state(State::Running);
         assert_eq!(shared.state(), State::Failed);
-        assert_eq!(shared.error().unwrap().message, "The input device failed (error -899)");
+        assert_eq!(
+            shared.error().unwrap().message,
+            "The input device failed (error -899)"
+        );
     }
 
     #[test]
     fn waited_is_measured_from_the_oldest_frame_kept() {
-        let mut queue = Queue { buffer: vec![0; 16], ..Queue::default() };
+        let mut queue = Queue {
+            buffer: vec![0; 16],
+            ..Queue::default()
+        };
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         queue.push(&f32_bytes(&[1.0, 2.0]), at(0));
@@ -893,16 +988,39 @@ mod tests {
 
     #[test]
     fn request_defaults_and_limits() {
-        let request = Request { device: None, rate: None, channels: None, sample: Sample::I16, batch: None, queue: None };
+        let request = Request {
+            device: None,
+            rate: None,
+            channels: None,
+            sample: Sample::I16,
+            batch: None,
+            queue: None,
+        };
         assert_eq!(
             request.format(44_100, 12).unwrap(),
-            Format { rate: 44_100, channels: 8, sample: Sample::I16, batch: 441, queue: 44_100 }
+            Format {
+                rate: 44_100,
+                channels: 8,
+                sample: Sample::I16,
+                batch: 441,
+                queue: 44_100
+            }
         );
-        let bad = Request { channels: Some(9), ..request.clone() };
+        let bad = Request {
+            channels: Some(9),
+            ..request.clone()
+        };
         assert_eq!(bad.format(48_000, 2).unwrap_err().code, "format");
-        let bad = Request { batch: Some(8), ..request.clone() };
+        let bad = Request {
+            batch: Some(8),
+            ..request.clone()
+        };
         assert_eq!(bad.format(48_000, 2).unwrap_err().code, "format");
-        let bad = Request { batch: Some(480), queue: Some(100), ..request };
+        let bad = Request {
+            batch: Some(480),
+            queue: Some(100),
+            ..request
+        };
         assert_eq!(bad.format(48_000, 2).unwrap_err().code, "format");
     }
 }

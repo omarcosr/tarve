@@ -31,8 +31,12 @@ pub struct Header {
     data_size_at: usize,
 }
 
-const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
-const FLOAT_GUID: [u8; 16] = [3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+const PCM_GUID: [u8; 16] = [
+    1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+];
+const FLOAT_GUID: [u8; 16] = [
+    3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+];
 
 /// PCM (16-bit) or IEEE float (32-bit); WAVE_FORMAT_EXTENSIBLE past two channels.
 pub fn header(format: &Format) -> Header {
@@ -45,9 +49,21 @@ pub fn header(format: &Format) -> Header {
     let riff_size_at = bytes.len();
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(b"WAVEfmt ");
-    let fmt_size: u32 = if extensible { 40 } else if float { 18 } else { 16 };
+    let fmt_size: u32 = if extensible {
+        40
+    } else if float {
+        18
+    } else {
+        16
+    };
     bytes.extend_from_slice(&fmt_size.to_le_bytes());
-    let tag: u16 = if extensible { 0xFFFE } else if float { 3 } else { 1 };
+    let tag: u16 = if extensible {
+        0xFFFE
+    } else if float {
+        3
+    } else {
+        1
+    };
     bytes.extend_from_slice(&tag.to_le_bytes());
     bytes.extend_from_slice(&format.channels.to_le_bytes());
     bytes.extend_from_slice(&format.rate.to_le_bytes());
@@ -72,7 +88,12 @@ pub fn header(format: &Format) -> Header {
     bytes.extend_from_slice(b"data");
     let data_size_at = bytes.len();
     bytes.extend_from_slice(&0u32.to_le_bytes());
-    Header { bytes, riff_size_at, fact_at, data_size_at }
+    Header {
+        bytes,
+        riff_size_at,
+        fact_at,
+        data_size_at,
+    }
 }
 
 /// What the worker and the writer thread share.
@@ -112,14 +133,21 @@ impl Recorder {
         let mut temporary = name;
         temporary.push(format!(".{}-{id}{SUFFIX}", std::process::id()));
         let temporary = target.with_file_name(temporary);
-        let file = File::create(&temporary)
-            .map_err(|error| Error::new(io_code(&error), format!("Cannot create a file beside {path}: {error}")))?;
+        let file = File::create(&temporary).map_err(|error| {
+            Error::new(
+                io_code(&error),
+                format!("Cannot create a file beside {path}: {error}"),
+            )
+        })?;
         let header = header(format);
         let mut writer = BufWriter::with_capacity(1 << 16, file);
         if let Err(error) = writer.write_all(&header.bytes) {
             drop(writer);
             let _ = std::fs::remove_file(&temporary);
-            return Err(Error::new("failed", format!("Cannot write {path}: {error}")));
+            return Err(Error::new(
+                "failed",
+                format!("Cannot write {path}: {error}"),
+            ));
         }
         let frame_bytes = format.frame_bytes();
         let writing = Arc::new(Writing {
@@ -137,7 +165,10 @@ impl Recorder {
             Ok(writer) => writer,
             Err(error) => {
                 let _ = std::fs::remove_file(&temporary);
-                return Err(Error::new("failed", format!("Cannot start the WAV writer: {error}")));
+                return Err(Error::new(
+                    "failed",
+                    format!("Cannot start the WAV writer: {error}"),
+                ));
             }
         };
         Ok(Recorder {
@@ -179,7 +210,10 @@ impl Recorder {
             self.over_limit += frames;
             if !self.limit_reported {
                 self.limit_reported = true;
-                let error = Error::new("failed", "The WAV file reached its 4 GiB limit; later frames are not recorded");
+                let error = Error::new(
+                    "failed",
+                    "The WAV file reached its 4 GiB limit; later frames are not recorded",
+                );
                 notify(RECORD_ERROR, self.id, error.json().as_bytes());
             }
             return;
@@ -197,10 +231,15 @@ impl Recorder {
     }
 
     fn close(&mut self) -> Result<u64, Error> {
-        let Some(writer) = self.writer.take() else { return Ok(0) };
+        let Some(writer) = self.writer.take() else {
+            return Ok(0);
+        };
         self.writing.closing.store(true, Ordering::Release);
         self.waker.unpark();
-        let written = match writer.join().unwrap_or_else(|_| Err("the WAV writer panicked".into())) {
+        let written = match writer
+            .join()
+            .unwrap_or_else(|_| Err("the WAV writer panicked".into()))
+        {
             Ok(written) => written,
             Err(message) => {
                 let _ = std::fs::remove_file(&self.temporary);
@@ -208,11 +247,16 @@ impl Recorder {
             }
         };
         // The finished recording stays where it is when it cannot be put in place.
-        std::fs::rename(&self.temporary, &self.path).map(|()| written).map_err(|error| {
-            let kept = self.temporary.display().to_string();
-            let message = format!("Cannot put the recording at {}: {error}; the finished recording is {kept}", self.path.display());
-            Error::new(io_code(&error), message).kept_at(kept)
-        })
+        std::fs::rename(&self.temporary, &self.path)
+            .map(|()| written)
+            .map_err(|error| {
+                let kept = self.temporary.display().to_string();
+                let message = format!(
+                    "Cannot put the recording at {}: {error}; the finished recording is {kept}",
+                    self.path.display()
+                );
+                Error::new(io_code(&error), message).kept_at(kept)
+            })
     }
 }
 
@@ -243,9 +287,13 @@ fn held_open(_: &std::io::Error) -> bool {
 /// directory, a file this process may not write, or (Windows) one a program holds open without
 /// letting it be replaced. A missing target is fine; the temporary file tests the directory.
 fn check_replaceable(target: &Path, path: &str) -> Result<(), Error> {
-    let refused = |error: std::io::Error| Error::new(io_code(&error), format!("Cannot replace {path}: {error}"));
+    let refused = |error: std::io::Error| {
+        Error::new(io_code(&error), format!("Cannot replace {path}: {error}"))
+    };
     match std::fs::metadata(target) {
-        Ok(metadata) if metadata.is_dir() => return Err(Error::new("invalid", format!("{path} is a directory"))),
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(Error::new("invalid", format!("{path} is a directory")));
+        }
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(refused(error)),
@@ -271,13 +319,24 @@ fn remove_leftovers(target: &Path, name: &OsStr) {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let Ok(entries) = std::fs::read_dir(directory) else { return };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
     let prefix = format!("{name}.");
     for entry in entries.flatten() {
         let file = entry.file_name();
-        let Some(tag) = file.to_str().and_then(|file| file.strip_prefix(&prefix)?.strip_suffix(SUFFIX)) else { continue };
-        let Some((pid, id)) = tag.split_once('-') else { continue };
-        let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), id.parse::<u32>()) else { continue };
+        let Some(tag) = file
+            .to_str()
+            .and_then(|file| file.strip_prefix(&prefix)?.strip_suffix(SUFFIX))
+        else {
+            continue;
+        };
+        let Some((pid, id)) = tag.split_once('-') else {
+            continue;
+        };
+        let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), id.parse::<u32>()) else {
+            continue;
+        };
         if pid != std::process::id() && !process_alive(pid) {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -287,7 +346,9 @@ fn remove_leftovers(target: &Path, name: &OsStr) {
 #[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
     use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
     // SAFETY: the handle OpenProcess gives is waited on and closed here.
     unsafe {
         match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
@@ -304,9 +365,14 @@ fn process_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
     // SAFETY: signal 0 only asks whether the process exists.
-    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+    unsafe {
+        libc::kill(pid, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
 }
 
 impl Drop for Recorder {
@@ -315,7 +381,13 @@ impl Drop for Recorder {
     }
 }
 
-fn write(mut writer: BufWriter<File>, writing: &Writing, header: Header, frame_bytes: usize, id: u32) -> Result<u64, String> {
+fn write(
+    mut writer: BufWriter<File>,
+    writing: &Writing,
+    header: Header,
+    frame_bytes: usize,
+    id: u32,
+) -> Result<u64, String> {
     let mut chunk = vec![0u8; (1 << 16) / frame_bytes * frame_bytes];
     let mut written = 0u64;
     let mut failure = None;
@@ -353,7 +425,10 @@ fn write(mut writer: BufWriter<File>, writing: &Writing, header: Header, frame_b
             (header.riff_size_at, header.bytes.len() as u32 - 8 + data),
             (header.data_size_at, data),
         ];
-        for (at, value) in patches.into_iter().chain(header.fact_at.map(|at| (at, data / frame_bytes as u32))) {
+        for (at, value) in patches
+            .into_iter()
+            .chain(header.fact_at.map(|at| (at, data / frame_bytes as u32)))
+        {
             file.seek(SeekFrom::Start(at as u64))?;
             file.write_all(&value.to_le_bytes())?;
         }
@@ -379,9 +454,17 @@ mod tests {
     fn a_recording_is_a_complete_wav_file_put_in_place_once_finished() {
         let path = std::env::temp_dir().join(format!("tarve-wav-test-{}.wav", std::process::id()));
         std::fs::write(&path, b"keep").unwrap();
-        let format = Format { rate: 16_000, channels: 1, sample: Sample::I16, batch: 160, queue: 1600 };
+        let format = Format {
+            rate: 16_000,
+            channels: 1,
+            sample: Sample::I16,
+            batch: 160,
+            queue: 1600,
+        };
         let mut recorder = Recorder::create(path.to_str().unwrap(), &format, 1).unwrap();
-        let samples: Vec<u8> = (0..100i16).flat_map(|value| (value * 300).to_le_bytes()).collect();
+        let samples: Vec<u8> = (0..100i16)
+            .flat_map(|value| (value * 300).to_le_bytes())
+            .collect();
         recorder.write(&samples);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         assert_eq!(recorder.finish().unwrap(), (100, 0));
@@ -418,11 +501,28 @@ mod tests {
             names
         };
         // FILE_SHARE_READ only, as a player reading the file holds it.
-        let hold = || std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
-        let format = Format { rate: 16_000, channels: 1, sample: Sample::I16, batch: 160, queue: 1600 };
+        let hold = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap()
+        };
+        let format = Format {
+            rate: 16_000,
+            channels: 1,
+            sample: Sample::I16,
+            batch: 160,
+            queue: 1600,
+        };
 
         let held = hold();
-        assert_eq!(Recorder::create(target, &format, 1).err().map(|error| error.code), Some("busy"));
+        assert_eq!(
+            Recorder::create(target, &format, 1)
+                .err()
+                .map(|error| error.code),
+            Some("busy")
+        );
         assert_eq!(names(), ["take.wav"]);
         drop(held);
 
@@ -431,7 +531,10 @@ mod tests {
         let held = hold();
         let error = recorder.finish().unwrap_err();
         drop(held);
-        let kept = error.path.clone().expect("the error names the finished recording");
+        let kept = error
+            .path
+            .clone()
+            .expect("the error names the finished recording");
         let bytes = std::fs::read(&kept).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         std::fs::remove_dir_all(&directory).unwrap();
@@ -442,11 +545,23 @@ mod tests {
 
     #[test]
     fn float_and_multichannel_headers() {
-        let stereo = header(&Format { rate: 48_000, channels: 2, sample: Sample::F32, batch: 480, queue: 4800 });
+        let stereo = header(&Format {
+            rate: 48_000,
+            channels: 2,
+            sample: Sample::F32,
+            batch: 480,
+            queue: 4800,
+        });
         assert_eq!(read_u16(&stereo.bytes, 20), 3);
         assert_eq!(&stereo.bytes[38..42], b"fact");
         assert_eq!(stereo.bytes.len(), 58);
-        let surround = header(&Format { rate: 48_000, channels: 6, sample: Sample::I16, batch: 480, queue: 4800 });
+        let surround = header(&Format {
+            rate: 48_000,
+            channels: 6,
+            sample: Sample::I16,
+            batch: 480,
+            queue: 4800,
+        });
         assert_eq!(read_u16(&surround.bytes, 20), 0xFFFE);
         assert_eq!(read_u16(&surround.bytes, 32), 12);
         assert_eq!(&surround.bytes[44..60], &PCM_GUID);

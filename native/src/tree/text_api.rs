@@ -482,6 +482,7 @@ impl Tree {
         if self.focused.as_deref() != Some(id) || text.is_empty() {
             return vec![];
         }
-        self.reported_paste(text).unwrap_or_else(|| self.type_text(text))
+        self.reported_paste(text)
+            .unwrap_or_else(|| self.type_text(text))
     }
 }

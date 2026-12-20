@@ -409,8 +409,15 @@ fn system_property(name: &str) -> Option<String> {
 /// # Safety
 /// `vm` and `activity` point to writable pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tarve_plugin_android_java(vm: *mut *mut c_void, activity: *mut *mut c_void) -> i32 {
-    let Some(object) = APP.get().map(|app| app.activity_as_ptr()).filter(|object| !object.is_null()) else {
+pub unsafe extern "C" fn tarve_plugin_android_java(
+    vm: *mut *mut c_void,
+    activity: *mut *mut c_void,
+) -> i32 {
+    let Some(object) = APP
+        .get()
+        .map(|app| app.activity_as_ptr())
+        .filter(|object| !object.is_null())
+    else {
         return -1;
     };
     // SAFETY: the caller passes writable pointers; android-activity initialised ndk-context.

@@ -32,7 +32,14 @@ pub struct TargetSpec {
 }
 
 impl TargetSpec {
-    pub const NONE: TargetSpec = TargetSpec { kind: TargetKind::None, handle: 0, width: 0, height: 0, fit: Fit::Cover, mirror: None };
+    pub const NONE: TargetSpec = TargetSpec {
+        kind: TargetKind::None,
+        handle: 0,
+        width: 0,
+        height: 0,
+        fit: Fit::Cover,
+        mirror: None,
+    };
 }
 
 /// What keeps a target's surface alive while the library may use it: on Windows the library's own
@@ -79,13 +86,25 @@ impl OwnedFrame {
             }
         };
         let layout = match image.planes {
-            Planes::Nv12 { y, y_stride, uv, uv_stride } => {
+            Planes::Nv12 {
+                y,
+                y_stride,
+                uv,
+                uv_stride,
+            } => {
                 data.reserve(w * h + cw * 2 * ch);
                 rows(&mut data, y, y_stride, w, h);
                 rows(&mut data, uv, uv_stride, cw * 2, ch);
                 Layout::Nv12
             }
-            Planes::Yuv420 { y, y_stride, u, v, uv_stride, uv_step } => {
+            Planes::Yuv420 {
+                y,
+                y_stride,
+                u,
+                v,
+                uv_stride,
+                uv_step,
+            } => {
                 data.reserve(w * h + cw * ch * 2);
                 rows(&mut data, y, y_stride, w, h);
                 for plane in [u, v] {
@@ -95,20 +114,35 @@ impl OwnedFrame {
                 }
                 Layout::I420
             }
-            Planes::Yuyv { data: plane, stride } => {
+            Planes::Yuyv {
+                data: plane,
+                stride,
+            } => {
                 rows(&mut data, plane, stride, cw * 4, h);
                 Layout::Yuyv
             }
-            Planes::Bgrx { data: plane, stride } => {
+            Planes::Bgrx {
+                data: plane,
+                stride,
+            } => {
                 rows(&mut data, plane, stride, w * 4, h);
                 Layout::Bgrx
             }
-            Planes::Rgb24 { data: plane, stride } => {
+            Planes::Rgb24 {
+                data: plane,
+                stride,
+            } => {
                 rows(&mut data, plane, stride, w * 3, h);
                 Layout::Rgb24
             }
         };
-        OwnedFrame { width: image.width, height: image.height, range: image.range, layout, data }
+        OwnedFrame {
+            width: image.width,
+            height: image.height,
+            range: image.range,
+            layout,
+            data,
+        }
     }
 
     pub fn image(&self) -> Image<'_> {
@@ -117,18 +151,44 @@ impl OwnedFrame {
         let planes = match self.layout {
             Layout::Nv12 => {
                 let (y, uv) = self.data.split_at(w * h);
-                Planes::Nv12 { y, y_stride: w, uv, uv_stride: cw * 2 }
+                Planes::Nv12 {
+                    y,
+                    y_stride: w,
+                    uv,
+                    uv_stride: cw * 2,
+                }
             }
             Layout::I420 => {
                 let (y, chroma) = self.data.split_at(w * h);
                 let (u, v) = chroma.split_at(cw * ch);
-                Planes::Yuv420 { y, y_stride: w, u, v, uv_stride: cw, uv_step: 1 }
+                Planes::Yuv420 {
+                    y,
+                    y_stride: w,
+                    u,
+                    v,
+                    uv_stride: cw,
+                    uv_step: 1,
+                }
             }
-            Layout::Yuyv => Planes::Yuyv { data: &self.data, stride: cw * 4 },
-            Layout::Bgrx => Planes::Bgrx { data: &self.data, stride: w * 4 },
-            Layout::Rgb24 => Planes::Rgb24 { data: &self.data, stride: w * 3 },
+            Layout::Yuyv => Planes::Yuyv {
+                data: &self.data,
+                stride: cw * 4,
+            },
+            Layout::Bgrx => Planes::Bgrx {
+                data: &self.data,
+                stride: w * 4,
+            },
+            Layout::Rgb24 => Planes::Rgb24 {
+                data: &self.data,
+                stride: w * 3,
+            },
         };
-        Image { width: self.width, height: self.height, planes, range: self.range }
+        Image {
+            width: self.width,
+            height: self.height,
+            planes,
+            range: self.range,
+        }
     }
 }
 
@@ -223,11 +283,14 @@ impl Shared {
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
         self.wake_photos();
-        event(serde_json::json!({ "session": self.id(), "type": if paused { "paused" } else { "resumed" } }));
+        event(
+            serde_json::json!({ "session": self.id(), "type": if paused { "paused" } else { "resumed" } }),
+        );
     }
 
     pub fn set_rotation(&self, degrees: u32) {
-        self.rotation.store(degrees % 360 / 90 * 90, Ordering::Relaxed);
+        self.rotation
+            .store(degrees % 360 / 90 * 90, Ordering::Relaxed);
         self.target_serial.fetch_add(1, Ordering::Release);
     }
 
@@ -288,13 +351,22 @@ impl Shared {
                 break Err(error);
             }
             if self.paused.load(Ordering::Acquire) {
-                break Err(Error::failed("the camera is paused while the app is in the background"));
+                break Err(Error::failed(
+                    "the camera is paused while the app is in the background",
+                ));
             }
             let now = Instant::now();
             if now >= deadline {
-                break Err(Error::failed(format!("no frame from the camera within {} ms", timeout.as_millis())));
+                break Err(Error::failed(format!(
+                    "no frame from the camera within {} ms",
+                    timeout.as_millis()
+                )));
             }
-            slot = self.photo_ready.wait_timeout(slot, deadline - now).unwrap_or_else(|poison| poison.into_inner()).0;
+            slot = self
+                .photo_ready
+                .wait_timeout(slot, deadline - now)
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0;
         };
         self.photo_wanted.store(false, Ordering::Release);
         result
@@ -303,7 +375,8 @@ impl Shared {
     /// Called by the capture thread with each frame.
     pub fn frame(&self, image: &Image<'_>, presenters: &mut Presenters) {
         self.frames.fetch_add(1, Ordering::Relaxed);
-        self.last_frame.store(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.last_frame
+            .store(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if self.photo_wanted.load(Ordering::Acquire) {
             let mut slot = lock(&self.photo);
             if slot.frame.is_none() {
@@ -339,7 +412,9 @@ impl Shared {
             Status::Failed(message) => {
                 self.failed.fetch_add(1, Ordering::Relaxed);
                 presenters.current = None;
-                event(serde_json::json!({ "session": self.id(), "type": "previewError", "error": message }));
+                event(
+                    serde_json::json!({ "session": self.id(), "type": "previewError", "error": message }),
+                );
             }
         }
     }
@@ -354,7 +429,11 @@ pub struct Presenters {
 
 impl Default for Presenters {
     fn default() -> Self {
-        Presenters { serial: 0, spec: TargetSpec::NONE, current: None }
+        Presenters {
+            serial: 0,
+            spec: TargetSpec::NONE,
+            current: None,
+        }
     }
 }
 
@@ -366,9 +445,7 @@ impl Presenters {
             self.current = None;
             return;
         }
-        if same_surface
-            && let Some(current) = self.current.as_mut()
-        {
+        if same_surface && let Some(current) = self.current.as_mut() {
             current.resize(spec.width, spec.height);
             return;
         }
@@ -387,9 +464,15 @@ mod tests {
     #[test]
     fn rotations_follow_camera2() {
         // A back sensor mounted at 90° (Camera2's getJpegOrientation: sensor + device).
-        assert_eq!([0, 90, 180, 270].map(|d| upright_rotation(90, Facing::Back, d)), [90, 180, 270, 0]);
+        assert_eq!(
+            [0, 90, 180, 270].map(|d| upright_rotation(90, Facing::Back, d)),
+            [90, 180, 270, 0]
+        );
         // A front sensor at 270° (sensor - device).
-        assert_eq!([0, 90, 180, 270].map(|d| upright_rotation(270, Facing::Front, d)), [270, 180, 90, 0]);
+        assert_eq!(
+            [0, 90, 180, 270].map(|d| upright_rotation(270, Facing::Front, d)),
+            [270, 180, 90, 0]
+        );
         // Desktop webcams: never turned.
         assert_eq!(upright_rotation(0, Facing::External, 0), 0);
         assert_eq!(upright_rotation(0, Facing::Front, 0), 0);
@@ -400,14 +483,43 @@ mod tests {
         // NV12 2x2 with padded rows (stride 4); interleaved YUV_420_888 to I420.
         let y = [1, 2, 0, 0, 3, 4, 0, 0];
         let uv = [5, 6, 0, 0];
-        let image = Image { width: 2, height: 2, planes: Planes::Nv12 { y: &y, y_stride: 4, uv: &uv, uv_stride: 4 }, range: Range::Limited };
+        let image = Image {
+            width: 2,
+            height: 2,
+            planes: Planes::Nv12 {
+                y: &y,
+                y_stride: 4,
+                uv: &uv,
+                uv_stride: 4,
+            },
+            range: Range::Limited,
+        };
         let copy = OwnedFrame::copy(&image);
         assert_eq!(copy.data, [1, 2, 3, 4, 5, 6]);
-        let Planes::Nv12 { y_stride, uv_stride, .. } = copy.image().planes else { panic!("layout") };
+        let Planes::Nv12 {
+            y_stride,
+            uv_stride,
+            ..
+        } = copy.image().planes
+        else {
+            panic!("layout")
+        };
         assert_eq!((y_stride, uv_stride), (2, 2));
         let (u, v) = ([7, 0, 9], [8, 0, 10]);
         let y = [1, 2, 3, 4];
-        let image = Image { width: 2, height: 2, planes: Planes::Yuv420 { y: &y, y_stride: 2, u: &u, v: &v, uv_stride: 4, uv_step: 2 }, range: Range::Full };
+        let image = Image {
+            width: 2,
+            height: 2,
+            planes: Planes::Yuv420 {
+                y: &y,
+                y_stride: 2,
+                u: &u,
+                v: &v,
+                uv_stride: 4,
+                uv_step: 2,
+            },
+            range: Range::Full,
+        };
         assert_eq!(OwnedFrame::copy(&image).data, [1, 2, 3, 4, 7, 8]);
     }
 }

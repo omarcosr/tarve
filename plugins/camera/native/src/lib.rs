@@ -5,7 +5,10 @@
 //! the preview straight into a `<surface>` through the Tarve runtime's own entry points (found
 //! from the `tarve_plugin_emit` address the plugin hands over), so frames never cross into JS.
 // Targets without a camera backend (macOS) build only the fake cameras and the unsupported answers.
-#![cfg_attr(not(any(windows, target_os = "linux", target_os = "android")), allow(dead_code))]
+#![cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "android")),
+    allow(dead_code)
+)]
 
 mod backend;
 mod convert;
@@ -67,7 +70,9 @@ fn backend() -> types::Result<Arc<dyn Backend>> {
 /// Stores a result for `camera_result_take`; 0 is never a handle.
 fn store(result: Outcome) -> u32 {
     let handle = NEXT.fetch_add(1, Ordering::Relaxed).max(1);
-    lock(&RESULTS).get_or_insert_with(HashMap::new).insert(handle, result);
+    lock(&RESULTS)
+        .get_or_insert_with(HashMap::new)
+        .insert(handle, result);
     handle
 }
 
@@ -75,7 +80,9 @@ fn json_result<T: serde::Serialize>(run: impl FnOnce() -> types::Result<T>) -> u
     let result = match catch_unwind(AssertUnwindSafe(run)) {
         Ok(Ok(value)) => Ok(serde_json::to_vec(&value).unwrap_or_default()),
         Ok(Err(error)) => Err(serde_json::to_vec(&error).unwrap_or_default()),
-        Err(panic) => Err(serde_json::to_vec(&Error::failed(panic_message(&panic))).unwrap_or_default()),
+        Err(panic) => {
+            Err(serde_json::to_vec(&Error::failed(panic_message(&panic))).unwrap_or_default())
+        }
     };
     store(result)
 }
@@ -90,11 +97,18 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn closed(id: u32) -> Error {
-    Error::new(ErrorCode::NotFound, format!("camera session {id} is closed"))
+    Error::new(
+        ErrorCode::NotFound,
+        format!("camera session {id} is closed"),
+    )
 }
 
 fn entry(id: u32) -> types::Result<Arc<Session>> {
-    lock(&SESSIONS).as_ref().and_then(|sessions| sessions.get(&id)).cloned().ok_or_else(|| closed(id))
+    lock(&SESSIONS)
+        .as_ref()
+        .and_then(|sessions| sessions.get(&id))
+        .cloned()
+        .ok_or_else(|| closed(id))
 }
 
 fn session(id: u32) -> types::Result<Arc<Shared>> {
@@ -102,7 +116,10 @@ fn session(id: u32) -> types::Result<Arc<Shared>> {
 }
 
 /// Runs `run` on the session's capture under that session's own lock.
-fn with_capture<T>(id: u32, run: impl FnOnce(&mut dyn Capture) -> types::Result<T>) -> types::Result<T> {
+fn with_capture<T>(
+    id: u32,
+    run: impl FnOnce(&mut dyn Capture) -> types::Result<T>,
+) -> types::Result<T> {
     let entry = entry(id)?;
     let mut capture = lock(&entry.capture);
     run(capture.as_mut().ok_or_else(|| closed(id))?.as_mut())
@@ -134,7 +151,11 @@ pub unsafe extern "C" fn camera_init(emit: u64, flags: u32) -> i32 {
     catch_unwind(|| {
         // SAFETY: the caller's promise.
         runtime::set(unsafe { runtime::resolve(emit as usize) });
-        let chosen: Arc<dyn Backend> = if flags & 1 != 0 { Arc::new(fake::Fake) } else { Arc::from(backend::platform()) };
+        let chosen: Arc<dyn Backend> = if flags & 1 != 0 {
+            Arc::new(fake::Fake)
+        } else {
+            Arc::from(backend::platform())
+        };
         *BACKEND.write().unwrap_or_else(|poison| poison.into_inner()) = Some(chosen);
         0
     })
@@ -147,7 +168,9 @@ pub extern "C" fn camera_list() -> u32 {
     json_result(|| {
         let backend = backend()?;
         let devices = backend.list()?;
-        Ok(serde_json::json!({ "backend": backend.name(), "recording": backend.recording(), "devices": devices }))
+        Ok(
+            serde_json::json!({ "backend": backend.name(), "recording": backend.recording(), "devices": devices }),
+        )
     })
 }
 
@@ -167,12 +190,18 @@ pub unsafe extern "C" fn camera_open(request: *const u8, length: u32) -> u32 {
     // SAFETY: the caller's promise.
     let bytes = unsafe { slice(request, length) };
     json_result(|| {
-        let request: OpenRequest = serde_json::from_slice(bytes).map_err(|e| Error::failed(format!("camera_open: {e}")))?;
+        let request: OpenRequest = serde_json::from_slice(bytes)
+            .map_err(|e| Error::failed(format!("camera_open: {e}")))?;
         let backend = backend()?;
         let devices = backend.list()?;
         let device = select::device(&devices, &request)?;
         let mode = select::mode(&device.modes, request.width, request.height, request.fps)
-            .ok_or_else(|| Error::new(ErrorCode::Unsupported, format!("{} offers no format this plugin can read", device.name)))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unsupported,
+                    format!("{} offers no format this plugin can read", device.name),
+                )
+            })?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let made: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
         let capture = backend.open(device, mode, &|actual| {
@@ -191,9 +220,17 @@ pub unsafe extern "C" fn camera_open(request: *const u8, length: u32) -> u32 {
             *lock(&made) = Some(shared.clone());
             shared
         })?;
-        let shared = lock(&made).take().ok_or_else(|| Error::failed("the camera opened without a session"))?;
+        let shared = lock(&made)
+            .take()
+            .ok_or_else(|| Error::failed("the camera opened without a session"))?;
         let info = shared.info.clone();
-        lock(&SESSIONS).get_or_insert_with(HashMap::new).insert(id, Arc::new(Session { shared, capture: Mutex::new(Some(capture)) }));
+        lock(&SESSIONS).get_or_insert_with(HashMap::new).insert(
+            id,
+            Arc::new(Session {
+                shared,
+                capture: Mutex::new(Some(capture)),
+            }),
+        );
         Ok(info)
     })
 }
@@ -207,9 +244,18 @@ pub unsafe extern "C" fn camera_open(request: *const u8, length: u32) -> u32 {
 /// preview leaves it or the session closes. 0; -1 when the session is closed; -2 when the surface
 /// is gone (destroyed, or its window closed), which stops the preview.
 #[unsafe(no_mangle)]
-pub extern "C" fn camera_target(session_id: u32, kind: u32, handle: u64, width: u32, height: u32, placement: u32) -> i32 {
+pub extern "C" fn camera_target(
+    session_id: u32,
+    kind: u32,
+    handle: u64,
+    width: u32,
+    height: u32,
+    placement: u32,
+) -> i32 {
     catch_unwind(|| {
-        let Ok(shared) = session(session_id) else { return -1 };
+        let Ok(shared) = session(session_id) else {
+            return -1;
+        };
         let kind = match kind {
             1 => TargetKind::Frames,
             2 => TargetKind::Panel,
@@ -218,13 +264,15 @@ pub extern "C" fn camera_target(session_id: u32, kind: u32, handle: u64, width: 
         };
         #[cfg(windows)]
         let keep: session::Keep = match (kind, runtime::get().target) {
-            (TargetKind::Panel, Some(target)) => match crate::windows::panel::PanelRef::of_surface(target, handle) {
-                Some(panel) => Some(Arc::new(panel)),
-                None => {
-                    shared.set_target(TargetSpec::NONE, None);
-                    return -2;
+            (TargetKind::Panel, Some(target)) => {
+                match crate::windows::panel::PanelRef::of_surface(target, handle) {
+                    Some(panel) => Some(Arc::new(panel)),
+                    None => {
+                        shared.set_target(TargetSpec::NONE, None);
+                        return -2;
+                    }
                 }
-            },
+            }
             _ => None,
         };
         #[cfg(not(windows))]
@@ -239,7 +287,17 @@ pub extern "C" fn camera_target(session_id: u32, kind: u32, handle: u64, width: 
             1 => Some(true),
             _ => None,
         };
-        shared.set_target(TargetSpec { kind, handle, width, height, fit, mirror }, keep);
+        shared.set_target(
+            TargetSpec {
+                kind,
+                handle,
+                width,
+                height,
+                fit,
+                mirror,
+            },
+            keep,
+        );
         0
     })
     .unwrap_or(-1)
@@ -250,7 +308,9 @@ pub extern "C" fn camera_target(session_id: u32, kind: u32, handle: u64, width: 
 #[unsafe(no_mangle)]
 pub extern "C" fn camera_rotation(session_id: u32, degrees: u32) -> i32 {
     catch_unwind(|| {
-        let Ok(shared) = session(session_id) else { return -1 };
+        let Ok(shared) = session(session_id) else {
+            return -1;
+        };
         shared.set_rotation(degrees);
         0
     })
@@ -261,19 +321,42 @@ pub extern "C" fn camera_rotation(session_id: u32, degrees: u32) -> i32 {
 /// sensor took them, upright (and mirrored when `mirror` is 1) through EXIF Orientation. The
 /// result's bytes are the file.
 #[unsafe(no_mangle)]
-pub extern "C" fn camera_photo(session_id: u32, format: u32, quality: u32, mirror: u32, timeout_ms: u32) -> u32 {
+pub extern "C" fn camera_photo(
+    session_id: u32,
+    format: u32,
+    quality: u32,
+    mirror: u32,
+    timeout_ms: u32,
+) -> u32 {
     let result = catch_unwind(|| -> types::Result<Vec<u8>> {
         let shared = session(session_id)?;
         let frame = shared.next_frame(Duration::from_millis(u64::from(timeout_ms.max(1))))?;
-        let rotation = session::upright_rotation(shared.info.orientation, shared.info.facing, shared.rotation());
+        let rotation = session::upright_rotation(
+            shared.info.orientation,
+            shared.info.facing,
+            shared.rotation(),
+        );
         let mirror = mirror == 1;
-        let format = if format == 1 { encode::PhotoFormat::Png } else { encode::PhotoFormat::Jpeg };
-        encode::photo(&frame.image(), format, quality.clamp(1, 100) as u8, rotation, mirror).map_err(Error::failed)
+        let format = if format == 1 {
+            encode::PhotoFormat::Png
+        } else {
+            encode::PhotoFormat::Jpeg
+        };
+        encode::photo(
+            &frame.image(),
+            format,
+            quality.clamp(1, 100) as u8,
+            rotation,
+            mirror,
+        )
+        .map_err(Error::failed)
     });
     store(match result {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(error)) => Err(serde_json::to_vec(&error).unwrap_or_default()),
-        Err(panic) => Err(serde_json::to_vec(&Error::failed(panic_message(&panic))).unwrap_or_default()),
+        Err(panic) => {
+            Err(serde_json::to_vec(&Error::failed(panic_message(&panic))).unwrap_or_default())
+        }
     })
 }
 
@@ -290,12 +373,21 @@ fn default_bitrate(width: u32, height: u32) -> u32 {
 /// # Safety
 /// `path` points to `length` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn camera_record_start(session_id: u32, path: *const u8, length: u32, bitrate: u32) -> u32 {
+pub unsafe extern "C" fn camera_record_start(
+    session_id: u32,
+    path: *const u8,
+    length: u32,
+    bitrate: u32,
+) -> u32 {
     // SAFETY: the caller's promise.
     let path = String::from_utf8_lossy(unsafe { slice(path, length) }).into_owned();
     json_result(|| {
         let info = session(session_id)?.info.clone();
-        let bitrate = if bitrate == 0 { default_bitrate(info.width, info.height) } else { bitrate.max(100_000) };
+        let bitrate = if bitrate == 0 {
+            default_bitrate(info.width, info.height)
+        } else {
+            bitrate.max(100_000)
+        };
         with_capture(session_id, |capture| capture.record_start(&path, bitrate))?;
         Ok(serde_json::json!({}))
     })
@@ -335,14 +427,29 @@ pub extern "C" fn camera_pause(session_id: u32, paused: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn camera_stats(session_id: u32, out: *mut u8) -> i32 {
     catch_unwind(|| {
-        let Ok(shared) = session(session_id) else { return -1 };
+        let Ok(shared) = session(session_id) else {
+            return -1;
+        };
         if out.is_null() {
             return -2;
         }
         let stats = shared.stats();
-        let values = [stats.frames as f64, stats.presented as f64, stats.failed as f64, stats.uptime_ms, stats.idle_ms, f64::from(u8::from(stats.ended))];
+        let values = [
+            stats.frames as f64,
+            stats.presented as f64,
+            stats.failed as f64,
+            stats.uptime_ms,
+            stats.idle_ms,
+            f64::from(u8::from(stats.ended)),
+        ];
         // SAFETY: the caller's promise.
-        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), out, std::mem::size_of_val(&values)) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr().cast::<u8>(),
+                out,
+                std::mem::size_of_val(&values),
+            )
+        };
         0
     })
     .unwrap_or(-1)
@@ -352,7 +459,9 @@ pub unsafe extern "C" fn camera_stats(session_id: u32, out: *mut u8) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn camera_close(session_id: u32) -> u32 {
     json_result(|| {
-        let session = lock(&SESSIONS).as_mut().and_then(|sessions| sessions.remove(&session_id));
+        let session = lock(&SESSIONS)
+            .as_mut()
+            .and_then(|sessions| sessions.remove(&session_id));
         if let Some(session) = session {
             // After a recording call on it returns; dropped outside every lock: it joins the capture thread.
             let capture = lock(&session.capture).take();
@@ -367,7 +476,10 @@ pub extern "C" fn camera_close(session_id: u32) -> u32 {
 /// there is no such result.
 #[unsafe(no_mangle)]
 pub extern "C" fn camera_result_size(handle: u32) -> i64 {
-    match lock(&RESULTS).as_ref().and_then(|results| results.get(&handle)) {
+    match lock(&RESULTS)
+        .as_ref()
+        .and_then(|results| results.get(&handle))
+    {
         Some(Ok(bytes)) => bytes.len() as i64,
         Some(Err(bytes)) => -(bytes.len() as i64),
         None => 0,
@@ -382,8 +494,12 @@ pub extern "C" fn camera_result_size(handle: u32) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn camera_result_take(handle: u32, out: *mut u8, capacity: u32) -> i64 {
     let mut results = lock(&RESULTS);
-    let Some(results) = results.as_mut() else { return -1 };
-    let Some(result) = results.get(&handle) else { return -1 };
+    let Some(results) = results.as_mut() else {
+        return -1;
+    };
+    let Some(result) = results.get(&handle) else {
+        return -1;
+    };
     let bytes = match result {
         Ok(bytes) | Err(bytes) => bytes,
     };
@@ -420,8 +536,13 @@ mod tests {
             pixel_format: "nv12",
             recording: true,
         };
-        let session = Session { shared: Arc::new(Shared::new(info)), capture: Mutex::new(Some(capture)) };
-        lock(&SESSIONS).get_or_insert_with(HashMap::new).insert(id, Arc::new(session));
+        let session = Session {
+            shared: Arc::new(Shared::new(info)),
+            capture: Mutex::new(Some(capture)),
+        };
+        lock(&SESSIONS)
+            .get_or_insert_with(HashMap::new)
+            .insert(id, Arc::new(session));
         id
     }
 
@@ -446,7 +567,13 @@ mod tests {
 
         fn record_stop(&mut self) -> types::Result<Recording> {
             self.work();
-            Ok(Recording { path: "clip.mp4".into(), frames: 1, duration_ms: 0.0, width: 64, height: 48 })
+            Ok(Recording {
+                path: "clip.mp4".into(),
+                frames: 1,
+                duration_ms: 0.0,
+                width: 64,
+                height: 48,
+            })
         }
     }
 
@@ -454,11 +581,18 @@ mod tests {
     fn the_js_thread_calls_never_wait_for_an_encoder() {
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
-        let id = insert(Box::new(SlowEncoder { entered: entered_tx, release: release_rx }));
+        let id = insert(Box::new(SlowEncoder {
+            entered: entered_tx,
+            release: release_rx,
+        }));
         for stop in [false, true] {
             let call = std::thread::spawn(move || {
                 // SAFETY: a path of 8 readable bytes.
-                if stop { camera_record_stop(id) } else { unsafe { camera_record_start(id, c"clip.mp4".as_ptr().cast(), 8, 0) } }
+                if stop {
+                    camera_record_stop(id)
+                } else {
+                    unsafe { camera_record_start(id, c"clip.mp4".as_ptr().cast(), 8, 0) }
+                }
             });
             entered.recv().unwrap();
             let (answered_tx, answered) = mpsc::channel();
@@ -466,12 +600,22 @@ mod tests {
                 let mut stats = [0u8; 48];
                 // SAFETY: 48 writable bytes.
                 let stats = unsafe { camera_stats(id, stats.as_mut_ptr()) };
-                answered_tx.send((camera_target(id, 0, 0, 0, 0, 2 << 8), camera_rotation(id, 90), stats)).unwrap();
+                answered_tx
+                    .send((
+                        camera_target(id, 0, 0, 0, 0, 2 << 8),
+                        camera_rotation(id, 90),
+                        stats,
+                    ))
+                    .unwrap();
             });
             // A watchdog, not a wait: the calls answer at once unless they wait for the encoder.
             let answer = answered.recv_timeout(Duration::from_secs(10));
             release.send(()).unwrap();
-            assert_eq!(answer, Ok((0, 0, 0)), "camera_target, camera_rotation and camera_stats waited for the encoder (stop: {stop})");
+            assert_eq!(
+                answer,
+                Ok((0, 0, 0)),
+                "camera_target, camera_rotation and camera_stats waited for the encoder (stop: {stop})"
+            );
             assert!(camera_result_size(call.join().unwrap()) > 0);
         }
         camera_close(id);
@@ -479,7 +623,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_panel_is_the_librarys_own_from_camera_target_until_the_preview_leaves_it_or_the_session_closes() {
+    fn a_panel_is_the_librarys_own_from_camera_target_until_the_preview_leaves_it_or_the_session_closes()
+     {
         use std::ffi::c_void;
         use std::sync::atomic::{AtomicI32, AtomicUsize};
         struct Idle;
@@ -508,22 +653,42 @@ mod tests {
             unsafe { add_ref(panel) };
             panel as *mut c_void
         }
-        let vtable = [uncalled as *const () as usize, add_ref as *const () as usize, release as *const () as usize, uncalled as *const () as usize];
+        let vtable = [
+            uncalled as *const () as usize,
+            add_ref as *const () as usize,
+            release as *const () as usize,
+            uncalled as *const () as usize,
+        ];
         let panel = [vtable.as_ptr() as usize];
         PANEL.store(panel.as_ptr() as usize, Ordering::SeqCst);
-        runtime::set(runtime::Runtime { target: Some(target), ..runtime::get() });
+        runtime::set(runtime::Runtime {
+            target: Some(target),
+            ..runtime::get()
+        });
         let references = || REFERENCES.load(Ordering::SeqCst);
 
         let id = insert(Box::new(Idle));
         assert_eq!(camera_target(id, 2, LIVE, 320, 240, 2 << 8), 0);
         assert_eq!(references(), 2, "held before the next frame");
         assert_eq!(camera_target(id, 2, LIVE, 640, 480, 2 << 8), 0);
-        assert_eq!(references(), 2, "one reference however often it is targeted");
+        assert_eq!(
+            references(),
+            2,
+            "one reference however often it is targeted"
+        );
         assert_eq!(camera_target(id, 0, 0, 0, 0, 2 << 8), 0);
         assert_eq!(references(), 1, "released when the preview stops");
         assert_eq!(camera_target(id, 2, LIVE, 320, 240, 2 << 8), 0);
-        assert_eq!(camera_target(id, 2, LIVE + 1, 320, 240, 2 << 8), -2, "a surface that is gone");
-        assert_eq!(references(), 1, "released when the preview moves to a surface that is gone");
+        assert_eq!(
+            camera_target(id, 2, LIVE + 1, 320, 240, 2 << 8),
+            -2,
+            "a surface that is gone"
+        );
+        assert_eq!(
+            references(),
+            1,
+            "released when the preview moves to a surface that is gone"
+        );
         assert_eq!(camera_target(id, 2, LIVE, 320, 240, 2 << 8), 0);
         camera_close(id);
         assert_eq!(references(), 1, "released when the session closes");

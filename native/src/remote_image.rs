@@ -287,8 +287,7 @@ mod disk {
         file.extend_from_slice(body);
         let write = WRITES.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!("{}.{}-{write}.tmp", stem(url), std::process::id()));
-        if std::fs::write(&temp, file).is_err() || std::fs::rename(&temp, path(dir, url)).is_err()
-        {
+        if std::fs::write(&temp, file).is_err() || std::fs::rename(&temp, path(dir, url)).is_err() {
             let _ = std::fs::remove_file(&temp);
         }
         // Listing the directory costs per file; trim once per batch of writes.
@@ -405,7 +404,13 @@ fn fetch_cached(dir: Option<&std::path::Path>, url: &str, now: u64) -> Result<Ve
     };
     let (vary, date, age) = (header("vary"), header("date"), header("age"));
     let keep = |dir: &std::path::Path, stored: Stored, body: &[u8]| {
-        match Policy::of(&stored, vary.as_deref(), date.as_deref(), age.as_deref(), now) {
+        match Policy::of(
+            &stored,
+            vary.as_deref(),
+            date.as_deref(),
+            age.as_deref(),
+            now,
+        ) {
             Some(policy) => {
                 let meta = disk::Meta {
                     expiry: now.saturating_add(policy.fresh_for),
@@ -427,7 +432,11 @@ fn fetch_cached(dir: Option<&std::path::Path>, url: &str, now: u64) -> Result<Ve
         if let Some(dir) = dir
             && entry.meta.stored.named_by(&fields)
         {
-            keep(dir, entry.meta.stored.clone().updated_by(fields), &entry.body);
+            keep(
+                dir,
+                entry.meta.stored.clone().updated_by(fields),
+                &entry.body,
+            );
         }
         return Ok(entry.body.clone());
     }
@@ -500,18 +509,28 @@ mod tests {
     #[test]
     fn the_headers_say_how_long_a_response_is_reused_and_how_it_is_confirmed() {
         use super::{Policy, Stored};
-        let stored = |cache_control: Option<&str>, expires: Option<&str>, etag: Option<&str>| {
-            Stored {
+        let stored =
+            |cache_control: Option<&str>, expires: Option<&str>, etag: Option<&str>| Stored {
                 cache_control: cache_control.map(str::to_string),
                 expires: expires.map(str::to_string),
                 etag: etag.map(str::to_string),
                 last_modified: None,
-            }
-        };
+            };
         let policy = |cache_control, expires, date, etag| {
-            Policy::of(&stored(cache_control, expires, etag), None, date, None, 1_000)
+            Policy::of(
+                &stored(cache_control, expires, etag),
+                None,
+                date,
+                None,
+                1_000,
+            )
         };
-        let fresh = |fresh_for, stale_ok| Some(Policy { fresh_for, stale_ok });
+        let fresh = |fresh_for, stale_ok| {
+            Some(Policy {
+                fresh_for,
+                stale_ok,
+            })
+        };
         assert_eq!(
             policy(Some("public, max-age=86400"), None, None, None),
             fresh(86400, true)
@@ -550,17 +569,32 @@ mod tests {
             policy(Some("max-age=5"), Some(expires), Some(date), None),
             fresh(5, true)
         );
-        assert_eq!(policy(None, Some("0"), None, Some("\"v1\"")), fresh(0, true));
+        assert_eq!(
+            policy(None, Some("0"), None, Some("\"v1\"")),
+            fresh(0, true)
+        );
         // The age it arrives with counts against its lifetime: `Age`, or how long ago its
         // `Date` is (1970-01-01 00:16:20 is 980 s, 20 s before now), whichever is more.
         let minute = stored(Some("max-age=60"), None, None);
         let at_980 = Some("Thu, 01 Jan 1970 00:16:20 GMT");
-        assert_eq!(Policy::of(&minute, None, None, Some("50"), 1_000), fresh(10, true));
-        assert_eq!(Policy::of(&minute, None, at_980, None, 1_000), fresh(40, true));
-        assert_eq!(Policy::of(&minute, None, at_980, Some("30"), 1_000), fresh(30, true));
+        assert_eq!(
+            Policy::of(&minute, None, None, Some("50"), 1_000),
+            fresh(10, true)
+        );
+        assert_eq!(
+            Policy::of(&minute, None, at_980, None, 1_000),
+            fresh(40, true)
+        );
+        assert_eq!(
+            Policy::of(&minute, None, at_980, Some("30"), 1_000),
+            fresh(30, true)
+        );
         assert_eq!(Policy::of(&minute, None, None, Some("90"), 1_000), None);
         // `Vary: *` matches no later request; a list of fields does (the requests never change).
-        assert_eq!(Policy::of(&minute, Some("Accept-Encoding, *"), None, None, 1_000), None);
+        assert_eq!(
+            Policy::of(&minute, Some("Accept-Encoding, *"), None, None, 1_000),
+            None
+        );
         assert_eq!(
             Policy::of(&minute, Some("Accept-Encoding"), None, None, 1_000),
             fresh(60, true)
@@ -678,7 +712,8 @@ mod tests {
 
     #[cfg(feature = "net")]
     fn cache_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("tarve-http-cache-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tarve-http-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -688,22 +723,38 @@ mod tests {
     fn a_304_updates_the_kept_headers_it_carries_and_keeps_the_others() {
         let dir = cache_dir("merge");
         let (tiles, _tile_server) = scripted_server(vec![
-            response("200 OK", "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n", "tile"),
+            response(
+                "200 OK",
+                "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n",
+                "tile",
+            ),
             response("304 Not Modified", "ETag: \"v1\"\r\n", ""),
             response("200 OK", "Cache-Control: max-age=60\r\n", "newer"),
         ]);
         let (stricts, strict_server) = scripted_server(vec![
-            response("200 OK", "Cache-Control: no-cache\r\nETag: \"n1\"\r\n", "strict"),
+            response(
+                "200 OK",
+                "Cache-Control: no-cache\r\nETag: \"n1\"\r\n",
+                "strict",
+            ),
             response("304 Not Modified", "ETag: \"n1\"\r\n", ""),
         ]);
         let (tile, strict) = (format!("{tiles}/tile.png"), format!("{stricts}/strict.png"));
         let fetch = |url: &str, now: u64| super::fetch_cached(Some(&dir), url, now);
         assert_eq!(fetch(&tile, 1_000).unwrap(), b"tile");
-        assert_eq!(fetch(&tile, 2_000).unwrap(), b"tile", "stale: confirmed by a 304");
+        assert_eq!(
+            fetch(&tile, 2_000).unwrap(),
+            b"tile",
+            "stale: confirmed by a 304"
+        );
         // The 304 said nothing of how long: the kept max-age=60 counts from it, no request.
         assert_eq!(fetch(&tile, 2_059).unwrap(), b"tile");
         assert_eq!(fetch(&strict, 1_000).unwrap(), b"strict");
-        assert_eq!(fetch(&strict, 1_001).unwrap(), b"strict", "no-cache: confirmed by a 304");
+        assert_eq!(
+            fetch(&strict, 1_001).unwrap(),
+            b"strict",
+            "no-cache: confirmed by a 304"
+        );
         assert_eq!(strict_server.join().unwrap().len(), 2);
         // That server is gone: the kept no-cache still keeps it from showing unconfirmed.
         let offline = fetch(&strict, 1_002);
@@ -716,10 +767,26 @@ mod tests {
     fn a_304_naming_another_response_updates_nothing() {
         let dir = cache_dir("other");
         let (origin, server) = scripted_server(vec![
-            response("200 OK", "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n", "one"),
-            response("304 Not Modified", "Cache-Control: max-age=600\r\nETag: \"v2\"\r\n", ""),
-            response("304 Not Modified", "Cache-Control: max-age=600\r\nETag: W/\"v2\"\r\n", ""),
-            response("200 OK", "Cache-Control: max-age=60\r\nETag: \"v3\"\r\n", "three"),
+            response(
+                "200 OK",
+                "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n",
+                "one",
+            ),
+            response(
+                "304 Not Modified",
+                "Cache-Control: max-age=600\r\nETag: \"v2\"\r\n",
+                "",
+            ),
+            response(
+                "304 Not Modified",
+                "Cache-Control: max-age=600\r\nETag: W/\"v2\"\r\n",
+                "",
+            ),
+            response(
+                "200 OK",
+                "Cache-Control: max-age=60\r\nETag: \"v3\"\r\n",
+                "three",
+            ),
         ]);
         let url = format!("{origin}/tile.png");
         let fetch = |now: u64| super::fetch_cached(Some(&dir), &url, now);
@@ -730,7 +797,11 @@ mod tests {
         assert_eq!(fetch(2_002).unwrap(), b"three");
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 4);
-        assert!(requests[3].contains("if-none-match: \"v1\""), "{}", requests[3]);
+        assert!(
+            requests[3].contains("if-none-match: \"v1\""),
+            "{}",
+            requests[3]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -741,8 +812,16 @@ mod tests {
         let other_app = dir.clone();
         let (origin, _server) = scripted_server_with(
             vec![
-                response("200 OK", "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n", "one"),
-                response("304 Not Modified", "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n", ""),
+                response(
+                    "200 OK",
+                    "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n",
+                    "one",
+                ),
+                response(
+                    "304 Not Modified",
+                    "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n",
+                    "",
+                ),
             ],
             move |index, origin| {
                 if index == 1 {
@@ -780,7 +859,10 @@ mod tests {
         let earlier = super::disk::path(&dir, &url).with_extension("");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&earlier, format!("99999999999\n{url}\nold")).unwrap();
-        assert_eq!(super::fetch_cached(Some(&dir), &url, 1_000).unwrap(), b"new");
+        assert_eq!(
+            super::fetch_cached(Some(&dir), &url, 1_000).unwrap(),
+            b"new"
+        );
         assert_eq!(server.join().unwrap().len(), 1);
         assert!(!earlier.exists(), "{}", earlier.display());
         let _ = std::fs::remove_dir_all(&dir);
@@ -795,9 +877,15 @@ mod tests {
             response("200 OK", "Cache-Control: max-age=60\r\n", "new"),
         ]);
         let url = format!("{origin}/tile.png");
-        assert_eq!(super::fetch_cached(Some(&dir), &url, 1_000).unwrap(), b"old");
+        assert_eq!(
+            super::fetch_cached(Some(&dir), &url, 1_000).unwrap(),
+            b"old"
+        );
         // 50 s old on arrival and 30 s kept: past its 60 s.
-        assert_eq!(super::fetch_cached(Some(&dir), &url, 1_030).unwrap(), b"new");
+        assert_eq!(
+            super::fetch_cached(Some(&dir), &url, 1_030).unwrap(),
+            b"new"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -806,10 +894,22 @@ mod tests {
     fn a_response_the_cache_must_not_keep_replaces_the_kept_one_offline_too() {
         let dir = cache_dir("superseded");
         let (origin, server) = scripted_server(vec![
-            response("200 OK", "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n", "old"),
+            response(
+                "200 OK",
+                "Cache-Control: max-age=60\r\nETag: \"v1\"\r\n",
+                "old",
+            ),
             response("200 OK", "Cache-Control: no-store\r\n", "new"),
-            response("200 OK", "Cache-Control: max-age=60\r\nCache-Control: no-store\r\n", "split"),
-            response("200 OK", "Cache-Control: max-age=60\r\nVary: *\r\n", "varied"),
+            response(
+                "200 OK",
+                "Cache-Control: max-age=60\r\nCache-Control: no-store\r\n",
+                "split",
+            ),
+            response(
+                "200 OK",
+                "Cache-Control: max-age=60\r\nVary: *\r\n",
+                "varied",
+            ),
             response("200 OK", "Cache-Control: max-age=60\r\n", "again"),
         ]);
         let (tile, split, varied) = (

@@ -3247,7 +3247,9 @@ mod tests {
         );
         assert_eq!(
             event(request("volume", Action::Increment, None)),
-            Some(json!({"type":"accessibleAction","id":"volume","node":"volume","action":"increment"}))
+            Some(
+                json!({"type":"accessibleAction","id":"volume","node":"volume","action":"increment"})
+            )
         );
         assert_eq!(
             event(request("volume", Action::Click, None)),

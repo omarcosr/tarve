@@ -106,11 +106,7 @@ pub(super) fn extract_assets(
     let directory = files_dir.join("tarve-assets");
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     // Every file there is a copied asset, its temporaries of a copy whose process ended included.
-    crate::system_state::remove_left_temporaries(
-        &directory,
-        "",
-        crate::system_state::process_runs,
-    );
+    crate::system_state::remove_left_temporaries(&directory, "", crate::system_state::process_runs);
     let mut out = Vec::new();
     for entry in index {
         let Some(name) = entry["name"].as_str() else {

@@ -166,7 +166,10 @@ impl Buffer {
             bytesused: 0,
             flags: 0,
             field: 0,
-            timestamp: libc::timeval { tv_sec: 0, tv_usec: 0 },
+            timestamp: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
             timecode: Timecode::default(),
             sequence: 0,
             memory: MEMORY_MMAP,
@@ -243,7 +246,8 @@ fn text(bytes: &[u8]) -> String {
 }
 
 fn open_device(path: &str, nonblocking: bool) -> std::io::Result<OwnedFd> {
-    let path = CString::new(path).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let path =
+        CString::new(path).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let flags = libc::O_RDWR | libc::O_CLOEXEC | if nonblocking { libc::O_NONBLOCK } else { 0 };
     // SAFETY: a NUL-terminated path.
     let fd = unsafe { libc::open(path.as_ptr(), flags) };
@@ -271,18 +275,33 @@ fn nodes() -> Vec<String> {
 }
 
 fn pixel_of(fourcc: u32) -> Option<PixelFormat> {
-    PIXEL_FORMATS.iter().find(|(code, _)| *code == fourcc).map(|&(_, pixel)| pixel)
+    PIXEL_FORMATS
+        .iter()
+        .find(|(code, _)| *code == fourcc)
+        .map(|&(_, pixel)| pixel)
 }
 
 /// The frame rates of one size: each discrete one, or the top and bottom of a range.
 fn rates(fd: RawFd, fourcc: u32, width: u32, height: u32) -> Vec<f64> {
     let mut rates = Vec::new();
     for index in 0.. {
-        let mut interval = FrmIvalEnum { index, pixel_format: fourcc, width, height, ..Default::default() };
+        let mut interval = FrmIvalEnum {
+            index,
+            pixel_format: fourcc,
+            width,
+            height,
+            ..Default::default()
+        };
         if ioctl(fd, ENUM_FRAMEINTERVALS, &mut interval).is_err() {
             break;
         }
-        let rate = |num: u32, den: u32| if num > 0 { f64::from(den) / f64::from(num) } else { 0.0 };
+        let rate = |num: u32, den: u32| {
+            if num > 0 {
+                f64::from(den) / f64::from(num)
+            } else {
+                0.0
+            }
+        };
         if interval.kind == FRMIVAL_TYPE_DISCRETE {
             rates.push(rate(interval.interval[0], interval.interval[1]));
         } else {
@@ -299,22 +318,41 @@ fn rates(fd: RawFd, fourcc: u32, width: u32, height: u32) -> Vec<f64> {
 fn modes(fd: RawFd) -> Vec<Mode> {
     let mut modes = Vec::new();
     for index in 0.. {
-        let mut desc = FmtDesc { index, kind: BUF_TYPE_VIDEO_CAPTURE, ..Default::default() };
+        let mut desc = FmtDesc {
+            index,
+            kind: BUF_TYPE_VIDEO_CAPTURE,
+            ..Default::default()
+        };
         if ioctl(fd, ENUM_FMT, &mut desc).is_err() {
             break;
         }
-        let Some(pixel) = pixel_of(desc.pixelformat) else { continue };
+        let Some(pixel) = pixel_of(desc.pixelformat) else {
+            continue;
+        };
         for size_index in 0.. {
-            let mut size = FrmSizeEnum { index: size_index, pixel_format: desc.pixelformat, ..Default::default() };
+            let mut size = FrmSizeEnum {
+                index: size_index,
+                pixel_format: desc.pixelformat,
+                ..Default::default()
+            };
             if ioctl(fd, ENUM_FRAMESIZES, &mut size).is_err() {
                 break;
             }
             // Stepwise or continuous: the largest size stands for the range.
-            let (width, height) = if size.kind == FRMSIZE_TYPE_DISCRETE { (size.size[0], size.size[1]) } else { (size.size[1], size.size[4]) };
+            let (width, height) = if size.kind == FRMSIZE_TYPE_DISCRETE {
+                (size.size[0], size.size[1])
+            } else {
+                (size.size[1], size.size[4])
+            };
             let rates = rates(fd, desc.pixelformat, width, height);
             // A driver that lists no rate runs at its own: 0, unknown.
             for fps in if rates.is_empty() { vec![0.0] } else { rates } {
-                modes.push(Mode { width, height, fps, pixel });
+                modes.push(Mode {
+                    width,
+                    height,
+                    fps,
+                    pixel,
+                });
             }
             if size.kind != FRMSIZE_TYPE_DISCRETE {
                 break;
@@ -328,7 +366,11 @@ fn modes(fd: RawFd) -> Vec<Mode> {
 fn describe(fd: RawFd) -> Option<(String, Vec<Mode>)> {
     let mut caps = Capability::default();
     ioctl(fd, QUERYCAP, &mut caps).ok()?;
-    let device_caps = if caps.capabilities & CAP_DEVICE_CAPS != 0 { caps.device_caps } else { caps.capabilities };
+    let device_caps = if caps.capabilities & CAP_DEVICE_CAPS != 0 {
+        caps.device_caps
+    } else {
+        caps.capabilities
+    };
     if device_caps & CAP_VIDEO_CAPTURE == 0 || device_caps & CAP_STREAMING == 0 {
         return None;
     }
@@ -358,7 +400,10 @@ impl Backend for V4l2 {
             }
         }
         if devices.is_empty() && denied {
-            return Err(Error::new(ErrorCode::Permission, "no access to /dev/video* (the user is not in the video group)"));
+            return Err(Error::new(
+                ErrorCode::Permission,
+                "no access to /dev/video* (the user is not in the video group)",
+            ));
         }
         Ok(devices)
     }
@@ -367,15 +412,27 @@ impl Backend for V4l2 {
         // File permissions decide; there is nothing to ask.
         let paths = nodes();
         let denied = !paths.is_empty()
-            && paths.iter().all(|path| open_device(path, true).is_err_and(|error| error.raw_os_error() == Some(libc::EACCES)));
-        Ok(if denied { Permission::Denied } else { Permission::Granted })
+            && paths.iter().all(|path| {
+                open_device(path, true)
+                    .is_err_and(|error| error.raw_os_error() == Some(libc::EACCES))
+            });
+        Ok(if denied {
+            Permission::Denied
+        } else {
+            Permission::Granted
+        })
     }
 
     fn recording(&self) -> bool {
         false
     }
 
-    fn open(&self, device: &Device, mode: Mode, session: &dyn Fn(Mode) -> Arc<Shared>) -> Result<Box<dyn Capture>> {
+    fn open(
+        &self,
+        device: &Device,
+        mode: Mode,
+        session: &dyn Fn(Mode) -> Arc<Shared>,
+    ) -> Result<Box<dyn Capture>> {
         let stream = Stream::start(&device.id, mode)?;
         let shared = session(stream.mode);
         let (wake_read, wake_write) = pipe()?;
@@ -386,7 +443,11 @@ impl Backend for V4l2 {
                 move || stream.run(&shared, &wake_read)
             })
             .map_err(|error| Error::failed(error.to_string()))?;
-        Ok(Box::new(V4l2Capture { shared, wake: wake_write, thread: Some(thread) }))
+        Ok(Box::new(V4l2Capture {
+            shared,
+            wake: wake_write,
+            thread: Some(thread),
+        }))
     }
 }
 
@@ -394,7 +455,10 @@ fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: two writable descriptors.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(Error::failed(format!("pipe: {}", std::io::Error::last_os_error())));
+        return Err(Error::failed(format!(
+            "pipe: {}",
+            std::io::Error::last_os_error()
+        )));
     }
     // SAFETY: descriptors this call opened.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
@@ -429,55 +493,109 @@ unsafe impl Send for Stream {}
 
 impl Stream {
     fn start(path: &str, mode: Mode) -> Result<Stream> {
-        let fourcc = PIXEL_FORMATS.iter().find(|(_, pixel)| *pixel == mode.pixel).map(|&(code, _)| code).ok_or_else(|| Error::new(ErrorCode::Unsupported, "no V4L2 code for this pixel format"))?;
+        let fourcc = PIXEL_FORMATS
+            .iter()
+            .find(|(_, pixel)| *pixel == mode.pixel)
+            .map(|&(code, _)| code)
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Unsupported, "no V4L2 code for this pixel format")
+            })?;
         let fd = open_device(path, false).map_err(|error| open_error(error, path))?;
         let raw = fd.as_raw_fd();
         let fail = |what: &'static str| {
             move |error: std::io::Error| {
-                let code = if error.raw_os_error() == Some(libc::EBUSY) { ErrorCode::Busy } else { ErrorCode::Failed };
+                let code = if error.raw_os_error() == Some(libc::EBUSY) {
+                    ErrorCode::Busy
+                } else {
+                    ErrorCode::Failed
+                };
                 Error::new(code, format!("{path}: {what}: {error}"))
             }
         };
         let mut format = Format {
             kind: BUF_TYPE_VIDEO_CAPTURE,
-            fmt: FormatUnion { pix: PixFormat { width: mode.width, height: mode.height, pixelformat: fourcc, field: FIELD_NONE, ..Default::default() } },
+            fmt: FormatUnion {
+                pix: PixFormat {
+                    width: mode.width,
+                    height: mode.height,
+                    pixelformat: fourcc,
+                    field: FIELD_NONE,
+                    ..Default::default()
+                },
+            },
         };
         ioctl(raw, S_FMT, &mut format).map_err(fail("VIDIOC_S_FMT"))?;
         // SAFETY: the driver filled the pix member for a capture type.
         let pix = unsafe { format.fmt.pix };
         if pix.pixelformat != fourcc {
-            return Err(Error::new(ErrorCode::Unsupported, format!("{path} does not stream {}", mode.pixel.name())));
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!("{path} does not stream {}", mode.pixel.name()),
+            ));
         }
         let mut fps = mode.fps;
         if mode.fps > 0.0 {
             let mut parm = StreamParm {
                 kind: BUF_TYPE_VIDEO_CAPTURE,
-                capture: CaptureParm { timeperframe: [1000, (mode.fps * 1000.0).round() as u32], ..Default::default() },
+                capture: CaptureParm {
+                    timeperframe: [1000, (mode.fps * 1000.0).round() as u32],
+                    ..Default::default()
+                },
                 raw: [0; 160],
             };
             // Drivers without frame rate control refuse it and run at their own rate.
             if ioctl(raw, S_PARM, &mut parm).is_ok() && parm.capture.timeperframe[0] > 0 {
-                fps = f64::from(parm.capture.timeperframe[1]) / f64::from(parm.capture.timeperframe[0]);
+                fps = f64::from(parm.capture.timeperframe[1])
+                    / f64::from(parm.capture.timeperframe[0]);
             }
         }
-        let mut request = RequestBuffers { count: BUFFERS, kind: BUF_TYPE_VIDEO_CAPTURE, memory: MEMORY_MMAP, ..Default::default() };
+        let mut request = RequestBuffers {
+            count: BUFFERS,
+            kind: BUF_TYPE_VIDEO_CAPTURE,
+            memory: MEMORY_MMAP,
+            ..Default::default()
+        };
         ioctl(raw, REQBUFS, &mut request).map_err(fail("VIDIOC_REQBUFS"))?;
         let mut stream = Stream {
             fd,
             maps: Vec::new(),
-            mode: Mode { width: pix.width, height: pix.height, fps, pixel: mode.pixel },
+            mode: Mode {
+                width: pix.width,
+                height: pix.height,
+                fps,
+                pixel: mode.pixel,
+            },
             stride: pix.bytesperline as usize,
-            range: if pix.quantization == QUANTIZATION_FULL_RANGE { Range::Full } else { Range::Limited },
+            range: if pix.quantization == QUANTIZATION_FULL_RANGE {
+                Range::Full
+            } else {
+                Range::Limited
+            },
         };
         for index in 0..request.count {
             let mut buffer = Buffer::new(index);
             ioctl(raw, QUERYBUF, &mut buffer).map_err(fail("VIDIOC_QUERYBUF"))?;
             // SAFETY: mapping the driver's buffer at the offset it gave.
-            let address = unsafe { libc::mmap(std::ptr::null_mut(), buffer.length as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, raw, buffer.offset as libc::off_t) };
+            let address = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    buffer.length as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    raw,
+                    buffer.offset as libc::off_t,
+                )
+            };
             if address == libc::MAP_FAILED {
-                return Err(Error::failed(format!("{path}: mmap: {}", std::io::Error::last_os_error())));
+                return Err(Error::failed(format!(
+                    "{path}: mmap: {}",
+                    std::io::Error::last_os_error()
+                )));
             }
-            stream.maps.push(Mapping { address, length: buffer.length as usize });
+            stream.maps.push(Mapping {
+                address,
+                length: buffer.length as usize,
+            });
             ioctl(raw, QBUF, &mut buffer).map_err(fail("VIDIOC_QBUF"))?;
         }
         let mut kind = BUF_TYPE_VIDEO_CAPTURE as i32;
@@ -490,14 +608,28 @@ impl Stream {
         let mut presenters = Presenters::default();
         let mut mjpeg = Mjpeg::default();
         loop {
-            let mut fds = [libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            let mut fds = [
+                libc::pollfd {
+                    fd: raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
             // SAFETY: two pollfds; no timeout: a frame or the wake pipe ends the wait.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
             if ready < 0 {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                shared.end(Error::failed(format!("poll: {}", std::io::Error::last_os_error())));
+                shared.end(Error::failed(format!(
+                    "poll: {}",
+                    std::io::Error::last_os_error()
+                )));
                 return;
             }
             if fds[1].revents != 0 || shared.stop.load(Ordering::Acquire) {
@@ -512,18 +644,49 @@ impl Stream {
                 if error.raw_os_error() == Some(libc::EAGAIN) {
                     continue;
                 }
-                shared.end(Error::new(if error.raw_os_error() == Some(libc::ENODEV) { ErrorCode::NotFound } else { ErrorCode::Failed }, format!("VIDIOC_DQBUF: {error}")));
+                shared.end(Error::new(
+                    if error.raw_os_error() == Some(libc::ENODEV) {
+                        ErrorCode::NotFound
+                    } else {
+                        ErrorCode::Failed
+                    },
+                    format!("VIDIOC_DQBUF: {error}"),
+                ));
                 return;
             }
             if let Some(map) = self.maps.get(buffer.index as usize) {
                 // SAFETY: the dequeued buffer's mapping, which the driver leaves alone until queued back.
-                let bytes = unsafe { std::slice::from_raw_parts(map.address.cast::<u8>(), (buffer.bytesused as usize).min(map.length)) };
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        map.address.cast::<u8>(),
+                        (buffer.bytesused as usize).min(map.length),
+                    )
+                };
                 if self.mode.pixel == PixelFormat::Mjpeg {
                     if let Some((width, height, rgb)) = mjpeg.decode(bytes) {
-                        shared.frame(&Image { width, height, planes: Planes::Rgb24 { data: rgb, stride: width as usize * 3 }, range: Range::Full }, &mut presenters);
+                        shared.frame(
+                            &Image {
+                                width,
+                                height,
+                                planes: Planes::Rgb24 {
+                                    data: rgb,
+                                    stride: width as usize * 3,
+                                },
+                                range: Range::Full,
+                            },
+                            &mut presenters,
+                        );
                     }
                 } else if let Some(planes) = planes(self.mode, (bytes, self.stride), None) {
-                    shared.frame(&Image { width: self.mode.width, height: self.mode.height, planes, range: self.range }, &mut presenters);
+                    shared.frame(
+                        &Image {
+                            width: self.mode.width,
+                            height: self.mode.height,
+                            planes,
+                            range: self.range,
+                        },
+                        &mut presenters,
+                    );
                 }
             }
             if let Err(error) = ioctl(raw, QBUF, &mut buffer) {

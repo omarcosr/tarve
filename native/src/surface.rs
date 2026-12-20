@@ -1449,7 +1449,10 @@ mod tests {
             "announced once"
         );
         let frames: u64 = events[0]["handle"].as_str().unwrap().parse().unwrap();
-        assert!(tarve_surface_target(frames).is_null(), "frames have no panel");
+        assert!(
+            tarve_surface_target(frames).is_null(),
+            "frames have no panel"
+        );
         let events = surfaces.sync(
             vec![("anim".into(), [0, 0, 10, 10], false, false)],
             1.0,
@@ -1604,7 +1607,11 @@ mod tests {
         assert_eq!(references(), 2);
 
         surfaces.sync(vec![], 1.0, Host::Composition);
-        assert_eq!(references(), 1, "the element is gone, the producer's reference is not");
+        assert_eq!(
+            references(),
+            1,
+            "the element is gone, the producer's reference is not"
+        );
         assert!(unsafe { panel.SetSwapChain(std::ptr::null_mut()) }.is_ok());
         assert!(tarve_surface_target(handle).is_null());
     }

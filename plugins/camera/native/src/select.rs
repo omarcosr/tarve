@@ -39,7 +39,12 @@ fn pixel_cost(pixel: PixelFormat) -> f64 {
 /// The mode closest to `width`×`height` at `fps`: the size first (one smaller than asked for costs
 /// more than one larger), then a rate below the one asked for (much more than one above), then the
 /// pixel format's decoding cost. A size given alone keeps its aspect ratio's other side free.
-pub fn mode(modes: &[Mode], width: Option<u32>, height: Option<u32>, fps: Option<f64>) -> Option<Mode> {
+pub fn mode(
+    modes: &[Mode],
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f64>,
+) -> Option<Mode> {
     let (want_w, want_h) = match (width, height) {
         (Some(w), Some(h)) => (f64::from(w.max(1)), f64::from(h.max(1))),
         (Some(w), None) => (f64::from(w.max(1)), f64::from(w.max(1)) * 9.0 / 16.0),
@@ -64,7 +69,10 @@ pub fn mode(modes: &[Mode], width: Option<u32>, height: Option<u32>, fps: Option
         };
         size + rate + pixel_cost(mode.pixel)
     };
-    modes.iter().copied().min_by(|a, b| cost(a).total_cmp(&cost(b)))
+    modes
+        .iter()
+        .copied()
+        .min_by(|a, b| cost(a).total_cmp(&cost(b)))
 }
 
 #[cfg(test)]
@@ -73,33 +81,64 @@ mod tests {
     use crate::types::Facing;
 
     fn m(width: u32, height: u32, fps: f64, pixel: PixelFormat) -> Mode {
-        Mode { width, height, fps, pixel }
+        Mode {
+            width,
+            height,
+            fps,
+            pixel,
+        }
     }
 
     #[test]
     fn exact_size_and_rate_win() {
-        let modes = [m(640, 480, 30.0, PixelFormat::Yuyv), m(1280, 720, 30.0, PixelFormat::Nv12), m(1920, 1080, 30.0, PixelFormat::Nv12)];
-        assert_eq!(mode(&modes, Some(1920), Some(1080), Some(30.0)), Some(modes[2]));
+        let modes = [
+            m(640, 480, 30.0, PixelFormat::Yuyv),
+            m(1280, 720, 30.0, PixelFormat::Nv12),
+            m(1920, 1080, 30.0, PixelFormat::Nv12),
+        ];
+        assert_eq!(
+            mode(&modes, Some(1920), Some(1080), Some(30.0)),
+            Some(modes[2])
+        );
         assert_eq!(mode(&modes, None, None, None), Some(modes[1]));
         assert_eq!(mode(&modes, Some(640), Some(480), None), Some(modes[0]));
     }
 
     #[test]
     fn uncompressed_wins_at_the_same_size_and_rate() {
-        let modes = [m(1280, 720, 30.0, PixelFormat::Mjpeg), m(1280, 720, 30.0, PixelFormat::Yuyv), m(1280, 720, 30.0, PixelFormat::Nv12)];
-        assert_eq!(mode(&modes, Some(1280), Some(720), Some(30.0)).unwrap().pixel, PixelFormat::Nv12);
+        let modes = [
+            m(1280, 720, 30.0, PixelFormat::Mjpeg),
+            m(1280, 720, 30.0, PixelFormat::Yuyv),
+            m(1280, 720, 30.0, PixelFormat::Nv12),
+        ];
+        assert_eq!(
+            mode(&modes, Some(1280), Some(720), Some(30.0))
+                .unwrap()
+                .pixel,
+            PixelFormat::Nv12
+        );
     }
 
     #[test]
     fn a_full_rate_mjpeg_beats_a_slow_uncompressed_mode() {
         // UVC webcams: 1080p as YUYV only at 5 fps, MJPEG at 30.
-        let modes = [m(1920, 1080, 5.0, PixelFormat::Yuyv), m(1920, 1080, 30.0, PixelFormat::Mjpeg), m(1280, 720, 10.0, PixelFormat::Yuyv)];
-        assert_eq!(mode(&modes, Some(1920), Some(1080), Some(30.0)), Some(modes[1]));
+        let modes = [
+            m(1920, 1080, 5.0, PixelFormat::Yuyv),
+            m(1920, 1080, 30.0, PixelFormat::Mjpeg),
+            m(1280, 720, 10.0, PixelFormat::Yuyv),
+        ];
+        assert_eq!(
+            mode(&modes, Some(1920), Some(1080), Some(30.0)),
+            Some(modes[1])
+        );
     }
 
     #[test]
     fn a_larger_size_beats_a_smaller_one_equally_far() {
-        let modes = [m(960, 540, 30.0, PixelFormat::Nv12), m(1600, 900, 30.0, PixelFormat::Nv12)];
+        let modes = [
+            m(960, 540, 30.0, PixelFormat::Nv12),
+            m(1600, 900, 30.0, PixelFormat::Nv12),
+        ];
         // 1200x675: 960x540 is nearer in area (0.64x against 1.78x) but smaller than asked for.
         assert_eq!(mode(&modes, Some(1200), Some(675), None), Some(modes[1]));
     }
@@ -108,15 +147,55 @@ mod tests {
     fn devices_by_id_else_the_preferred_facing_else_the_first() {
         let device = |id: &str, facing| Device::with_modes(id.into(), id.into(), facing, 0, vec![]);
         let devices = [device("a", Facing::Back), device("b", Facing::Front)];
-        let request = |device: Option<&str>, facing| OpenRequest { device: device.map(String::from), facing, ..Default::default() };
-        assert_eq!(super::device(&devices, &request(Some("b"), None)).unwrap().id, "b");
-        assert_eq!(super::device(&devices, &request(None, Some(Facing::Front))).unwrap().id, "b");
-        assert_eq!(super::device(&devices, &request(None, None)).unwrap().id, "a");
-        assert_eq!(super::device(&devices, &request(Some("z"), None)).unwrap_err().code, ErrorCode::NotFound);
+        let request = |device: Option<&str>, facing| OpenRequest {
+            device: device.map(String::from),
+            facing,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::device(&devices, &request(Some("b"), None))
+                .unwrap()
+                .id,
+            "b"
+        );
+        assert_eq!(
+            super::device(&devices, &request(None, Some(Facing::Front)))
+                .unwrap()
+                .id,
+            "b"
+        );
+        assert_eq!(
+            super::device(&devices, &request(None, None)).unwrap().id,
+            "a"
+        );
+        assert_eq!(
+            super::device(&devices, &request(Some("z"), None))
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
         // A preference: no external camera, so the first.
-        assert_eq!(super::device(&devices, &request(None, Some(Facing::External))).unwrap().id, "a");
+        assert_eq!(
+            super::device(&devices, &request(None, Some(Facing::External)))
+                .unwrap()
+                .id,
+            "a"
+        );
         // A desktop with only a webcam, asked for the back camera.
-        assert_eq!(super::device(&[device("usb", Facing::External)], &request(None, Some(Facing::Back))).unwrap().id, "usb");
-        assert_eq!(super::device(&[], &request(None, Some(Facing::Back))).unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(
+            super::device(
+                &[device("usb", Facing::External)],
+                &request(None, Some(Facing::Back))
+            )
+            .unwrap()
+            .id,
+            "usb"
+        );
+        assert_eq!(
+            super::device(&[], &request(None, Some(Facing::Back)))
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
     }
 }

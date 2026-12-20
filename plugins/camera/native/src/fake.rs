@@ -14,12 +14,27 @@ use std::time::{Duration, Instant};
 pub struct Fake;
 
 /// Studio-range BT.601 YUV of the quadrants, in upright order, and of the bar.
-pub const QUADRANTS: [[u8; 3]; 4] = [[81, 90, 240], [145, 54, 34], [41, 240, 110], [235, 128, 128]];
+pub const QUADRANTS: [[u8; 3]; 4] = [
+    [81, 90, 240],
+    [145, 54, 34],
+    [41, 240, 110],
+    [235, 128, 128],
+];
 const BAR: [u8; 3] = [16, 128, 128];
 
 fn modes() -> Vec<Mode> {
-    let mode = |width, height, fps| Mode { width, height, fps, pixel: PixelFormat::Nv12 };
-    vec![mode(1920, 1080, 30.0), mode(1280, 720, 30.0), mode(1280, 720, 15.0), mode(640, 480, 30.0)]
+    let mode = |width, height, fps| Mode {
+        width,
+        height,
+        fps,
+        pixel: PixelFormat::Nv12,
+    };
+    vec![
+        mode(1920, 1080, 30.0),
+        mode(1280, 720, 30.0),
+        mode(1280, 720, 15.0),
+        mode(640, 480, 30.0),
+    ]
 }
 
 impl Backend for Fake {
@@ -29,9 +44,21 @@ impl Backend for Fake {
 
     fn list(&self) -> Result<Vec<Device>> {
         Ok(vec![
-            Device::with_modes("fake:front".into(), "Fake front camera".into(), Facing::Front, 0, modes()),
+            Device::with_modes(
+                "fake:front".into(),
+                "Fake front camera".into(),
+                Facing::Front,
+                0,
+                modes(),
+            ),
             // Mounted as phones mount their back sensor: its picture turns 90° to stand upright.
-            Device::with_modes("fake:back".into(), "Fake back camera".into(), Facing::Back, 90, modes()),
+            Device::with_modes(
+                "fake:back".into(),
+                "Fake back camera".into(),
+                Facing::Back,
+                90,
+                modes(),
+            ),
         ])
     }
 
@@ -43,7 +70,12 @@ impl Backend for Fake {
         false
     }
 
-    fn open(&self, device: &Device, mode: Mode, session: &dyn Fn(Mode) -> Arc<Shared>) -> Result<Box<dyn Capture>> {
+    fn open(
+        &self,
+        device: &Device,
+        mode: Mode,
+        session: &dyn Fn(Mode) -> Arc<Shared>,
+    ) -> Result<Box<dyn Capture>> {
         let shared = session(mode);
         let orientation = device.orientation;
         let thread = std::thread::Builder::new()
@@ -53,7 +85,10 @@ impl Backend for Fake {
                 move || run(&shared, mode, orientation)
             })
             .map_err(|error| crate::types::Error::failed(error.to_string()))?;
-        Ok(Box::new(FakeCapture { shared, thread: Some(thread) }))
+        Ok(Box::new(FakeCapture {
+            shared,
+            thread: Some(thread),
+        }))
     }
 }
 
@@ -89,7 +124,11 @@ fn upright(x: u32, y: u32, width: u32, height: u32, orientation: u32) -> (usize,
 /// The color of sensor pixel (x, y) with the bar at `bar` (0..1 of the upright width).
 fn color(x: u32, y: u32, width: u32, height: u32, orientation: u32, bar: f64) -> [u8; 3] {
     let (quadrant, at) = upright(x, y, width, height, orientation);
-    if quadrant == 3 && (at - bar).abs() < 0.02 { BAR } else { QUADRANTS[quadrant] }
+    if quadrant == 3 && (at - bar).abs() < 0.02 {
+        BAR
+    } else {
+        QUADRANTS[quadrant]
+    }
 }
 
 /// The frame's planes for bar position `bar`.
@@ -110,7 +149,11 @@ fn paint(y: &mut [u8], uv: &mut [u8], width: u32, height: u32, orientation: u32,
 /// Moves the bar from `from` to `to`: only the luma of the two stripes changes (the bar and the
 /// white quadrant share their chroma), so a moving frame costs a few thousand pixels, not all.
 fn move_bar(y: &mut [u8], width: u32, height: u32, orientation: u32, from: f64, to: f64) {
-    let (uw, uh) = if orientation % 180 == 90 { (height, width) } else { (width, height) };
+    let (uw, uh) = if orientation % 180 == 90 {
+        (height, width)
+    } else {
+        (width, height)
+    };
     for bar in [from, to] {
         let x0 = ((bar - 0.03) * f64::from(uw)).floor().max(0.0) as u32;
         let x1 = (((bar + 0.03) * f64::from(uw)).ceil() as u32).min(uw);
@@ -146,7 +189,17 @@ fn run(shared: &Shared, mode: Mode, orientation: u32) {
             move_bar(&mut y, width, height, orientation, painted_bar, bar);
             painted_bar = bar;
         }
-        let image = Image { width, height, planes: Planes::Nv12 { y: &y, y_stride: width as usize, uv: &uv, uv_stride: width as usize }, range: Range::Limited };
+        let image = Image {
+            width,
+            height,
+            planes: Planes::Nv12 {
+                y: &y,
+                y_stride: width as usize,
+                uv: &uv,
+                uv_stride: width as usize,
+            },
+            range: Range::Limited,
+        };
         shared.frame(&image, &mut presenters);
         next += period;
         let now = Instant::now();
@@ -170,12 +223,39 @@ mod tests {
         let mut y = vec![0; (width * height) as usize];
         let mut uv = vec![0; (width * height / 2) as usize];
         paint(&mut y, &mut uv, width, height, orientation, 0.75);
-        let image = Image { width, height, planes: Planes::Nv12 { y: &y, y_stride: 64, uv: &uv, uv_stride: 64 }, range: Range::Limited };
+        let image = Image {
+            width,
+            height,
+            planes: Planes::Nv12 {
+                y: &y,
+                y_stride: 64,
+                uv: &uv,
+                uv_stride: 64,
+            },
+            range: Range::Limited,
+        };
         let rotation = upright_rotation(orientation, Facing::Back, 0);
-        let (tw, th) = if rotation % 180 == 90 { (height, width) } else { (width, height) };
+        let (tw, th) = if rotation % 180 == 90 {
+            (height, width)
+        } else {
+            (width, height)
+        };
         let mut out = vec![0; (tw * th * 4) as usize];
-        let mut target = Target { data: &mut out, width: tw, height: th, stride: tw as usize * 4, order: Order::Rgba };
-        Scaler::default().draw(&image, Placement { rotation, ..Placement::IDENTITY }, &mut target);
+        let mut target = Target {
+            data: &mut out,
+            width: tw,
+            height: th,
+            stride: tw as usize * 4,
+            order: Order::Rgba,
+        };
+        Scaler::default().draw(
+            &image,
+            Placement {
+                rotation,
+                ..Placement::IDENTITY
+            },
+            &mut target,
+        );
         [(1, 1), (3, 1), (1, 3), (3, 3)]
             .iter()
             .map(|&(qx, qy)| {
@@ -203,11 +283,29 @@ mod tests {
     fn quadrants_stand_upright_once_turned() {
         for orientation in [0, 90, 180, 270] {
             let colors = upright_colors(orientation);
-            let near = |actual: [u8; 3], expected: [u8; 3]| actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3);
-            assert!(near(colors[0], [255, 0, 0]), "{orientation}: top left {:?}", colors[0]);
-            assert!(near(colors[1], [0, 255, 0]) || colors[1][1] > 240 && colors[1][0] < 10, "{orientation}: top right {:?}", colors[1]);
-            assert!(near(colors[2], [0, 0, 255]) || colors[2][2] > 240 && colors[2][0] < 10, "{orientation}: bottom left {:?}", colors[2]);
-            assert!(near(colors[3], [255, 255, 255]), "{orientation}: bottom right {:?}", colors[3]);
+            let near = |actual: [u8; 3], expected: [u8; 3]| {
+                actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3)
+            };
+            assert!(
+                near(colors[0], [255, 0, 0]),
+                "{orientation}: top left {:?}",
+                colors[0]
+            );
+            assert!(
+                near(colors[1], [0, 255, 0]) || colors[1][1] > 240 && colors[1][0] < 10,
+                "{orientation}: top right {:?}",
+                colors[1]
+            );
+            assert!(
+                near(colors[2], [0, 0, 255]) || colors[2][2] > 240 && colors[2][0] < 10,
+                "{orientation}: bottom left {:?}",
+                colors[2]
+            );
+            assert!(
+                near(colors[3], [255, 255, 255]),
+                "{orientation}: bottom right {:?}",
+                colors[3]
+            );
         }
     }
 }

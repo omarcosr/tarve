@@ -683,7 +683,10 @@ pub(crate) fn with_keys(entry: &str, keys: &[(&str, &str)]) -> String {
 
 /// A file beside `path` for one write to rename over it, its own among every process's writes:
 /// processes of one app (Android's app and background job) write the same files at once.
-#[cfg_attr(not(any(target_os = "linux", target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub(crate) fn temporary_beside(path: &std::path::Path) -> std::path::PathBuf {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().unwrap_or_default().to_string_lossy();

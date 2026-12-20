@@ -109,26 +109,39 @@ struct Pulse {
     threaded_wait: unsafe extern "C" fn(*mut c_void),
     threaded_signal: unsafe extern "C" fn(*mut c_void, c_int),
     context_new: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
-    context_connect: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *const c_void) -> c_int,
+    context_connect:
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *const c_void) -> c_int,
     context_set_state_callback: unsafe extern "C" fn(*mut c_void, NotifyCallback, *mut c_void),
     context_get_state: unsafe extern "C" fn(*mut c_void) -> c_int,
     context_errno: unsafe extern "C" fn(*mut c_void) -> c_int,
     context_disconnect: unsafe extern "C" fn(*mut c_void),
     context_unref: unsafe extern "C" fn(*mut c_void),
-    context_get_server_info: unsafe extern "C" fn(*mut c_void, ServerInfoCallback, *mut c_void) -> *mut c_void,
-    context_get_source_info_list: unsafe extern "C" fn(*mut c_void, SourceInfoCallback, *mut c_void) -> *mut c_void,
-    context_set_subscribe_callback: unsafe extern "C" fn(*mut c_void, SubscribeCallback, *mut c_void),
-    context_subscribe: unsafe extern "C" fn(*mut c_void, c_int, *const c_void, *mut c_void) -> *mut c_void,
-    stream_new: unsafe extern "C" fn(*mut c_void, *const c_char, *const SampleSpec, *const c_void) -> *mut c_void,
+    context_get_server_info:
+        unsafe extern "C" fn(*mut c_void, ServerInfoCallback, *mut c_void) -> *mut c_void,
+    context_get_source_info_list:
+        unsafe extern "C" fn(*mut c_void, SourceInfoCallback, *mut c_void) -> *mut c_void,
+    context_set_subscribe_callback:
+        unsafe extern "C" fn(*mut c_void, SubscribeCallback, *mut c_void),
+    context_subscribe:
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_void, *mut c_void) -> *mut c_void,
+    stream_new: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *const SampleSpec,
+        *const c_void,
+    ) -> *mut c_void,
     stream_set_state_callback: unsafe extern "C" fn(*mut c_void, NotifyCallback, *mut c_void),
     stream_set_read_callback: unsafe extern "C" fn(*mut c_void, RequestCallback, *mut c_void),
-    stream_connect_record: unsafe extern "C" fn(*mut c_void, *const c_char, *const BufferAttr, c_int) -> c_int,
+    stream_connect_record:
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const BufferAttr, c_int) -> c_int,
     stream_get_state: unsafe extern "C" fn(*mut c_void) -> c_int,
     stream_peek: unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut usize) -> c_int,
     stream_drop: unsafe extern "C" fn(*mut c_void) -> c_int,
-    stream_cork: unsafe extern "C" fn(*mut c_void, c_int, SuccessCallback, *mut c_void) -> *mut c_void,
+    stream_cork:
+        unsafe extern "C" fn(*mut c_void, c_int, SuccessCallback, *mut c_void) -> *mut c_void,
     stream_flush: unsafe extern "C" fn(*mut c_void, SuccessCallback, *mut c_void) -> *mut c_void,
-    stream_update_timing_info: unsafe extern "C" fn(*mut c_void, SuccessCallback, *mut c_void) -> *mut c_void,
+    stream_update_timing_info:
+        unsafe extern "C" fn(*mut c_void, SuccessCallback, *mut c_void) -> *mut c_void,
     stream_get_latency: unsafe extern "C" fn(*mut c_void, *mut u64, *mut c_int) -> c_int,
     stream_get_buffer_attr: unsafe extern "C" fn(*mut c_void) -> *const BufferAttr,
     stream_disconnect: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -160,14 +173,20 @@ fn load() -> Result<Pulse, Error> {
         // SAFETY: a library handle and a NUL-terminated name.
         let address = unsafe { libc::dlsym(handle, name.as_ptr()) };
         if address.is_null() {
-            return Err(unavailable(format!("The PulseAudio library lacks {}", name.to_string_lossy())));
+            return Err(unavailable(format!(
+                "The PulseAudio library lacks {}",
+                name.to_string_lossy()
+            )));
         }
         // SAFETY: T is a function pointer, the size of an address, with the symbol's signature.
         Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
     }
     macro_rules! symbol {
         ($handle:expr, $name:literal) => {
-            function($handle, &CString::new($name).expect("symbol names hold no NUL"))?
+            function(
+                $handle,
+                &CString::new($name).expect("symbol names hold no NUL"),
+            )?
         };
     }
     Ok(Pulse {
@@ -228,7 +247,9 @@ impl Pulse {
         let text = if text.is_null() {
             format!("error {code}")
         } else {
-            unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
         };
         let kind = match code {
             PA_ERR_ACCESS => "denied",
@@ -245,7 +266,11 @@ impl Pulse {
         // SAFETY: a live context.
         let code = unsafe { (self.context_errno)(context) };
         let error = self.error(code, what);
-        if code == PA_ERR_CONNECTIONREFUSED || error.code == "failed" { unavailable(error.message) } else { error }
+        if code == PA_ERR_CONNECTIONREFUSED || error.code == "failed" {
+            unavailable(error.message)
+        } else {
+            error
+        }
     }
 }
 
@@ -270,8 +295,18 @@ impl Connection {
                 (pa.mainloop_free)(mainloop);
                 return Err(Error::new("failed", "pa_context_new failed"));
             }
-            let connection = Connection { pa, mainloop, context };
-            if (pa.context_connect)(context, std::ptr::null(), PA_CONTEXT_NOAUTOSPAWN, std::ptr::null()) < 0 {
+            let connection = Connection {
+                pa,
+                mainloop,
+                context,
+            };
+            if (pa.context_connect)(
+                context,
+                std::ptr::null(),
+                PA_CONTEXT_NOAUTOSPAWN,
+                std::ptr::null(),
+            ) < 0
+            {
                 return Err(connection.failure("No PulseAudio or PipeWire server"));
             }
             loop {
@@ -324,7 +359,11 @@ impl Drop for Connection {
 }
 
 unsafe fn string(value: *const c_char) -> Option<String> {
-    (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+    (!value.is_null()).then(|| {
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 #[derive(Default)]
@@ -342,7 +381,12 @@ unsafe extern "C" fn on_server(_: *mut c_void, info: *const ServerInfo, user: *m
     }
 }
 
-unsafe extern "C" fn on_source(_: *mut c_void, info: *const SourceInfo, end: c_int, user: *mut c_void) {
+unsafe extern "C" fn on_source(
+    _: *mut c_void,
+    info: *const SourceInfo,
+    end: c_int,
+    user: *mut c_void,
+) {
     if end != 0 {
         return;
     }
@@ -368,8 +412,14 @@ pub fn devices() -> Result<Vec<DeviceInfo>, Error> {
     let user = (&raw mut listing).cast::<c_void>();
     // SAFETY: the callbacks run inside wait(), while `listing` lives.
     unsafe {
-        connection.wait((pa.context_get_server_info)(connection.context, on_server, user), "Reading the server")?;
-        connection.wait((pa.context_get_source_info_list)(connection.context, on_source, user), "Listing sources")?;
+        connection.wait(
+            (pa.context_get_server_info)(connection.context, on_server, user),
+            "Reading the server",
+        )?;
+        connection.wait(
+            (pa.context_get_source_info_list)(connection.context, on_source, user),
+            "Listing sources",
+        )?;
     }
     for device in &mut listing.list {
         device.is_default = listing.default.as_deref() == Some(device.id.as_str());
@@ -440,7 +490,9 @@ unsafe extern "C" fn on_stream_state(stream: *mut c_void, user: *mut c_void) {
     let callbacks = unsafe { &*user.cast::<Callbacks>() };
     // SAFETY: the stream and context live while their callbacks run.
     if unsafe { (callbacks.pa.stream_get_state)(stream) } == PA_STREAM_FAILED {
-        callbacks.shared.fault(unsafe { (callbacks.pa.context_errno)(callbacks.context) });
+        callbacks
+            .shared
+            .fault(unsafe { (callbacks.pa.context_errno)(callbacks.context) });
     }
     callbacks.wake();
 }
@@ -467,7 +519,9 @@ unsafe extern "C" fn on_read(stream: *mut c_void, _bytes: usize, user: *mut c_vo
                 // A hole: the server lost data.
                 callbacks.shared.glitch();
             } else {
-                callbacks.shared.push(std::slice::from_raw_parts(data.cast::<u8>(), bytes));
+                callbacks
+                    .shared
+                    .push(std::slice::from_raw_parts(data.cast::<u8>(), bytes));
             }
             (pa.stream_drop)(stream);
         }
@@ -489,7 +543,13 @@ fn ended(code: i32) -> Error {
 impl PulseStream {
     /// Connects a record stream to `device`, running: a missing device or a refused permission
     /// fails here, at open, and the source wakes up.
-    fn connect(pa: &'static Pulse, device: &CStr, spec: &SampleSpec, fragment: u32, shared: Arc<Shared>) -> Result<PulseStream, Error> {
+    fn connect(
+        pa: &'static Pulse,
+        device: &CStr,
+        spec: &SampleSpec,
+        fragment: u32,
+        shared: Arc<Shared>,
+    ) -> Result<PulseStream, Error> {
         // SAFETY: libpulse calls on objects this stream owns; Drop frees whatever was made.
         unsafe {
             let mainloop = (pa.threaded_new)();
@@ -507,11 +567,22 @@ impl PulseStream {
                 context,
                 stream: std::ptr::null_mut(),
                 running: false,
-                callbacks: Box::new(Callbacks { pa, mainloop, context, shared }),
+                callbacks: Box::new(Callbacks {
+                    pa,
+                    mainloop,
+                    context,
+                    shared,
+                }),
             };
             let user = stream.user();
             (pa.context_set_state_callback)(context, on_context_state, user);
-            if (pa.context_connect)(context, std::ptr::null(), PA_CONTEXT_NOAUTOSPAWN, std::ptr::null()) < 0 {
+            if (pa.context_connect)(
+                context,
+                std::ptr::null(),
+                PA_CONTEXT_NOAUTOSPAWN,
+                std::ptr::null(),
+            ) < 0
+            {
                 return Err(pa.failure(context, "No PulseAudio or PipeWire server"));
             }
             if (pa.threaded_start)(mainloop) < 0 {
@@ -528,22 +599,34 @@ impl PulseStream {
                     _ => (pa.threaded_wait)(mainloop),
                 }
             }
-            let record = (pa.stream_new)(context, c"Audio capture".as_ptr(), spec, std::ptr::null());
+            let record =
+                (pa.stream_new)(context, c"Audio capture".as_ptr(), spec, std::ptr::null());
             if record.is_null() {
                 return Err(pa.failure(context, "Opening the input device"));
             }
             stream.stream = record;
             (pa.stream_set_state_callback)(record, on_stream_state, user);
             (pa.stream_set_read_callback)(record, on_read, user);
-            let attr = BufferAttr { maxlength: u32::MAX, tlength: u32::MAX, prebuf: u32::MAX, minreq: u32::MAX, fragsize: fragment };
-            let flags = PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE;
+            let attr = BufferAttr {
+                maxlength: u32::MAX,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: fragment,
+            };
+            let flags = PA_STREAM_INTERPOLATE_TIMING
+                | PA_STREAM_AUTO_TIMING_UPDATE
+                | PA_STREAM_ADJUST_LATENCY
+                | PA_STREAM_DONT_MOVE;
             if (pa.stream_connect_record)(record, device.as_ptr(), &attr, flags) < 0 {
                 return Err(pa.failure(context, "Opening the input device"));
             }
             loop {
                 match (pa.stream_get_state)(record) {
                     PA_STREAM_READY => break,
-                    PA_STREAM_FAILED | PA_STREAM_TERMINATED => return Err(pa.failure(context, "Opening the input device")),
+                    PA_STREAM_FAILED | PA_STREAM_TERMINATED => {
+                        return Err(pa.failure(context, "Opening the input device"));
+                    }
                     _ => (pa.threaded_wait)(mainloop),
                 }
             }
@@ -575,9 +658,15 @@ impl PulseStream {
         let _locked = Locked::new(self.pa, self.mainloop);
         // SAFETY: the stream, under the mainloop's lock.
         unsafe {
-            self.finish((self.pa.stream_cork)(self.stream, c_int::from(cork), on_done, self.user()), "Corking the stream")?;
+            self.finish(
+                (self.pa.stream_cork)(self.stream, c_int::from(cork), on_done, self.user()),
+                "Corking the stream",
+            )?;
             if flush {
-                self.finish((self.pa.stream_flush)(self.stream, on_done, self.user()), "Flushing the stream")?;
+                self.finish(
+                    (self.pa.stream_flush)(self.stream, on_done, self.user()),
+                    "Flushing the stream",
+                )?;
             }
         }
         Ok(())
@@ -589,7 +678,9 @@ impl PulseStream {
         // SAFETY: the stream, under the mainloop's lock; the attributes live until it changes.
         unsafe {
             let attr = (self.pa.stream_get_buffer_attr)(self.stream);
-            let fragment = attr.as_ref().map_or(0, |attr| u64::from(attr.fragsize) / format.frame_bytes() as u64);
+            let fragment = attr.as_ref().map_or(0, |attr| {
+                u64::from(attr.fragsize) / format.frame_bytes() as u64
+            });
             let timing = (self.pa.stream_update_timing_info)(self.stream, on_done, self.user());
             let mut latency_us = 0u64;
             let mut negative = 0;
@@ -650,10 +741,16 @@ pub fn open(request: &Request, shared: Arc<Shared>) -> Result<Opened, Error> {
             .iter()
             .find(|device| device.is_default)
             .or_else(|| list.iter().find(|device| !device.monitor))
-            .ok_or_else(|| Error::new("not-found", "No microphone or other input device is connected"))?,
+            .ok_or_else(|| {
+                Error::new(
+                    "not-found",
+                    "No microphone or other input device is connected",
+                )
+            })?,
     };
     let format: Format = request.format(source.rate, source.channels)?;
-    let device = CString::new(source.id.clone()).map_err(|_| Error::new("invalid", "The device id holds a NUL"))?;
+    let device = CString::new(source.id.clone())
+        .map_err(|_| Error::new("invalid", "The device id holds a NUL"))?;
     let spec = SampleSpec {
         format: match format.sample {
             Sample::F32 => PA_SAMPLE_FLOAT32LE,
@@ -693,7 +790,9 @@ static WATCHER: Mutex<Option<Watcher>> = Mutex::new(None);
 unsafe extern "C" fn on_event(_: *mut c_void, event: c_int, _: u32, _: *mut c_void) {
     let facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
     let kind = event & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
-    if (facility == PA_SUBSCRIPTION_EVENT_SOURCE && kind != PA_SUBSCRIPTION_EVENT_CHANGE) || facility == PA_SUBSCRIPTION_EVENT_SERVER {
+    if (facility == PA_SUBSCRIPTION_EVENT_SOURCE && kind != PA_SUBSCRIPTION_EVENT_CHANGE)
+        || facility == PA_SUBSCRIPTION_EVENT_SERVER
+    {
         devices_changed();
     }
 }
@@ -701,7 +800,12 @@ unsafe extern "C" fn on_event(_: *mut c_void, event: c_int, _: u32, _: *mut c_vo
 pub fn watch(on: bool) -> Result<(), Error> {
     let mut watcher = lock(&WATCHER);
     if !on {
-        if let Some(Watcher { stop, mainloop, thread }) = watcher.take() {
+        if let Some(Watcher {
+            stop,
+            mainloop,
+            thread,
+        }) = watcher.take()
+        {
             stop.store(true, Ordering::Release);
             if let (Some(running), Ok(pa)) = (lock(&mainloop).as_ref(), pulse()) {
                 // SAFETY: the mainloop is alive while it is in the slot.
@@ -728,7 +832,11 @@ pub fn watch(on: bool) -> Result<(), Error> {
                     let pa = connection.pa;
                     // SAFETY: the callback runs inside this thread's iterations.
                     unsafe {
-                        (pa.context_set_subscribe_callback)(connection.context, on_event, std::ptr::null_mut());
+                        (pa.context_set_subscribe_callback)(
+                            connection.context,
+                            on_event,
+                            std::ptr::null_mut(),
+                        );
                         let operation = (pa.context_subscribe)(
                             connection.context,
                             PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SERVER,
@@ -750,18 +858,34 @@ pub fn watch(on: bool) -> Result<(), Error> {
                 let _ = ready.send(Ok(()));
                 while !stop.load(Ordering::Acquire) {
                     // SAFETY: this thread's own mainloop.
-                    if unsafe { (connection.pa.mainloop_iterate)(connection.mainloop, 1, std::ptr::null_mut()) } < 0 {
+                    if unsafe {
+                        (connection.pa.mainloop_iterate)(
+                            connection.mainloop,
+                            1,
+                            std::ptr::null_mut(),
+                        )
+                    } < 0
+                    {
                         break;
                     }
                 }
                 *lock(&slot) = None;
                 drop(connection);
             })
-            .map_err(|error| Error::new("failed", format!("Cannot start the device watcher: {error}")))?
+            .map_err(|error| {
+                Error::new(
+                    "failed",
+                    format!("Cannot start the device watcher: {error}"),
+                )
+            })?
     };
     subscribed
         .recv()
         .map_err(|_| Error::new("failed", "The device watcher ended"))??;
-    *watcher = Some(Watcher { stop, mainloop: slot, thread });
+    *watcher = Some(Watcher {
+        stop,
+        mainloop: slot,
+        thread,
+    });
     Ok(())
 }

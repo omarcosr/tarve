@@ -6817,9 +6817,7 @@ impl Tree {
     /// more, with the way down to it, recording them; the boxes come out as they were.
     pub fn layout_details(&mut self, ids: &[String]) -> serde_json::Map<String, Value> {
         let round = |value: f32| (f64::from(value) * 100.0).round() / 100.0;
-        let sides = |rect: taffy::geometry::Rect<f32>| {
-            json!({"top":round(rect.top),"right":round(rect.right),"bottom":round(rect.bottom),"left":round(rect.left)})
-        };
+        let sides = |rect: taffy::geometry::Rect<f32>| json!({"top":round(rect.top),"right":round(rect.right),"bottom":round(rect.bottom),"left":round(rect.left)});
         let mut boxes = self.layout_boxes(ids);
         for id in ids {
             let Some(layout_id) = self.entries.get(id).and_then(|entry| entry.layout_id) else {

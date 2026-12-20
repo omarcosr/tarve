@@ -44,13 +44,26 @@ unsafe extern "C" {
     fn AAudioStreamBuilder_setSharingMode(builder: *mut Builder, mode: i32);
     fn AAudioStreamBuilder_setPerformanceMode(builder: *mut Builder, mode: i32);
     fn AAudioStreamBuilder_setFramesPerDataCallback(builder: *mut Builder, frames: i32);
-    fn AAudioStreamBuilder_setDataCallback(builder: *mut Builder, callback: DataCallback, user: *mut c_void);
-    fn AAudioStreamBuilder_setErrorCallback(builder: *mut Builder, callback: ErrorCallback, user: *mut c_void);
+    fn AAudioStreamBuilder_setDataCallback(
+        builder: *mut Builder,
+        callback: DataCallback,
+        user: *mut c_void,
+    );
+    fn AAudioStreamBuilder_setErrorCallback(
+        builder: *mut Builder,
+        callback: ErrorCallback,
+        user: *mut c_void,
+    );
     fn AAudioStreamBuilder_openStream(builder: *mut Builder, stream: *mut *mut Stream) -> i32;
     fn AAudioStreamBuilder_delete(builder: *mut Builder) -> i32;
     fn AAudioStream_requestStart(stream: *mut Stream) -> i32;
     fn AAudioStream_requestStop(stream: *mut Stream) -> i32;
-    fn AAudioStream_waitForStateChange(stream: *mut Stream, from: i32, next: *mut i32, timeout_ns: i64) -> i32;
+    fn AAudioStream_waitForStateChange(
+        stream: *mut Stream,
+        from: i32,
+        next: *mut i32,
+        timeout_ns: i64,
+    ) -> i32;
     fn AAudioStream_getState(stream: *mut Stream) -> i32;
     fn AAudioStream_close(stream: *mut Stream) -> i32;
     fn AAudioStream_getSampleRate(stream: *mut Stream) -> i32;
@@ -63,10 +76,13 @@ unsafe extern "C" {
 
 fn failure(result: i32, context: &str) -> Error {
     // SAFETY: a static string for any result code.
-    let text = unsafe { std::ffi::CStr::from_ptr(AAudio_convertResultToText(result)) }.to_string_lossy();
+    let text =
+        unsafe { std::ffi::CStr::from_ptr(AAudio_convertResultToText(result)) }.to_string_lossy();
     let code = match result {
         AAUDIO_ERROR_DISCONNECTED => "disconnected",
-        AAUDIO_ERROR_INVALID_FORMAT | AAUDIO_ERROR_INVALID_RATE | AAUDIO_ERROR_ILLEGAL_ARGUMENT => "format",
+        AAUDIO_ERROR_INVALID_FORMAT | AAUDIO_ERROR_INVALID_RATE | AAUDIO_ERROR_ILLEGAL_ARGUMENT => {
+            "format"
+        }
         AAUDIO_ERROR_UNAVAILABLE | AAUDIO_ERROR_NO_SERVICE => "unavailable",
         _ => "failed",
     };
@@ -109,16 +125,27 @@ struct AAudio {
 // SAFETY: an AAudioStream may be controlled from any thread.
 unsafe impl Send for AAudio {}
 
-unsafe extern "C" fn on_data(_stream: *mut Stream, user: *mut c_void, data: *mut c_void, frames: i32) -> i32 {
+unsafe extern "C" fn on_data(
+    _stream: *mut Stream,
+    user: *mut c_void,
+    data: *mut c_void,
+    frames: i32,
+) -> i32 {
     // SAFETY: `user` is the Context, alive until the stream is closed; `data` holds `frames` frames.
     unsafe {
         let context = &*user.cast::<Context>();
         let xruns = AAudioStream_getXRunCount(context.stream);
-        if xruns > context.xruns.swap(xruns, std::sync::atomic::Ordering::Relaxed) {
+        if xruns
+            > context
+                .xruns
+                .swap(xruns, std::sync::atomic::Ordering::Relaxed)
+        {
             context.shared.glitch();
         }
         let bytes = frames.max(0) as usize * context.frame_bytes;
-        context.shared.push(std::slice::from_raw_parts(data.cast::<u8>(), bytes));
+        context
+            .shared
+            .push(std::slice::from_raw_parts(data.cast::<u8>(), bytes));
     }
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
@@ -141,7 +168,9 @@ impl AAudio {
         }
         let mut next = 0;
         // SAFETY: a live stream; waits at most 2 s for the transition.
-        let result = unsafe { AAudioStream_waitForStateChange(self.context.stream, from, &mut next, 2_000_000_000) };
+        let result = unsafe {
+            AAudioStream_waitForStateChange(self.context.stream, from, &mut next, 2_000_000_000)
+        };
         if result != AAUDIO_OK {
             return Err(failure(result, context));
         }
@@ -153,14 +182,28 @@ impl Device for AAudio {
     fn start(&mut self) -> Result<(), Error> {
         let stream = self.context.stream;
         // SAFETY: a live stream.
-        let (request, from) = unsafe { (AAudioStream_requestStart(stream), AAudioStream_getState(stream)) };
-        if from == AAUDIO_STREAM_STATE_STARTED { Ok(()) } else { self.settle(request, from, "Starting the input stream") }
+        let (request, from) = unsafe {
+            (
+                AAudioStream_requestStart(stream),
+                AAudioStream_getState(stream),
+            )
+        };
+        if from == AAUDIO_STREAM_STATE_STARTED {
+            Ok(())
+        } else {
+            self.settle(request, from, "Starting the input stream")
+        }
     }
 
     fn pause(&mut self) -> Result<(), Error> {
         let stream = self.context.stream;
         // SAFETY: a live stream. Input streams cannot pause: they stop, keeping the queued frames.
-        let (request, from) = unsafe { (AAudioStream_requestStop(stream), AAudioStream_getState(stream)) };
+        let (request, from) = unsafe {
+            (
+                AAudioStream_requestStop(stream),
+                AAudioStream_getState(stream),
+            )
+        };
         if from == AAUDIO_STREAM_STATE_STOPPED || from == AAUDIO_STREAM_STATE_PAUSED {
             Ok(())
         } else {
@@ -185,7 +228,13 @@ impl Drop for AAudio {
 
 pub fn open(request: &Request, shared: Arc<Shared>) -> Result<Opened, Error> {
     if request.device.as_deref().is_some_and(|id| id != DEFAULT_ID) {
-        return Err(Error::new("not-found", format!("No input device {}", request.device.as_deref().unwrap_or_default())));
+        return Err(Error::new(
+            "not-found",
+            format!(
+                "No input device {}",
+                request.device.as_deref().unwrap_or_default()
+            ),
+        ));
     }
     let mut builder = std::ptr::null_mut();
     // SAFETY: the builder is deleted on every path below.
@@ -194,14 +243,26 @@ pub fn open(request: &Request, shared: Arc<Shared>) -> Result<Opened, Error> {
         return Err(failure(result, "AAudio_createStreamBuilder"));
     }
     let sample = request.sample;
-    let mut context = Box::new(Context { shared, frame_bytes: 0, stream: std::ptr::null_mut(), xruns: Default::default() });
+    let mut context = Box::new(Context {
+        shared,
+        frame_bytes: 0,
+        stream: std::ptr::null_mut(),
+        xruns: Default::default(),
+    });
     let mut stream = std::ptr::null_mut();
     // SAFETY: a live builder; `context` outlives the stream (AAudio owns it as the callbacks' user data).
     let result = unsafe {
         AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
         AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
         AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-        AAudioStreamBuilder_setFormat(builder, if sample == Sample::F32 { AAUDIO_FORMAT_PCM_FLOAT } else { AAUDIO_FORMAT_PCM_I16 });
+        AAudioStreamBuilder_setFormat(
+            builder,
+            if sample == Sample::F32 {
+                AAUDIO_FORMAT_PCM_FLOAT
+            } else {
+                AAUDIO_FORMAT_PCM_I16
+            },
+        );
         if let Some(rate) = request.rate {
             AAudioStreamBuilder_setSampleRate(builder, rate as i32);
         }
@@ -230,15 +291,25 @@ pub fn open(request: &Request, shared: Arc<Shared>) -> Result<Opened, Error> {
         )
     };
     let device = AAudio { context };
-    let delivered = if format == AAUDIO_FORMAT_PCM_FLOAT { Sample::F32 } else { Sample::I16 };
+    let delivered = if format == AAUDIO_FORMAT_PCM_FLOAT {
+        Sample::F32
+    } else {
+        Sample::I16
+    };
     if delivered != sample {
-        return Err(Error::new("format", format!("The microphone delivers {} only", delivered.name())));
+        return Err(Error::new(
+            "format",
+            format!("The microphone delivers {} only", delivered.name()),
+        ));
     }
     let format: Format = request.format(rate, channels)?;
     if format.rate != rate || format.channels != channels {
         return Err(Error::new(
             "format",
-            format!("The microphone runs at {rate} Hz with {channels} channel(s), not {} Hz with {}", format.rate, format.channels),
+            format!(
+                "The microphone runs at {rate} Hz with {channels} channel(s), not {} Hz with {}",
+                format.rate, format.channels
+            ),
         ));
     }
     let mut device = device;

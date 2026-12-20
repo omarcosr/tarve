@@ -52,7 +52,18 @@ struct SpaHook {
 
 fn hook() -> Box<SpaHook> {
     let null = std::ptr::null_mut();
-    Box::new(SpaHook { link: SpaList { next: null, prev: null }, cb: SpaCallbacks { funcs: null, data: null }, removed: null, private: null })
+    Box::new(SpaHook {
+        link: SpaList {
+            next: null,
+            prev: null,
+        },
+        cb: SpaCallbacks {
+            funcs: null,
+            data: null,
+        },
+        removed: null,
+        private: null,
+    })
 }
 
 #[repr(C)]
@@ -196,10 +207,14 @@ unsafe fn lookup(props: *const SpaDict, key: &str) -> Option<String> {
     // SAFETY: the dict's items and their NUL-terminated strings.
     unsafe {
         let props = &*props;
-        (0..props.n_items as usize).map(|i| &*props.items.add(i)).find_map(|item| {
-            (!item.key.is_null() && !item.value.is_null() && CStr::from_ptr(item.key).to_bytes() == key.as_bytes())
+        (0..props.n_items as usize)
+            .map(|i| &*props.items.add(i))
+            .find_map(|item| {
+                (!item.key.is_null()
+                    && !item.value.is_null()
+                    && CStr::from_ptr(item.key).to_bytes() == key.as_bytes())
                 .then(|| CStr::from_ptr(item.value).to_string_lossy().into_owned())
-        })
+            })
     }
 }
 
@@ -240,14 +255,23 @@ fn library() -> std::result::Result<&'static Pw, String> {
     static PW: OnceLock<std::result::Result<Pw, String>> = OnceLock::new();
     PW.get_or_init(|| {
         // SAFETY: dlopen of PipeWire's client library; the handle stays open for the process.
-        let handle = unsafe { libc::dlopen(c"libpipewire-0.3.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let handle = unsafe {
+            libc::dlopen(
+                c"libpipewire-0.3.so.0".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            )
+        };
         if handle.is_null() {
             return Err("libpipewire-0.3.so.0 is not installed".into());
         }
         let symbol = |name: &CStr| -> std::result::Result<usize, String> {
             // SAFETY: a handle dlopen gave and a NUL-terminated name.
             let address = unsafe { libc::dlsym(handle, name.as_ptr()) };
-            if address.is_null() { Err(format!("libpipewire has no {}", name.to_string_lossy())) } else { Ok(address as usize) }
+            if address.is_null() {
+                Err(format!("libpipewire has no {}", name.to_string_lossy()))
+            } else {
+                Ok(address as usize)
+            }
         };
         macro_rules! load {
             ($name:literal) => {
@@ -292,7 +316,9 @@ fn library() -> std::result::Result<&'static Pw, String> {
 fn aligned(bytes: &[u8]) -> Vec<u64> {
     let mut words = vec![0u64; bytes.len().div_ceil(8)];
     // SAFETY: `words` holds at least `bytes.len()` bytes.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len())
+    };
     words
 }
 
@@ -327,12 +353,22 @@ unsafe extern "C" fn on_core_done(data: Ptr, id: u32, seq: c_int) {
     }
 }
 
-unsafe extern "C" fn on_core_error(data: Ptr, id: u32, _seq: c_int, res: c_int, message: *const c_char) {
+unsafe extern "C" fn on_core_error(
+    data: Ptr,
+    id: u32,
+    _seq: c_int,
+    res: c_int,
+    message: *const c_char,
+) {
     // SAFETY: as in on_core_done; `message` is null or NUL-terminated.
     unsafe {
         let state = &mut *(data as *mut CoreState);
         if id == PW_ID_CORE {
-            let text = if message.is_null() { format!("error {res}") } else { CStr::from_ptr(message).to_string_lossy().into_owned() };
+            let text = if message.is_null() {
+                format!("error {res}")
+            } else {
+                CStr::from_ptr(message).to_string_lossy().into_owned()
+            };
             state.error = Some(format!("PipeWire: {text}"));
             (state.pw.thread_loop_signal)(state.thread_loop, false);
         }
@@ -361,21 +397,42 @@ impl Remote {
             if thread_loop.is_null() {
                 return Err(Error::failed("PipeWire: no thread loop"));
             }
-            let context = (pw.context_new)((pw.thread_loop_get_loop)(thread_loop), std::ptr::null_mut(), 0);
+            let context = (pw.context_new)(
+                (pw.thread_loop_get_loop)(thread_loop),
+                std::ptr::null_mut(),
+                0,
+            );
             if context.is_null() {
                 (pw.thread_loop_destroy)(thread_loop);
                 return Err(Error::failed("PipeWire: no context"));
             }
-            let state = Box::new(CoreState { pw, thread_loop, pending: 0, done: false, error: None });
-            let mut remote = Remote { pw, thread_loop, context, core: std::ptr::null_mut(), state, core_hook: hook() };
+            let state = Box::new(CoreState {
+                pw,
+                thread_loop,
+                pending: 0,
+                done: false,
+                error: None,
+            });
+            let mut remote = Remote {
+                pw,
+                thread_loop,
+                context,
+                core: std::ptr::null_mut(),
+                state,
+                core_hook: hook(),
+            };
             if (pw.thread_loop_start)(thread_loop) < 0 {
                 return Err(Error::failed("PipeWire: the thread loop did not start"));
             }
             remote.lock();
-            remote.core = (pw.context_connect_fd)(context, fd.into_raw_fd(), std::ptr::null_mut(), 0);
+            remote.core =
+                (pw.context_connect_fd)(context, fd.into_raw_fd(), std::ptr::null_mut(), 0);
             if remote.core.is_null() {
                 remote.unlock();
-                return Err(Error::failed(format!("PipeWire: no connection ({})", std::io::Error::last_os_error())));
+                return Err(Error::failed(format!(
+                    "PipeWire: no connection ({})",
+                    std::io::Error::last_os_error()
+                )));
             }
             let (core, object) = methods::<CoreMethods>(remote.core);
             let data = (&mut *remote.state as *mut CoreState).cast();
@@ -408,7 +465,9 @@ impl Remote {
             return false;
         }
         // SAFETY: a live thread loop this thread locked.
-        unsafe { (self.pw.thread_loop_timed_wait)(self.thread_loop, left.as_secs().max(1) as c_int) };
+        unsafe {
+            (self.pw.thread_loop_timed_wait)(self.thread_loop, left.as_secs().max(1) as c_int)
+        };
         true
     }
 
@@ -423,7 +482,10 @@ impl Remote {
         while !self.state.done && self.state.error.is_none() {
             self.wait();
         }
-        self.state.error.clone().map_or(Ok(()), |error| Err(Error::failed(error)))
+        self.state
+            .error
+            .clone()
+            .map_or(Ok(()), |error| Err(Error::failed(error)))
     }
 
     fn list(&mut self) -> Result<Vec<Device>> {
@@ -445,18 +507,36 @@ impl Remote {
                 return Err(Error::failed("PipeWire: no registry"));
             }
             let (methods_of_registry, registry_object) = methods::<RegistryMethods>(registry);
-            (methods_of_registry.add_listener)(registry_object, &mut *registry_hook, &REGISTRY_EVENTS, (&mut *listing as *mut Listing).cast());
+            (methods_of_registry.add_listener)(
+                registry_object,
+                &mut *registry_hook,
+                &REGISTRY_EVENTS,
+                (&mut *listing as *mut Listing).cast(),
+            );
             let mut result = self.roundtrip();
             if result.is_ok() {
                 for node in &mut listing.nodes {
-                    node.proxy = (methods_of_registry.bind)(registry_object, node.global, c"PipeWire:Interface:Node".as_ptr(), PW_VERSION_NODE, 0);
+                    node.proxy = (methods_of_registry.bind)(
+                        registry_object,
+                        node.global,
+                        c"PipeWire:Interface:Node".as_ptr(),
+                        PW_VERSION_NODE,
+                        0,
+                    );
                     if node.proxy.is_null() {
                         continue;
                     }
                     let (node_methods, node_object) = methods::<NodeMethods>(node.proxy);
                     let data = (&mut **node as *mut Found).cast();
                     (node_methods.add_listener)(node_object, &mut *node.hook, &NODE_EVENTS, data);
-                    (node_methods.enum_params)(node_object, 0, pod::PARAM_ENUM_FORMAT, 0, u32::MAX, std::ptr::null());
+                    (node_methods.enum_params)(
+                        node_object,
+                        0,
+                        pod::PARAM_ENUM_FORMAT,
+                        0,
+                        u32::MAX,
+                        std::ptr::null(),
+                    );
                 }
                 result = self.roundtrip();
             }
@@ -472,7 +552,15 @@ impl Remote {
             .nodes
             .into_iter()
             .filter(|node| !node.modes.is_empty())
-            .map(|node| Device::with_modes(format!("pipewire:{}", node.serial), node.name, node.facing, node.orientation, node.modes))
+            .map(|node| {
+                Device::with_modes(
+                    format!("pipewire:{}", node.serial),
+                    node.name,
+                    node.facing,
+                    node.orientation,
+                    node.modes,
+                )
+            })
             .collect())
     }
 }
@@ -509,17 +597,38 @@ struct Found {
     modes: Vec<Mode>,
 }
 
-static REGISTRY_EVENTS: RegistryEvents = RegistryEvents { version: 0, global: Some(on_global), global_remove: None };
-static NODE_EVENTS: NodeEvents = NodeEvents { version: 0, info: None, param: Some(on_node_param) };
+static REGISTRY_EVENTS: RegistryEvents = RegistryEvents {
+    version: 0,
+    global: Some(on_global),
+    global_remove: None,
+};
+static NODE_EVENTS: NodeEvents = NodeEvents {
+    version: 0,
+    info: None,
+    param: Some(on_node_param),
+};
 
-unsafe extern "C" fn on_global(data: Ptr, id: u32, _permissions: u32, kind: *const c_char, _version: u32, props: *const SpaDict) {
+unsafe extern "C" fn on_global(
+    data: Ptr,
+    id: u32,
+    _permissions: u32,
+    kind: *const c_char,
+    _version: u32,
+    props: *const SpaDict,
+) {
     // SAFETY: the Listing this listener was added with, under the loop's lock; PipeWire's strings.
     unsafe {
         let listing = &mut *(data as *mut Listing);
-        if kind.is_null() || CStr::from_ptr(kind).to_bytes() != b"PipeWire:Interface:Node" || lookup(props, "media.class").as_deref() != Some("Video/Source") {
+        if kind.is_null()
+            || CStr::from_ptr(kind).to_bytes() != b"PipeWire:Interface:Node"
+            || lookup(props, "media.class").as_deref() != Some("Video/Source")
+        {
             return;
         }
-        let name = lookup(props, "node.description").or_else(|| lookup(props, "node.nick")).or_else(|| lookup(props, "node.name")).unwrap_or_else(|| format!("Camera {id}"));
+        let name = lookup(props, "node.description")
+            .or_else(|| lookup(props, "node.nick"))
+            .or_else(|| lookup(props, "node.name"))
+            .unwrap_or_else(|| format!("Camera {id}"));
         let facing = match lookup(props, "api.libcamera.location").as_deref() {
             Some("front") => Facing::Front,
             Some("back") => Facing::Back,
@@ -527,7 +636,10 @@ unsafe extern "C" fn on_global(data: Ptr, id: u32, _permissions: u32, kind: *con
             _ => Facing::Unknown,
         };
         // libcamera's Rotation is the counter-clockwise turn that stands the picture upright.
-        let rotation = lookup(props, "api.libcamera.rotation").and_then(|value| value.parse::<u32>().ok()).unwrap_or(0) % 360;
+        let rotation = lookup(props, "api.libcamera.rotation")
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0)
+            % 360;
         let serial = lookup(props, "object.serial").unwrap_or_else(|| id.to_string());
         listing.nodes.push(Box::new(Found {
             global: id,
@@ -542,7 +654,14 @@ unsafe extern "C" fn on_global(data: Ptr, id: u32, _permissions: u32, kind: *con
     }
 }
 
-unsafe extern "C" fn on_node_param(data: Ptr, _seq: c_int, id: u32, _index: u32, _next: u32, param: *const u8) {
+unsafe extern "C" fn on_node_param(
+    data: Ptr,
+    _seq: c_int,
+    id: u32,
+    _index: u32,
+    _next: u32,
+    param: *const u8,
+) {
     // SAFETY: the Found this listener was added with, under the loop's lock; a pod of PipeWire's.
     unsafe {
         let node = &mut *(data as *mut Found);
@@ -579,10 +698,20 @@ impl Backend for PipeWire {
         false
     }
 
-    fn open(&self, device: &Device, mode: Mode, session: &dyn Fn(Mode) -> Arc<Shared>) -> Result<Box<dyn Capture>> {
+    fn open(
+        &self,
+        device: &Device,
+        mode: Mode,
+        session: &dyn Fn(Mode) -> Arc<Shared>,
+    ) -> Result<Box<dyn Capture>> {
         let pw = library().map_err(Error::failed)?;
         let serial = device.id.strip_prefix("pipewire:").unwrap_or(&device.id);
-        let format = aligned(&pod::format(mode).ok_or_else(|| Error::new(ErrorCode::Unsupported, "PipeWire has no name for this pixel format"))?);
+        let format = aligned(&pod::format(mode).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "PipeWire has no name for this pixel format",
+            )
+        })?);
         let props = CString::new(format!("media.type=Video media.category=Capture media.role=Camera node.dont-fallback=true target.object={serial}"))
             .map_err(|_| Error::new(ErrorCode::NotFound, "bad camera id"))?;
         let remote = Remote::connect(pw, self.portal.remote()?)?;
@@ -599,20 +728,47 @@ impl Backend for PipeWire {
             presenters: Presenters::default(),
             mjpeg: Mjpeg::default(),
         }));
-        let mut capture = PwCapture { remote, stream: std::ptr::null_mut(), state, stream_hook: hook() };
+        let mut capture = PwCapture {
+            remote,
+            stream: std::ptr::null_mut(),
+            state,
+            stream_hook: hook(),
+        };
         capture.remote.lock();
         // SAFETY: a stream of this connection, under its lock; `state` and the hook outlive it.
         let started = unsafe {
-            let stream = (pw.stream_new)(capture.remote.core, c"tarve-camera".as_ptr(), (pw.properties_new_string)(props.as_ptr()));
+            let stream = (pw.stream_new)(
+                capture.remote.core,
+                c"tarve-camera".as_ptr(),
+                (pw.properties_new_string)(props.as_ptr()),
+            );
             if stream.is_null() {
                 Err(Error::failed("PipeWire: no stream"))
             } else {
                 capture.stream = stream;
                 (*state).stream = stream;
-                (pw.stream_add_listener)(stream, &mut *capture.stream_hook, &STREAM_EVENTS, state.cast());
+                (pw.stream_add_listener)(
+                    stream,
+                    &mut *capture.stream_hook,
+                    &STREAM_EVENTS,
+                    state.cast(),
+                );
                 let mut params = [format.as_ptr().cast::<u8>()];
-                let code = (pw.stream_connect)(stream, DIRECTION_INPUT, PW_ID_ANY, STREAM_FLAG_AUTOCONNECT | STREAM_FLAG_MAP_BUFFERS, params.as_mut_ptr(), 1);
-                if code < 0 { Err(Error::failed(format!("PipeWire: pw_stream_connect returned {code}"))) } else { Ok(()) }
+                let code = (pw.stream_connect)(
+                    stream,
+                    DIRECTION_INPUT,
+                    PW_ID_ANY,
+                    STREAM_FLAG_AUTOCONNECT | STREAM_FLAG_MAP_BUFFERS,
+                    params.as_mut_ptr(),
+                    1,
+                );
+                if code < 0 {
+                    Err(Error::failed(format!(
+                        "PipeWire: pw_stream_connect returned {code}"
+                    )))
+                } else {
+                    Ok(())
+                }
             }
         };
         let negotiated = started.and_then(|()| {
@@ -627,7 +783,10 @@ impl Backend for PipeWire {
                     break Ok(negotiated);
                 }
                 if !capture.remote.wait_until(deadline) {
-                    break Err(Error::failed(format!("{} did not start streaming", device.name)));
+                    break Err(Error::failed(format!(
+                        "{} did not start streaming",
+                        device.name
+                    )));
                 }
             }
         });
@@ -675,7 +834,11 @@ unsafe extern "C" fn on_state_changed(data: Ptr, _old: c_int, state: c_int, erro
     unsafe {
         let stream = &mut *(data as *mut StreamState);
         if state == STREAM_STATE_ERROR {
-            let text = if error.is_null() { "the stream failed".into() } else { CStr::from_ptr(error).to_string_lossy().into_owned() };
+            let text = if error.is_null() {
+                "the stream failed".into()
+            } else {
+                CStr::from_ptr(error).to_string_lossy().into_owned()
+            };
             stream.error = Some(format!("PipeWire: {text}"));
         }
         if (state == STREAM_STATE_ERROR || state == STREAM_STATE_UNCONNECTED)
@@ -683,7 +846,12 @@ unsafe extern "C" fn on_state_changed(data: Ptr, _old: c_int, state: c_int, erro
             && !stream.stopping
             && let Some(shared) = &stream.shared
         {
-            shared.end(Error::failed(stream.error.clone().unwrap_or_else(|| "the camera went away".into())));
+            shared.end(Error::failed(
+                stream
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "the camera went away".into()),
+            ));
         }
         stream.streaming |= state > STREAM_STATE_UNCONNECTED;
         (stream.pw.thread_loop_signal)(stream.thread_loop, false);
@@ -725,7 +893,10 @@ unsafe fn block<'a>(buffer: &SpaBuffer, index: u32) -> Option<(&'a [u8], usize)>
         let chunk = &*data.chunk;
         let offset = chunk.offset.min(data.maxsize) as usize;
         let size = (chunk.size as usize).min(data.maxsize as usize - offset);
-        Some((std::slice::from_raw_parts(data.data.cast::<u8>().add(offset), size), chunk.stride.max(0) as usize))
+        Some((
+            std::slice::from_raw_parts(data.data.cast::<u8>().add(offset), size),
+            chunk.stride.max(0) as usize,
+        ))
     }
 }
 
@@ -737,16 +908,33 @@ unsafe extern "C" fn on_process(data: Ptr) {
         if buffer.is_null() {
             return;
         }
-        if let (Some(shared), Some((mode, range)), Some(spa)) = (&stream.shared, stream.negotiated, (*buffer).buffer.as_ref())
+        if let (Some(shared), Some((mode, range)), Some(spa)) =
+            (&stream.shared, stream.negotiated, (*buffer).buffer.as_ref())
             && let Some(first) = block(spa, 0)
         {
             if mode.pixel == PixelFormat::Mjpeg {
                 if let Some((width, height, rgb)) = stream.mjpeg.decode(first.0) {
-                    let image = Image { width, height, planes: Planes::Rgb24 { data: rgb, stride: width as usize * 3 }, range: Range::Full };
+                    let image = Image {
+                        width,
+                        height,
+                        planes: Planes::Rgb24 {
+                            data: rgb,
+                            stride: width as usize * 3,
+                        },
+                        range: Range::Full,
+                    };
                     shared.frame(&image, &mut stream.presenters);
                 }
             } else if let Some(planes) = planes(mode, first, block(spa, 1)) {
-                shared.frame(&Image { width: mode.width, height: mode.height, planes, range }, &mut stream.presenters);
+                shared.frame(
+                    &Image {
+                        width: mode.width,
+                        height: mode.height,
+                        planes,
+                        range,
+                    },
+                    &mut stream.presenters,
+                );
             }
         }
         (stream.pw.stream_queue_buffer)(stream.stream, buffer);

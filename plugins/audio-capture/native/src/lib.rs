@@ -63,7 +63,11 @@ pub struct Error {
 
 impl Error {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Error { code, message: message.into(), path: None }
+        Error {
+            code,
+            message: message.into(),
+            path: None,
+        }
     }
 
     pub fn kept_at(mut self, path: impl Into<String>) -> Self {
@@ -141,7 +145,9 @@ static LAST_ERROR: Mutex<Option<Error>> = Mutex::new(None);
 type Emit = unsafe extern "C" fn(channel: *const c_char, data: *const u8, len: usize) -> i32;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Sends a notification to JavaScript through `tarve_plugin_emit` (from any thread).
@@ -197,9 +203,17 @@ fn devices_json(list: &[DeviceInfo]) -> String {
         json_string(&mut out, &device.name);
         let _ = write!(out, ",\"isDefault\":{}", device.is_default);
         if device.channels > 0 {
-            let _ = write!(out, ",\"channels\":{},\"sampleRate\":{}", device.channels, device.rate);
+            let _ = write!(
+                out,
+                ",\"channels\":{},\"sampleRate\":{}",
+                device.channels, device.rate
+            );
         }
-        let _ = write!(out, ",\"kind\":\"{}\"}}", if device.monitor { "monitor" } else { "input" });
+        let _ = write!(
+            out,
+            ",\"kind\":\"{}\"}}",
+            if device.monitor { "monitor" } else { "input" }
+        );
     }
     out.push(']');
     out
@@ -253,7 +267,10 @@ fn stream(id: u32) -> Result<Arc<Stream>, Error> {
         .ok_or_else(|| Error::new("closed", format!("Audio stream {id} is closed")))
 }
 
-fn with_device(stream: &Stream, call: impl FnOnce(&mut dyn Device) -> Result<(), Error>) -> Result<(), Error> {
+fn with_device(
+    stream: &Stream,
+    call: impl FnOnce(&mut dyn Device) -> Result<(), Error>,
+) -> Result<(), Error> {
     match lock(&stream.device).as_mut() {
         Some(device) => call(device.as_mut()),
         None => Err(Error::new("closed", "The audio stream is closed")),
@@ -275,21 +292,32 @@ pub extern "C" fn ac_init(emit: usize) -> i32 {
 /// The backend's name ("wasapi", "pulse", "aaudio", "fake", "unsupported").
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ac_backend(out: *mut u8, capacity: u32) -> i32 {
-    let name = if fake::enabled() { "fake" } else { system::NAME };
+    let name = if fake::enabled() {
+        "fake"
+    } else {
+        system::NAME
+    };
     unsafe { write_out(name, out, capacity) }
 }
 
 /// The last error as JSON `{"code","message"}`; 0 when there was none.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ac_error(out: *mut u8, capacity: u32) -> i32 {
-    let json = lock(&LAST_ERROR).as_ref().map(Error::json).unwrap_or_default();
+    let json = lock(&LAST_ERROR)
+        .as_ref()
+        .map(Error::json)
+        .unwrap_or_default();
     unsafe { write_out(&json, out, capacity) }
 }
 
 /// Microphone access: 0 granted, 1 denied by the system (Windows privacy settings), 2 unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn ac_permission() -> i32 {
-    if fake::enabled() { Permission::Granted as i32 } else { system::permission() as i32 }
+    if fake::enabled() {
+        Permission::Granted as i32
+    } else {
+        system::permission() as i32
+    }
 }
 
 /// The input devices as a JSON array; returns its length (retry with a larger buffer when it
@@ -298,7 +326,11 @@ pub extern "C" fn ac_permission() -> i32 {
 pub unsafe extern "C" fn ac_devices(out: *mut u8, capacity: u32) -> i32 {
     guard(|| {
         DEVICES_ARMED.store(true, Ordering::Release);
-        let list = if fake::enabled() { fake::devices() } else { system::devices()? };
+        let list = if fake::enabled() {
+            fake::devices()
+        } else {
+            system::devices()?
+        };
         Ok(unsafe { write_out(&devices_json(&list), out, capacity) })
     })
 }
@@ -322,13 +354,19 @@ pub extern "C" fn ac_watch(on: i32) -> i32 {
 /// 1 is i16. (One array rather than five arguments: host FFIs pass at most six in registers.)
 /// Writes the negotiated stream as JSON into `out` and returns the stream id.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ac_open(device: *const c_char, options: *const u32, out: *mut u8, capacity: u32) -> i32 {
+pub unsafe extern "C" fn ac_open(
+    device: *const c_char,
+    options: *const u32,
+    out: *mut u8,
+    capacity: u32,
+) -> i32 {
     guard(|| {
         let device = unsafe { text(device, "device") }?;
         if options.is_null() {
             return Err(Error::new("format", "missing open options"));
         }
-        let [rate, channels, format, batch, queue] = unsafe { std::ptr::read_unaligned(options.cast::<[u32; 5]>()) };
+        let [rate, channels, format, batch, queue] =
+            unsafe { std::ptr::read_unaligned(options.cast::<[u32; 5]>()) };
         let sample = match format {
             0 => Sample::F32,
             1 => Sample::I16,
@@ -346,7 +384,11 @@ pub unsafe extern "C" fn ac_open(device: *const c_char, options: *const u32, out
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Shared::new(id));
         let fake = fake::enabled();
-        let opened = if fake { fake::open(&request)? } else { system::open(&request, shared.clone())? };
+        let opened = if fake {
+            fake::open(&request)?
+        } else {
+            system::open(&request, shared.clone())?
+        };
         let format = opened.format;
         let mut info = format!("{{\"stream\":{id},\"device\":{{\"id\":");
         json_string(&mut info, &opened.id);
@@ -367,7 +409,11 @@ pub unsafe extern "C" fn ac_open(device: *const c_char, options: *const u32, out
         }
         shared.configure(format, opened.latency_frames, opened.fault)?;
         unsafe { write_out(&info, out, capacity) };
-        let stream = Stream { shared, device: Mutex::new(Some(opened.device)), fake };
+        let stream = Stream {
+            shared,
+            device: Mutex::new(Some(opened.device)),
+            fake,
+        };
         lock(&STREAMS).insert(id, Arc::new(stream));
         Ok(id as i32)
     })
@@ -390,7 +436,10 @@ pub extern "C" fn ac_start(id: u32) -> i32 {
         match previous {
             State::Running => return Ok(0),
             State::Failed => {
-                return Err(stream.shared.error().unwrap_or_else(|| Error::new("failed", "The stream failed")));
+                return Err(stream
+                    .shared
+                    .error()
+                    .unwrap_or_else(|| Error::new("failed", "The stream failed")));
             }
             _ => {}
         }
@@ -441,7 +490,9 @@ pub extern "C" fn ac_stop(id: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ac_close(id: u32) -> i32 {
     guard(|| {
-        let Some(stream) = lock(&STREAMS).remove(&id) else { return Ok(0) };
+        let Some(stream) = lock(&STREAMS).remove(&id) else {
+            return Ok(0);
+        };
         stream.shared.set_state(State::Stopped);
         let device = lock(&stream.device).take();
         drop(device);
@@ -533,11 +584,17 @@ pub unsafe extern "C" fn ac_fake_push(id: u32, data: *const u8, bytes: u32) -> i
     guard(|| {
         let stream = stream(id)?;
         if !stream.fake {
-            return Err(Error::new("invalid", "Only a fake device's stream takes pushed frames"));
+            return Err(Error::new(
+                "invalid",
+                "Only a fake device's stream takes pushed frames",
+            ));
         }
         let frame_bytes = stream.shared.format().frame_bytes();
         if !(bytes as usize).is_multiple_of(frame_bytes) || (data.is_null() && bytes > 0) {
-            return Err(Error::new("invalid", format!("Pushed data must be whole frames of {frame_bytes} bytes")));
+            return Err(Error::new(
+                "invalid",
+                format!("Pushed data must be whole frames of {frame_bytes} bytes"),
+            ));
         }
         let data: &[u8] = if bytes == 0 {
             &[]
@@ -557,9 +614,15 @@ pub extern "C" fn ac_fake_fail(id: u32) -> i32 {
     guard(|| {
         let stream = stream(id)?;
         if !stream.fake {
-            return Err(Error::new("invalid", "Only a fake device's stream can be failed"));
+            return Err(Error::new(
+                "invalid",
+                "Only a fake device's stream can be failed",
+            ));
         }
-        stream.shared.fail(Error::new("disconnected", "The input device was disconnected"));
+        stream.shared.fail(Error::new(
+            "disconnected",
+            "The input device was disconnected",
+        ));
         stream.shared.sync(false);
         Ok(0)
     })
@@ -601,7 +664,9 @@ pub extern "C" fn ac_test_open_streams() -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ac_test_take(out: *mut u8, capacity: u32) -> i32 {
     let mut events = lock(&TEST_EVENTS);
-    let Some(event) = events.front() else { return 0 };
+    let Some(event) = events.front() else {
+        return 0;
+    };
     let len = event.len();
     if !out.is_null() && len <= capacity as usize {
         // SAFETY: the caller's buffer holds `capacity` bytes.

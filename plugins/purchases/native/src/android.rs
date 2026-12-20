@@ -60,13 +60,44 @@ fn start(runtime: RuntimeJava) -> Option<Java> {
         let loaded = env.with_local_frame(8, |env| -> jni::errors::Result<GlobalRef> {
             // SAFETY: a global reference the runtime keeps; not deleted here.
             let activity = unsafe { JObject::from_raw(activity.cast()) };
-            let loader = env.call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+            let loader = env
+                .call_method(
+                    &activity,
+                    "getClassLoader",
+                    "()Ljava/lang/ClassLoader;",
+                    &[],
+                )?
+                .l()?;
             let name = env.new_string(CLASS)?;
-            let class: JClass = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?.into();
-            let emit = NativeMethod { name: "nativeEmit".into(), sig: "(Ljava/lang/String;)V".into(), fn_ptr: native_emit as *mut c_void };
+            let class: JClass = env
+                .call_method(
+                    &loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&name)],
+                )?
+                .l()?
+                .into();
+            let emit = NativeMethod {
+                name: "nativeEmit".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: native_emit as *mut c_void,
+            };
             env.register_native_methods(&class, &[emit])?;
-            let application = env.call_method(&activity, "getApplicationContext", "()Landroid/content/Context;", &[])?.l()?;
-            env.call_static_method(&class, "init", "(Landroid/content/Context;)V", &[JValue::Object(&application)])?;
+            let application = env
+                .call_method(
+                    &activity,
+                    "getApplicationContext",
+                    "()Landroid/content/Context;",
+                    &[],
+                )?
+                .l()?;
+            env.call_static_method(
+                &class,
+                "init",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(&application)],
+            )?;
             env.new_global_ref(&class)
         });
         if loaded.is_err() && env.exception_check().unwrap_or(false) {
@@ -102,7 +133,13 @@ pub(crate) fn open() -> i32 {
 /// Hands one request, with the current activity, to `TarvePurchases.request(String, Activity)`, which answers through nativeEmit.
 pub(crate) fn request(id: u64, json: &str) {
     let Some(java) = JAVA.get() else {
-        crate::reply(id, Err(crate::Failure::new("error", "The plugin's Java side is not started")));
+        crate::reply(
+            id,
+            Err(crate::Failure::new(
+                "error",
+                "The plugin's Java side is not started",
+            )),
+        );
         return;
     };
     let sent = (|| -> jni::errors::Result<()> {
@@ -110,11 +147,17 @@ pub(crate) fn request(id: u64, json: &str) {
         // This thread stays attached and never returns to Java: the frame frees each call's local references.
         let result = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
             let text = env.new_string(json)?;
-            let current = activity(java.runtime).map_or(std::ptr::null_mut(), |(_, activity)| activity);
+            let current =
+                activity(java.runtime).map_or(std::ptr::null_mut(), |(_, activity)| activity);
             // SAFETY: a global reference the runtime keeps, or null.
             let current = unsafe { JObject::from_raw(current.cast()) };
             let class: &JClass = java.class.as_obj().into();
-            env.call_static_method(class, "request", "(Ljava/lang/String;Landroid/app/Activity;)V", &[JValue::Object(&text), JValue::Object(&current)])?;
+            env.call_static_method(
+                class,
+                "request",
+                "(Ljava/lang/String;Landroid/app/Activity;)V",
+                &[JValue::Object(&text), JValue::Object(&current)],
+            )?;
             Ok(())
         });
         if result.is_err() && env.exception_check()? {
@@ -124,7 +167,13 @@ pub(crate) fn request(id: u64, json: &str) {
         result
     })();
     if let Err(error) = sent {
-        crate::reply(id, Err(crate::Failure::new("error", format!("TarvePurchases.request failed: {error}"))));
+        crate::reply(
+            id,
+            Err(crate::Failure::new(
+                "error",
+                format!("TarvePurchases.request failed: {error}"),
+            )),
+        );
     }
 }
 

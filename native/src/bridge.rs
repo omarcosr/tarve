@@ -740,11 +740,11 @@ fn validate_document(document: &Document) -> Result<(), String> {
     if w.modal && w.owner.is_none() {
         return Err("A modal window needs an owner".into());
     }
-    if document
-        .user_agent
-        .as_deref()
-        .is_some_and(|agent| agent.chars().any(|c| c != '\t' && (c < ' ' || c == '\u{7f}')))
-    {
+    if document.user_agent.as_deref().is_some_and(|agent| {
+        agent
+            .chars()
+            .any(|c| c != '\t' && (c < ' ' || c == '\u{7f}'))
+    }) {
         return Err("userAgent must not hold control characters".into());
     }
     if let Some(protocol::WindowPopup {

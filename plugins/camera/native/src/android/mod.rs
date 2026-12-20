@@ -12,7 +12,9 @@ mod record;
 use crate::backend::{Backend, Capture};
 use crate::convert::{Image, Planes, Range};
 use crate::session::{Presenters, Shared, upright_rotation};
-use crate::types::{Device, Error, ErrorCode, Facing, Mode, Permission, PixelFormat, Recording, Result};
+use crate::types::{
+    Device, Error, ErrorCode, Facing, Mode, Permission, PixelFormat, Recording, Result,
+};
 use ndk::*;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int, c_void};
@@ -41,7 +43,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn live(key: usize) -> Option<Arc<Stream>> {
-    lock(&LIVE).as_ref().and_then(|streams| streams.get(&key).cloned())
+    lock(&LIVE)
+        .as_ref()
+        .and_then(|streams| streams.get(&key).cloned())
 }
 
 fn status_error(what: &str, status: camera_status_t) -> Error {
@@ -55,7 +59,11 @@ fn status_error(what: &str, status: camera_status_t) -> Error {
 }
 
 fn check(what: &str, status: camera_status_t) -> Result<()> {
-    if status == ACAMERA_OK { Ok(()) } else { Err(status_error(what, status)) }
+    if status == ACAMERA_OK {
+        Ok(())
+    } else {
+        Err(status_error(what, status))
+    }
 }
 
 struct Manager(*mut ACameraManager);
@@ -67,7 +75,11 @@ impl Manager {
     fn new() -> Result<Manager> {
         // SAFETY: a new manager, deleted by Drop.
         let manager = unsafe { ACameraManager_create() };
-        if manager.is_null() { Err(Error::failed("ACameraManager_create failed")) } else { Ok(Manager(manager)) }
+        if manager.is_null() {
+            Err(Error::failed("ACameraManager_create failed"))
+        } else {
+            Ok(Manager(manager))
+        }
     }
 }
 
@@ -91,11 +103,18 @@ impl Drop for Characteristics {
 impl Characteristics {
     /// The values of `tag` as `T`s (empty when the camera does not state it).
     fn values<T: Copy>(&self, tag: u32) -> &[T] {
-        let mut entry = ACameraMetadata_const_entry { tag: 0, kind: 0, count: 0, data: std::ptr::null() };
+        let mut entry = ACameraMetadata_const_entry {
+            tag: 0,
+            kind: 0,
+            count: 0,
+            data: std::ptr::null(),
+        };
         // SAFETY: live metadata; the entry's data lives as long as it, as `count` values of the
         // tag's type, which callers name.
         unsafe {
-            if ACameraMetadata_getConstEntry(self.0, tag, &mut entry) != ACAMERA_OK || entry.data.is_null() {
+            if ACameraMetadata_getConstEntry(self.0, tag, &mut entry) != ACAMERA_OK
+                || entry.data.is_null()
+            {
                 return &[];
             }
             std::slice::from_raw_parts(entry.data.cast::<T>(), entry.count as usize)
@@ -109,24 +128,40 @@ fn modes(characteristics: &Characteristics) -> Vec<Mode> {
     let configs: &[i32] = characteristics.values(ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS);
     let durations: &[i64] = characteristics.values(ACAMERA_SCALER_AVAILABLE_MIN_FRAME_DURATIONS);
     let ranges: &[i32] = characteristics.values(ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-    let mut tops: Vec<i32> = ranges.as_chunks::<2>().0.iter().map(|&[_, top]| top).collect();
+    let mut tops: Vec<i32> = ranges
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[_, top]| top)
+        .collect();
     tops.sort_unstable();
     tops.dedup();
     let mut modes = Vec::new();
     for &[format, width, height, input] in configs.as_chunks::<4>().0 {
-        if format != AIMAGE_FORMAT_YUV_420_888 || input != ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT || width <= 0 || height <= 0 {
+        if format != AIMAGE_FORMAT_YUV_420_888
+            || input != ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT
+            || width <= 0
+            || height <= 0
+        {
             continue;
         }
         let min_duration = durations
             .as_chunks::<4>()
             .0
             .iter()
-            .find(|d| d[0] == i64::from(format) && d[1] == i64::from(width) && d[2] == i64::from(height))
+            .find(|d| {
+                d[0] == i64::from(format) && d[1] == i64::from(width) && d[2] == i64::from(height)
+            })
             .map(|d| d[3])
             .filter(|&ns| ns > 0);
         let top = min_duration.map_or(f64::INFINITY, |ns| 1e9 / ns as f64);
         for &fps in tops.iter().filter(|&&fps| f64::from(fps) <= top + 0.5) {
-            modes.push(Mode { width: width as u32, height: height as u32, fps: f64::from(fps), pixel: PixelFormat::Yuv420 });
+            modes.push(Mode {
+                width: width as u32,
+                height: height as u32,
+                fps: f64::from(fps),
+                pixel: PixelFormat::Yuv420,
+            });
         }
     }
     modes
@@ -135,7 +170,9 @@ fn modes(characteristics: &Characteristics) -> Vec<Mode> {
 fn characteristics(manager: &Manager, id: &CStr) -> Result<Characteristics> {
     let mut metadata = std::ptr::null_mut();
     // SAFETY: a live manager and a camera id it listed.
-    check("ACameraManager_getCameraCharacteristics", unsafe { ACameraManager_getCameraCharacteristics(manager.0, id.as_ptr(), &mut metadata) })?;
+    check("ACameraManager_getCameraCharacteristics", unsafe {
+        ACameraManager_getCameraCharacteristics(manager.0, id.as_ptr(), &mut metadata)
+    })?;
     Ok(Characteristics(metadata))
 }
 
@@ -143,7 +180,13 @@ fn characteristics(manager: &Manager, id: &CStr) -> Result<Characteristics> {
 fn fps_range(characteristics: &Characteristics, fps: f64) -> Option<[i32; 2]> {
     let ranges: &[i32] = characteristics.values(ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
     let want = fps.round() as i32;
-    ranges.as_chunks::<2>().0.iter().copied().filter(|range| range[1] == want).max_by_key(|range| range[0])
+    ranges
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .filter(|range| range[1] == want)
+        .max_by_key(|range| range[0])
 }
 
 pub struct Camera2;
@@ -157,10 +200,14 @@ impl Backend for Camera2 {
         let manager = Manager::new()?;
         let mut list = std::ptr::null_mut::<ACameraIdList>();
         // SAFETY: a live manager; the list is deleted below.
-        check("ACameraManager_getCameraIdList", unsafe { ACameraManager_getCameraIdList(manager.0, &mut list) })?;
+        check("ACameraManager_getCameraIdList", unsafe {
+            ACameraManager_getCameraIdList(manager.0, &mut list)
+        })?;
         // SAFETY: the list the manager gave, read then deleted.
         let ids: Vec<CString> = unsafe {
-            let ids = (0..(*list).num_cameras as usize).map(|i| CStr::from_ptr(*(*list).camera_ids.add(i)).to_owned()).collect();
+            let ids = (0..(*list).num_cameras as usize)
+                .map(|i| CStr::from_ptr(*(*list).camera_ids.add(i)).to_owned())
+                .collect();
             ACameraManager_deleteCameraIdList(list);
             ids
         };
@@ -173,7 +220,10 @@ impl Backend for Camera2 {
                 Some(_) => Facing::External,
                 None => Facing::Unknown,
             };
-            let orientation = characteristics.values::<i32>(ACAMERA_SENSOR_ORIENTATION).first().map_or(0, |&degrees| degrees.rem_euclid(360) as u32);
+            let orientation = characteristics
+                .values::<i32>(ACAMERA_SENSOR_ORIENTATION)
+                .first()
+                .map_or(0, |&degrees| degrees.rem_euclid(360) as u32);
             let modes = modes(&characteristics);
             if modes.is_empty() {
                 continue;
@@ -185,22 +235,37 @@ impl Backend for Camera2 {
                 Facing::External => "External",
                 Facing::Unknown => "",
             };
-            devices.push(Device::with_modes(id.clone(), format!("{side} camera {id}").trim().to_string(), facing, orientation, modes));
+            devices.push(Device::with_modes(
+                id.clone(),
+                format!("{side} camera {id}").trim().to_string(),
+                facing,
+                orientation,
+                modes,
+            ));
         }
         Ok(devices)
     }
 
     fn permission(&self, _request: bool) -> Result<Permission> {
-        Err(Error::new(ErrorCode::Unsupported, "on Android the CAMERA permission goes through app.requestPermissions"))
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "on Android the CAMERA permission goes through app.requestPermissions",
+        ))
     }
 
     fn recording(&self) -> bool {
         true
     }
 
-    fn open(&self, device: &Device, mode: Mode, session: &dyn Fn(Mode) -> Arc<Shared>) -> Result<Box<dyn Capture>> {
+    fn open(
+        &self,
+        device: &Device,
+        mode: Mode,
+        session: &dyn Fn(Mode) -> Arc<Shared>,
+    ) -> Result<Box<dyn Capture>> {
         let manager = Manager::new()?;
-        let id = CString::new(device.id.as_str()).map_err(|_| Error::new(ErrorCode::NotFound, "bad camera id"))?;
+        let id = CString::new(device.id.as_str())
+            .map_err(|_| Error::new(ErrorCode::NotFound, "bad camera id"))?;
         let range = fps_range(&characteristics(&manager, &id)?, mode.fps);
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let mut capture = Camera2Capture {
@@ -220,21 +285,41 @@ impl Backend for Camera2 {
         };
         // SAFETY: NDK objects owned by `capture` and freed by its Drop, whatever fails here.
         unsafe {
-            let status = AImageReader_new(mode.width as i32, mode.height as i32, AIMAGE_FORMAT_YUV_420_888, READER_IMAGES, &mut capture.reader);
+            let status = AImageReader_new(
+                mode.width as i32,
+                mode.height as i32,
+                AIMAGE_FORMAT_YUV_420_888,
+                READER_IMAGES,
+                &mut capture.reader,
+            );
             if status != 0 || capture.reader.is_null() {
                 return Err(Error::failed(format!("AImageReader_new failed ({status})")));
             }
-            if AImageReader_getWindow(capture.reader, &mut capture.window) != 0 || capture.window.is_null() {
+            if AImageReader_getWindow(capture.reader, &mut capture.window) != 0
+                || capture.window.is_null()
+            {
                 return Err(Error::failed("AImageReader_getWindow failed"));
             }
         }
         capture.open_device()?;
-        let shared = session(Mode { fps: range.map_or(mode.fps, |range| f64::from(range[1])), ..mode });
-        lock(&LIVE).get_or_insert_with(HashMap::new).insert(key, Arc::new(Stream { shared: shared.clone(), presenters: Mutex::new(Presenters::default()) }));
+        let shared = session(Mode {
+            fps: range.map_or(mode.fps, |range| f64::from(range[1])),
+            ..mode
+        });
+        lock(&LIVE).get_or_insert_with(HashMap::new).insert(
+            key,
+            Arc::new(Stream {
+                shared: shared.clone(),
+                presenters: Mutex::new(Presenters::default()),
+            }),
+        );
         capture.shared = Some(shared);
         // SAFETY: the reader's listener: copied by the NDK, calling back with the key.
         unsafe {
-            let mut listener = AImageReader_ImageListener { context: key as *mut c_void, on_image_available: Some(on_image) };
+            let mut listener = AImageReader_ImageListener {
+                context: key as *mut c_void,
+                on_image_available: Some(on_image),
+            };
             AImageReader_setImageListener(capture.reader, &mut listener);
         }
         capture.restart(false)?;
@@ -256,31 +341,84 @@ impl Running {
     ///
     /// # Safety
     /// `device` is open and `windows` live while the session runs.
-    unsafe fn start(device: *mut ACameraDevice, windows: &[*mut ANativeWindow], template: c_int, range: Option<[i32; 2]>) -> Result<Running> {
-        let mut running = Running { session: std::ptr::null_mut(), container: std::ptr::null_mut(), outputs: Vec::new(), targets: Vec::new(), request: std::ptr::null_mut() };
+    unsafe fn start(
+        device: *mut ACameraDevice,
+        windows: &[*mut ANativeWindow],
+        template: c_int,
+        range: Option<[i32; 2]>,
+    ) -> Result<Running> {
+        let mut running = Running {
+            session: std::ptr::null_mut(),
+            container: std::ptr::null_mut(),
+            outputs: Vec::new(),
+            targets: Vec::new(),
+            request: std::ptr::null_mut(),
+        };
         // SAFETY: the caller's promise; every object lands in `running`, whose Drop frees it.
         unsafe {
-            check("ACaptureSessionOutputContainer_create", ACaptureSessionOutputContainer_create(&mut running.container))?;
-            check("ACameraDevice_createCaptureRequest", ACameraDevice_createCaptureRequest(device, template, &mut running.request))?;
+            check(
+                "ACaptureSessionOutputContainer_create",
+                ACaptureSessionOutputContainer_create(&mut running.container),
+            )?;
+            check(
+                "ACameraDevice_createCaptureRequest",
+                ACameraDevice_createCaptureRequest(device, template, &mut running.request),
+            )?;
             for &window in windows {
                 let mut output = std::ptr::null_mut();
-                check("ACaptureSessionOutput_create", ACaptureSessionOutput_create(window, &mut output))?;
+                check(
+                    "ACaptureSessionOutput_create",
+                    ACaptureSessionOutput_create(window, &mut output),
+                )?;
                 running.outputs.push(output);
-                check("ACaptureSessionOutputContainer_add", ACaptureSessionOutputContainer_add(running.container, output))?;
+                check(
+                    "ACaptureSessionOutputContainer_add",
+                    ACaptureSessionOutputContainer_add(running.container, output),
+                )?;
                 let mut target = std::ptr::null_mut();
-                check("ACameraOutputTarget_create", ACameraOutputTarget_create(window, &mut target))?;
+                check(
+                    "ACameraOutputTarget_create",
+                    ACameraOutputTarget_create(window, &mut target),
+                )?;
                 running.targets.push(target);
-                check("ACaptureRequest_addTarget", ACaptureRequest_addTarget(running.request, target))?;
+                check(
+                    "ACaptureRequest_addTarget",
+                    ACaptureRequest_addTarget(running.request, target),
+                )?;
             }
             if let Some(range) = range {
-                ACaptureRequest_setEntry_i32(running.request, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, range.as_ptr());
+                ACaptureRequest_setEntry_i32(
+                    running.request,
+                    ACAMERA_CONTROL_AE_TARGET_FPS_RANGE,
+                    2,
+                    range.as_ptr(),
+                );
             }
-            let callbacks = ACameraCaptureSession_stateCallbacks { context: std::ptr::null_mut(), on_closed: None, on_ready: None, on_active: None };
-            check("ACameraDevice_createCaptureSession", ACameraDevice_createCaptureSession(device, running.container, &callbacks, &mut running.session))?;
+            let callbacks = ACameraCaptureSession_stateCallbacks {
+                context: std::ptr::null_mut(),
+                on_closed: None,
+                on_ready: None,
+                on_active: None,
+            };
+            check(
+                "ACameraDevice_createCaptureSession",
+                ACameraDevice_createCaptureSession(
+                    device,
+                    running.container,
+                    &callbacks,
+                    &mut running.session,
+                ),
+            )?;
             let mut requests = [running.request];
             check(
                 "ACameraCaptureSession_setRepeatingRequest",
-                ACameraCaptureSession_setRepeatingRequest(running.session, std::ptr::null_mut(), 1, requests.as_mut_ptr(), std::ptr::null_mut()),
+                ACameraCaptureSession_setRepeatingRequest(
+                    running.session,
+                    std::ptr::null_mut(),
+                    1,
+                    requests.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ),
             )?;
         }
         Ok(running)
@@ -335,9 +473,20 @@ unsafe impl Send for Camera2Capture {}
 impl Camera2Capture {
     /// Opens the camera; its callbacks carry this capture's key.
     fn open_device(&mut self) -> Result<()> {
-        let mut callbacks = ACameraDevice_StateCallbacks { context: self.key as *mut c_void, on_disconnected: Some(on_disconnected), on_error: Some(on_error) };
+        let mut callbacks = ACameraDevice_StateCallbacks {
+            context: self.key as *mut c_void,
+            on_disconnected: Some(on_disconnected),
+            on_error: Some(on_error),
+        };
         // SAFETY: a live manager and a camera id it listed; the NDK copies the callbacks.
-        check("ACameraManager_openCamera", unsafe { ACameraManager_openCamera(self.manager.0, self.id.as_ptr(), &mut callbacks, &mut self.device) })
+        check("ACameraManager_openCamera", unsafe {
+            ACameraManager_openCamera(
+                self.manager.0,
+                self.id.as_ptr(),
+                &mut callbacks,
+                &mut self.device,
+            )
+        })
     }
 
     /// (Re)makes the session: the preview, and the recorder's surface while recording. Paused,
@@ -351,9 +500,14 @@ impl Camera2Capture {
         if recording && let Some(recorder) = &self.recorder {
             windows.push(recorder.window());
         }
-        let template = if recording { TEMPLATE_RECORD } else { TEMPLATE_PREVIEW };
+        let template = if recording {
+            TEMPLATE_RECORD
+        } else {
+            TEMPLATE_PREVIEW
+        };
         // SAFETY: the open device and live windows (the recorder outlives its session).
-        self.running = Some(unsafe { Running::start(self.device, &windows, template, self.range)? });
+        self.running =
+            Some(unsafe { Running::start(self.device, &windows, template, self.range)? });
         Ok(())
     }
 }
@@ -365,8 +519,18 @@ impl Capture for Camera2Capture {
         }
         let rotation = self.shared.as_ref().map_or(0, |shared| shared.rotation());
         let session = self.shared.as_ref().map_or(0, |shared| shared.id());
-        let fps = self.range.map_or(self.mode.fps, |range| f64::from(range[1]));
-        let recorder = record::Recorder::start(path, self.mode.width, self.mode.height, fps, bitrate, upright_rotation(self.orientation, self.facing, rotation), session)?;
+        let fps = self
+            .range
+            .map_or(self.mode.fps, |range| f64::from(range[1]));
+        let recorder = record::Recorder::start(
+            path,
+            self.mode.width,
+            self.mode.height,
+            fps,
+            bitrate,
+            upright_rotation(self.orientation, self.facing, rotation),
+            session,
+        )?;
         self.recorder = Some(recorder);
         if let Err(error) = self.restart(true) {
             self.recorder = None;
@@ -418,14 +582,19 @@ impl Drop for Camera2Capture {
             }
         }
         self.recorder = None;
-        lock(&LIVE).as_mut().and_then(|streams| streams.remove(&self.key));
+        lock(&LIVE)
+            .as_mut()
+            .and_then(|streams| streams.remove(&self.key));
     }
 }
 
 unsafe extern "C" fn on_disconnected(context: *mut c_void, _device: *mut ACameraDevice) {
     let _ = catch_unwind(|| {
         if let Some(stream) = live(context as usize) {
-            stream.shared.end(Error::new(ErrorCode::NotFound, "the camera was disconnected"));
+            stream.shared.end(Error::new(
+                ErrorCode::NotFound,
+                "the camera was disconnected",
+            ));
         }
     });
 }
@@ -439,7 +608,10 @@ unsafe extern "C" fn on_error(context: *mut c_void, _device: *mut ACameraDevice,
                 3 => ErrorCode::Permission,
                 _ => ErrorCode::Failed,
             };
-            stream.shared.end(Error::new(code, format!("the camera failed (error {error})")));
+            stream.shared.end(Error::new(
+                code,
+                format!("the camera failed (error {error})"),
+            ));
         }
     });
 }
@@ -481,7 +653,9 @@ unsafe fn present(stream: &Stream, image: *mut AImage) {
                 return;
             }
         }
-        let bytes = |(data, length, _, _): (*mut u8, c_int, i32, i32)| std::slice::from_raw_parts(data.cast_const(), length.max(0) as usize);
+        let bytes = |(data, length, _, _): (*mut u8, c_int, i32, i32)| {
+            std::slice::from_raw_parts(data.cast_const(), length.max(0) as usize)
+        };
         let image = Image {
             width: width.max(0) as u32,
             height: height.max(0) as u32,

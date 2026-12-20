@@ -7,7 +7,10 @@ use std::sync::Arc;
 pub const NAME: &str = "unsupported";
 
 fn unsupported() -> Error {
-    Error::new("unsupported", "Audio capture is available on Windows, Linux and Android only")
+    Error::new(
+        "unsupported",
+        "Audio capture is available on Windows, Linux and Android only",
+    )
 }
 
 pub fn devices() -> Result<Vec<DeviceInfo>, Error> {
