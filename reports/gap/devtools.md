@@ -102,10 +102,12 @@ próprio inspetor (mover o destaque, entrar/sair do picker, o clique do picker) 
   `loadDevtools()` com o inspetor pedido ou `TARVE_CONTROL` definido. Os módulos de `devtools/` pegam o core
   de `devtools/core.ts` (preenchido por `load.ts` com `devtools/kit.ts`), nunca dos módulos do core: um
   `require` preguiçoso faria o esbuild e o `Bun.build` embrulharem em inicialização preguiçosa tudo o que eles
-  importam (82 módulos do core). Nos bundles do Node, txiki e Android o código fica no arquivo, embrulhado e
-  sem rodar na partida; o executável Bun (`bun-prebundle.ts`) os põe num arquivo à parte, embutido, lido e
-  avaliado no primeiro uso: o bundle do app mínimo foi de 516 KB para 466 KB (pré-wave 4: 478 KB).
-  `bun-prebundle.test.ts` falha se o bundle voltar a conter código do devtools.
+  importam (82 módulos do core). Nos bundles do Node, txiki e Android, e no executável Bun feito com o pacote
+  npm (`dist/npm`, sem `src/index.ts`), o código fica no bundle, embrulhado e sem rodar na partida; só o
+  executável Bun feito de um checkout do repositório (`bun-prebundle.ts`) os põe num arquivo à parte,
+  embutido, lido e avaliado no primeiro uso: o bundle do app mínimo foi de 516 KB para 466 KB (pré-wave 4:
+  478 KB). `bun-prebundle.test.ts` falha se esse bundle voltar a conter código do devtools, e
+  `node-dev.test.ts` se o bundle do Node avaliar um módulo do devtools na partida.
 - Editar `textDirection` ao vivo não refaz as chaves lógicas nem as variantes `rtl`/`ltr` (dobradas ao
   compilar); o código copiado, sim, as resolve com a nova direção. Edições num contêiner não chegam ao texto
   dos filhos pelas fontes herdadas que o reconciler grava em cada nó de texto.

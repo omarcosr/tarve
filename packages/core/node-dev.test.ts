@@ -1,16 +1,19 @@
 import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { bundleNode } from "./node-dev";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { nativePath } from "./src/bridge/runtime";
 
 const root = resolve(import.meta.dirname, "../..");
 const node = Bun.which("node");
 const version = node ? Bun.spawnSync([node, "--version"]).stdout.toString().trim() : "";
+const nodeSupported = /^v(?:2[7-9]|[3-9]\d)\.|^v26\.(?:1\d|[2-9]\d)\./.test(version);
 // Unit-test jobs run before `build:native`; this test needs the built library.
 const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
-const supported = hasNative && /^v(?:2[7-9]|[3-9]\d)\.|^v26\.(?:1\d|[2-9]\d)\./.test(version);
+const supported = hasNative && nodeSupported;
 
 async function stagedPackage(directory: string): Promise<void> {
   const entries = [
@@ -119,5 +122,41 @@ test.skipIf(!supported)("Node dev remounts the same window and process on TSX ed
         await Bun.sleep(50);
       }
     }
+  }
+}, 60000);
+
+test.skipIf(!nodeSupported)("a Node.js app evaluates the devtools only once it asks for the inspector", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tarve-node-devtools-"));
+  try {
+    const entry = join(directory, "app.ts");
+    const core = (module: string) => JSON.stringify(join(import.meta.dirname, "src", module));
+    // A bridge that answers nothing: no native library runs.
+    writeFileSync(entry, `import { Text, Window, createApp } from ${core("index.ts")};
+import { jsx } from ${core("jsx-runtime.ts")};
+const bridge = { start(_document, onEvent) { onEvent({ type: "ready" }); }, send() {}, join() {} };
+const app = createApp(() => jsx(Window, { children: jsx(Text, { children: "hi" }) }), { bridge, dev: { inspector: process.argv.includes("--inspect") } });
+console.log(app[Symbol.for("tarve.inspector")] !== undefined);
+process.exit(0);
+`);
+    const bundle = join(directory, "app.mjs");
+    await bundleNode(entry, bundle);
+    // The src/devtools modules whose code ran, from V8's coverage: esbuild names the function holding the code of a
+    // module it initializes on demand after the module's path.
+    const evaluated = (...args: string[]) => {
+      const coverage = mkdtempSync(join(directory, "coverage-"));
+      const result = spawnSync(node!, [bundle, ...args], { encoding: "utf8", env: { ...process.env, TARVE_CONTROL: undefined, NODE_V8_COVERAGE: coverage } });
+      expect(result.stderr).toBe("");
+      expect(result.stdout.trim()).toBe(String(args.includes("--inspect")));
+      type Coverage = { result: { functions: { functionName: string; ranges: { count: number }[] }[] }[] };
+      return readdirSync(coverage)
+        .flatMap(file => (JSON.parse(readFileSync(join(coverage, file), "utf8")) as Coverage).result)
+        .flatMap(script => script.functions)
+        .flatMap(({ functionName, ranges }) => ranges[0]!.count > 0 ? /(?:^|\/)src\/devtools\/([\w-]+\.ts)$/.exec(functionName)?.[1] ?? [] : []);
+    };
+    // core.ts holds the bindings load.ts fills in.
+    expect(evaluated()).toEqual(["core.ts"]);
+    expect(evaluated("--inspect")).toEqual(expect.arrayContaining(["entry.ts", "inspector.ts", "view.ts", "control.ts"]));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 }, 60000);

@@ -75,13 +75,14 @@ async function devtoolsModule(devtools: string, directory: string): Promise<stri
     plugins: [{
       name: "tarve-devtools-core",
       setup(build) {
-        build.onResolve({ filter: /^\./ }, args => {
-          if (resolve(args.resolveDir) !== devtools) return undefined;
+        build.onResolve({ filter: /.*/ }, args => {
+          if (args.kind === "entry-point" || resolve(args.resolveDir) !== devtools) return undefined;
           if (args.path === "./core") return { path: "core", external: true };
-          // A core module bundled here would be a second copy of it, with state of its own; the protocol's generated tables are data.
-          const path = resolve(devtools, args.path);
-          if (dirname(path) === devtools || dirname(path) === protocolTables) return undefined;
-          return { errors: [{ text: `src/devtools imports ${args.path}: the devtools take the core from ./core (kit.ts)` }] };
+          // A core module bundled here (by path or as @tarve/core…) would be a second copy of it, with state of its own,
+          // and the file's require hands over the kit, not a builtin; the protocol's generated tables are data.
+          const path = args.path.startsWith(".") ? resolve(devtools, args.path) : undefined;
+          if (path && (dirname(path) === devtools || dirname(path) === protocolTables)) return undefined;
+          return { errors: [{ text: `src/devtools imports ${args.path}: the devtools take the core and Node.js from ./core (kit.ts)` }] };
         });
       },
     }],
