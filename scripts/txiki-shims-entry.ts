@@ -29,7 +29,7 @@ try {
   // The error codes of a failed open or unlink are the call's own, as Node.js answers them (its
   // node:fs run on the same file): "wx" creates only a new file, in one step, never through a link
   // at the path, even one to nothing (there the file is absent, the open fails all the same).
-  const node = process.argv[4]!;
+  const node = process.argv[6]!;
   const viaNode = (operation: "wx" | "unlink", path: string) => spawnSync(node, ["-e", `const fs = require("node:fs"); try { ${operation === "wx" ? "fs.closeSync(fs.openSync(process.argv[1], 'wx'))" : "fs.unlinkSync(process.argv[1])"}; console.log("done"); } catch (error) { console.log(error.code); }`, path], { encoding: "utf8", windowsHide: true }).stdout.trim();
   const viaShim = (operation: "wx" | "unlink", path: string) => {
     try {
