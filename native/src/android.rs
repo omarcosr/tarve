@@ -604,6 +604,7 @@ pub(crate) fn wait_host(seen: &mut u64, timeout: Duration) -> bool {
 pub(crate) mod content;
 pub(crate) mod device;
 pub(crate) mod editor;
+pub(crate) mod input_observer;
 pub(crate) mod insets;
 pub(crate) mod keys;
 pub(crate) mod media;

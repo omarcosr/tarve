@@ -204,4 +204,38 @@ describe("system appearance", () => {
     expect(ring(forced)).toBe(palette.highlight);
     expect(border(forced)).toBe(palette.canvasText);
   });
+
+  test("the window carries a control's focus ring, for the scroll area navigateFocus rests on, in light, dark, more contrast and forced colours", () => {
+    const rings = (selected: ThemeDefinition) => {
+      const tree = compileTree(<Window theme={selected}><Button id="save">Save</Button></Window>);
+      return { stop: tree.document.root.style.focusVisible, control: tree.nodes.get("save")!.style.focusVisible };
+    };
+    const custom = createTheme({ focusOutline: { outlineWidth: 3, outlineStyle: "dashed" } });
+    for (const [selected, color] of [[lightTheme, lightTheme.colors.ring], [darkTheme, darkTheme.colors.ring], [custom, lightTheme.colors.ring]] as const) {
+      const { stop, control } = rings(selected);
+      expect(stop).toEqual(control);
+      expect(stop).toMatchObject({ outlineColor: color });
+    }
+    expect(rings(custom).stop).toMatchObject({ outlineWidth: 3, outlineStyle: "dashed" });
+
+    setEnvironment({ ...desktop, highContrast: true });
+    for (const selected of [lightTheme, darkTheme]) {
+      const { stop, control } = rings(selected);
+      expect(stop).toEqual(control);
+      expect(stop).toMatchObject({ outlineColor: selected.colors.foreground });
+    }
+
+    setEnvironment({ ...desktop, highContrast: true, forcedColors: palette });
+    const { stop, control } = rings(lightTheme);
+    expect(stop).toEqual(control);
+    expect(stop).toMatchObject({ outlineColor: palette.highlight });
+  });
+
+  test("a window's own focus ring is kept, as a control's is, the theme filling only what it leaves out", () => {
+    const red = { outlineColor: "#ff0000", outlineWidth: 4 };
+    const tree = compileTree(<Window theme={lightTheme} style={{ focusVisible: red }}><Button id="save" style={{ focusVisible: red }}>Save</Button></Window>);
+    const stop = tree.document.root.style.focusVisible;
+    expect(stop).toEqual(tree.nodes.get("save")!.style.focusVisible);
+    expect(stop).toEqual({ ...lightTheme.focusOutline, ...red });
+  });
 });

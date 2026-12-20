@@ -110,6 +110,49 @@ func TestContrastVariantsAndBuiltInControlsFollowTheContrastSettings(t *testing.
 	}
 }
 
+func TestTheWindowCarriesAControlsFocusRingForTheScrollAreaNavigateFocusRestsOn(t *testing.T) {
+	askingSystem(t, map[string]any{"colorScheme": "light"})
+	rings := func(theme *Theme) (stop, control S) {
+		tree := compileTree(func() Child {
+			return Window(Props{"title": "a", "theme": theme}, Button(Props{"id": "save"}, "Save"))
+		}, false, "auto", nil, true, &Size{400, 300}, nil)
+		stop, _ = tree.Root.Style["focusVisible"].(S)
+		control, _ = tree.Nodes["save"].Style["focusVisible"].(S)
+		return stop, control
+	}
+	same := func(name string, theme *Theme, color string) S {
+		stop, control := rings(theme)
+		if stop == nil || !sameValue(stop, control) || stop["outlineColor"] != color {
+			t.Fatalf("%s: the window's ring %v, a control's %v, want colour %s", name, stop, control, color)
+		}
+		return stop
+	}
+	custom := CreateTheme(LightTheme, ThemeOverrides{FocusOutline: map[string]any{"outlineWidth": 3, "outlineStyle": "dashed"}})
+	same("light", LightTheme, LightTheme.Colors["ring"])
+	same("dark", DarkTheme, DarkTheme.Colors["ring"])
+	if stop := same("custom", custom, LightTheme.Colors["ring"]); stop["outlineWidth"] != 3 || stop["outlineStyle"] != "dashed" {
+		t.Fatalf("a theme's own outline: %v", stop)
+	}
+	setEnvironment(map[string]any{"fontScale": 1.0, "pointer": "fine", "highContrast": true})
+	same("light, more contrast", LightTheme, LightTheme.Colors["foreground"])
+	same("dark, more contrast", DarkTheme, DarkTheme.Colors["foreground"])
+	setEnvironment(map[string]any{"fontScale": 1.0, "pointer": "fine", "highContrast": true, "forcedColors": testPalette})
+	same("forced colours", LightTheme, "#1aebff")
+}
+
+func TestAWindowsOwnFocusRingIsKeptAsAControlsIsTheThemeFillingOnlyWhatItLeavesOut(t *testing.T) {
+	askingSystem(t, map[string]any{"colorScheme": "light"})
+	red := S{"outlineColor": "#ff0000", "outlineWidth": 4}
+	tree := compileTree(func() Child {
+		return Window(Props{"title": "a", "theme": LightTheme, "style": S{"focusVisible": red}}, Button(Props{"id": "save", "style": S{"focusVisible": red}}, "Save"))
+	}, false, "auto", nil, true, &Size{400, 300}, nil)
+	stop, _ := tree.Root.Style["focusVisible"].(S)
+	control, _ := tree.Nodes["save"].Style["focusVisible"].(S)
+	if want := merge(LightTheme.FocusOutline, red); !sameValue(stop, control) || !sameValue(stop, want) {
+		t.Fatalf("the window's ring %v, a control's %v, want %v", stop, control, want)
+	}
+}
+
 func TestNotForcedColorsStylesApplyWheneverNoPaletteIsForced(t *testing.T) {
 	askingSystem(t, map[string]any{"colorScheme": "light"})
 	view := func() Child {

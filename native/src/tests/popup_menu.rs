@@ -211,6 +211,36 @@ fn the_keyboard_moves_through_the_menu_and_its_submenus() {
 }
 
 #[test]
+fn navigate_focus_goes_to_the_open_menu_before_the_page() {
+    use crate::protocol::FocusNavigation::*;
+    let mut tree = page();
+    let _ = tree.focus("field");
+    open(&mut tree, &items(), None);
+    tree.navigate_focus(Down);
+    assert_eq!(highlighted(&mut tree, 0).as_deref(), Some("open"));
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("field"),
+        "focus stays behind the menu"
+    );
+    tree.navigate_focus(Activate);
+    assert_eq!(
+        tree.take_popup_choices(),
+        [("r1".into(), Some(MenuCommand::Item("open".into())))]
+    );
+    open(&mut tree, &items(), None);
+    tree.navigate_focus(Cancel);
+    assert!(!tree.popup_menu_open());
+    assert_eq!(tree.take_popup_choices(), [("r1".into(), None)]);
+    tree.navigate_focus(Down);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("pad"),
+        "with the menu closed, Down leaves the one-line field"
+    );
+}
+
+#[test]
 fn escape_or_a_press_outside_closes_it_with_nothing_chosen() {
     let mut tree = page();
     open(&mut tree, &items(), Some((300.0, 300.0)));

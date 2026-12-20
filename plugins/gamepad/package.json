@@ -1,0 +1,65 @@
+{
+  "name": "@tarve/plugin-gamepad",
+  "version": "0.16.0",
+  "description": "Game controllers for Tarve apps: connect and disconnect events, W3C standard-mapping snapshots, deadzones, rumble and an opt-in D-pad focus navigation (Windows.Gaming.Input, evdev, Android)",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "tarve-plugin",
+    "gamepad",
+    "controller",
+    "joystick",
+    "rumble"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/plugins/gamepad#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "plugins/gamepad"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "native/win32-x64",
+    "native/linux-x64",
+    "native/android",
+    "native/gamecontrollerdb.LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "bun scripts/build-native.ts",
+    "test": "bun test src && cargo test --manifest-path native/Cargo.toml"
+  },
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  },
+  "tarve": {
+    "tarvePluginApi": 1,
+    "plugin": "./src/index.ts",
+    "native": {
+      "win32-x64": "./native/win32-x64/tarve_plugin_gamepad.dll",
+      "linux-x64": "./native/linux-x64/libtarve_plugin_gamepad.so",
+      "android-arm64": "./native/android/arm64-v8a/libtarve_plugin_gamepad.so",
+      "android-x64": "./native/android/x86_64/libtarve_plugin_gamepad.so"
+    },
+    "android": {
+      "permissions": ["VIBRATE"]
+    }
+  }
+}

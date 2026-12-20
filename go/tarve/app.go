@@ -1819,6 +1819,40 @@ func (a *App) CancelComposition() {
 	a.sendAfterRender(S{"type": "endComposition", "commit": false})
 }
 
+// FocusNavigation is an action of NavigateFocus.
+type FocusNavigation string
+
+const (
+	FocusUp       FocusNavigation = "up"
+	FocusDown     FocusNavigation = "down"
+	FocusLeft     FocusNavigation = "left"
+	FocusRight    FocusNavigation = "right"
+	FocusNext     FocusNavigation = "next"
+	FocusPrevious FocusNavigation = "previous"
+	FocusActivate FocusNavigation = "activate"
+	FocusCancel   FocusNavigation = "cancel"
+)
+
+// NavigateFocus drives keyboard focus without a keyboard (a gamepad's D-pad, a TV remote), as
+// app.navigateFocus in TypeScript: FocusUp, FocusDown, FocusLeft and FocusRight go to an open
+// menu or Select as its arrow key, move a focused control only along its own axis and up to its
+// end (a slider a step, a text caret a character), move focus in a group (radio buttons, tabs, a
+// toggle group, a date grid, a tree, a navigation menu) to the nearest member that way on screen,
+// without wrapping, open a tree item on right and close it on left, never reach OnKeyDown, and
+// otherwise move focus to the nearest node that takes it that way on screen (from the window's
+// top left or bottom right when none has focus), scrolling the area around it while it shows
+// none that way yet and resting on a scroll area that shows no control;
+// FocusNext and FocusPrevious go along the Tab order, and FocusActivate and FocusCancel press
+// Enter and Escape (activate opens a Select). The focus ring shows. It panics on another action.
+func (a *App) NavigateFocus(action FocusNavigation) {
+	switch action {
+	case FocusUp, FocusDown, FocusLeft, FocusRight, FocusNext, FocusPrevious, FocusActivate, FocusCancel:
+	default:
+		panic("tarve: NavigateFocus: unknown action " + string(action))
+	}
+	a.sendAfterRender(S{"type": "navigateFocus", "action": string(action)})
+}
+
 // TextSelection is where a text field's selection is (DOM selectionStart, selectionEnd,
 // selectionDirection): UTF-16 offsets into its value, as the TypeScript API and the DOM count
 // them (utf16.Encode([]rune(value)) indexes them). Direction is "forward", "backward" or "none".

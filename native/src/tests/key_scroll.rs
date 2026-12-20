@@ -866,3 +866,720 @@ fn keys_stay_with_a_focused_node_that_went_away_wherever_the_pointer_is() {
     press_key(&mut tree, "PageDown");
     assert_eq!(offset(&tree, "list"), list);
 }
+
+/// `navigateFocus`'s `direction`, with the frames run until what it scrolled has settled.
+fn navigate(tree: &mut Tree, direction: crate::protocol::FocusNavigation) {
+    tree.navigate_focus(direction);
+    settle(tree);
+}
+
+/// Whether some of `id` shows in scroll area `area` at its offset now.
+fn shown_in(tree: &Tree, id: &str, area: &str) -> bool {
+    let (rect, view) = (tree.entries[id].rect, tree.entries[area].rect);
+    let scrolled = offset(tree, area);
+    rect.y0 - scrolled < view.y1 && rect.y1 - scrolled > view.y0
+}
+
+/// `navigateFocus`'s `action` and what it and the focus moves it made gave.
+fn navigated(tree: &mut Tree, action: crate::protocol::FocusNavigation) -> Vec<Event> {
+    let mut events = tree.navigate_focus(action);
+    events.extend(tree.take_interaction_events());
+    settle(tree);
+    events
+}
+
+fn clicks(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| event.kind() == "click")
+        .count()
+}
+
+/// A scroll area `id` filling the window, of `children` one under the other.
+fn page_of(id: &str, children: Vec<Node>) -> Node {
+    let mut page = node(
+        id,
+        "scroll",
+        json!({"width":240,"height":400,"shrink":0}),
+        children,
+    );
+    page.scroll_orientation = "vertical".into();
+    page
+}
+
+/// A box of text `height` tall: nothing in it takes focus.
+fn text(id: &str, height: f64) -> Node {
+    node(
+        id,
+        "view",
+        json!({"width":200,"height":height,"shrink":0}),
+        vec![],
+    )
+}
+
+fn kept(id: &str, height: f64) -> Node {
+    node(
+        id,
+        "pressable",
+        json!({"width":80,"height":height,"shrink":0}),
+        vec![],
+    )
+}
+
+#[test]
+fn navigate_focus_scrolls_through_an_areas_tail_with_nothing_to_focus_then_leaves_it() {
+    use crate::protocol::FocusNavigation::{Activate, Down};
+    let page = || {
+        laid_out(vec![
+            area("list", "vertical", 100.0, vec![button("first", None)]),
+            button("after", None),
+        ])
+    };
+    let mut tree = page();
+    tree.focus("first");
+    let mut keyboard = page();
+    keyboard.focus("first");
+    press_key(&mut keyboard, "ArrowDown");
+    navigate(&mut tree, Down);
+    assert!(offset(&tree, "list") > 0.0);
+    assert_eq!(
+        offset(&tree, "list"),
+        offset(&keyboard, "list"),
+        "a step as ArrowDown's"
+    );
+    assert!(!shown_in(&tree, "first", "list"));
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("list"),
+        "the button it scrolled away leaves focus to the area"
+    );
+    assert_eq!(
+        clicks(&navigated(&mut tree, Activate)),
+        0,
+        "A presses nothing out of view"
+    );
+    let max = tree.entries["list"].scroll_max;
+    let mut presses = 0;
+    while offset(&tree, "list") < max {
+        navigate(&mut tree, Down);
+        assert_eq!(
+            tree.focused.as_deref(),
+            Some("list"),
+            "the button past the area waits"
+        );
+        presses += 1;
+        assert!(presses < 100, "on to its end");
+    }
+    navigate(&mut tree, Down);
+    assert_eq!(tree.focused.as_deref(), Some("after"), "then out of it");
+}
+
+#[test]
+fn navigate_focus_scrolls_a_page_to_a_far_button_and_focuses_it_once_it_shows() {
+    use crate::protocol::FocusNavigation::{Down, Up};
+    let mut tree = laid_out(vec![page_of(
+        "page",
+        vec![
+            kept("top", 30.0),
+            text("text", 1000.0),
+            kept("bottom", 30.0),
+        ],
+    )]);
+    tree.focus("top");
+    for (direction, from, to) in [(Down, "top", "bottom"), (Up, "bottom", "top")] {
+        let mut presses = 0;
+        while !shown_in(&tree, to, "page") {
+            navigate(&mut tree, direction);
+            let waiting = if shown_in(&tree, from, "page") {
+                from
+            } else {
+                "page"
+            };
+            assert_eq!(
+                tree.focused.as_deref(),
+                Some(waiting),
+                "{to} out of view waits, on the page once {from} has gone"
+            );
+            presses += 1;
+            assert!(presses < 100, "{to} comes into view");
+        }
+        assert!(presses > 0, "{to} starts out of view");
+        navigate(&mut tree, direction);
+        assert_eq!(tree.focused.as_deref(), Some(to), "in view, it takes focus");
+    }
+}
+
+/// The window over `children`, its `focusVisible` the theme's focus ring `ring` (as the
+/// reconciler gives it).
+fn ringed(ring: serde_json::Value, children: Vec<Node>) -> Tree {
+    let mut tree = Tree::new(node(
+        "root",
+        "window",
+        json!({"focusVisible":ring}),
+        children,
+    ));
+    tree.compute(240.0, 400.0).unwrap();
+    tree
+}
+
+fn strokes(tree: &mut Tree) -> Vec<(f64, bool, vello::peniko::Color)> {
+    let mut recorder = PaintRecorder::default();
+    tree.paint(1.0, &mut recorder);
+    recorder.strokes
+}
+
+#[test]
+fn navigate_focus_rests_on_a_page_with_nothing_to_focus_rings_it_and_scrolls_it_as_its_keys_do() {
+    use crate::protocol::FocusNavigation::{Activate, Down, Up};
+    let doc = || {
+        ringed(
+            json!({"outlineColor":"#a1a1aa","outlineWidth":2,"outlineOffset":2,"outlineStyle":"solid"}),
+            vec![page_of("page", vec![text("text", 1000.0)])],
+        )
+    };
+    let rings = |tree: &mut Tree| strokes(tree).len();
+    let mut tree = doc();
+    assert_eq!(rings(&mut tree), 0);
+    navigate(&mut tree, Down);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("page"),
+        "nothing focused: the area at the window's top left"
+    );
+    assert!(tree.focus_visible);
+    assert_eq!(rings(&mut tree), 1, "a focus ring shows on it");
+    assert_eq!(offset(&tree, "page"), 0.0, "taking focus scrolls nothing");
+    let mut keyboard = doc();
+    let rect = keyboard.entries["page"].rect;
+    keyboard.pointer_move(rect.x0 + 4.0, rect.y0 + 4.0);
+    press_key(&mut keyboard, "ArrowDown");
+    navigate(&mut tree, Down);
+    assert!(offset(&tree, "page") > 0.0);
+    assert_eq!(
+        offset(&tree, "page"),
+        offset(&keyboard, "page"),
+        "a step as ArrowDown's over it"
+    );
+    navigate(&mut tree, Up);
+    assert_eq!(offset(&tree, "page"), 0.0);
+    assert_eq!(clicks(&navigated(&mut tree, Activate)), 0);
+    assert_eq!(tree.focused.as_deref(), Some("page"));
+}
+
+#[test]
+fn navigate_focus_rings_an_area_it_rests_on_as_the_theme_rings_a_control() {
+    use crate::protocol::FocusNavigation::Down;
+    // Rings as themes give them: light, dark, more contrast's (the text colour), a forced
+    // palette's highlight and a theme's own dashed one.
+    let ring = |color: &str, width: f64, style: &str| json!({"outlineColor":color,"outlineWidth":width,"outlineOffset":2,"outlineStyle":style});
+    for ring in [
+        ring("#a1a1aa", 2.0, "solid"),
+        ring("#d4d4d8", 2.0, "solid"),
+        ring("#18181b", 2.0, "solid"),
+        ring("#1aebff", 2.0, "solid"),
+        ring("#8b5cf6", 3.0, "dashed"),
+    ] {
+        let mut stop = ringed(
+            ring.clone(),
+            vec![page_of("page", vec![text("text", 1000.0)])],
+        );
+        navigate(&mut stop, Down);
+        assert_eq!(stop.focused.as_deref(), Some("page"));
+        let mut control = ringed(
+            ring.clone(),
+            vec![node(
+                "save",
+                "pressable",
+                json!({"width":80,"height":30,"focusVisible":ring}),
+                vec![],
+            )],
+        );
+        control.key("Tab");
+        assert_eq!(control.focused.as_deref(), Some("save"));
+        let control = strokes(&mut control);
+        assert!(!control.is_empty(), "{ring}");
+        assert_eq!(strokes(&mut stop), control, "{ring}");
+    }
+}
+
+#[test]
+fn a_window_delegating_to_its_field_shows_no_ring_of_its_own_and_still_rings_an_area_navigate_focus_rests_on()
+ {
+    use crate::protocol::FocusNavigation::Down;
+    // An app's own window ring, as the reconciler passes it on with the theme's rest.
+    let doc = || {
+        let mut area = node(
+            "page",
+            "scroll",
+            json!({"width":240,"height":300,"shrink":0}),
+            vec![text("text", 1000.0)],
+        );
+        area.scroll_orientation = "vertical".into();
+        let mut tree = Tree::new(node(
+            "root",
+            "window",
+            json!({"pointerEvents":"delegate","focusVisible":
+                {"outlineColor":"#ff0000","outlineWidth":4,"outlineOffset":2,"outlineStyle":"solid"}}),
+            vec![
+                area,
+                node("name", "input", json!({"width":200,"height":30}), vec![]),
+            ],
+        ));
+        tree.compute(240.0, 400.0).unwrap();
+        tree
+    };
+    let mut field = doc();
+    field.key("Tab");
+    assert_eq!(field.focused.as_deref(), Some("name"));
+    assert!(field.focus_visible);
+    assert!(field.delegate_focused("root"));
+    assert_eq!(strokes(&mut field), vec![]);
+    let mut stop = doc();
+    navigate(&mut stop, Down);
+    assert_eq!(stop.focused.as_deref(), Some("page"));
+    assert_eq!(
+        strokes(&mut stop),
+        vec![(4.0, false, crate::tree::color("#ff0000"))]
+    );
+}
+
+#[test]
+fn navigate_focus_rests_on_no_area_laid_out_outside_the_window() {
+    use crate::protocol::FocusNavigation::{Down, Left};
+    let off = |id: &str, style: serde_json::Value| {
+        let mut area = node(
+            id,
+            "scroll",
+            style,
+            vec![text(&format!("{id}-text"), 1000.0)],
+        );
+        area.scroll_orientation = "vertical".into();
+        area
+    };
+    // A drawer left of the 240×400 window, and an area below its bottom edge.
+    let mut tree = laid_out(vec![
+        button("menu", None),
+        off(
+            "drawer",
+            json!({"position":"absolute","left":-300,"top":0,"width":200,"height":300}),
+        ),
+        off(
+            "below",
+            json!({"position":"absolute","left":0,"top":800,"width":200,"height":100}),
+        ),
+    ]);
+    tree.focus("menu");
+    navigate(&mut tree, Left);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("menu"),
+        "the drawer is out of the window"
+    );
+    navigate(&mut tree, Down);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("menu"),
+        "so is the area below it"
+    );
+}
+
+#[test]
+fn navigate_focus_keeps_resting_on_an_area_through_the_apps_updates() {
+    use crate::protocol::FocusNavigation::Down;
+    let doc = || root(vec![page_of("page", vec![text("text", 1000.0)])]);
+    let mut tree = Tree::new(doc());
+    tree.compute(240.0, 400.0).unwrap();
+    navigate(&mut tree, Down);
+    assert_eq!(tree.focused.as_deref(), Some("page"));
+    tree.update(doc());
+    tree.compute(240.0, 400.0).unwrap();
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("page"),
+        "the same document again keeps it there"
+    );
+    navigate(&mut tree, Down);
+    assert!(offset(&tree, "page") > 0.0, "and the next press scrolls it");
+
+    // A virtual list of rows with nothing to focus, rendered for another window of rows.
+    let doc = |start, end| {
+        let mut list = variable_list(start, end, 40);
+        list.focus_target = false;
+        root(vec![button("top", None), list])
+    };
+    let mut tree = Tree::new(doc(0, 3));
+    tree.compute(240.0, 400.0).unwrap();
+    tree.focus("top");
+    navigate(&mut tree, Down);
+    assert_eq!(tree.focused.as_deref(), Some("list"));
+    tree.update(doc(2, 6));
+    tree.compute(240.0, 400.0).unwrap();
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("list"),
+        "the rows its window moved to keep it there"
+    );
+}
+
+#[test]
+fn navigate_focus_goes_to_the_card_a_carousel_shows_that_way_not_to_the_carousel() {
+    use crate::protocol::FocusNavigation::Left;
+    let card = |index: usize| {
+        node(
+            &format!("card{index}"),
+            "pressable",
+            json!({"width":70,"height":30,"shrink":0}),
+            vec![],
+        )
+    };
+    // Cards 1 and 2 show in the carousel 150 px wide; 3 and 4 lie past its edge.
+    let mut carousel = node(
+        "carousel",
+        "scroll",
+        json!({"width":150,"height":50,"shrink":0}),
+        vec![node(
+            "cards",
+            "row",
+            json!({"gap":5,"shrink":0}),
+            (1..=4).map(card).collect(),
+        )],
+    );
+    carousel.scroll_orientation = "horizontal".into();
+    let mut tree = laid_out(vec![node(
+        "shelf",
+        "row",
+        json!({"shrink":0}),
+        vec![carousel, button("see-all", None)],
+    )]);
+    tree.focus("see-all");
+    navigate(&mut tree, Left);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("card2"),
+        "the carousel shows a card that way: no stop"
+    );
+}
+
+#[test]
+fn navigate_focus_keeps_to_an_areas_own_nodes_past_a_button_over_its_view() {
+    use crate::protocol::FocusNavigation::Down;
+    let mut tree = laid_out(vec![
+        area("list", "vertical", 100.0, vec![button("first", None)]),
+        node(
+            "over",
+            "pressable",
+            json!({"position":"absolute","left":100,"top":50,"width":40,"height":40}),
+            vec![],
+        ),
+    ]);
+    tree.focus("first");
+    navigate(&mut tree, Down);
+    assert_ne!(
+        tree.focused.as_deref(),
+        Some("over"),
+        "the button over the list is none of the list's"
+    );
+    assert!(
+        offset(&tree, "list") > 0.0,
+        "the list scrolls toward what it holds"
+    );
+}
+
+#[test]
+fn navigate_focus_rests_on_an_area_between_buttons_scrolls_it_to_its_end_then_moves_on() {
+    use crate::protocol::FocusNavigation::{Down, Next, Previous, Up};
+    let mut notes = node(
+        "notes",
+        "scroll",
+        json!({"width":200,"height":100,"shrink":0}),
+        vec![text("words", 400.0)],
+    );
+    notes.scroll_orientation = "vertical".into();
+    let mut tree = laid_out(vec![button("top", None), notes, button("bottom", None)]);
+    tree.focus("top");
+    navigate(&mut tree, Down);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("notes"),
+        "an area showing nothing to focus is a stop"
+    );
+    let max = tree.entries["notes"].scroll_max;
+    let mut presses = 0;
+    while offset(&tree, "notes") < max {
+        navigate(&mut tree, Down);
+        assert_eq!(tree.focused.as_deref(), Some("notes"), "it scrolls first");
+        presses += 1;
+        assert!(presses < 100, "on to its end");
+    }
+    navigate(&mut tree, Down);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("bottom"),
+        "at its end, on out of it"
+    );
+    navigate(&mut tree, Up);
+    assert_eq!(tree.focused.as_deref(), Some("notes"));
+    navigate(&mut tree, Up);
+    assert!(offset(&tree, "notes") < max, "back up it");
+    navigated(&mut tree, Next);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("bottom"),
+        "Tab goes on from it"
+    );
+    navigate(&mut tree, Up);
+    navigated(&mut tree, Previous);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("top"),
+        "Shift+Tab back from it"
+    );
+}
+
+#[test]
+fn navigate_focus_leaves_focus_to_the_inner_area_it_scrolled_the_focused_button_out_of() {
+    use crate::protocol::FocusNavigation::{Activate, Down};
+    let mut tree = laid_out(vec![page_of(
+        "page",
+        vec![
+            area("inner", "vertical", 100.0, vec![button("first", None)]),
+            text("text", 1000.0),
+            kept("bottom", 30.0),
+        ],
+    )]);
+    tree.focus("first");
+    navigate(&mut tree, Down);
+    assert_eq!(tree.focused.as_deref(), Some("inner"));
+    assert_eq!(offset(&tree, "page"), 0.0);
+    assert_eq!(
+        clicks(&navigated(&mut tree, Activate)),
+        0,
+        "A presses nothing out of view"
+    );
+    let inner = offset(&tree, "inner");
+    navigate(&mut tree, Down);
+    assert!(
+        offset(&tree, "inner") > inner,
+        "the next press scrolls the area in view"
+    );
+    assert_eq!(offset(&tree, "page"), 0.0);
+}
+
+#[test]
+fn navigate_focus_keeps_to_what_an_inner_area_shows_within_the_outer_one() {
+    use crate::protocol::FocusNavigation::Down;
+    let mut inner = node(
+        "inner",
+        "scroll",
+        json!({"width":200,"height":1000,"shrink":0}),
+        vec![
+            kept("a", 80.0),
+            text("gap", 600.0),
+            kept("b", 30.0),
+            text("rest", 3000.0),
+        ],
+    );
+    inner.scroll_orientation = "vertical".into();
+    let mut tree = laid_out(vec![page_of("page", vec![inner])]);
+    tree.focus("a");
+    navigate(&mut tree, Down);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("a"),
+        "b, below the page's view, waits"
+    );
+    assert!(
+        offset(&tree, "inner") > 0.0,
+        "the inner area scrolls toward it"
+    );
+    assert_eq!(offset(&tree, "page"), 0.0);
+}
+
+/// A button over a virtual list 80 px tall of ten 20 px rows, scrolled to rows 4 to 7, which
+/// keeps row 1 focused while out of its window: parked far above (`retainedKey`). In a grid,
+/// the rows rove in it.
+fn parked_list(grid: bool) -> Tree {
+    let row = |index: usize, style: serde_json::Value| {
+        let mut row = node(&format!("row-{index}"), "pressable", style, vec![]);
+        if grid {
+            row.extra_mut().control = Some(
+                serde_json::from_value(json!({"role":"option","group":"grid","selected":false}))
+                    .unwrap(),
+            );
+        }
+        row
+    };
+    let spacer =
+        |id: &str, height: f64| node(id, "row", json!({"height":height,"shrink":0}), vec![]);
+    let mut rows = vec![spacer("before", 80.0)];
+    rows.extend((4..8).map(|index| row(index, json!({"height":20,"shrink":0}))));
+    rows.push(spacer("after", 40.0));
+    rows.push(row(
+        1,
+        json!({"position":"absolute","top":-1_000_000,"left":0,"width":"100%","height":20}),
+    ));
+    let mut list = node(
+        "list",
+        "scroll",
+        json!({"width":200,"height":80,"shrink":0}),
+        vec![node(
+            "content",
+            "column",
+            json!({"width":"100%","shrink":0}),
+            rows,
+        )],
+    );
+    list.extra_mut().control =
+        Some(serde_json::from_value(json!({"role":"virtualList","value":80})).unwrap());
+    list.extra_mut().virtual_list = Some(
+        serde_json::from_value(json!({
+            "estimatedItemHeight":20,
+            "itemCount":10,
+            "windowStart":4,
+            "windowEnd":8,
+            "renderedKeys":["k4","k5","k6","k7"],
+            "retainedKey":"k1"
+        }))
+        .unwrap(),
+    );
+    let list = if grid {
+        let mut holder = node("grid", "column", json!({"width":200}), vec![list]);
+        holder.extra_mut().control =
+            Some(serde_json::from_value(json!({"role":"grid","orientation":"vertical"})).unwrap());
+        holder
+    } else {
+        list
+    };
+    let mut tree = laid_out(vec![button("top", None), list]);
+    tree.focus_with_scroll("row-1", true);
+    tree.scroll_to_2d("list", 0.0, 80.0);
+    assert!(tree.is_virtual_parked("row-1"));
+    tree
+}
+
+#[test]
+fn navigate_focus_moves_from_a_parked_row_in_its_list_not_to_the_pages_first_control() {
+    use crate::protocol::FocusNavigation::{Down, Up};
+    for grid in [false, true] {
+        let mut tree = parked_list(grid);
+        navigate(&mut tree, Down);
+        assert_eq!(
+            tree.focused.as_deref(),
+            Some("row-4"),
+            "grid {grid}: the first row shown below where it is parked"
+        );
+    }
+    let mut tree = parked_list(false);
+    let mut keyboard = parked_list(false);
+    press_key(&mut keyboard, "ArrowUp");
+    navigate(&mut tree, Up);
+    assert!(offset(&tree, "list") < 80.0);
+    assert_eq!(
+        offset(&tree, "list"),
+        offset(&keyboard, "list"),
+        "nothing shown above it: the list scrolls as ArrowUp scrolls it"
+    );
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("list"),
+        "and keeps focus, the row out of view"
+    );
+}
+
+#[test]
+fn navigate_focus_down_a_virtual_grid_waits_for_the_row_it_scrolled_to() {
+    use crate::protocol::FocusNavigation::Down;
+    let mut tree = Tree::new(virtual_grid(0..6, 0.0));
+    tree.compute(300.0, 200.0).unwrap();
+    // Scrolled to show row 5 last, still rendered for the top: row 6 is not mounted.
+    tree.scroll_to_2d("list", 0.0, 60.0);
+    tree.focus("row-5");
+    navigate(&mut tree, Down);
+    assert_eq!(
+        tree.focused.as_deref(),
+        Some("row-5"),
+        "the next row waits for the list to render"
+    );
+    tree.update(virtual_grid(2..8, 60.0));
+    tree.compute(300.0, 200.0).unwrap();
+    assert_eq!(tree.focused.as_deref(), Some("row-6"));
+}
+
+/// A `navigateFocus` direction against Tab, a press each way and back, on a scrolling page of
+/// cards in rows of four (25 nodes a row): what a D-pad press costs as the tree grows.
+///   cargo test --release --lib navigate_focus_bench -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
+fn navigate_focus_bench() {
+    use crate::protocol::FocusNavigation::{Down, Left, Right, Up};
+    const PRESSES: usize = 200;
+    let card = |id: String| {
+        let part = |name: &str, kind: &str, style: serde_json::Value| {
+            node(&format!("{name}-{id}"), kind, style, vec![])
+        };
+        node(
+            &format!("card-{id}"),
+            "column",
+            json!({"width":220,"padding":8,"shrink":0}),
+            vec![
+                part("title", "view", json!({"height":20})),
+                part("body", "view", json!({"height":40})),
+                node(
+                    &format!("actions-{id}"),
+                    "row",
+                    json!({"height":30}),
+                    vec![
+                        part("open", "pressable", json!({"width":80,"height":30})),
+                        part("share", "pressable", json!({"width":80,"height":30})),
+                    ],
+                ),
+            ],
+        )
+    };
+    for rows in [440, 1760] {
+        let rows = (0..rows)
+            .map(|row| {
+                node(
+                    &format!("row-{row}"),
+                    "row",
+                    json!({"shrink":0}),
+                    (0..4).map(|at| card(format!("{row}-{at}"))).collect(),
+                )
+            })
+            .collect();
+        let mut page = node(
+            "page",
+            "scroll",
+            json!({"width":1000,"height":700}),
+            vec![node("rows", "column", json!({"shrink":0}), rows)],
+        );
+        page.scroll_orientation = "vertical".into();
+        let mut tree = Tree::new(root(vec![page]));
+        tree.compute(1000.0, 700.0).unwrap();
+        let nodes = tree.entries.len();
+        let mut time = |press: &dyn Fn(&mut Tree, usize)| {
+            tree.focus("open-1-1");
+            for at in 0..10 {
+                press(&mut tree, at);
+            }
+            let start = std::time::Instant::now();
+            for at in 0..PRESSES {
+                press(&mut tree, at);
+            }
+            start.elapsed().as_secs_f64() * 1000.0 / PRESSES as f64
+        };
+        let across = time(&|tree, at| {
+            tree.navigate_focus(if at % 2 == 0 { Right } else { Left });
+        });
+        let along = time(&|tree, at| {
+            tree.navigate_focus(if at % 2 == 0 { Down } else { Up });
+        });
+        let tab = time(&|tree, at| {
+            tree.key(if at % 2 == 0 { "Tab" } else { "ShiftTab" });
+        });
+        println!(
+            "{nodes} nodes: D-pad right/left {across:.2} ms, down/up {along:.2} ms, Tab {tab:.2} ms a press"
+        );
+    }
+}

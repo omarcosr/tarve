@@ -6340,6 +6340,11 @@ impl ApplicationHandler<Command> for App {
                 self.emit(events);
                 accessibility_changed = true;
             }
+            Command::NavigateFocus { action } => {
+                let events = self.tree.navigate_focus(action);
+                self.emit(events);
+                accessibility_changed = true;
+            }
             #[cfg(any(
                 target_os = "windows",
                 target_os = "linux",

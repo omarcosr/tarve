@@ -49,6 +49,30 @@ func TestFocusEventsEscapeTargetAndBlur(t *testing.T) {
 	}
 }
 
+// NavigateFocus sends navigateFocus with its action, as app.navigateFocus does, and refuses an
+// action the protocol has none of.
+func TestNavigateFocusSendsTheAction(t *testing.T) {
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}, Input(Props{"id": "name"})) }, Options{}, nil)
+	onApp(t, a, func() {
+		a.NavigateFocus(FocusDown)
+		a.NavigateFocus(FocusActivate)
+		a.Flush()
+	})
+	var actions []any
+	for _, command := range sentOfType(bridge, "navigateFocus") {
+		actions = append(actions, command["action"])
+	}
+	if want := []any{"down", "activate"}; !reflect.DeepEqual(actions, want) {
+		t.Fatalf("navigateFocus actions %v, want %v", actions, want)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("NavigateFocus took an unknown action")
+		}
+	}()
+	a.NavigateFocus("sideways")
+}
+
 // Escape goes to a focused field's own onEscape before an open overlay's; a field's onEscape is
 // never taken for an overlay's close, so an Escape outside it with no overlay goes to OnBack.
 func TestEscapeRoutesToTheFocusedFieldThenTheOverlayThenOnBack(t *testing.T) {

@@ -196,6 +196,8 @@ export const SCENARIOS: Scenario[] = [
   bun("device-real", "scripts/smoke-device-real.tsx", ["device", "manual"]),
   // A real microphone (or Stereo Mix, a virtual cable, WSLg's RDP source): latency and CPU.
   bun("audio-capture-device", "plugins/audio-capture/scripts/device-smoke.tsx", ["plugins", "audio", "device", "manual"], { setup: ["build:audio-capture"], script: "smoke:audio-capture-device" }),
+  // A virtual controller: ViGEmBus on Windows, a writable /dev/uinput on Linux (neither installed by it).
+  bun("gamepad", "plugins/gamepad/smoke/smoke.ts", ["plugin", "gamepad", "runtime", "node", "txiki", "manual"], { platforms: ["win32", "linux"], script: "smoke:gamepad" }),
   // Android (an emulator or device on adb; same steps as .github/workflows/android.yml)
   bun("android-native", "scripts/build-android.ts", ["android", "slow"], { ...plain, args: ["--abi", "x86_64"] }),
   bun("android-ci-build", "packages/core/cli.ts", ["android", "slow"], {
@@ -212,4 +214,6 @@ export const SCENARIOS: Scenario[] = [
   // Needs native/android/<abi>/libtarve_native.so (bun run build:native:android).
   bun("audio-capture-android", "plugins/audio-capture/scripts/android-smoke.ts", ["android", "plugins", "audio"], { ...plain, script: "smoke:audio-capture-android" }),
   bun("maps-android", "plugins/maps/scripts/android-bench.ts", ["android", "plugins", "manual"], { ...plain, script: "bench:maps:android" }),
+  // Expects work/gamepad-smoke/GamepadSmoke.apk (built as plugins/gamepad/smoke/android.ts says).
+  bun("gamepad-android", "plugins/gamepad/smoke/android.ts", ["android", "plugin", "gamepad", "manual"], plain),
 ];

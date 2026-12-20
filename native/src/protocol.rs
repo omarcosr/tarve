@@ -2159,6 +2159,25 @@ pub enum ScrollEdge {
     End,
 }
 
+/// `navigateFocus`: a direction goes to an open menu or Select as its arrow key, moves a focused
+/// control only along its axis and up to its end, a group's focus to its nearest member that way,
+/// opens or closes a tree item, never reaches `onKeyDown`, and otherwise moves focus to the
+/// nearest node that takes it that way on screen, scrolling the area around it while it shows
+/// none and resting on a scroll area that shows no control (`Tree::navigate_focus`); `Next`/`Previous` are Tab and Shift+Tab, `Activate` Enter and
+/// `Cancel` Escape.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FocusNavigation {
+    Up,
+    Down,
+    Left,
+    Right,
+    Next,
+    Previous,
+    Activate,
+    Cancel,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Command {
@@ -2498,6 +2517,10 @@ pub enum Command {
     /// dropped.
     EndComposition {
         commit: bool,
+    },
+    /// Keyboard focus driven without a keyboard (a gamepad, a remote).
+    NavigateFocus {
+        action: FocusNavigation,
     },
     /// Screen readers speak `text`: the window's live region (`assertive` interrupts).
     Announce {

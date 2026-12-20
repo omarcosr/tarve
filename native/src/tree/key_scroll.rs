@@ -152,7 +152,12 @@ impl Tree {
     /// The nearest area from `id` out, inside the open modal, that scrolls along the axis and
     /// can still move `direction`'s way: an area easing to its edge keeps the keys until it is
     /// there, so only a key pressed once it reached the edge moves the area around it.
-    fn key_scroller(&self, id: &str, horizontal: bool, direction: f64) -> Option<String> {
+    pub(super) fn key_scroller(
+        &self,
+        id: &str,
+        horizontal: bool,
+        direction: f64,
+    ) -> Option<String> {
         let modal = self.active_modal();
         if modal.is_some_and(|modal| !self.is_descendant_of(id, modal)) {
             return None;

@@ -654,6 +654,23 @@ export type AriaRole =
   | "presentation" | "progressbar" | "radio" | "radiogroup" | "region" | "row" | "rowgroup" | "rowheader" | "scrollbar"
   | "search" | "searchbox" | "separator" | "slider" | "spinbutton" | "status" | "strong" | "switch" | "tab" | "table"
   | "tablist" | "tabpanel" | "term" | "textbox" | "time" | "timer" | "toolbar" | "tooltip" | "tree" | "treegrid" | "treeitem";
+/**
+ * `up`, `down`, `left`, `right`: an open menu or Select takes it as its arrow key; a focused
+ * control moves with it only along its own axis and up to its end (a slider a step, a text caret
+ * a character); in a group (radio buttons, tabs, a toggle group, a date grid, a tree, a
+ * navigation menu's triggers and open links) focus goes to the nearest member that way on screen,
+ * without wrapping; a tree item opens on right and closes on left; `onKeyDown` never gets it.
+ * Otherwise focus moves to the nearest node that takes focus that way on screen, from the focused
+ * one (from the window's top left or bottom right when none has focus), leaving out what the
+ * window or a scroll area or clipping box it is not in hides; a scroll area around it showing
+ * none that way yet scrolls that way as the arrow key scrolls it, and focus rests on a scroll
+ * area showing no control (the theme's focus ring inside it, focusable to assistive technology)
+ * and on the area that scrolled the focused node out of view. `next`,
+ * `previous`: along the Tab order, as Tab and Shift+Tab. `activate`: as Enter (it opens a Select
+ * or a menu button); `cancel`: as Escape (an open modal, menu or popup closes). The focus ring
+ * shows, as for keyboard moves.
+ */
+export type FocusNavigation = "up" | "down" | "left" | "right" | "next" | "previous" | "activate" | "cancel";
 /** What assistive technology may ask of a virtual accessible node, or of a node by its `aria.actions`; each reaches the app as an `accessibleAction` event. */
 export type AccessibleAction = "focus" | "click" | "increment" | "decrement" | "setValue" | "scrollIntoView";
 /**
@@ -1071,6 +1088,8 @@ export type NativeCommand =
   | { type: "blur"; id?: string }
   /** Ends the IME's composition: `commit` types what it shows where it shows, else it is dropped. */
   | { type: "endComposition"; commit: boolean }
+  /** Keyboard focus driven without a keyboard (a gamepad, a remote): see `FocusNavigation`. */
+  | { type: "navigateFocus"; action: FocusNavigation }
   /** Screen readers speak `text` (a live region of the window), after what they are saying (`polite`, default) or at once (`assertive`). */
   | { type: "announce"; text: string; politeness?: "polite" | "assertive" }
   | { type: "capturePointer"; id: string | null }
