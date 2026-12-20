@@ -1376,10 +1376,15 @@ fn visual_state_overrides(node: &Node, key: &str, state: VisualState) -> bool {
                 .is_some_and(|value| !value.is_null()))
 }
 
-fn visual_motion_number(entry: &Entry, key: &str, fallback: f32, state: VisualState) -> f32 {
+/// The running transition or animation of `key` that shows, unless `state`'s style replaces it.
+fn visual_motion<'a>(entry: &'a Entry, key: &str, state: VisualState) -> Option<&'a MotionTrack> {
     entry
         .motion(key)
         .filter(|track| track.state_driven || !visual_state_overrides(&entry.node, key, state))
+}
+
+fn visual_motion_number(entry: &Entry, key: &str, fallback: f32, state: VisualState) -> f32 {
+    visual_motion(entry, key, state)
         .and_then(|track| track.current.first().copied())
         .unwrap_or_else(|| visual_number(&entry.node, key, fallback, state))
 }
@@ -7180,14 +7185,17 @@ impl Tree {
             self.want_painted_remote_images();
         }
     }
-    /// Whether a box holding the portal layer `id` is at opacity 0, which paints nothing of what
-    /// it holds: nor the layer, painted apart from it. One fading out still shows it whole.
+    /// Whether a box holding the portal layer `id` is held at opacity 0, which paints nothing of
+    /// what it holds: nor the layer, painted apart from it. One whose opacity is moving (fading
+    /// out, or in from 0 on its first frame) still shows it whole.
     fn held_transparent(&self, id: &str) -> bool {
         let mut current = self.entries[id].parent;
         while let Some(key) = current {
             let entry = &self.entries[key];
             let state = self.visual_state_for(&entry.node.id, &entry.node);
-            if visual_motion_number(entry, "opacity", 1.0, state) <= 0.0 {
+            if visual_motion(entry, "opacity", state).is_none()
+                && visual_number(&entry.node, "opacity", 1.0, state) <= 0.0
+            {
                 return true;
             }
             current = entry.parent;

@@ -32,7 +32,7 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 ### Changed
 
-- A portal (`Modal`, popover, `Select` list) held by a box at `opacity: 0` is no longer painted: it paints in a layer of its own and showed through. One whose holder is fading out still shows whole until the opacity reaches 0.
+- A portal (`Modal`, popover, `Select` list) held by a box resting at `opacity: 0` is no longer painted: it paints in a layer of its own and showed through. One whose holder's opacity is transitioning or animating (fading out, or in from 0) still shows whole.
 - Android: `onOpenFiles` (Go: `OnOpenFiles`) takes `content://` documents only. A `file://` one another app asks the app to open is refused, and `fileTypes` intent filters no longer list the `file` scheme: no app hands those out since Android 7, and the path could name the app's own private files.
 
 ## 0.16.0 — 2026-12-13
