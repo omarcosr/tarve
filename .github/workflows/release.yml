@@ -317,6 +317,11 @@ jobs:
       # tested against CI's Windows runtime and the WebAssembly runtime release:build built: before
       # anything is published.
       - name: Test the plugins
+        env:
+          TARVE_BACKGROUND: "0"
+          TARVE_GPU_DAMAGE_CHECK: "1"
+          TARVE_REDUCED_MOTION: "0"
+          TARVE_SMOKE_FORCED_WGPU: "0"
         run: bun run test:plugins
 
       # The YouTube Music demo executables ship from their own repository (omarcosr/youtube-music).

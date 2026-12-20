@@ -50,7 +50,8 @@ const manifestOf = (directory: string) => JSON.parse(readFileSync(join(directory
 const tarballOf = (name: string) => `${name.replace(/^@/, "").replace("/", "-")}-${policy.version}.tgz`;
 const packageDirectories = readdirSync(join(root, "packages")).sort().map(entry => join(root, "packages", entry))
   .filter(directory => existsSync(join(directory, "package.json")) && manifestOf(directory).private !== true);
-const published = [...packageDirectories, ...officialPlugins(root).map(plugin => plugin.directory)].map(directory => {
+const pluginDirectories = officialPlugins(root).map(plugin => plugin.directory).filter(directory => manifestOf(directory).private !== true);
+const published = [...packageDirectories, ...pluginDirectories].map(directory => {
   const manifest = manifestOf(directory);
   return { directory, manifest, file: tarballOf(manifest.name) };
 });
