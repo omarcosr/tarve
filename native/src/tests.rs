@@ -7140,6 +7140,30 @@ fn removing_a_node_cancels_its_motion_without_a_stale_completion() {
 }
 
 #[test]
+fn a_motion_sent_back_to_where_it_shows_ends_at_the_next_frame() {
+    let panel = |opacity: f64| {
+        node(
+            "panel",
+            "view",
+            json!({"width":100,"height":40,"opacity":opacity,"transition":{"opacity":{"duration":100,"easing":"linear"}}}),
+            vec![],
+        )
+    };
+    let mut tree = Tree::new(root(vec![panel(1.0)]));
+    tree.compute(400.0, 200.0).unwrap();
+    tree.patch(vec![panel(0.0)]).unwrap();
+    // Back before a frame moved it: where it shows is where it now goes.
+    tree.patch(vec![panel(1.0)]).unwrap();
+    assert_eq!(tree.active_motion_count(), 1);
+    tree.advance_motion(16.0);
+    assert_eq!(tree.active_motion_count(), 0);
+    assert_eq!(
+        tree.take_motion_events(),
+        vec![json_event!({"type":"motionComplete", "id":"panel", "property":"opacity"})]
+    );
+}
+
+#[test]
 fn protocol_rejects_invalid_native_motion_values_without_tightening_static_opacity() {
     let clamped_static_opacity = root(vec![node("panel", "view", json!({"opacity":1.5}), vec![])]);
     protocol::validate(&clamped_static_opacity).unwrap();

@@ -454,6 +454,177 @@ fn a_layout_node_that_changes_size_paints_its_box_at_the_animated_size_and_its_t
     assert_eq!(midway.glyph_baseline, settled.glyph_baseline);
 }
 
+/// A `detail` column over a 100 px scroll area of ten 50 px rows; the `layout` card is the
+/// detail's when `in_detail`, else below the rows (500 px into the list).
+fn shared_card(in_detail: bool) -> Node {
+    let mut card = node(
+        "card",
+        "view",
+        json!({"width": 40, "height": 40, "transition": {"layout": linear()}}),
+        vec![],
+    );
+    card.extra_mut().layout = true;
+    let mut rows: Vec<Node> = (0..10)
+        .map(|index| {
+            node(
+                &format!("row-{index}"),
+                "view",
+                json!({"height": 50, "shrink": 0}),
+                vec![],
+            )
+        })
+        .collect();
+    let mut detail = Vec::new();
+    if in_detail {
+        detail.push(card);
+    } else {
+        rows.push(card);
+    }
+    root(vec![
+        node(
+            "detail",
+            "column",
+            json!({"height": 100, "shrink": 0}),
+            detail,
+        ),
+        node(
+            "list",
+            "scroll",
+            json!({"height": 100, "shrink": 0}),
+            vec![node("rows", "column", json!({"shrink": 0}), rows)],
+        ),
+    ])
+}
+
+fn move_card(tree: &mut Tree, in_detail: bool) {
+    let rows = (0..10).map(|index| format!("row-{index}"));
+    let (rows, detail): (Vec<String>, Vec<String>) = if in_detail {
+        (rows.collect(), vec!["card".into()])
+    } else {
+        (rows.chain(["card".to_string()]).collect(), Vec::new())
+    };
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "rows".into(),
+            children: rows,
+        },
+        TreeMutation::Children {
+            id: "detail".into(),
+            children: detail,
+        },
+    ])
+    .unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+}
+
+fn shown_y(tree: &Tree) -> f64 {
+    animated_box(tree, "card").unwrap()["y"].as_f64().unwrap()
+}
+
+#[test]
+fn a_layout_node_moved_out_of_a_scrolled_area_starts_where_it_showed_and_turns_back_there() {
+    let mut tree = Tree::new(shared_card(false));
+    tree.compute(400.0, 300.0).unwrap();
+    tree.scroll_to_2d("list", 0.0, 450.0);
+    tree.compute(400.0, 300.0).unwrap();
+    tree.advance_motion(0.0);
+    // The list's top + 500 px of rows − its scroll (to its end, 440 px).
+    let scrolled = tree.entries["list"].scroll;
+    assert_eq!(scrolled, 440.0);
+    let listed = visible_y(&tree);
+    assert_eq!(listed, tree.entries["list"].rect.y0 + 500.0 - scrolled);
+    move_card(&mut tree, true);
+    let detail = tree.entries["detail"].rect.y0;
+    assert_eq!(tree.entries["card"].rect.y0, detail);
+    assert_eq!(
+        shown_y(&tree),
+        listed,
+        "it leaves the list from where it showed"
+    );
+    tree.advance_motion(50.0);
+    let midway = (listed + detail) / 2.0;
+    assert_eq!(shown_y(&tree), midway);
+    // Back into the list mid-flight: it turns around from where it shows, toward its row.
+    move_card(&mut tree, false);
+    assert!(
+        (shown_y(&tree) - midway).abs() < 1e-3,
+        "no jump: {} vs {midway}",
+        shown_y(&tree)
+    );
+    tree.advance_motion(400.0);
+    tree.compute(400.0, 300.0).unwrap();
+    assert!(animated_box(&tree, "card").is_none());
+    // Its row, under the scroll the list kept (clamped to 400 px while the rows were shorter).
+    let scrolled = tree.entries["list"].scroll;
+    assert_eq!(scrolled, 400.0);
+    assert_eq!(
+        visible_y(&tree),
+        tree.entries["list"].rect.y0 + 500.0 - scrolled
+    );
+}
+
+#[test]
+fn a_layout_node_moved_out_of_a_transformed_area_starts_where_it_showed() {
+    // A list slid 150 px right (one leaving mid-slide) holds the card; the detail above takes it.
+    let mut card = node(
+        "card",
+        "view",
+        json!({"width": 40, "height": 40, "transition": {"layout": linear()}}),
+        vec![],
+    );
+    card.extra_mut().layout = true;
+    let mut tree = Tree::new(root(vec![
+        node(
+            "detail",
+            "column",
+            json!({"height": 100, "shrink": 0}),
+            vec![],
+        ),
+        node(
+            "list",
+            "column",
+            json!({"height": 100, "shrink": 0, "transform": {"x": 150}}),
+            vec![card],
+        ),
+    ]));
+    tree.compute(400.0, 300.0).unwrap();
+    tree.advance_motion(0.0);
+    let at = |tree: &Tree| {
+        let origin = shown_box(tree).origin();
+        (origin.x, origin.y)
+    };
+    let listed = (
+        tree.entries["card"].rect.x0 + 150.0,
+        tree.entries["card"].rect.y0,
+    );
+    assert_eq!(listed, (150.0, 100.0));
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "list".into(),
+            children: vec![],
+        },
+        TreeMutation::Children {
+            id: "detail".into(),
+            children: vec!["card".into()],
+        },
+    ])
+    .unwrap();
+    tree.compute(400.0, 300.0).unwrap();
+    assert_eq!(tree.entries["card"].rect.origin().to_vec2(), Vec2::ZERO);
+    assert_eq!(at(&tree), listed, "it leaves the list from where it showed");
+    tree.advance_motion(50.0);
+    assert_eq!(at(&tree), (75.0, 50.0));
+}
+
+fn visible_y(tree: &Tree) -> f64 {
+    tree.snapshots()
+        .into_iter()
+        .find(|node| node["id"] == "card")
+        .unwrap()["y"]
+        .as_f64()
+        .unwrap()
+}
+
 #[test]
 fn moving_again_mid_flight_turns_around_from_where_it_is() {
     let mut tree = inserted(true);

@@ -92,6 +92,17 @@
         "@tarve/headless": "^0.16.0",
       },
     },
+    "packages/transitions": {
+      "name": "@tarve/transitions",
+      "version": "0.16.0",
+      "peerDependencies": {
+        "@tarve/core": "^0.16.0",
+        "@tarve/router": "^0.16.0",
+      },
+      "optionalPeers": [
+        "@tarve/router",
+      ],
+    },
   },
   "packages": {
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.25.0", "", { "os": "aix", "cpu": "ppc64" }, "sha512-O7vun9Sf8DFjH2UtqK8Ku3LkquL9SZL8OLY1T5NZkA34+wG3OQF7cl4Ql8vdNzM6fzBbYfLaiRLIOZ+2FOCgBQ=="],
@@ -175,6 +186,8 @@
     "@tarve/svelte": ["@tarve/svelte@workspace:packages/svelte"],
 
     "@tarve/test": ["@tarve/test@workspace:packages/test"],
+
+    "@tarve/transitions": ["@tarve/transitions@workspace:packages/transitions"],
 
     "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
 

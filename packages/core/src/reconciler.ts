@@ -740,10 +740,13 @@ export function compileTree(
   /** A component with an instance (lifecycle.ts): its subtree compiles with the instance current. */
   function visitOwned(child: VNode, info: OwnerInfo, path: string, group: string | undefined): NativeNode[] {
     const registry = owners ??= ownersOf(currentRenderScope());
+    // A new instance's setup runs in `enterOwner`: it reads the direction it inherits too.
+    renderingComponent.direction = inheritedFont.textDirection;
     const instance = enterOwner(registry, child.type as Function, info, path, child.props);
     try {
       if (info.boundary) return visitBoundary(registry, instance, path, group);
       renderingComponent.path = path;
+      renderingComponent.direction = inheritedFont.textDirection;
       return visit(instance.render!(child.props), path, group);
     } finally {
       exitOwner(registry, instance);

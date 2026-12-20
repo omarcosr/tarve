@@ -4,7 +4,7 @@ import { createApp, type AppErrorEvent } from "./app";
 import type { NativeBridge } from "./bridge";
 import { Button, Column, Input, Scroll, Text, Window } from "./components";
 import type { Child } from "./jsx-runtime";
-import { ErrorBoundary, component, expose, onMount } from "./lifecycle";
+import { ErrorBoundary, closestProps, component, expose, onMount, rerender } from "./lifecycle";
 import { memo } from "./memo";
 import { createRef, type ElementHandle, type Ref, type RefProp } from "./refs";
 import { effect, onCleanup, signal } from "./signal";
@@ -44,6 +44,20 @@ const texts = (bridge: FakeBridge, since = 0): string[] => {
   if (since === 0) visit(JSON.parse(JSON.stringify(bridge.document)));
   for (const command of bridge.commands.slice(since)) visit(JSON.parse(JSON.stringify(command)));
   return found;
+};
+/** The text each node shows now: the last one the start document or a command since gave it. */
+const shownTexts = (bridge: FakeBridge): Record<string, string> => {
+  const shown: Record<string, string> = {};
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) { for (const item of value) visit(item); return; }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (typeof record.id === "string" && typeof record.text === "string") shown[record.id] = record.text;
+    for (const item of Object.values(record)) visit(item);
+  };
+  visit(JSON.parse(JSON.stringify(bridge.document)));
+  for (const command of bridge.commands) visit(JSON.parse(JSON.stringify(command)));
+  return shown;
 };
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -170,6 +184,192 @@ describe("component lifecycle", () => {
     expect(setups).toBe(1);
     expect(texts(bridge, before)).toContain("one → two");
     app.close();
+  });
+
+  test("closestProps reads the nearest instance of a component around the one rendering, and none past a throw a boundary caught", async () => {
+    const bridge = new FakeBridge();
+    const Theme = component((_: { tone: string; children?: Child }) => props => props.children ?? null);
+    const Says = component((_: { id: string }) => props => <Text id={props.id}>{closestProps(Theme)?.tone ?? "none"}</Text>);
+    function Plain({ id }: { id: string }) { return <Text id={id}>{closestProps(Theme)?.tone ?? "none"}</Text>; }
+    function Bomb(): never { throw new Error("boom"); }
+    const app = createApp(() => <Window>
+      <Theme tone="dark">
+        <Column><Says id="inner" /><Plain id="plain" /></Column>
+        <Theme tone="light"><Says id="nested" /></Theme>
+      </Theme>
+      <ErrorBoundary fallback={<Says id="fallback" />}>
+        <Theme tone="dark"><Bomb /></Theme>
+      </ErrorBoundary>
+      <Says id="after" />
+    </Window>, { bridge });
+    await app.ready;
+    expect(texts(bridge)).toEqual(["dark", "dark", "light", "none", "none"]);
+    app.close();
+  });
+
+  test("closestProps reads the instance's props as they are when the reader renders: a memo reused as it is keeps what it read", async () => {
+    const bridge = new FakeBridge();
+    const Theme = component((_: { tone: string; children?: Child }) => props => props.children ?? null);
+    const Says = component((_: { id: string }) => props => <Text id={props.id}>{closestProps(Theme)?.tone ?? "none"}</Text>);
+    const Inner = memo(({ id }: { id: string; label: string }) => <Column><Says id={id} /></Column>);
+    const state = { tone: "dark", label: "a" };
+    const app = createApp(() => <Window>
+      <Theme tone={state.tone}><Says id="direct" /><Inner id="memo" label={state.label} /></Theme>
+    </Window>, { bridge });
+    await app.ready;
+    const render = async (change: Partial<typeof state>) => {
+      Object.assign(state, change);
+      app.update();
+      await flush();
+      const shown = shownTexts(bridge);
+      return [shown.direct, shown.memo];
+    };
+    expect(await render({ tone: "light" })).toEqual(["light", "dark"]);
+    expect(await render({ label: "b" })).toEqual(["light", "light"]);
+    app.close();
+  });
+
+  test("rerender renders its instance again in the next render, in the memos holding it alone, once however many calls; removed, it does nothing", async () => {
+    const bridge = new FakeBridge();
+    const values: Record<string, string> = { nested: "a", other: "a" };
+    const refresh: Record<string, () => void> = {};
+    const renders: Record<string, number> = { nested: 0, other: 0 };
+    const Reads = component(({ id }: { id: string }) => {
+      refresh[id] = rerender();
+      return () => { renders[id]!++; return <Text id={id}>{values[id]}</Text>; };
+    });
+    let outer = 0;
+    const Inner = memo(({ id }: { id: string }) => <Column><Reads id={id} /></Column>);
+    const Outer = memo(() => { outer++; return <Column><Inner id="nested" /></Column>; });
+    const state = { shown: true };
+    let views = 0;
+    const app = createApp(() => { views++; return <Window>{state.shown ? <Outer /> : null}<Inner id="other" /></Window>; }, { bridge });
+    await app.ready;
+    values.nested = values.other = "b";
+    refresh.nested!();
+    refresh.nested!();
+    refresh.nested!();
+    await flush();
+    expect([views, outer, renders.nested, renders.other]).toEqual([2, 2, 2, 1]);
+    expect([shownTexts(bridge).nested, shownTexts(bridge).other]).toEqual(["b", "a"]);
+    app.update();
+    await flush();
+    expect([views, outer, renders.nested, renders.other]).toEqual([3, 2, 2, 1]);
+    state.shown = false;
+    app.update();
+    await flush();
+    refresh.nested!();
+    await flush();
+    expect(views).toBe(4);
+    app.close();
+  });
+
+  test("rerender while a render compiles: an instance it has not reached renders as it is now; one it rendered renders again after it commits, the first render's too", async () => {
+    const bridge = new FakeBridge();
+    const values: Record<string, string> = { before: "a", after: "a" };
+    const refresh: Record<string, () => void> = {};
+    const renders: Record<string, number> = { before: 0, after: 0 };
+    const Reads = component(({ id }: { id: string }) => {
+      refresh[id] = rerender();
+      return () => { renders[id]!++; return <Text id={id}>{values[id]}</Text>; };
+    });
+    const Cell = memo(({ id }: { id: string }) => <Column><Reads id={id} /></Column>);
+    const state = { write: "b" };
+    function Writer() {
+      if (state.write !== values.before) {
+        values.before = values.after = state.write;
+        refresh.before?.();
+        refresh.after?.();
+      }
+      return null;
+    }
+    let views = 0;
+    const app = createApp(() => { views++; return <Window><Cell id="before" /><Writer /><Cell id="after" /></Window>; }, { bridge });
+    await app.ready;
+    await flush();
+    expect([views, renders.before, renders.after]).toEqual([2, 2, 1]);
+    expect([shownTexts(bridge).before, shownTexts(bridge).after]).toEqual(["b", "b"]);
+    state.write = "c";
+    app.update();
+    await flush();
+    await flush();
+    expect([views, renders.before, renders.after]).toEqual([4, 3, 2]);
+    expect([shownTexts(bridge).before, shownTexts(bridge).after]).toEqual(["c", "c"]);
+    app.close();
+  });
+
+  test("rerender of an instance whose render a throw no boundary catches abandons: the next render still renders it again", async () => {
+    const bridge = new FakeBridge();
+    let value = "a";
+    let refresh!: () => void;
+    const Reads = component(() => {
+      refresh = rerender();
+      return () => <Text id="reads">{value}</Text>;
+    });
+    const state = { fail: false };
+    function MaybeThrow() {
+      if (state.fail) throw new Error("boom");
+      return null;
+    }
+    const Cell = memo(() => <Column><Reads /><MaybeThrow /></Column>);
+    const errors: string[] = [];
+    const app = createApp(() => <Window><Cell /></Window>, { bridge, onError: (event: AppErrorEvent) => { errors.push(message(event.error)); } });
+    await app.ready;
+    value = "b";
+    state.fail = true;
+    refresh();
+    await flush();
+    expect(errors).toEqual(["boom"]);
+    expect(shownTexts(bridge).reads).toBe("a");
+    state.fail = false;
+    app.update();
+    await flush();
+    expect(shownTexts(bridge).reads).toBe("b");
+    app.close();
+  });
+
+  test("rerender asked while a render a throw no boundary catches is undone waits for the next render: undoing it renders nothing", async () => {
+    const bridge = new FakeBridge();
+    let value = "a";
+    let refresh!: () => void;
+    const Reads = component(() => {
+      refresh = rerender();
+      return () => <Text id="reads">{value}</Text>;
+    });
+    // Made by the render that throws: undoing it asks Reads to render again.
+    const Undone = component(() => {
+      onCleanup(() => refresh());
+      return () => null;
+    });
+    const state = { fail: false };
+    function MaybeThrow() {
+      if (state.fail) throw new Error("boom");
+      return null;
+    }
+    const Cell = memo(() => <Column><Reads /></Column>);
+    const errors: string[] = [];
+    let views = 0;
+    const app = createApp(() => {
+      // A render loop ends here.
+      if (++views > 50) state.fail = false;
+      return <Window><Cell />{state.fail ? <Undone /> : null}<MaybeThrow /></Window>;
+    }, { bridge, onError: (event: AppErrorEvent) => { errors.push(message(event.error)); } });
+    await app.ready;
+    value = "b";
+    state.fail = true;
+    app.update();
+    await flush();
+    expect([views, errors.length]).toEqual([2, 1]);
+    expect(shownTexts(bridge).reads).toBe("a");
+    state.fail = false;
+    app.update();
+    await flush();
+    expect(shownTexts(bridge).reads).toBe("b");
+    app.close();
+  });
+
+  test("rerender outside a component's setup throws", () => {
+    expect(() => rerender()).toThrow("rerender must be called while a component sets up");
   });
 
   test("onMount outside a component's setup throws", () => {

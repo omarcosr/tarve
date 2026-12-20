@@ -185,6 +185,8 @@ type compiler struct {
 	// worker of that list leaves it, and the others stop at their next item.
 	onWorker bool
 	stop     *atomic.Bool
+	// goroutine is the compile's goroutine id, 0 when it began alone (renderSet).
+	goroutine uint64
 }
 
 func compileTree(view func() Child, debug bool, renderer string, scope *renderScope, visible bool, viewport *Size, prev *CompiledTree) *CompiledTree {
@@ -208,6 +210,8 @@ func compileTree(view func() Child, debug bool, renderer string, scope *renderSc
 	if c.owners = scope.owners; c.owners != nil {
 		c.owners.begin()
 	}
+	renders.begin(c)
+	defer renders.end(c)
 	reads := c.startViewport(viewport)
 	roots := c.visit(view(), "root", "", nil)
 	readsSize, environment := reads()

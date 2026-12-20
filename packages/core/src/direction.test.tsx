@@ -12,7 +12,9 @@ import { TreeView } from "./desktop-controls";
 import { Breadcrumb, Calendar, HoverCard, Menubar } from "./extra-controls";
 import { Direction } from "./form-controls";
 import { AppMenuBar } from "./menu-bar";
+import { component } from "./lifecycle";
 import { Popover } from "./popups";
+import { renderDirection } from "./render-scope";
 import type { NativeCommand, NativeEvent, NativeNode, SceneDocument } from "./protocol";
 import { compileTree } from "./reconciler";
 import { Select } from "./select";
@@ -159,6 +161,13 @@ describe("right to left", () => {
     expect(left.nodes.get("pop-content")!.style).toMatchObject({ left: 0 });
   });
 
+  test("a component instance renders in the direction around it, on every render", () => {
+    const Says = component<{ id: string }>(() => ({ id }) => <Text id={id}>{renderDirection()}</Text>);
+    const view = () => <Window><View style={rtl}><Says id="a" /></View><Says id="b" /><View style={rtl}><Says id="c" /></View></Window>;
+    const tree = compileTree(view());
+    expect(["a", "b", "c"].map(id => tree.nodes.get(id)!.text)).toEqual(["rtl", "ltr", "rtl"]);
+  });
+
   test("TreeView indents from the right and swaps Left and Right", async () => {
     const nodes = [{ id: "src", label: "src", children: [{ id: "lib", label: "lib", children: [{ id: "a", label: "a.ts" }] }] }];
     const tree = compileTree(<Window><View style={rtl}><TreeView id="tree" expandedIds={["src", "lib"]} nodes={nodes} /></View></Window>);
@@ -250,6 +259,15 @@ result.after = await renderer.waitFor(snapshot => { const now = gaps(snapshot); 
     const wide = compileTree(<Window width={1120}><View id="l" style={later} /><View style={rtl}><View id="r" style={later} /></View></Window>);
     expect(wide.nodes.get("l")!.style.margin).toEqual({ left: 1 });
     expect(wide.nodes.get("r")!.style.margin).toEqual({ left: 1, right: 4 });
+  });
+
+  test("a component's setup reads the direction it inherits", () => {
+    const Probe = component<{ id: string }>(() => {
+      const atSetup = renderDirection();
+      return ({ id }) => <Text id={id}>{atSetup}</Text>;
+    });
+    const tree = compileTree(<Window><View style={rtl}><Probe id="inside" /></View><Probe id="outside" /></Window>);
+    expect(["inside", "outside"].map(id => tree.nodes.get(id)!.text)).toEqual(["rtl", "ltr"]);
   });
 
   test("Direction without dir keeps the direction it inherits and adds nothing left to right", () => {

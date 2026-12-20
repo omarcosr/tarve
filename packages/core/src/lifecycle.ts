@@ -11,6 +11,7 @@ import { MEMO, type MemoInfo } from "./memo";
 import { getOwner, handleError, Owner, runWithOwner } from "./signal";
 import { attachRef, detachRef, type RefProp } from "./refs";
 import { invalidateOwnerMemos } from "./reconciler/memo-entries";
+import { currentRenderScope } from "./render-scope";
 
 /** What the reconciler compiles around a component's subtree (`MemoInfo.owner`). */
 export interface OwnerInfo {
@@ -47,6 +48,8 @@ export class ComponentOwner extends Owner {
   fallbackOf: { error: unknown } | undefined;
   /** ErrorBoundary: a commit put its fallback on screen for `failure` (its failed children are gone). */
   showsFallback = false;
+  /** `rerender` asked it to render again: no memoized subtree holding it is reused until it does. */
+  stale = false;
   props: Record<string, any>;
   readonly reset: () => void;
 
@@ -103,6 +106,12 @@ export interface OwnerRegistry {
   commits: number;
   /** The instance whose subtree is compiling. */
   current: ComponentOwner | undefined;
+  /** A compile began that has not committed or been abandoned yet. */
+  compiling: boolean;
+  /** How many live instances are `stale`. */
+  stale: number;
+  /** The `stale` instances a compile since the last commit rendered: an abandoned render leaves them `stale` again. */
+  refreshed: ComponentOwner[];
   /** Errors boundaries caught while rendering, told to their `onError` once the render commits. */
   caught: [ComponentOwner, unknown][];
   root: RootOwner;
@@ -121,13 +130,15 @@ export function beginOwners(scope: object): OwnerRegistry | undefined {
   registry.counter = 0;
   registry.caught.length = 0;
   registry.current = undefined;
+  registry.compiling = true;
   return registry;
 }
 
+/** The instances of `scope`, made by the compile that renders its first one. */
 export function ownersOf(scope: object): OwnerRegistry {
   let registry = registries.get(scope);
   if (registry === undefined) {
-    const made: OwnerRegistry = { owners: new Map(), live: new Set(), log: [], counter: 0, commits: 0, current: undefined, caught: [], root: undefined!, host: undefined, scope };
+    const made: OwnerRegistry = { owners: new Map(), live: new Set(), log: [], counter: 0, commits: 0, current: undefined, compiling: true, stale: 0, refreshed: [], caught: [], root: undefined!, host: undefined, scope };
     made.root = new RootOwner(made);
     registries.set(scope, registry = made);
   }
@@ -169,6 +180,11 @@ export function enterOwner(registry: OwnerRegistry, type: Function, info: OwnerI
       registry.current = above;
       throw error;
     }
+  }
+  // It renders now, as it is.
+  if (owner.stale) {
+    fresh(owner);
+    registry.refreshed.push(owner);
   }
   return owner;
 }
@@ -233,10 +249,23 @@ export function reuseOwners(registry: OwnerRegistry, owners: ComponentOwner[], u
   return parent;
 }
 
-/** Whether a memoized subtree's instances are all still alive (a retired entry's may have been removed). */
+/**
+ * Whether a memoized subtree may be reused as it is: its instances are all still alive (a retired
+ * entry's may have been removed) and none asked to render again (`rerender`).
+ */
 export function ownersAlive(owners: ComponentOwner[]): boolean {
-  for (let index = 0; index < owners.length; index++) if (owners[index]!.state >= REMOVING) return false;
+  const stale = owners[0]!.registry.stale > 0;
+  for (let index = 0; index < owners.length; index++) {
+    const owner = owners[index]!;
+    if (owner.state >= REMOVING || (stale && owner.stale)) return false;
+  }
   return true;
+}
+
+/** It renders, or is removed: it is no longer `stale`. */
+function fresh(owner: ComponentOwner): void {
+  owner.stale = false;
+  owner.registry.stale--;
 }
 
 /** Children before their parent, siblings in tree order. */
@@ -279,6 +308,7 @@ function dispose(registry: OwnerRegistry, owners: ComponentOwner[], absorbed = f
   };
   for (const owner of owners) {
     registry.live.delete(owner);
+    if (owner.stale) fresh(owner);
     if (registry.owners.get(owner.key) === owner) registry.owners.delete(owner.key);
     owner.mounts = undefined;
     owner.render = undefined;
@@ -297,6 +327,8 @@ export function commitOwners(scope: object, host: LifecycleHost, between?: () =>
   const registry = registries.get(scope);
   if (registry === undefined) { between?.(); return; }
   registry.host = host;
+  registry.compiling = false;
+  registry.refreshed.length = 0;
   const commit = ++registry.commits;
   let created: ComponentOwner[] | undefined;
   let failing: ComponentOwner[] | undefined;
@@ -324,6 +356,8 @@ export function commitOwners(scope: object, host: LifecycleHost, between?: () =>
       created.sort(postOrder);
       for (const owner of created) mount(owner);
     }
+    // Asked to render again after this render rendered them.
+    if (registry.stale > 0) host.update();
   }
 }
 
@@ -361,13 +395,26 @@ export function abandonOwners(scope: object): void {
     owner.failure = undefined;
     invalidateOwnerMemos(scope, owner);
   }
+  // What it rendered for `rerender` never showed: the next render renders them again.
+  for (const owner of registry.refreshed) {
+    if (owner.state !== MOUNTED || owner.stale) continue;
+    owner.stale = true;
+    registry.stale++;
+  }
+  registry.refreshed.length = 0;
   registry.log.length = 0;
   registry.caught.length = 0;
   registry.current = undefined;
-  if (made === undefined) return;
+  if (made === undefined) {
+    registry.compiling = false;
+    return;
+  }
   try {
+    // While it is `compiling`, what their cleanups ask `rerender` for waits for the next render:
+    // they undo the failed render, which asking for one now would render, and fail, again.
     dispose(registry, made);
   } finally {
+    registry.compiling = false;
     // An instance the failed render replaced is the one at its place again.
     for (const owner of registry.live) if (!registry.owners.has(owner.key)) registry.owners.set(owner.key, owner);
   }
@@ -408,6 +455,48 @@ export function component<P extends object = Record<string, never>>(setup: (prop
   (owned as unknown as Record<symbol, MemoInfo<P>>)[MEMO] = info;
   Object.defineProperty(owned, "name", { value: setup.name || "Component" });
   return owned;
+}
+
+/**
+ * Called while a component sets up: a function that renders the instance again in the app's next
+ * render, a `memo` or template subtree holding it included (it compiles again; the other memoized
+ * subtrees stay as they are). For a render that reads what its props do not carry: an effect
+ * calls it when that changes. Calls before the next render render once; after the instance is
+ * removed, a call does nothing. A render that fails (a throw no boundary catches) leaves the call
+ * for the render after it, as do the calls undoing it makes (they start no render).
+ */
+export function rerender(): () => void {
+  const owner = getOwner();
+  if (!(owner instanceof ComponentOwner) || owner.state !== NEW || owner.info.setup === undefined) {
+    throw new Error("rerender must be called while a component sets up");
+  }
+  return () => {
+    if (owner.state >= REMOVING) return;
+    const registry = owner.registry;
+    if (!owner.stale) {
+      owner.stale = true;
+      registry.stale++;
+    }
+    // A compile in progress renders it if it has not reached it yet; else its commit asks again.
+    if (!registry.compiling) registry.host?.update();
+  };
+}
+
+/**
+ * Read while a component renders: the props the nearest instance of `type` (a `component`) around
+ * it renders with now, the instance rendering included (as DOM `closest`), or undefined outside
+ * any. It hands a value down a subtree (a context): the subtree is the instance's while it renders,
+ * so what a throw cuts short, an ErrorBoundary catching it, leaves nothing open. It is a plain
+ * read, not a dependency: a `memo` or template subtree reused as it is does not read it again, so
+ * it sees neither new props nor an instance put around it or taken away at its place. An instance
+ * whose value changes passes a signal (bound by the readers, or followed by an effect calling
+ * `rerender`), and one that comes and goes stays rendered, a prop of its own turning it off.
+ */
+export function closestProps<P extends object>(type: (props: P) => VNode): P | undefined {
+  for (let at: Owner | undefined = registries.get(currentRenderScope())?.current; at instanceof ComponentOwner; at = at.parent) {
+    if (at.type === type) return at.props as P;
+  }
+  return undefined;
 }
 
 export interface ErrorBoundaryProps {

@@ -1,0 +1,50 @@
+{
+  "name": "@tarve/transitions",
+  "version": "0.16.0",
+  "description": "Shared-element and content transitions for Tarve apps: elements that morph between views, cross-fades, slides and scales between keyed children, and a @tarve/router adapter",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "transitions",
+    "animation",
+    "shared-element",
+    "motion"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/packages/transitions#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "packages/transitions"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./router": "./src/router.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@tarve/core": "^0.16.0",
+    "@tarve/router": "^0.16.0"
+  },
+  "peerDependenciesMeta": {
+    "@tarve/router": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=26.10.0"
+  }
+}
