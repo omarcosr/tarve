@@ -19,6 +19,11 @@ unsafe extern "C" {
 }
 
 const RTLD_NOW: i32 = 2;
+/// dlclose keeps the library mapped. Rust's std has no native thread-locals on Android: a Rust
+/// library's thread-locals are pthread keys whose destructors are its own code, and the threads
+/// that called it (the app's, the async call queue's) run them when they end, after the plugin
+/// host closed the library.
+const RTLD_NODELETE: i32 = 0x1000;
 
 struct Library {
     handle: Cell<*mut c_void>,
@@ -58,7 +63,7 @@ fn open<'js>(
     let name = CString::new(path.as_str())
         .map_err(|_| Exception::throw_type(&ctx, "dlopen: the library path contains a NUL byte"))?;
     // SAFETY: a NUL-terminated name; failure is a null handle.
-    let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
+    let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_NODELETE) };
     if handle.is_null() {
         return Err(Exception::throw_message(
             &ctx,

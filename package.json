@@ -142,6 +142,7 @@
     "lint:plugin:lottie": "cargo clippy --release --manifest-path plugins/lottie/native/Cargo.toml --all-targets -- -D warnings",
     "smoke:plugin:lottie": "bun run build:native && bun run build:plugin:lottie && bun plugins/lottie/scripts/runtimes-smoke.ts",
     "bench:plugin:lottie": "bun run build:native && bun run build:plugin:lottie && bun plugins/lottie/scripts/bench.ts",
+    "smoke:plugin:lottie:android": "bun plugins/lottie/scripts/android-smoke.ts",
     "bench:plugin:lottie:android": "bun scripts/build-android.ts --abi x86_64 && bun plugins/lottie/scripts/build-native.ts android-x64 && bun packages/core/cli.ts build plugins/lottie/scripts/bench-app.tsx --target android-x64 --name LottieBench --app-id dev.tarve.lottiebench --outfile dist/LottieBench.apk && bun plugins/lottie/scripts/bench-android.ts",
     "build:camera": "cargo build --release --manifest-path plugins/camera/native/Cargo.toml --target-dir plugins/camera/native/target",
     "test:camera:runtimes": "bun run build:native && bun plugins/camera/tests/runtimes.ts",
