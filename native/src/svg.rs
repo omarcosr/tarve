@@ -1434,7 +1434,8 @@ mod tests {
     }
 
     /// The red and the blue ink of `body` in a 400×140 SVG. The boxes the tests below expect
-    /// are Chrome's, measured on the same SVGs at 1x.
+    /// are Chrome's, measured on the same SVGs at 1x; those that depend on Arial's metrics fall
+    /// back to Liberation Sans, which shares them, where Arial is missing (Linux).
     fn red_and_blue(body: &str) -> (Ink, Ink) {
         let scene = compile(&format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="140">{body}</svg>"##
@@ -1540,7 +1541,7 @@ mod tests {
             ),
         ] {
             let (red, blue) = red_and_blue(&format!(
-                r#"{gradients}<text x="10" y="100" font-family="Arial" font-size="40" {text}</text>"#
+                r#"{gradients}<text x="10" y="100" font-family="Arial, 'Liberation Sans'" font-size="40" {text}</text>"#
             ));
             let (((_, _, right, _), _), ((left, ..), _)) = (red.unwrap(), blue.unwrap());
             assert!(
@@ -1554,7 +1555,7 @@ mod tests {
             r##"<style>.k { fill: url(#h) }</style><g class="k">"##,
         ] {
             let (red, blue) = red_and_blue(&format!(
-                r#"{gradients}{group}<text x="10" y="100" font-family="Arial" font-size="40">Grad<tspan font-size="60">IENT</tspan>ient</text></g>"#
+                r#"{gradients}{group}<text x="10" y="100" font-family="Arial, 'Liberation Sans'" font-size="40">Grad<tspan font-size="60">IENT</tspan>ient</text></g>"#
             ));
             let (((_, _, right, _), _), ((left, ..), _)) = (red.unwrap(), blue.unwrap());
             assert!(
@@ -1564,7 +1565,7 @@ mod tests {
         }
         // The box is the glyphs' cells, ascent to descent, not their ink.
         let (red, blue) = red_and_blue(&format!(
-            r#"{gradients}<text x="10" y="120" font-family="Arial" font-size="100" fill="url(#v)">xx</text>"#
+            r#"{gradients}<text x="10" y="120" font-family="Arial, 'Liberation Sans'" font-size="100" fill="url(#v)">xx</text>"#
         ));
         let (((_, _, _, bottom), _), ((_, top, ..), _)) = (red.unwrap(), blue.unwrap());
         assert!(
@@ -1593,7 +1594,7 @@ mod tests {
             ("v", false, 76, 76),
         ] {
             let (red, blue) = red_and_blue(&format!(
-                r#"{patterns}<text x="10" y="100" font-family="Arial" font-size="40" fill="url(#{pattern})">Pat<tspan font-size="70">TE</tspan>rn</text>"#
+                r#"{patterns}<text x="10" y="100" font-family="Arial, 'Liberation Sans'" font-size="40" fill="url(#{pattern})">Pat<tspan font-size="70">TE</tspan>rn</text>"#
             ));
             let (((_, _, right, bottom), _), ((left, top, ..), _)) = (red.unwrap(), blue.unwrap());
             let (end, start) = if across { (right, left) } else { (bottom, top) };
@@ -1635,7 +1636,7 @@ mod tests {
             ),
         ] {
             let (_, blue) = red_and_blue(&format!(
-                r##"<text x="10" y="90" font-family="Arial" font-size="20" fill="#ff0000" textLength="{length}">{body}</text>"##
+                r##"<text x="10" y="90" font-family="Arial, 'Liberation Sans'" font-size="20" fill="#ff0000" textLength="{length}">{body}</text>"##
             ));
             let ((left, ..), _) = blue.unwrap();
             assert!(near(left, expected), "{body}: {left}");
