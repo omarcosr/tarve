@@ -101,7 +101,8 @@ jobs:
             target: darwin-x64
             tests: false
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # arm64 spends ~45 min building and testing before the window smokes and the main-thread test.
+    timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       APP_NAME: TarveBasic

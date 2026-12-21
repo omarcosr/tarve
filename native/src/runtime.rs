@@ -3208,7 +3208,7 @@ impl App {
             || self
                 .window
                 .as_ref()
-                .is_some_and(|window| window.is_maximized() || window.fullscreen().is_some())
+                .is_some_and(|window| maximized(window) || window.fullscreen().is_some())
     }
     fn apply_custom_window_chrome(&self) {
         if self.document.window.decorations {
@@ -4528,7 +4528,7 @@ impl App {
         // The window as it is now takes the new ratio too (its width stays).
         if let Some(ratio) = aspect_ratio
             && !os_window::wayland(&window)
-            && !window.is_maximized()
+            && !maximized(&window)
             && window.fullscreen().is_none()
         {
             let size = window.inner_size().to_logical::<f64>(window.scale_factor());
@@ -5549,7 +5549,7 @@ impl App {
             return None;
         }
         let window = self.window.as_ref()?;
-        if window.is_maximized() || window.fullscreen().is_some() {
+        if maximized(window) || window.fullscreen().is_some() {
             return None;
         }
         let size = window

@@ -5,3 +5,10 @@
 # Dependabot waits the same 7 days (.github/dependabot.yml).
 [registry]
 global-min-publish-age = "7 days"
+
+# mimalloc v3 keeps each thread's heap in fixed TLS slots on macOS (108 and 109). The library is
+# loaded into hosts with a mimalloc of their own (txiki.js): both would take those slots, and each
+# would allocate from the other's heap. Without the fixed slot it keeps them under pthread keys.
+[env]
+CFLAGS_aarch64_apple_darwin = "-DMI_HAS_TLS_SLOT=0"
+CFLAGS_x86_64_apple_darwin = "-DMI_HAS_TLS_SLOT=0"

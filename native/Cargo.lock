@@ -6269,6 +6269,7 @@ dependencies = [
  "num-bigint",
  "objc2 0.5.2",
  "objc2 0.6.5",
+ "objc2-app-kit 0.2.2",
  "ordered-stream",
  "parley",
  "png",

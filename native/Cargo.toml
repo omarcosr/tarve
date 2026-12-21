@@ -183,6 +183,8 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5.2"
 objc2_06 = { package = "objc2", version = "0.6" }
+# Whether a window without a title bar is zoomed (src/runtime/window_chrome.rs); winit's.
+objc2-app-kit = { version = "0.2.2", features = ["NSResponder", "NSScreen", "NSView", "NSWindow"] }
 # VoiceOver: AccessKit's NSAccessibility adapter (accesskit_macos), subclassing winit's view.
 # Unpatched, unlike Windows' and AT-SPI's: it exposes no set size, and it passes focus
 # asked of a disabled node on to the app.
