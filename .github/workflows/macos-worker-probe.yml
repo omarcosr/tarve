@@ -1,0 +1,61 @@
+name: macOS Worker probe
+
+# Whether Bun, Node.js and txiki.js can run an app in a Worker that calls into a library while the
+# process main thread is blocked in that library's loop (stdio, node:net, signals, exits).
+on:
+  push:
+    branches: ["macos/main-thread"]
+    paths:
+      - "scripts/macos-worker-probe/**"
+      - ".github/workflows/macos-worker-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.os }} ${{ matrix.runtime }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+        runtime: [bun-1.4.5, bun-1.5.0, node-26.13.1, txiki-26.11.0]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        if: startsWith(matrix.runtime, 'bun-')
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ matrix.runtime == 'bun-1.4.5' && '1.4.5' || '1.5.0' }}
+
+      - name: Setup Node
+        if: startsWith(matrix.runtime, 'node-')
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+
+      - name: Install txiki.js
+        if: startsWith(matrix.runtime, 'txiki-')
+        run: |
+          arch=$([ "$(uname -m)" = arm64 ] && echo arm64 || echo x86_64)
+          curl -fsSL -o "$RUNNER_TEMP/txiki.zip" "https://github.com/saghul/txiki.js/releases/download/v26.11.0/txiki-macos-$arch.zip"
+          ditto -x -k "$RUNNER_TEMP/txiki.zip" "$RUNNER_TEMP/txiki"
+          tjs=$(find "$RUNNER_TEMP/txiki" -name tjs -type f | head -n 1)
+          chmod +x "$tjs"
+          "$tjs" --version
+          echo "TJS=$tjs" >> "$GITHUB_ENV"
+
+      - name: Probe
+        run: |
+          case "${{ matrix.runtime }}" in
+            bun-*) bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" bun scripts/macos-worker-probe/probe.mjs ;;
+            node-*) bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" node scripts/macos-worker-probe/probe.mjs ;;
+            txiki-*) bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" "$TJS" run "$PWD/scripts/macos-worker-probe/probe-txiki.js" ;;
+          esac
