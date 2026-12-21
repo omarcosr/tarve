@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { nativePath } from "./bridge/runtime";
 import { lockFile } from "./file-lock";
+
+const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
 
 function folder(): { path: string; remove(): void } {
   const path = mkdtempSync(join(tmpdir(), "tarve-file-lock-"));
@@ -20,7 +23,7 @@ async function written(stream: ReadableStream<Uint8Array>, text: string): Promis
   throw new Error(`the child ended without writing "${text}": ${seen}`);
 }
 
-describe("lockFile", () => {
+describe.skipIf(!hasNative)("lockFile", () => {
   test("a held file is not locked again, also by this process, until let go; remove deletes it while held", () => {
     const dir = folder();
     try {

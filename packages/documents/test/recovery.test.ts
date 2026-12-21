@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createDocuments, type DocumentsOptions } from "../src/index";
-import { fakeApp, FakeClock, nextTurn, recoveryFiles, tempDirectory, text } from "./helpers";
+import { fakeApp, FakeClock, nativeBuilt, nextTurn, recoveryFiles, tempDirectory, text } from "./helpers";
 
 const folders: { remove(): void }[] = [];
 const opened: { dispose(): void }[] = [];
@@ -37,7 +37,7 @@ function crash(ended: { docs: { dispose(): void } }): void {
   ended.docs.dispose();
 }
 
-describe("crash recovery", () => {
+describe.skipIf(!nativeBuilt)("crash recovery", () => {
   test("a run that ends without closing leaves its unsaved documents for the next one, with content and path", async () => {
     const root = folder();
     const state = join(root, "state");

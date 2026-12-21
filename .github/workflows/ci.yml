@@ -287,8 +287,8 @@ jobs:
       # A real StatusNotifierItem + dbusmenu on a private session bus, driven the way
       # a panel host drives it, with a fake notification server that clicks.
       # Tests that need the native library the smokes above built (they skip without it).
-      - name: Node runtime, hot-reload and pointerFunction tests
-        run: xvfb-run -a -s "-screen 0 1280x800x24" bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts
+      - name: Node runtime, hot-reload, pointerFunction, file lock and document recovery tests
+        run: xvfb-run -a -s "-screen 0 1280x800x24" bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts packages/core/src/file-lock.test.ts packages/documents/test/app.test.ts packages/documents/test/autosave.test.ts packages/documents/test/recovery.test.ts
 
       - name: Tray and notification smoke
         env:
@@ -406,10 +406,10 @@ jobs:
         run: bun run release:check
 
       # Tests that need the native library the release gate built (they skip without it).
-      - name: Node runtime, hot-reload, pointerFunction, window and wake pipe tests
+      - name: Node runtime, hot-reload, pointerFunction, window, wake pipe, file lock and document recovery tests
         env:
           TARVE_SMOKE_FORCED_WGPU: "0"
-        run: bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts packages/core/src/window-icon-native.test.ts packages/core/src/app/window-show-native.test.ts packages/core/src/bridge/library-copies.test.ts
+        run: bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts packages/core/src/window-icon-native.test.ts packages/core/src/app/window-show-native.test.ts packages/core/src/bridge/library-copies.test.ts packages/core/src/file-lock.test.ts packages/documents/test/app.test.ts packages/documents/test/autosave.test.ts packages/documents/test/recovery.test.ts
 
       - name: Upload visual captures
         if: always()

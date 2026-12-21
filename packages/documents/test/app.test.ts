@@ -3,7 +3,7 @@ import { Window, type MenuBarItem, type VNode } from "@tarve/core";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDocuments, fileMenuAccelerators, type Document, type Documents, type DocumentsOptions } from "../src/index";
-import { closeRequest, fakeApp, FakeClock, nextTurn, recoveryFiles, tempDirectory, text } from "./helpers";
+import { closeRequest, fakeApp, FakeClock, nativeBuilt, nextTurn, recoveryFiles, tempDirectory, text } from "./helpers";
 
 const folders: { remove(): void }[] = [];
 const opened: { dispose(): void }[] = [];
@@ -141,7 +141,7 @@ describe("quit and close prompts", () => {
     expect([app.boxes.length, a.closed]).toEqual([3, false]);
   });
 
-  test("in place, nothing is written to a file before quitting's question is answered; Don't Save leaves it as it was", async () => {
+  test.skipIf(!nativeBuilt)("in place, nothing is written to a file before quitting's question is answered; Don't Save leaves it as it was", async () => {
     let answer!: (choice: "discard") => void;
     let written!: (mode: string) => void;
     const autosaved = new Promise<string>(resolve => { written = resolve; });
@@ -165,7 +165,7 @@ describe("quit and close prompts", () => {
   });
 });
 
-describe("in-place autosave while a question about the document is open", () => {
+describe.skipIf(!nativeBuilt)("in-place autosave while a question about the document is open", () => {
   /**
    * A document autosaved in place whose file holds "v1" and which holds "v2"; the next message
    * box waits for `answer`. `writes`: the content of each write begun, in place or to a recovery file.

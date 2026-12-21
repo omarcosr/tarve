@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDocuments, type Document, type DocumentsOptions } from "../src/index";
-import { FakeClock, nextTurn, recoveryFiles as listRecoveryFiles, tempDirectory, text } from "./helpers";
+import { FakeClock, nativeBuilt, nextTurn, recoveryFiles as listRecoveryFiles, tempDirectory, text } from "./helpers";
 
 const folders: { remove(): void }[] = [];
 const opened: { dispose(): void }[] = [];
@@ -37,7 +37,7 @@ function setup(options: Partial<DocumentsOptions<string>> = {}) {
 }
 
 describe("autosave", () => {
-  test("waits `delay` after the last change; each change starts the wait again", async () => {
+  test.skipIf(!nativeBuilt)("waits `delay` after the last change; each change starts the wait again", async () => {
     const { docs, clock, writes, autosaved, recoveryFiles } = setup();
     const doc = docs.create();
     doc.edit("a");
@@ -56,7 +56,7 @@ describe("autosave", () => {
     expect(clock.pending).toBe(0);
   });
 
-  test("a run of changes is written at most `maxDelay` after its first", async () => {
+  test.skipIf(!nativeBuilt)("a run of changes is written at most `maxDelay` after its first", async () => {
     const { docs, clock, writes, autosaved } = setup();
     const doc = docs.create();
     let done = autosaved();
@@ -88,7 +88,7 @@ describe("autosave", () => {
     expect(writes).toEqual(["y"]);
   });
 
-  test("recovery mode leaves the document's file alone; saving deletes the recovery file", async () => {
+  test.skipIf(!nativeBuilt)("recovery mode leaves the document's file alone; saving deletes the recovery file", async () => {
     const { docs, clock, autosaved, recoveryFiles, folder } = setup();
     const path = join(folder, "doc.txt");
     writeFileSync(path, "on disk");
@@ -105,7 +105,7 @@ describe("autosave", () => {
     expect(recoveryFiles()).toEqual([]);
   });
 
-  test("in-place mode saves a document with a file to it; an untitled one still goes to a recovery file", async () => {
+  test.skipIf(!nativeBuilt)("in-place mode saves a document with a file to it; an untitled one still goes to a recovery file", async () => {
     const { docs, clock, autosaved, saved, recoveryFiles, folder } = setup({ autosave: { delay: 500, mode: "in-place" } });
     const path = join(folder, "doc.txt");
     writeFileSync(path, "v1");
@@ -136,7 +136,7 @@ describe("autosave", () => {
     expect(recoveryFiles()).toEqual([]);
   });
 
-  test("flush writes every dirty document's recovery file now, once per version", async () => {
+  test.skipIf(!nativeBuilt)("flush writes every dirty document's recovery file now, once per version", async () => {
     const { docs, clock, writes, recoveryFiles } = setup();
     docs.create().edit("one");
     docs.create().edit("two");
@@ -148,7 +148,7 @@ describe("autosave", () => {
     expect(writes).toHaveLength(2);
   });
 
-  test("a failed autosave is reported and the next change tries again", async () => {
+  test.skipIf(!nativeBuilt)("a failed autosave is reported and the next change tries again", async () => {
     let fail = true;
     const errors: string[] = [];
     let reported!: () => void;
@@ -169,7 +169,7 @@ describe("autosave", () => {
     await done;
   });
 
-  test("autosaves run one at a time: writes that would finish newest first still leave the newest copy", async () => {
+  test.skipIf(!nativeBuilt)("autosaves run one at a time: writes that would finish newest first still leave the newest copy", async () => {
     const waiting: (() => void)[] = [];
     const { docs, clock, saved, autosaved, recoveryFiles } = setup({ write: async content => { await new Promise<void>(resolve => waiting.push(resolve)); return content; } });
     const doc = docs.create();
@@ -189,7 +189,7 @@ describe("autosave", () => {
     expect(clock.pending).toBe(0);
   });
 
-  test("in-place autosave does not write over a change another program made: the recovery file keeps the edits", async () => {
+  test.skipIf(!nativeBuilt)("in-place autosave does not write over a change another program made: the recovery file keeps the edits", async () => {
     const errors: unknown[] = [];
     const { docs, clock, autosaved, saved, recoveryFiles, folder } = setup({ autosave: { delay: 500, mode: "in-place" }, onError: error => { errors.push(error); } });
     const path = join(folder, "doc.txt");
@@ -207,7 +207,7 @@ describe("autosave", () => {
     expect(doc.dirty).toBe(true);
   });
 
-  test("in-place autosave that cannot write the file (read-only) writes the recovery file instead, also when flushed", async () => {
+  test.skipIf(!nativeBuilt)("in-place autosave that cannot write the file (read-only) writes the recovery file instead, also when flushed", async () => {
     const errors: string[] = [];
     const { docs, saved, recoveryFiles, folder } = setup({ autosave: { delay: 500, mode: "in-place" }, onError: error => { errors.push((error as NodeJS.ErrnoException).code ?? String(error)); } });
     const path = join(folder, "read-only.txt");

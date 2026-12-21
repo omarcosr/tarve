@@ -4,7 +4,14 @@ import type { AppHandle, JumpList, JumpListResult, MenuBarItem, MessageBoxOption
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { nativePath } from "../../core/src/bridge/runtime";
 import type { Clock, DocumentFormat } from "../src/index";
+
+/**
+ * Recovery copies are locked through Tarve's native library (@tarve/core's lockFile): the tests
+ * that write or offer them skip until it is built (bun run build:native).
+ */
+export const nativeBuilt = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
 
 export const text: DocumentFormat<string> = {
   create: () => "",
