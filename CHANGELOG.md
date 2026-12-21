@@ -133,6 +133,10 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 - Unix: a first instance that exits or calls `release()` no longer deletes the socket of a launch that took its place after getting no answer in time, so later launches no longer all become the first instance (TypeScript and Go); where the file system refuses hard links, the first instance listens at its address itself, as before. txiki.js's `statSync` reports `dev` and `ino` on Linux.
 - Android: `node:fs` errors for EXDEV and EMLINK carry Node's codes instead of `EIO`.
 - txiki.js and Android: the `Buffer` shim's UTF-16LE (`toString`, `from`, `write`, `byteLength`) and `TextDecoder("utf-16le")` are about 15–25x faster to decode and 1.6x faster to encode; streamed UTF-16LE keeps a second BOM after the first one is removed, and an unpaired high surrogate before a trailing odd byte decodes to a single U+FFFD, as the WHATWG decoder does.
+- Tab stops are spaced by the space of the text's own optical size: with a font that has an `opsz` axis (macOS's system font), a tab no longer skips past the stop the text reaches.
+- Selection highlights, run backgrounds and the text layout API's range boxes of text ending in right-to-left words that start a wrapped line cover that last line; it was left out.
+- Windows update watchdog (TypeScript and Go): an update started from PowerShell 7 (`pwsh`) no longer stalls its trial, the Windows PowerShell watchdog failing to load `Get-FileHash` through PowerShell 7's module path; it hashes with .NET.
+- `@tarve/plugin-video-render`: Media Foundation (Windows) and x264enc (Linux) write no B-frames, so frame k sits at k/fps for readers that ignore the MP4 edit list, as the README says and the ffmpeg path already did.
 
 ### Fixed
 
