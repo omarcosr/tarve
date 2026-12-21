@@ -776,7 +776,8 @@ jobs:
           TARVE_SKIP_PREPACK: "1"
         run: bun run pack
 
-      # Every group packs the same tarball (without the Android runtimes the release adds).
+      # Every group packs the same @tarve/core tarball the release publishes, and
+      # @tarve/android-runtime without the libraries only the release builds.
       - name: Package size budget
         if: matrix.group == 'install'
         run: bun scripts/size-budget.ts --package

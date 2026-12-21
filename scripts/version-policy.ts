@@ -19,6 +19,7 @@ export interface ProductVersionState {
   mcp: string;
   updateUi: string;
   createTarve: string;
+  androidRuntime: string;
   bunCore: string;
   bunProtocol: string;
   bunReactIcons: string;
@@ -32,6 +33,7 @@ export interface ProductVersionState {
   bunMcp: string;
   bunUpdateUi: string;
   bunCreateTarve: string;
+  bunAndroidRuntime: string;
   native: string;
   cargoLock: string;
   /**
@@ -40,6 +42,8 @@ export interface ProductVersionState {
    * src/ that states it (`pluginSource:<name>/<file>`), the version they hand definePlugin.
    */
   [plugin: `${"plugin" | "bunPlugin" | "pluginCrate" | "pluginCrateLock" | "pluginSource"}:${string}`]: string;
+  /** Each Tarve package @tarve/core depends on (@tarve/android-runtime): its range in package.json and in bun.lock, the exact version. */
+  [dependency: `${"coreDependency" | "bunCoreDependency"}:${string}`]: string;
 }
 
 /** How a plugin's sources state the version they hand definePlugin: in its call, or as `const VERSION`. */
@@ -119,6 +123,32 @@ async function pluginCrate(root: string, path: string): Promise<string> {
   return existsSync(toml) ? cargoPackageValue(await readFile(toml, "utf8"), "name") ?? "" : "";
 }
 
+/**
+ * The Tarve packages @tarve/core (the root package.json) depends on, each at exactly the product
+ * version: in package.json and in the root workspace's dependencies in bun.lock (`"": { … }`).
+ */
+const tarveDependency = (name: string) => new RegExp(`("${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"\\s*:\\s*")([^"]*)(")`);
+
+function bunRootDependencies(source: string): { start: number; end: number } {
+  const entry = source.search(/""\s*:\s*\{/);
+  const match = entry < 0 ? null : /"dependencies"\s*:\s*\{[^}]*\}/.exec(source.slice(entry, objectEnd(source, entry)));
+  if (!match) throw new Error("The root workspace's dependencies are missing from bun.lock");
+  return { start: entry + match.index, end: entry + match.index + match[0].length };
+}
+
+/** The end (exclusive) of the JSON object that opens at or after `from`. */
+function objectEnd(source: string, from: number): number {
+  let end = source.indexOf("{", from);
+  if (end < 0) return -1;
+  let depth = 0;
+  do {
+    if (source[end] === "{") depth++;
+    else if (source[end] === "}") depth--;
+    end++;
+  } while (depth > 0 && end < source.length);
+  return end;
+}
+
 function bunWorkspaceVersion(source: string, workspace: string): string | undefined {
   const marker = '"' + workspace + '"';
   const start = source.indexOf(marker);
@@ -130,14 +160,8 @@ function replaceBunWorkspaceVersion(source: string, workspace: string, version: 
   const marker = '"' + workspace + '"';
   const start = source.indexOf(marker);
   if (start < 0) throw new Error(workspace + " is missing from bun.lock");
-  let end = source.indexOf("{", start);
+  const end = objectEnd(source, start);
   if (end < 0) throw new Error(workspace + " entry is malformed in bun.lock");
-  let depth = 0;
-  do {
-    if (source[end] === "{") depth++;
-    else if (source[end] === "}") depth--;
-    end++;
-  } while (depth > 0 && end < source.length);
   const pattern = /("version"\s*:\s*")[^"]+(")/;
   const entry = source.slice(start, end);
   if (!pattern.test(entry)) throw new Error(workspace + " version is missing from bun.lock");
@@ -167,11 +191,12 @@ const MANIFESTS = [
   { path: "packages/mcp", key: "mcp", lock: "bunMcp" },
   { path: "packages/update-ui", key: "updateUi", lock: "bunUpdateUi" },
   { path: "packages/create-tarve", key: "createTarve", lock: "bunCreateTarve" },
+  { path: "packages/android-runtime", key: "androidRuntime", lock: "bunAndroidRuntime" },
 ] as const satisfies readonly { path: string; key: keyof ProductVersionState; lock: keyof ProductVersionState }[];
 
 export async function readProductVersions(root: string): Promise<ProductVersionState> {
   const [rootPackage, bunLock, cargoToml, cargoLock, ...manifests] = await Promise.all([
-    Bun.file(join(root, "package.json")).json() as Promise<{ version?: string }>,
+    Bun.file(join(root, "package.json")).json() as Promise<{ version?: string; dependencies?: Record<string, string> }>,
     readFile(join(root, "bun.lock"), "utf8"),
     readFile(join(root, "native/Cargo.toml"), "utf8"),
     readFile(join(root, "native/Cargo.lock"), "utf8"),
@@ -186,6 +211,14 @@ export async function readProductVersions(root: string): Promise<ProductVersionS
     state[manifest.key] = manifests[index]!.version ?? "";
     state[manifest.lock] = bunWorkspaceVersion(bunLock, manifest.path) ?? "";
   });
+  const tarveDependencies = Object.entries(rootPackage.dependencies ?? {}).filter(([name]) => name.startsWith("@tarve/"));
+  if (tarveDependencies.length) {
+    const { start, end } = bunRootDependencies(bunLock);
+    for (const [name, range] of tarveDependencies) {
+      state[`coreDependency:${name}`] = range;
+      state[`bunCoreDependency:${name}`] = tarveDependency(name).exec(bunLock.slice(start, end))?.[2] ?? "";
+    }
+  }
   for (const path of await pluginDirectories(root)) {
     const name = path.slice("plugins/".length);
     state[`plugin:${name}`] = (await Bun.file(join(root, path, "package.json")).json() as { version?: string }).version ?? "";
@@ -217,11 +250,24 @@ export async function setProductVersion(root: string, version: string): Promise<
     // Published companions require the Tarve release they ship with.
     const peers = manifest.peerDependencies as Record<string, string> | undefined;
     for (const name of ["@tarve/core", "@tarve/headless", "@tarve/router"]) if (peers?.[name]) peers[name] = `^${version}`;
+    if (relative === "package.json") {
+      const dependencies = manifest.dependencies as Record<string, string> | undefined;
+      for (const name of Object.keys(dependencies ?? {})) if (name.startsWith("@tarve/")) dependencies![name] = version;
+    }
     await writeFile(path, `${JSON.stringify(manifest, null, 2)}\n`);
   }
   const bunLockPath = join(root, "bun.lock");
   let bunLock = await readFile(bunLockPath, "utf8");
   for (const path of [...MANIFESTS.map(manifest => manifest.path), ...plugins]) bunLock = replaceBunWorkspaceVersion(bunLock, path, version);
+  const rootDependencies = Object.keys((await Bun.file(join(root, "package.json")).json() as { dependencies?: Record<string, string> }).dependencies ?? {}).filter(name => name.startsWith("@tarve/"));
+  if (rootDependencies.length) {
+    const { start, end } = bunRootDependencies(bunLock);
+    const block = rootDependencies.reduce((text, name) => {
+      if (!tarveDependency(name).test(text)) throw new Error(`${name} is missing from the root workspace's dependencies in bun.lock`);
+      return text.replace(tarveDependency(name), `$1${version}$3`);
+    }, bunLock.slice(start, end));
+    bunLock = bunLock.slice(0, start) + block + bunLock.slice(end);
+  }
   await writeFile(bunLockPath, bunLock);
   for (const path of plugins) {
     const crate = await pluginCrate(root, path);

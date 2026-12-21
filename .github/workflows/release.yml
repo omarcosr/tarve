@@ -76,8 +76,9 @@ jobs:
           echo "CI run $id"
           echo "run-id=$id" >> "$GITHUB_OUTPUT"
 
-  # `tarve build --target android` looks for native/android/<abi>/libtarve_native.so in the
-  # package (package.json "files" lists native/android); build both ABIs from the tag.
+  # `tarve build --target android` packs <abi>/libtarve_native.so from @tarve/android-runtime,
+  # which @tarve/core depends on and release:build packs from native/android: build both ABIs
+  # from the tag.
   android-native:
     name: Android native runtimes
     runs-on: ubuntu-26.04
@@ -421,8 +422,8 @@ jobs:
           version="${TAG#v}"
           dist_tag=latest
           case "${version}" in *-*) dist_tag=next ;; esac
-          # The packages release:build verified, in its manifest's order: @tarve/core first, each
-          # package after the Tarve packages it peers on.
+          # The packages release:build verified, in its manifest's order: each package after the
+          # Tarve packages it depends or peers on (@tarve/android-runtime, then @tarve/core).
           pairs="$(node -e 'for (const artifact of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).artifacts) if (artifact.package) console.log(`${artifact.package}:${artifact.file}`)' release/dist/release-manifest.json)"
           if [ -z "${pairs}" ]; then
             echo "::error::release/dist/release-manifest.json lists no packages." >&2

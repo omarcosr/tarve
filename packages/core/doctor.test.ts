@@ -121,6 +121,21 @@ describe("tarve doctor", () => {
     expect(find(run({ env: { TARVE_ANDROID_KEYSTORE: join(root, "none.jks") }, targets: ["android"] }), "Android", "keystore")!.status).toBe("error");
   });
 
+  test("Android: the runtimes come from the @tarve/android-runtime installed with @tarve/core", () => {
+    const modules = join(root, "installed", "node_modules", "@tarve");
+    const packageRoot = join(modules, "core");
+    const runtimes = join(modules, "android-runtime");
+    mkdirSync(packageRoot, { recursive: true });
+    writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "@tarve/core", dependencies: { "@tarve/android-runtime": "1.0.0" } }));
+    mkdirSync(join(runtimes, "x86_64"), { recursive: true });
+    writeFileSync(join(runtimes, "package.json"), JSON.stringify({ name: "@tarve/android-runtime", exports: { "./package.json": "./package.json" } }));
+    writeFileSync(join(runtimes, "x86_64", "libtarve_native.so"), "ELF");
+    expect(find(run({ packageRoot }), "Android", "runtimes")).toMatchObject({ status: "info", detail: `missing arm64-v8a in ${runtimes}` });
+    mkdirSync(join(runtimes, "arm64-v8a"));
+    writeFileSync(join(runtimes, "arm64-v8a", "libtarve_native.so"), "ELF");
+    expect(find(run({ packageRoot }), "Android", "runtimes")).toMatchObject({ status: "ok", detail: `arm64-v8a, x86_64 in ${runtimes}` });
+  });
+
   test("signing: an unset password variable is an error, and neither the password nor passwordEnv is printed", () => {
     const secret = "pfx-password-for-tests";
     const directory = project("signed", { windows: { sign: { certificate: "cert.pfx", passwordEnv: "APP_PFX_PASSWORD", tool: "./signtool.exe" } } }, { "cert.pfx": "x", "signtool.exe": "" });

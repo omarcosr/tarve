@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { copyFile, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { hostBuildTarget, targetConfig } from "../packages/core/targets";
 import { removeDirectory } from "./remove-directory";
 
@@ -35,7 +35,8 @@ try {
   // The example reads its image from examples/assets; the copy sits beside its own assets/.
   await Bun.write(join(directory, "app.tsx"), (await Bun.file(join(root, "examples/node-smoke/node-smoke.tsx")).text()).replaceAll("../assets/", "./assets/"));
   await copyFile(join(root, "examples/assets/studio.png"), join(directory, "assets/studio.png"));
-  await run([npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", tarball], 240_000);
+  // With @tarve/core's @tarve/android-runtime dependency, packed beside it: not on npm before the release.
+  await run([npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", tarball, join(dirname(tarball), `tarve-android-runtime-${metadata.version}.tgz`)], 240_000);
   const cli = join(directory, "node_modules/@tarve/core/dist/npm/cli.js");
   const app = join(directory, "app.tsx");
   await run([node, cli, "run", app]);

@@ -7,7 +7,7 @@ O repositório `omarcosr/tarve` guarda o pacote principal (`@tarve/core`). Proje
 | Pasta | Conteúdo |
 | --- | --- |
 | `native/` | Runtime Rust (Taffy, Parley, Vello), FFI e bridge |
-| `packages/*` | Workspace Bun: `core`, `protocol`, `headless`, `test`, `mcp`, `router`, `svelte`, `react-icons`, `create-tarve`… |
+| `packages/*` | Workspace Bun: `core`, `protocol`, `headless`, `test`, `mcp`, `router`, `svelte`, `react-icons`, `create-tarve`, `android-runtime`… |
 | `plugins/*` | Plugins oficiais (npm `@tarve/plugin-<nome>`): `package.json` com o campo `tarve` (manifesto do plugin), `src/` (wrapper TS com `definePlugin`), `native/` (crate `cdylib` com `[workspace]` próprio, compilado por alvo), `test/`, `scripts/` (smokes), `examples/` e README |
 | `scripts/` | Build, pacote, release, smokes e testes de integração (`scripts/assets/`: arquivos dos smokes) |
 | `examples/` | Apps de exemplo usados pelos smokes (`setup:examples`) |
@@ -67,7 +67,7 @@ Os dois foram separados com `git subtree split` (histórico preservado: 49 e 5 c
 - **TypeScript:** `tsconfig.json` inclui apenas `packages` e `scripts`; `go/` e `bench/` não entram.
 - **Workspace Bun:** `workspaces: ["packages/*", "plugins/*"]`.
 - **Testes:** `bun run test` lista caminhos explícitos (`packages/core`, `packages/svelte`, `packages/mcp`, `packages/documents`); nada de `bench/` ou `go/`. `bun run test:plugins [nome…]` (`scripts/test-plugins.ts`) testa cada plugin de `plugins/`: a biblioteca que `tarve.native` declara para a máquina (`build:native`), os testes nativos (`test:native` do plugin, ou `cargo test` de `native/Cargo.toml`) e `bun test plugins/<nome>`. `bunfig.toml` ignora `work/`, `dist/` e `native/target/`.
-- **Pacote npm:** `files` publica só `dist/npm`, `dist/types`, `native/{win32-x64,linux-x64,android}`, `README.md`, `CHANGELOG.md` e `LICENSE`; `bun run test:package-clean` verifica.
+- **Pacote npm:** `files` publica só `dist/npm`, `dist/types`, `native/{win32-x64,linux-x64}`, `README.md`, `CHANGELOG.md` e `LICENSE`; `bun run test:package-clean` verifica. Os runtimes Android (`native/android/<abi>/libtarve_native.so`) saem em `@tarve/android-runtime` (`packages/android-runtime`, dependência do `@tarve/core` na mesma versão), que `scripts/pack.ts` empacota junto: juntos passariam do limite de publicação do npm (`scripts/npm-tarball-limit.ts`).
 
 ## Plano para as próximas separações
 

@@ -1,0 +1,34 @@
+{
+  "name": "@tarve/android-runtime",
+  "version": "0.17.1",
+  "description": "Tarve's Android runtimes (libtarve_native.so for arm64-v8a and x86_64), which @tarve/core's `tarve build --target android` packs into APKs",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tarve",
+    "android",
+    "native",
+    "runtime"
+  ],
+  "homepage": "https://github.com/omarcosr/tarve/tree/main/packages/android-runtime#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarcosr/tarve.git",
+    "directory": "packages/android-runtime"
+  },
+  "bugs": {
+    "url": "https://github.com/omarcosr/tarve/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "arm64-v8a",
+    "x86_64",
+    "README.md",
+    "LICENSE"
+  ]
+}

@@ -1,6 +1,7 @@
 /**
- * `tarve build --target android`: an APK with the Tarve runtime (native/android/<abi>/
- * libtarve_native.so, a NativeActivity) and the app beside it, from either side:
+ * `tarve build --target android`: an APK with the Tarve runtime (<abi>/libtarve_native.so from
+ * @tarve/android-runtime or a checkout's native/android, a NativeActivity) and the app beside it,
+ * from either side:
  *
  * - a TSX/JS app (written for Bun or Node.js), bundled for the QuickJS-ng engine the runtime
  *   embeds on Android (android/prelude.ts, native/src/android/qjs.rs): assets/tarve/app.js;
@@ -15,6 +16,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { metadataOverrides, type BuildOptions } from "./build";
 import { androidLibraryParts, mergeManifestEntries, withoutGrantedPermissions } from "./android-libraries";
+import { ANDROID_RUNTIME_PACKAGE, androidRuntimeDirectory } from "./android-runtime";
 import { buildMetadata } from "./package-metadata";
 import { cacheRoot } from "./node-target";
 import { bundleAndroidJs, type AndroidBundle } from "./android-bundle";
@@ -35,7 +37,7 @@ export type AndroidTarget = typeof ANDROID_TARGETS[number];
 export interface AndroidBuildOptions extends Omit<BuildOptions, "target" | "runtime" | "nativeLibrary"> {
   /** "android" packs every ABI with a native library; the others one each. */
   target?: AndroidTarget;
-  /** Directory with <abi>/libtarve_native.so. Defaults to TARVE_ANDROID_NATIVE, then native/android. */
+  /** Directory with <abi>/libtarve_native.so. Defaults to androidRuntimeDirectory(): TARVE_ANDROID_NATIVE, a checkout's native/android, then @tarve/android-runtime. */
   nativeDirectory?: string;
   /** Signing keystore. Defaults to TARVE_ANDROID_KEYSTORE, then the debug keystore (~/.android/debug.keystore, created when missing). */
   keystore?: string;
@@ -494,11 +496,11 @@ export function buildGo(entrypoint: string, abi: AndroidAbi, output: string, tem
 }
 
 function nativeLibrary(options: AndroidBuildOptions, abi: AndroidAbi): string {
-  const directory = resolve(options.nativeDirectory ?? process.env.TARVE_ANDROID_NATIVE ?? join(import.meta.dirname, "../../native/android"));
+  const directory = options.nativeDirectory !== undefined ? resolve(options.nativeDirectory) : androidRuntimeDirectory();
+  const fix = `npm install @tarve/core brings it (its ${ANDROID_RUNTIME_PACKAGE} dependency); in a source checkout build it with \`bun run build:native:android\` (cargo-ndk and the Android NDK)`;
+  if (directory === undefined) throw new Error(`Tarve native library missing for ${abi}: ${ANDROID_RUNTIME_PACKAGE} is not installed. ${fix}.`);
   const library = join(directory, abi, "libtarve_native.so");
-  if (!existsSync(library)) {
-    throw new Error(`Tarve native library missing for ${abi}: ${library}. Build it with \`bun run build:native:android\` (cargo-ndk and the Android NDK).`);
-  }
+  if (!existsSync(library)) throw new Error(`Tarve native library missing for ${abi}: ${library}. ${fix}.`);
   return library;
 }
 

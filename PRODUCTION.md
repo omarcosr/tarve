@@ -9,7 +9,7 @@ Objective: ship Tarve as a publishable native GUI toolkit for Bun/TypeScript wit
 - Core/UI suite: **336 Bun tests** pass (`bun test packages/core`).
 - Native suite: **298 Rust `#[test]` functions** (some Windows-only), including deterministic AccessKit tree/action/TextPattern/scroll-alignment, horizontal/bidirectional scroll, bounded grid-track coverage and independent ABI/protocol mismatch handling.
 - The protocol is currently **v74** on the TypeScript, Rust and Go sides (`PROTOCOL_VERSION` in `packages/protocol/src/index.ts`, `VERSION` in `native/src/protocol.rs`, `ProtocolVersion` in `go/tarve/app.go`); the native C ABI is independently versioned at **v15** (`ABI_VERSION` in `native/src/bridge.rs`) and checked before startup.
-- The npm package `@tarve/core` includes JS, JSX runtime, declarations, the CLI and both the Windows x64 and Linux x64 native runtimes.
+- The npm package `@tarve/core` includes JS, JSX runtime, declarations, the CLI and both the Windows x64 and Linux x64 native runtimes; its dependency `@tarve/android-runtime` brings the Android ones (arm64-v8a, x86_64).
 - External-consumer and standalone-EXE smoke tests are part of `bun run verify`.
 - Real GPU visual regression is a mandatory release gate: `bun run verify` runs `test:visual` after package/EXE smoke validation, and `bun run release:check` is the CI/release entry point for the same gate.
 - Latest full validation on this tree: `bun run verify` **PASS**, including release-policy checks, synchronized product-version policy, independent ABI/protocol tests, the integrated `test:visual` gate against the freshly packed/installed artifact, Windows x64 `smoke:accessibility`, package/standalone-EXE smoke and stale-package-output coverage.

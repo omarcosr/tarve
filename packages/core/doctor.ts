@@ -10,6 +10,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "../protocol/src/index";
 import { nativePath } from "#tarve/runtime";
 import { androidConfig, ANDROID_ABIS, isAndroidTarget } from "./android-build";
+import { ANDROID_RUNTIME_PACKAGE, androidRuntimeDirectory } from "./android-runtime";
 import { androidNdk, androidSdk, buildTools, jdk, platformJar } from "./android-sdk";
 import { NATIVE_RUNTIME_MANIFEST_NAME } from "./native-runtime";
 import { appIconImages, resolveAppMetadata } from "./package-metadata";
@@ -181,10 +182,10 @@ export function doctor(options: DoctorOptions = {}): DoctorCheck[] {
     android("NDK", () => androidNdk(sdk), false, 'only for Go apps and building the runtime: sdkmanager "ndk;27.2.12479018"');
   }
   android("JDK", () => dirname(jdk().java), buildsAndroid, "only for Android builds (signing, dex): install a JDK 17+ and set JAVA_HOME");
-  const packageRoot = options.packageRoot ?? resolve(import.meta.dirname, "../..");
-  const missingAbis = ANDROID_ABIS.filter(abi => !existsSync(join(packageRoot, "native", "android", abi, "libtarve_native.so")));
-  add("Android", "runtimes", missingAbis.length ? "info" : "ok", missingAbis.length ? `missing ${missingAbis.join(", ")}` : ANDROID_ABIS.join(", "),
-    missingAbis.length ? "the npm package ships them; in a source checkout run bun run build:native:android" : undefined);
+  const runtimes = androidRuntimeDirectory(env, options.packageRoot);
+  const missingAbis = ANDROID_ABIS.filter(abi => runtimes === undefined || !existsSync(join(runtimes, abi, "libtarve_native.so")));
+  add("Android", "runtimes", missingAbis.length ? "info" : "ok", `${missingAbis.length ? `missing ${missingAbis.join(", ")}` : ANDROID_ABIS.join(", ")}${runtimes === undefined ? "" : ` in ${runtimes}`}`,
+    missingAbis.length ? `npm install @tarve/core brings them (its ${ANDROID_RUNTIME_PACKAGE} dependency); in a source checkout run bun run build:native:android` : undefined);
   if (env.TARVE_ANDROID_KEYSTORE !== undefined && !existsSync(env.TARVE_ANDROID_KEYSTORE)) {
     add("Android", "keystore", buildsAndroid ? "error" : "info", `TARVE_ANDROID_KEYSTORE names a missing file: ${env.TARVE_ANDROID_KEYSTORE}`, "point it at your .jks, or unset it to sign with the debug keystore");
   }

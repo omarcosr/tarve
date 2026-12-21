@@ -14,6 +14,7 @@ const hostConfig = targetConfig(hostTarget);
 const metadata = await Bun.file(join(root, "package.json")).json();
 const directory = await mkdtemp(join(tmpdir(), "tarve-npm-consumer-"));
 await copyFile(join(root, `dist/tarve-core-${metadata.version}.tgz`), join(directory, "tarve.tgz"));
+await copyFile(join(root, `dist/tarve-android-runtime-${metadata.version}.tgz`), join(directory, "android-runtime.tgz"));
 await copyFile(join(root, "tests/fixtures/consumer.tsx"), join(directory, "app.tsx"));
 await copyFile(join(root, "examples/assets/studio.png"), join(directory, "fixture.png"));
 const examples = join(directory, "examples");
@@ -35,7 +36,9 @@ await Bun.write(join(examples, "tsconfig.json"), JSON.stringify({ compilerOption
   target: "ESNext", module: "ESNext", moduleResolution: "Bundler", strict: true, noEmit: true, skipLibCheck: true,
   jsx: "react-jsx", jsxImportSource: "@tarve/core", types: ["bun", "@tarve/core/assets"],
 }, include: ["**/*.ts", "**/*.tsx"], exclude: ["node_modules", "**/dist", "studio/studio-samples", "microts-prototype/app"] }));
-await Bun.write(join(directory, "package.json"), JSON.stringify({ name: "tarve-consumer-test", private: true, type: "module" }));
+// @tarve/core's @tarve/android-runtime dependency is not on npm before the release: Bun installs
+// it from its tarball only through an override.
+await Bun.write(join(directory, "package.json"), JSON.stringify({ name: "tarve-consumer-test", private: true, type: "module", overrides: { "@tarve/android-runtime": "./android-runtime.tgz" } }));
 await Bun.write(join(directory, "tsconfig.json"), JSON.stringify({ compilerOptions: {
   target: "ESNext", module: "ESNext", moduleResolution: "Bundler", strict: true, noEmit: true,
   jsx: "react-jsx", jsxImportSource: "@tarve/core", types: ["bun", "@tarve/core/assets"],

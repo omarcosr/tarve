@@ -11,7 +11,7 @@ async function fixture(): Promise<string> {
   await mkdir(join(root, "packages/react-icons"), { recursive: true });
   await mkdir(join(root, "packages/headless"), { recursive: true });
   await mkdir(join(root, "packages/svelte"), { recursive: true });
-  for (const name of ["router", "ui-extra", "documents", "transitions", "test", "mcp", "update-ui", "create-tarve"]) await mkdir(join(root, "packages", name), { recursive: true });
+  for (const name of ["router", "ui-extra", "documents", "transitions", "test", "mcp", "update-ui", "create-tarve", "android-runtime"]) await mkdir(join(root, "packages", name), { recursive: true });
   await mkdir(join(root, "plugins/video-render"), { recursive: true });
   await mkdir(join(root, "plugins/camera/src"), { recursive: true });
   await mkdir(join(root, "plugins/camera/native"), { recursive: true });
@@ -19,7 +19,8 @@ async function fixture(): Promise<string> {
   await Bun.write(join(root, "plugins/camera/src/index.ts"), 'export const camera = definePlugin({\n  name: "@tarve/plugin-camera",\n  version: "1.2.3",\n  setup: () => ({}),\n});\n');
   await Bun.write(join(root, "plugins/camera/native/Cargo.toml"), '[package]\nname = "tarve_plugin_camera"\nversion = "1.2.3"\n\n[workspace]\n\n[dependencies]\nserde = { version = "1" }\n');
   await Bun.write(join(root, "plugins/camera/native/Cargo.lock"), 'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "tarve_plugin_camera"\nversion = "1.2.3"\n');
-  await Bun.write(join(root, "package.json"), JSON.stringify({ name: "tarve", version: "1.2.3" }));
+  await Bun.write(join(root, "package.json"), JSON.stringify({ name: "tarve", version: "1.2.3", dependencies: { "@tarve/android-runtime": "1.2.3", esbuild: "0.25.0" } }));
+  await Bun.write(join(root, "packages/android-runtime/package.json"), JSON.stringify({ name: "@tarve/android-runtime", version: "1.2.3" }));
   await Bun.write(join(root, "packages/core/package.json"), JSON.stringify({ name: "@tarve/core-internal", version: "1.2.3" }));
   await Bun.write(join(root, "packages/protocol/package.json"), JSON.stringify({ name: "@tarve/protocol", version: "1.2.3" }));
   await Bun.write(join(root, "packages/react-icons/package.json"), JSON.stringify({ name: "@tarve/react-icons", version: "1.2.3" }));
@@ -35,7 +36,7 @@ async function fixture(): Promise<string> {
   await Bun.write(join(root, "packages/create-tarve/package.json"), JSON.stringify({ name: "create-tarve", version: "1.2.3" }));
   await Bun.write(join(root, "plugins/video-render/package.json"), JSON.stringify({ name: "@tarve/plugin-video-render", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3", "@tarve/headless": "^1.2.3" } }));
   await Bun.write(join(root, "plugins/camera/package.json"), JSON.stringify({ name: "@tarve/plugin-camera", version: "1.2.3", peerDependencies: { "@tarve/core": "^1.2.3" } }));
-  await Bun.write(join(root, "bun.lock"), '{"workspaces":{"plugins/video-render":{"name":"@tarve/plugin-video-render","version":"1.2.3"},"plugins/camera":{"name":"@tarve/plugin-camera","version":"1.2.3"},"packages/core":{"name":"@tarve/core-internal","version":"1.2.3"},"packages/protocol":{"name":"@tarve/protocol","version":"1.2.3"},"packages/react-icons":{"name":"@tarve/react-icons","version":"1.2.3"},"packages/headless":{"name":"@tarve/headless","version":"1.2.3"},"packages/svelte":{"name":"@tarve/svelte","version":"1.2.3"},"packages/router":{"name":"@tarve/router","version":"1.2.3"},"packages/ui-extra":{"name":"@tarve/ui-extra","version":"1.2.3"},"packages/documents":{"name":"@tarve/documents","version":"1.2.3"},"packages/transitions":{"name":"@tarve/transitions","version":"1.2.3"},"packages/test":{"name":"@tarve/test","version":"1.2.3"},"packages/mcp":{"name":"@tarve/mcp","version":"1.2.3"},"packages/update-ui":{"name":"@tarve/update-ui","version":"1.2.3"},"packages/create-tarve":{"name":"create-tarve","version":"1.2.3"}}}');
+  await Bun.write(join(root, "bun.lock"), '{"workspaces":{"":{"name":"tarve","dependencies":{"@tarve/android-runtime":"1.2.3","esbuild":"0.25.0"}},"packages/android-runtime":{"name":"@tarve/android-runtime","version":"1.2.3"},"plugins/video-render":{"name":"@tarve/plugin-video-render","version":"1.2.3"},"plugins/camera":{"name":"@tarve/plugin-camera","version":"1.2.3"},"packages/core":{"name":"@tarve/core-internal","version":"1.2.3"},"packages/protocol":{"name":"@tarve/protocol","version":"1.2.3"},"packages/react-icons":{"name":"@tarve/react-icons","version":"1.2.3"},"packages/headless":{"name":"@tarve/headless","version":"1.2.3"},"packages/svelte":{"name":"@tarve/svelte","version":"1.2.3"},"packages/router":{"name":"@tarve/router","version":"1.2.3"},"packages/ui-extra":{"name":"@tarve/ui-extra","version":"1.2.3"},"packages/documents":{"name":"@tarve/documents","version":"1.2.3"},"packages/transitions":{"name":"@tarve/transitions","version":"1.2.3"},"packages/test":{"name":"@tarve/test","version":"1.2.3"},"packages/mcp":{"name":"@tarve/mcp","version":"1.2.3"},"packages/update-ui":{"name":"@tarve/update-ui","version":"1.2.3"},"packages/create-tarve":{"name":"create-tarve","version":"1.2.3"}}}');
   await Bun.write(join(root, "native/Cargo.toml"), '[package]\nname = "tarve_native"\nversion = "1.2.3"\nedition = "2024"\n\n[lib]\ncrate-type = ["cdylib"]\n');
   await Bun.write(join(root, "native/Cargo.lock"), 'version = 4\n\n[[package]]\nname = "tarve_native"\nversion = "1.2.3"\n');
   return root;
@@ -118,6 +119,20 @@ describe("product version policy", () => {
     await setProductVersion(root, "1.3.0");
     expect(await Bun.file(join(root, "plugins/sensors/src/plugin.ts")).text()).toContain('version: "1.3.0"');
     expect(await Bun.file(join(root, "plugins/sensors/src/plugin.test.ts")).text()).toBe(fixtureSource);
+  });
+
+  test("@tarve/core depends on the Tarve packages it ships with at exactly its version, in package.json and bun.lock", async () => {
+    const root = await fixture();
+    const lockPath = join(root, "bun.lock");
+    const lock = JSON.parse(await Bun.file(lockPath).text());
+    lock.workspaces[""].dependencies["@tarve/android-runtime"] = "^1.2.3";
+    await Bun.write(lockPath, JSON.stringify(lock, null, 2));
+    const drifted = await readProductVersions(root);
+    expect(() => assertVersionsSynchronized(drifted)).toThrow(/^Product version drift: root=1\.2\.3; bunCoreDependency:@tarve\/android-runtime=\^1\.2\.3$/);
+    await setProductVersion(root, "1.3.0");
+    expect((await Bun.file(join(root, "package.json")).json()).dependencies).toEqual({ "@tarve/android-runtime": "1.3.0", esbuild: "0.25.0" });
+    expect(JSON.parse(await Bun.file(lockPath).text()).workspaces[""].dependencies).toEqual({ "@tarve/android-runtime": "1.3.0", esbuild: "0.25.0" });
+    expect((await Bun.file(join(root, "packages/android-runtime/package.json")).json()).version).toBe("1.3.0");
   });
 
   test("keeps the Tarve peer ranges in bun.lock equal to the manifests", async () => {

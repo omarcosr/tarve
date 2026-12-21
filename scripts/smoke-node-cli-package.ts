@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { extractOverlay } from "../packages/core/src/exe-overlay";
 import { readAr, readTar, readZip, type TarEntry } from "../packages/core/archive-readers";
@@ -168,7 +168,9 @@ try {
   const packed = process.env.TARVE_NODE_TARBALL ?? (existsSync(join(root, "dist/npm/cli.js")) ? undefined
     : readdirSync(join(root, "dist")).filter(name => /^tarve-core-.*\.tgz$/.test(name)).map(name => join(root, "dist", name)).at(-1));
   if (packed) {
-    run(npm, ["install", "--ignore-scripts", "--no-audit", "--no-fund", resolve(packed)], 240_000);
+    // With @tarve/core's @tarve/android-runtime dependency, packed beside it: not on npm before the release.
+    const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
+    run(npm, ["install", "--ignore-scripts", "--no-audit", "--no-fund", resolve(packed), join(dirname(resolve(packed)), `tarve-android-runtime-${version}.tgz`)], 240_000);
   } else {
     // The local staging (dist/npm + native/) has the published layout; link it as the installed package.
     if (!existsSync(join(root, "dist/npm/cli.js"))) throw new Error("dist/npm/cli.js is missing: run `bun run package:local` first.");

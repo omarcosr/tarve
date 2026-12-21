@@ -1,16 +1,19 @@
 /**
  * Size budgets (.github/size-budget.json) for what CI builds: the host's native library per part
- * (the full library and each trimmed variant) and the @tarve/core tarball.
+ * (the full library and each trimmed variant) and the @tarve/core tarball, which CI packs with
+ * the very files the release does.
  *
  *   bun scripts/size-budget.ts --native full,core,rich    # native/<host>/… as `package.ts --parts` stages it
- *   bun scripts/size-budget.ts --package                  # dist/tarve-core-*.tgz from `bun run pack`
+ *   bun scripts/size-budget.ts --package                  # dist/tarve-*.tgz from `bun run pack`
  *
  * Writes a table to GITHUB_STEP_SUMMARY (when set) and fails when a file is over its budget or a
- * checked file or budget is missing.
+ * checked file or budget is missing; --package also when a packed tarball or a package budget is
+ * at or over npm's publish limit (scripts/npm-tarball-limit.ts).
  */
 import { appendFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { npmLimitFailures } from "./npm-tarball-limit";
 import { hostBuildTarget, targetConfig } from "../packages/core/targets";
 import { nativeVariantPath } from "../packages/core/native-features";
 
@@ -43,6 +46,15 @@ if (values.native) {
 
 const mib = (bytes: number) => `${(bytes / 1048576).toFixed(2)} MiB`;
 const failures: string[] = [];
+if (values.package) {
+  // A budget at the limit would let a tarball npm refuses pass; @tarve/android-runtime's libraries
+  // are built only by the release (CI packs it without them), whose release:build checks it.
+  const packed = [...new Bun.Glob("tarve-*.tgz").scanSync({ cwd: join(root, "dist"), absolute: true })];
+  failures.push(
+    ...npmLimitFailures(packed.map(path => ({ name: basename(path), bytes: Bun.file(path).size }))),
+    ...npmLimitFailures(Object.entries(budgets.package).map(([name, bytes]) => ({ name: `The ${name} budget (.github/size-budget.json)`, bytes }))),
+  );
+}
 const lines = ["| file | bytes | budget | headroom |", "| --- | ---: | ---: | ---: |"];
 for (const check of checks) {
   const file = Bun.file(check.path);
