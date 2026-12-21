@@ -2885,6 +2885,7 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
+        let _turn = super::occlusion_tests::gpu_turn();
         let device = || {
             let instance =
                 wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());

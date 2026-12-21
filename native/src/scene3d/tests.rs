@@ -1,12 +1,7 @@
 use super::*;
 use crate::protocol::Node;
+use crate::renderer::occlusion_tests::gpu_turn;
 use serde_json::json;
-
-/// One rendering test at a time: each makes a GPU device and a Bevy app.
-fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn document(entities: Value) -> Tree {
     let root: Node = serde_json::from_value(json!({

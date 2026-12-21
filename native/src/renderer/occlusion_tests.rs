@@ -111,8 +111,18 @@ pub(crate) fn pixel_differences(a: &[u8], b: &[u8], width: u32) -> String {
     )
 }
 
-/// `scene` rendered by Vello on the GPU over black: RGBA rows of `width` × `height`.
+/// One test with GPU devices at a time, held until they are dropped: the Vulkan loader frees a
+/// destroyed device before unlinking it from the list its debug-utils calls on any other device
+/// walk, so a device dropped beside another test's labelled object crashes the process.
+pub(crate) fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `scene` rendered by Vello on the GPU over black: RGBA rows of `width` × `height`. Takes
+/// the `gpu_turn`.
 pub(crate) fn render_scene(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
+    let _turn = gpu_turn();
     let (device, queue, mut renderer) = vello_device();
     read_render(
         (&device, &queue, &mut renderer),
@@ -122,7 +132,7 @@ pub(crate) fn render_scene(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
     )
 }
 
-/// A GPU device with a Vello renderer on it.
+/// A GPU device with a Vello renderer on it, for a caller holding the `gpu_turn`.
 pub(crate) fn vello_device() -> (wgpu::Device, wgpu::Queue, Renderer) {
     let adapter = adapter();
     let features = adapter.features() & wgpu::Features::SHADER_F16;
