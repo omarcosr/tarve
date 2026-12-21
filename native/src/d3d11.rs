@@ -3850,7 +3850,14 @@ impl D3d11Graphics {
     }
 
     fn upload_glass_params(&self, surface: &GlassSurface, available: f32) -> Result<(), String> {
-        let (params, region) = (surface.params, surface.region);
+        let (params, mut region) = (surface.params, surface.region);
+        // The half-resolution passes draw only the half pixels whose centre lies inside the
+        // region: at an odd right or bottom edge the one straddling it keeps what an earlier
+        // glass left in the scratch texture, so reads end at the last pair of pixels inside.
+        if available > 1.5 {
+            region[2] &= !1;
+            region[3] &= !1;
+        }
         let data = vec![
             params[0],
             params[1],

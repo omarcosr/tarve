@@ -299,3 +299,43 @@ process.exit(0);
     expect(Math.max(...shares), JSON.stringify(shares)).toBeLessThan(0.1);
   }, 150_000);
 });
+
+describe("D3D11 redraws a backdrop blurred at half resolution as a full redraw does", () => {
+  // A backdrop blur whose region ends at an odd device row (the last row of its half-resolution
+  // blur straddles that edge), and a second one painted after it across that edge over a box
+  // whose colour changes each frame: each frame redraws both over the box's tiles. Traced as in
+  // the hatch's tests above.
+  const entry = `import { createTestRenderer, View, Window } from "${core}/index.ts";
+import { jsx } from "${core}/jsx-runtime.ts";
+let tick = 0, scale = 1;
+// Layout units a quarter device pixel past device row \`row\`: a plain blur ending there has its region end at \`row\`.
+const past = (row: number) => (row + 0.25) / scale;
+const renderer = await createTestRenderer(() => {
+  const edge = past(2 * Math.round(60 * scale) + 1);
+  return jsx(Window, { width: 800, height: 600, style: { background: "#ffffff" }, children: jsx(View, { style: { position: "relative", width: 400, height: 300 }, children: [
+    jsx(View, { key: "upper", style: { position: "absolute", left: 40, top: 40, width: 200, height: edge - 40, backdropBlur: 12 } }),
+    jsx(View, { key: "box", style: { position: "absolute", left: 40, top: edge, width: 200, height: 16, background: tick % 2 ? "#dc2626" : "#16a34a" } }),
+    jsx(View, { key: "lower", style: { position: "absolute", left: 20, top: edge - 24, width: 240, height: 48, backdropBlur: 12 } }),
+  ] }) });
+}, { renderer: "gpu" });
+const app = renderer.app;
+await renderer.waitForIdle();
+scale = (await renderer.inspect()).scale;
+for (; tick < 12; tick++) {
+  app.update();
+  await renderer.waitForIdle();
+}
+const snapshot = await renderer.inspect();
+console.log("RESULT " + JSON.stringify({ renderer: (snapshot as unknown as { renderer: string }).renderer }));
+renderer.close();
+await app.closed;
+process.exit(0);
+`;
+  run("the blur over the changing box's edge matches a full redraw", async () => {
+    const result = await inWork("half-blur", directory => child<{ renderer: string }>(directory, "half-blur", entry,
+      { TARVE_CPU_FIRST: "0", TARVE_BACKGROUND: "1", TARVE_TRACE_GPU: "1", TARVE_GPU_DAMAGE_CHECK: "1" }));
+    expect(result.renderer).toMatch(/^D3d11$/);
+    expect(result.errors).not.toContain("differs from a full redraw");
+    expect([...result.errors.matchAll(/partial=true/g)].length).toBeGreaterThanOrEqual(10);
+  }, 150_000);
+});
