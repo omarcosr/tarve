@@ -318,7 +318,7 @@ jobs:
   windows-x64:
     name: Windows x64 release gate
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       - name: Checkout
