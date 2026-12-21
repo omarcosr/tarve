@@ -246,13 +246,16 @@ const WATCHDOG_CLOSE_STEPS = 600;
 
 // Check the lock as a watchdog's Request-Launch and request_launch do every 100 ms, rewriting the
 // heartbeat every second: exit 0 once no watchdog holds it (on Windows, opening it no longer fails
-// with ERROR_SHARING_VIOLATION, 32), 1 while one still holds it after WATCHDOG_CLOSE_STEPS.
+// with ERROR_SHARING_VIOLATION, 32), 1 while one still holds it after the steps they are given
+// (WATCHDOG_CLOSE_STEPS). Plain literals that take the steps as they take the lock: esbuild keeps a
+// top-level template substitution in every bundle, even one not using it, which would then count
+// as holding the update API (bundlesUpdateApi).
 const WINDOWS_LOCK_WAIT = "for ($i = 1; ; $i++) { " +
   "try { [IO.File]::Open($env:TARVE_UPDATE_LOCK, 'OpenOrCreate', 'ReadWrite', 'ReadWrite').Dispose(); exit 0 } catch { if (($_.Exception.InnerException.HResult -band 0xFFFF) -ne 32) { exit 0 } }; " +
-  `if ($i -gt ${WATCHDOG_CLOSE_STEPS}) { exit 1 }; Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { try { [IO.File]::WriteAllText($env:TARVE_UPDATE_ALIVE, '') } catch {} } }`;
-// "$1" is the lock, "$2" the heartbeat; `true` and not `:`, a special built-in whose failing
-// redirection would end the shell.
-const LINUX_LOCK_WAIT = `i=1; until flock -n -s "$1" true; do [ $i -le ${WATCHDOG_CLOSE_STEPS} ] || exit 1; sleep 0.1; [ $((i % 10)) -ne 0 ] || true > "$2"; i=$((i+1)); done`;
+  "if ($i -gt [int]$env:TARVE_UPDATE_STEPS) { exit 1 }; Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { try { [IO.File]::WriteAllText($env:TARVE_UPDATE_ALIVE, '') } catch {} } }";
+// "$1" is the lock, "$2" the heartbeat, "$3" the steps; `true` and not `:`, a special built-in
+// whose failing redirection would end the shell.
+const LINUX_LOCK_WAIT = 'i=1; until flock -n -s "$1" true; do [ $i -le "$3" ] || exit 1; sleep 0.1; [ $((i % 10)) -ne 0 ] || true > "$2"; i=$((i+1)); done';
 
 /**
  * Waits while a watchdog holds the lock of `executable`'s update, rewriting the heartbeat every
@@ -266,8 +269,8 @@ export function waitWhileWatchdogRuns(executable: string): void {
   if (!watchdogRuns(executable)) return;
   const { lock, alive } = updateFiles(executable);
   const waited = process.platform === "win32"
-    ? spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LOCK_WAIT], { stdio: "ignore", windowsHide: true, env: { ...process.env, TARVE_UPDATE_LOCK: lock, TARVE_UPDATE_ALIVE: alive } })
-    : spawnSync("/bin/sh", ["-c", LINUX_LOCK_WAIT, "sh", lock, alive], { stdio: "ignore" });
+    ? spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LOCK_WAIT], { stdio: "ignore", windowsHide: true, env: { ...process.env, TARVE_UPDATE_LOCK: lock, TARVE_UPDATE_ALIVE: alive, TARVE_UPDATE_STEPS: String(WATCHDOG_CLOSE_STEPS) } })
+    : spawnSync("/bin/sh", ["-c", LINUX_LOCK_WAIT, "sh", lock, alive, String(WATCHDOG_CLOSE_STEPS)], { stdio: "ignore" });
   if (waited.status === 1) {
     throw new Error(`${basename(lock)} is still held after ${WATCHDOG_CLOSE_STEPS / 10} s, longer than the watchdog of an earlier update holds it while it closes: the update was undone, install it again later`);
   }
