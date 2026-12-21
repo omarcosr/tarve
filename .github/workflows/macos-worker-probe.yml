@@ -55,7 +55,7 @@ jobs:
       - name: Probe
         run: |
           case "${{ matrix.runtime }}" in
-            bun-*) bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" bun scripts/macos-worker-probe/probe.mjs ;;
-            node-*) bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" node scripts/macos-worker-probe/probe.mjs ;;
+            bun-*) PROBE_STDIO_VARIANTS="relay direct" bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" bun scripts/macos-worker-probe/probe.mjs ;;
+            node-*) PROBE_STDIO_VARIANTS="relay direct" bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" node scripts/macos-worker-probe/probe.mjs ;;
             txiki-*) bash scripts/macos-worker-probe/run.sh "${{ matrix.runtime }}" "$TJS" run "$PWD/scripts/macos-worker-probe/probe-txiki.js" ;;
           esac

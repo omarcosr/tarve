@@ -61,6 +61,19 @@ if (isMainThread) {
     void worker.terminate();
   }
 } else {
+  if (env.PROBE_STDIO === "direct") {
+    // The worker writes to the process's descriptors itself instead of through the main thread.
+    const { Console } = await import("node:console");
+    const { Writable } = await import("node:stream");
+    const tty = await import("node:tty");
+    const { writeSync } = await import("node:fs");
+    const stream = fd => tty.isatty(fd) ? new tty.WriteStream(fd) : new Writable({ write(chunk, _encoding, callback) { writeSync(fd, chunk); callback(); } });
+    const stdout = stream(1);
+    const stderr = stream(2);
+    Object.defineProperty(process, "stdout", { value: stdout, configurable: true, enumerable: true });
+    Object.defineProperty(process, "stderr", { value: stderr, configurable: true, enumerable: true });
+    globalThis.console = new Console({ stdout, stderr });
+  }
   const attached = ffi.probe_attach();
   record(`runtime=${runtime} main-thread=${ffi.probe_is_main_thread()} attached=${attached}`);
   process.on("exit", code => {
