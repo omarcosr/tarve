@@ -1,6 +1,6 @@
 //! macOS: AppKit runs only on the process main thread, so the window's event loop runs there
 //! (`crate::main_thread`) while the app runs on threads of its own: a JS app in a Worker
-//! (packages/core/src/host/main-thread.ts), a Go app's goroutines (go/tarve/main_darwin.go).
+//! (packages/core/src/main-thread.ts), a Go app's goroutines (go/tarve/main_darwin.go).
 //! The main thread claims the loop (`tarve_main_claim`) before the app starts, then runs it
 //! (`tarve_main_loop`) until the app is done (`tarve_main_quit`, or the end of the thread
 //! `tarve_main_attach` names).

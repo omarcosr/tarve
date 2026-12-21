@@ -263,6 +263,19 @@ jobs:
           TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
         run: bash scripts/macos-window-smoke.sh bun-run-${{ matrix.arch }} 143 bun packages/core/cli.ts run examples/basic/basic.tsx
 
+      # Run directly, the app has no Worker and the main thread runs no window loop: it must fail
+      # at once, saying to start it with tarve run.
+      - name: "bun app.tsx fails fast"
+        timeout-minutes: 2
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+        run: |
+          mkdir -p work
+          if bun examples/basic/basic.tsx > work/direct-bun.log 2>&1; then code=0; else code=$?; fi
+          cat work/direct-bun.log
+          [ "$code" != 0 ] || { echo "::error::bun examples/basic/basic.tsx exited with 0"; exit 1; }
+          grep -q "tarve run" work/direct-bun.log || { echo "::error::its error does not point to tarve run"; exit 1; }
+
       - name: "Window smoke: tarve run --runtime node"
         timeout-minutes: 5
         env:
