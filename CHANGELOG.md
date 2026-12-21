@@ -136,6 +136,7 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 - Tab stops are spaced by the space of the text's own optical size: with a font that has an `opsz` axis (macOS's system font), a tab no longer skips past the stop the text reaches.
 - Selection highlights, run backgrounds and the text layout API's range boxes of text ending in right-to-left words that start a wrapped line cover that last line; it was left out.
 - Windows update watchdog (TypeScript and Go): an update started from PowerShell 7 (`pwsh`) no longer stalls its trial, the Windows PowerShell watchdog failing to load `Get-FileHash` through PowerShell 7's module path; it hashes with .NET.
+- Update rollback (TypeScript and Go): an update installed while the previous trial's watchdog was still closing (its trial decided, the lock not yet let go) starts and is tried again; its watchdog handed its launch to the closing one, which had already started its launches, so the new version neither started nor was tried until the app was next opened. The install now waits for that watchdog to let go of the lock, keeping its heartbeat meanwhile.
 - `@tarve/plugin-video-render`: Media Foundation (Windows) and x264enc (Linux) write no B-frames, so frame k sits at k/fps for readers that ignore the MP4 edit list, as the README says and the ffmpeg path already did.
 
 ### Fixed

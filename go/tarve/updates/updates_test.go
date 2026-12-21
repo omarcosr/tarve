@@ -924,6 +924,46 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 		t.Fatalf("orphans: launches left %v", left)
 	}
 
+	// An update installed while the previous trial's watchdog closes waits for it to let go of the
+	// lock, then is tried under a watchdog of its own. That watchdog, its record and heartbeat gone,
+	// still holds the lock through its last flush.
+	exe = filepath.Join(dir, "closing watchdog", "App"+suffix)
+	os.MkdirAll(filepath.Dir(exe), 0o755)
+	previous, _ := os.ReadFile(builtAs("1.0.1"))
+	os.WriteFile(exe, previous, 0o755)
+	os.WriteFile(filepath.Join(dir, "closing watchdog", "log.txt"), nil, 0o644)
+	files = updateFiles(exe)
+	if runtime.GOOS == "windows" {
+		release = windowsHolding(t, files.lock, "None")
+	} else {
+		release = holding(t, "flock", "-x", files.lock, "sh", "-c", "echo held; cat >/dev/null")
+	}
+	start(appArgs("closing watchdog"), "TARVE_GO_UPDATE_APP=1")
+	waitFor("the update staged", func() bool { _, err := os.Stat(files.fresh); return err == nil }, 60*time.Second)
+	staged, err := os.Stat(files.alive)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	// Waiting, the install keeps its heartbeat; a watchdog started at once hands its launch to the closing one.
+	waitFor("the install's heartbeat or a launch handed over", func() bool {
+		info, err := os.Stat(files.alive)
+		return len(launchesIn(exe)) > 0 || err == nil && info.ModTime().After(staged.ModTime())
+	}, 60*time.Second)
+	handed := launchesIn(exe)
+	release()
+	if len(handed) != 0 {
+		t.Fatalf("closing watchdog: a launch was handed to it: %v", handed)
+	}
+	waitFor("the update's verdict", func() bool { return strings.Contains(logOf("closing watchdog"), "current") }, 60*time.Second)
+	stopHelper("closing watchdog")
+	if log := logOf("closing watchdog"); log != "1.0.1\n1.0.3\n1.0.1\ncurrent\n" || !same(exe, "1.0.1") {
+		t.Fatalf("closing watchdog: log %q", log)
+	}
+	if got, _ := os.ReadFile(files.bad); string(got) != sha(builtAs("1.0.3"))+"\n" {
+		t.Fatalf("closing watchdog: .update-bad holds %q", got)
+	}
+
 	// A trial nothing can finish ends at the next start, which says why and keeps the build in place.
 	stderrOf := func(folder string, env ...string) string {
 		os.WriteFile(filepath.Join(dir, folder, "log.txt"), nil, 0o644)

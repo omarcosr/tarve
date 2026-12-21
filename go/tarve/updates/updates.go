@@ -987,7 +987,8 @@ func shellString(value string) string {
 // installWithRollback records the build on trial (the record also holds the update's files,
 // holdUpdateFiles), puts its watchdog script in place, keeps the running executable as `<exe>.old`
 // (a hard link, or a copy) and stages the new one as `<exe>.update-new`, all flushed to disk, then
-// starts the watchdog (watchdogScript) for when this process exits; the same steps and files as
+// starts the watchdog (watchdogScript) for when this process exits, once the watchdog of the trial
+// before, should it still be closing, has let go of the lock; the same steps and files as
 // @tarve/core's installUpdate with `rollback`. Should any step fail, the trial is undone and the
 // error returned; should the process be cut short, the next start finishes the trial or ends it.
 func installWithRollback(file, executable string, args []string, options InstallUpdateOptions) (err error) {
@@ -1059,6 +1060,9 @@ func installWithRollback(file, executable string, args []string, options Install
 			return err
 		}
 	}
+	// The record is this install's, so a watchdog holding the lock is the previous trial's, closing:
+	// it has started its launches, and one handed to it now would never start.
+	waitWhileWatchdogRuns(executable)
 	directory, _ := os.Getwd()
 	if err := launchWatchdog(executable, args, directory); err != nil {
 		return err

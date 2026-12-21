@@ -10,7 +10,7 @@ import { openPackFile, packFile, packHost, packMarker, packMismatch } from "./pa
 import { syncInstallRecord } from "./install-record";
 import { applyUpdateDelta, sha256File, sha256FileSync } from "./update-delta";
 import { writeFileDurably } from "./embedded-assets";
-import { assertNoTrial, clearTrialMarker, holdUpdateFiles, launchWatchdog, releaseUpdateFiles, replaceFileDurably, shellString, syncDirectory, syncFileAsync, trialMarker, updateFiles } from "./update-trial";
+import { assertNoTrial, clearTrialMarker, holdUpdateFiles, launchWatchdog, releaseUpdateFiles, replaceFileDurably, shellString, syncDirectory, syncFileAsync, trialMarker, updateFiles, waitWhileWatchdogRuns } from "./update-trial";
 
 export { compareVersions, isValidVersion };
 
@@ -914,8 +914,9 @@ export function watchdogScript(executable: string, sha256: string, timeoutMs: nu
  * installUpdate with `rollback`: records the build on trial (the record also holds the update's
  * files, holdUpdateFiles), puts its watchdog script in place, keeps the running executable as
  * `<exe>.old` (a hard link, or a copy) and stages the new one as `<exe>.update-new`, all flushed
- * to disk, then starts the watchdog (watchdogScript) for when this process exits. Should any step
- * fail, the trial is undone and the error thrown; should the process be cut short, the next start
+ * to disk, then starts the watchdog (watchdogScript) for when this process exits, once the watchdog
+ * of the trial before, should it still be closing, has let go of the lock. Should any step fail,
+ * the trial is undone and the error thrown; should the process be cut short, the next start
  * finishes the trial or ends it (update-trial.ts).
  */
 function installWithRollback(file: string, executable: string, options: InstallUpdateOptions): void {
@@ -952,6 +953,9 @@ function installWithRollback(file: string, executable: string, options: InstallU
     move(file, files.fresh, files.alive);
     staged = true;
     if (process.platform !== "win32") chmodSync(files.fresh, 0o755);
+    // The record is this install's, so a watchdog holding the lock is the previous trial's, closing:
+    // it has started its launches, and one handed to it now would never start.
+    waitWhileWatchdogRuns(executable);
     launchWatchdog(executable, options.args ?? process.argv.slice(2), process.cwd());
   } catch (error) {
     rmSync(files.trial, { force: true });

@@ -458,6 +458,35 @@ describe("updates end to end", () => {
     expect(launchesIn(exe)).toEqual([]);
   }, 120_000);
 
+  test("an update installed while the previous trial's watchdog closes waits for it to let go of the lock, then is tried under a watchdog of its own", async () => {
+    const folder = join(root, "closing watchdog");
+    const exe = join(folder, `App${suffix}`);
+    mkdirSync(folder, { recursive: true });
+    copyFileSync(builtAs("1.0.1"), exe);
+    const files = updateFiles(exe);
+    const log = join(folder, "log.txt");
+    writeFileSync(log, "");
+    // The watchdog of the trial before, its record and heartbeat gone, still holding the lock through its last flush.
+    const release = await (windows ? windowsHolding(files.lock, "None") : holding("flock", ["-x", files.lock, "sh", "-c", "echo held; cat >/dev/null"]));
+    let handed: string[];
+    try {
+      spawn(exe, appArgs("closing watchdog"), { stdio: "ignore", cwd: folder });
+      await until(() => existsSync(files.fresh));
+      const staged = statSync(files.alive).mtimeMs;
+      // Waiting, the install keeps its heartbeat; a watchdog started at once hands its launch to the closing one.
+      await until(() => launchesIn(exe).length > 0 || statSync(files.alive).mtimeMs > staged);
+      handed = launchesIn(exe);
+    } finally {
+      await release();
+    }
+    expect(handed).toEqual([]);
+    await until(() => lines(log).includes("current"));
+    stopHelper("closing watchdog");
+    expect(readFileSync(log, "utf8")).toBe("1.0.1\n1.0.3\n1.0.1\ncurrent\n");
+    expect(same(exe, builtAs("1.0.1"))).toBe(true);
+    expect(readFileSync(files.bad, "utf8")).toBe(`${sha(builtAs("1.0.3"))}\n`);
+  }, 120_000);
+
   /** Starts the app installed in `folder` with `env` added, and resolves its stderr once it exits. */
   async function stderrOf(folder: string, env: Record<string, string>): Promise<string> {
     writeFileSync(join(root, folder, "log.txt"), "");

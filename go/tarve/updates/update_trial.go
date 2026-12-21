@@ -260,6 +260,18 @@ func watchdogRuns(executable string) bool {
 	return !free && err == nil
 }
 
+// waitWhileWatchdogRuns waits while a watchdog holds the lock of executable's update, rewriting the
+// heartbeat every second meanwhile, as an install holding the update files does (copyFlushed); it
+// returns at once when the lock is free or cannot be checked, as when none runs (watchdogRuns).
+func waitWhileWatchdogRuns(executable string) {
+	for i := 1; watchdogRuns(executable); i++ {
+		time.Sleep(100 * time.Millisecond)
+		if i%10 == 0 {
+			os.WriteFile(updateFiles(executable).alive, nil, 0o644)
+		}
+	}
+}
+
 // endTrial ends a trial nothing can finish, keeping the executable in place: it drops the new build
 // it did not swap in, the watchdog script, the confirmation, the launches a watchdog that is gone was
 // handed (they do not start), and the heartbeat, then the record (`<exe>.old` stays for

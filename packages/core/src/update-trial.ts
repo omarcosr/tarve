@@ -167,6 +167,8 @@ const WINDOWS_LAUNCHER = "if ($ExecutionContext.SessionState.LanguageMode -ne 'F
 // util-linux); "$@" is the script and the app's arguments.
 export const LINUX_LAUNCHER = 'command -v flock >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1 || exit 4; setsid /bin/sh "$@" </dev/null >/dev/null 2>&1 &';
 
+const windowsPowerShell = () => join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
 /**
  * Starts the watchdog script beside `executable`: it waits for this process to exit, then takes
  * over, and starts the app with `args` in `directory`. Throws when it cannot start.
@@ -177,8 +179,7 @@ export function launchWatchdog(executable: string, args: readonly string[], dire
   delete env[TRIAL_ENV];
   if (process.platform === "win32") {
     env.TARVE_UPDATE_ARGUMENTS = windowsCommandLine(args);
-    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const started = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LAUNCHER], { stdio: "ignore", windowsHide: true, env });
+    const started = spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LAUNCHER], { stdio: "ignore", windowsHide: true, env });
     if (started.status === 3) {
       throw new Error("Windows PowerShell runs in Constrained Language mode here (an application control policy), where the update watchdog cannot run: install without rollback");
     }
@@ -233,6 +234,30 @@ export function watchdogRuns(executable: string): boolean {
   } catch {
     return false;
   }
+}
+
+// Opens the lock as a watchdog's Request-Launch does every 100 ms, rewriting the heartbeat every
+// second, until that no longer fails with ERROR_SHARING_VIOLATION (32): no watchdog holds it.
+const WINDOWS_LOCK_WAIT = "for ($i = 1; ; $i++) { " +
+  "try { [IO.File]::Open($env:TARVE_UPDATE_LOCK, 'OpenOrCreate', 'ReadWrite', 'ReadWrite').Dispose(); exit 0 } catch { if (($_.Exception.InnerException.HResult -band 0xFFFF) -ne 32) { exit 0 } }; " +
+  "Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { try { [IO.File]::WriteAllText($env:TARVE_UPDATE_ALIVE, '') } catch {} } }";
+
+/**
+ * Waits while a watchdog holds the lock of `executable`'s update, rewriting the heartbeat every
+ * second meanwhile, as an install holding the update files does (copyDurably); returns at once when
+ * the lock is free or cannot be checked, as when none runs (watchdogRuns). flock or PowerShell
+ * waits: txiki.js cannot block its main thread.
+ */
+export function waitWhileWatchdogRuns(executable: string): void {
+  const { lock, alive } = updateFiles(executable);
+  if (process.platform === "win32") {
+    if (watchdogRuns(executable)) {
+      spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LOCK_WAIT], { stdio: "ignore", windowsHide: true, env: { ...process.env, TARVE_UPDATE_LOCK: lock, TARVE_UPDATE_ALIVE: alive } });
+    }
+    return;
+  }
+  // Up to a second at a time: 1 while a watchdog still holds it, 0 once it let go.
+  while (spawnSync("flock", ["-w", "1", "-s", lock, "true"], { stdio: "ignore" }).status === 1) writeFileSync(alive, "");
 }
 
 /**
