@@ -13,6 +13,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+#[cfg(any(test, windows, target_os = "linux"))]
 mod convert;
 #[cfg(target_os = "linux")]
 mod gstreamer;
