@@ -333,7 +333,7 @@ export function createCameraPlugin(options: CameraPluginOptions = {}): TarvePlug
   if (source !== "system" && source !== "fake") throw new TypeError(`camera: source must be system or fake`);
   return definePlugin({
     name: "@tarve/plugin-camera",
-    version: "0.17.2",
+    version: "0.17.3",
     namespace: "camera",
     tarvePluginApi: 1,
     root: import.meta.dirname,

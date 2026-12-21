@@ -23,7 +23,7 @@ export { createFakeStore, type FakeOutcome, type FakeProduct, type FakePurchaseR
 export { PURCHASES_ABI_VERSION, PURCHASES_SYMBOLS } from "./native";
 
 export const PLUGIN_NAME = "@tarve/plugin-purchases";
-const VERSION = "0.17.2";
+const VERSION = "0.17.3";
 
 export interface PurchasesPluginOptions extends PurchasesOptions {
   /** The store to use instead of the platform's (tests: `() => createFakeStore(…).backend()`); called once, on first use. */

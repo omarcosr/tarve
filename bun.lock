@@ -5,7 +5,7 @@
     "": {
       "name": "tarve",
       "dependencies": {
-        "@tarve/android-runtime": "0.17.2",
+        "@tarve/android-runtime": "0.17.3",
         "esbuild": "0.28.2",
         "resedit": "3.1.1",
       },
@@ -25,55 +25,55 @@
     },
     "packages/android-runtime": {
       "name": "@tarve/android-runtime",
-      "version": "0.17.2",
+      "version": "0.17.3",
     },
     "packages/core": {
       "name": "@tarve/core-internal",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "dependencies": {
         "@tarve/protocol": "workspace:*",
       },
     },
     "packages/create-tarve": {
       "name": "create-tarve",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "bin": {
         "create-tarve": "./index.js",
       },
     },
     "packages/documents": {
       "name": "@tarve/documents",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "packages/headless": {
       "name": "@tarve/headless",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "packages/mcp": {
       "name": "@tarve/mcp",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "bin": {
         "tarve-mcp": "./dist/cli.js",
       },
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "packages/protocol": {
       "name": "@tarve/protocol",
-      "version": "0.17.2",
+      "version": "0.17.3",
     },
     "packages/react-icons": {
       "name": "@tarve/react-icons",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
       "optionalPeers": [
         "@tarve/core",
@@ -81,35 +81,35 @@
     },
     "packages/router": {
       "name": "@tarve/router",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "packages/svelte": {
       "name": "@tarve/svelte",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "dependencies": {
         "svelte": "^5.57.2",
       },
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "packages/test": {
       "name": "@tarve/test",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
-        "@tarve/headless": "^0.17.2",
+        "@tarve/core": "^0.17.3",
+        "@tarve/headless": "^0.17.3",
       },
     },
     "packages/transitions": {
       "name": "@tarve/transitions",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
-        "@tarve/router": "^0.17.2",
+        "@tarve/core": "^0.17.3",
+        "@tarve/router": "^0.17.3",
       },
       "optionalPeers": [
         "@tarve/router",
@@ -117,94 +117,94 @@
     },
     "packages/ui-extra": {
       "name": "@tarve/ui-extra",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "packages/update-ui": {
       "name": "@tarve/update-ui",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/audio-capture": {
       "name": "@tarve/plugin-audio-capture",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/background-tasks": {
       "name": "@tarve/plugin-background-tasks",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/camera": {
       "name": "@tarve/plugin-camera",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/gamepad": {
       "name": "@tarve/plugin-gamepad",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/lottie": {
       "name": "@tarve/plugin-lottie",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/maps": {
       "name": "@tarve/plugin-maps",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/purchases": {
       "name": "@tarve/plugin-purchases",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/push": {
       "name": "@tarve/plugin-push",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/sensors": {
       "name": "@tarve/plugin-sensors",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/terminal": {
       "name": "@tarve/plugin-terminal",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
+        "@tarve/core": "^0.17.3",
       },
     },
     "plugins/video-render": {
       "name": "@tarve/plugin-video-render",
-      "version": "0.17.2",
+      "version": "0.17.3",
       "peerDependencies": {
-        "@tarve/core": "^0.17.2",
-        "@tarve/headless": "^0.17.2",
+        "@tarve/core": "^0.17.3",
+        "@tarve/headless": "^0.17.3",
       },
     },
   },

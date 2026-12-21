@@ -239,13 +239,13 @@ export function createDeviceRequests({ request, permissions, send, report, secur
   }
 
   const sealedPath = (alias: string) => join(secureDirectory ?? tarveFile("secure-store"), `${alias}.sealed`);
-  const linux = process.platform === "linux";
+  const linux = () => process.platform === "linux";
   async function store(action: "seal" | "open" | "keep" | "delete", alias: string, data?: Uint8Array) {
     // The Linux keyring files its item under the sealed file's path, and may ask the user to
     // unlock it: no timeout on the user there (native answers once the prompt is answered or the
     // service leaves the bus).
-    const command = { type: "secureStore", requestId: crypto.randomUUID(), action, alias, ...linux ? { file: sealedPath(alias) } : {}, ...data ? { data: new NativeBytes(data, undefined, true) } : {} } as const;
-    return result<Extract<NativeEvent, { type: "secureStore" }>>(await request(command, linux ? null : 30_000), "secureStore");
+    const command = { type: "secureStore", requestId: crypto.randomUUID(), action, alias, ...linux() ? { file: sealedPath(alias) } : {}, ...data ? { data: new NativeBytes(data, undefined, true) } : {} } as const;
+    return result<Extract<NativeEvent, { type: "secureStore" }>>(await request(command, linux() ? null : 30_000), "secureStore");
   }
   const outcome = (event: { supported: boolean; error?: string }): SecureStoreResult => ({ supported: event.supported, ...event.error ? { error: event.error } : {} });
   // One seal, open or delete of an alias at a time: on Linux a seal or delete leaves the keyring
@@ -271,7 +271,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
         if (event.data === undefined || event.error) return outcome(event);
         const path = sealedPath(alias);
         const sealed = eventBytes(event.data);
-        if (!linux) {
+        if (!linux()) {
           mkdirSync(join(path, ".."), { recursive: true });
           writeFileSync(`${path}.tmp`, sealed);
           renameSync(`${path}.tmp`, path);
@@ -319,7 +319,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
       return inTurn(alias, async () => {
         const path = sealedPath(alias);
         // The Linux keyring's item is the one the file names, wherever the file was when sealed.
-        const sealed = linux ? held(path) : undefined;
+        const sealed = linux() ? held(path) : undefined;
         rmSync(path, { force: true });
         return outcome(await store("delete", alias, sealed?.length ? sealed : undefined));
       });

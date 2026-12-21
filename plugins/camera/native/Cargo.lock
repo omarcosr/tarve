@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "tarve_plugin_camera"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",

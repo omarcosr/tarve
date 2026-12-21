@@ -82,7 +82,7 @@ function nativeGamepads(ctx: PluginContext): NativeGamepads {
 
 const gamepad = definePlugin({
   name: "@tarve/plugin-gamepad",
-  version: "0.17.2",
+  version: "0.17.3",
   namespace: "gamepad",
   tarvePluginApi: 1,
   root: resolve(import.meta.dirname, ".."),

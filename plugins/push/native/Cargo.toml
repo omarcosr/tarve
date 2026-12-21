@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_push"
-version = "0.17.2"
+version = "0.17.3"
 edition = "2024"
 publish = false
 description = "Native library of @tarve/plugin-push: WNS on Windows, the bridge to Firebase Cloud Messaging on Android"

@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-audio-capture",
-  "version": "0.17.2",
+  "version": "0.17.3",
   "description": "Microphone capture for Tarve apps: input devices with hot-plug, PCM frames with back-pressure, a native level meter and WAV recording (WASAPI, PulseAudio/PipeWire, AAudio)",
   "license": "Apache-2.0",
   "keywords": [
@@ -46,7 +46,7 @@
     "demo": "bun ../../packages/core/cli.ts run examples/level-meter.tsx"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.2"
+    "@tarve/core": "^0.17.3"
   },
   "engines": {
     "bun": ">=1.4.0",
