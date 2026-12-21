@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-lottie",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Lottie animations (Bodymovin JSON and .lottie archives) in Tarve apps: play, pause, seek, loops, speed, direction, segments and markers, drawn by velato and vello_cpu straight into a surface at the animation's frame rate",
   "license": "Apache-2.0",
   "keywords": [
@@ -45,7 +45,7 @@
     "example": "bun ../../packages/core/cli.ts run example/lottie-example.tsx"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.1"
+    "@tarve/core": "^0.17.2"
   },
   "engines": {
     "bun": ">=1.4.0",

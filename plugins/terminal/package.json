@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-terminal",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Terminal emulator for Tarve apps: alacritty_terminal's screen model on a canvas, programs on ConPTY or a Unix pseudo terminal",
   "license": "Apache-2.0",
   "keywords": [
@@ -41,7 +41,7 @@
     "test": "bun test test"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.1"
+    "@tarve/core": "^0.17.2"
   },
   "engines": {
     "bun": ">=1.4.0",

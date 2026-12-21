@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_gamepad"
-version = "0.17.1"
+version = "0.17.2"
 edition = "2024"
 publish = false
 description = "Native library of @tarve/plugin-gamepad: game controllers through Windows.Gaming.Input or XInput, evdev and Android input"

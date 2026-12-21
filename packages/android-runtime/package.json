@@ -1,6 +1,6 @@
 {
   "name": "@tarve/android-runtime",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Tarve's Android runtimes (libtarve_native.so for arm64-v8a and x86_64), which @tarve/core's `tarve build --target android` packs into APKs",
   "license": "Apache-2.0",
   "keywords": [

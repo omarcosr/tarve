@@ -7,7 +7,7 @@ import { assertSupported, installApp } from "./registry";
 
 const maps = definePlugin({
   name: "@tarve/plugin-maps",
-  version: "0.17.1",
+  version: "0.17.2",
   namespace: "maps",
   tarvePluginApi: 1,
   root: import.meta.dirname,

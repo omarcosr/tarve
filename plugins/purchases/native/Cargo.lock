@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "tarve_plugin_purchases"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "jni",
  "serde_json",

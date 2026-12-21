@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "tarve_plugin_video_render"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "libloading",
  "windows",

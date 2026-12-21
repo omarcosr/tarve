@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-gamepad",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Game controllers for Tarve apps: connect and disconnect events, W3C standard-mapping snapshots, deadzones, rumble and an opt-in D-pad focus navigation (Windows.Gaming.Input, evdev, Android)",
   "license": "Apache-2.0",
   "keywords": [
@@ -43,7 +43,7 @@
     "test": "bun test src && cargo test --manifest-path native/Cargo.toml"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.1"
+    "@tarve/core": "^0.17.2"
   },
   "engines": {
     "bun": ">=1.4.0",

@@ -2,6 +2,12 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte`, `@tarve/mcp` and the official plugins (`@tarve/plugin-*`) are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## 0.17.2 — 2026-12-21
+
+### Fixed
+
+- `@tarve/core` loads where there is no `process` again, as in a browser: since 0.17.0 the media sessions module read `process.platform` while loading, which stopped every live example on tarve.dev.
+
 ## 0.17.1 — 2026-12-21
 
 0.17.0 was tagged and released on GitHub but never reached npm: the registry refused `@tarve/core` (213 MB) as too large. 0.17.1 is 0.17.0 with the package split below.

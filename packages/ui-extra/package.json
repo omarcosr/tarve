@@ -1,6 +1,6 @@
 {
   "name": "@tarve/ui-extra",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Extra widgets for Tarve apps built on @tarve/core's public components: range slider, number input, token field, autocomplete, colour picker, date range picker, time input, toolbar, split button, editable text, grid view, find bar and shortcut recorder",
   "license": "Apache-2.0",
   "keywords": [
@@ -36,7 +36,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@tarve/core": "^0.17.1"
+    "@tarve/core": "^0.17.2"
   },
   "engines": {
     "bun": ">=1.4.0",

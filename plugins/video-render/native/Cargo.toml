@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_video_render"
-version = "0.17.1"
+version = "0.17.2"
 edition = "2021"
 publish = false
 description = "Native half of @tarve/plugin-video-render: Media Foundation and GStreamer video encoders and decoders behind a C ABI"

@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-sensors",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Tarve plugin: accelerometer, gyroscope, magnetometer, light, orientation, proximity, step counter and compass on Android, Windows and Linux, batched to JavaScript",
   "license": "Apache-2.0",
   "keywords": [
@@ -44,7 +44,7 @@
     "test": "bun test"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.1"
+    "@tarve/core": "^0.17.2"
   },
   "engines": {
     "bun": ">=1.4.0",
