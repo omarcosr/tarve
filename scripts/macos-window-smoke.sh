@@ -2,7 +2,8 @@
 # usage: scripts/macos-window-smoke.sh <label> <exit code> <command...>
 # Starts <command>, waits up to 90 s for an on-screen window owned by its process or one it
 # started (scripts/macos-window-of.swift), saves a screenshot, then asks it to quit with SIGTERM:
-# it must exit with <exit code> within 30 s and leave no window. Output in work/<label>.log.
+# it must exit with <exit code> within 30 s and leave no window. Output in work/<label>.log; on a
+# failure, the stacks of its processes still running follow it.
 set -u
 label=$1
 expected=$2
@@ -18,6 +19,10 @@ tree() {
 }
 fail() {
   echo "::error::$label: $1"
+  # Where each process still running waits: every thread's stack.
+  for process in $(tree "$pid"); do
+    sample "$process" 1 -file "work/$label-$process.sample.txt" > /dev/null 2>&1 && cat "work/$label-$process.sample.txt"
+  done
   kill -9 $(tree "$pid") 2> /dev/null
   cat "work/$label.log"
   exit 1

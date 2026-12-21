@@ -67,15 +67,35 @@ fn document() -> String {
     .to_string()
 }
 
+/// Where the test is, with the events seen so far, for the watchdog to report.
+#[cfg(target_os = "macos")]
+static STEP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+#[cfg(target_os = "macos")]
+fn step(at: impl Into<String>) {
+    *STEP.lock().unwrap_or_else(|p| p.into_inner()) = at.into();
+}
+
+/// The next event, noted in `STEP` while the app waits for `until`.
+#[cfg(target_os = "macos")]
+fn wait_for(until: &str, seen: &mut Vec<String>) -> Result<serde_json::Value, String> {
+    step(format!("waiting for {until}; events so far: {seen:?}"));
+    let event = next_event()?;
+    seen.push(event["type"].as_str().unwrap_or("?").to_owned());
+    Ok(event)
+}
+
 /// The app's thread: a window from start to its first frame, closed, joined; then the loop ends.
 #[cfg(target_os = "macos")]
 fn app() -> Result<(), String> {
     let document = document();
+    step("tarve_start");
     if unsafe { tarve_start(document.as_ptr(), document.len() as u32) } != 0 {
         return Err(format!("tarve_start: {}", last_error()));
     }
+    let mut seen = Vec::new();
     loop {
-        let event = next_event()?;
+        let event = wait_for("ready", &mut seen)?;
         match event["type"].as_str() {
             Some("ready") => break,
             Some("closed") => return Err(format!("closed before its first frame: {event}")),
@@ -87,14 +107,34 @@ fn app() -> Result<(), String> {
     if unsafe { tarve_send(close.as_ptr(), close.len() as u32) } != 0 {
         return Err(format!("tarve_send: {}", last_error()));
     }
-    while next_event()?["type"] != "closed" {}
+    while wait_for("closed", &mut seen)?["type"] != "closed" {}
+    step("tarve_join");
     if unsafe { tarve_join() } != 0 {
         return Err(format!("tarve_join: {}", last_error()));
     }
+    step("tarve_main_quit");
     if unsafe { tarve_main_quit(0) } != 0 {
         return Err(format!("tarve_main_quit: {}", last_error()));
     }
     Ok(())
+}
+
+/// The watchdog's report: where the test was and every thread's stack (/usr/bin/sample).
+#[cfg(target_os = "macos")]
+fn report_hang(after: std::time::Duration) {
+    let at = STEP.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    eprintln!("main_thread: no clean quit within {after:?}; the app thread was at: {at}");
+    let file = std::env::temp_dir().join(format!("main_thread-{}.sample.txt", std::process::id()));
+    let sampled = std::process::Command::new("/usr/bin/sample")
+        .args([&std::process::id().to_string(), "1", "-file"])
+        .arg(&file)
+        .output();
+    match sampled {
+        Ok(out) if out.status.success() => {
+            eprintln!("{}", std::fs::read_to_string(&file).unwrap_or_default());
+        }
+        other => eprintln!("main_thread: no stacks from /usr/bin/sample: {other:?}"),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -102,15 +142,18 @@ fn main() {
     const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(60);
     std::thread::spawn(|| {
         std::thread::sleep(WATCHDOG);
-        eprintln!("main_thread: no clean quit within {WATCHDOG:?}");
+        report_hang(WATCHDOG);
         std::process::exit(2);
     });
+    step("main: tarve_start before tarve_main_claim");
     // An app started straight on the main thread (`bun app.tsx`) fails at once, saying how to start it.
     let unclaimed = document();
     assert_ne!(unsafe { tarve_start(unclaimed.as_ptr(), unclaimed.len() as u32) }, 0);
     let error = last_error();
     assert!(error.contains("tarve run"), "tarve_start before tarve_main_claim: {error}");
+    step("main: tarve_main_claim");
     assert_eq!(unsafe { tarve_main_claim(0) }, 0, "tarve_main_claim: {}", last_error());
+    step("main: starting the app thread");
     let app = std::thread::spawn(|| {
         let result = app();
         if let Err(error) = &result {
@@ -120,6 +163,7 @@ fn main() {
         result
     });
     let code = unsafe { tarve_main_loop() };
+    step(format!("main: tarve_main_loop returned {code}, joining the app thread"));
     let result = app.join().expect("the app thread panicked");
     assert_eq!(code, 0, "tarve_main_loop: {result:?}");
     println!("main_thread: a window opened on the main thread, closed and the loop ended");

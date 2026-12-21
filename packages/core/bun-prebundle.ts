@@ -154,7 +154,8 @@ export async function prebundleForBun(options: BunPrebundleOptions): Promise<str
   const boot = options.boot ?? [];
   await bundleWithUpdateBoot(options.updateBoot ?? [], inject => build({
     ...(boot.length
-      ? { stdin: { contents: [...boot, resolve(options.entry)].map(path => `import ${JSON.stringify(path)};`).join("\n"), resolveDir: dirname(resolve(options.entry)), sourcefile: basename(options.entry), loader: "js" as const } }
+      // No sourcefile: one naming the entry's own file would make esbuild take the entry for this module and leave it out.
+      ? { stdin: { contents: [...boot, resolve(options.entry)].map(path => `import ${JSON.stringify(path)};`).join("\n"), resolveDir: dirname(resolve(options.entry)), loader: "js" as const } }
       : { entryPoints: [options.entry] }),
     outfile,
     bundle: true,
