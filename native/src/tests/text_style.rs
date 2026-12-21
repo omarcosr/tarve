@@ -738,6 +738,34 @@ fn a_padded_box_wrapped_in_mixed_direction_text_covers_no_text_beside_it() {
 }
 
 #[test]
+fn right_to_left_text_ending_a_wrapped_paragraph_has_boxes_on_its_last_line() {
+    // A word per line: the middle line ends at its right with the left-to-right word, the last
+    // holds right-to-left text only.
+    let label = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} text \u{5E2}\u{5D5}\u{5DC}\u{5DD}";
+    let mut tree = laid_out(vec![text("t", json!({"fontSize":16,"width":20}), label)]);
+    let last_line = lines(&mut tree, "t").pop().unwrap();
+    assert_eq!(last_line, label.rfind(' ').unwrap() + 1..label.len());
+    let (key, width) = (tree.key_of("t"), tree.entries["t"].rect.width() as f32);
+    let &[first] = &tree
+        .text
+        .range_rects(key, last_line.start, last_line.start + 2, Some(width))[..]
+    else {
+        panic!("one box for the last line's first character");
+    };
+    let last_char = label.len() - 2;
+    for start in [last_char, last_line.start] {
+        let rects = tree.text.range_rects(key, start, label.len(), Some(width));
+        assert!(
+            rects.len() == 1
+                && rects[0].y0 == first.y0
+                && rects[0].x0 < first.x0
+                && rects[0].width() > 0.0,
+            "{start}..: {rects:?} beside the line's first character {first:?}"
+        );
+    }
+}
+
+#[test]
 fn a_box_bidi_splits_on_one_line_pads_its_outer_sides_only() {
     let (aleph, dalet) = ("\u{5D0}\u{5D1}\u{5D2}", "\u{5D3}\u{5D4}\u{5D5}");
     for (label, word) in [

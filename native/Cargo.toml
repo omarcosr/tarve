@@ -315,6 +315,9 @@ accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 # Taffy 0.14 with one fix: an auto-sized flex container counts its items' automatic
 # minimum size (see vendor/taffy/src/compute/flexbox.rs, "Tarve patch").
 taffy = { path = "vendor/taffy" }
+# Parley 0.13 with one fix: a selection's geometry covers the line of its last byte, which its end
+# caret can show a line before in bidi text (vendor/parley/src/editing/selection.rs, "Tarve patch").
+parley = { path = "vendor/parley" }
 # rquickjs-sys 0.14 (QuickJS-ng 0.16) with pregenerated bindings for Android (aarch64, x86_64): the same
 # LP64 layout as the Linux GNU bindings they are copied from (src/bindings/*-linux-android.rs).
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
