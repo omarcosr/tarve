@@ -163,7 +163,9 @@ describe("updates end to end", () => {
     // The helper left the app's session and process group, but runs the failed build: the restore ends it, user scope or not.
     expect(() => process.kill(helper!, 0)).toThrow();
     expect(readFileSync(`${exe}.update-bad`, "utf8")).toBe(`${sha(join(root, "builds", "1.0.3", `App${suffix}`))}\n`);
-    for (const file of ["old", "fresh", "trial", "alive", "watchdog", "healthy"] as const) expect(existsSync(updateFiles(exe)[file])).toBe(false);
+    // The watchdog starts the previous version before the trial's files go, the record last.
+    await until(() => !existsSync(updateFiles(exe).trial));
+    for (const file of ["old", "fresh", "alive", "watchdog", "healthy"] as const) expect(existsSync(updateFiles(exe)[file])).toBe(false);
   }, 120_000);
 
   /**
@@ -248,7 +250,8 @@ describe("updates end to end", () => {
     expect(lines(log).sort()).toEqual(["1.0.1", "1.0.1", "1.0.3", "current", "current"]);
     expect(same(exe, builtAs("1.0.1"))).toBe(true);
     expect(readFileSync(`${exe}.update-bad`, "utf8")).toBe(`${sha(builtAs("1.0.3"))}\n`);
-    for (const file of ["fresh", "trial", "watchdog", "healthy"] as const) expect(existsSync(updateFiles(exe)[file])).toBe(false);
+    await until(() => !existsSync(updateFiles(exe).trial));
+    for (const file of ["fresh", "watchdog", "healthy"] as const) expect(existsSync(updateFiles(exe)[file])).toBe(false);
   }, 120_000);
 
   test("a launch during a trial is handed to the watchdog and starts once the trial is decided; the restore ends the failed build wherever it runs", async () => {
@@ -274,7 +277,8 @@ describe("updates end to end", () => {
       expect(lines(log).sort()).toEqual(["1.0.1", "1.0.1", "1.0.1", "1.0.1", "1.0.3", "current", "current", "current", "current"]);
       expect(same(exe, builtAs("1.0.1"))).toBe(true);
       expect(await Promise.race([strayEnded, Bun.sleep(5000).then(() => "still running")])).toBe("ended");
-      for (const file of ["fresh", "trial", "watchdog", "healthy"] as const) expect(existsSync(updateFiles(exe)[file])).toBe(false);
+      await until(() => !existsSync(updateFiles(exe).trial));
+      for (const file of ["fresh", "watchdog", "healthy"] as const) expect(existsSync(updateFiles(exe)[file])).toBe(false);
       expect(launchesIn(exe)).toEqual([]);
     } finally {
       stray.kill("SIGKILL");
@@ -501,7 +505,7 @@ describe("updates end to end", () => {
     // Restored but not yet closed: the previous version carries on.
     const restored = interrupted("restored", { exe: "1.0.1", bad: ["1.0.3"] });
     expect((await run("restored", undefined, /current/)).log).toBe("1.0.1\ncurrent\n");
-    expect(existsSync(`${restored}.update-trial`)).toBe(false);
+    await until(() => !existsSync(`${restored}.update-trial`));
   }, 180_000);
 
   test("a start from pwsh, whose PSModulePath names PowerShell 7's modules first, still has the watchdog check the build in place", async () => {

@@ -675,7 +675,19 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 			}
 		}
 	}
-	gone(exe, "old", "fresh", "trial", "alive", "watchdog", "healthy")
+	waitFor := func(what string, ready func() bool, limit time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(limit)
+		for !ready() {
+			if time.Now().After(deadline) {
+				t.Fatalf("still waiting for %s after %v", what, limit)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	// The watchdog starts the previous version before the trial's files go, the record last.
+	waitFor("the record to go", func() bool { _, err := os.Stat(updateFiles(exe).trial); return os.IsNotExist(err) }, 10*time.Second)
+	gone(exe, "old", "fresh", "alive", "watchdog", "healthy")
 
 	// What a restart (or a killed watchdog) leaves mid-update in folder: the trial record, the
 	// watchdog script (unless noScript), a heartbeat gone stale, and the builds as the step it
@@ -772,7 +784,8 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 	if got, _ := os.ReadFile(exe + ".update-bad"); string(got) != sha(builtAs("1.0.3"))+"\n" {
 		t.Fatalf("two watchdogs: .update-bad holds %q", got)
 	}
-	gone(exe, "fresh", "trial", "watchdog", "healthy")
+	waitFor("the record to go", func() bool { _, err := os.Stat(updateFiles(exe).trial); return os.IsNotExist(err) }, 10*time.Second)
+	gone(exe, "fresh", "watchdog", "healthy")
 
 	// A launch during a trial is handed to the watchdog and starts once the trial is decided; the
 	// restore ends the failed build wherever it runs.
@@ -827,7 +840,8 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the release running outside the watchdog's job still runs")
 	}
-	gone(exe, "fresh", "trial", "watchdog", "healthy")
+	waitFor("the record to go", func() bool { _, err := os.Stat(updateFiles(exe).trial); return os.IsNotExist(err) }, 10*time.Second)
+	gone(exe, "fresh", "watchdog", "healthy")
 	launchesIn := func(exe string) []string {
 		var names []string
 		entries, _ := os.ReadDir(filepath.Dir(exe))
@@ -841,17 +855,6 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 	if left := launchesIn(exe); len(left) != 0 {
 		t.Fatalf("second launch: launches left %v", left)
 	}
-	waitFor := func(what string, ready func() bool, limit time.Duration) {
-		t.Helper()
-		deadline := time.Now().Add(limit)
-		for !ready() {
-			if time.Now().After(deadline) {
-				t.Fatalf("still waiting for %s after %v", what, limit)
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-
 	// A restore that keeps failing keeps the lock and its heartbeat, takes launches meanwhile, and
 	// starts them with its own once the previous build is back. Nothing a watchdog could see or end
 	// keeps the previous build out: on Windows a handle that does not share deleting (a scanner's),
@@ -984,9 +987,7 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 	if log, _ := run("restored", "", "3000"); log != "1.0.1\ncurrent\n" {
 		t.Fatalf("restored: log %q", log)
 	}
-	if _, err := os.Stat(exe + ".update-trial"); !os.IsNotExist(err) {
-		t.Fatal("the decided trial was not closed")
-	}
+	waitFor("the record to go", func() bool { _, err := os.Stat(updateFiles(exe).trial); return os.IsNotExist(err) }, 10*time.Second)
 	// A release that cannot start at all is rolled back like one that crashes.
 	broken := builtAs("broken")
 	os.MkdirAll(filepath.Dir(broken), 0o755)
