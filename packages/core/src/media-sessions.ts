@@ -25,7 +25,7 @@ export interface ExternalMediaSession {
 }
 
 /** The platforms with other apps' media sessions. */
-const HAS_SESSIONS = process.platform === "win32" || process.platform === "linux";
+const hasSessions = (): boolean => process.platform === "win32" || process.platform === "linux";
 
 export type SystemMediaSessionAction = "play" | "pause" | "toggle" | "next" | "previous";
 
@@ -171,7 +171,7 @@ function checkAction(appId: string, action: SystemMediaSessionAction): void {
  * session bus (none without a bus). Resolves `[]` on macOS and Android.
  */
 export async function systemMediaSessions(): Promise<ExternalMediaSession[]> {
-  if (!HAS_SESSIONS) return [];
+  if (!hasSessions()) return [];
   // While onSystemMediaSessionsChange listens, this reads the list it keeps: no call into the system.
   if (watching && watching.version > 0n) return withLibrary(readMediaSessions);
   return JSON.parse(await request(LIST, "", "systemMediaSessions")) as ExternalMediaSession[];
@@ -185,7 +185,7 @@ export async function systemMediaSessions(): Promise<ExternalMediaSession[]> {
  */
 export async function controlSystemMediaSession(appId: string, action: SystemMediaSessionAction): Promise<boolean> {
   checkAction(appId, action);
-  if (!HAS_SESSIONS) return false;
+  if (!hasSessions()) return false;
   return await request(ACTIONS[action], appId, "controlSystemMediaSession") === "true";
 }
 
@@ -203,7 +203,7 @@ export async function controlSystemMediaSession(appId: string, action: SystemMed
  */
 export function onSystemMediaSessionsChange(listener: (sessions: ExternalMediaSession[]) => void): () => void {
   if (typeof listener !== "function") throw new TypeError("onSystemMediaSessionsChange: listener must be a function");
-  if (!HAS_SESSIONS) {
+  if (!hasSessions()) {
     let active = true;
     queueMicrotask(() => { if (active) listener([]); });
     return () => { active = false; };
