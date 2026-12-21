@@ -2,6 +2,16 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte`, `@tarve/mcp` and the official plugins (`@tarve/plugin-*`) are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## Unreleased
+
+### Changed
+
+- CI and releases run on Bun 1.5.0; `create-tarve` writes `@types/bun` `^1.5.0`. The minimum Bun stays 1.4.
+- `@tarve/core` bundles Node.js and txiki.js builds, `tarve pack` and Node.js dev mode with esbuild 0.28.2 (was 0.25.0), whose binary needs Linux 3.2 or macOS 12 or later; Windows resources are written with resedit 3.1.1.
+- Android: the JavaScript engine of QuickJS apps is QuickJS-ng 0.18.0 (rquickjs 0.15, was 0.16.2); a desktop build of it runs the `examples/bench/js-engine.tsx` kernels 15% faster and JSON up to 25% faster. The app's bytecode cache is rebuilt once on the first launch after the update.
+- Native dependencies updated within their versions: AccessKit 0.25.2, image-webp 0.2.5 (animated WebP compositing and alpha blending fixes), svgtypes 0.16.2 (SVG colours accept `hwb()`, hue angle units and the `/` alpha separator), two-face 0.5.3 (the syntaxes and themes of bat 0.27 for `<Code>` and Markdown), swash 0.2.11, lyon_tessellation 1.0.23, ksni 0.3.9, serde 1.0.230, libc 0.2.191 and others.
+- Go: purego v0.11.3.
+
 ## 0.17.2 — 2026-12-21
 
 ### Fixed
