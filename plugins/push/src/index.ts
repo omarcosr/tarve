@@ -124,7 +124,7 @@ function dispatch<T>(listeners: Iterable<(value: T) => void>, value: T): void {
 export function createPushPlugin(options: PushPluginOptions = {}) {
   return definePlugin({
     name: "@tarve/plugin-push",
-    version: "0.17.2",
+    version: "0.17.3",
     namespace: "push",
     tarvePluginApi: 1,
     root: import.meta.dirname,

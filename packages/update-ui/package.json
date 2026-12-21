@@ -1,6 +1,6 @@
 {
   "name": "@tarve/update-ui",
-  "version": "0.17.2",
+  "version": "0.17.3",
   "description": "Sparkle-style software updates for Tarve apps: Check for Updates, scheduled checks, release notes, download progress, relaunch and rollback notices",
   "license": "Apache-2.0",
   "keywords": [
@@ -34,7 +34,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@tarve/core": "^0.17.2"
+    "@tarve/core": "^0.17.3"
   },
   "engines": {
     "bun": ">=1.4.0",
