@@ -679,9 +679,33 @@ mod tests {
         icon(&IconTarget::Extension(extension.into()), size).unwrap()
     }
 
+    /// `folder` with its 8.3 short names (`C:\Users\RUNNER~1`) spelled long, as the Shell names
+    /// what it holds.
+    fn long_name(folder: &Path) -> PathBuf {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+        // `\\?\` lifts MAX_PATH.
+        let mut verbatim = std::ffi::OsString::from(r"\\?\");
+        verbatim.push(folder);
+        let short: Vec<u16> = verbatim.encode_wide().chain([0]).collect();
+        let mut long = vec![0u16; 32_768];
+        let length =
+            unsafe { GetLongPathNameW(short.as_ptr(), long.as_mut_ptr(), long.len() as u32) }
+                as usize;
+        assert!(
+            length != 0 && length < long.len(),
+            "{}: {}",
+            folder.display(),
+            std::io::Error::last_os_error()
+        );
+        let long = String::from_utf16(&long[..length]).unwrap();
+        PathBuf::from(long.strip_prefix(r"\\?\").unwrap())
+    }
+
     /// Deletes the Recycle Bin's copy of `original` (its `$I` record names the original path in
-    /// UTF-16, its `$R` twin holds the file); whether one was there.
+    /// UTF-16, every folder by its long name, its `$R` twin holds the file); whether one was there.
     fn purge_recycled(original: &Path) -> bool {
+        let original = &long_name(original.parent().unwrap()).join(original.file_name().unwrap());
         let bin = original.ancestors().last().unwrap().join("$Recycle.Bin");
         let wanted: Vec<u8> = original
             .as_os_str()
