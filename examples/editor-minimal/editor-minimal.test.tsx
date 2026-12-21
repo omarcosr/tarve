@@ -3,14 +3,9 @@
 // 100,000-line document lays out only the lines that show. One native app per process, so run
 // this file on its own: bun test examples/editor-minimal
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
 import { createApp, type AppHandle, type CompositionEvent, type TextCommandEvent } from "@tarve/core";
-import { nativePath } from "@tarve/core/bridge/runtime";
 import { Editor } from "./editor";
 import { App, sampleDocument } from "./editor-minimal-view";
-
-// Unit-test jobs run before `build:native`; this test needs the built library.
-const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
 
 type Snapshot = Awaited<ReturnType<AppHandle["inspect"]>>;
 
@@ -55,7 +50,7 @@ async function open(next: WatchedEditor): Promise<Snapshot> {
   return app.inspect();
 }
 
-describe.skipIf(!hasNative)("editor-minimal", () => {
+describe("editor-minimal", () => {
   beforeAll(async () => {
     editor = new WatchedEditor("hello\nworld");
     app = createApp(() => <App editor={editor} />, { debug: true, headless: true, renderer: "cpu" });

@@ -10,7 +10,7 @@ import {
   Window,
   theme,
   type Child,
-  type MotionEasing,
+  type NamedMotionEasing,
   type Style,
 } from "@tarve/core";
 
@@ -25,7 +25,7 @@ const panel: Style = {
   gap: 16,
 };
 
-const easings: MotionEasing[] = ["linear", "ease", "easeIn", "easeOut", "easeInOut"];
+const easings: NamedMotionEasing[] = ["linear", "ease", "easeIn", "easeOut", "easeInOut"];
 
 let expanded = false;
 let easingForward = false;
@@ -53,7 +53,7 @@ function Section({
   );
 }
 
-function EasingRow({ easing }: { easing: MotionEasing }) {
+function EasingRow({ easing }: { easing: NamedMotionEasing }) {
   return (
     <Row gap={14} align="center">
       <Text size={12} color={c.mutedForeground} style={{ width: 76, shrink: 0 }}>{easing}</Text>
