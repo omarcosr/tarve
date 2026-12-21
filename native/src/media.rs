@@ -1461,18 +1461,23 @@ mod tests {
         let url = serve(wav(40), true);
         media.command("a", "load", Some(&url), None, None, None, None);
         media.command("a", "play", None, None, None, None, None);
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(20));
-            media.tick(Instant::now() + Duration::from_secs(1));
-            if media
-                .tracks
-                .get("a")
-                .is_some_and(|track| track.player.get_pos() > Duration::from_millis(400))
-            {
-                break;
+        // Ticks as the event loop would until the track has played past `seconds`; the
+        // silent output plays in real time only as far as a loaded machine lets its thread run.
+        let play_past = |media: &mut Media, seconds: f64| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+                media.tick(Instant::now() + Duration::from_secs(1));
+                if media
+                    .tracks
+                    .get("a")
+                    .is_some_and(|track| track.player.get_pos().as_secs_f64() > seconds)
+                {
+                    break;
+                }
             }
-        }
+        };
+        play_past(&mut media, 0.4);
         let before = media.tracks["a"].player.get_pos().as_secs_f64();
         assert!(before > 0.3, "it played on the first stream: {before}");
         // What the stream's error callback does when the device goes away.
@@ -1492,12 +1497,12 @@ mod tests {
             after >= before,
             "it did not restart: {after} after {before}"
         );
-        std::thread::sleep(Duration::from_millis(300));
-        media.tick(Instant::now() + Duration::from_secs(1));
+        play_past(&mut media, after + 0.1);
         assert!(!media.tracks["a"].player.is_paused(), "still playing");
+        let moved = media.tracks["a"].player.get_pos().as_secs_f64();
         assert!(
-            media.tracks["a"].player.get_pos().as_secs_f64() > after + 0.1,
-            "and moving on the new stream"
+            moved > after + 0.1,
+            "and moving on the new stream: {moved} after {after}"
         );
     }
 
