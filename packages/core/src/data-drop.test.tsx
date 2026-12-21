@@ -86,8 +86,14 @@ async function desktopLibrary() {
       queue.push(event);
       wake!.write(new Uint8Array([1]));
     },
+    /** What native does once the app sent close: queues "closed" and keeps the pipe until the bridge lets go. */
     async close() {
-      wake?.destroy();
+      if (wake && !wake.destroyed) {
+        const released = new Promise(resolve => wake!.once("close", resolve));
+        queue.push({ type: "closed" });
+        wake.write(new Uint8Array([1]));
+        await released;
+      }
       await new Promise<void>(resolve => server.close(() => resolve()));
     },
   };
@@ -164,6 +170,8 @@ describe("drag and drop with other apps", () => {
       app.close();
       await native.close();
     }
+    await app.closed;
+    expect(app.error).toBeUndefined();
   });
 
   test("startDrag sends what it drags out and resolves with the effect the target took", async () => {
