@@ -384,7 +384,10 @@ impl GlassGpu {
             let (blur_again, shade_again) = stage_work(held, plan, &blur, (index, stage, key));
             (key, blur_again, shade_again)
         };
-        if self.registered.is_some()
+        if self
+            .registered
+            .as_ref()
+            .is_some_and(|known| known.data.id() == frame.image.data.id())
             && frame
                 .stages
                 .iter()
@@ -584,7 +587,7 @@ fn show_atlas(
 mod tests {
     use super::{GlassGpu, Pass};
     use crate::renderer::glass_probe::{bar_between_glass, bar_edge};
-    use crate::renderer::occlusion_tests::{read_render, vello_device};
+    use crate::renderer::occlusion_tests::{gpu_turn, read_render, vello_device};
     use vello::peniko::Color;
 
     /// A glass toolbar over stripes with a label and two glass buttons inside it, side by side
@@ -617,6 +620,7 @@ mod tests {
     #[test]
     fn unchanged_captures_are_not_drawn_or_blurred_again() {
         use Pass::{Blur, Draw, Shade};
+        let _turn = gpu_turn();
         let (device, queue, mut renderer) = vello_device();
         // Fresh glass draws its atlas with a renderer of its own.
         let (fresh_device, fresh_queue, mut fresh_renderer) = vello_device();
@@ -687,6 +691,7 @@ mod tests {
     /// the CPU renderer, and is not hidden by a backdrop from before the first box.
     #[test]
     fn content_painted_between_glass_boxes_shows_blurred_through_the_later_one() {
+        let _turn = gpu_turn();
         let root = bar_between_glass();
         let mut tree = crate::tree::Tree::new(root);
         tree.compute(300.0, 200.0).unwrap();
@@ -718,6 +723,50 @@ mod tests {
         assert!(
             middle > 60,
             "under the second box the bar's middle is {middle} redder"
+        );
+    }
+
+    /// Glass with nothing to shade again shows as before after another window painted glass of
+    /// another size in between.
+    #[test]
+    fn unchanged_glass_shows_after_another_windows_glass_of_another_size() {
+        let _turn = gpu_turn();
+        let (device, queue, mut renderer) = vello_device();
+        let white = Color::WHITE;
+        let mut tree = crate::tree::Tree::new(toolbar("Clock 0001", ["#ffffff20", "#ffffff20"]));
+        tree.compute(300.0, 200.0).unwrap();
+        let mut glass = GlassGpu::default();
+        let (mut scene, mut seen) = (vello::Scene::new(), false);
+        let mut frames = Vec::new();
+        for frame in 0..2 {
+            if frame == 1 {
+                let mut other = crate::tree::Tree::new(bar_between_glass());
+                other.compute(300.0, 200.0).unwrap();
+                let (mut other_scene, mut other_seen) = (vello::Scene::new(), false);
+                let other_frame = crate::glass::paint_scene(
+                    &mut other,
+                    2.0,
+                    (600, 400),
+                    &mut other_seen,
+                    &mut other_scene,
+                );
+                assert!(other_frame.is_some(), "the other window has glass");
+            }
+            let painted =
+                crate::glass::paint_scene(&mut tree, 1.0, (300, 200), &mut seen, &mut scene);
+            glass
+                .prepare(&device, &queue, &mut renderer, painted.as_ref(), white)
+                .expect("glass shaded");
+            frames.push(read_render(
+                (&device, &queue, &mut renderer),
+                &scene,
+                (300, 200),
+                white,
+            ));
+        }
+        assert!(
+            frames[0] == frames[1],
+            "the second frame shows as the first"
         );
     }
 }
