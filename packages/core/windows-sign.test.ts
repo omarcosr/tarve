@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -157,7 +157,10 @@ function keyContainers(): string[] {
   // The key storage writes to the profile's roaming folder whatever APPDATA says (a test runner may point it elsewhere).
   roaming ??= /AppData\s+REG_\w+\s+(.+)/.exec(spawnSync("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "/v", "AppData"], { encoding: "utf8", windowsHide: true }).stdout)![1]!.trim();
   const crypto = join(roaming, "Microsoft", "Crypto");
-  return ["RSA", "Keys"].flatMap(folder => existsSync(join(crypto, folder)) ? readdirSync(join(crypto, folder), { recursive: true }).map(String) : []).sort();
+  // Files only: CAPI keeps a user's keys in a folder named by the user's SID (RSA\<SID>), which stays once made, empty or not.
+  return ["RSA", "Keys"].flatMap(folder => existsSync(join(crypto, folder))
+    ? readdirSync(join(crypto, folder), { recursive: true }).map(String).filter(name => statSync(join(crypto, folder, name), { throwIfNoEntry: false })?.isFile())
+    : []).sort();
 }
 
 function project(name: string, sign?: object): string {
