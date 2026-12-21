@@ -97,7 +97,7 @@
     "@tabler/icons-react": "^3.58.0",
     "@tarve/react-icons": "file:../packages/react-icons",
     "@tarve/svelte": "file:../packages/svelte",
-    "lucide-react": "^1.91.0"
+    "lucide-react": "^1.47.0"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
