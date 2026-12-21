@@ -44,7 +44,7 @@ int32_t tarve_join(void);
 /* macOS: AppKit runs only on the process main thread, so the window runs there while the app
    runs on threads of its own. On the main thread, before the app starts, tarve_main_claim makes
    it the window's thread; flags: 1 = SIGINT and SIGTERM reach the app's thread, for a host whose
-   runtime hears signals only on the main thread: one byte each (the signal's number) on the Unix
+   app thread cannot hear signals itself: one byte each (the signal's number) on the Unix
    socket whose path tarve_main_signals copies out (its length; negative: the capacity it needs),
    for as long as that thread stays connected; before it connects and after it ends they end the
    process as usual, as tarve_main_signal_default does for a signal the app has no listener for.

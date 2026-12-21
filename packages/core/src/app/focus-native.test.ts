@@ -8,6 +8,8 @@ import { nativePath } from "../bridge/runtime";
 const root = resolve(import.meta.dirname, "../../../..");
 // Unit-test jobs run before `build:native`; this test needs the built library.
 const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+/** An app file on its own; on macOS through tarve run, which gives its window the main thread (src/main-thread.ts). */
+const appCommand = (file: string) => process.platform === "darwin" ? [process.execPath, resolve(import.meta.dirname, "../../cli.ts"), "run", file] : [process.execPath, file];
 
 const entry = (core: string) => `import { Combobox, createTestRenderer, Window } from "${core}/index.ts";
 import { jsx } from "${core}/jsx-runtime.ts";
@@ -58,7 +60,7 @@ test.skipIf(!hasNative)("the Combobox popup keeps focus in its search field; cho
   try {
     const file = join(directory, "focus-native.ts");
     writeFileSync(file, entry(resolve(import.meta.dirname, "..").replaceAll("\\", "/")));
-    const child = Bun.spawn([process.execPath, file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(appCommand(file), { cwd: root, stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 30_000);
     const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     clearTimeout(timer);

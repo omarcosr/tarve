@@ -14,8 +14,8 @@ interface TxikiScope {
 }
 
 /**
- * txiki.js's Workers use the process's descriptors and hear its signals themselves, and, as web
- * Workers, live until closed: a macOS app's ends once the app is done (src/main-thread.ts).
+ * txiki.js's Workers use the process's descriptors themselves and, as web Workers, live until
+ * closed: a macOS app's ends once the app is done (src/main-thread.ts).
  */
 function txikiThreads(): HostThreads {
   const scope = globalThis as unknown as TxikiScope;
@@ -29,7 +29,6 @@ function txikiThreads(): HostThreads {
       return { exitCode: loopCode => Promise.resolve(loopCode) };
     },
     ownStdio() {},
-    hearsSignals: true,
     close: () => scope.close!(),
   };
 }

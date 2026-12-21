@@ -11,6 +11,7 @@ import { createConnection } from "node:net";
 import { nativePath } from "#tarve/runtime";
 import { assertNativeAbiVersion } from "./bridge/binding";
 import { runtimeHost } from "./host";
+import type { HostThreads } from "./host/types";
 import { appsDone, whenAppsFinished } from "./app/shutdown";
 
 /** tarve_main_claim's flag: SIGINT and SIGTERM reach the app's Worker (tarve_main_signals). */
@@ -42,10 +43,12 @@ export function entryFinished(): void {
 
 /**
  * The stop signals native forwards to this Worker reach the process's listeners, as a main
- * thread's do; one with no listener ends the process as the signal's own action does. The socket
- * keeps no Worker alive that has nothing else to run.
+ * thread's do; one with no listener ends the process as the signal's own action does. No runtime's
+ * Worker hears them itself: Bun's and Node.js's signal watchers run on the main thread, and
+ * txiki.js gives a Worker no tjs.addSignalListener. The socket keeps no Worker alive that has
+ * nothing else to run; one that ends by close() (txiki.js's) ends with it open.
  */
-function hearForwardedSignals(symbols: MainThreadSymbols, checked: (code: number) => number): void {
+function hearForwardedSignals(symbols: MainThreadSymbols, checked: (code: number) => number, threads: HostThreads): void {
   let buffer = new Uint8Array(256);
   let length = symbols.tarve_main_signals(buffer, buffer.length);
   if (length < -1) {
@@ -54,7 +57,7 @@ function hearForwardedSignals(symbols: MainThreadSymbols, checked: (code: number
   }
   const path = new TextDecoder().decode(buffer.subarray(0, checked(length)));
   const socket = createConnection(path);
-  socket.unref();
+  if (!threads.close) socket.unref();
   socket.on("error", error => console.error("[tarve] stop signals cannot reach the app:", error));
   socket.on("data", (signals: Uint8Array) => {
     for (const signal of signals) {
@@ -97,7 +100,7 @@ export async function runOnMainThread(platform: string = process.platform): Prom
     checked(symbols.tarve_main_attach());
     threads.ownStdio();
     process.on("exit", code => symbols.tarve_main_quit(Number(code ?? 0) & 0xff));
-    if (!threads.hearsSignals) hearForwardedSignals(symbols, checked);
+    hearForwardedSignals(symbols, checked, threads);
     if (threads.close) {
       const close = threads.close;
       let entryDone = false;
@@ -113,7 +116,7 @@ export async function runOnMainThread(platform: string = process.platform): Prom
     }
     return;
   }
-  checked(symbols.tarve_main_claim(threads.hearsSignals ? 0 : FORWARD_SIGNALS));
+  checked(symbols.tarve_main_claim(FORWARD_SIGNALS));
   const worker = threads.start();
   const code = checked(symbols.tarve_main_loop());
   process.exit(await worker.exitCode(code));

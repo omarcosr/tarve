@@ -67,11 +67,6 @@ export interface HostThreads {
    */
   ownStdio(): void;
   /**
-   * Whether a Worker hears the process's stop signals itself (txiki.js: libuv watches them from
-   * any thread); where not, native hands them to it (tarve_main_claim, src/main-thread.ts).
-   */
-  readonly hearsSignals: boolean;
-  /**
    * In a Worker that never ends on its own (txiki.js's, a web Worker, lives until closed): ends
    * it. Undefined where a Worker ends once nothing is left to run, as a process does.
    */

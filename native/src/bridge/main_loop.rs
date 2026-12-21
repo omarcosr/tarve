@@ -93,8 +93,9 @@ pub(super) fn window_closed() {
 /// Makes the calling thread, the process main thread, the one the app's window runs on, before
 /// the app starts (`tarve_start`, from any thread). `flags`: 1 hands SIGINT and SIGTERM to the
 /// app's thread through the socket `tarve_main_signals` names, for as long as it is connected,
-/// for a host whose runtime hears signals only on the main thread this loop blocks (Bun's and
-/// Node.js's Workers); before it connects and after it ends they end the process as usual.
+/// for a host whose app thread cannot hear signals itself (Bun's and Node.js's Workers, whose
+/// runtimes watch them on the main thread this loop blocks; txiki.js's, which have no signal
+/// API); before it connects and after it ends they end the process as usual.
 /// 0, or -1 with tarve_last_error set.
 #[unsafe(no_mangle)]
 pub extern "C" fn tarve_main_claim(flags: u32) -> i32 {

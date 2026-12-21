@@ -35,7 +35,6 @@ export function nodeThreads(entry: () => string, bun: boolean): HostThreads {
       return { exitCode: () => exited };
     },
     ownStdio,
-    hearsSignals: false,
   };
 }
 

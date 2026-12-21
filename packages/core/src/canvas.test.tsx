@@ -18,6 +18,8 @@ import { canvasLibraryPath } from "./bridge/binding";
 
 // Unit-test jobs run before `build:native`; the bitmap, text measuring and renderer tests need the built library.
 const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+/** An app file on its own; on macOS through tarve run, which gives its window the main thread (src/main-thread.ts). */
+const appCommand = (file: string) => process.platform === "darwin" ? [process.execPath, resolve(import.meta.dirname, "../cli.ts"), "run", file] : [process.execPath, file];
 
 /** One op of a list as native/src/canvas.rs reads it. */
 type Op = Record<string, unknown> & { op: string };
@@ -1335,7 +1337,7 @@ process.exit(0);
         for (const [key, value] of Object.entries(process.env)) {
           if (value !== undefined && key !== "WGPU_BACKEND" && key !== "TARVE_RENDERER" && !(key in childEnv)) childEnv[key] = value;
         }
-        const child = Bun.spawn([process.execPath, file], { cwd: directory, env: childEnv, stdout: "pipe", stderr: "pipe" });
+        const child = Bun.spawn(appCommand(file), { cwd: directory, env: childEnv, stdout: "pipe", stderr: "pipe" });
         const timer = setTimeout(() => child.kill(), 60_000);
         const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
         clearTimeout(timer);
@@ -1418,7 +1420,7 @@ process.exit(0);
         for (const [key, value] of Object.entries(process.env)) {
           if (value !== undefined && key !== "WGPU_BACKEND" && key !== "TARVE_RENDERER" && !(key in childEnv)) childEnv[key] = value;
         }
-        const child = Bun.spawn([process.execPath, file], { cwd: directory, env: childEnv, stdout: "pipe", stderr: "pipe" });
+        const child = Bun.spawn(appCommand(file), { cwd: directory, env: childEnv, stdout: "pipe", stderr: "pipe" });
         const timer = setTimeout(() => child.kill(), 60_000);
         const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
         clearTimeout(timer);
