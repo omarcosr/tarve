@@ -226,11 +226,11 @@ function noise(length: number, seed: number): Buffer {
   return out;
 }
 
-/** Two builds: the second inserts code near the start, changes a block in the middle and grows at the end. */
-function builds() {
+/** Two `stub` builds: the second inserts code near the start, changes a block in the middle and grows at the end. */
+function builds(stub: (text: string) => Uint8Array = native) {
   const runtime = noise(300_000, 1);
-  const older = Buffer.concat([native("v1"), runtime.subarray(0, 100_000), noise(2_000, 2), runtime.subarray(100_000)]);
-  const newer = Buffer.concat([native("v2"), noise(700, 3), runtime.subarray(0, 100_000), noise(2_000, 4), runtime.subarray(100_000), noise(5_000, 5)]);
+  const older = Buffer.concat([stub("v1"), runtime.subarray(0, 100_000), noise(2_000, 2), runtime.subarray(100_000)]);
+  const newer = Buffer.concat([stub("v2"), noise(700, 3), runtime.subarray(0, 100_000), noise(2_000, 4), runtime.subarray(100_000), noise(5_000, 5)]);
   return { older, newer };
 }
 
@@ -297,16 +297,19 @@ test("malformed deltas are refused, and none writes more than the release's exec
 });
 
 describe("delta updates", () => {
-  const { older, newer } = builds();
+  // macOS releases have no deltas (they replace the whole .app), so on every host this one is for Linux.
+  const platform = "linux-x64";
+  const elf = (text: string) => Buffer.from(ELF(text), "latin1");
+  const { older, newer } = builds(elf);
   const app = join(dir, "Delta.bin"), installed = join(dir, "delta-installed.bin"), earlier = join(dir, "delta-earlier.bin");
   writeFileSync(app, newer);
   writeFileSync(earlier, older);
   writeFileSync(installed, older);
   const out = join(dir, "delta-out");
-  const path = release({ version: "2.0.0", artifacts: [`${host}=${app}`], deltas: [`${host}=${earlier}`], privateKey: keys.privateKey, outDir: out, name: "Delta" });
-  const artifact = `Delta-2.0.0-${host}.bin`;
+  const path = release({ version: "2.0.0", artifacts: [`${platform}=${app}`], deltas: [`${platform}=${earlier}`], privateKey: keys.privateKey, outDir: out, name: "Delta" });
+  const artifact = `Delta-2.0.0-${platform}.bin`;
   const { platforms } = verifyUpdateManifest(JSON.parse(readFileSync(path, "utf8")), keys.publicKey);
-  const deltaFile = platforms[host]!.deltas![0]!.url;
+  const deltaFile = platforms[platform]!.deltas![0]!.url;
   const files = () => ({ "latest.json": readFileSync(path, "utf8"), [artifact]: readFileSync(join(out, artifact)), [deltaFile]: readFileSync(join(out, deltaFile)) });
   /** fetch over `served`, recording the files asked for. */
   const recording = (served: Record<string, string | Uint8Array>) => {
@@ -314,11 +317,11 @@ describe("delta updates", () => {
     const inner = serve(served);
     return { asked, fetch: (async (input: string | URL | Request) => { asked.push(decodeURIComponent(new URL(String(input)).pathname.split("/").pop()!)); return inner(input as string); }) as typeof fetch };
   };
-  const options = { url: URL_, publicKey: keys.publicKey, currentVersion: "1.0.0", name: "Delta", executable: installed };
+  const options = { url: URL_, publicKey: keys.publicKey, currentVersion: "1.0.0", platform, name: "Delta", executable: installed };
 
   test("release lists a delta per earlier build, keyed by its SHA-256", () => {
-    expect(platforms[host]!.deltas).toEqual([{ from: sha(older), url: deltaFile, sha256: sha(readFileSync(join(out, deltaFile))), size: readFileSync(join(out, deltaFile)).length }]);
-    expect(platforms[host]!.deltas![0]!.size).toBeLessThan(newer.length / 20);
+    expect(platforms[platform]!.deltas).toEqual([{ from: sha(older), url: deltaFile, sha256: sha(readFileSync(join(out, deltaFile))), size: readFileSync(join(out, deltaFile)).length }]);
+    expect(platforms[platform]!.deltas![0]!.size).toBeLessThan(newer.length / 20);
   });
 
   test("downloadUpdate takes the delta for the installed build and checks the result", async () => {
@@ -338,7 +341,7 @@ describe("delta updates", () => {
     expect(existsSync(`${file}.delta`)).toBe(false);
 
     const other = join(dir, "delta-other.bin");
-    writeFileSync(other, native("another build"));
+    writeFileSync(other, elf("another build"));
     const plain = recording(files());
     await downloadUpdate(update, { path: join(dir, "delta-dl3"), executable: other, fetch: plain.fetch });
     expect(plain.asked).toEqual([artifact]);
@@ -359,10 +362,10 @@ describe("delta updates", () => {
   });
 
   test("release refuses deltas it cannot make", () => {
-    const base = { version: "2.0.0", artifacts: [`${host}=${app}`], privateKey: keys.privateKey, outDir: join(dir, "delta-bad") };
+    const base = { version: "2.0.0", artifacts: [`${platform}=${app}`], privateKey: keys.privateKey, outDir: join(dir, "delta-bad") };
     expect(() => release({ ...base, deltas: ["darwin-arm64=" + earlier] })).toThrow("not supported for darwin-arm64");
     expect(() => release({ ...base, deltas: [`plan9-x64=${earlier}`] })).toThrow("no --artifact plan9-x64");
-    expect(() => release({ ...base, deltas: [`${host}=${app}`] })).toThrow("same build");
+    expect(() => release({ ...base, deltas: [`${platform}=${app}`] })).toThrow("same build");
     expect(() => release({ ...base, deltas: [earlier] })).toThrow("platform=path");
   });
 });
