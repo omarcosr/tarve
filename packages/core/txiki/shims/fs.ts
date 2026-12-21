@@ -7,22 +7,27 @@ import { Buffer } from "./buffer";
 import { EventEmitter } from "./events";
 
 declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | "darwin";
+declare const TARVE_TXIKI_ARCH: "x64" | "arm64";
 const windows = TARVE_TXIKI_PLATFORM === "win32";
+const darwin = TARVE_TXIKI_PLATFORM === "darwin";
 
 const S_IFMT = 0xf000;
 const S_IFDIR = 0x4000;
 const S_IFREG = 0x8000;
-// Linux open(2) flags (x86-64 and arm64).
+// open(2) flags: Linux (x86-64 and arm64), else macOS.
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
-const O_CREAT = 0o100;
-const O_EXCL = 0o200;
-const O_TRUNC = 0o1000;
-const O_APPEND = 0o2000;
-const O_CLOEXEC = 0o2000000;
+const O_CREAT = darwin ? 0x200 : 0o100;
+const O_EXCL = darwin ? 0x800 : 0o200;
+const O_TRUNC = darwin ? 0x400 : 0o1000;
+const O_APPEND = darwin ? 0x8 : 0o2000;
+const O_CLOEXEC = darwin ? 0x1000000 : 0o2000000;
+/** The errno values Linux and macOS number apart. */
+const ELOOP = darwin ? 62 : 40;
+const ENAMETOOLONG = darwin ? 63 : 36;
 
-/** Node.js's codes for Linux errno values. */
-const LINUX_ERRORS: Record<number, string> = { 1: "EPERM", 2: "ENOENT", 13: "EACCES", 16: "EBUSY", 17: "EEXIST", 20: "ENOTDIR", 21: "EISDIR", 24: "EMFILE", 28: "ENOSPC", 30: "EROFS", 36: "ENAMETOOLONG", 40: "ELOOP" };
+/** Node.js's codes for Linux and macOS errno values. */
+const POSIX_ERRORS: Record<number, string> = { 1: "EPERM", 2: "ENOENT", 13: "EACCES", 16: "EBUSY", 17: "EEXIST", 20: "ENOTDIR", 21: "EISDIR", 24: "EMFILE", 28: "ENOSPC", 30: "EROFS", [ENAMETOOLONG]: "ENAMETOOLONG", [ELOOP]: "ELOOP" };
 /** Node.js's (libuv's) codes for Windows errors. */
 const WINDOWS_ERRORS: Record<number, string> = { 2: "ENOENT", 3: "ENOENT", 4: "EMFILE", 5: "EPERM", 19: "EROFS", 32: "EBUSY", 39: "ENOSPC", 80: "EEXIST", 112: "ENOSPC", 123: "ENOENT", 145: "ENOTEMPTY", 183: "EEXIST", 206: "ENAMETOOLONG" };
 
@@ -107,21 +112,24 @@ function load() {
       },
     };
   }
-  // The glibc soname: dlopen does not search for a bare "c" (and libc.so is a linker script).
-  const c = dlopen("libc.so.6", {
+  // x86-64 macOS names the functions with 64-bit inodes (the struct layouts below) apart.
+  const inode64 = darwin && TARVE_TXIKI_ARCH === "x64" ? "$INODE64" : "";
+  const [STAT, OPENDIR, READDIR] = [`stat${inode64}`, `opendir${inode64}`, `readdir${inode64}`];
+  // Linux: the glibc soname: dlopen does not search for a bare "c" (and libc.so is a linker script).
+  const c = dlopen(darwin ? "libSystem.B.dylib" : "libc.so.6", {
     fopen: { args: ["string", "string"], returns: "ptr" },
     fclose: { args: ["ptr"], returns: "i32" },
     fread: { args: ["buffer", "size_t", "size_t", "ptr"], returns: "size_t" },
     fwrite: { args: ["buffer", "size_t", "size_t", "ptr"], returns: "size_t" },
-    stat: { args: ["string", "buffer"], returns: "i32" },
+    [STAT]: { args: ["string", "buffer"], returns: "i32" },
     mkdir: { args: ["string", "u32"], returns: "i32" },
     remove: { args: ["string"], returns: "i32" },
     rmdir: { args: ["string"], returns: "i32" },
     rename: { args: ["string", "string"], returns: "i32" },
     link: { args: ["string", "string"], returns: "i32" },
     chmod: { args: ["string", "u32"], returns: "i32" },
-    opendir: { args: ["string"], returns: "ptr" },
-    readdir: { args: ["ptr"], returns: "ptr" },
+    [OPENDIR]: { args: ["string"], returns: "ptr" },
+    [READDIR]: { args: ["ptr"], returns: "ptr" },
     closedir: { args: ["ptr"], returns: "i32" },
     access: { args: ["string", "i32"], returns: "i32" },
     fseeko: { args: ["ptr", "i64", "i32"], returns: "i32" },
@@ -145,15 +153,22 @@ function load() {
       return file;
     },
     /** The code of the last failed call. */
-    error: () => LINUX_ERRORS[errno()] ?? "EIO",
+    error: () => POSIX_ERRORS[errno()] ?? "EIO",
     seek: (file: unknown, position: number) => c.fseeko(file, position, 0),
     sync: (file: unknown) => c.fflush(file) === 0 ? c.fsync(c.fileno(file)) : -1,
     access: c.access,
     // x86-64 glibc struct stat: st_dev and st_ino are u64s at 0 and 8, st_mode a u32 at 24, st_size an i64 at 48, st_mtime an i64 at 88.
+    // macOS (64-bit inodes): st_dev an i32 at 0, st_mode a u16 at 4, st_ino a u64 at 8, st_mtimespec at 48, st_size an i64 at 96.
     stat(path: string) {
       const buffer = new Uint8Array(144);
-      if (c.stat(path, buffer) !== 0) return undefined;
+      if (c[STAT]!(path, buffer) !== 0) return undefined;
       const view = new DataView(buffer.buffer);
+      if (darwin) {
+        return {
+          mode: view.getUint16(4, true), size: Number(view.getBigInt64(96, true)), mtimeMs: Number(view.getBigInt64(48, true)) * 1000,
+          dev: view.getInt32(0, true), ino: Number(view.getBigUint64(8, true)),
+        };
+      }
       return {
         mode: view.getUint32(24, true), size: Number(view.getBigInt64(48, true)), mtimeMs: Number(view.getBigInt64(88, true)) * 1000,
         dev: Number(view.getBigUint64(0, true)), ino: Number(view.getBigUint64(8, true)),
@@ -164,18 +179,19 @@ function load() {
     /** 0, or the errno. */
     link: (existing: string, path: string): number => c.link(existing, path) === 0 ? 0 : errno(),
     chmod: c.chmod,
-    // x86-64 and arm64 glibc struct dirent: d_type a u8 at 18, d_name (NUL-terminated) at 19.
+    // struct dirent: x86-64 and arm64 glibc: d_type a u8 at 18, d_name (NUL-terminated) at 19; macOS (64-bit inodes): at 20 and 21.
     readdir(path: string): { name: string; directory: boolean }[] | undefined {
-      const directory = c.opendir(path);
+      const [typeAt, nameAt] = darwin ? [20, 21] : [18, 19];
+      const directory = c[OPENDIR]!(path);
       if (isNull(directory)) return undefined;
       const entries: { name: string; directory: boolean }[] = [];
       try {
-        for (let entry = c.readdir(directory); !isNull(entry); entry = c.readdir(directory)) {
+        for (let entry = c[READDIR]!(directory); !isNull(entry); entry = c[READDIR]!(directory)) {
           const bytes: number[] = [];
-          for (let offset = 19, byte = readMemory.u8(entry, offset); byte !== 0; byte = readMemory.u8(entry, ++offset)) bytes.push(byte);
+          for (let offset = nameAt, byte = readMemory.u8(entry, offset); byte !== 0; byte = readMemory.u8(entry, ++offset)) bytes.push(byte);
           const name = utf8.decode(new Uint8Array(bytes));
           if (name === "." || name === "..") continue;
-          const type = readMemory.u8(entry, 18);
+          const type = readMemory.u8(entry, typeAt);
           // DT_DIR, or DT_UNKNOWN (some file systems): ask stat.
           entries.push({ name, directory: type === 4 || (type === 0 && ((this.stat(`${path}/${name}`)?.mode ?? 0) & S_IFMT) === S_IFDIR) });
         }
@@ -195,10 +211,10 @@ function failure(code: string, syscall: string, path: string, dest?: string): Er
   return Object.assign(error, { code, syscall, path }, dest === undefined ? {} : { dest });
 }
 
-/** libuv's names for the errors a link gets (uv_translate_sys_error on Windows, errno on Linux), as Node.js reports them. */
+/** libuv's names for the errors a link gets (uv_translate_sys_error on Windows, errno on Linux and macOS), as Node.js reports them. */
 const LINK_ERRORS: Record<number, string> = windows
   ? { 2: "ENOENT", 3: "ENOENT", 5: "EPERM", 17: "EXDEV", 19: "EROFS", 32: "EBUSY", 80: "EEXIST", 112: "ENOSPC", 123: "ENOENT", 183: "EEXIST", 206: "ENAMETOOLONG", 1142: "EMLINK" }
-  : { 1: "EPERM", 2: "ENOENT", 5: "EIO", 13: "EACCES", 17: "EEXIST", 18: "EXDEV", 20: "ENOTDIR", 28: "ENOSPC", 30: "EROFS", 31: "EMLINK", 36: "ENAMETOOLONG", 40: "ELOOP" };
+  : { 1: "EPERM", 2: "ENOENT", 5: "EIO", 13: "EACCES", 17: "EEXIST", 18: "EXDEV", 20: "ENOTDIR", 28: "ENOSPC", 30: "EROFS", 31: "EMLINK", [ENAMETOOLONG]: "ENAMETOOLONG", [ELOOP]: "ELOOP" };
 
 function isNull(pointer: unknown): boolean {
   return pointer == null || pointer === 0 || pointer === 0n || (typeof pointer === "object" && (pointer as { isNull?: boolean }).isNull === true);
@@ -213,7 +229,7 @@ function encodingOf(options: Encoding): BufferEncoding | undefined {
 export interface Stats {
   size: number;
   mtimeMs: number;
-  /** Linux only: the C runtime on Windows has no file index. */
+  /** Linux and macOS only: the C runtime on Windows has no file index. */
   dev?: number;
   ino?: number;
   isFile(): boolean;

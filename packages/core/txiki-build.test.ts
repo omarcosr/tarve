@@ -93,6 +93,21 @@ function fsImportApps(dir: string, names: readonly string[], sibling: string, us
   }));
 }
 
+/** `app` bundled for this host's txiki.js, next to it. */
+async function txikiBundle(app: string): Promise<string> {
+  const root = import.meta.dirname;
+  const config = targetConfig(hostBuildTarget()!);
+  const { bundle } = await bundleQuickJs({ entrypoint: app }, {
+    label: "txiki.js",
+    prelude: join(root, "txiki/prelude.ts"),
+    runtimeModule: join(root, "txiki/runtime.ts"),
+    shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
+    tjs: "external",
+    define: { TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform), TARVE_TXIKI_ARCH: JSON.stringify(process.arch === "arm64" ? "arm64" : "x64"), TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName) },
+  }, dirname(app));
+  return bundle;
+}
+
 /** What the app printed, else the error it threw. */
 async function outcome(command: string[]): Promise<string> {
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
@@ -151,26 +166,40 @@ describe("node:* shims in QuickJS bundles", () => {
   test.skipIf(!txiki)("txiki.js: node:fs works through named, namespace and default imports when an import() reaches its shim", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tarve-txiki-shims-"));
     try {
-      const root = import.meta.dirname;
-      const config = targetConfig(hostBuildTarget()!);
       // node:os imports the fs shim.
       const apps = fsImportApps(dir, ["WriteStream", "constants", "createWriteStream"], "node:os", (fs, folder) => [
         `const stream = ${fs}createWriteStream(${JSON.stringify(join(folder, "out.txt"))});`,
         `console.log(JSON.stringify([stream instanceof ${fs}WriteStream, ${fs}constants.F_OK]));`,
         "stream.end();",
       ]);
-      const outcomes = await Promise.all(Object.entries(apps).map(async ([form, app]) => {
-        const { bundle } = await bundleQuickJs({ entrypoint: app }, {
-          label: "txiki.js",
-          prelude: join(root, "txiki/prelude.ts"),
-          runtimeModule: join(root, "txiki/runtime.ts"),
-          shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
-          tjs: "external",
-          define: { TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform), TARVE_TXIKI_ARCH: JSON.stringify(process.arch === "arm64" ? "arm64" : "x64"), TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName) },
-        }, dirname(app));
-        return [form, await outcome([txiki!, "run", bundle])];
-      }));
+      const outcomes = await Promise.all(Object.entries(apps).map(async ([form, app]) => [form, await outcome([txiki!, "run", await txikiBundle(app)])]));
       expect(Object.fromEntries(outcomes)).toEqual({ named: "[true,0]", namespace: "[true,0]", default: "[true,0]" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!txiki)("txiki.js: node:fs writes, stats, lists and reads back a file through this OS's C runtime", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tarve-txiki-fs-"));
+    try {
+      const data = join(dir, "data");
+      mkdirSync(join(data, "inner"), { recursive: true });
+      const file = join(data, "notes.txt");
+      const content = "héllo ✓";
+      const app = join(dir, "app.ts");
+      writeFileSync(app, [
+        `import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";`,
+        `const [data, file] = ${JSON.stringify([data, file])};`,
+        `writeFileSync(file, ${JSON.stringify(content)});`,
+        "const stat = statSync(file);",
+        "const entries = readdirSync(data, { withFileTypes: true }).map(entry => [entry.name, entry.isDirectory()]).sort();",
+        `const read = readFileSync(file, "utf8");`,
+        "unlinkSync(file);",
+        "console.log(JSON.stringify({ size: stat.size, file: stat.isFile(), folder: statSync(data).isDirectory(), recent: Math.abs(Date.now() - stat.mtimeMs) < 60_000, entries, read, gone: !existsSync(file) }));",
+      ].join("\n"));
+      expect(JSON.parse(await outcome([txiki!, "run", await txikiBundle(app)]))).toEqual({
+        size: Buffer.byteLength(content), file: true, folder: true, recent: true, entries: [["inner", true], ["notes.txt", false]], read: content, gone: true,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
