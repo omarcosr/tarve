@@ -1141,6 +1141,34 @@ fn a_tab_reaches_the_next_tab_stop_in_texts_and_fields_alike() {
     }
 }
 
+/// Tab stops are `tabSize` spaces as the text sets them: in a variable font, at its optical size
+/// (Inter's space is narrower at 32px than at its default `opsz` of 14).
+#[test]
+fn a_tab_stop_is_spaces_of_the_texts_optical_size() {
+    let mut engine = TextEngine::new();
+    engine.fonts.collection.register_fonts(
+        parley::fontique::Blob::new(Arc::new(
+            include_bytes!("../../../packages/headless/fonts/InterVariable.ttf").to_vec(),
+        )),
+        None,
+    );
+    let mut x_of = |text: &str| {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id":"tabbed", "kind":"text", "text":text,
+            "style":{"fontSize":32, "fontFamily":"Inter Variable", "whiteSpace":"pre"}
+        }))
+        .unwrap();
+        engine.prepare(&node);
+        engine.measure(node.key, None);
+        engine
+            .caret_rect(node.key, text.find('X').unwrap(), None)
+            .unwrap()
+            .x0
+    };
+    let (tab, spaces) = (x_of("a\tX"), x_of("        X"));
+    assert!((tab - spaces).abs() < 0.01, "{tab} vs 8 spaces at {spaces}");
+}
+
 #[test]
 fn a_long_text_shapes_again_only_when_its_content_or_style_changes() {
     let long = |word: &str| -> String { (0..3_000).map(|i| format!("{word} {i}\n")).collect() };

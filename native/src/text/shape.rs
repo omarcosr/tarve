@@ -313,6 +313,9 @@ impl TextEngine {
     fn shape_space_advance(&mut self, node: &Node, size: f32) -> f32 {
         let mut builder = self.context.ranged_builder(&mut self.fonts, " ", 1.0, true);
         builder.push_default(StyleProperty::FontSize(size));
+        // At the optical size the text is shaped at (`build_layout`): a variable font's default
+        // one can space far narrower (macOS's system font defaults to its Display design).
+        builder.push_default(optical_size(size));
         builder.push_default(StyleProperty::FontFamily(node_font_family(
             node,
             default_ui_generic_family(),
