@@ -420,8 +420,10 @@ impl Encoder {
                 let element = h264_encoder(api).ok_or_else(|| {
                     format!("GStreamer has no H.264 encoder (x264enc or openh264enc): {INSTALL}")
                 })?;
+                // No B-frames (openh264 has none): the medium preset's would start every frame
+                // late in readers that skip the MP4 edit list (Media Foundation, this decoder).
                 let encoder = if element == "x264enc" {
-                    format!("x264enc bitrate={} key-int-max={keyframes} speed-preset=medium", bitrate.div_ceil(1000))
+                    format!("x264enc bitrate={} key-int-max={keyframes} speed-preset=medium bframes=0", bitrate.div_ceil(1000))
                 } else {
                     format!("openh264enc bitrate={bitrate} rate-control=bitrate usage-type=screen complexity=medium gop-size={keyframes}")
                 };

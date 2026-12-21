@@ -198,7 +198,13 @@ impl Encoder {
                 let stream = writer.AddStream(&output)?;
                 let input = video_type(settings, &MFVideoFormat_NV12)?;
                 input.SetUINT32(&MF_MT_DEFAULT_STRIDE, settings.width)?;
-                writer.SetInputMediaType(stream, &input, None::<&IMFAttributes>)?;
+                // No B-frames: the MP4 sink writes no edit list, so their reordering delay
+                // would present every frame that late.
+                let mut encoding = None;
+                MFCreateAttributes(&mut encoding, 1)?;
+                let encoding = encoding.ok_or_else(windows::core::Error::empty)?;
+                encoding.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
+                writer.SetInputMediaType(stream, &input, &encoding)?;
                 writer.BeginWriting()?;
                 Ok((writer, stream))
             })()
