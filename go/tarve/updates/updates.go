@@ -1183,6 +1183,9 @@ func watchdogScript(executable, sha256 string, timeoutMs int64) string {
 			`Import-Native 'TerminateProcess' ([bool]) @([IntPtr], [int])`,
 			`$native = $type.CreateType()`,
 			`function Touch { try { [IO.File]::WriteAllText($alive, '') } catch {} }`,
+			// Not Get-FileHash: a script function of a module, which Windows PowerShell fails to load when the
+			// PSModulePath it inherits names PowerShell 7's modules first (an app started from pwsh).
+			`function Get-Sha256([string]$path) { $stream = [IO.File]::OpenRead($path); try { return [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-', '').ToLowerInvariant() } finally { $stream.Dispose() } }`,
 			`function Move-Atomically([string]$from, [string]$to) {`,
 			`  for ($i = 0; $i -lt 100; $i++) { if ($native::MoveFileExW($from, $to, 9)) { return $true }; Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { Touch } }`,
 			`  return $false`,
@@ -1226,7 +1229,7 @@ func watchdogScript(executable, sha256 string, timeoutMs int64) string {
 			`    # Another copy of the previous version still runs it: the update is dropped, that version stays.`,
 			`    Close @($fresh, $old); exit 1`,
 			`  }`,
-			`} elseif ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha -or (Test-Path -LiteralPath $healthy)) {`,
+			`} elseif ((Get-Sha256 $exe) -ne $sha -or (Test-Path -LiteralPath $healthy)) {`,
 			`  # Rolled back already, or confirmed while no watchdog ran: nothing is left to decide.`,
 			`  Close; exit 0`,
 			`}`,

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { updatePlatform, watchdogScript } from "./src/updates";
 import { resumeUpdateTrial, shellString, updateFiles, watchdogRuns, windowsCommandLine } from "./src/update-trial";
 import { generateUpdateKeys, release } from "./updates-build";
@@ -503,6 +503,20 @@ describe("updates end to end", () => {
     expect((await run("restored", undefined, /current/)).log).toBe("1.0.1\ncurrent\n");
     expect(existsSync(`${restored}.update-trial`)).toBe(false);
   }, 180_000);
+
+  test("a start from pwsh, whose PSModulePath names PowerShell 7's modules first, still has the watchdog check the build in place", async () => {
+    // Restored but not yet closed: the watchdog checks which build is in place, then starts it.
+    const exe = interrupted("from pwsh", { exe: "1.0.1", bad: ["1.0.3"] });
+    // Microsoft.PowerShell.Utility as PowerShell 7 ships it, which Windows PowerShell cannot use.
+    const modules = join(root, "pwsh modules");
+    mkdirSync(join(modules, "Microsoft.PowerShell.Utility"), { recursive: true });
+    writeFileSync(join(modules, "Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Utility.psd1"), "@{ ModuleVersion = '7.0.0.0'; CompatiblePSEditions = @('Core'); PowerShellVersion = '3.0'; CmdletsToExport = @('Get-FileHash'); NestedModules = @('Microsoft.PowerShell.Commands.Utility.dll') }");
+    expect(await stderrOf("from pwsh", { PSModulePath: [modules, process.env.PSModulePath].filter(Boolean).join(delimiter) })).toBe("");
+    const log = join(root, "from pwsh", "log.txt");
+    await until(() => lines(log).includes("current"), 30_000);
+    expect(readFileSync(log, "utf8")).toBe("1.0.1\ncurrent\n");
+    await until(() => !existsSync(updateFiles(exe).trial));
+  }, 120_000);
 
   test("a release that cannot start at all is rolled back like one that crashes", async () => {
     const broken = builtAs("broken");
