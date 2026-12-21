@@ -34,7 +34,8 @@ export function nodeThreads(entry: () => string, bun: boolean): HostThreads {
       });
       return { exitCode: () => exited };
     },
-    writeOwnOutput,
+    ownStdio,
+    hearsSignals: false,
   };
 }
 
@@ -53,8 +54,11 @@ export function bunWorkerOptions(execArgv: readonly string[]): { preload: string
   return { preload, smol: execArgv.includes("--smol") };
 }
 
-/** HostThreads.writeOwnOutput: a Console over streams on descriptors 1 and 2, made as Node.js makes a main thread's. */
-function writeOwnOutput(): void {
+/**
+ * HostThreads.ownStdio: a Console over streams on descriptors 1 and 2, and `process.stdin` on
+ * descriptor 0, made at its first use as a main thread's is.
+ */
+function ownStdio(): void {
   const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
   const tty = process.getBuiltinModule("node:tty") as typeof import("node:tty");
   const { Writable } = process.getBuiltinModule("node:stream") as typeof import("node:stream");
@@ -67,8 +71,13 @@ function writeOwnOutput(): void {
   }), { fd });
   const stdout = stream(1);
   const stderr = stream(2);
+  let stdin: NodeJS.ReadableStream | undefined;
   Object.defineProperty(process, "stdout", { value: stdout, configurable: true, enumerable: true });
   Object.defineProperty(process, "stderr", { value: stderr, configurable: true, enumerable: true });
+  Object.defineProperty(process, "stdin", {
+    get: () => stdin ??= tty.isatty(0) ? new tty.ReadStream(0) : fs.createReadStream("", { fd: 0, autoClose: false }),
+    configurable: true, enumerable: true,
+  });
   (globalThis as { console: unknown }).console = new Console({ stdout, stderr });
 }
 

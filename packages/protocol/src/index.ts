@@ -1415,11 +1415,6 @@ type NativeEventBody =
   /** The first frame is on screen; `handle` is the native window (HWND on Windows, XID on X11) as a decimal string. */
   | { type: "ready"; handle?: string }
   | { type: "closed" }
-  /**
-   * macOS: a stop signal the native loop heard while the app runs in a Worker (tarve_main_claim's
-   * flag 1); the bridge hands it to the process's signal listeners.
-   */
-  | { type: "signal"; signal: "SIGINT" | "SIGTERM" }
   /** The window gained or lost the keyboard focus (became or stopped being the active window). */
   | {
     type: "windowFocus"; focused: boolean;

@@ -148,7 +148,10 @@ export interface QuickJsFlavor {
   prelude?: string;
   /** Modules after the prelude and before the app when the bundle holds the update API: updateBootModules. */
   boot?: string[];
-  /** Modules after the prelude that every bundle runs first: main-thread-boot.ts on macOS. */
+  /**
+   * Modules after the prelude that every bundle runs first, each told through its `entryFinished`
+   * export once the app's entry module finished: main-thread-boot.ts on macOS.
+   */
   startup?: string[];
   runtimeModule: string;
   /** Source appended to `#tarve/runtime` (the registration of plugins' native libraries). */
@@ -254,10 +257,14 @@ export async function bundleQuickJs(
   const entry = join(temporary, "entry.ts");
   // The boot goes in only once the bundle shows it holds the update API (bundlesUpdateApi).
   let boot: readonly string[] = [];
+  const startup = flavor.startup ?? [];
   const writeEntry = () => writeFileSync(entry, [
     ...flavor.prelude ? [`import ${JSON.stringify(flavor.prelude)};`] : [],
-    ...[...flavor.startup ?? [], ...boot].map(module => `import ${JSON.stringify(module)};`),
+    ...startup.map((module, index) => `import { entryFinished as startup${index} } from ${JSON.stringify(module)};`),
+    ...boot.map(module => `import ${JSON.stringify(module)};`),
     `import ${JSON.stringify(main)};`,
+    // The entry's body runs once every module it imports finished, top-level awaits included.
+    ...startup.map((_, index) => `startup${index}();`),
   ].join("\n"));
   writeEntry();
   const bundle = join(temporary, "app.js");

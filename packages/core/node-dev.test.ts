@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { bundleNode } from "./node-dev";
+import { bundleNode, devRebuilds } from "./node-dev";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { nativePath } from "./src/bridge/runtime";
 
@@ -22,6 +22,7 @@ async function stagedPackage(directory: string): Promise<void> {
     ["packages/core/src/bridge/runtime.ts", "runtime.js"],
     ["packages/core/src/embedded-assets.ts", "embedded-assets.js"],
     ["packages/core/cli.ts", "cli.js"],
+    ["packages/core/main-thread-boot.ts", "main-thread-boot.js"],
   ];
   for (const [entry, naming] of entries) {
     const result = await Bun.build({
@@ -52,7 +53,9 @@ if (before && before !== globalThis[Symbol.for("tarve.devApp")]) throw new Error
 console.log("render:${version}:" + process.pid);`;
 }
 
-test.skipIf(!supported)("Node dev remounts the same window and process on TSX edits", async () => {
+// macOS's tarve dev restarts the app instead (its Worker is out of reach of a reload): the test below.
+const darwin = process.platform === "darwin";
+test.skipIf(!supported || darwin)(`Node dev remounts the same window and process on TSX edits${darwin ? " (skipped: on macOS an edit restarts the app)" : ""}`, async () => {
   const work = join(root, "work");
   mkdirSync(work, { recursive: true });
   const directory = mkdtempSync(join(work, "node-dev-"));
@@ -125,7 +128,8 @@ test.skipIf(!supported)("Node dev remounts the same window and process on TSX ed
   }
 }, 60000);
 
-test.skipIf(!nodeSupported)("a Node.js app evaluates the devtools only once it asks for the inspector", async () => {
+// On macOS the bundle first gives the native loop the main thread (src/main-thread.ts), which needs the library.
+test.skipIf(!nodeSupported || (darwin && !hasNative))("a Node.js app evaluates the devtools only once it asks for the inspector", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-devtools-"));
   try {
     const entry = join(directory, "app.ts");
@@ -144,7 +148,8 @@ process.exit(0);
     // module it initializes on demand after the module's path.
     const evaluated = (...args: string[]) => {
       const coverage = mkdtempSync(join(directory, "coverage-"));
-      const result = spawnSync(node!, [bundle, ...args], { encoding: "utf8", env: { ...process.env, TARVE_CONTROL: undefined, NODE_V8_COVERAGE: coverage } });
+      // As tarve run --runtime node runs it.
+      const result = spawnSync(node!, ["--disable-warning=ExperimentalWarning", bundle, ...args], { encoding: "utf8", env: { ...process.env, TARVE_CONTROL: undefined, NODE_V8_COVERAGE: coverage, ...darwin ? { TARVE_NATIVE: nativePath() } : {} } });
       expect(result.stderr).toBe("");
       expect(result.stdout.trim()).toBe(String(args.includes("--inspect")));
       type Coverage = { result: { functions: { functionName: string; ranges: { count: number }[] }[] }[] };
@@ -160,3 +165,43 @@ process.exit(0);
     rmSync(directory, { recursive: true, force: true });
   }
 }, 60000);
+
+test("tarve dev on macOS restarts the app for an edit that changes its code, not for files written beside its sources", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tarve-dev-rebuilds-"));
+  writeFileSync(join(directory, "app.ts"), `import { value } from "./dep.ts";\nconsole.log(value);\n`);
+  writeFileSync(join(directory, "dep.ts"), "export const value = 1;\n");
+  let builds = 0;
+  let waiting: [number, () => void][] = [];
+  /** Settles once `count` builds ended, each after devRebuilds decided whether it restarts the app. */
+  const built = (count: number) => new Promise<void>(resolve => { if (builds >= count) resolve(); else waiting.push([count, resolve]); });
+  const rebuilds = await devRebuilds({
+    entryPoints: [join(directory, "app.ts")], outdir: join(directory, "out"), bundle: true, platform: "node", format: "esm",
+    plugins: [{ name: "builds", setup(build) {
+      build.onEnd(() => {
+        builds++;
+        for (const [, resolve] of waiting.filter(([count]) => count <= builds)) resolve();
+        waiting = waiting.filter(([count]) => count > builds);
+      });
+    } }],
+  }, false);
+  let restarts = 0;
+  let restarted: () => void = () => {};
+  const stop = rebuilds.changes(() => { restarts++; restarted(); });
+  try {
+    // The first build, then the watcher's own.
+    await built(2);
+    // A database the app creates beside its sources, and an edit that leaves its code as it was.
+    writeFileSync(join(directory, "app.db"), "rows");
+    writeFileSync(join(directory, "dep.ts"), "// a comment\nexport const value = 1;\n");
+    await built(3);
+    expect(restarts).toBe(0);
+    const restart = new Promise<void>(resolve => { restarted = resolve; });
+    writeFileSync(join(directory, "dep.ts"), "export const value = 2;\n");
+    await restart;
+    expect(restarts).toBe(1);
+  } finally {
+    stop();
+    await rebuilds.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 30000);

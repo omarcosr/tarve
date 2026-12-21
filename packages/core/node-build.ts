@@ -9,7 +9,7 @@ import { nativePath } from "#tarve/runtime";
 import { bundleWithUpdateBoot, updateBootModules } from "./bun-prebundle";
 import { fileImportAttributes } from "./esbuild-file-imports";
 import { frameworkPlugins } from "./framework-plugins";
-import { hostBuildTarget, targetConfig } from "./targets";
+import { hostBuildTarget, isMacTarget, targetConfig } from "./targets";
 import { metadataOverrides, smolExecArgv, type BuildOptions } from "./build";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { NATIVE_COMPATIBILITY_MANIFEST_NAME, assertNativeRuntimeCompatible, readNativeCompatibilityManifest, createNativeCompatibilityManifest } from "./native-runtime";
@@ -27,6 +27,8 @@ export interface NodeBuildOptions extends BuildOptions {
 export async function buildNode(options: NodeBuildOptions, packHost?: PackHostConfig): Promise<string> {
   const target = options.target ?? hostBuildTarget();
   if (!target) throw new Error(`Unsupported Node.js build host: ${process.platform}-${process.arch}`);
+  // A single executable cannot start the Worker a macOS app runs in (src/main-thread.ts).
+  if (isMacTarget(target)) throw new Error("--runtime node cannot build a macOS app yet; use --runtime bun (or txiki).");
   const config = targetConfig(target);
   const node = options.nodeExecutable ?? (runtimeHost().which("node") ?? "node");
   const version = execFileSync(node, ["--version"], { encoding: "utf8" }).trim();

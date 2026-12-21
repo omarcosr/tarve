@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -48,19 +48,6 @@ export async function runRelaunched(run: (env: NodeJS.ProcessEnv) => Promise<num
     for (const [signal, listener] of listeners) signals.off(signal, listener);
     rmSync(directory, { recursive: true, force: true });
   }
-}
-
-/** What an edit under the app's directory that restarts it never is: dependencies, VCS data, build output. */
-const NOT_SOURCE = /(?:^|[\\/])(?:node_modules|\.git|dist)(?:[\\/]|$)/;
-
-/** restartOnChange's changes: an edit of a file under `directory`, other than NOT_SOURCE's. */
-export function directoryChanges(directory: string): (changed: () => void) => () => void {
-  return changed => {
-    const watcher = watch(directory, { recursive: true }, (_event, file) => {
-      if (file && !NOT_SOURCE.test(file)) changed();
-    });
-    return () => watcher.close();
-  };
 }
 
 /**

@@ -173,7 +173,8 @@ describe("single instance", () => {
   });
 
   for (const [runtime, skip, command] of [
-    ["Bun", !hasNative, async (app: string) => [process.execPath, app]],
+    // On macOS an app starts through tarve run, which gives its window the main thread (src/main-thread.ts).
+    ["Bun", !hasNative, async (app: string) => process.platform === "darwin" ? [process.execPath, cli, "run", app] : [process.execPath, app]],
     ["Node.js", !hasNative || !hasNodeFfi, async (app: string) => [process.execPath, cli, "run", app, "--runtime", "node"]],
     // The bundle `tarve build --runtime txiki` compiles (TARVE_TXIKI_DEBUG keeps it), run by tjs.
     ["txiki.js", !hasNative || !txiki, async (app: string) => {

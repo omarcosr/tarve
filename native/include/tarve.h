@@ -43,9 +43,12 @@ int32_t tarve_join(void);
 #ifdef __APPLE__
 /* macOS: AppKit runs only on the process main thread, so the window runs there while the app
    runs on threads of its own. On the main thread, before the app starts, tarve_main_claim makes
-   it the window's thread; flags: 1 = SIGINT and SIGTERM reach the running app as `signal` events
-   (a host whose runtime hears signals only on the main thread), and end the process as usual
-   while no app runs. Then tarve_main_loop runs the window tarve_start hands it (tarve_start
+   it the window's thread; flags: 1 = SIGINT and SIGTERM reach the app's thread, for a host whose
+   runtime hears signals only on the main thread: one byte each (the signal's number) on the Unix
+   socket whose path tarve_main_signals copies out (its length; negative: the capacity it needs),
+   for as long as that thread stays connected; before it connects and after it ends they end the
+   process as usual, as tarve_main_signal_default does for a signal the app has no listener for.
+   Then tarve_main_loop runs the window tarve_start hands it (tarve_start
    called on the main thread itself builds the window there and returns; any other thread waits
    until its event loop exists) until tarve_main_quit, whose code (0-255) it returns; a window
    still open then quits. tarve_main_attach, on the app's own thread, ends the loop when that
@@ -56,6 +59,8 @@ int32_t tarve_main_claim(uint32_t flags);
 int32_t tarve_main_loop(void);
 int32_t tarve_main_quit(int32_t code);
 int32_t tarve_main_attach(void);
+int32_t tarve_main_signals(uint8_t *buffer, uint32_t capacity);
+int32_t tarve_main_signal_default(int32_t signal);
 #endif
 /* Byte handles: payloads as raw bytes instead of base64 (an image's "data", an app font, the
    window icon, the tray's "iconData", secureStore "data"). tarve_bytes_put copies up to 128 MiB and returns a handle a

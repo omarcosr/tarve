@@ -6,15 +6,16 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 ### Changed (breaking)
 
-- Native ABI 16: the macOS exports `tarve_main_claim`, `tarve_main_loop`, `tarve_main_quit` and `tarve_main_attach` are new (`native/include/tarve.h`), so a runtime refuses a library older than them. Go: `NativeABIVersion` 16.
+- Native ABI 16: the macOS exports `tarve_main_claim`, `tarve_main_loop`, `tarve_main_quit`, `tarve_main_attach`, `tarve_main_signals` and `tarve_main_signal_default` are new (`native/include/tarve.h`), so a runtime refuses a library older than them. Go: `NativeABIVersion` 16.
+- `buildNode` (`@tarve/core/build-node`) refuses a macOS target, as `tarve build --runtime node` does: a Node.js single executable cannot open a window there yet.
 - macOS: a JS app starts with `tarve run` or `tarve dev` (or as a built app), not `bun app.tsx` or `node app.js`: started that way its window fails to open, with an error that says so.
 
 ### Added
 
-- macOS: Tarve apps open and run windows. AppKit runs only on the process main thread, so the window runs there and the app beside it: a JS app (Bun, Node.js, txiki.js) in a Worker that `tarve run`, `tarve dev` and a built app start for it, a Go app on goroutines while `Run` gives the main thread to the window. The app's `console`, `process.stdout` and `process.stderr` write to the terminal as it runs, `process.exit` ends the app, and Ctrl+C and SIGTERM ask it to quit as on Windows and Linux (an app's `onQuitRequest` can keep it; a second one exits at once). On txiki.js, whose Worker never ends on its own, the process ends once the app's last window closed and its cleanup ran.
-- macOS: `tarve dev` restarts the app when a file under its directory changes (Node.js: when its bundle rebuilt), as hot reloading cannot reach the app's Worker.
-- macOS: `tarve build --runtime txiki --target darwin-arm64|darwin-x64` builds a txiki.js executable (not yet a `.app` bundle), whose synchronous `node:fs` (`readFileSync`, `writeFileSync`, `statSync`, `readdirSync`…) works as on Linux.
-- Go on macOS: `CreateApp` and `Run` must be called from the main goroutine (`main`): the package keeps it on the process main thread, and `Run` runs the app's handlers on a goroutine of its own while the window runs on that thread.
+- macOS: Tarve apps open and run windows. AppKit runs only on the process main thread, so the window runs there and the app beside it: a JS app (Bun, Node.js, txiki.js) in a Worker that `tarve run`, `tarve dev` and a built app start for it, a Go app on goroutines while `Run` gives the main thread to the window. The app reads `process.stdin` (piped input included) and its `console`, `process.stdout` and `process.stderr` write to the terminal as it runs, `process.exit` ends the app, and Ctrl+C and SIGTERM reach the app's listeners as on Windows and Linux, also while its cleanup runs after the window closed: they ask the app to quit (an app's `onQuitRequest` can keep it; a second one exits at once). On txiki.js, whose Worker never ends on its own, the process ends once the app's entry module finished and no app holds it (every window closed and its cleanup ran, or none was opened); work the entry leaves pending past that (a timer, a socket) is cut short, where Windows and Linux wait for it.
+- macOS: `tarve dev` restarts the app when an edit changes the code it runs (a module it imports), as hot reloading cannot reach the app's Worker; files the app writes beside its sources (a database, a log) restart nothing.
+- macOS: `tarve build --runtime txiki --target darwin-arm64|darwin-x64` builds a txiki.js executable (not yet a `.app` bundle), whose synchronous `node:fs` (`readFileSync`, `writeFileSync`, `statSync`, `readdirSync`…) and `node:os` (`type`, `release`, `totalmem`, `freemem`) work as on Linux.
+- Go on macOS: `CreateApp` and `Run` must be called from the main goroutine (`main`): the package keeps it on the process main thread, and `Run` runs the app's handlers on a goroutine of its own while the window runs on that thread. Native answers requests (`Capture`, `Inspect`, `Stats`…) once `Run` started: the main goroutine asking before `Run` gets an error at once, another goroutine's request waits for `Run`.
 
 ## 0.17.3 — 2026-12-22
 

@@ -4,8 +4,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { resolveAppMetadata, runtimeMetadata } from "./package-metadata";
 import { build, smolExecArgv } from "./build";
-import { devNode, nodeExecutable, runNode } from "./node-dev";
-import { directoryChanges, restartOnChange, runRelaunched, superviseStop } from "./supervise";
+import { bunDevRebuilds, devNode, nodeExecutable, runNode } from "./node-dev";
+import { restartOnChange, runRelaunched, superviseStop } from "./supervise";
 import { selectRuntime } from "./runtime-select";
 import { frameworkPreloads, mainThreadPreloads } from "./framework-plugins";
 import { generateUpdateKeys, release } from "./updates-build";
@@ -293,8 +293,14 @@ async function main(): Promise<number> {
   const env = bunRunEnv();
   const preloads = [...mainThreadPreloads(), ...frameworkPreloads(app)];
   if (command === "dev" && process.platform === "darwin") {
-    // The app runs in a Worker (src/main-thread.ts), which --hot cannot reach: an edit restarts it.
-    return runRelaunched(env => restartOnChange(() => spawn(process.execPath, [...smol, ...preloads, app, ...appArgs], { stdio: "inherit", env }), directoryChanges(dirname(app))), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" });
+    // The app runs in a Worker (src/main-thread.ts), which --hot cannot reach: an edit of a module
+    // it imports restarts it.
+    const rebuilds = await bunDevRebuilds(app);
+    try {
+      return await runRelaunched(env => restartOnChange(() => spawn(process.execPath, [...smol, ...preloads, app, ...appArgs], { stdio: "inherit", env }), rebuilds.changes), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" });
+    } finally {
+      await rebuilds.dispose();
+    }
   }
   return command === "dev"
     ? runRelaunched(env => forward(process.execPath, [...smol, ...preloads, "--hot", app, ...appArgs], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })

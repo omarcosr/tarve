@@ -1590,6 +1590,9 @@ func (a *App) sendRequest(command S) (wait func(timeout time.Duration) (map[stri
 	if a.ended {
 		return nil, errors.New("tarve: native window is closed")
 	}
+	if err := a.requestBeforeRun(); err != nil {
+		return nil, err
+	}
 	id := requestID()
 	ch := a.req.add(id, a)
 	command = merge(command, S{"requestId": id})

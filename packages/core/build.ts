@@ -10,7 +10,7 @@ import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { prebundleForBun, updateBootModules } from "./bun-prebundle";
 import { mainThreadBoot } from "./framework-plugins";
 import { windowsVersionText } from "./windows-version";
-import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
+import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, targetConfig, type BuildTarget } from "./targets";
 import { bundleExecutableName, macAppPath, macosConfig, writeMacAppBundle, type MacosConfig } from "./macos-bundle";
 import type { NativeFeature } from "./native-features";
 import { pluginNativesForBuild, pluginNativeRuntimeLines } from "./plugins-build";
@@ -132,11 +132,6 @@ export async function build(options: BuildOptions): Promise<string> {
   const packHost = options.updateKey
     ? await (await import("./pack-build")).hostPackConfig(options, options.runtime ?? "bun", trimmed.features)
     : undefined;
-  const requested = options.target ?? hostBuildTarget();
-  // txiki.js builds a plain macOS executable (txiki-build.ts), not a .app bundle.
-  if (requested && isBuildTarget(requested) && isMacTarget(requested) && options.runtime === "node") {
-    throw new Error(`--runtime node cannot build a macOS app yet; use --runtime bun (or txiki).`);
-  }
   if (options.runtime === "txiki") {
     const { buildTxiki } = await import("./txiki-build");
     return buildTxiki(options, packHost);

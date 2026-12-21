@@ -1,11 +1,11 @@
 import { fork, type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { context, build } from "esbuild";
 import { nativePath } from "#tarve/runtime";
-import type { Plugin } from "esbuild";
+import type { BuildOptions, Plugin } from "esbuild";
 import { fileImportAttributes } from "./esbuild-file-imports";
 import { frameworkPlugins, mainThreadBoot } from "./framework-plugins";
 import { runtimeHost } from "./src/host";
@@ -132,40 +132,94 @@ process.on("disconnect", () => process.exit(0));
     rmSync(directory, { recursive: true, force: true });
   }
 }
+/** What restarts an app under `tarve dev` on macOS (supervise.ts restartOnChange), until disposed. */
+export interface DevRebuilds {
+  changes(changed: () => void): () => void;
+  dispose(): Promise<void>;
+}
+
 /**
- * `tarve dev` on macOS: the app runs in a Worker (src/main-thread.ts), out of reach of the reload
- * message, so each rebuild restarts it.
+ * `tarve dev` on macOS: the app runs in a Worker (src/main-thread.ts), out of reach of hot
+ * reloading, so a rebuild of its modules (`options`), after an edit of one it imports, restarts it
+ * when the output differs from the last: esbuild also rebuilds when a folder it read gains a file,
+ * which leaves the output as it was, so files the app writes beside its sources (a database, a
+ * log) restart nothing. `bundled`: the app runs the output (Node.js), which is written out and must
+ * build first; else it runs its sources (Bun), which a failed first build does not stop.
  */
+export async function devRebuilds(options: BuildOptions, bundled: boolean): Promise<DevRebuilds> {
+  let rebuilt: (() => void) | undefined;
+  let last: string | undefined;
+  let built = false;
+  const compiler = await context({
+    ...options, write: false,
+    // First: plugins after it see what each rebuild decided.
+    plugins: [{
+      name: "tarve-dev-restart",
+      setup(build) {
+        build.onEnd(result => {
+          const first = !built;
+          built = true;
+          if (result.errors.length) return;
+          const output = result.outputFiles!.map(file => `${file.path}\0${file.hash}`).join("\0");
+          if (output === last) return;
+          last = output;
+          if (bundled) {
+            for (const file of result.outputFiles!) {
+              mkdirSync(dirname(file.path), { recursive: true });
+              writeFileSync(file.path, file.contents);
+            }
+          }
+          if (!first) rebuilt?.();
+        });
+      },
+    }, ...options.plugins ?? []],
+  });
+  try {
+    await compiler.rebuild().catch(error => {
+      if (bundled) throw error;
+    });
+    await compiler.watch();
+  } catch (error) {
+    await compiler.dispose();
+    throw error;
+  }
+  return {
+    changes(changed) {
+      rebuilt = changed;
+      return () => { rebuilt = undefined; };
+    },
+    dispose: () => compiler.dispose(),
+  };
+}
+
+/** `tarve dev` on macOS with Bun (cli.ts): the app's own modules, as esbuild resolves them for devRebuilds. */
+export async function bunDevRebuilds(entrypoint: string): Promise<DevRebuilds> {
+  return devRebuilds({
+    entryPoints: [resolve(entrypoint)], outdir: join(tmpdir(), "tarve-bun-dev"), ...NODE_BUNDLE,
+    packages: "external", external: ["bun", "bun:*"],
+    plugins: [fileImportAttributes, ...await frameworkPlugins(entrypoint)],
+  }, false);
+}
+
+/** `tarve dev` on macOS with Node.js: each rebuild of the app's bundle that changed it restarts the app (devRebuilds). */
 async function devNodeRestarting(entrypoint: string, execArgv: string[], args: readonly string[], node: string): Promise<number> {
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-dev-"));
   const app = join(directory, "app.mjs");
-  let rebuilt: (() => void) | undefined;
-  // The first build and the watcher's own initial build both precede any edit.
-  let builds = 0;
-  const compiler = await context({
-    ...nodeAppEntry(entrypoint), outfile: app, ...NODE_BUNDLE,
-    plugins: [installedBuildApi, fileImportAttributes, ...await frameworkPlugins(entrypoint), {
-      name: "tarve-node-restart",
-      setup(build) {
-        build.onEnd(result => {
-          if (++builds > 2 && !result.errors.length) rebuilt?.();
-        });
-      },
-    }],
-  });
   try {
-    await compiler.rebuild();
-    await compiler.watch();
-    const env = { ...process.env, TARVE_DEV: "1", TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) };
-    return await runRelaunched(env => restartOnChange(
-      () => spawn(node, ["--disable-warning=ExperimentalWarning", ...execArgv, app, ...args], { stdio: "inherit", env }),
-      changed => {
-        rebuilt = changed;
-        return () => { rebuilt = undefined; };
-      },
-    ), env);
+    const rebuilds = await devRebuilds({
+      ...nodeAppEntry(entrypoint), outfile: app, ...NODE_BUNDLE,
+      plugins: [installedBuildApi, fileImportAttributes, ...await frameworkPlugins(entrypoint)],
+    }, true);
+    try {
+      const env = { ...process.env, TARVE_DEV: "1", TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) };
+      return await runRelaunched(env => restartOnChange(
+        () => spawn(node, ["--disable-warning=ExperimentalWarning", ...execArgv, app, ...args], { stdio: "inherit", env }),
+        rebuilds.changes,
+      ), env);
+    } finally {
+      await rebuilds.dispose();
+    }
   } finally {
-    await compiler.dispose();
     rmSync(directory, { recursive: true, force: true });
   }
 }

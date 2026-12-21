@@ -96,7 +96,7 @@ const hasNodeFfi = (nodeVersion[0] ?? 0) > 26 || (nodeVersion[0] === 26 && (node
 test.skipIf(!hasNodeFfi)("Node.js FFI takes numbers and BigInt for i64 and ptr arguments", () => {
   const source = `
     const { openPluginLibrary } = await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "ffi.ts")).href)});
-    const c = openPluginLibrary(process.platform === "win32" ? "ucrtbase.dll" : "libc.so.6", {
+    const c = openPluginLibrary(process.platform === "win32" ? "ucrtbase.dll" : process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
       llabs: { args: ["i64"], returns: "i64" },
       memchr: { args: ["ptr", "i32", "u64"], returns: "ptr" },
     });

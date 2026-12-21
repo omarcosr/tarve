@@ -288,7 +288,8 @@ try {
   globals.__tarveAssets = paths;
   globals.__tarveAssetCacheRoot = usedRoot;
   globals.__tarveNativePath = paths[TARVE_TXIKI_NATIVE_NAME] ?? tjs.env.TARVE_NATIVE;
-  globals.__tarveWorkerEntry = paths[WORKER_BUNDLE];
+  // `tjs run <bundle>` (a bundle TARVE_TXIKI_DEBUG kept): the bundle is the Worker's itself.
+  globals.__tarveWorkerEntry = paths[WORKER_BUNDLE] ?? (tjs.args[1] === "run" ? path.resolve(tjs.cwd, tjs.args[2]!) : undefined);
 } finally {
   await blob.close();
 }

@@ -4,15 +4,18 @@
  * preload main-thread-boot.ts and a built app's bundle runs it first: on the main thread it claims
  * the native loop, starts the process's entry again in a Worker and runs the loop until the app is
  * done, then exits as the app did, so the entry runs once, in the Worker; there it ties the loop
- * to the Worker's life and has the app write its output itself. Elsewhere it does nothing.
+ * to the Worker's life, has the app use the process's stdio itself and hands it the stop signals
+ * native forwards. Elsewhere it does nothing.
  */
+import { createConnection } from "node:net";
 import { nativePath } from "#tarve/runtime";
 import { assertNativeAbiVersion } from "./bridge/binding";
 import { runtimeHost } from "./host";
-import { whenAppsFinished } from "./app/shutdown";
+import { appsDone, whenAppsFinished } from "./app/shutdown";
 
-/** tarve_main_claim's flag: SIGINT and SIGTERM reach the app as `signal` events (bridge/index.ts). */
+/** tarve_main_claim's flag: SIGINT and SIGTERM reach the app's Worker (tarve_main_signals). */
 const FORWARD_SIGNALS = 1;
+const SIGNAL_NAMES: Record<number, string> = { 2: "SIGINT", 15: "SIGTERM" };
 
 interface MainThreadSymbols {
   tarve_abi_version(): number;
@@ -20,7 +23,47 @@ interface MainThreadSymbols {
   tarve_main_loop(): number;
   tarve_main_quit(code: number): number;
   tarve_main_attach(): number;
+  tarve_main_signals(out: Uint8Array, capacity: number): number;
+  tarve_main_signal_default(signal: number): number;
   tarve_last_error(out: Uint8Array, capacity: number): number;
+}
+
+/** What `entryFinished` runs: a Worker that never ends on its own ends once no app holds it. */
+let finishEntry: (() => void) | undefined;
+
+/**
+ * The app's entry module finished (txiki.js's bundle calls this after it, txiki-build.ts): with no
+ * app left holding the process, a Worker that never ends on its own ends, as a process whose
+ * entry is done does.
+ */
+export function entryFinished(): void {
+  finishEntry?.();
+}
+
+/**
+ * The stop signals native forwards to this Worker reach the process's listeners, as a main
+ * thread's do; one with no listener ends the process as the signal's own action does. The socket
+ * keeps no Worker alive that has nothing else to run.
+ */
+function hearForwardedSignals(symbols: MainThreadSymbols, checked: (code: number) => number): void {
+  let buffer = new Uint8Array(256);
+  let length = symbols.tarve_main_signals(buffer, buffer.length);
+  if (length < -1) {
+    buffer = new Uint8Array(-length);
+    length = symbols.tarve_main_signals(buffer, buffer.length);
+  }
+  const path = new TextDecoder().decode(buffer.subarray(0, checked(length)));
+  const socket = createConnection(path);
+  socket.unref();
+  socket.on("error", error => console.error("[tarve] stop signals cannot reach the app:", error));
+  socket.on("data", (signals: Uint8Array) => {
+    for (const signal of signals) {
+      const name = SIGNAL_NAMES[signal];
+      if (!name) continue;
+      if (process.listenerCount(name) > 0) process.emit(name as NodeJS.Signals, name as NodeJS.Signals);
+      else checked(symbols.tarve_main_signal_default(signal));
+    }
+  });
 }
 
 function lastError(symbols: MainThreadSymbols): Error {
@@ -41,6 +84,8 @@ export async function runOnMainThread(platform: string = process.platform): Prom
     tarve_main_loop: { args: [], returns: "i32" },
     tarve_main_quit: { args: ["i32"], returns: "i32" },
     tarve_main_attach: { args: [], returns: "i32" },
+    tarve_main_signals: { args: ["buffer", "u32"], returns: "i32" },
+    tarve_main_signal_default: { args: ["i32"], returns: "i32" },
     tarve_last_error: { args: ["buffer", "u32"], returns: "i32" },
   }).symbols as unknown as MainThreadSymbols;
   assertNativeAbiVersion(symbols.tarve_abi_version());
@@ -50,19 +95,25 @@ export async function runOnMainThread(platform: string = process.platform): Prom
   };
   if (!threads.isMain) {
     checked(symbols.tarve_main_attach());
-    threads.writeOwnOutput();
+    threads.ownStdio();
     process.on("exit", code => symbols.tarve_main_quit(Number(code ?? 0) & 0xff));
-    // A Worker that never ends on its own ends once the app's last window closed and its cleanup ran.
+    if (!threads.hearsSignals) hearForwardedSignals(symbols, checked);
     if (threads.close) {
       const close = threads.close;
-      whenAppsFinished(() => {
+      let entryDone = false;
+      const end = () => {
         symbols.tarve_main_quit(0);
         close();
-      });
+      };
+      whenAppsFinished(() => { if (entryDone) end(); });
+      finishEntry = () => {
+        entryDone = true;
+        if (appsDone()) end();
+      };
     }
     return;
   }
-  checked(symbols.tarve_main_claim(FORWARD_SIGNALS));
+  checked(symbols.tarve_main_claim(threads.hearsSignals ? 0 : FORWARD_SIGNALS));
   const worker = threads.start();
   const code = checked(symbols.tarve_main_loop());
   process.exit(await worker.exitCode(code));

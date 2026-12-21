@@ -9,6 +9,9 @@ import { nativePath } from "./src/bridge/runtime";
 const root = resolve(import.meta.dirname, "../..");
 const cli = join(import.meta.dirname, "cli.ts");
 const windows = process.platform === "win32";
+const darwin = process.platform === "darwin";
+/** The app on its own; on macOS through tarve run, which gives its window the main thread (src/main-thread.ts). */
+const appCommand = (directory: string) => darwin ? [process.execPath, cli, "run", join(directory, "app.ts")] : [process.execPath, join(directory, "app.ts")];
 // Unit-test jobs run before `build:native`; this test needs the built library.
 const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
 const node = Bun.which("node");
@@ -33,7 +36,7 @@ interface FixtureOptions {
   hang?: boolean;
   /** The app listens to the terminal's stop itself: on the second one it saves, then exits with 7. */
   listens?: boolean;
-  /** Started by render(), as `tarve dev` reloads it, instead of createApp(). */
+  /** Started by render(), as `tarve dev` reloads it, instead of createApp(); ready once its window is (render() returns then under hot reload, at the close elsewhere). */
   render?: boolean;
   /** The app's onQuitRequest keeps it running. */
   vetoes?: boolean;
@@ -54,6 +57,7 @@ const note = (line: string) => { lines.push(line); writeFileSync(join(process.cw
 const cleanup = definePlugin({
   name: "signal-cleanup", version: "1.0.0",
   setup(ctx) {
+    ${render ? `ctx.onReady(() => note("ready"));` : ""}
     ctx.onClosed(async () => {
       await new Promise(resolve => setTimeout(resolve, 20));
       ${closes ? "await new Promise<void>(resolve => { const timer = setInterval(() => { if (stoppedBySignal()) { clearInterval(timer); resolve(); } }, 10); });" : ""}
@@ -81,7 +85,7 @@ process.on(${JSON.stringify(TERMINAL_SIGNAL)}, async () => {
   note("saved");
   process.exit(7);
 });` : ""}
-note("ready");
+${render ? "" : `note("ready");`}
 ${closes ? "app.close();" : ""}
 `);
   return directory;
@@ -272,7 +276,8 @@ for (const [name, argv] of [
   ["tarve run", (directory: string) => [process.execPath, cli, "run", join(directory, "app.ts")]],
   ["the app", (directory: string) => [process.execPath, join(directory, "app.ts")]],
 ] as const) {
-  test.skipIf(!hasNative || windows)(`Ctrl+C that npm also passes on to ${name} closes the app gracefully`, async () => {
+  const direct = darwin && name === "the app";
+  test.skipIf(!hasNative || windows || direct)(`Ctrl+C that npm also passes on to ${name} closes the app gracefully${direct ? " (skipped: on macOS an app starts through tarve run, the test above)" : ""}`, async () => {
     const directory = fixture();
     const relay = join(directory, "npm-relay.mjs");
     writeFileSync(relay, NPM_RELAY);
@@ -286,7 +291,7 @@ for (const [name, argv] of [
 
 test.skipIf(!hasNative)("an app that listens to the stop signal itself decides when the process exits", async () => {
   const directory = fixture({ listens: true });
-  const app = await start([process.execPath, join(directory, "app.ts")], directory);
+  const app = await start(appCommand(directory), directory);
   await logged(directory, "ready", app);
   app.stop("terminal");
   await logged(directory, "plugin onClosed", app);
@@ -306,7 +311,7 @@ for (const [runtime, flags] of [["Bun", []], ["Node.js", ["--runtime", "node"]]]
 
 test.skipIf(!hasNative)("an app whose onQuitRequest keeps it stays running, and a second signal exits at once", async () => {
   const directory = fixture({ vetoes: true });
-  const app = await start([process.execPath, join(directory, "app.ts")], directory);
+  const app = await start(appCommand(directory), directory);
   await logged(directory, "ready", app);
   app.stop("terminal");
   expect(await logged(directory, "quitRequest signal", app)).toEqual(["ready", "quitRequest signal"]);
@@ -319,7 +324,7 @@ test.skipIf(!hasNative)("an app whose onQuitRequest keeps it stays running, and 
 
 test.skipIf(!hasNative)("a stop signal after the app closed itself, while its cleanup runs, exits as the signal says once the cleanup ran", async () => {
   const directory = fixture({ closes: true });
-  const app = await start([process.execPath, join(directory, "app.ts")], directory);
+  const app = await start(appCommand(directory), directory);
   await logged(directory, "app.closed", app);
   app.stop("terminal");
   const exited = await exitCode(app, directory);
@@ -328,7 +333,7 @@ test.skipIf(!hasNative)("a stop signal after the app closed itself, while its cl
 
 test.skipIf(!hasNative)("a second signal while the app shuts down exits at once", async () => {
   const directory = fixture({ hang: true });
-  const app = await start([process.execPath, join(directory, "app.ts")], directory);
+  const app = await start(appCommand(directory), directory);
   await logged(directory, "ready", app);
   app.stop("terminal");
   // The cleanup never ends: only the second signal ends the process.
@@ -345,7 +350,10 @@ test.skipIf(!hasNative || windows || !node)("a second SIGTERM to the Node.js CLI
   const directory = fixture({ hang: true });
   const bundled = await Bun.build({ entrypoints: [cli], outdir: directory, naming: "cli.js", target: "node", external: ["esbuild", "resedit"] });
   if (!bundled.success) throw new AggregateError(bundled.logs, "Could not bundle the CLI for Node.js");
-  const app = await start([node!, join(directory, "cli.js"), "run", join(directory, "app.ts"), "--runtime", "bun"], directory);
+  // Beside cli.js, as in the npm package (scripts/package.ts): macOS's tarve run preloads it.
+  const boot = await Bun.build({ entrypoints: [join(import.meta.dirname, "main-thread-boot.ts")], outdir: directory, naming: "main-thread-boot.js", target: "bun" });
+  if (!boot.success) throw new AggregateError(boot.logs, "Could not bundle main-thread-boot");
+  const app = await start([node!, join(directory, "cli.js"), "run", join(directory, "app.ts"), "--runtime", "bun"], directory, { TARVE_NATIVE: nativePath() });
   await logged(directory, "ready", app);
   app.stop("SIGTERM");
   expect(await logged(directory, "plugin onClosed", app)).toEqual(CLOSED);

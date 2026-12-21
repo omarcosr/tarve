@@ -56,17 +56,36 @@ function stop(events: SignalProcess, signal: string): void {
     exitCode = code;
     if (!running.size) events.exit!(code);
   }
+  runningApps().held = quitBySignal && !exits;
 }
 
-/** What runs each time the last running app finished (`whenAppsFinished`). */
-let appsFinished: (() => void) | undefined;
+/**
+ * How many apps run, whether a stop that quit them left the exit to the app's own listener, and
+ * what runs once neither holds the process (`whenAppsFinished`): one for the process, as every copy
+ * of this module shares it (the npm package's main-thread-boot.js bundles one beside index.js's).
+ */
+interface RunningApps { count: number; held: boolean; finished?: () => void }
+const RUNNING_APPS = Symbol.for("tarve.runningApps");
+function runningApps(): RunningApps {
+  return ((globalThis as Record<symbol, RunningApps | undefined>)[RUNNING_APPS] ??= { count: 0, held: false });
+}
 
 /**
- * Runs `listener` each time no app is left running: every app started closed and ran its cleanup.
- * For a txiki.js Worker on macOS (src/main-thread.ts), which lives until closed.
+ * Runs `listener` each time the apps stop holding the process (`appsDone`): every app started
+ * closed and ran its cleanup. For a txiki.js Worker on macOS (src/main-thread.ts), which lives
+ * until closed.
  */
 export function whenAppsFinished(listener: () => void): void {
-  appsFinished = listener;
+  runningApps().finished = listener;
+}
+
+/**
+ * Whether no app holds the process: none runs, and no stop that quit them left the exit to the
+ * app's own listener (which then decides when the process exits).
+ */
+export function appsDone(): boolean {
+  const apps = runningApps();
+  return apps.count === 0 && !apps.held;
 }
 
 /** Whether a stop signal quit the apps: then the process exits as this module says, not when they closed. */
@@ -87,14 +106,16 @@ export function quitOnSignal(quit: () => boolean, finished: Promise<void>): void
     for (const [name, listener] of listeners) events.on(name, listener);
   }
   running.set(quit, finished);
+  runningApps().count++;
   if (quitBySignal) asked(quit);
   void finished.then(() => {
     running.delete(quit);
+    runningApps().count--;
     if (exitCode !== undefined) {
       if (!running.size) events.exit!(exitCode);
       return;
     }
-    if (!running.size) appsFinished?.();
+    if (appsDone()) runningApps().finished?.();
     // With no app left, the signals end the process the default way again.
     if (running.size || quitBySignal || !listeners) return;
     for (const [name, listener] of listeners) events.off!(name, listener);

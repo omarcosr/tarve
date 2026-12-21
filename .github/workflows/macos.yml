@@ -6,8 +6,9 @@ name: macOS
 #
 # Runs only for changes to what it builds and tests: the native crate and what it compiles in or
 # reads (headless fonts, tests/fixtures), @tarve/core and the packages it or the example apps
-# load (protocol, react-icons, svelte's build plugin), the scripts, the examples and the root
-# build files. The release does not use this workflow (release.yml waits on ci.yml).
+# load (protocol, react-icons, svelte's build plugin), the Go host (its window smoke), the
+# scripts, the examples and the root build files. The release does not use this workflow
+# (release.yml waits on ci.yml).
 on:
   push:
     branches: ["main", "master"]
@@ -15,6 +16,7 @@ on:
       - "native/**"
       - ".cargo/**"
       - "packages/core/**"
+      - "go/**"
       - "packages/protocol/**"
       - "packages/react-icons/**"
       - "packages/svelte/**"
@@ -201,8 +203,23 @@ jobs:
           packages/core/updates.test.ts
           packages/core/src/macho.test.ts
           packages/core/src/bridge/runtime.test.ts
+          packages/core/txiki-build.test.ts
+          packages/core/cli-app-arguments.test.ts
+          packages/core/node-dev.test.ts
+          packages/core/node-build.test.ts
+          packages/core/src/plugins/ffi.test.ts
 
-      # Whole packages/core suite on a Mac: some tests still assume win32/linux hosts.
+      # Ctrl+C and SIGTERM reach the app's Worker and quit it as on Windows and Linux, also while
+      # its cleanup runs after the window closed (src/main-thread.ts, native/src/bridge/main_loop.rs).
+      - name: Stop signals (darwin)
+        timeout-minutes: 15
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+        run: bun test packages/core/shutdown-signals.test.ts
+
+      # Whole packages/core suite on a Mac (informational): tests that run a native app inside
+      # `bun test` itself, whose main thread the test runner holds, and the update watchdog's
+      # (flock and setsid, absent on macOS) still fail here.
       - name: Full packages/core tests (informational)
         if: matrix.tests
         continue-on-error: true

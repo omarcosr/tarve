@@ -60,11 +60,17 @@ export interface HostThreads {
   /** Starts the script this process runs again in a Worker, with this process's arguments and preloads. */
   start(): AppWorker;
   /**
-   * In a Worker: `console`, `process.stdout` and `process.stderr` write to the process's
-   * descriptors themselves, where the runtime passes a Worker's output through the main thread,
-   * which the native loop holds: the output would wait for the app to end, and so would the Worker.
+   * In a Worker: `process.stdin` reads, and `console`, `process.stdout` and `process.stderr`
+   * write, the process's descriptors themselves, where the runtime passes a Worker's stdio
+   * through the main thread, which the native loop holds: the output would wait for the app to
+   * end, and so would the Worker, and the input would never come.
    */
-  writeOwnOutput(): void;
+  ownStdio(): void;
+  /**
+   * Whether a Worker hears the process's stop signals itself (txiki.js: libuv watches them from
+   * any thread); where not, native hands them to it (tarve_main_claim, src/main-thread.ts).
+   */
+  readonly hearsSignals: boolean;
   /**
    * In a Worker that never ends on its own (txiki.js's, a web Worker, lives until closed): ends
    * it. Undefined where a Worker ends once nothing is left to run, as a process does.
