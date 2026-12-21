@@ -1,19 +1,19 @@
 {
-  "$comment": "Bytes, checked by scripts/size-budget.ts in ci.yml. Set to CI-built sizes plus 3%, rounded up to 100 kB: the native libraries and the tarball as CI packs it (111,381,467 bytes), both built after the changes since 0.14.0 (1ce2036 onwards), which added the weight over 0.14.0's. 0.16.0 raised the native budgets and the tarball's (141,845,565 bytes as CI packed it) to its CI-built sizes plus 3%: the full libraries embed Bevy for <scene> (the scene3d feature, about +42.7 MB, accepted with a plan to slim it later), and every Windows variant grew with the bitmap Canvas 2D (vello_cpu), ImageBitmap/EXIF decoding and the D3D11 exact-coverage paths. Raising one is a deliberate change: do it in the change that adds the weight, with the reason. Shrinking never justifies a performance regression (AGENTS.md).",
+  "$comment": "Bytes, checked by scripts/size-budget.ts in ci.yml. Set to CI-built sizes plus 3%, rounded up to 100 kB: the native libraries and the tarball as CI packs it (111,381,467 bytes), both built after the changes since 0.14.0 (1ce2036 onwards), which added the weight over 0.14.0's. 0.16.0 raised the native budgets and the tarball's (141,845,565 bytes as CI packed it) to its CI-built sizes plus 3%: the full libraries embed Bevy for <scene> (the scene3d feature, about +42.7 MB, accepted with a plan to slim it later), and every Windows variant grew with the bitmap Canvas 2D (vello_cpu), ImageBitmap/EXIF decoding and the D3D11 exact-coverage paths. 0.17.0 raised the native budgets to its CI-built sizes plus 3%: every variant, core included, grew by about 4 MB with code all of them compile, not with an optional feature, a dependency or embedded data. Built at 0.16.0's 32210327 and at e9d5961d, the win32-x64 core grew 4.75 MB: tarve_native's own code for 0.17.0's pointer, drag-and-drop, menu, accessibility, system-integration and SVG-text work +2.6 MB; serde's protocol parsing +1.5 MB (the 52 ARIA attributes alone about 0.7 MB over their four deserializer instantiations); dependencies +0.4 MB (gif for animated images among them); constants +0.2 MB. Raising one is a deliberate change: do it in the change that adds the weight, with the reason. Shrinking never justifies a performance regression (AGENTS.md).",
   "native": {
     "win32-x64": {
-      "full": 76700000,
-      "core": 18800000,
-      "rich": 21000000,
-      "media": 23300000,
-      "rich-media": 25500000
+      "full": 83000000,
+      "core": 23800000,
+      "rich": 25900000,
+      "media": 28400000,
+      "rich-media": 30600000
     },
     "linux-x64": {
-      "full": 80100000,
-      "core": 28100000,
-      "rich": 30400000,
-      "media": 32100000,
-      "rich-media": 34400000
+      "full": 85800000,
+      "core": 33300000,
+      "rich": 35600000,
+      "media": 37600000,
+      "rich-media": 39900000
     }
   },
   "package": {
