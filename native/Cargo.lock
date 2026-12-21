@@ -6249,6 +6249,7 @@ dependencies = [
  "cbc",
  "comrak",
  "diffy",
+ "dispatch2",
  "futures-lite",
  "gif",
  "image",

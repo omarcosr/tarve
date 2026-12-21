@@ -27,12 +27,27 @@ fail() {
   cat "work/$label.log"
   exit 1
 }
+# A process a signal ended leaves a crash report, which ReportCrash writes within seconds.
+crash_report() {
+  for _ in $(seq 1 20); do
+    report=$(find "$HOME/Library/Logs/DiagnosticReports" -name '*.ips' -newer "work/$label.started" 2> /dev/null | head -n 1)
+    [ -n "$report" ] && { cat "$report"; return; }
+    sleep 1
+  done
+  echo "$label: no crash report"
+}
 
+touch "work/$label.started"
 "$@" > "work/$label.log" 2>&1 &
 pid=$!
 shown=""
 for _ in $(seq 1 900); do
-  kill -0 "$pid" 2> /dev/null || { wait "$pid"; fail "exited with $? before it showed a window"; }
+  if ! kill -0 "$pid" 2> /dev/null; then
+    wait "$pid"
+    code=$?
+    [ "$code" -gt 128 ] && crash_report
+    fail "exited with $code before it showed a window"
+  fi
   if shown=$("$windows" $(tree "$pid")); then break; fi
   sleep 0.1
 done
@@ -49,7 +64,11 @@ kill -0 "$pid" 2> /dev/null && fail "still running 30 s after SIGTERM"
 wait "$pid"
 code=$?
 cat "work/$label.log"
-[ "$code" = "$expected" ] || { echo "::error::$label: exited with $code after SIGTERM, not $expected"; exit 1; }
+if [ "$code" != "$expected" ]; then
+  [ "$code" -gt 128 ] && [ "$code" != 143 ] && crash_report
+  echo "::error::$label: exited with $code after SIGTERM, not $expected"
+  exit 1
+fi
 if left=$("$windows" $processes); then
   echo "::error::$label: a window is still on screen: $left"
   exit 1

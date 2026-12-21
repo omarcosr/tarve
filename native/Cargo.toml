@@ -191,6 +191,9 @@ accesskit_winit = { version = "=0.34.0", default-features = false, features = ["
 # The main thread's loop (src/bridge/main_loop.rs): pthread_main_np, and the kqueue that forwards
 # SIGINT and SIGTERM to the app; in the tree already (winit).
 libc = "0.2"
+# A redraw asked for off the main thread (src/window_ext.rs): queued on the main queue; in the
+# tree already (objc2 0.6).
+dispatch2 = "0.3"
 
 # src/net/tests.rs: a certificate authority made for each run, trusted by no real store.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

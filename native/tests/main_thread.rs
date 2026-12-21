@@ -148,11 +148,22 @@ fn main() {
     step("main: tarve_start before tarve_main_claim");
     // An app started straight on the main thread (`bun app.tsx`) fails at once, saying how to start it.
     let unclaimed = document();
-    assert_ne!(unsafe { tarve_start(unclaimed.as_ptr(), unclaimed.len() as u32) }, 0);
+    assert_ne!(
+        unsafe { tarve_start(unclaimed.as_ptr(), unclaimed.len() as u32) },
+        0
+    );
     let error = last_error();
-    assert!(error.contains("tarve run"), "tarve_start before tarve_main_claim: {error}");
+    assert!(
+        error.contains("tarve run"),
+        "tarve_start before tarve_main_claim: {error}"
+    );
     step("main: tarve_main_claim");
-    assert_eq!(unsafe { tarve_main_claim(0) }, 0, "tarve_main_claim: {}", last_error());
+    assert_eq!(
+        unsafe { tarve_main_claim(0) },
+        0,
+        "tarve_main_claim: {}",
+        last_error()
+    );
     step("main: starting the app thread");
     let app = std::thread::spawn(|| {
         let result = app();
@@ -163,7 +174,9 @@ fn main() {
         result
     });
     let code = unsafe { tarve_main_loop() };
-    step(format!("main: tarve_main_loop returned {code}, joining the app thread"));
+    step(format!(
+        "main: tarve_main_loop returned {code}, joining the app thread"
+    ));
     let result = app.join().expect("the app thread panicked");
     assert_eq!(code, 0, "tarve_main_loop: {result:?}");
     println!("main_thread: a window opened on the main thread, closed and the loop ended");

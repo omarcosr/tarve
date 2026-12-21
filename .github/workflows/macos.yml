@@ -122,6 +122,12 @@ jobs:
         with:
           node-version: "26.13.1"
 
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
       - name: Install txiki.js
         run: |
           arch=$([ "$(uname -m)" = arm64 ] && echo arm64 || echo x86_64)
@@ -312,6 +318,7 @@ jobs:
         env:
           TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
           TARVE_SMOKE_OS_INPUT: "0"
+          TARVE_TRACE: "1"
         run: |
           bun run setup:examples
           bun --preload ./packages/core/main-thread-boot.ts scripts/smoke.ts
