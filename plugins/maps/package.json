@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-maps",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Interactive slippy maps for Tarve apps: pan, fling, pinch and keyboard zoom, markers, shapes and fit-to-bounds over any tile server, cached on disk",
   "license": "Apache-2.0",
   "keywords": [
@@ -36,7 +36,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@tarve/core": "^0.16.0"
+    "@tarve/core": "^0.17.0"
   },
   "engines": {
     "bun": ">=1.4.0",

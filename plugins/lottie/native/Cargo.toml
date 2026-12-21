@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_lottie"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 publish = false
 description = "Native renderer of the @tarve/plugin-lottie Tarve plugin: Lottie frames rasterized by velato and vello_cpu"

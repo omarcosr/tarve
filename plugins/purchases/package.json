@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-purchases",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "In-app purchases for Tarve apps: Google Play Billing on Android, the Microsoft Store (Windows.Services.Store) on Windows",
   "license": "Apache-2.0",
   "keywords": [
@@ -41,7 +41,7 @@
     "test": "bun test"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.16.0"
+    "@tarve/core": "^0.17.0"
   },
   "engines": {
     "bun": ">=1.4.0",

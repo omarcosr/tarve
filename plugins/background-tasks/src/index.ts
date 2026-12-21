@@ -191,7 +191,7 @@ export async function runLaunch(
 
 const backgroundTasks = definePlugin({
   name: "@tarve/plugin-background-tasks",
-  version: "0.16.0",
+  version: "0.17.0",
   namespace: "backgroundTasks",
   tarvePluginApi: 1,
   setup: () => ({

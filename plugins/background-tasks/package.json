@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-background-tasks",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Background tasks for Tarve apps: handlers the OS runs with no window while the app is in the background or closed (JobScheduler, Task Scheduler, systemd user timers)",
   "license": "Apache-2.0",
   "keywords": [
@@ -35,7 +35,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@tarve/core": "^0.16.0"
+    "@tarve/core": "^0.17.0"
   },
   "engines": {
     "bun": ">=1.4.0",
@@ -45,7 +45,9 @@
     "tarvePluginApi": 1,
     "plugin": "./src/index.ts",
     "android": {
-      "java": ["./android/java"],
+      "java": [
+        "./android/java"
+      ],
       "permissions": [
         "android.permission.RECEIVE_BOOT_COMPLETED",
         "android.permission.ACCESS_NETWORK_STATE"
