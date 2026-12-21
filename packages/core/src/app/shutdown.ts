@@ -58,6 +58,17 @@ function stop(events: SignalProcess, signal: string): void {
   }
 }
 
+/** What runs each time the last running app finished (`whenAppsFinished`). */
+let appsFinished: (() => void) | undefined;
+
+/**
+ * Runs `listener` each time no app is left running: every app started closed and ran its cleanup.
+ * For a txiki.js Worker on macOS (src/main-thread.ts), which lives until closed.
+ */
+export function whenAppsFinished(listener: () => void): void {
+  appsFinished = listener;
+}
+
 /** Whether a stop signal quit the apps: then the process exits as this module says, not when they closed. */
 export function stoppedBySignal(): boolean {
   return quitBySignal;
@@ -83,6 +94,7 @@ export function quitOnSignal(quit: () => boolean, finished: Promise<void>): void
       if (!running.size) events.exit!(exitCode);
       return;
     }
+    if (!running.size) appsFinished?.();
     // With no app left, the signals end the process the default way again.
     if (running.size || quitBySignal || !listeners) return;
     for (const [name, listener] of listeners) events.off!(name, listener);

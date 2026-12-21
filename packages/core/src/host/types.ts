@@ -41,6 +41,37 @@ export interface HostFfi {
   openRaw?(path: string, definitions: RawDefinitions): HostLibrary;
 }
 
+/** An app's entry started again in a Worker (`HostThreads.start`). */
+export interface AppWorker {
+  /**
+   * What the process exits with once the native loop returned `loopCode` (the Worker ended): the
+   * Worker's own exit code where the runtime tells it, after an error it ended with is printed.
+   */
+  exitCode(loopCode: number): Promise<number>;
+}
+
+/**
+ * Threads, for macOS: AppKit runs only on the process main thread, so the native window takes it
+ * and the app runs in a Worker (src/main-thread.ts).
+ */
+export interface HostThreads {
+  /** Whether this runs on the process main thread, not in a Worker. */
+  readonly isMain: boolean;
+  /** Starts the script this process runs again in a Worker, with this process's arguments and preloads. */
+  start(): AppWorker;
+  /**
+   * In a Worker: `console`, `process.stdout` and `process.stderr` write to the process's
+   * descriptors themselves, where the runtime passes a Worker's output through the main thread,
+   * which the native loop holds: the output would wait for the app to end, and so would the Worker.
+   */
+  writeOwnOutput(): void;
+  /**
+   * In a Worker that never ends on its own (txiki.js's, a web Worker, lives until closed): ends
+   * it. Undefined where a Worker ends once nothing is left to run, as a process does.
+   */
+  readonly close?: () => void;
+}
+
 /** Blocking reads and writes on a file descriptor. */
 export interface BlockingFd {
   read(target: Uint8Array, offset: number, length: number): number;
@@ -68,4 +99,6 @@ export interface RuntimeHost {
   readonly pacedGc: ((sync: boolean) => void) | undefined;
   /** A full, synchronous collection, or null where the engine exposes none (txiki.js, QuickJS). */
   fullGc(): (() => void) | null;
+  /** Workers for a macOS app (src/main-thread.ts); undefined where the runtime has none (Android's QuickJS). */
+  readonly threads: HostThreads | undefined;
 }

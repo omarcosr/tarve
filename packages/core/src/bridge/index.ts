@@ -233,7 +233,10 @@ export class BunFfiBridge implements NativeBridge {
           this.closed = true;
           this.closeEventSocket();
       }
-      onEvent(event);
+      // macOS: a stop signal the native loop heard for the app's Worker (src/main-thread.ts), which
+      // the process hears as it hears one elsewhere.
+      if (event.type === "signal") process.emit(event.signal, event.signal);
+      else onEvent(event);
       if (appClosed) return;
       // The last event read emptied native's queue: native wakes the bridge for what comes next.
       if (!this.backlog.length && this.events.drained && this.events.batches !== batches) return;

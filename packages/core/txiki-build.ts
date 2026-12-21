@@ -11,7 +11,7 @@ import type { Plugin } from "esbuild";
 import { nativePath } from "#tarve/runtime";
 import { metadataOverrides, type BuildOptions } from "./build";
 import { bundlesUpdateApi, updateBootModules } from "./bun-prebundle";
-import { frameworkPlugins } from "./framework-plugins";
+import { frameworkPlugins, mainThreadBoot } from "./framework-plugins";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { pluginNativeModule, pluginNativesForBuild } from "./plugins-build";
@@ -26,6 +26,8 @@ export interface TxikiBuildOptions extends BuildOptions {
 /** Trailer `tjs compile` appends: "tx1k1.js" and the u32 LE offset of its payload. */
 const TXIKI_MAGIC = "tx1k1.js";
 const BLOB_MAGIC = "TARVEBLB";
+/** The embedded file a macOS executable's Worker runs (txiki/prelude.ts names it too). */
+const TXIKI_WORKER_BUNDLE = "tarve-app.js";
 /** node:* modules with a txiki.js implementation, and the shim file of each. */
 export const NODE_SHIMS: Record<string, string> = {
   fs: "fs", "fs/promises": "fs-promises", path: "path", os: "os", crypto: "crypto", net: "net", module: "module", zlib: "zlib",
@@ -76,6 +78,7 @@ export async function buildTxiki(options: TxikiBuildOptions, packHost?: PackHost
     : join(import.meta.dirname, "../../native", config.nativeDirectory, config.nativeName)));
   if (!existsSync(library)) throw new Error(`Tarve native library missing: ${library}`);
 
+  const mac = config.platform === "darwin";
   const temporary = mkdtempSync(join(tmpdir(), "tarve-txiki-build-"));
   try {
     const root = import.meta.dirname;
@@ -83,6 +86,7 @@ export async function buildTxiki(options: TxikiBuildOptions, packHost?: PackHost
       label: "txiki.js",
       prelude: join(root, "txiki/prelude.ts"),
       boot: updateBootModules(config.platform),
+      startup: mac ? [mainThreadBoot()] : undefined,
       runtimeModule: join(root, "txiki/runtime.ts"),
       shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
       tjs: "external",
@@ -91,6 +95,7 @@ export async function buildTxiki(options: TxikiBuildOptions, packHost?: PackHost
       define: {
         ...define,
         TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform),
+        TARVE_TXIKI_ARCH: JSON.stringify(target.endsWith("-arm64") ? "arm64" : "x64"),
         TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName),
       },
     }, temporary, packHost ? (await import("./pack-build")).writeHostEntry(temporary, options.entrypoint, packHost) : undefined);
@@ -116,7 +121,13 @@ export async function buildTxiki(options: TxikiBuildOptions, packHost?: PackHost
         ico: images?.ico,
       });
     }
-    const files: EmbeddedFile[] = [{ name: config.nativeName, data: readFileSync(library), gzip: true }, ...assets];
+    // macOS: the app runs in a Worker (src/main-thread.ts), which loads a file, not the bytecode
+    // the executable starts: the bundle goes in as one, which the prelude extracts.
+    const files: EmbeddedFile[] = [
+      { name: config.nativeName, data: readFileSync(library), gzip: true },
+      ...mac ? [{ name: TXIKI_WORKER_BUNDLE, data: readFileSync(bundle), gzip: true }] : [],
+      ...assets,
+    ];
     await mkdir(dirname(outfile), { recursive: true });
     await rm(outfile, { force: true });
     writeFileSync(outfile, fuse(readFileSync(executable), files, payload));
@@ -137,6 +148,8 @@ export interface QuickJsFlavor {
   prelude?: string;
   /** Modules after the prelude and before the app when the bundle holds the update API: updateBootModules. */
   boot?: string[];
+  /** Modules after the prelude that every bundle runs first: main-thread-boot.ts on macOS. */
+  startup?: string[];
   runtimeModule: string;
   /** Source appended to `#tarve/runtime` (the registration of plugins' native libraries). */
   runtimeExtra?: string;
@@ -243,7 +256,7 @@ export async function bundleQuickJs(
   let boot: readonly string[] = [];
   const writeEntry = () => writeFileSync(entry, [
     ...flavor.prelude ? [`import ${JSON.stringify(flavor.prelude)};`] : [],
-    ...boot.map(module => `import ${JSON.stringify(module)};`),
+    ...[...flavor.startup ?? [], ...boot].map(module => `import ${JSON.stringify(module)};`),
     `import ${JSON.stringify(main)};`,
   ].join("\n"));
   writeEntry();

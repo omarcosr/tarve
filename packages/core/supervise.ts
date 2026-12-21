@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -47,6 +47,54 @@ export async function runRelaunched(run: (env: NodeJS.ProcessEnv) => Promise<num
   } finally {
     for (const [signal, listener] of listeners) signals.off(signal, listener);
     rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+/** What an edit under the app's directory that restarts it never is: dependencies, VCS data, build output. */
+const NOT_SOURCE = /(?:^|[\\/])(?:node_modules|\.git|dist)(?:[\\/]|$)/;
+
+/** restartOnChange's changes: an edit of a file under `directory`, other than NOT_SOURCE's. */
+export function directoryChanges(directory: string): (changed: () => void) => () => void {
+  return changed => {
+    const watcher = watch(directory, { recursive: true }, (_event, file) => {
+      if (file && !NOT_SOURCE.test(file)) changed();
+    });
+    return () => watcher.close();
+  };
+}
+
+/**
+ * `tarve dev` on macOS: the app runs in a Worker beside the native window (src/main-thread.ts),
+ * which hot reloading cannot reach, so a change (`changes` calls what it is given) restarts it:
+ * the app is asked to quit as by a stop signal (SIGTERM), then `start` runs again. Resolves with
+ * the exit code of a run that ended without a change.
+ */
+export async function restartOnChange(start: () => ChildProcess, changes: (changed: () => void) => () => void): Promise<number> {
+  let child: ChildProcess | undefined;
+  let changed = false;
+  const stop = changes(() => {
+    if (changed || !child) return;
+    changed = true;
+    child.kill("SIGTERM");
+  });
+  try {
+    for (;;) {
+      changed = false;
+      const running = child = start();
+      const unsupervise = superviseStop(running);
+      try {
+        const code = await new Promise<number>((resolveCode, reject) => {
+          running.once("error", reject);
+          running.once("exit", (code, signal) => resolveCode(code ?? (signal ? 128 + constants.signals[signal] : 1)));
+        });
+        if (!changed) return code;
+      } finally {
+        unsupervise();
+      }
+      console.log("tarve dev: restarting");
+    }
+  } finally {
+    stop();
   }
 }
 

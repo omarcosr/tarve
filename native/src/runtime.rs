@@ -2506,11 +2506,39 @@ impl App {
     }
 }
 
+/// Builds the event loop and opens the first window on it, handing its proxy to `ready` before
+/// the window opens (or what failed instead).
 pub fn run(
-    mut document: Document,
+    document: Document,
     events: Arc<Events>,
     ready: SyncSender<Result<EventLoopProxy<Command>, String>>,
 ) -> Result<(), String> {
+    let prepared = match prepare(document, events) {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            let _ = ready.send(Err(message.clone()));
+            return Err(message);
+        }
+    };
+    ready
+        .send(Ok(prepared.event_proxy.clone()))
+        .map_err(|e| e.to_string())?;
+    prepared.run()
+}
+
+/// `run` before the window opens: the event loop, built on the thread that runs it, and what
+/// the first window starts from.
+pub struct Prepared {
+    event_loop: EventLoop<Command>,
+    event_proxy: EventLoopProxy<Command>,
+    document: Document,
+    events: Arc<Events>,
+    memory_stages: crate::stats::MemoryStages,
+}
+
+/// Builds the event loop and registers the app's fonts: from here on commands sent to its proxy
+/// wait for `Prepared::run`.
+pub fn prepare(mut document: Document, events: Arc<Events>) -> Result<Prepared, String> {
     let mut memory_stages = crate::stats::MemoryStages::default();
     memory_stages.record("start");
     #[cfg(target_os = "windows")]
@@ -2562,14 +2590,9 @@ pub fn run(
         }
     }
     crate::stats::trace("identity");
-    let event_loop = match builder.build() {
-        Ok(event_loop) => event_loop,
-        Err(error) => {
-            let message = format!("Could not initialize native event loop: {error}");
-            let _ = ready.send(Err(message.clone()));
-            return Err(message);
-        }
-    };
+    let event_loop = builder
+        .build()
+        .map_err(|error| format!("Could not initialize native event loop: {error}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     // A desktop widget starts at cells of a typical icon size (`App::new`). Windows
     // then fits it to the desktop icon grid; elsewhere there is no grid to read.
@@ -2602,46 +2625,69 @@ pub fn run(
             ))),
         }
     }
-    ready
-        .send(Ok(event_proxy.clone()))
-        .map_err(|e| e.to_string())?;
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    if document.keep_running {
-        events.push(crate::protocol::nonfatal_error(format!(
-            "keepRunning: not supported on {}: closing the window quits the app",
-            std::env::consts::OS
-        )));
-    }
-    let main = App::new(
-        document,
-        EventSink {
-            events,
-            window: None,
-        },
+    Ok(Prepared {
+        event_loop,
         event_proxy,
+        document,
+        events,
         memory_stages,
-        true,
-    );
-    let mut host = Host {
-        main,
-        others: Vec::new(),
-        windows_open: true,
-        #[cfg(target_os = "windows")]
-        occlusion: None,
-        held_blur: None,
-        collection_owed: false,
-    };
-    let ran = event_loop.run_app(&mut host);
-    // The app is gone: a session's end no longer waits for it.
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    crate::session_end::watch(None, "");
-    crate::message_box::close_all();
-    ran.map_err(|e| e.to_string())?;
-    let app = host.main;
-    if let Some(error) = app.fatal {
-        return Err(error);
+    })
+}
+
+impl Prepared {
+    /// Where commands for the app's windows go.
+    #[cfg(target_os = "macos")]
+    pub fn proxy(&self) -> EventLoopProxy<Command> {
+        self.event_proxy.clone()
     }
-    Ok(())
+
+    /// Opens the first window and runs the event loop until the app quits.
+    pub fn run(self) -> Result<(), String> {
+        let Self {
+            event_loop,
+            event_proxy,
+            document,
+            events,
+            memory_stages,
+        } = self;
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        if document.keep_running {
+            events.push(crate::protocol::nonfatal_error(format!(
+                "keepRunning: not supported on {}: closing the window quits the app",
+                std::env::consts::OS
+            )));
+        }
+        let main = App::new(
+            document,
+            EventSink {
+                events,
+                window: None,
+            },
+            event_proxy,
+            memory_stages,
+            true,
+        );
+        let mut host = Host {
+            main,
+            others: Vec::new(),
+            windows_open: true,
+            #[cfg(target_os = "windows")]
+            occlusion: None,
+            held_blur: None,
+            collection_owed: false,
+        };
+        let ran = event_loop.run_app(&mut host);
+        // The app is gone: a session's end no longer waits for it.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        crate::session_end::watch(None, "");
+        crate::message_box::close_all();
+        ran.map_err(|e| e.to_string())?;
+        let app = host.main;
+        if let Some(error) = app.fatal {
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 struct App {

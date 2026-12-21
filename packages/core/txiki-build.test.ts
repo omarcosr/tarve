@@ -166,7 +166,7 @@ describe("node:* shims in QuickJS bundles", () => {
           runtimeModule: join(root, "txiki/runtime.ts"),
           shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
           tjs: "external",
-          define: { TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform), TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName) },
+          define: { TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform), TARVE_TXIKI_ARCH: JSON.stringify(process.arch === "arm64" ? "arm64" : "x64"), TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName) },
         }, dirname(app));
         return [form, await outcome([txiki!, "run", bundle])];
       }));

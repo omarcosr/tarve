@@ -1,7 +1,7 @@
 import { dlopen } from "tjs:ffi";
 import { readFileSync } from "./fs";
 
-declare const TARVE_TXIKI_PLATFORM: "win32" | "linux";
+declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | "darwin";
 const windows = TARVE_TXIKI_PLATFORM === "win32";
 
 interface TjsSystem {
@@ -19,7 +19,7 @@ export function homedir(): string { return tjs.homeDir; }
 export function hostname(): string { return (tjs as unknown as { hostName: string }).hostName; }
 export function platform(): string { return TARVE_TXIKI_PLATFORM; }
 export function type(): string { return windows ? "Windows_NT" : "Linux"; }
-export function arch(): string { return "x64"; }
+export function arch(): string { return process.arch; }
 export function cpus() { return system().cpus; }
 export function availableParallelism(): number { return Math.max(1, system().cpus.length); }
 export function loadavg(): number[] { return [...system().loadAvg]; }

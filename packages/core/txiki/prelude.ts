@@ -13,8 +13,11 @@ import { Buffer } from "./shims/buffer";
 import { EventEmitter } from "./shims/events";
 import { withWindowsEncodings } from "./text-decoder";
 
-declare const TARVE_TXIKI_PLATFORM: "win32" | "linux";
+declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | "darwin";
+declare const TARVE_TXIKI_ARCH: "x64" | "arm64";
 declare const TARVE_TXIKI_NATIVE_NAME: string;
+/** The app's bundle a macOS executable embeds for its Worker (txiki-build.ts, src/main-thread.ts). */
+const WORKER_BUNDLE = "tarve-app.js";
 
 /** One file of the blob txiki-build.ts places before the txiki.js payload. */
 interface EmbeddedFile {
@@ -57,7 +60,7 @@ globals.setImmediate ??= (callback: (...args: unknown[]) => void, ...args: unkno
 let exiting = false;
 const process = {
   platform: TARVE_TXIKI_PLATFORM,
-  arch: "x64",
+  arch: TARVE_TXIKI_ARCH,
   pid: tjs.pid,
   env: tjs.env,
   // A compiled app: [exe, ...args]. `tjs run app.js ...args` (debugging a bundle): [tjs, "run", app.js, ...args].
@@ -285,6 +288,7 @@ try {
   globals.__tarveAssets = paths;
   globals.__tarveAssetCacheRoot = usedRoot;
   globals.__tarveNativePath = paths[TARVE_TXIKI_NATIVE_NAME] ?? tjs.env.TARVE_NATIVE;
+  globals.__tarveWorkerEntry = paths[WORKER_BUNDLE];
 } finally {
   await blob.close();
 }

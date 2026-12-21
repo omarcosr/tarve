@@ -19,6 +19,8 @@ export interface BunPrebundleOptions {
   compileJsx?: boolean;
   /** Modules that run before the entry when the bundle holds the update API: updateBootModules. */
   updateBoot?: string[];
+  /** Modules that run before the entry and wait for nothing it imports: main-thread-boot.ts on macOS. */
+  boot?: string[];
 }
 
 /**
@@ -149,8 +151,11 @@ export async function prebundleForBun(options: BunPrebundleOptions): Promise<str
   const outfile = join(options.directory, basename(options.entry).replace(/\.[^.]+$/, "") + ".js");
   const plugins = [plugin, ...await frameworkPlugins(options.appEntrypoint)];
   const { build } = await import("esbuild");
+  const boot = options.boot ?? [];
   await bundleWithUpdateBoot(options.updateBoot ?? [], inject => build({
-    entryPoints: [options.entry],
+    ...(boot.length
+      ? { stdin: { contents: [...boot, resolve(options.entry)].map(path => `import ${JSON.stringify(path)};`).join("\n"), resolveDir: dirname(resolve(options.entry)), sourcefile: basename(options.entry), loader: "js" as const } }
+      : { entryPoints: [options.entry] }),
     outfile,
     bundle: true,
     format: "esm",

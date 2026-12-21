@@ -138,6 +138,8 @@ const entries = [
   ["packages/core/build.ts", "build.js"],
   ["packages/core/cli.ts", "cli.js"],
   ["packages/core/alias-preload.ts", "alias-preload.js"],
+  // macOS: what `tarve run|dev` preload and a built app runs first (src/main-thread.ts).
+  ["packages/core/main-thread-boot.ts", "main-thread-boot.js"],
   ["packages/core/node-build.ts", "node-build.js"],
   ["packages/core/package-installer.ts", "package-installer.js"],
   // The Windows installer wizard `tarve package --format setup` builds, with the app embedded (setup-build.ts).

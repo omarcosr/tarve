@@ -32,6 +32,23 @@ export async function frameworkPlugins<Plugin = import("esbuild").Plugin>(entryp
   return [...plugins, sveltePlugin()];
 }
 
+/**
+ * The module that runs before a macOS app (src/main-thread.ts): the window takes the process main
+ * thread and the app a Worker. Source checkout: the .ts; the npm package ships it bundled next to
+ * cli.js.
+ */
+export function mainThreadBoot(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const boot = [join(here, "main-thread-boot.ts"), join(here, "main-thread-boot.js")].find(existsSync);
+  if (!boot) throw new Error(`Tarve's main-thread-boot module is missing beside ${here}: reinstall @tarve/core.`);
+  return boot;
+}
+
+/** `bun --preload` of mainThreadBoot on macOS, where `tarve run|dev` need it; none elsewhere. */
+export function mainThreadPreloads(platform: string = process.platform): string[] {
+  return platform === "darwin" ? ["--preload", mainThreadBoot()] : [];
+}
+
 /** `bun --preload` modules that let `tarve run|dev` resolve the app's aliases and import those frameworks' files. */
 export function frameworkPreloads(entrypoint: string): string[] {
   const here = dirname(fileURLToPath(import.meta.url));

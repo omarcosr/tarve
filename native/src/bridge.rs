@@ -639,7 +639,7 @@ struct Host {
 }
 static HOST: OnceLock<Mutex<Option<Host>>> = OnceLock::new();
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
-pub const ABI_VERSION: u32 = 15;
+pub const ABI_VERSION: u32 = 16;
 fn host() -> &'static Mutex<Option<Host>> {
     HOST.get_or_init(|| Mutex::new(None))
 }
@@ -931,36 +931,38 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
             events.push(event);
         }
         let out = events.clone();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let window = move || {
-            let result = catch_unwind(AssertUnwindSafe(|| runtime::run(document, out.clone(), tx)));
-            match result {
-                Ok(Err(e)) => out.push(protocol::fatal_error(e)),
-                Err(_) => out.push(protocol::fatal_error("Native window thread panicked")),
-                _ => {}
-            }
-            // After the loop however it ended, a panic included.
+        // macOS: AppKit runs only on the process main thread, which runs the window
+        // (`main_loop`); the app (JS or Go) keeps its own threads.
+        #[cfg(target_os = "macos")]
+        let (thread, proxy) = main_loop::start(document, out)?;
+        #[cfg(not(target_os = "macos"))]
+        let (thread, proxy) = {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let window = move || {
+                window_ended(
+                    &out,
+                    catch_unwind(AssertUnwindSafe(|| runtime::run(document, out.clone(), tx))),
+                );
+            };
+            // Android: the activity's looper belongs to the android_main thread, so the
+            // event loop runs there; the app (JS or Go) keeps its own thread.
+            #[cfg(target_os = "android")]
+            let thread: Option<JoinHandle<()>> = {
+                crate::main_thread::run_on_main(window)?;
+                None
+            };
             #[cfg(not(target_os = "android"))]
-            runtime::release_clipboard();
-            out.push(serde_json::json!({"type":"closed"}));
+            let thread = Some(
+                std::thread::Builder::new()
+                    .name("tarve-window".into())
+                    .spawn(window)
+                    .map_err(|e| e.to_string())?,
+            );
+            let proxy = rx
+                .recv()
+                .map_err(|_| "Could not initialize native event loop".to_string())??;
+            (thread, proxy)
         };
-        // Android: the activity's looper belongs to the android_main thread, so the
-        // event loop runs there; the app (JS or Go) keeps its own thread.
-        #[cfg(target_os = "android")]
-        let thread: Option<JoinHandle<()>> = {
-            crate::android::run_on_main(window)?;
-            None
-        };
-        #[cfg(not(target_os = "android"))]
-        let thread = Some(
-            std::thread::Builder::new()
-                .name("tarve-window".into())
-                .spawn(window)
-                .map_err(|e| e.to_string())?,
-        );
-        let proxy = rx
-            .recv()
-            .map_err(|_| "Could not initialize native event loop".to_string())??;
         *state = Some(Host {
             proxy,
             events,
@@ -978,6 +980,23 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
         Ok(0)
     })
 }
+
+/// After the window's event loop, however it ended (a panic included): the app hears it closed.
+fn window_ended(out: &Events, result: std::thread::Result<Result<(), String>>) {
+    match result {
+        Ok(Err(e)) => out.push(protocol::fatal_error(e)),
+        Err(_) => out.push(protocol::fatal_error("Native window thread panicked")),
+        _ => {}
+    }
+    #[cfg(not(target_os = "android"))]
+    runtime::release_clipboard();
+    #[cfg(target_os = "macos")]
+    main_loop::window_closed();
+    out.push(serde_json::json!({"type":"closed"}));
+}
+
+#[cfg(target_os = "macos")]
+mod main_loop;
 
 /// Returns the UTF-8 local IPC path used only to wake the Bun event loop.
 /// Windows uses a named pipe; Unix platforms use a Unix domain socket.

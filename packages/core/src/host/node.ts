@@ -1,7 +1,7 @@
 // Node.js 26.10+: node:ffi, node:sea, V8's collector through node:v8.
 import { createRequire } from "node:module";
 import { nodeDefinitions, nodeWide, widenFunctions } from "./ffi-types.ts";
-import { HostFfiUnavailableError, type BlockingFd, type HostFfi, type RuntimeHost } from "./types.ts";
+import { HostFfiUnavailableError, type BlockingFd, type HostFfi, type HostThreads, type RuntimeHost } from "./types.ts";
 
 type NodeFfi = { dlopen(path: string, definitions: unknown): { functions: Record<string, unknown>; lib: { close(): void } } };
 
@@ -15,6 +15,61 @@ export function nodeFsBlockingFd(fd: number): BlockingFd {
     read: (target, offset, length) => fs.readSync(fd, target, offset, length, null),
     write: (source, offset, length) => fs.writeSync(fd, source, offset, length),
   };
+}
+
+/**
+ * Workers through node:worker_threads, looked up at run time as node:fs is. Bun shares them: its
+ * Workers take its `--preload` modules (framework plugins, src/main-thread.ts) and `--smol` only
+ * when given; Node.js passes its options on to them itself.
+ */
+export function nodeThreads(entry: () => string, bun: boolean): HostThreads {
+  const threads = () => process.getBuiltinModule("node:worker_threads") as typeof import("node:worker_threads");
+  return {
+    get isMain() { return threads().isMainThread; },
+    start() {
+      const worker = new (threads().Worker)(entry(), { argv: process.argv.slice(2), ...(bun ? bunWorkerOptions(process.execArgv) : {}) });
+      const exited = new Promise<number>(resolve => {
+        worker.on("error", error => console.error(error));
+        worker.on("exit", resolve);
+      });
+      return { exitCode: () => exited };
+    },
+    writeOwnOutput,
+  };
+}
+
+/** Bun's Worker options for what its command line asked of the main thread: preloads and `--smol`. */
+export function bunWorkerOptions(execArgv: readonly string[]): { preload: string[]; smol: boolean } {
+  const preload: string[] = [];
+  for (let index = 0; index < execArgv.length; index++) {
+    const arg = execArgv[index]!;
+    if (arg === "--preload" || arg === "-r") {
+      const module = execArgv[++index];
+      if (module !== undefined) preload.push(module);
+    } else if (arg.startsWith("--preload=")) {
+      preload.push(arg.slice("--preload=".length));
+    }
+  }
+  return { preload, smol: execArgv.includes("--smol") };
+}
+
+/** HostThreads.writeOwnOutput: a Console over streams on descriptors 1 and 2, made as Node.js makes a main thread's. */
+function writeOwnOutput(): void {
+  const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+  const tty = process.getBuiltinModule("node:tty") as typeof import("node:tty");
+  const { Writable } = process.getBuiltinModule("node:stream") as typeof import("node:stream");
+  const { Console } = process.getBuiltinModule("node:console") as typeof import("node:console");
+  const stream = (fd: number) => tty.isatty(fd) ? new tty.WriteStream(fd) : Object.assign(new Writable({
+    write(chunk: Uint8Array, _encoding, done) {
+      for (let written = 0; written < chunk.length;) written += fs.writeSync(fd, chunk, written);
+      done();
+    },
+  }), { fd });
+  const stdout = stream(1);
+  const stderr = stream(2);
+  Object.defineProperty(process, "stdout", { value: stdout, configurable: true, enumerable: true });
+  Object.defineProperty(process, "stderr", { value: stderr, configurable: true, enumerable: true });
+  (globalThis as { console: unknown }).console = new Console({ stdout, stderr });
 }
 
 /** node:ffi shipped in Node.js 26.10. */
@@ -54,6 +109,8 @@ export function createNodeHost(versions: Partial<Record<string, string>> = proce
     blockingFd: nodeFsBlockingFd,
     isSingleExecutable: () => (require("node:sea") as typeof import("node:sea")).isSea(),
     pacedGc: undefined,
+    // The script Node.js runs: `tarve run`'s bundle.
+    threads: nodeThreads(() => process.argv[1]!, false),
     /** V8's full collection, exposed at run time. */
     fullGc() {
       if (gc !== undefined) return gc;

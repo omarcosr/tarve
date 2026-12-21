@@ -1,15 +1,15 @@
 import { fork, type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { context, build } from "esbuild";
 import { nativePath } from "#tarve/runtime";
 import type { Plugin } from "esbuild";
 import { fileImportAttributes } from "./esbuild-file-imports";
-import { frameworkPlugins } from "./framework-plugins";
+import { frameworkPlugins, mainThreadBoot } from "./framework-plugins";
 import { runtimeHost } from "./src/host";
-import { runRelaunched, superviseStop } from "./supervise";
+import { restartOnChange, runRelaunched, superviseStop } from "./supervise";
 
 /**
  * The app bundle lives in a temp directory, so modules that locate files next to
@@ -23,8 +23,31 @@ const installedBuildApi: Plugin = {
   },
 };
 
+/** How a Node.js app is bundled: one ES module, the files it imports beside it. */
+const NODE_BUNDLE = {
+  bundle: true, platform: "node", format: "esm", target: "node26",
+  jsx: "automatic", jsxImportSource: "@tarve/core",
+  loader: { ".png": "file", ".jpg": "file", ".jpeg": "file", ".webp": "file", ".gif": "file", ".svg": "file" },
+} as const;
+
+/**
+ * The entry of a Node.js app's bundle: on macOS, main-thread-boot first, which gives the window the
+ * process main thread and runs the bundle again in a Worker for the app (src/main-thread.ts).
+ */
+export function nodeAppEntry(entrypoint: string, platform: string = process.platform): { entryPoints: string[] } | { stdin: { contents: string; resolveDir: string; sourcefile: string; loader: "js" } } {
+  const app = resolve(entrypoint);
+  if (platform !== "darwin") return { entryPoints: [app] };
+  return {
+    stdin: {
+      contents: [mainThreadBoot(), app].map(path => `import ${JSON.stringify(path)};`).join("\n"),
+      resolveDir: dirname(app), sourcefile: "tarve-main-thread-entry.js", loader: "js",
+    },
+  };
+}
+
 /** `tarve dev` on Node.js, the app given `args`; resolves with the app's exit code once it ended by closing or a stop signal. */
 export async function devNode(entrypoint: string, execArgv: string[] = [], args: readonly string[] = [], node = nodeExecutable()): Promise<number> {
+  if (process.platform === "darwin") return devNodeRestarting(entrypoint, execArgv, args, node);
   const directory = mkdtempSync(join(tmpdir(), "tarve-node-dev-"));
   const app = join(directory, "app.mjs");
   const bootstrap = join(directory, "bootstrap.mjs");
@@ -109,6 +132,44 @@ process.on("disconnect", () => process.exit(0));
     rmSync(directory, { recursive: true, force: true });
   }
 }
+/**
+ * `tarve dev` on macOS: the app runs in a Worker (src/main-thread.ts), out of reach of the reload
+ * message, so each rebuild restarts it.
+ */
+async function devNodeRestarting(entrypoint: string, execArgv: string[], args: readonly string[], node: string): Promise<number> {
+  const directory = mkdtempSync(join(tmpdir(), "tarve-node-dev-"));
+  const app = join(directory, "app.mjs");
+  let rebuilt: (() => void) | undefined;
+  // The first build and the watcher's own initial build both precede any edit.
+  let builds = 0;
+  const compiler = await context({
+    ...nodeAppEntry(entrypoint), outfile: app, ...NODE_BUNDLE,
+    plugins: [installedBuildApi, fileImportAttributes, ...await frameworkPlugins(entrypoint), {
+      name: "tarve-node-restart",
+      setup(build) {
+        build.onEnd(result => {
+          if (++builds > 2 && !result.errors.length) rebuilt?.();
+        });
+      },
+    }],
+  });
+  try {
+    await compiler.rebuild();
+    await compiler.watch();
+    const env = { ...process.env, TARVE_DEV: "1", TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) };
+    return await runRelaunched(env => restartOnChange(
+      () => spawn(node, ["--disable-warning=ExperimentalWarning", ...execArgv, app, ...args], { stdio: "inherit", env }),
+      changed => {
+        rebuilt = changed;
+        return () => { rebuilt = undefined; };
+      },
+    ), env);
+  } finally {
+    await compiler.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 /** The Node.js executable for Node apps, also when the CLI itself runs under Bun: `given` (--node), else node on PATH. */
 export function nodeExecutable(given?: string): string {
   return given ?? runtimeHost().which("node") ?? "node";
@@ -117,10 +178,7 @@ export function nodeExecutable(given?: string): string {
 export async function bundleNode(entrypoint: string, outfile: string): Promise<void> {
   const frameworks = await frameworkPlugins(entrypoint);
   await build({
-    entryPoints: [resolve(entrypoint)], outfile,
-    bundle: true, platform: "node", format: "esm", target: "node26",
-    jsx: "automatic", jsxImportSource: "@tarve/core",
-    loader: { ".png": "file", ".jpg": "file", ".jpeg": "file", ".webp": "file", ".gif": "file", ".svg": "file" },
+    ...nodeAppEntry(entrypoint), outfile, ...NODE_BUNDLE,
     plugins: [installedBuildApi, fileImportAttributes, ...frameworks],
   });
 }

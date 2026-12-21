@@ -1,5 +1,5 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
-export const NATIVE_ABI_VERSION = 15;
+export const NATIVE_ABI_VERSION = 16;
 export const PROTOCOL_VERSION = 74;
 /** Bits of `NativeNode.pointerHandlers`. */
 export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4, contextMenu: 8 } as const;
@@ -1415,6 +1415,11 @@ type NativeEventBody =
   /** The first frame is on screen; `handle` is the native window (HWND on Windows, XID on X11) as a decimal string. */
   | { type: "ready"; handle?: string }
   | { type: "closed" }
+  /**
+   * macOS: a stop signal the native loop heard while the app runs in a Worker (tarve_main_claim's
+   * flag 1); the bridge hands it to the process's signal listeners.
+   */
+  | { type: "signal"; signal: "SIGINT" | "SIGTERM" }
   /** The window gained or lost the keyboard focus (became or stopped being the active window). */
   | {
     type: "windowFocus"; focused: boolean;

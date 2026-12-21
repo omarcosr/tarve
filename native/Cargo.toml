@@ -188,6 +188,9 @@ objc2_06 = { package = "objc2", version = "0.6" }
 # asked of a disabled node on to the app.
 accesskit = { version = "=0.25.0", features = ["serde"] }
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
+# The main thread's loop (src/bridge/main_loop.rs): pthread_main_np, and the kqueue that forwards
+# SIGINT and SIGTERM to the app; in the tree already (winit).
+libc = "0.2"
 
 # src/net/tests.rs: a certificate authority made for each run, trusted by no real store.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -361,6 +364,11 @@ arboard = { path = "vendor/arboard" }
 [[example]]
 name = "qjs_host"
 required-features = ["qjs-prototype"]
+
+# macOS: owns main(), as the window runs on the process main thread (tests/main_thread.rs).
+[[test]]
+name = "main_thread"
+harness = false
 
 [profile.dev]
 opt-level = 1

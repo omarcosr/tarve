@@ -6,7 +6,7 @@ import { dlopen, errno, read as readMemory } from "tjs:ffi";
 import { Buffer } from "./buffer";
 import { EventEmitter } from "./events";
 
-declare const TARVE_TXIKI_PLATFORM: "win32" | "linux";
+declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | "darwin";
 const windows = TARVE_TXIKI_PLATFORM === "win32";
 
 const S_IFMT = 0xf000;
