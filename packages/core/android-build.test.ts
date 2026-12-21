@@ -245,6 +245,8 @@ describe("Android APK metadata", () => {
     expect(usesHaptics("a.Share(tarve.ShareOptions{})", true)).toBe(false);
   });
 
+  // The real go command, which with an empty build cache first indexes the standard packages
+  // runtime builds with: seconds on a fresh CI runner.
   test("a Go app's haptics count from any package of its module the app builds with", () => {
     const directory = mkdtempSync(join(tmpdir(), "tarve-android-go-haptics-"));
     try {
@@ -261,7 +263,7 @@ describe("Android APK metadata", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   test("package.json adaptive icon, splash, App Links and share targets become resources and filters", () => {
     const directory = mkdtempSync(join(tmpdir(), "tarve-android-resources-"));
