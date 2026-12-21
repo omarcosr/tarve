@@ -1,10 +1,10 @@
 /**
  * The entries scripts/smoke-runtime-parity.ts runs on Bun and in every executable variant.
  * PROLOGUE is shared: `settle` waits for the first frames, `stage` records the window's node
- * tree and a capture, `parity` writes the report ({ errors, stages, result }) and closes the
- * app. viewEntry() is the generic pass over an example view (hover, clicks, typing, Tab, a
- * wheel scroll); SCENARIOS drive one feature each and also return a `result` that must
- * equal Bun's. `result.runtime`, when present, is what legitimately differs per runtime
+ * tree and a capture, `parity` writes the report ({ errors, stages, captures, result }) and
+ * closes the app. viewEntry() is the generic pass over an example view (hover, clicks,
+ * typing, Tab, a wheel scroll); SCENARIOS drive one feature each and also return a `result`
+ * that must equal Bun's. `result.runtime`, when present, is what legitimately differs per runtime
  * (which FFI opened a library…) and is checked against `Scenario.runtime(variant)` instead.
  *
  * The entries are written under examples/ (they resolve @tarve/core like the examples) and
@@ -33,6 +33,8 @@ export const PROLOGUE = String.raw`import { writeFileSync as writeReport } from 
 const out = process.argv[process.argv.length - 1]!;
 const errors: string[] = [];
 const stages: Record<string, unknown[][]> = {};
+/** The stages that took a capture: a scenario's stage may record only the node tree. */
+const captures: string[] = [];
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const nodes = (snapshot: any) => snapshot.nodes.map((n: any) => [n.id, Math.round(n.x), Math.round(n.y), Math.round(n.width), Math.round(n.height), n.text ?? ""]);
 const centre = (n: any) => ({ x: n.x + n.width / 2, y: n.y + n.height / 2 });
@@ -51,6 +53,7 @@ async function stage(window: any, name: string) {
   const snapshot = await window.inspect();
   stages[name] = nodes(snapshot);
   await window.capture(out + "-" + name + ".png");
+  captures.push(name);
   return snapshot;
 }
 function click(app: any, node: any) {
@@ -73,7 +76,7 @@ async function parity(app: any, drive: () => Promise<unknown>) {
   let code = 0;
   try {
     const result = await drive();
-    writeReport(out + ".json", JSON.stringify({ errors, stages, result: result ?? null }));
+    writeReport(out + ".json", JSON.stringify({ errors, stages, captures, result: result ?? null }));
   } catch (error) {
     code = 1;
     writeReport(out + ".json", JSON.stringify({ crash: String((error as Error)?.stack ?? error), errors }));
@@ -492,7 +495,8 @@ await parity(app, async () => {
   // @tarve/plugin-maps: tiles from a local server (the harness's, the same for every run) load
   // through the runtime, then the keyboard pans (an arrow), typing + zooms and the wheel zooms at
   // the pointer, each awaited by the view it settles on; those views must match Bun's. The
-  // stages leave out the tiles and their layers, which come and go as fast as each runtime loads.
+  // stages leave out the tiles and their layers, which come and go as fast as each runtime loads,
+  // and take no capture.
   maps: {
     prepare: () => {
       const server = Bun.serve({

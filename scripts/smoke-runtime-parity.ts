@@ -49,7 +49,7 @@ async function run(command: string[], env: Record<string, string> = {}) {
   return { code, stderr: stderr.trim().split(/\r?\n/).filter(line => !/^\s+at /.test(line)).slice(0, 4).join(" | ") };
 }
 /** A crashed run's report has only `crash` and `errors`. */
-interface Report { errors: string[]; stages: Record<string, unknown[][]>; result: Record<string, unknown> | null; crash?: string }
+interface Report { errors: string[]; stages: Record<string, unknown[][]>; captures: string[]; result: Record<string, unknown> | null; crash?: string }
 const report = (name: string): Report | undefined => existsSync(join(out, name + ".json")) ? JSON.parse(readFileSync(join(out, name + ".json"), "utf8")) : undefined;
 async function pixelDiff(a: string, b: string): Promise<number> {
   const left = await readPngRgba(join(out, a)), right = await readPngRgba(join(out, b));
@@ -97,6 +97,9 @@ try {
         if (!got.stages[stage]) { problems.push(`${stage}: missing`); continue; }
         const diffs = nodeDiffs(reference!.stages[stage]!, got.stages[stage]!);
         if (diffs.length) problems.push(`${stage}: ${diffs.length} nodes differ, e.g. ${diffs[0]}`);
+        if (!reference!.captures.includes(stage)) continue;
+        // work/runtime-parity keeps earlier runs' captures: read only the ones this run took.
+        if (!got.captures.includes(stage)) { problems.push(`${stage}: no capture`); continue; }
         const pixels = await pixelDiff(`${view}-bun-${stage}.png`, `${view}-${variant}-${stage}.png`);
         if (pixels > 0) problems.push(`${stage}: ${pixels.toFixed(3)}% pixels differ`);
       }
