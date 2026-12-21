@@ -16,6 +16,7 @@ import { readPngRgba } from "../packages/core/src/index";
 import { nativePath } from "../packages/core/src/bridge/runtime";
 import { runNode } from "../packages/core/node-dev";
 import { buildTxiki } from "../packages/core/txiki-build";
+import { removeDirectory } from "./remove-directory";
 
 const root = resolve(import.meta.dirname, "..");
 const smoke = join(root, "packages/test/smoke");
@@ -61,7 +62,7 @@ try {
     }
   }
 } finally {
-  rmSync(work, { recursive: true, force: true });
+  await removeDirectory(work);
 }
 
 if (failures.length) {

@@ -1,8 +1,9 @@
 import { strict as assert } from "node:assert";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostBuildTarget, targetConfig } from "../packages/core/targets";
+import { removeDirectory } from "./remove-directory";
 
 const root = resolve(import.meta.dirname, "..");
 const target = hostBuildTarget();
@@ -25,20 +26,6 @@ async function run(command: string[], timeoutMs = 60_000): Promise<void> {
     assert.equal(await child.exited, 0, `Failed: ${command.join(" ")}`);
   } finally {
     clearTimeout(timer);
-  }
-}
-
-// Windows releases an exited process's executable and working directory a moment after its exit
-// is reported (CI removed this directory 1 ms after NodeApp.exe exited, and got EBUSY), and
-// Bun's rm ignores maxRetries: tries again on EBUSY alone, for up to 10 s.
-async function removeDirectory(path: string): Promise<void> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await rm(path, { recursive: true, force: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EBUSY" || attempt === 50) throw error;
-      await Bun.sleep(200);
-    }
   }
 }
 
