@@ -430,8 +430,9 @@ impl Shared {
         let mut mask = [0_u8; 4];
         if let Err(error) = (self.random)(&mut mask) {
             self.closing.store(true, Ordering::Release);
-            self.shutdown();
+            // Reported before the shutdown, whose end of stream the reader would report first.
             self.fail(format!("WebSocket could not draw a frame mask: {error}"));
+            self.shutdown();
             return false;
         }
         let frame = encode_frame(opcode, payload, mask);
@@ -532,9 +533,10 @@ impl Socket {
     pub(crate) fn abort(&self) {
         self.shared.closing.store(true, Ordering::Release);
         self.shared.aborted.store(true, Ordering::Release);
-        self.shared.shutdown();
+        // Reported before the shutdown, whose end of stream the handshake would report first.
         self.shared
             .fail("WebSocket was closed before the connection was established".into());
+        self.shared.shutdown();
     }
 
     /// Message bytes queued and not yet handed to the network.
