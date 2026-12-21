@@ -1583,36 +1583,47 @@ fn compute_passes_run_each_frame_in_tree_order_from_a_buffers_initial_data() {
     );
 }
 
-/// The bytes `gpu`'s device holds once its work is done, where its backend reports its
-/// allocations (wgpu's DX12 and Vulkan backends do, its Metal and GL ones do not).
-fn allocated(gpu: &Gpu) -> Option<u64> {
+/// The bytes `gpu`'s device holds, once its work is done, for the scene's buffer or texture
+/// `name` (its label, which names its allocations), where its backend reports its allocations
+/// (wgpu's DX12 and Vulkan backends do, its Metal and GL ones do not). Not the device's total:
+/// Bevy's own buffers grow and shrink by a few bytes from frame to frame.
+fn allocated(gpu: &Gpu, name: &str) -> Option<u64> {
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
-    gpu.device
-        .generate_allocator_report()
-        .map(|report| report.total_allocated_bytes)
+    gpu.device.generate_allocator_report().map(|report| {
+        report
+            .allocations
+            .iter()
+            .filter(|allocation| allocation.name == name)
+            .map(|allocation| allocation.size)
+            .sum()
+    })
 }
 
-/// Asserts that `gpu`'s device let go of at least `bytes` of the `held` it reported (`allocated`):
-/// `what` is freed. Where its backend reports no allocations, says that this goes unmeasured.
+/// Asserts that `gpu`'s device held at least `bytes` for the scene's `name` (`held`, from
+/// `allocated`) and holds nothing for it now: it is freed. Where its backend reports no
+/// allocations, says that this goes unmeasured.
 #[expect(
     clippy::print_stderr,
     reason = "the notice of what the backend leaves unmeasured"
 )]
-fn assert_freed(gpu: &Gpu, held: Option<u64>, bytes: u64, what: &str) {
+fn assert_freed(gpu: &Gpu, held: Option<u64>, bytes: u64, name: &str) {
     let Some(held) = held else {
         eprintln!(
-            "{:?} reports no allocations: whether {what} is freed is not measured",
+            "{:?} reports no allocations: whether \"{name}\" is freed is not measured",
             gpu.adapter.get_info().backend
         );
         return;
     };
-    let now = allocated(gpu).expect("the backend reported its allocations before");
-    let freed = held.saturating_sub(now);
     assert!(
-        freed >= bytes,
-        "{what} is freed: {freed} bytes of {held} let go"
+        held >= bytes,
+        "\"{name}\" is allocated: {held} bytes of its {bytes}"
+    );
+    assert_eq!(
+        allocated(gpu, name),
+        Some(0),
+        "\"{name}\" is freed: its {held} bytes let go"
     );
 }
 
@@ -1650,7 +1661,7 @@ fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
     }
     world.read_pixels().unwrap();
     assert!(world.take_events().is_empty());
-    let held = allocated(&gpu);
+    let held = allocated(&gpu, "big");
     assert_eq!(floats(&world.read_buffer("cells"))[0], 3.0);
 
     world.sync(&scene(false), "scene");
@@ -1671,7 +1682,7 @@ fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
         "the pass no longer runs"
     );
     // 64³ texels of 16 bytes.
-    assert_freed(&gpu, held, 64 * 64 * 64 * 16, "the texture");
+    assert_freed(&gpu, held, 64 * 64 * 64 * 16, "big");
     assert_eq!(
         world.take_events(),
         [json!({"type": "scene", "id": "box", "event": "error",
@@ -1705,7 +1716,7 @@ fn a_buffer_without_a_size_takes_the_length_of_its_new_data() {
 fn removing_the_buffer_a_models_vertices_go_to_frees_it() {
     let _turn = gpu_turn();
     let gpu = vello_like_gpu();
-    // Far more than the fox's vertices fill: its going shows in the allocator's report.
+    // Far more than the fox's vertices fill.
     const SIZE: u64 = 16 << 20;
     let scene = |with: bool| {
         let mut entities = vec![
@@ -1746,11 +1757,11 @@ fn removing_the_buffer_a_models_vertices_go_to_frees_it() {
             .any(|value| *value != 0.0),
         "the fox's vertices are written: {events:?}"
     );
-    let held = allocated(&gpu);
+    let held = allocated(&gpu, "points");
 
     world.sync(&scene(false), "scene");
     world.render();
-    assert_freed(&gpu, held, SIZE, "the buffer");
+    assert_freed(&gpu, held, SIZE, "points");
     assert_eq!(
         world.take_events(),
         [json!({"type": "scene", "id": "fox", "event": "error",
