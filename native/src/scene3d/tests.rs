@@ -1583,6 +1583,39 @@ fn compute_passes_run_each_frame_in_tree_order_from_a_buffers_initial_data() {
     );
 }
 
+/// The bytes `gpu`'s device holds once its work is done, where its backend reports its
+/// allocations (wgpu's DX12 and Vulkan backends do, its Metal and GL ones do not).
+fn allocated(gpu: &Gpu) -> Option<u64> {
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    gpu.device
+        .generate_allocator_report()
+        .map(|report| report.total_allocated_bytes)
+}
+
+/// Asserts that `gpu`'s device let go of at least `bytes` of the `held` it reported (`allocated`):
+/// `what` is freed. Where its backend reports no allocations, says that this goes unmeasured.
+#[expect(
+    clippy::print_stderr,
+    reason = "the notice of what the backend leaves unmeasured"
+)]
+fn assert_freed(gpu: &Gpu, held: Option<u64>, bytes: u64, what: &str) {
+    let Some(held) = held else {
+        eprintln!(
+            "{:?} reports no allocations: whether {what} is freed is not measured",
+            gpu.adapter.get_info().backend
+        );
+        return;
+    };
+    let now = allocated(gpu).expect("the backend reported its allocations before");
+    let freed = held.saturating_sub(now);
+    assert!(
+        freed >= bytes,
+        "{what} is freed: {freed} bytes of {held} let go"
+    );
+}
+
 #[test]
 fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
     let _turn = gpu_turn();
@@ -1609,15 +1642,6 @@ fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
         }
         document(Value::Array(entities))
     };
-    let allocated = || {
-        gpu.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
-        gpu.device
-            .generate_allocator_report()
-            .expect("the backend reports its allocations")
-            .total_allocated_bytes
-    };
     let mut world = world::World::new(&gpu, &Fault::default());
     world.sync(&scene(true), "scene");
     world.resize((160, 120));
@@ -1626,7 +1650,7 @@ fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
     }
     world.read_pixels().unwrap();
     assert!(world.take_events().is_empty());
-    let held = allocated();
+    let held = allocated(&gpu);
     assert_eq!(floats(&world.read_buffer("cells"))[0], 3.0);
 
     world.sync(&scene(false), "scene");
@@ -1647,11 +1671,7 @@ fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
         "the pass no longer runs"
     );
     // 64³ texels of 16 bytes.
-    let freed = held.saturating_sub(allocated());
-    assert!(
-        freed >= 64 * 64 * 64 * 16,
-        "the texture is freed: {freed} bytes of {held} let go"
-    );
+    assert_freed(&gpu, held, 64 * 64 * 64 * 16, "the texture");
     assert_eq!(
         world.take_events(),
         [json!({"type": "scene", "id": "box", "event": "error",
@@ -1699,15 +1719,6 @@ fn removing_the_buffer_a_models_vertices_go_to_frees_it() {
         }
         document(Value::Array(entities))
     };
-    let allocated = || {
-        gpu.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
-        gpu.device
-            .generate_allocator_report()
-            .expect("the backend reports its allocations")
-            .total_allocated_bytes
-    };
     let mut world = world::World::new(&gpu, &Fault::default());
     world.sync(&scene(true), "scene");
     world.resize((160, 120));
@@ -1735,15 +1746,11 @@ fn removing_the_buffer_a_models_vertices_go_to_frees_it() {
             .any(|value| *value != 0.0),
         "the fox's vertices are written: {events:?}"
     );
-    let held = allocated();
+    let held = allocated(&gpu);
 
     world.sync(&scene(false), "scene");
     world.render();
-    let freed = held.saturating_sub(allocated());
-    assert!(
-        freed >= SIZE,
-        "the buffer is freed: {freed} bytes of {held} let go"
-    );
+    assert_freed(&gpu, held, SIZE, "the buffer");
     assert_eq!(
         world.take_events(),
         [json!({"type": "scene", "id": "fox", "event": "error",
@@ -3284,14 +3291,22 @@ const BEVY_SETUP: world::Setup = world::Setup {
     multi_threaded_from: 0,
 };
 
-/// The picture `tree`'s scene shows with Bevy working as `setup` says, settled and a frame more:
-/// Bevy's GPU clustering leaves a new world's point and spot lights out of the frames a still
-/// scene may stop at in tests (which compile pipelines at once).
+/// The picture `tree`'s scene shows with Bevy working as `setup` says, settled, the GPU idle and
+/// two frames more. Bevy's GPU clustering takes a view's far plane from a readback of an earlier
+/// frame and, until one came back, clusters only to its first slice's depth (5 m), leaving the
+/// point and spot lights out of what lies past it. A readback comes back as wgpu finds its frame
+/// done, frames later on Metal than on DX12 or Vulkan: once the GPU is idle every one is back,
+/// the next frame hands it to the clustering and the one after clusters with it.
 fn picture_with(tree: &Tree, setup: world::Setup) -> Vec<u8> {
-    let mut world = world::World::with_setup(&vello_like_gpu(), &Fault::default(), setup);
+    let gpu = vello_like_gpu();
+    let mut world = world::World::with_setup(&gpu, &Fault::default(), setup);
     world.sync(tree, "scene");
     world.resize((160, 120));
     render_still(&mut world);
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    world.render();
     world.render();
     assert!(world.take_events().is_empty());
     pixels(&world)
