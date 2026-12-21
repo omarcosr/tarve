@@ -1,6 +1,6 @@
 {
   "name": "@tarve/documents",
-  "version": "0.17.2",
+  "version": "0.17.3",
   "description": "Document-based Tarve apps: dirty state with undo, open/save/revert, atomic autosave, crash recovery, recent files, the File menu and save-changes prompts",
   "license": "Apache-2.0",
   "keywords": [
@@ -35,7 +35,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@tarve/core": "^0.17.2"
+    "@tarve/core": "^0.17.3"
   },
   "engines": {
     "bun": ">=1.4.0",

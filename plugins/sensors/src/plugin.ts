@@ -17,7 +17,7 @@ export function createSensorsPlugin({ background = "pause" }: SensorsOptions = {
   if (background !== "pause" && background !== "run") throw new TypeError(`@tarve/plugin-sensors: background must be "pause" or "run" (got ${String(background)})`);
   return definePlugin({
     name: "@tarve/plugin-sensors",
-    version: "0.17.2",
+    version: "0.17.3",
     namespace: "sensors",
     tarvePluginApi: 1,
     root: import.meta.dirname,

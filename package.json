@@ -1,6 +1,6 @@
 {
   "name": "@tarve/core",
-  "version": "0.17.2",
+  "version": "0.17.3",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/omarcosr/tarve.git"
@@ -269,7 +269,7 @@
     }
   },
   "dependencies": {
-    "@tarve/android-runtime": "0.17.2",
+    "@tarve/android-runtime": "0.17.3",
     "esbuild": "0.25.0",
     "resedit": "3.1.0"
   }

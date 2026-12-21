@@ -274,7 +274,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       ...(icon ? { windowIcon: new NativeBytes(iconBytes(icon), undefined, true) } : {}),
       ...(identity ? { appIdentity: { id: identity.id, name: identity.name, ...(shellIcon ? { icon: shellIcon } : {}) } } : {}),
       // Without an identity, Windows names the app by its script (`process.argv[1]`), not by bun.exe.
-      ...(!identity && process.platform === "win32" ? { launch: launchCommand() } : {}),
+      ...(!identity && typeof process !== "undefined" && process.platform === "win32" ? { launch: launchCommand() } : {}),
       ...(userAgent ? { userAgent } : {}),
     };
     return identityDocument;
