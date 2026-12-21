@@ -154,8 +154,12 @@ describe("RPM packages", () => {
     expect(keys.stdout).toContain("Payload SHA256 digest: OK");
   }, 60_000);
 
-  test.skipIf(rpmlint.status !== 0)(`rpmlint finds no errors${rpmlint.status !== 0 ? " (skipped: rpmlint is not installed; dnf or apt install rpmlint)" : ""}`, () => {
-    const lint = spawnSync("rpmlint", [toolPackage().path], { encoding: "utf8" });
+  test.skipIf(rpmlint.status !== 0)(`rpmlint finds no errors but no-signature${rpmlint.status !== 0 ? " (skipped: rpmlint is not installed; dnf or apt install rpmlint)" : ""}`, () => {
+    // The package is unsigned (README: the publisher runs rpmsign --addsign), and rpmlint 2.7 reports
+    // no-signature even for a signed one under rpm 6, whose -Kv says "signature, key fingerprint".
+    const config = join(root, "rpmlint-unsigned.toml");
+    writeFileSync(config, 'Filters = [" E: no-signature$"]\n');
+    const lint = spawnSync("rpmlint", ["--config", config, toolPackage().path], { encoding: "utf8" });
     expect(lint.stdout).toContain(" 0 errors,");
     expect(lint.status).toBe(0);
     // rpmlint is a Python program that loads all of its checks first.
