@@ -239,7 +239,7 @@ jobs:
 
       # rpm, rpmlint and osslsigncode: the RPM and Authenticode signing tests run against the real tools.
       - name: Install Linux native and virtual display dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi rpm rpmlint osslsigncode
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi rpm rpmlint osslsigncode fonts-liberation
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -422,8 +422,8 @@ jobs:
             work/*.png
           retention-days: 14
 
-  # The 3D scene tests (bun run test:scene3d), which the gates leave out: each makes a GPU device
-  # and a Bevy app, minutes apiece on these runners' software GPUs (WARP, lavapipe).
+  # The 3D scene tests (bun run test:scene3d), which the gates leave out: each makes GPU devices
+  # and Bevy apps on these runners' software GPUs (WARP, lavapipe).
   scene3d:
     name: ${{ matrix.title }} 3D scene tests
     runs-on: ${{ matrix.os }}
@@ -463,8 +463,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers
 
-      # The newer WARP next to the test binary, as in the release gate (see there).
-      - name: Install WARP next to the native tests
+      # The newer WARP next to the test binary, as in the release gate (see there), and DXC: this
+      # image has no dxcompiler.dll on its PATH, and without it wgpu compiles every new Bevy app's
+      # shaders with FXC, unoptimized in a test build, about 40 s per app on WARP. DXC 1.9 or
+      # newer: this WARP refuses the pipelines of DXC 1.8.2505 (E_INVALIDARG).
+      - name: Install WARP and DXC next to the native tests
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -475,13 +478,22 @@ jobs:
           if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "unexpected WARP package hash $hash" }
           Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\warp"
           $warp = "$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll"
+          $package = "$env:RUNNER_TEMP\dxc.zip"
+          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/1.9.2609.5 -OutFile $package
+          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
+          if ($hash -ne '73CFA082245918C2CC1EC6740250EB7377E83A757B3B3A3E16E0D71535BFBFC3') { throw "unexpected DXC package hash $hash" }
+          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\dxc"
+          $dxc = "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxil.dll"
           $built = cargo test --manifest-path native/Cargo.toml --lib --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
           if (-not $tests) { throw "no native test executables" }
-          foreach ($test in $tests) { Copy-Item $warp (Split-Path $test) -Force; "WARP -> $(Split-Path $test)" }
+          foreach ($test in $tests) { Copy-Item (@($warp) + $dxc) (Split-Path $test) -Force; "WARP and DXC -> $(Split-Path $test)" }
 
       - name: 3D scene tests
+        # Not auto: a DXC that fails to load leaves the tests without D3D12 rather than with FXC.
+        env:
+          WGPU_DX12_COMPILER: dxc
         run: bun run test:scene3d
 
   # The release gate's longest steps, each in a job of its own beside it: the same app under every

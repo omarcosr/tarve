@@ -105,7 +105,10 @@ fn vello_like_gpu() -> Gpu {
 
 /// A device as `vello_like_gpu`'s, held to `limits`.
 fn gpu_with(limits: wgpu::Limits) -> Gpu {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backend_options: wgpu::BackendOptions::from_env_or_default(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .expect("a GPU adapter for the scene");
     let wanted = wgpu::Features::CLEAR_TEXTURE
