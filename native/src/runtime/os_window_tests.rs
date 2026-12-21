@@ -785,9 +785,9 @@ fn shows_through_the_host_leave_the_active_window_active() {
 
 /// `show({ activate: false })` and a `never` window's `show()` as the app sends them to the Host,
 /// after `minimize()`, `hide()` or both, and a show by another program after `hide()`: the
-/// window shows restored and the active window stays the one that was. Shown by another program
-/// minimized or maximized, or opened hidden, the window stays as it was shown, and `hide()`,
-/// `minimize()` and `maximize` act on it. Does nothing unless
+/// window shows restored, not activated. Shown by another program minimized or maximized, or
+/// opened hidden, the window stays as it was shown, and `hide()`, `minimize()` and `maximize`
+/// act on it. Does nothing unless
 /// `shows_through_the_host_leave_the_active_window_active` runs it.
 #[cfg(target_os = "windows")]
 #[test]
@@ -871,6 +871,9 @@ fn the_host_shows_windows_without_activating_them() {
     };
     let visible = |hwnd: HWND| unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 };
     let iconic = |hwnd: HWND| unsafe { IsIconic(hwnd) != 0 };
+    // Not whether `other` stays active: where no user input locks the foreground (CI's
+    // session), another program's window may take it meanwhile.
+    let active = |hwnd: HWND| unsafe { GetActiveWindow() == hwnd };
     let send = |id: &str, action: &str, activate: bool| {
         let command = Command::Window {
             action: action.into(),
@@ -953,7 +956,7 @@ fn the_host_shows_windows_without_activating_them() {
         pump_until(&mut event_loop, &mut host, "shown and restored", |_| {
             visible(window) && !iconic(window)
         });
-        if unsafe { GetActiveWindow() } != other {
+        if active(window) {
             activated.push(format!("{id} after {before:?}, activate: {activate}"));
         }
     }
@@ -968,7 +971,7 @@ fn the_host_shows_windows_without_activating_them() {
         pump_until(&mut event_loop, &mut host, "drawn again", |host| {
             app(host, id).is_some_and(|app| !app.parked)
         });
-        if unsafe { GetActiveWindow() } != other {
+        if active(window) {
             activated.push(format!("{id} shown by another program"));
         }
         send(id, "hide", true);
@@ -999,7 +1002,7 @@ fn the_host_shows_windows_without_activating_them() {
         pump_until(&mut event_loop, &mut host, "restored by show()", |_| {
             visible(window) && !iconic(window)
         });
-        if unsafe { GetActiveWindow() } != other {
+        if active(window) {
             activated.push(format!("{id} shown minimized by another program"));
         }
     }
@@ -1021,7 +1024,7 @@ fn the_host_shows_windows_without_activating_them() {
         |host| app(host, "never").is_some_and(|app| !app.parked),
     );
     let shown_maximized = (visible(never), zoomed(never));
-    if unsafe { GetActiveWindow() } != other {
+    if active(never) {
         activated.push("never shown maximized by another program".into());
     }
     // Opened hidden, then shown by another program: minimize() and maximize keep it shown, and
@@ -1045,7 +1048,7 @@ fn the_host_shows_windows_without_activating_them() {
         pump_until(&mut event_loop, &mut host, "taken in", |host| {
             app(host, id).is_some_and(|app| app.winit_shown)
         });
-        if unsafe { GetActiveWindow() } != other {
+        if active(window) {
             activated.push(format!("{id} shown by another program"));
         }
         send(id, "minimize", true);
