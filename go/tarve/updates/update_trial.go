@@ -260,16 +260,30 @@ func watchdogRuns(executable string) bool {
 	return !free && err == nil
 }
 
+// watchdogCloseSteps is how long an install waits for a watchdog to let go of the lock, in steps of
+// 100 ms (600: 60 s): twice the 300 steps a watchdog waits for its parent before it reads the
+// record, the longest it holds the lock beside another install's record (watchdogScript). Counted
+// in steps as that wait is, it stretches as that one does on a loaded machine. As update-trial.ts.
+const watchdogCloseSteps = 600
+
 // waitWhileWatchdogRuns waits while a watchdog holds the lock of executable's update, rewriting the
 // heartbeat every second meanwhile, as an install holding the update files does (copyFlushed); it
-// returns at once when the lock is free or cannot be checked, as when none runs (watchdogRuns).
-func waitWhileWatchdogRuns(executable string) {
+// returns at once when the lock is free or cannot be checked, as when none runs (watchdogRuns). An
+// error when one still holds it after watchdogCloseSteps. A heartbeat it cannot rewrite does not
+// end the wait: while the lock is held a start goes by whether the heartbeat is there, not by its
+// age (resumeUpdateTrial).
+func waitWhileWatchdogRuns(executable string) error {
+	files := updateFiles(executable)
 	for i := 1; watchdogRuns(executable); i++ {
+		if i > watchdogCloseSteps {
+			return fmt.Errorf("%s is still held after %d s, longer than the watchdog of an earlier update holds it while it closes: the update was undone, install it again later", filepath.Base(files.lock), watchdogCloseSteps/10)
+		}
 		time.Sleep(100 * time.Millisecond)
 		if i%10 == 0 {
-			os.WriteFile(updateFiles(executable).alive, nil, 0o644)
+			os.WriteFile(files.alive, nil, 0o644)
 		}
 	}
+	return nil
 }
 
 // endTrial ends a trial nothing can finish, keeping the executable in place: it drops the new build

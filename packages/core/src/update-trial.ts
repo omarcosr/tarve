@@ -236,28 +236,41 @@ export function watchdogRuns(executable: string): boolean {
   }
 }
 
-// Opens the lock as a watchdog's Request-Launch does every 100 ms, rewriting the heartbeat every
-// second, until that no longer fails with ERROR_SHARING_VIOLATION (32): no watchdog holds it.
+/**
+ * How long an install waits for a watchdog to let go of the lock, in steps of 100 ms (600: 60 s):
+ * twice the 300 steps a watchdog waits for its parent before it reads the record, the longest it
+ * holds the lock beside another install's record (watchdogScript). Counted in steps as that wait
+ * is, it stretches as that one does on a loaded machine.
+ */
+const WATCHDOG_CLOSE_STEPS = 600;
+
+// Check the lock as a watchdog's Request-Launch and request_launch do every 100 ms, rewriting the
+// heartbeat every second: exit 0 once no watchdog holds it (on Windows, opening it no longer fails
+// with ERROR_SHARING_VIOLATION, 32), 1 while one still holds it after WATCHDOG_CLOSE_STEPS.
 const WINDOWS_LOCK_WAIT = "for ($i = 1; ; $i++) { " +
   "try { [IO.File]::Open($env:TARVE_UPDATE_LOCK, 'OpenOrCreate', 'ReadWrite', 'ReadWrite').Dispose(); exit 0 } catch { if (($_.Exception.InnerException.HResult -band 0xFFFF) -ne 32) { exit 0 } }; " +
-  "Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { try { [IO.File]::WriteAllText($env:TARVE_UPDATE_ALIVE, '') } catch {} } }";
+  `if ($i -gt ${WATCHDOG_CLOSE_STEPS}) { exit 1 }; Start-Sleep -Milliseconds 100; if ($i % 10 -eq 0) { try { [IO.File]::WriteAllText($env:TARVE_UPDATE_ALIVE, '') } catch {} } }`;
+// "$1" is the lock, "$2" the heartbeat; `true` and not `:`, a special built-in whose failing
+// redirection would end the shell.
+const LINUX_LOCK_WAIT = `i=1; until flock -n -s "$1" true; do [ $i -le ${WATCHDOG_CLOSE_STEPS} ] || exit 1; sleep 0.1; [ $((i % 10)) -ne 0 ] || true > "$2"; i=$((i+1)); done`;
 
 /**
  * Waits while a watchdog holds the lock of `executable`'s update, rewriting the heartbeat every
  * second meanwhile, as an install holding the update files does (copyDurably); returns at once when
- * the lock is free or cannot be checked, as when none runs (watchdogRuns). flock or PowerShell
- * waits: txiki.js cannot block its main thread.
+ * the lock is free or cannot be checked, as when none runs (watchdogRuns). Throws when one still
+ * holds it after WATCHDOG_CLOSE_STEPS. A heartbeat it cannot rewrite does not end the wait: while
+ * the lock is held a start goes by whether the heartbeat is there, not by its age
+ * (resumeUpdateTrial). A shell or PowerShell waits: txiki.js cannot block its main thread.
  */
 export function waitWhileWatchdogRuns(executable: string): void {
+  if (!watchdogRuns(executable)) return;
   const { lock, alive } = updateFiles(executable);
-  if (process.platform === "win32") {
-    if (watchdogRuns(executable)) {
-      spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LOCK_WAIT], { stdio: "ignore", windowsHide: true, env: { ...process.env, TARVE_UPDATE_LOCK: lock, TARVE_UPDATE_ALIVE: alive } });
-    }
-    return;
+  const waited = process.platform === "win32"
+    ? spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LOCK_WAIT], { stdio: "ignore", windowsHide: true, env: { ...process.env, TARVE_UPDATE_LOCK: lock, TARVE_UPDATE_ALIVE: alive } })
+    : spawnSync("/bin/sh", ["-c", LINUX_LOCK_WAIT, "sh", lock, alive], { stdio: "ignore" });
+  if (waited.status === 1) {
+    throw new Error(`${basename(lock)} is still held after ${WATCHDOG_CLOSE_STEPS / 10} s, longer than the watchdog of an earlier update holds it while it closes: the update was undone, install it again later`);
   }
-  // Up to a second at a time: 1 while a watchdog still holds it, 0 once it let go.
-  while (spawnSync("flock", ["-w", "1", "-s", lock, "true"], { stdio: "ignore" }).status === 1) writeFileSync(alive, "");
 }
 
 /**

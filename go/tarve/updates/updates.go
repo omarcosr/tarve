@@ -988,9 +988,10 @@ func shellString(value string) string {
 // holdUpdateFiles), puts its watchdog script in place, keeps the running executable as `<exe>.old`
 // (a hard link, or a copy) and stages the new one as `<exe>.update-new`, all flushed to disk, then
 // starts the watchdog (watchdogScript) for when this process exits, once the watchdog of the trial
-// before, should it still be closing, has let go of the lock; the same steps and files as
-// @tarve/core's installUpdate with `rollback`. Should any step fail, the trial is undone and the
-// error returned; should the process be cut short, the next start finishes the trial or ends it.
+// before, should it still be closing, has let go of the lock (waitWhileWatchdogRuns); the same
+// steps and files as @tarve/core's installUpdate with `rollback`. Should any step fail, the trial is
+// undone and the error returned, unless a watchdog of the trial before ended it meanwhile; should
+// the process be cut short, the next start finishes the trial or ends it.
 func installWithRollback(file, executable string, args []string, options InstallUpdateOptions) (err error) {
 	timeout := options.RollbackTimeout
 	if timeout == 0 {
@@ -1020,9 +1021,9 @@ func installWithRollback(file, executable string, args []string, options Install
 		os.Remove(script)
 		return err
 	}
-	staged := false
+	staged, ended := false, false
 	defer func() {
-		if err == nil {
+		if err == nil || ended {
 			return
 		}
 		os.Remove(files.trial)
@@ -1060,9 +1061,19 @@ func installWithRollback(file, executable string, args []string, options Install
 			return err
 		}
 	}
-	// The record is this install's, so a watchdog holding the lock is the previous trial's, closing:
-	// it has started its launches, and one handed to it now would never start.
-	waitWhileWatchdogRuns(executable)
+	// A watchdog holding the lock beside this record is one of the trial before: closing, it has
+	// started its launches, and one handed to it now would never start. Another one of that trial
+	// that takes the lock meanwhile finds this record not its own and ends this trial (watchdogScript),
+	// leaving nothing of this install's to launch or undo.
+	if err := waitWhileWatchdogRuns(executable); err != nil {
+		return err
+	}
+	record, _ := os.ReadFile(files.trial)
+	_, missing := os.Stat(files.fresh)
+	ended = string(record) != digest+"\n" || missing != nil
+	if ended {
+		return fmt.Errorf("the watchdog of an earlier update of %s ended this update's trial while the install waited for it to close: install it again", filepath.Base(executable))
+	}
 	directory, _ := os.Getwd()
 	if err := launchWatchdog(executable, args, directory); err != nil {
 		return err

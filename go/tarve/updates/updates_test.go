@@ -924,25 +924,29 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 		t.Fatalf("orphans: launches left %v", left)
 	}
 
+	// lockedApp puts the app at 1.0.1 in folder, its update lock held from another process as a
+	// watchdog holds it until the result is called.
+	lockedApp := func(folder string) (string, func()) {
+		exe := filepath.Join(dir, folder, "App"+suffix)
+		os.MkdirAll(filepath.Dir(exe), 0o755)
+		previous, _ := os.ReadFile(builtAs("1.0.1"))
+		os.WriteFile(exe, previous, 0o755)
+		os.WriteFile(filepath.Join(dir, folder, "log.txt"), nil, 0o644)
+		if runtime.GOOS == "windows" {
+			return exe, windowsHolding(t, updateFiles(exe).lock, "None")
+		}
+		return exe, holding(t, "flock", "-x", updateFiles(exe).lock, "sh", "-c", "echo held; cat >/dev/null")
+	}
+
 	// An update installed while the previous trial's watchdog closes waits for it to let go of the
 	// lock, then is tried under a watchdog of its own. That watchdog, its record and heartbeat gone,
 	// still holds the lock through its last flush.
-	exe = filepath.Join(dir, "closing watchdog", "App"+suffix)
-	os.MkdirAll(filepath.Dir(exe), 0o755)
-	previous, _ := os.ReadFile(builtAs("1.0.1"))
-	os.WriteFile(exe, previous, 0o755)
-	os.WriteFile(filepath.Join(dir, "closing watchdog", "log.txt"), nil, 0o644)
+	exe, release = lockedApp("closing watchdog")
 	files = updateFiles(exe)
-	if runtime.GOOS == "windows" {
-		release = windowsHolding(t, files.lock, "None")
-	} else {
-		release = holding(t, "flock", "-x", files.lock, "sh", "-c", "echo held; cat >/dev/null")
-	}
 	start(appArgs("closing watchdog"), "TARVE_GO_UPDATE_APP=1")
 	waitFor("the update staged", func() bool { _, err := os.Stat(files.fresh); return err == nil }, 60*time.Second)
 	staged, err := os.Stat(files.alive)
 	if err != nil {
-		release()
 		t.Fatal(err)
 	}
 	// Waiting, the install keeps its heartbeat; a watchdog started at once hands its launch to the closing one.
@@ -962,6 +966,47 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(files.bad); string(got) != sha(builtAs("1.0.3"))+"\n" {
 		t.Fatalf("closing watchdog: .update-bad holds %q", got)
+	}
+
+	// An update installed while the lock stays held longer than a watchdog closes in (one frozen
+	// while it closes, or another process holding it) is undone, and the install fails without
+	// launching a watchdog.
+	exe, release = lockedApp("lock kept")
+	start(appArgs("lock kept"), "TARVE_GO_UPDATE_APP=1")
+	waitFor("the install's error", func() bool { return strings.Contains(logOf("lock kept"), "error") }, 150*time.Second)
+	release()
+	if log := logOf("lock kept"); !strings.HasPrefix(log, "1.0.1\nerror "+filepath.Base(updateFiles(exe).lock)+" is still held after") || !same(exe, "1.0.1") {
+		t.Fatalf("lock kept: log %q", log)
+	}
+	gone(exe, "trial", "fresh", "alive", "watchdog", "old")
+
+	// An update whose trial a watchdog of the trial before ends while the install waits for the lock
+	// fails without launching its watchdog.
+	exe, release = lockedApp("ended while waiting")
+	files = updateFiles(exe)
+	exited := start(appArgs("ended while waiting"), "TARVE_GO_UPDATE_APP=1")
+	waitFor("the update staged", func() bool { _, err := os.Stat(files.fresh); return err == nil }, 60*time.Second)
+	if staged, err = os.Stat(files.alive); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the install's heartbeat", func() bool {
+		info, err := os.Stat(files.alive)
+		return err == nil && info.ModTime().After(staged.ModTime())
+	}, 60*time.Second)
+	// Waiting: as a second watchdog of the trial before does once it holds the lock and finds a record not its own.
+	for _, path := range []string{files.fresh, files.watchdog, files.trial} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release()
+	select {
+	case code := <-exited:
+		if log := logOf("ended while waiting"); code == 0 || !strings.Contains(log, "ended this update's trial while the install waited for it to close") || !same(exe, "1.0.1") {
+			t.Fatalf("ended while waiting: exit code %d, log %q", code, log)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("ended while waiting: the install still runs")
 	}
 
 	// A trial nothing can finish ends at the next start, which says why and keeps the build in place.
@@ -1042,7 +1087,7 @@ func TestUpdateRollbackEndToEnd(t *testing.T) {
 }
 
 // holding runs name with args, which writes a line once it holds what it holds, and returns what
-// lets it go.
+// lets it go; the test lets it go at the latest when it ends, failed or not.
 func holding(t *testing.T, name string, args ...string) func() {
 	t.Helper()
 	command := exec.Command(name, args...)
@@ -1051,13 +1096,18 @@ func holding(t *testing.T, name string, args ...string) func() {
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			stdin.Close()
+			command.Wait()
+		})
+	}
+	t.Cleanup(release)
 	if _, err := stdout.Read(make([]byte, 1)); err != nil {
 		t.Fatalf("%s ended before it held anything: %v", name, err)
 	}
-	return func() {
-		stdin.Close()
-		command.Wait()
-	}
+	return release
 }
 
 // windowsHolding opens path from another process on Windows, sharing share (a FileShare name), and

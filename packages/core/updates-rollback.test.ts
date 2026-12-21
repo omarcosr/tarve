@@ -458,16 +458,22 @@ describe("updates end to end", () => {
     expect(launchesIn(exe)).toEqual([]);
   }, 120_000);
 
-  test("an update installed while the previous trial's watchdog closes waits for it to let go of the lock, then is tried under a watchdog of its own", async () => {
-    const folder = join(root, "closing watchdog");
+  /** The app at 1.0.1 in a folder of its own, its update lock held from another process as a watchdog holds it, until the result is called. */
+  async function lockedApp(name: string): Promise<{ folder: string; exe: string; release: () => Promise<void> }> {
+    const folder = join(root, name);
     const exe = join(folder, `App${suffix}`);
     mkdirSync(folder, { recursive: true });
     copyFileSync(builtAs("1.0.1"), exe);
+    writeFileSync(join(folder, "log.txt"), "");
+    const { lock } = updateFiles(exe);
+    return { folder, exe, release: await (windows ? windowsHolding(lock, "None") : holding("flock", ["-x", lock, "sh", "-c", "echo held; cat >/dev/null"])) };
+  }
+
+  test("an update installed while the previous trial's watchdog closes waits for it to let go of the lock, then is tried under a watchdog of its own", async () => {
+    // The watchdog of the trial before, its record and heartbeat gone, still holding the lock through its last flush.
+    const { folder, exe, release } = await lockedApp("closing watchdog");
     const files = updateFiles(exe);
     const log = join(folder, "log.txt");
-    writeFileSync(log, "");
-    // The watchdog of the trial before, its record and heartbeat gone, still holding the lock through its last flush.
-    const release = await (windows ? windowsHolding(files.lock, "None") : holding("flock", ["-x", files.lock, "sh", "-c", "echo held; cat >/dev/null"]));
     let handed: string[];
     try {
       spawn(exe, appArgs("closing watchdog"), { stdio: "ignore", cwd: folder });
@@ -485,6 +491,42 @@ describe("updates end to end", () => {
     expect(readFileSync(log, "utf8")).toBe("1.0.1\n1.0.3\n1.0.1\ncurrent\n");
     expect(same(exe, builtAs("1.0.1"))).toBe(true);
     expect(readFileSync(files.bad, "utf8")).toBe(`${sha(builtAs("1.0.3"))}\n`);
+  }, 120_000);
+
+  test("an update installed while the lock stays held longer than a watchdog closes in is undone, and the install throws without launching a watchdog", async () => {
+    // A watchdog frozen while it closes, or another process holding the lock.
+    const { folder, exe, release } = await lockedApp("lock kept");
+    let stderr: string;
+    try {
+      stderr = await stderrOf("lock kept", {});
+    } finally {
+      await release();
+    }
+    expect(stderr).toContain(`${basename(updateFiles(exe).lock)} is still held after`);
+    expect(readFileSync(join(folder, "log.txt"), "utf8")).toBe("1.0.1\n");
+    expect(same(exe, builtAs("1.0.1"))).toBe(true);
+    for (const file of ["trial", "fresh", "alive", "watchdog", "old"] as const) expect(existsSync(updateFiles(exe)[file])).toBe(false);
+  }, 180_000);
+
+  test("an update whose trial a watchdog of the trial before ends while the install waits for the lock fails without launching its watchdog", async () => {
+    const { folder, exe, release } = await lockedApp("ended while waiting");
+    const files = updateFiles(exe);
+    const child = spawn(exe, appArgs("ended while waiting"), { stdio: ["ignore", "ignore", "pipe"], cwd: folder });
+    let stderr = "";
+    child.stderr!.on("data", data => stderr += data);
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    try {
+      await until(() => existsSync(files.fresh));
+      const staged = statSync(files.alive).mtimeMs;
+      await until(() => statSync(files.alive).mtimeMs > staged);
+      // Waiting: as a second watchdog of the trial before does once it holds the lock and finds a record not its own.
+      for (const path of [files.fresh, files.watchdog, files.trial]) rmSync(path);
+    } finally {
+      await release();
+    }
+    expect(await exited).not.toBe(0);
+    expect(stderr).toContain("ended this update's trial while the install waited for it to close");
+    expect(same(exe, builtAs("1.0.1"))).toBe(true);
   }, 120_000);
 
   /** Starts the app installed in `folder` with `env` added, and resolves its stderr once it exits. */

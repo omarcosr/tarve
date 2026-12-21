@@ -915,9 +915,10 @@ export function watchdogScript(executable: string, sha256: string, timeoutMs: nu
  * files, holdUpdateFiles), puts its watchdog script in place, keeps the running executable as
  * `<exe>.old` (a hard link, or a copy) and stages the new one as `<exe>.update-new`, all flushed
  * to disk, then starts the watchdog (watchdogScript) for when this process exits, once the watchdog
- * of the trial before, should it still be closing, has let go of the lock. Should any step fail,
- * the trial is undone and the error thrown; should the process be cut short, the next start
- * finishes the trial or ends it (update-trial.ts).
+ * of the trial before, should it still be closing, has let go of the lock (waitWhileWatchdogRuns).
+ * Should any step fail, the trial is undone and the error thrown, unless a watchdog of the trial
+ * before ended it meanwhile; should the process be cut short, the next start finishes the trial or
+ * ends it (update-trial.ts).
  */
 function installWithRollback(file: string, executable: string, options: InstallUpdateOptions): void {
   const timeoutMs = typeof options.rollback === "object" ? options.rollback.timeoutMs ?? DEFAULT_TRIAL_MS : DEFAULT_TRIAL_MS;
@@ -938,7 +939,7 @@ function installWithRollback(file: string, executable: string, options: InstallU
     rmSync(script, { force: true });
     throw error;
   }
-  let staged = false;
+  let staged = false, ended = false;
   try {
     renameSync(script, files.watchdog);
     syncDirectory(dirname(executable));
@@ -953,11 +954,20 @@ function installWithRollback(file: string, executable: string, options: InstallU
     move(file, files.fresh, files.alive);
     staged = true;
     if (process.platform !== "win32") chmodSync(files.fresh, 0o755);
-    // The record is this install's, so a watchdog holding the lock is the previous trial's, closing:
-    // it has started its launches, and one handed to it now would never start.
+    // A watchdog holding the lock beside this record is one of the trial before: closing, it has
+    // started its launches, and one handed to it now would never start. Another one of that trial
+    // that takes the lock meanwhile finds this record not its own and ends this trial (watchdogScript),
+    // leaving nothing of this install's to launch or undo.
     waitWhileWatchdogRuns(executable);
+    let record = "";
+    try {
+      record = readFileSync(files.trial, "utf8");
+    } catch {}
+    ended = record !== `${sha256}\n` || !existsSync(files.fresh);
+    if (ended) throw new Error(`The watchdog of an earlier update of ${basename(executable)} ended this update's trial while the install waited for it to close: install it again`);
     launchWatchdog(executable, options.args ?? process.argv.slice(2), process.cwd());
   } catch (error) {
+    if (ended) throw error;
     rmSync(files.trial, { force: true });
     try {
       if (staged) renameSync(files.fresh, file);
