@@ -397,9 +397,10 @@ jobs:
       - name: Full release gate
         env:
           TARVE_SMOKE_FORCED_WGPU: "0"
-          # smoke:runtime-parity, smoke:txiki-shims, smoke:plugin-sensors, smoke:headless-runtimes and
-          # test:plugins run beside this job (windows-x64-runtimes, windows-x64-headless-runtimes, plugins).
-          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:runtime-parity,smoke:txiki-shims,smoke:plugin-sensors,test:scene3d,test:plugins
+          # smoke:runtime-parity, smoke:txiki-shims, smoke:plugin-sensors, smoke:headless-runtimes,
+          # smoke:ui-extra-runtimes and test:plugins run beside this job (windows-x64-runtimes,
+          # windows-x64-headless-runtimes, plugins), the last three on the wasm job's WebAssembly runtime.
+          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:ui-extra-runtimes,smoke:runtime-parity,smoke:txiki-shims,smoke:plugin-sensors,test:scene3d,test:plugins
           # No one works on the runner: windows may take the foreground, so the
           # accessibility smoke (keyboard focus) runs too.
           TARVE_BACKGROUND: "0"
