@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_camera"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2024"
 publish = false
 description = "Native library of @tarve/plugin-camera: Media Foundation, PipeWire/V4L2 and Camera2 capture with a C ABI"

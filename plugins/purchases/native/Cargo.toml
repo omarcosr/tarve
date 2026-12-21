@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_purchases"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2021"
 publish = false
 description = "Native library of @tarve/plugin-purchases: Windows.Services.Store on Windows, the Play Billing bridge on Android"

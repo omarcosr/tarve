@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-camera",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Cameras for Tarve apps: list, live preview into <surface>, photos with EXIF orientation and H.264 recording (Media Foundation, PipeWire/V4L2, Camera2)",
   "license": "Apache-2.0",
   "keywords": [
@@ -41,7 +41,7 @@
     "lint": "cargo clippy --manifest-path native/Cargo.toml --target-dir native/target --all-targets -- -D warnings"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.0"
+    "@tarve/core": "^0.17.1"
   },
   "engines": {
     "bun": ">=1.4.0",

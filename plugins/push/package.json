@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-push",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Remote push notifications for Tarve apps: Firebase Cloud Messaging on Android, the Windows Push Notification Service for packaged Windows apps",
   "license": "Apache-2.0",
   "keywords": [
@@ -46,7 +46,7 @@
     "smoke:android": "bun scripts/android-smoke.ts"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.0"
+    "@tarve/core": "^0.17.1"
   },
   "engines": {
     "bun": ">=1.4.0",

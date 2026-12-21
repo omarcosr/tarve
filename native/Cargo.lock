@@ -6233,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "tarve_native"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "accesskit 0.25.0",
  "accesskit_android",

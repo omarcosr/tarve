@@ -1,6 +1,6 @@
 {
   "name": "@tarve/plugin-video-render",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Render a Tarve view to an MP4 (H.264) or WebM video: offscreen, at a fixed size, scale and frame rate, on a deterministic clock",
   "license": "Apache-2.0",
   "keywords": [
@@ -46,8 +46,8 @@
     "example": "bun example/intro.tsx"
   },
   "peerDependencies": {
-    "@tarve/core": "^0.17.0",
-    "@tarve/headless": "^0.17.0"
+    "@tarve/core": "^0.17.1",
+    "@tarve/headless": "^0.17.1"
   },
   "engines": {
     "bun": ">=1.4.0",

@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "tarve_plugin_sensors"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "async-io",
  "event-listener",

@@ -2,6 +2,15 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte`, `@tarve/mcp` and the official plugins (`@tarve/plugin-*`) are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## 0.17.1 — 2026-12-21
+
+0.17.0 was tagged and released on GitHub but never reached npm: the registry refused `@tarve/core` (213 MB) as too large. 0.17.1 is 0.17.0 with the package split below.
+
+### Changed
+
+- The Android runtimes (`<abi>/libtarve_native.so`) ship in a new package, `@tarve/android-runtime`, which `@tarve/core` depends on at its exact version: `npm install @tarve/core` still installs them, and `tarve build --target android` and `tarve doctor` find them there (or in a checkout's `native/android`, or in `TARVE_ANDROID_NATIVE`, which `tarve doctor` now honours too). Code that read `node_modules/@tarve/core/native/android` directly must read `@tarve/android-runtime` instead.
+- Releases refuse any package tarball of 180,000,000 bytes or more before publishing, and CI checks the packed `@tarve/core` against the same limit.
+
 ## 0.17.0 — 2026-12-21
 
 ### Changed (breaking)

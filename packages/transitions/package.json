@@ -1,6 +1,6 @@
 {
   "name": "@tarve/transitions",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Shared-element and content transitions for Tarve apps: elements that morph between views, cross-fades, slides and scales between keyed children, and a @tarve/router adapter",
   "license": "Apache-2.0",
   "keywords": [
@@ -35,8 +35,8 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@tarve/core": "^0.17.0",
-    "@tarve/router": "^0.17.0"
+    "@tarve/core": "^0.17.1",
+    "@tarve/router": "^0.17.1"
   },
   "peerDependenciesMeta": {
     "@tarve/router": {

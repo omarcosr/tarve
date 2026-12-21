@@ -1,6 +1,6 @@
 [package]
 name = "tarve_plugin_audio_capture"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2024"
 publish = false
 description = "Native library of @tarve/plugin-audio-capture: microphone capture (WASAPI, PulseAudio/PipeWire, AAudio)"
