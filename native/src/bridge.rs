@@ -15,15 +15,20 @@ use winit::event_loop::EventLoopProxy;
 #[cfg(target_os = "windows")]
 mod wake_pipe {
     use std::{
+        collections::hash_map::RandomState,
+        hash::BuildHasher,
         ptr,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            OnceLock,
+            atomic::{AtomicU64, Ordering},
+        },
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-            ERROR_PIPE_LISTENING, GetLastError, INVALID_HANDLE_VALUE,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+            ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
         },
-        Storage::FileSystem::{PIPE_ACCESS_DUPLEX, WriteFile},
+        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, WriteFile},
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT,
             PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -31,6 +36,71 @@ mod wake_pipe {
     };
 
     static NEXT_PIPE_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// Copies of this library loaded side by side each count from 1: a random value of their
+    /// own tells their names apart.
+    pub(super) fn pipe_name(kind: &str, id: u64) -> String {
+        static COPY: OnceLock<u64> = OnceLock::new();
+        let copy = *COPY.get_or_init(|| RandomState::new().hash_one(()));
+        format!(
+            r"\\.\pipe\tarve-{kind}-{}-{copy:016x}-{id}",
+            std::process::id()
+        )
+    }
+
+    /// A local pipe of one instance, named for `kind`, that this process created first: its
+    /// handle and name, or the Windows error.
+    pub(super) fn create_pipe(
+        kind: &str,
+        open_mode: u32,
+        pipe_mode: u32,
+        buffer: u32,
+    ) -> Result<(HANDLE, String), u32> {
+        create_pipe_from(
+            kind,
+            || NEXT_PIPE_ID.fetch_add(1, Ordering::Relaxed),
+            open_mode,
+            pipe_mode,
+            buffer,
+        )
+    }
+
+    /// `create_pipe` with the ids `next_id` gives: a name taken already (by another process, or
+    /// by chance) moves it on to the next.
+    pub(super) fn create_pipe_from(
+        kind: &str,
+        mut next_id: impl FnMut() -> u64,
+        open_mode: u32,
+        pipe_mode: u32,
+        buffer: u32,
+    ) -> Result<(HANDLE, String), u32> {
+        let mut error = 0;
+        for _ in 0..64 {
+            let name = pipe_name(kind, next_id());
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated name; the handle is checked below.
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    open_mode | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    pipe_mode | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    buffer,
+                    buffer,
+                    0,
+                    ptr::null(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok((handle, name));
+            }
+            error = unsafe { GetLastError() };
+            if error != ERROR_ACCESS_DENIED && error != ERROR_PIPE_BUSY {
+                break;
+            }
+        }
+        Err(error)
+    }
 
     pub struct WakePipe {
         handle: usize,
@@ -40,27 +110,13 @@ mod wake_pipe {
 
     impl WakePipe {
         pub fn new() -> Result<Self, String> {
-            let id = NEXT_PIPE_ID.fetch_add(1, Ordering::Relaxed);
-            let name = format!(r"\\.\pipe\tarve-events-{}-{id}", std::process::id());
-            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    wide.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    1,
-                    64,
-                    64,
-                    0,
-                    ptr::null(),
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(format!(
-                    "Could not create native event wake pipe: {}",
-                    unsafe { GetLastError() }
-                ));
-            }
+            let (handle, name) = create_pipe(
+                "events",
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+                64,
+            )
+            .map_err(|error| format!("Could not create native event wake pipe: {error}"))?;
             Ok(Self {
                 handle: handle as usize,
                 name,

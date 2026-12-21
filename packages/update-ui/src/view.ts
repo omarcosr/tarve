@@ -1,4 +1,4 @@
-import { Button, Column, Markdown, Progress, Row, Scroll, Select, Spinner, Switch, Text, View, Window, theme, type ButtonVariant, type ThemeChoice, type VNode } from "@tarve/core";
+import { Button, Column, Markdown, Progress, Row, Scroll, Select, Spinner, Switch, Text, View, Window, component, onCleanup, rerender, theme, type ButtonVariant, type ThemeChoice, type VNode } from "@tarve/core";
 import { jsx, type Child } from "@tarve/core/jsx-runtime";
 import { DAY, HOUR } from "./settings";
 import type { Updater, UpdaterState } from "./updater";
@@ -137,10 +137,29 @@ function pageOf(updater: Updater, state: UpdaterState, id: string): VNode {
   }
 }
 
-/** What the updater shows: checking, a new version with its notes, progress, ready to install, errors, the launch outcome. */
-export function UpdateView({ updater, id = "update" }: UpdateViewProps): VNode {
-  return pageOf(updater, updater.state, id);
+/**
+ * `view` as a component that renders again when its updater's state or settings change, in any
+ * window showing it (an app with `renderAfterHandlers: false` included).
+ */
+function followingUpdater<P extends { updater: Updater }>(view: (props: P) => VNode): (props: P) => VNode {
+  return component<P>(first => {
+    const renderAgain = rerender();
+    let followed = first.updater;
+    let unsubscribe = followed.subscribe(renderAgain);
+    onCleanup(() => unsubscribe());
+    return props => {
+      if (props.updater !== followed) {
+        unsubscribe();
+        followed = props.updater;
+        unsubscribe = followed.subscribe(renderAgain);
+      }
+      return view(props);
+    };
+  });
 }
+
+/** What the updater shows: checking, a new version with its notes, progress, ready to install, errors, the launch outcome. */
+export const UpdateView = followingUpdater<UpdateViewProps>(({ updater, id = "update" }) => pageOf(updater, updater.state, id));
 
 /** The update window's view (`app.openWindow`). */
 export function updateWindow(updater: Updater, options: { title?: string; width?: number; height?: number; theme?: ThemeChoice }): () => VNode {
@@ -175,7 +194,7 @@ export interface UpdateSettingsProps {
 }
 
 /** The user's update settings: automatic checks, how often, and Check Now with the last check's time. */
-export function UpdateSettings({ updater, id = "update-settings", intervals = CHECK_INTERVALS }: UpdateSettingsProps): VNode {
+export const UpdateSettings = followingUpdater<UpdateSettingsProps>(({ updater, id = "update-settings", intervals = CHECK_INTERVALS }) => {
   const settings = updater.settings;
   const options = intervals.map(interval => ({ value: String(interval.ms), label: interval.label }));
   if (!intervals.some(interval => interval.ms === settings.checkInterval)) {
@@ -218,4 +237,4 @@ export function UpdateSettings({ updater, id = "update-settings", intervals = CH
       }),
     ],
   });
-}
+});

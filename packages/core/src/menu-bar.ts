@@ -1,7 +1,7 @@
 import { jsx, type BaseProps, type Child, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Column, Icon, Pressable, Row, Text, View } from "./components";
 import { theme } from "./theme";
-import { currentRenderScope, logicalArrow, renderDirection, scopedState } from "./render-scope";
+import { currentRenderScope, logicalArrow, renderDirection, requestRender, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
 import type { EditMenuAction, Style } from "./protocol";
 
@@ -136,19 +136,25 @@ const itemStyle: Style = {
  */
 export function AppMenuBar({ id = "menubar", items: given, onSelect, style, ...props }: AppMenuBarProps): VNode {
   const items = expandMenuRoles(given, runEditAction);
-  const state = menuBarState(id);
+  const scope = currentRenderScope();
+  const state = menuBarState(id, scope);
   // Right-to-left, the bar runs from the right, menus hang from their item's right edge,
   // submenus open to the left and Left/Right swap.
   const direction = renderDirection(style?.textDirection);
   const rtl = direction === "rtl";
-  const close = () => { state.open = null; state.sub = null; };
+  const show = (open: number | null, sub: number | null) => {
+    if (state.open === open && state.sub === sub) return;
+    state.open = open;
+    state.sub = sub;
+    requestRender(scope);
+  };
+  const close = () => show(null, null);
   const tops = entries(items).filter(({ item }) => item.type !== "separator") as Array<{ item: Entry; index: number }>;
   const openAt = (position: number, focusFirst: boolean) => {
     const next = tops[(position + tops.length) % tops.length];
     if (!next) return;
     if (!next.item.items?.length) { close(); focus(`${id}-menu-${next.index}`); return; }
-    state.open = next.index;
-    state.sub = null;
+    show(next.index, null);
     if (focusFirst) {
       const first = entries(next.item.items).find(({ item }) => item.type !== "separator" && !item.disabled);
       if (first) setTimeout(() => focus(`${id}-item-${next.index}-${first.index}`), 0);
@@ -176,14 +182,14 @@ export function AppMenuBar({ id = "menubar", items: given, onSelect, style, ...p
           disabled: item.disabled,
           control: { role: "menuitem", label, ...(item.checked !== undefined ? { checked: item.checked } : {}), ...(submenu ? { expanded: subOpen } : {}) },
           onClick: item.disabled ? undefined : () => {
-            if (submenu) { state.sub = index; return; }
+            if (submenu) { show(state.open, index); return; }
             choose(item, item.id ?? itemId);
           },
-          onHover: (entered: boolean) => { if (entered && !nested) state.sub = submenu ? index : null; },
+          onHover: (entered: boolean) => { if (entered && !nested) show(state.open, submenu ? index : null); },
           onKeyDown: (pressed: string) => {
             const key = logicalArrow(pressed, direction);
-            if (key === "ArrowRight" && submenu && !nested) { state.sub = index; return; }
-            if (key === "ArrowLeft" && nested) { state.sub = null; focus(`${id}-item-${top}-${path.split("-").at(-1)}`); return; }
+            if (key === "ArrowRight" && submenu && !nested) { show(state.open, index); return; }
+            if (key === "ArrowLeft" && nested) { show(state.open, null); focus(`${id}-item-${top}-${path.split("-").at(-1)}`); return; }
             if (key === "ArrowRight") openAt(position + 1, true);
             else if (key === "ArrowLeft") openAt(position - 1, true);
           },
@@ -246,9 +252,9 @@ export function AppMenuBar({ id = "menubar", items: given, onSelect, style, ...p
             control: { role: menu ? "button" : "menuitem", label, ...(menu ? { expanded: open } : {}) },
             onClick: item.disabled ? undefined : () => {
               if (!menu) { choose(item, item.id ?? `${id}-menu-${index}`); return; }
-              if (open) close(); else { state.open = index; state.sub = null; }
+              if (open) close(); else show(index, null);
             },
-            onHover: (entered: boolean) => { if (entered && state.open !== null && state.open !== index && menu) { state.open = index; state.sub = null; } },
+            onHover: (entered: boolean) => { if (entered && state.open !== null && state.open !== index && menu) show(index, null); },
             onKeyDown: (pressed: string) => {
               const key = logicalArrow(pressed, direction);
               if (menu && (key === "ArrowDown" || key === "Enter" || key === "Space")) openAt(position, true);

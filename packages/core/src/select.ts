@@ -1,7 +1,7 @@
 import { jsx, type BaseProps, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Column, Icon, Pressable, Row, Scroll, Text, View } from "./components";
 import { theme } from "./theme";
-import { renderDirection, scopedState } from "./render-scope";
+import { currentRenderScope, renderDirection, requestRender, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
 import { accessibleProps } from "./reconciler/aria";
 import { glassControl, glassInk, glassPopup, hoverLens, popupVeil, POPUP_BLUR, glassWash, resolveGlass, type GlassProp, type ResolvedGlass } from "./components/glass";
@@ -31,7 +31,8 @@ export function Select({ id, value, options, placeholder = "Select an option", d
   if (new Set(options.map(option => option.value)).size !== options.length) {
     throw new TypeError("Select option values must be unique");
   }
-  const openSelects = scopedState(OPEN_SELECTS, () => new Set<string>());
+  const scope = currentRenderScope();
+  const openSelects = scopedState(OPEN_SELECTS, () => new Set<string>(), scope);
   const expanded = open ?? openSelects.has(id);
   const enabled = options.filter(option => !option.disabled);
   const selected = options.find(option => option.value === value);
@@ -40,8 +41,9 @@ export function Select({ id, value, options, placeholder = "Select an option", d
   const rtl = renderDirection(style?.textDirection) === "rtl";
   const pad = (label: number, caret: number) => rtl ? { left: caret, right: label } : { left: label, right: caret };
   const setOpen = (next: boolean) => {
-    if (open === undefined) {
+    if (open === undefined && next !== openSelects.has(id)) {
       if (next) openSelects.add(id); else openSelects.delete(id);
+      requestRender(scope);
     }
     onOpenChange?.(next);
   };

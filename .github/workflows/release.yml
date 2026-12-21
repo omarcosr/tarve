@@ -36,23 +36,25 @@ jobs:
           deadline=$(( $(date +%s) + 40 * 60 ))
           # ci.yml skips pushes that only touch bench/, go/ or docs
           # (docs/repo-layout.md), so a tagged commit may have no run: start one on the tag.
-          total=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId --jq 'length')
+          # Pull request runs of the commit do not count: they upload no symbols (ci.yml).
+          runs='[.[] | select(.event != "pull_request")]'
+          total=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId,event --jq "$runs | length")
           if [ "$total" = "0" ]; then
             echo "No CI run for $GITHUB_SHA; dispatching ci.yml on $GITHUB_REF_NAME."
             gh workflow run ci.yml --ref "$GITHUB_REF_NAME"
             # `gh workflow run` returns no run id and GitHub has no event for "run listed", so
             # poll briefly (6 s, at most 2 min) like the wait loop below.
             for _ in $(seq 1 20); do
-              total=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId --jq 'length')
+              total=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId,event --jq "$runs | length")
               if [ "$total" != "0" ]; then break; fi
               sleep 6
             done
           fi
           while true; do
-            id=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId,status,conclusion \
-              --jq '[.[] | select(.status == "completed" and .conclusion == "success")][0].databaseId // empty')
+            id=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId,event,status,conclusion \
+              --jq "$runs"' | [.[] | select(.status == "completed" and .conclusion == "success")][0].databaseId // empty')
             if [ -n "$id" ]; then break; fi
-            pending=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json status --jq '[.[] | select(.status != "completed")] | length')
+            pending=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 20 --json event,status --jq "$runs"' | [.[] | select(.status != "completed")] | length')
             if [ "$pending" = "0" ]; then
               echo "::error::No successful CI run for $GITHUB_SHA. Push the commit to main and let CI pass before tagging."
               exit 1
@@ -63,7 +65,7 @@ jobs:
           done
           # Each runtime comes in one artifact per part of ci.yml's native matrix (keep in sync).
           live=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name')
-          for name in tarve-ci-linux-x64-native tarve-ci-windows-x64-native; do
+          for name in tarve-ci-linux-x64-native tarve-ci-windows-x64-native tarve-ci-windows-x64-symbols; do
             for part in full core rich media rich-media; do
               if ! grep -qx "$name-$part" <<< "$live"; then
                 echo "::error::CI run $id has no live $name-$part artifact (expired after 14 days?). Re-run CI for $GITHUB_SHA, then re-run this release."
@@ -287,6 +289,16 @@ jobs:
           run-id: ${{ needs.ci-runtimes.outputs.run-id }}
           github-token: ${{ github.token }}
 
+      # Each part's PDB under its own GUID and age, so the five merge into one symbol store.
+      - name: Download Windows runtime symbols
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tarve-ci-windows-x64-symbols-*
+          merge-multiple: true
+          path: native/symbols/win32-x64
+          run-id: ${{ needs.ci-runtimes.outputs.run-id }}
+          github-token: ${{ github.token }}
+
       - name: Validate release ref and version policy
         shell: pwsh
         env:
@@ -350,12 +362,17 @@ jobs:
           # Release assets are flat: give the Android libraries names of their own.
           Copy-Item native/android/arm64-v8a/libtarve_native.so dist/libtarve_native-android-arm64-v8a.so
           Copy-Item native/android/x86_64/libtarve_native.so dist/libtarve_native-android-x86_64.so
+          # The Windows libraries' PDBs, which release:build matched to the packed libraries, as the
+          # symbol store they sit in (<pdb>/<GUID><age>/<pdb>): extracted, `srv*<folder>` in a
+          # debugger's symbol path finds the PDB of whichever library (full or variant) a dump loaded.
+          Compress-Archive -Path native/symbols/win32-x64/* -DestinationPath dist/tarve_native-win32-x64-symbols.zip
           $tarball = (Get-ChildItem -LiteralPath dist -Filter "tarve-core-*.tgz" -File | Select-Object -First 1).FullName
           if (-not $tarball) { throw "Release tarball is missing." }
           $arguments = @(
             "release", "create", "$env:GITHUB_REF_NAME",
             "dist/release-manifest.json",
             "native/win32-x64/tarve_native.dll",
+            "dist/tarve_native-win32-x64-symbols.zip",
             "native/linux-x64/libtarve_native.so",
             "dist/libtarve_native-android-arm64-v8a.so",
             "dist/libtarve_native-android-x86_64.so",

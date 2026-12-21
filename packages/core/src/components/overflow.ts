@@ -1,6 +1,6 @@
 import { jsx, type Child, type SizeEvent, type VNode } from "../jsx-runtime";
 import type { Style } from "../protocol";
-import { scopedState } from "../render-scope";
+import { currentRenderScope, requestRender, scopedState } from "../render-scope";
 import { container, type ViewProps } from "./layout";
 
 export interface OverflowProps<T> extends Omit<ViewProps, "children" | "gap"> {
@@ -82,10 +82,13 @@ export function Overflow<T>({
 }: OverflowProps<T>): VNode {
   if (direction !== "row" && direction !== "column") throw new TypeError(`Unsupported Overflow direction: ${direction}`);
   if (max !== undefined && !(max >= 0)) throw new RangeError(`Overflow max must be a non-negative number: ${max}`);
-  const all = scopedState(OVERFLOW_SIZES, () => new Map<string, OverflowSizes>());
+  const scope = currentRenderScope();
+  const all = scopedState(OVERFLOW_SIZES, () => new Map<string, OverflowSizes>(), scope);
   let sizes = all.get(id);
   if (!sizes) all.set(id, sizes = { items: new Map() });
   const store = sizes;
+  /** A measure the fit is decided from changed: what fits is decided again. */
+  const measured = (before: number | undefined, after: number | undefined) => { if (before !== after) requestRender(scope); };
   const row = direction === "row";
   const main = (size: SizeEvent, border: boolean) => {
     const box = border ? size.borderBox : size;
@@ -104,14 +107,23 @@ export function Overflow<T>({
     const key = keys[index];
     const shown = index < visible;
     return jsx("view", {
-      onSize: (size: SizeEvent) => { if (shown) store.items.set(key, main(size, true)); },
+      onSize: (size: SizeEvent) => {
+        if (!shown) return;
+        const before = store.items.get(key);
+        store.items.set(key, main(size, true));
+        measured(before, store.items.get(key));
+      },
       style: shown ? { shrink: 0 } : { shrink: 0, display: "none" },
       children: renderItem(item, index),
     }, key);
   });
   if (renderOverflow && hidden.length > 0) {
     children.push(jsx("view", {
-      onSize: (size: SizeEvent) => { store.more = main(size, true); },
+      onSize: (size: SizeEvent) => {
+        const before = store.more;
+        store.more = main(size, true);
+        measured(before, store.more);
+      },
       style: { shrink: 0 },
       children: renderOverflow(hidden),
     }, "\u0000overflow"));
@@ -123,8 +135,11 @@ export function Overflow<T>({
     id,
     gap,
     onSize: (size: SizeEvent) => {
+      const container = store.container, inset = store.inset;
       store.container = main(size, false);
       store.inset = main(size, true) - store.container;
+      measured(container, store.container);
+      measured(inset, store.inset);
       onSize?.(size);
     },
     style: style ? { ...base, ...style } : base,

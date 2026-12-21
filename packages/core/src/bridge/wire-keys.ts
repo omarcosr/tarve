@@ -205,6 +205,7 @@ export const STYLE_KEYS: readonly (readonly [name: string, values?: readonly str
   ["order"],
   ["visibility", ["visible", "hidden"]],
   ["autoFlow", ["row", "column", "dense", "row dense", "column dense"]],
+  ["groupActive"],
 ];
 
 /** Node fields by wire id (`NODE_PROPS`). */

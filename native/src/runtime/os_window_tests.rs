@@ -335,19 +335,24 @@ fn closing_windows_take_what_they_own_along_and_give_their_owner_its_input_back(
 }
 
 /// The Host as `open` and `settle` drive it, on hidden windows: winit allows one event loop per
-/// process, so this is the only test that makes one.
+/// process, so this is the only test that makes one in the test process. On a desktop that shows
+/// windows it shows some, for when the Host asks the app for a JS collection; its end runs the
+/// loop for the app's answer.
 #[cfg(target_os = "windows")]
 #[test]
 fn the_host_drops_an_owners_input_under_its_modal_windows_and_gives_it_back_as_they_close() {
     use super::{App, EventSink, Host, activation};
+    use crate::protocol::Command;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use winit::event_loop::EventLoop;
+    use winit::platform::pump_events::EventLoopExtPumpEvents;
     use winit::platform::windows::EventLoopBuilderExtWindows;
     use winit::raw_window_handle::HasWindowHandle;
     use winit::window::Window;
 
-    let event_loop = EventLoop::<crate::protocol::Command>::with_user_event()
+    let mut event_loop = EventLoop::<Command>::with_user_event()
         .with_any_thread(true)
         .build()
         .expect("event loop");
@@ -416,6 +421,8 @@ fn the_host_drops_an_owners_input_under_its_modal_windows_and_gives_it_back_as_t
         others: Vec::new(),
         windows_open: true,
         occlusion: None,
+        held_blur: None,
+        collection_owed: false,
     };
     let main = host.main.window.clone().expect("main window");
 
@@ -454,6 +461,662 @@ fn the_host_drops_an_owners_input_under_its_modal_windows_and_gives_it_back_as_t
     assert!(takes_input(&editor) && takes_input(&main));
     let left: Vec<&str> = host.others.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(left, ["palette"]);
+
+    // A full JS collection (`background`) once nothing of the app can be seen: hiding or
+    // minimizing one window while another shows asks for none. Needs a desktop that shows
+    // windows: without one (a session over ssh) every window counts as unseen.
+    if interactive_window_station() {
+        let shown = |id: Option<&str>| {
+            let mut app = app(id, false);
+            #[allow(deprecated)]
+            let window = event_loop
+                .create_window(Window::default_attributes().with_active(false))
+                .expect("window");
+            app.window = Some(Arc::new(window));
+            app
+        };
+        // As `park` and `iconify` ask.
+        let hide = |app: &mut App| {
+            app.parked = true;
+            app.window.as_deref().expect("window").set_visible(false);
+            app.request_background_collection();
+        };
+        let minimize = |app: &mut App| {
+            app.window.as_deref().expect("window").set_minimized(true);
+            app.request_background_collection();
+        };
+        let restore = |app: &mut App| {
+            app.parked = false;
+            let window = app.window.as_deref().expect("window");
+            window.set_minimized(false);
+            window.set_visible(true);
+        };
+        // As `Host::settle`: the windows that told the app to collect (`null`: the main one).
+        let told = |host: &mut Host| -> Vec<serde_json::Value> {
+            host.collect_when_unseen(false);
+            events
+                .take_json(Duration::ZERO)
+                .into_iter()
+                .filter(|event| event["type"] == "background")
+                .map(|event| event["window"].clone())
+                .collect()
+        };
+        let mut host = Host {
+            main: shown(None),
+            others: vec![("popup".to_string(), shown(Some("popup")))],
+            windows_open: true,
+            occlusion: None,
+            held_blur: None,
+            collection_owed: false,
+        };
+        hide(&mut host.others[0].1);
+        assert!(told(&mut host).is_empty(), "the main window still shows");
+        minimize(&mut host.main);
+        assert_eq!(
+            told(&mut host),
+            [json!(null)],
+            "the last one went: one collection"
+        );
+        assert!(told(&mut host).is_empty(), "asked once");
+        restore(&mut host.main);
+        restore(&mut host.others[0].1);
+        minimize(&mut host.main);
+        assert!(told(&mut host).is_empty(), "the popup still shows");
+        hide(&mut host.others[0].1);
+        assert_eq!(told(&mut host), [json!("popup")], "told by the last one");
+        // A window that never showed is not seen either.
+        restore(&mut host.main);
+        host.others
+            .push(("unshown".to_string(), app(Some("unshown"), true)));
+        hide(&mut host.main);
+        assert_eq!(told(&mut host), [json!(null)]);
+        // The last window that shows closes: the ask held until then.
+        restore(&mut host.main);
+        restore(&mut host.others[0].1);
+        hide(&mut host.main);
+        assert!(told(&mut host).is_empty(), "the popup still shows");
+        host.others.retain(|(key, _)| key != "popup");
+        host.collect_when_unseen(true);
+        assert_eq!(told(&mut host), [json!(null)]);
+
+        // Alone, a window asks as it goes, as before.
+        let mut host = Host {
+            main: shown(None),
+            others: Vec::new(),
+            windows_open: true,
+            occlusion: None,
+            held_blur: None,
+            collection_owed: false,
+        };
+        hide(&mut host.main);
+        assert_eq!(told(&mut host), [json!(null)]);
+        restore(&mut host.main);
+        minimize(&mut host.main);
+        assert_eq!(told(&mut host), [json!(null)]);
+    }
+
+    // The app answers the collection (`releaseMemory`) from the window that told it, here a
+    // popup: every window gives its memory back, the working set as the app's
+    // `memoryTrimDelay` (on the main window's document) asks.
+    let mut host = Host {
+        main: app(None, false),
+        others: vec![("popup".to_string(), app(Some("popup"), false))],
+        windows_open: true,
+        occlusion: None,
+        held_blur: None,
+        collection_owed: false,
+    };
+    host.main.document.memory_trim_delay = Some(0.0);
+    let touched = std::hint::black_box(vec![1_u8; 1 << 20]);
+    let page = touched[touched.len() / 2..].as_ptr();
+    assert!(resident(page), "a page just written is in the working set");
+    event_loop
+        .create_proxy()
+        .send_event(Command::ToWindow {
+            window: "popup".into(),
+            command: Box::new(Command::ReleaseMemory),
+        })
+        .expect("event loop");
+    let mut delivery = Delivery {
+        host: &mut host,
+        delivered: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !delivery.delivered && Instant::now() < deadline {
+        let _ = event_loop.pump_app_events(Some(Duration::from_millis(100)), &mut delivery);
+    }
+    assert!(delivery.delivered, "the event loop delivered the command");
+    assert!(
+        !resident(page),
+        "the main window's memoryTrimDelay trims the working set"
+    );
+}
+
+/// The event loop's commands, delivered to the Host as its own `run_app` would.
+#[cfg(target_os = "windows")]
+struct Delivery<'a> {
+    host: &'a mut super::Host,
+    delivered: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl winit::application::ApplicationHandler<crate::protocol::Command> for Delivery<'_> {
+    fn resumed(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn window_event(
+        &mut self,
+        _: &winit::event_loop::ActiveEventLoop,
+        _: winit::window::WindowId,
+        _: winit::event::WindowEvent,
+    ) {
+    }
+    fn user_event(
+        &mut self,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        command: crate::protocol::Command,
+    ) {
+        winit::application::ApplicationHandler::user_event(&mut *self.host, event_loop, command);
+        self.delivered = true;
+    }
+}
+
+/// Whether the page holding `address` is in the process's working set.
+#[cfg(target_os = "windows")]
+fn resident(address: *const u8) -> bool {
+    use std::ffi::c_void;
+    // PSAPI_WORKING_SET_EX_INFORMATION: the address, and attributes whose lowest bit is Valid.
+    #[repr(C)]
+    struct WorkingSetEx {
+        address: *const c_void,
+        attributes: usize,
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32QueryWorkingSetEx(process: isize, info: *mut c_void, length: u32) -> i32;
+    }
+    let mut info = WorkingSetEx {
+        address: address.cast(),
+        attributes: 0,
+    };
+    let read = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            (&raw mut info).cast(),
+            size_of::<WorkingSetEx>() as u32,
+        )
+    };
+    assert_ne!(read, 0, "QueryWorkingSetEx");
+    info.attributes & 1 != 0
+}
+
+/// `show({ activate: false })` of a window that activates when shown (`activation: "normal"`),
+/// as `unpark` does it: `SW_SHOWNA`, `restore_inactive` and winit's `set_visible` (`SW_SHOW`, on
+/// a window visible and restored by then), after `hide()` and after `minimize()` then `hide()`.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_show_without_activation_leaves_the_active_window_active() {
+    use super::os_window::restore_inactive_hwnd;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongW, IsIconic, IsZoomed, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, ShowWindow, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
+    };
+    // `IsWindowVisible` also asks the desktop, which a service session's never is.
+    let visible = |hwnd: HWND| unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> HWND;
+        fn SetActiveWindow(hwnd: HWND) -> HWND;
+    }
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let create = || unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            50,
+            50,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    let (other, window) = (create(), create());
+    let show_inactive = |hwnd: HWND| unsafe {
+        ShowWindow(hwnd, SW_SHOWNA);
+        restore_inactive_hwnd(hwnd);
+        ShowWindow(hwnd, SW_SHOW);
+    };
+    unsafe {
+        ShowWindow(other, SW_SHOW);
+        SetActiveWindow(other);
+        // Control: shown and restored as winit does (`SW_SHOW`, `SW_RESTORE`), it activates.
+        ShowWindow(window, SW_SHOW);
+        let shown_activates = GetActiveWindow() == window;
+        ShowWindow(window, SW_MINIMIZE);
+        SetActiveWindow(other);
+        ShowWindow(window, SW_RESTORE);
+        let restored_activates = GetActiveWindow() == window;
+
+        ShowWindow(window, SW_HIDE);
+        SetActiveWindow(other);
+        show_inactive(window);
+        let hidden = (GetActiveWindow() == other, visible(window));
+
+        ShowWindow(window, SW_MINIMIZE);
+        ShowWindow(window, SW_HIDE);
+        SetActiveWindow(other);
+        show_inactive(window);
+        let minimized = (
+            GetActiveWindow() == other,
+            visible(window),
+            IsIconic(window) != 0,
+        );
+
+        ShowWindow(window, SW_MAXIMIZE);
+        ShowWindow(window, SW_MINIMIZE);
+        ShowWindow(window, SW_HIDE);
+        SetActiveWindow(other);
+        show_inactive(window);
+        let maximized = (
+            GetActiveWindow() == other,
+            IsIconic(window) != 0,
+            IsZoomed(window) != 0,
+        );
+        DestroyWindow(window);
+        DestroyWindow(other);
+        assert!(
+            shown_activates && restored_activates,
+            "winit's show and restore activate"
+        );
+        assert_eq!(hidden, (true, true), "(still active, shown) after hide()");
+        // A window station without a display (a service's, as over ssh) activates every window
+        // minimized or restored, `SW_SHOWMINNOACTIVATE` and `SW_SHOWNOACTIVATE` too.
+        if !interactive_window_station() {
+            return;
+        }
+        assert_eq!(
+            minimized,
+            (true, true, false),
+            "(still active, shown, minimized) after minimize() and hide()"
+        );
+        assert_eq!(
+            maximized,
+            (true, false, true),
+            "(still active, minimized, maximized) after maximizing, minimize() and hide()"
+        );
+    }
+}
+
+/// `the_host_shows_windows_without_activating_them`, in a process of its own: winit allows one
+/// event loop per process.
+#[cfg(target_os = "windows")]
+#[test]
+fn shows_through_the_host_leave_the_active_window_active() {
+    // A window station without a display (a service's, as over ssh) activates every window
+    // minimized or restored.
+    if !interactive_window_station() {
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::os_window_tests::the_host_shows_windows_without_activating_them",
+            "--nocapture",
+        ])
+        .env("TARVE_HOST_SHOW_TEST", "1")
+        .env_remove("TARVE_BACKGROUND")
+        .output()
+        .unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        child.status.success() && output.contains("1 passed"),
+        "{output}"
+    );
+}
+
+/// `show({ activate: false })` and a `never` window's `show()` as the app sends them to the Host,
+/// after `minimize()`, `hide()` or both, and a show by another program after `hide()`: the
+/// window shows restored and the active window stays the one that was. Shown by another program
+/// minimized or maximized, or opened hidden, the window stays as it was shown, and `hide()`,
+/// `minimize()` and `maximize` act on it. Does nothing unless
+/// `shows_through_the_host_leave_the_active_window_active` runs it.
+#[cfg(target_os = "windows")]
+#[test]
+fn the_host_shows_windows_without_activating_them() {
+    use super::os_window::activation_hwnd;
+    use super::{App, EventSink, Host};
+    use crate::protocol::Command;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, GWL_STYLE, GetWindowLongW, IsIconic, IsZoomed, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNA, ShowWindow, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use winit::event_loop::EventLoop;
+    use winit::platform::pump_events::EventLoopExtPumpEvents;
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> HWND;
+        fn SetActiveWindow(hwnd: HWND) -> HWND;
+    }
+    fn app<'a>(host: &'a Host, id: &str) -> Option<&'a App> {
+        if id == "main" {
+            return Some(&host.main);
+        }
+        host.others
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, app)| app)
+    }
+    fn pump_until(
+        event_loop: &mut EventLoop<Command>,
+        host: &mut Host,
+        what: &str,
+        done: impl Fn(&Host) -> bool,
+    ) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done(host) {
+            assert!(Instant::now() < end, "never: {what}");
+            event_loop.pump_app_events(Some(Duration::from_millis(5)), host);
+        }
+    }
+    if std::env::var_os("TARVE_HOST_SHOW_TEST").is_none() {
+        return;
+    }
+    let mut event_loop = EventLoop::<Command>::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .expect("event loop");
+    let proxy = event_loop.create_proxy();
+    let document = |activation: &str, visible: bool| {
+        serde_json::from_value(json!({
+            "version": crate::protocol::VERSION, "renderer": "cpu",
+            "window": { "title": "show", "width": 200, "height": 100, "minWidth": 100, "minHeight": 50, "background": "#101418", "activation": activation, "visible": visible },
+            "root": { "id": "root", "kind": "window", "style": {}, "children": [] }
+        }))
+        .expect("document")
+    };
+    let sink = EventSink {
+        events: Arc::new(crate::bridge::Events::new(false).expect("wake pipe")),
+        window: None,
+    };
+    let main = App::new(
+        document("normal", true),
+        sink,
+        proxy.clone(),
+        crate::stats::MemoryStages::default(),
+        true,
+    );
+    let mut host = Host {
+        main,
+        others: Vec::new(),
+        windows_open: true,
+        occlusion: None,
+        held_blur: None,
+        collection_owed: false,
+    };
+    let hwnd = |host: &Host, id: &str| {
+        app(host, id).and_then(|app| activation_hwnd(app.window.as_deref()?))
+    };
+    let visible = |hwnd: HWND| unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 };
+    let iconic = |hwnd: HWND| unsafe { IsIconic(hwnd) != 0 };
+    let send = |id: &str, action: &str, activate: bool| {
+        let command = Command::Window {
+            action: action.into(),
+            activate,
+        };
+        let command = match id {
+            "main" => command,
+            _ => Command::ToWindow {
+                window: id.into(),
+                command: Box::new(command),
+            },
+        };
+        proxy.send_event(command).expect("event loop");
+    };
+    pump_until(
+        &mut event_loop,
+        &mut host,
+        "the main window shows",
+        |host| hwnd(host, "main").is_some_and(visible),
+    );
+    proxy
+        .send_event(Command::OpenWindow {
+            window: "never".into(),
+            document: Box::new(document("never", true)),
+        })
+        .expect("event loop");
+    pump_until(
+        &mut event_loop,
+        &mut host,
+        "the never window shows",
+        |host| hwnd(host, "never").is_some_and(visible),
+    );
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let other = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            50,
+            50,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    let main = hwnd(&host, "main").expect("main window");
+    // Control: restored as winit restores it (`SW_RESTORE`), the window activates.
+    let restored_activates = unsafe {
+        ShowWindow(other, SW_SHOW);
+        ShowWindow(main, SW_MINIMIZE);
+        SetActiveWindow(other);
+        ShowWindow(main, SW_RESTORE);
+        GetActiveWindow() == main
+    };
+    let cases: [(&str, &[&str], bool); 7] = [
+        ("main", &["minimize"], false),
+        ("main", &["hide"], false),
+        ("main", &["minimize", "hide"], false),
+        ("never", &["minimize"], true),
+        ("never", &["minimize"], false),
+        ("never", &["hide"], true),
+        ("never", &["minimize", "hide"], false),
+    ];
+    let mut activated = Vec::new();
+    for (id, before, activate) in cases {
+        let window = hwnd(&host, id).expect("open");
+        for &action in before {
+            send(id, action, true);
+            pump_until(&mut event_loop, &mut host, action, |_| match action {
+                "minimize" => iconic(window),
+                _ => !visible(window),
+            });
+        }
+        unsafe { SetActiveWindow(other) };
+        send(id, "show", activate);
+        pump_until(&mut event_loop, &mut host, "shown and restored", |_| {
+            visible(window) && !iconic(window)
+        });
+        if unsafe { GetActiveWindow() } != other {
+            activated.push(format!("{id} after {before:?}, activate: {activate}"));
+        }
+    }
+    for id in ["main", "never"] {
+        let window = hwnd(&host, id).expect("open");
+        send(id, "hide", true);
+        pump_until(&mut event_loop, &mut host, "hidden", |_| !visible(window));
+        unsafe {
+            SetActiveWindow(other);
+            ShowWindow(window, SW_SHOWNA);
+        }
+        pump_until(&mut event_loop, &mut host, "drawn again", |host| {
+            app(host, id).is_some_and(|app| !app.parked)
+        });
+        if unsafe { GetActiveWindow() } != other {
+            activated.push(format!("{id} shown by another program"));
+        }
+        send(id, "hide", true);
+        pump_until(
+            &mut event_loop,
+            &mut host,
+            "hidden by hide() after another program's show",
+            |_| !visible(window),
+        );
+    }
+    // Hidden, then shown minimized by another program: it stays minimized, and `show()`
+    // restores it.
+    let mut shown_minimized = Vec::new();
+    for id in ["main", "never"] {
+        let window = hwnd(&host, id).expect("open");
+        unsafe {
+            SetActiveWindow(other);
+            ShowWindow(window, SW_SHOWMINNOACTIVE);
+        }
+        pump_until(
+            &mut event_loop,
+            &mut host,
+            "drawn again minimized",
+            |host| app(host, id).is_some_and(|app| !app.parked),
+        );
+        shown_minimized.push((id, visible(window), iconic(window)));
+        send(id, "show", false);
+        pump_until(&mut event_loop, &mut host, "restored by show()", |_| {
+            visible(window) && !iconic(window)
+        });
+        if unsafe { GetActiveWindow() } != other {
+            activated.push(format!("{id} shown minimized by another program"));
+        }
+    }
+    // Maximized, hidden, then shown by another program: it stays maximized, not activated.
+    let zoomed = |hwnd: HWND| unsafe { IsZoomed(hwnd) != 0 };
+    let never = hwnd(&host, "never").expect("open");
+    send("never", "maximize", true);
+    pump_until(&mut event_loop, &mut host, "maximized", |_| zoomed(never));
+    send("never", "hide", true);
+    pump_until(&mut event_loop, &mut host, "hidden", |_| !visible(never));
+    unsafe {
+        SetActiveWindow(other);
+        ShowWindow(never, SW_SHOWNA);
+    }
+    pump_until(
+        &mut event_loop,
+        &mut host,
+        "drawn again maximized",
+        |host| app(host, "never").is_some_and(|app| !app.parked),
+    );
+    let shown_maximized = (visible(never), zoomed(never));
+    if unsafe { GetActiveWindow() } != other {
+        activated.push("never shown maximized by another program".into());
+    }
+    // Opened hidden, then shown by another program: minimize() and maximize keep it shown, and
+    // hide() hides it.
+    let mut opened_hidden = Vec::new();
+    for (id, activation) in [("hidden", "normal"), ("hiddenNever", "never")] {
+        proxy
+            .send_event(Command::OpenWindow {
+                window: id.into(),
+                document: Box::new(document(activation, false)),
+            })
+            .expect("event loop");
+        pump_until(&mut event_loop, &mut host, "opened hidden", |host| {
+            hwnd(host, id).is_some()
+        });
+        let window = hwnd(&host, id).expect("open");
+        unsafe {
+            SetActiveWindow(other);
+            ShowWindow(window, SW_SHOWNA);
+        }
+        pump_until(&mut event_loop, &mut host, "taken in", |host| {
+            app(host, id).is_some_and(|app| app.winit_shown)
+        });
+        if unsafe { GetActiveWindow() } != other {
+            activated.push(format!("{id} shown by another program"));
+        }
+        send(id, "minimize", true);
+        pump_until(&mut event_loop, &mut host, "minimized", |_| iconic(window));
+        let minimized = visible(window);
+        send(id, "maximize", true);
+        pump_until(&mut event_loop, &mut host, "maximized", |_| zoomed(window));
+        opened_hidden.push((id, minimized, visible(window)));
+        send(id, "hide", true);
+        pump_until(&mut event_loop, &mut host, "hidden by hide()", |_| {
+            !visible(window)
+        });
+    }
+    assert!(restored_activates, "winit's restore activates the window");
+    assert_eq!(activated, Vec::<String>::new(), "activated");
+    assert_eq!(
+        shown_minimized,
+        [("main", true, true), ("never", true, true)],
+        "(visible, minimized) once shown minimized by another program"
+    );
+    assert_eq!(
+        shown_maximized,
+        (true, true),
+        "(visible, maximized) once shown maximized by another program"
+    );
+    assert_eq!(
+        opened_hidden,
+        [("hidden", true, true), ("hiddenNever", true, true)],
+        "visible (minimized, maximized) once shown by another program"
+    );
+}
+
+/// Whether this process's window station has a display (`WSF_VISIBLE`): a signed-in desktop's
+/// has, a service's does not.
+#[cfg(target_os = "windows")]
+pub(super) fn interactive_window_station() -> bool {
+    #[repr(C)]
+    struct UserObjectFlags {
+        inherit: i32,
+        reserved: i32,
+        flags: u32,
+    }
+    const UOI_FLAGS: i32 = 1;
+    const WSF_VISIBLE: u32 = 1;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetProcessWindowStation() -> *mut std::ffi::c_void;
+        fn GetUserObjectInformationW(
+            object: *mut std::ffi::c_void,
+            index: i32,
+            info: *mut std::ffi::c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+    let mut flags = UserObjectFlags {
+        inherit: 0,
+        reserved: 0,
+        flags: 0,
+    };
+    // SAFETY: `flags` is a USEROBJECTFLAGS of the length passed.
+    let read = unsafe {
+        GetUserObjectInformationW(
+            GetProcessWindowStation(),
+            UOI_FLAGS,
+            (&raw mut flags).cast(),
+            std::mem::size_of::<UserObjectFlags>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    read != 0 && flags.flags & WSF_VISIBLE != 0
 }
 
 #[test]

@@ -1,5 +1,5 @@
 import type { ImageSource } from "../components/image";
-import type { AppBarEdge, AppLifecycleState, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, EditMenuAction, FocusNavigation, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
+import type { AppBarChangeKind, AppBarEdge, AppLifecycleState, AttentionKind, MessageBoxKind, TaskbarProgressState, DropEffect, EditMenuAction, FocusNavigation, ScreenInfo, FileDialogOptions, LayoutBox, NativeEvent, NativeCommand, NativeStats, NativeSystemMediaSession, PermissionState, PhaseSummary, Renderer, SelectionDirection, SelectMode, Snapshot, TextRendering, WindowChangeKind, WindowPopup } from "../protocol";
 import type { TextSelectionRange } from "../components/input";
 import { type MediaController } from "../media-element";
 import { type SurfaceController } from "../surface";
@@ -219,6 +219,20 @@ export interface AppOptions {
   /** Report every mouse button press/release and wheel turn to `onEvent` as `pointer` events, on the deepest node under the pointer. */
   pointerEvents?: boolean;
   /**
+   * `false`: an event handler, hotkey, menu, tray or notification click, thumbnail button, Escape
+   * or Back that ran no longer renders the app again by itself (each render runs the whole view):
+   * renders come from `store()` writes, `app.update()`, a component's `rerender()` and the other
+   * triggers, and signals still set their nodes without one. For apps that keep their state in
+   * stores and signals (a hover that changes nothing renders nothing). An edit of a text field or
+   * a value control still renders (a controlled field shows what its handler kept), as does a
+   * built-in control's own state (an uncontrolled Select, a Tooltip, the menu bar) and a focus a
+   * component asks for. `@tarve/ui-extra`'s command components (`EditableText`, `FindBar`,
+   * `GridView`, `ShortcutRecorder`, `SplitButton`, `Toolbar`) keep their uncontrolled state in
+   * plain variables: control their values, or leave this on. Default `true`. Windows opened with
+   * `openWindow` take the opener's.
+   */
+  renderAfterHandlers?: boolean;
+  /**
    * Windows, opt-in: after this many ms without a new frame, move the process's pages to the
    * standby list (`EmptyWorkingSet`), and do the same when a window is hidden or minimized.
    * Task Manager's working set drops but nothing is freed: commit stays the same and touched
@@ -380,13 +394,24 @@ export interface PopupMenuOptions {
   x?: number;
   y?: number;
 }
+/** `app.show` options. */
+export interface ShowOptions {
+  /**
+   * `false` shows the window, restoring it if minimized, without taking the foreground: the app
+   * in use keeps the keyboard and a drag in progress in another window goes on. Windows does
+   * that; on macOS showing the window still makes it the key window, and on X11 restoring a
+   * minimized window asks the window manager to activate it. Default `true`: the window
+   * activates when shown, unless its `activation` says otherwise.
+   */
+  activate?: boolean;
+}
 /** `app.focus` options, as DOM `focus()` takes them. */
 export interface FocusOptions {
   /** Leave every scroll area where it is instead of scrolling the node into view. */
   preventScroll?: boolean;
 }
 /** Options of a window opened with `app.openWindow`: an app of its own on the same native app. */
-export interface OpenWindowOptions extends Pick<AppOptions, "rememberWindow" | "debug" | "renderer" | "componentAdapters" | "onError" | "dev" | "maxFps" | "msaa" | "textRendering" | "lowPower" | "keyboardEvents" | "pointerEvents" | "closeBehavior"> {
+export interface OpenWindowOptions extends Pick<AppOptions, "rememberWindow" | "debug" | "renderer" | "componentAdapters" | "onError" | "dev" | "maxFps" | "msaa" | "textRendering" | "lowPower" | "keyboardEvents" | "pointerEvents" | "closeBehavior" | "renderAfterHandlers"> {
   /** Names the window in native events; unique among the app's open windows. Default `window-<n>`. */
   id?: string;
   /**
@@ -431,6 +456,18 @@ export interface WindowChange {
   x?: number;
   y?: number;
 }
+
+/** What the shell told the window's AppBar (`app.onAppBarChange`). */
+export interface AppBarChange {
+  change: AppBarChangeKind;
+}
+
+/**
+ * The taskbar's state (`app.taskbarState()`). `alwaysOnTop` is what the shell answers: since Windows 7
+ * the taskbar is always on top, and Explorer neither reports nor takes it (`false`). `supported: false`
+ * off Windows; `error` when the shell did not answer (no taskbar, or Explorer hung), the state then `false`.
+ */
+export interface TaskbarState { supported: boolean; autoHide: boolean; alwaysOnTop: boolean; error?: string }
 
 /**
  * An Input or TextArea, as script reaches an HTML `<input>`/`<textarea>` (`app.textField(id)`).
@@ -644,7 +681,8 @@ export interface AppHandle {
   unregisterGlobalHotkey(accelerator: string): Promise<void>;
   /** Lets every global hotkey of the app go. */
   unregisterAllGlobalHotkeys(): Promise<void>;
-  show(): void;
+  /** Shows the window and restores it if minimized; `{ activate: false }` leaves the foreground where it is. */
+  show(options?: ShowOptions): void;
   hide(): void;
   minimize(): void;
   /** Shows the window, restores it if minimized and brings it to the front (a second launch, a tray click). */
@@ -703,8 +741,9 @@ export interface AppHandle {
   onZoomChange(listener: (zoom: number) => void): () => void;
   /**
    * Windows: docks the window to a screen edge as an AppBar, `size` logical px thick (default 48),
-   * reserving that space (maximized windows and the desktop stop at it); `null` releases it.
-   * Released on close too. Pair with `frameless` and `skipTaskbar`. `overlap` (logical px, default 0)
+   * reserving that space (maximized windows and the desktop stop at it); `null` gives the space
+   * back and releases the AppBar, which stays registered with the shell, reserving nothing, while
+   * `onAppBarChange` listeners are registered. Released on close too. Pair with `frameless` and `skipTaskbar`. `overlap` (logical px, default 0)
    * lets the window reach that far past the reserved strip into the screen (a shadow, a hover
    * lift) without reserving it. `setBounds` on a docked bar re-docks it through the shell: the
    * size across the edge (less `overlap`) is the new thickness, `x`/`width` (`y`/`height` on a
@@ -712,6 +751,31 @@ export interface AppHandle {
    * Reaches Explorer's taskbar even when the app hosts a `Shell_TrayWnd` of its own.
    */
   appBar(edge: AppBarEdge | null, options?: { size?: number; overlap?: number }): void;
+  /**
+   * Windows: called with what the shell tells AppBars: a full-screen app opened or closed
+   * (`fullscreenOpen`, `fullscreenClose`), the taskbar's auto-hide or always-on-top state changed
+   * (`taskbarState`), the taskbar or another AppBar moved (`position`; a docked bar has docked again
+   * by then), the user is about to cascade, tile or minimize every window or did (`arrangeStart`,
+   * `arrangeEnd`). The shell tells only AppBars: while a listener is registered, a window that
+   * `appBar` has not docked registers as an AppBar that reserves no space (`appBar(null)` keeps that
+   * registration), let go as the last listener goes or the window closes. Without Explorer's
+   * taskbar (the app started before it, Explorer restarting) an `error` says so, and the window
+   * registers once the taskbar starts. Elsewhere never called:
+   * Linux, macOS and Android report an `error` as a listener registers. Returns the unsubscribe.
+   */
+  onAppBarChange(listener: (change: AppBarChange) => void): () => void;
+  /**
+   * Windows: the taskbar's auto-hide and always-on-top state (`ABM_GETSTATE`), from Explorer's taskbar
+   * even when the app hosts a `Shell_TrayWnd` of its own. Explorer takes 90–500 ms to answer while it is
+   * busy: the call waits on a native thread of its own, never on the window's or the app's thread.
+   */
+  taskbarState(): Promise<TaskbarState>;
+  /**
+   * Windows: sets the taskbar's auto-hide and always-on-top state (`ABM_SETSTATE`; a field left out
+   * keeps its value) and resolves with the state read back, as `taskbarState()` reaches it. Nothing is
+   * set when the taskbar already is so. Changes no window's z-order.
+   */
+  setTaskbarState(state: { autoHide?: boolean; alwaysOnTop?: boolean }): Promise<TaskbarState>;
   /**
    * The progress the window's taskbar button shows, 0–1; `null` removes it. `state`: `normal` (default),
    * `indeterminate`, `error`, `paused`. Windows: ITaskbarList3. Linux: the Unity LauncherEntry (KDE Plasma,

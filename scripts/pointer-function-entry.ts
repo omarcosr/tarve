@@ -69,6 +69,8 @@ check("unsupported is typed", () => {
     return error instanceof PluginFfiUnsupportedError;
   }
 });
+// @ts-expect-error -- async calls by address are bound through a library
+check("async without a library", () => pointerFunction(strlen, { args: ["buffer"], returns: "u64", async: true }));
 
 // `async: true` library symbols: same call path, run on a native worker thread.
 const crt = openPluginLibrary(process.platform === "win32" ? "ucrtbase.dll" : process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
@@ -80,10 +82,20 @@ try {
   const start = await crt.symbols.memset(bytes.subarray(1), 0x2a, 4n);
   results["async buffer"] = [typeof start, ...bytes];
   results["async in order"] = (await Promise.all(["a", "tarve", "async"].map(value => crt.symbols.strlen(text(value))))).map(String);
+  // By address on the library's worker, in order with its async symbols.
+  const strlenOnWorker = crt.pointerFunction(strlen, { args: ["buffer"], returns: "u64", async: true });
+  const order: string[] = [];
+  await Promise.all([
+    strlenOnWorker(text("by address")).then(length => order.push(`address ${length}`)),
+    crt.symbols.strlen(text("export")).then(length => order.push(`export ${length}`)),
+    strlenOnWorker(text("again")).then(length => order.push(`address ${length}`)),
+  ]);
+  results["async by address"] = order;
 } catch (error) {
   results["async"] = `${(error as Error).name}: ${(error as Error).message}`;
 }
 crt.close();
 results["async after close"] = await crt.symbols.strlen(text("x")).then(() => "resolved", () => "rejected");
+check("bind after close", () => crt.pointerFunction(strlen, { args: ["buffer"], returns: "u64", async: true }));
 
 writeFileSync(process.argv.at(-1)!, JSON.stringify(results));

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,6 +35,13 @@ type SingleInstanceOptions struct {
 	ID string
 	// Schemes whose links are picked out of the arguments; default every scheme:// argument.
 	Schemes []string
+	// HoldUntilExit keeps the first instance after the app closes, until Release or until the
+	// process exits, for an app that still has work to do then (restoring what it changed on the
+	// desktop): a launch meanwhile is not handed to the closing app, nor does it become the first
+	// instance; it waits and becomes the first instance once this process is gone, or, when that
+	// takes more than about 10 s, RequestSingleInstance returns an error. Without it, the first
+	// instance takes launches until Release or exit, after the app closed too. Ignored on Android.
+	HoldUntilExit bool
 }
 
 // SingleInstance is the result of RequestSingleInstance.
@@ -43,10 +51,13 @@ type SingleInstance struct {
 	// Launch is this launch (arguments after the program, working directory, URLs).
 	Launch InstanceLaunch
 
-	mu        sync.Mutex
-	listeners map[int]func(InstanceLaunch)
-	nextID    int
-	release   func()
+	mu            sync.Mutex
+	listeners     map[int]func(InstanceLaunch)
+	nextID        int
+	release       func()
+	holdUntilExit bool
+	// declining: held after the app closed, later launches get no answer.
+	declining atomic.Bool
 }
 
 // OnSecondInstance hears another launch of the app (opening a file or a link, a second click on
@@ -68,7 +79,8 @@ func (s *SingleInstance) OnSecondInstance(listener func(InstanceLaunch)) func() 
 	}
 }
 
-// Release stops answering later launches (they become first instances themselves).
+// Release stops answering later launches (they become first instances themselves), also once
+// held (HoldUntilExit).
 func (s *SingleInstance) Release() {
 	if s.release != nil {
 		s.release()
@@ -82,13 +94,29 @@ var heldInstances struct {
 	list []*SingleInstance
 }
 
+// releaseInstances: one held until exit (HoldUntilExit) stays held, so the relaunch's new
+// process waits for this one to end.
 func releaseInstances() {
 	heldInstances.Lock()
 	held := heldInstances.list
 	heldInstances.list = nil
 	heldInstances.Unlock()
 	for _, instance := range held {
-		instance.Release()
+		if !instance.holdUntilExit {
+			instance.Release()
+		}
+	}
+}
+
+// appClosedInstances: the app closed, so a first instance held until exit (HoldUntilExit) turns
+// later launches away from now on.
+func appClosedInstances() {
+	heldInstances.Lock()
+	defer heldInstances.Unlock()
+	for _, instance := range heldInstances.list {
+		if instance.holdUntilExit {
+			instance.declining.Store(true)
+		}
 	}
 }
 
@@ -159,11 +187,13 @@ func answeredPid(answer string) int {
 	return pid
 }
 
-// forwardLaunch hands this launch to a running first instance: answered is false when none answers.
-func forwardLaunch(address string, launch InstanceLaunch, timeout time.Duration) (pid int, answered bool) {
+// forwardLaunch hands this launch to a running first instance: answered is false when none
+// answers, declined true when one closed the connection without an answer (held until its
+// process exits, HoldUntilExit).
+func forwardLaunch(address string, launch InstanceLaunch, timeout time.Duration) (pid int, answered, declined bool) {
 	conn, err := instanceDial(address, timeout)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	type result struct {
 		pid int
@@ -188,19 +218,19 @@ func forwardLaunch(address string, launch InstanceLaunch, timeout time.Duration)
 	select {
 	case r := <-done:
 		conn.Close()
-		return r.pid, r.ok
+		return r.pid, r.ok, !r.ok
 	case <-timer.C:
 		conn.Close()
-		return 0, false
+		return 0, false, false
 	}
 }
 
 // serveLaunch answers one later launch: the pid first (so it can let this process take the
-// foreground), then the launch goes to deliver.
-func serveLaunch(conn io.ReadWriteCloser, deliver func(InstanceLaunch)) {
+// foreground), then the launch goes to deliver. While declines, it closes without an answer.
+func serveLaunch(conn io.ReadWriteCloser, declines func() bool, deliver func(InstanceLaunch)) {
 	defer conn.Close()
 	line, err := bufio.NewReader(io.LimitReader(conn, 1<<20)).ReadString('\n')
-	if err != nil {
+	if err != nil || declines() {
 		return
 	}
 	if _, err := io.WriteString(conn, strconv.Itoa(os.Getpid())+"\n"); err != nil {
@@ -229,7 +259,8 @@ func serveLaunch(conn io.ReadWriteCloser, deliver func(InstanceLaunch)) {
 // requestSingleInstance: the first launch gets Primary true and hears later ones through
 // OnSecondInstance; a later launch hands its arguments (files, links) to the first, gets
 // Primary false and should exit. Call it before CreateApp. The first instance answers until
-// Release or until the process exits.
+// Release or until the process exits; with HoldUntilExit, it stops answering when the app closes
+// but stays held until Release or exit: launches meanwhile wait for this process to end.
 //
 //	instance, err := tarve.RequestSingleInstance(tarve.SingleInstanceOptions{Schemes: []string{"myapp"}})
 //	if err != nil { log.Fatal(err) }
@@ -265,11 +296,16 @@ func RequestSingleInstance(options SingleInstanceOptions) (*SingleInstance, erro
 		if attempt > 1 {
 			time.Sleep(min(50*time.Millisecond<<(attempt-2), 800*time.Millisecond))
 		}
-		if pid, ok := forwardLaunch(address, s.Launch, 2*time.Second); ok {
+		pid, answered, declined := forwardLaunch(address, s.Launch, 2*time.Second)
+		if answered {
 			if pid > 0 {
 				allowForeground(pid)
 			}
 			return s, nil
+		}
+		if declined {
+			// A first instance held until its process exits: neither hand it the launch nor take its place.
+			continue
 		}
 		removeStaleInstance(address)
 		listener, err := instanceListen(address)
@@ -283,11 +319,12 @@ func RequestSingleInstance(options SingleInstanceOptions) (*SingleInstance, erro
 				if err != nil {
 					return
 				}
-				go serveLaunch(conn, deliver)
+				go serveLaunch(conn, s.declining.Load, deliver)
 			}
 		}()
 		var once sync.Once
 		s.Primary = true
+		s.holdUntilExit = options.HoldUntilExit
 		s.release = func() { once.Do(func() { listener.Close() }) }
 		heldInstances.Lock()
 		heldInstances.list = append(heldInstances.list, s)

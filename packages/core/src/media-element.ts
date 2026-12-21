@@ -10,7 +10,7 @@ import { theme } from "./theme";
 import type { MediaErrorCode } from "./protocol";
 import { cueAt, loadSubtitles, nextCueChange, scheduleCueRender, type SubtitleTrack } from "./subtitles";
 export type { SubtitleTrack } from "./subtitles";
-import { scopedState, currentRenderScope } from "./render-scope";
+import { scopedState, currentRenderScope, requestRender } from "./render-scope";
 import type { Signal } from "./signal";
 
 /**
@@ -270,6 +270,7 @@ function controlBar(props: MediaElementProps, id: string, barId: string, label: 
       Button({ id: `${id}-mute`, size: "sm", variant: "ghost", control: { role: "button", label: muted ? "Unmute" : "Mute" } as never,
         onClick: () => {
           states(scope).set(id, { ...mediaState(id, scope), muted: !muted, mutedAttribute: props.muted === true });
+          requestRender(scope);
           controller(id)?.setMuted(!muted);
         }, children: muted ? "🔇" : "🔊" }),
     ] } as never);

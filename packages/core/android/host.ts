@@ -60,6 +60,8 @@ export interface AndroidHost {
   access(path: string, mode: number): void;
   mkdir(path: string, recursive?: boolean): void;
   rename(from: string, to: string): void;
+  /** link(2): `path` as a hard link to `existing`. */
+  link(existing: string, path: string): void;
   copyFile(from: string, to: string): void;
   remove(path: string, recursive?: boolean): void;
   /** Entry names; a directory's ends with "/". */

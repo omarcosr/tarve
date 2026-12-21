@@ -297,7 +297,7 @@ impl Tree {
     /// The nodes of `path` (the hover path) with handler `bit` that take input (none disabled
     /// or inert, nor held by such a node, as for a click), innermost first; the node holding
     /// pointer capture alone, while one does.
-    fn handler_targets(&self, path: &[String], bit: u8) -> Vec<String> {
+    pub(super) fn handler_targets(&self, path: &[String], bit: u8) -> Vec<String> {
         let takes = |id: &String| {
             self.entries
                 .get(id)

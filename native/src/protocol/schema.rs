@@ -316,6 +316,7 @@ style_schema! {
     Order "order" Node Number,
     Visibility "visibility" State Enum("visible", "hidden"),
     AutoFlow "autoFlow" Node Enum("row", "column", "dense", "row dense", "column dense"),
+    GroupActive "groupActive" Node State,
 }
 
 /// Properties `motionFrom` and AnimatePresence enter/exit values take (numbers).
@@ -357,13 +358,14 @@ pub(crate) const MOTION_EASINGS: &[&str] = &[
 ];
 
 /// The nested state styles native applies (`StyleValueKind::State` keys), in validation order.
-pub(crate) const STATE_STYLE_KEYS: [StyleKey; 8] = [
+pub(crate) const STATE_STYLE_KEYS: [StyleKey; 9] = [
     StyleKey::Hover,
     StyleKey::Active,
     StyleKey::Focus,
     StyleKey::FocusVisible,
     StyleKey::Disabled,
     StyleKey::GroupHover,
+    StyleKey::GroupActive,
     StyleKey::FocusWithin,
     StyleKey::Inactive,
 ];

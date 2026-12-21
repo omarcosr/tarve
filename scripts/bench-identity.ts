@@ -37,7 +37,7 @@ const buffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset
 interface Section { name: string; header: number; virtualSize: number; virtualAddress: number; rawSize: number; pointer: number }
 interface PeImage { coff: number; optional: number; directories: number; sections: Section[] }
 
-function peImage(bytes: Uint8Array): PeImage {
+export function peImage(bytes: Uint8Array): PeImage {
   const data = view(bytes);
   if (bytes.length < 0x40 || data.getUint16(0, true) !== 0x5a4d) throw new Error("not a PE image");
   const signature = data.getUint32(0x3c, true);
@@ -56,7 +56,7 @@ function peImage(bytes: Uint8Array): PeImage {
   return { coff, optional, directories, sections };
 }
 
-function fileOffset(image: PeImage, rva: number): number {
+export function fileOffset(image: PeImage, rva: number): number {
   const section = image.sections.find(section => rva >= section.virtualAddress && rva < section.virtualAddress + Math.max(section.virtualSize, section.rawSize));
   if (!section) throw new Error(`RVA ${rva} lies outside every section`);
   return rva - section.virtualAddress + section.pointer;

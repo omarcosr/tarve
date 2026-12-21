@@ -90,6 +90,10 @@ export function copyFileSync(from: string, to: string): void {
   hostCall(() => host.copyFile(String(from), String(to)));
 }
 
+export function linkSync(existing: string, path: string): void {
+  hostCall(() => host.link(String(existing), String(path)));
+}
+
 export function rmSync(path: string, options?: { force?: boolean; recursive?: boolean }): void {
   if (!existsSync(path)) {
     if (options?.force) return;
@@ -405,7 +409,7 @@ export function watch(filename: string | URL, options?: WatchOptions | BufferEnc
 };
 
 export default {
-  accessSync, appendFileSync, chmodSync, chownSync, closeSync, constants, copyFileSync, existsSync, FSWatcher, fsyncSync, lstatSync, mkdirSync,
+  accessSync, appendFileSync, chmodSync, chownSync, closeSync, constants, copyFileSync, existsSync, FSWatcher, fsyncSync, linkSync, lstatSync, mkdirSync,
   mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync,
   unlinkSync, watch, writeFileSync, writeSync,
 };

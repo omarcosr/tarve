@@ -108,9 +108,11 @@ type renderScope struct {
 	// drawn menu bar, toasts); nil leaves them.
 	windowChildren func([]Child) []Child
 	// app is the app that renders the scope (nil for a test's); focusRequest is the id a
-	// component asked it to focus after its next commit (requestFocus), "" for none.
-	app          *App
-	focusRequest string
+	// component asked it to focus after its next commit (requestFocus), "" for none;
+	// renderRequest: a built-in control's handler changed state its render reads (requestRender).
+	app           *App
+	focusRequest  string
+	renderRequest bool
 	// mu guards state: the workers of a list compiled in parallel read it too.
 	mu sync.Mutex
 }
@@ -131,12 +133,21 @@ func scopedState[T any](scope *renderScope, key string, create func() T) T {
 	return v
 }
 
-// takeFocusRequest is the scope's pending focus request, now taken.
+// takeFocusRequest is the scope's pending focus request, now taken, with any requestRender.
 func (s *renderScope) takeFocusRequest() string {
 	id := s.focusRequest
 	s.focusRequest = ""
+	s.renderRequest = false
 	return id
 }
+
+// requestRender: a built-in control's handler changed state of its own that its render reads (an
+// uncontrolled Select opening), so the app renders after the handler under NoRenderAfterHandlers too.
+func (s *renderScope) requestRender() { s.renderRequest = true }
+
+// renderRequested reports whether the scope's next commit has something to do since its last
+// render: a requestRender or a focus request.
+func (s *renderScope) renderRequested() bool { return s.renderRequest || s.focusRequest != "" }
 
 func (s *renderScope) invalidate(id string) {
 	for path, e := range s.memos {

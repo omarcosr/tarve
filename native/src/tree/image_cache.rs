@@ -32,6 +32,9 @@ pub(super) struct ImageCache {
     kept: HashMap<String, Kept>,
     kept_bytes: usize,
     kept_order: u64,
+    /// Bytes of the shell icon frames' pixels (`IconFrames`): held beside the cache, they count
+    /// against `MAX_IMAGE_CACHE_BYTES` with it.
+    pub(super) frame_bytes: usize,
 }
 
 struct Kept {
@@ -151,10 +154,17 @@ impl ImageCache {
             self.kept_bytes -= kept.bytes.len();
         }
     }
+    /// Whether a shell icon frame of `bytes` fits under `MAX_IMAGE_CACHE_BYTES` with the rest,
+    /// kept bytes given up for it.
+    #[cfg(target_os = "windows")]
+    pub(super) fn room_for_frame(&mut self, bytes: usize) -> bool {
+        self.make_room(self.bytes + bytes, "")
+    }
     /// Gives up kept bytes but an animated image's, oldest first and `key`'s last, until `held`
-    /// bytes of pixels and the rest kept fit under `MAX_IMAGE_CACHE_BYTES`. False when they
-    /// cannot.
+    /// bytes of pixels, the icon frames' and the rest kept fit under `MAX_IMAGE_CACHE_BYTES`.
+    /// False when they cannot.
     fn make_room(&mut self, held: usize, key: &str) -> bool {
+        let held = held + self.frame_bytes;
         if held + self.kept_bytes <= MAX_IMAGE_CACHE_BYTES {
             return true;
         }
@@ -253,7 +263,7 @@ impl Tree {
         // Drawn sizes are of images shown; one shown again asks again (a failed sharper fetch too).
         self.image_drawn.retain(|key, _| used.contains(key));
         #[cfg(target_os = "windows")]
-        self.icon_frames.retain(|src, _| images.contains_key(src));
+        self.prune_icon_frames();
     }
 
     /// Drops the decoded pixels of images a GPU renderer now holds as textures,
@@ -372,11 +382,14 @@ impl Tree {
         &self.released_images
     }
 
-    /// Bytes of decoded pixels held in memory (not those only a GPU texture holds) and of
-    /// encoded images kept for a decode.
+    /// Bytes of decoded pixels held in memory (not those only a GPU texture holds; shell icon
+    /// frames included) and of encoded images kept for a decode.
     pub(crate) fn image_memory(&self) -> (usize, usize) {
         let pending: usize = self.image_sources.values().map(|bytes| bytes.len()).sum();
-        (self.images.bytes, self.images.kept_bytes + pending)
+        (
+            self.images.bytes + self.images.frame_bytes,
+            self.images.kept_bytes + pending,
+        )
     }
 
     /// Decoded images held (an image whose pixels a texture holds counts).

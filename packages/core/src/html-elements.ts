@@ -14,7 +14,7 @@ import { Checkbox, Progress, RadioGroup, Slider } from "./controls";
 import { DatePicker } from "./extra-controls";
 import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
 import { theme } from "./theme";
-import { renderDirection, resetScopedState, scopedState } from "./render-scope";
+import { currentRenderScope, renderDirection, requestRender, resetScopedState, scopedState } from "./render-scope";
 
 /**
  * HTML elements that are not single native nodes: the remaining `<input>` types,
@@ -32,6 +32,14 @@ const HTML_STATE = Symbol("tarve.htmlState");
 function htmlState(): Map<string, unknown> {
   return scopedState(HTML_STATE, () => new Map<string, unknown>());
 }
+/** Sets `key` of the element state `htmlState()` gave, from a handler: the app renders it again. */
+function keeper(state: Map<string, unknown>): (key: string, value: unknown) => void {
+  const scope = currentRenderScope();
+  return (key, value) => {
+    state.set(key, value);
+    requestRender(scope);
+  };
+}
 /** Named values of a form, kept across renders like the DOM keeps field values. */
 export function formValues(key: string): Map<string, FormValue> {
   const state = htmlState();
@@ -45,8 +53,10 @@ export function storedValue<T>(key: string, initial: T): T {
     const state = htmlState();
       return (state.has(key) ? state.get(key) : initial) as T;
 }
-export function storeValue(key: string, value: unknown): void {
-    htmlState().set(key, value);
+/** Called while rendering: what keeps a new value of `key` from a handler, as `storedValue` reads it. */
+export function valueKeeper(key: string): (value: unknown) => void {
+    const keep = keeper(htmlState());
+    return value => keep(key, value);
 }
 /** Forgets uncontrolled HTML element state (tests and remounts). */
 export function resetHtmlState(): void {
@@ -93,6 +103,7 @@ function acceptFilters(accept: unknown): { name: string; extensions: string[] }[
 /** `<input type="checkbox|radio|range|date|file">`. */
 export function expandInput(props: Record<string, any>, key: string, form: FormContext | undefined, labelable: Labelable): VNode {
   const state = htmlState();
+  const keep = keeper(state);
   const id = String(props.id ?? key);
   const name = props.name as string | undefined;
   const style = canonicalizeIntrinsicStyle(props.style);
@@ -102,7 +113,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
     case "checkbox": {
       const checked = uncontrolled<boolean>(id, props.checked, props.defaultChecked === true);
       if (!form?.values.has(name ?? "")) record(checked);
-      const change = (next: boolean) => { state.set(id, next); record(next); props.onCheckedChange?.(next); props.onChange?.(String(next)); };
+      const change = (next: boolean) => { keep(id, next); record(next); props.onCheckedChange?.(next); props.onChange?.(String(next)); };
       labelable(id, id, () => { if (!props.disabled) change(!checked); });
       return Checkbox({ ...accessibleProps(props), id, style, label: props.label ?? props.ariaLabel ?? "", checked, disabled: props.disabled, onCheckedChange: change });
     }
@@ -112,7 +123,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       const selected = props.checked !== undefined ? (props.checked ? value : undefined) : uncontrolled<string | undefined>(group, undefined, props.defaultChecked ? value : undefined);
       if (props.checked === undefined && props.defaultChecked && !state.has(group)) state.set(group, value);
       if (selected === value) record(value);
-      const choose = (next: string) => { state.set(group, next); record(next); props.onChange?.(next); };
+      const choose = (next: string) => { keep(group, next); record(next); props.onChange?.(next); };
       // Its label names the radio itself, not the group holding it.
       const radio = `${id}/radio`;
       labelable(id, radio, () => { if (!props.disabled) choose(value); });
@@ -135,7 +146,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       const vertical = /^vertical|^sideways/.test(String((style as Record<string, unknown>).writingMode ?? "")) || props.orient === "vertical";
       labelable(id, id, "focus");
       return Slider({ ...accessibleProps(props), id, style: rangeStyle(style), orientation: vertical ? "vertical" : "horizontal", value, min, max: max > min ? max : min + step, step, label: props.label ?? props.ariaLabel, disabled: props.disabled,
-        onValueChange: next => { state.set(id, next); record(String(next)); props.onChange?.(String(next)); } });
+        onValueChange: next => { keep(id, next); record(String(next)); props.onChange?.(String(next)); } });
     }
     case "date": {
       const value = uncontrolled<string | undefined>(id, props.value, props.defaultValue);
@@ -145,9 +156,9 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       labelable(id, `${id}-trigger`, "focus");
       // Its ARIA names the group a browser's date field is, the picker holding its button.
       return DatePicker({ ...accessibleProps(props), id, style, value, open, month, min: props.min, max: props.max, disabled: props.disabled, placeholder: props.placeholder ?? "yyyy-mm-dd",
-        onOpenChange: next => { state.set(`${id}:open`, next); },
-        onMonthChange: next => { state.set(`${id}:month`, next); },
-        onValueChange: next => { state.set(id, next); record(next); props.onChange?.(next); } });
+        onOpenChange: next => { keep(`${id}:open`, next); },
+        onMonthChange: next => { keep(`${id}:month`, next); },
+        onValueChange: next => { keep(id, next); record(next); props.onChange?.(next); } });
     }
     case "color": {
       // HTML: always a lowercase #rrggbb, #000000 by default.
@@ -157,11 +168,11 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
       const pick = (next: string) => {
         const normalized = next.trim().toLowerCase();
         if (!/^#[0-9a-f]{6}$/.test(normalized)) return;
-        state.set(id, normalized);
+        keep(id, normalized);
         record(normalized);
         props.onChange?.(normalized);
       };
-      const toggle = () => { state.set(`${id}:open`, !open); };
+      const toggle = () => { keep(`${id}:open`, !open); };
       // Its label opens the palette, as a click on the swatch does.
       labelable(id, `${id}-swatch`, () => { if (!props.disabled) toggle(); });
       return Column({ id, gap: 6, style, children: [
@@ -173,7 +184,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
         ] }),
         ...(open ? [Row({ gap: 4, wrap: true, style: { width: 180 }, children: COLOR_PALETTE.map(color =>
           Pressable({ key: color, id: `${id}-${color.slice(1)}`, control: { role: "button", label: color } as never,
-            onClick: () => { pick(color); state.set(`${id}:open`, false); },
+            onClick: () => { pick(color); keep(`${id}:open`, false); },
             style: { width: 24, height: 24, radius: 4, borderWidth: color === value ? 2 : 1, borderColor: color === value ? theme.colors.ring : theme.colors.border, background: color } })) } as never)] : []),
       ] } as never);
     }
@@ -187,7 +198,7 @@ export function expandInput(props: Record<string, any>, key: string, form: FormC
         onChange: next => {
           const digits = next.replace(/[^0-9]/g, "").slice(0, 4);
           const formatted = digits.length > 2 ? `${digits.slice(0, 2)}:${digits.slice(2)}` : digits;
-          state.set(id, formatted);
+          keep(id, formatted);
           const ok = /^([01]\d|2[0-3]):[0-5]\d$/.test(formatted);
           record(ok ? formatted : "");
           if (ok) props.onChange?.(formatted);
@@ -356,12 +367,12 @@ export function expandHtml(type: string, props: Record<string, any>, key: string
       return block(props, { direction: "column", padding: { [start]: 40 } }, flow(children));
     case "details": {
       const id = String(props.id ?? key);
-      const state = htmlState();
+      const keep = keeper(htmlState());
       const open = uncontrolled<boolean>(id, props.open, false);
       const items = childList(children);
       const summary = items.find(child => isElement(child, "summary")) as VNode | undefined;
       const rest = items.filter(child => child !== summary);
-      const toggle = () => { const next = !open; state.set(id, next); props.onToggle?.(next); };
+      const toggle = () => { const next = !open; keep(id, next); props.onToggle?.(next); };
       return block({ ...props, id }, { direction: "column" }, [
         Pressable({ id: `${id}-summary`, ...inertOf(summary?.props as Record<string, any> | undefined), ...accessibleProps(summary?.props ?? {}),
           control: { role: "button", label: textOf(summary, "Details"), expanded: open } as never, onClick: toggle,

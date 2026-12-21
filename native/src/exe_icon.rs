@@ -7,8 +7,8 @@
 //! 48 px (else 32 px) icon instead.
 //!
 //! That natural frame sizes the layout. Drawn smaller, the GPU would sample it down without
-//! mipmaps and alias the edges, so paint asks for a frame at least as large as the displayed
-//! physical size ([`frame_size`]), loaded off the UI thread and cached per (path, size).
+//! mipmaps and alias the edges, so paint asks for a frame of the displayed physical size
+//! ([`frame_size`]), loaded off the UI thread and drawn 1:1.
 
 use std::{ffi::c_void, mem::size_of, path::Path};
 use windows::{
@@ -39,26 +39,17 @@ pub(crate) fn is_icon_path(path: &str) -> bool {
         })
 }
 
-/// Frame sizes paint asks for below the natural one: steps of at most 25 %, so the GPU never
-/// samples a frame down by more than that, and a resize re-requests only on crossing a step.
-const FRAME_SIZES: [u32; 12] = [16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192];
-
 /// Prefix of a sized-frame request on the image workers: `tarve-icon-frame:<size>:<path>`.
 const FRAME_SCHEME: &str = "tarve-icon-frame:";
 
-/// The frame to draw an icon whose natural frame is `natural` px at `drawn` physical px:
-/// the smallest step at least as large, or `None` when the natural frame is not larger.
+/// The frame to draw an icon whose natural frame is `natural` px at `drawn` physical px: the
+/// drawn size to the nearest pixel, or `None` when the natural frame is not larger.
 pub(crate) fn frame_size(drawn: f64, natural: u32) -> Option<u32> {
     if !drawn.is_finite() || drawn <= 0.0 {
         return None;
     }
-    // A hundredth of a pixel of layout rounding does not ask for the next step.
-    let needed = (drawn - 0.01).ceil().max(1.0);
-    FRAME_SIZES
-        .iter()
-        .copied()
-        .find(|size| f64::from(*size) >= needed)
-        .filter(|size| *size < natural)
+    let size = drawn.round().max(1.0);
+    (size < f64::from(natural)).then_some(size as u32)
 }
 
 pub(crate) fn frame_request(path: &str, size: u32) -> String {
@@ -248,13 +239,13 @@ mod tests {
     fn exe_icon_frames_fit_the_displayed_size() {
         assert_eq!(frame_size(32.0, 256), Some(32));
         assert_eq!(frame_size(32.004, 256), Some(32));
-        assert_eq!(frame_size(33.0, 256), Some(40));
-        assert_eq!(frame_size(48.0 * 1.5, 256), Some(80));
-        assert_eq!(
-            frame_size(200.0, 256),
-            None,
-            "the natural frame is the next step"
-        );
+        assert_eq!(frame_size(33.0, 256), Some(33));
+        assert_eq!(frame_size(24.0 * 1.25, 256), Some(30));
+        assert_eq!(frame_size(29.6, 256), Some(30));
+        assert_eq!(frame_size(48.0 * 1.5, 256), Some(72));
+        assert_eq!(frame_size(200.0, 256), Some(200));
+        assert_eq!(frame_size(255.7, 256), None, "the natural frame is drawn");
+        assert_eq!(frame_size(300.0, 256), None);
         assert_eq!(frame_size(48.0, 48), None);
         assert_eq!(frame_size(24.0, 48), Some(24));
         assert_eq!(frame_size(0.0, 256), None);
@@ -270,7 +261,7 @@ mod tests {
     #[test]
     fn exe_icon_sized_frame_matches_the_request() {
         let notepad = r"C:\Windows\System32\notepad.exe";
-        for size in [24, 40, 96] {
+        for size in [24, 30, 37, 40, 96] {
             let (width, height, bytes) = load_sized(notepad, size).expect("sized notepad icon");
             assert_eq!((width, height), (size, size));
             assert!(bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));

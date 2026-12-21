@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { openPluginLibrary, type PluginLibrary } from "./ffi";
+import { openPluginLibrary, PluginFfiUnsupportedError, type FfiSymbol, type FfiType, type PluginLibrary } from "./ffi";
 import { asyncCallbackOpen, asyncQueue } from "./async-call";
+import { pointerFunction, type PointerReturnValue } from "./pointer";
 import { nativePath } from "../bridge/runtime";
 import { threadsafeNative } from "../threadsafe";
 
@@ -10,6 +11,30 @@ const windows = process.platform === "win32";
 const crt = windows ? "ucrtbase.dll" : process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
 const text = (value: string) => new TextEncoder().encode(`${value}\0`);
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+/** `name` in `file` by address, the way GetProcAddress, dlsym and COM vtables hand functions out. */
+function address(file: string, name: string): bigint {
+  if (windows) {
+    const kernel32 = openPluginLibrary("kernel32.dll", {
+      LoadLibraryA: { args: ["buffer"], returns: "ptr" },
+      GetProcAddress: { args: ["ptr", "buffer"], returns: "ptr" },
+    });
+    try {
+      return BigInt(kernel32.symbols.GetProcAddress(kernel32.symbols.LoadLibraryA(text(file)), text(name)));
+    } finally {
+      kernel32.close();
+    }
+  }
+  const libdl = openPluginLibrary(crt, {
+    dlopen: { args: ["buffer", "i32"], returns: "ptr" },
+    dlsym: { args: ["ptr", "buffer"], returns: "ptr" },
+  });
+  try {
+    return BigInt(libdl.symbols.dlsym(libdl.symbols.dlopen(text(file), 2), text(name)));
+  } finally {
+    libdl.close();
+  }
+}
 
 describe.skipIf(!hasNative)("async plugin symbols", () => {
   test("run off the JavaScript thread, which keeps running, and resolve with typed results", async () => {
@@ -26,6 +51,80 @@ describe.skipIf(!hasNative)("async plugin symbols", () => {
     expect(performance.now() - started).toBeGreaterThanOrEqual(250);
     expect(ticks).toBeGreaterThan(5);
     lib.close();
+  });
+
+  test("a function bound by address on a library runs on its worker, in order with its async symbols", async () => {
+    // Sleep(ms) and GetCurrentThreadId on Windows, usleep(µs) and pthread_self elsewhere.
+    const [file, sleepName, threadName] = windows ? ["kernel32.dll", "Sleep", "GetCurrentThreadId"] : [crt, "usleep", "pthread_self"];
+    const threadReturns = windows ? "u32" : "ptr";
+    const lib = openPluginLibrary(file, { [threadName]: { args: [], returns: threadReturns, async: true } });
+    const exportThread = Object.values(lib.symbols)[0]! as () => Promise<unknown>;
+    const sleep = lib.pointerFunction(address(file, sleepName), { args: ["u32"], returns: "void", async: true });
+    const threadByAddress = lib.pointerFunction(address(file, threadName), { args: [], returns: threadReturns, async: true });
+    const jsThread = pointerFunction(address(file, threadName), { args: [], returns: threadReturns })();
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 10);
+    const order: string[] = [];
+    const started = performance.now();
+    const sleeping: Promise<void> = sleep(windows ? 300 : 300_000);
+    expect(sleeping).toBeInstanceOf(Promise);
+    expect(performance.now() - started).toBeLessThan(100);
+    const [, onExport, onAddress] = await Promise.all([
+      sleeping.then(() => order.push("sleep by address")),
+      exportThread().then(thread => { order.push("export"); return thread; }),
+      threadByAddress().then(thread => { order.push("thread by address"); return thread; }),
+    ]);
+    clearInterval(timer);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(250);
+    expect(ticks).toBeGreaterThan(5);
+    expect(order).toEqual(["sleep by address", "export", "thread by address"]);
+    expect(String(onAddress)).toBe(String(onExport));
+    expect(String(onAddress)).not.toBe(String(jsThread));
+    lib.close();
+  });
+
+  test("a library without async symbols opens its worker for an async pointer function and closes it", async () => {
+    const lib = openPluginLibrary(crt, { abs: { args: ["i32"], returns: "i32" } });
+    const strlenAt = address(crt, "strlen");
+    const strlen = lib.pointerFunction(strlenAt, { args: ["buffer"], returns: "u64", async: true });
+    const syncStrlen: bigint = lib.pointerFunction(strlenAt, { args: ["buffer"], returns: "u64" })(text("ab"));
+    expect(syncStrlen).toBe(2n);
+    const inFlight = strlen(text("tarve"));
+    lib.close();
+    expect(await inFlight).toBe(5n);
+    await expect(strlen(text("x"))).rejects.toThrow("closed");
+    expect(() => lib.pointerFunction(strlenAt, { args: ["buffer"], returns: "u64", async: true })).toThrow("closed");
+  });
+
+  test("an async pointer function refused by its address or signature leaves no worker open", async () => {
+    const native = threadsafeNative() as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const realOpen = native.tarve_ffi_queue_open!;
+    const realClose = native.tarve_ffi_queue_close!;
+    let open = 0;
+    native.tarve_ffi_queue_open = (...args) => {
+      const queue = realOpen(...args);
+      if (queue) open++;
+      return queue;
+    };
+    native.tarve_ffi_queue_close = (...args) => {
+      open--;
+      return realClose(...args);
+    };
+    try {
+      const lib = openPluginLibrary(crt, { abs: { args: ["i32"], returns: "i32" } });
+      const strlenAt = address(crt, "strlen");
+      expect(() => lib.pointerFunction(0n, { args: ["buffer"], returns: "u64", async: true })).toThrow(TypeError);
+      expect(() => lib.pointerFunction(strlenAt, { args: Array(5).fill("buffer"), returns: "u64", async: true })).toThrow(PluginFfiUnsupportedError);
+      expect(open).toBe(0);
+      const strlen = lib.pointerFunction(strlenAt, { args: ["buffer"], returns: "u64", async: true });
+      expect(open).toBe(1);
+      expect(await strlen(text("ab"))).toBe(2n);
+      lib.close();
+      expect(open).toBe(0);
+    } finally {
+      native.tarve_ffi_queue_open = realOpen;
+      native.tarve_ffi_queue_close = realClose;
+    }
   });
 
   test("keep buffers for the call, write into them and return 64-bit values as BigInt", async () => {
@@ -68,6 +167,18 @@ describe.skipIf(!hasNative)("async plugin symbols", () => {
       // @ts-expect-error -- it may return a Promise
       const sync: void = lib.symbols.f();
       const either: void | Promise<void> = lib.symbols.f();
+      return [sync, either];
+    };
+    expect(typeof typed).toBe("function");
+  });
+
+  test("a pointer function whose async flag is known only at run time is typed as either", () => {
+    // Type-level only: never called.
+    const typed = (lib: PluginLibrary<{ abs: { readonly args: readonly ["i32"]; readonly returns: "i32" } }>, signature: FfiSymbol) => {
+      const bound = lib.pointerFunction(1n, signature);
+      // @ts-expect-error -- it may return a Promise
+      const sync: PointerReturnValue<FfiType | undefined> = bound();
+      const either: PointerReturnValue<FfiType | undefined> | Promise<unknown> = bound();
       return [sync, either];
     };
     expect(typeof typed).toBe("function");

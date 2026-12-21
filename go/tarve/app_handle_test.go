@@ -82,7 +82,7 @@ func decoded(t *testing.T, text string) map[string]any {
 func number(v float64) *float64 { return &v }
 
 // The window commands carry what app.ts's setBounds, setOpacity, appBar, setFrameOverlay,
-// setMaxFps and moveToBackground send.
+// setMaxFps, moveToBackground and show send.
 func TestWindowCommandsSendTheTypeScriptWire(t *testing.T) {
 	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, nil)
 	onApp(t, a, func() {
@@ -94,6 +94,10 @@ func TestWindowCommandsSendTheTypeScriptWire(t *testing.T) {
 		a.SetMaxFps(30)
 		a.SetMaxFps(DisplayRefresh)
 		a.MoveToBackground()
+		inactive, active := false, true
+		a.Show()
+		a.ShowWith(ShowOptions{Activate: &active})
+		a.ShowWith(ShowOptions{Activate: &inactive})
 	})
 	for kind, want := range map[string][]string{
 		"windowBounds":  {`{"type":"windowBounds","x":10,"width":300,"physical":true}`},
@@ -101,7 +105,7 @@ func TestWindowCommandsSendTheTypeScriptWire(t *testing.T) {
 		"appBar":        {`{"type":"appBar","edge":"top","size":40}`, `{"type":"appBar","edge":null}`},
 		"frameOverlay":  {`{"type":"frameOverlay","enabled":true}`},
 		"frameRate":     {`{"type":"frameRate","maxFps":30}`, `{"type":"frameRate","maxFps":null}`},
-		"window":        {`{"type":"window","action":"minimize"}`},
+		"window":        {`{"type":"window","action":"minimize"}`, `{"type":"window","action":"show"}`, `{"type":"window","action":"show"}`, `{"type":"window","action":"show","activate":false}`},
 	} {
 		got := sentOfType(bridge, kind)
 		if len(got) != len(want) {
@@ -323,6 +327,65 @@ func TestScreensAndScreenReadNativesAnswer(t *testing.T) {
 	}
 }
 
+// TaskbarState and SetTaskbarState ask native with a taskbarState request, as app.ts does: a
+// change carries only the fields given, and native's error comes back in the state.
+func TestTaskbarStateAsksNative(t *testing.T) {
+	answer := func(c map[string]any) string {
+		if c["type"] != "taskbarState" {
+			return ""
+		}
+		id := c["requestId"].(string)
+		if _, set := c["autoHide"]; set {
+			return `{"type":"taskbarState","requestId":"` + id + `","supported":true,"autoHide":false,"alwaysOnTop":false,"error":"no shell"}`
+		}
+		return `{"type":"taskbarState","requestId":"` + id + `","supported":true,"autoHide":true,"alwaysOnTop":false}`
+	}
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, answer)
+	state, err := a.TaskbarState()
+	if err != nil || state != (TaskbarState{Supported: true, AutoHide: true}) {
+		t.Fatalf("TaskbarState() = %+v, %v", state, err)
+	}
+	off := false
+	state, err = a.SetTaskbarState(TaskbarStateChange{AutoHide: &off})
+	if err != nil || state != (TaskbarState{Supported: true, Error: "no shell"}) {
+		t.Fatalf("SetTaskbarState() = %+v, %v", state, err)
+	}
+	sent := sentOfType(bridge, "taskbarState")
+	for _, command := range sent {
+		delete(command, "requestId")
+	}
+	if want := []map[string]any{{"type": "taskbarState"}, {"type": "taskbarState", "autoHide": false}}; !reflect.DeepEqual(sent, want) {
+		t.Errorf("taskbarState commands %v, want %v", sent, want)
+	}
+}
+
+// appBarChange events reach OnAppBarChange listeners, and native registers the window for them
+// only while one listens.
+func TestAppBarChangesReachTheirListeners(t *testing.T) {
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, nil)
+	changes := make(chan AppBarChange, 4)
+	var stop func()
+	onApp(t, a, func() { stop = a.OnAppBarChange(func(c AppBarChange) { changes <- c }) })
+	bridge.events <- `{"type":"appBarChange","change":"fullscreenOpen"}`
+	bridge.events <- `{"type":"appBarChange","change":"taskbarState"}`
+	for _, want := range []string{"fullscreenOpen", "taskbarState"} {
+		select {
+		case c := <-changes:
+			if c != (AppBarChange{Change: want}) {
+				t.Errorf("change %+v, want %s", c, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the listener did not hear its event")
+		}
+	}
+	onApp(t, a, stop)
+	if got, want := sentOfType(bridge, "appBarEvents"), []map[string]any{
+		{"type": "appBarEvents", "enabled": true}, {"type": "appBarEvents", "enabled": false},
+	}; !reflect.DeepEqual(got, want) {
+		t.Errorf("appBarEvents: %v, want %v", got, want)
+	}
+}
+
 // TextField's SelectionStart, SelectionEnd and SelectionDirection read the focused field's
 // selection; another field has none.
 func TestTextFieldSelectionReaders(t *testing.T) {
@@ -349,6 +412,20 @@ func TestTextFieldSelectionReaders(t *testing.T) {
 	if _, ok := a.TextField("other").SelectionStart(); ok {
 		t.Fatal("a field without focus reported a selection")
 	}
+}
+
+// Show is a handler as it is: a menu item's OnSelect shows the window.
+func TestShowIsAHandler(t *testing.T) {
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, nil)
+	onApp(t, a, func() {
+		a.MenuBar([]MenuBarItem{{ID: "show", Label: "Show", OnSelect: a.Show}}, MenuBarOptions{Native: true})
+	})
+	want := decoded(t, `{"type":"window","action":"show"}`)
+	bridge.events <- `{"type":"menu","id":"show"}`
+	eventually(t, a, "the menu item showed the window", func() bool {
+		sent := sentOfType(bridge, "window")
+		return len(sent) == 1 && reflect.DeepEqual(sent[0], want)
+	})
 }
 
 // A native menu bar is the menuBar command app/menu-bar.ts sends; its items' clicks come back as

@@ -136,6 +136,13 @@ func overflow(p Props, at place) Child {
 		all[id] = store
 	}
 	row := direction == "row"
+	scope := at.scope
+	// measured: a measure the fit is decided from changed, so what fits is decided again.
+	measured := func(was *float64, now float64) {
+		if was == nil || *was != now {
+			scope.requestRender()
+		}
+	}
 	main := func(size SizeEvent, border bool) float64 {
 		box := Size{size.Width, size.Height}
 		if border {
@@ -197,7 +204,13 @@ func overflow(p Props, at place) Child {
 		children = append(children, jsx("view", Props{"key": key, "style": s, "children": renderItem(item, i),
 			"onSize": func(size SizeEvent) {
 				if shown {
-					store.items[key] = main(size, true)
+					v := main(size, true)
+					if was, ok := store.items[key]; ok {
+						measured(&was, v)
+					} else {
+						measured(nil, v)
+					}
+					store.items[key] = v
 				}
 			}}))
 	}
@@ -205,6 +218,7 @@ func overflow(p Props, at place) Child {
 		children = append(children, jsx("view", Props{"key": "\x00overflow", "style": S{"shrink": 0}, "children": renderOverflow(items[visible:]),
 			"onSize": func(size SizeEvent) {
 				v := main(size, true)
+				measured(store.more, v)
 				store.more = &v
 			}}))
 	}
@@ -224,6 +238,8 @@ func overflow(p Props, at place) Child {
 	p["onSize"] = func(size SizeEvent) {
 		c, b := main(size, false), main(size, true)
 		inset := b - c
+		measured(store.container, c)
+		measured(store.inset, inset)
 		store.container, store.inset = &c, &inset
 		switch f := onSize.(type) {
 		case func(SizeEvent):
@@ -357,6 +373,7 @@ func animatePresence(p Props, at place) Child {
 			state.completed[e.Property] = true
 			if len(state.completed) == len(state.awaited) {
 				state.removed, state.exiting, state.last = true, false, nil
+				at.scope.requestRender()
 			}
 		}
 		switch f := previous.(type) {

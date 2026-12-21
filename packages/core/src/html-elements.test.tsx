@@ -10,12 +10,29 @@ import { signal } from "./signal";
 class FakeBridge implements NativeBridge {
   commands: NativeCommand[] = [];
   document?: SceneDocument;
+  emit: (event: NativeEvent) => void = () => {};
   start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
     this.document = document;
+    this.emit = onEvent;
     onEvent({ type: "ready" });
   }
   send(command: NativeCommand): void { this.commands.push(command); }
   join(): void {}
+}
+
+/** Node `id` as the app last sent it (a patch, a created subtree or a whole tree). */
+function sentNode(commands: readonly NativeCommand[], id: string): NativeNode | undefined {
+  let found: NativeNode | undefined;
+  const visit = (node: NativeNode): void => {
+    if (node.id === id) found = node;
+    node.children.forEach(visit);
+  };
+  for (const command of commands) {
+    if (command.type === "update") visit(command.root);
+    else if (command.type === "patch") command.nodes.forEach(visit);
+    else if (command.type === "mutate") for (const mutation of command.mutations) if (mutation.type === "create" || mutation.type === "patch") visit(mutation.node);
+  }
+  return found;
 }
 
 beforeEach(resetHtmlState);
@@ -122,6 +139,24 @@ test("a select shows its first option, keeps the choice and submits it with a te
   tree.handlers.get("note")!.onChange!("Hello");
   click(tree, "send");
   expect(submitted).toEqual([{ plan: "team", note: "Hello" }]);
+});
+
+test("an uncontrolled select in an app shows the option chosen", async () => {
+  const bridge = new FakeBridge();
+  const app = createApp(() => <Window>
+    <select id="plan"><option value="pro">Pro</option><option value="team">Team</option></select>
+  </Window>, { bridge });
+  const settled = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  try {
+    await app.ready;
+    bridge.emit({ type: "click", id: "plan-trigger" });
+    await settled();
+    bridge.emit({ type: "click", id: "plan-option-team" });
+    await settled();
+    expect(sentNode(bridge.commands, "plan-trigger")?.control).toMatchObject({ role: "select", label: "Team" });
+  } finally {
+    app.close();
+  }
 });
 
 test("lists get markers and the user-agent 40px indent", () => {

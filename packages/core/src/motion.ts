@@ -2,7 +2,7 @@ import type { NumericMotionProperty, MotionTransitions, MotionValues, Style } fr
 
 /** What AnimatePresence waits on: a numeric property or the transform. */
 type MotionProperty = NumericMotionProperty | "transform";
-import { currentRenderEpoch, currentRenderScope } from "./render-scope";
+import { currentRenderEpoch, currentRenderScope, requestRender } from "./render-scope";
 import { Fragment, jsx, type VNode } from "./jsx-runtime";
 
 export interface AnimatePresenceProps {
@@ -174,6 +174,7 @@ export function AnimatePresence({
   }
 
   const previous = vnode.props.onTransitionEnd as ((event: { property: MotionProperty }) => void) | undefined;
+  const scope = currentRenderScope();
   const onTransitionEnd = (event: { property: MotionProperty }) => {
     if (state.exiting && state.awaited.has(event.property)) {
       state.completed.add(event.property);
@@ -181,6 +182,7 @@ export function AnimatePresence({
         state.removed = true;
         state.exiting = false;
         state.lastVNode = undefined;
+        requestRender(scope);
       }
     }
     previous?.(event);

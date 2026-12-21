@@ -11,7 +11,7 @@ function canonicalizeStateStyle(style: IntrinsicStateStyle | undefined): StateSt
   return result as StateStyle;
 }
 
-const STATES = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin", "inactive"] as const;
+const STATES = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "groupActive", "focusWithin", "inactive"] as const;
 const edge = (value: unknown) => value === "space-between" ? "between" : value === "space-around" ? "around" : value === "space-evenly" ? "evenly" : value;
 
 export function canonicalizeIntrinsicStyle(style: IntrinsicStyle | undefined): Style {

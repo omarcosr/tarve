@@ -481,7 +481,7 @@ export function resolveStyleString(key: string, value: string, selected: ThemeDe
 }
 
 // Every state style resolves like the base one (theme tokens, CSS shadows, gradients).
-export const STATE_KEYS = ["hover", "focus", "focusVisible", "active", "disabled", "focusWithin", "groupHover", "inactive"] as const;
+export const STATE_KEYS = ["hover", "focus", "focusVisible", "active", "disabled", "focusWithin", "groupHover", "groupActive", "inactive"] as const;
 
 const resolvedStyles = new WeakMap<ThemeDefinition, Map<string, Style>>();
 let resolvedStyleCount = 0;

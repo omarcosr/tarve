@@ -1,6 +1,6 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
 export const NATIVE_ABI_VERSION = 15;
-export const PROTOCOL_VERSION = 73;
+export const PROTOCOL_VERSION = 74;
 /** Bits of `NativeNode.pointerHandlers`. */
 export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4, contextMenu: 8 } as const;
 export * from "./values";
@@ -325,10 +325,19 @@ export interface Style extends StateStyle {
   /** Line-number gutter colour, for `diff` and for `code`. */
   diffGutterColor?: string; gutterColor?: string;
   hover?: StateStyle; focus?: StateStyle; focusVisible?: StateStyle; active?: StateStyle; disabled?: StateStyle;
-  /** Marks a `group`: descendants' `groupHover` applies while this box is hovered (Tailwind's `group`). */
+  /**
+   * Marks a `group`: descendants' `groupHover` applies while this box is hovered and their
+   * `groupActive` while it or a node inside it shows `active` (Tailwind's `group`).
+   */
   group?: boolean;
   /** Applied while an ancestor marked `group` is hovered (`group-hover:`). */
   groupHover?: StateStyle;
+  /**
+   * Applied while the node showing `active` (pressed, the pointer over it) is an ancestor marked
+   * `group` or inside one (`group-active:`); `active` itself stays the pressed node's own. What
+   * it shrinks or moves does not move where the pointer lands: hit tests take boxes as they rest.
+   */
+  groupActive?: StateStyle;
   /** Applied while this box or a descendant has focus (CSS `:focus-within`). */
   focusWithin?: StateStyle;
   /**
@@ -892,6 +901,13 @@ export type WindowChrome = "system" | "roundSmall" | "none";
  */
 export type WindowActivation = "normal" | "never" | "whileEditing";
 export type AppBarEdge = "top" | "bottom" | "left" | "right";
+/**
+ * What the shell tells an AppBar (`appBarChange`): a full-screen app opened or closed
+ * (`ABN_FULLSCREENAPP`); the taskbar's auto-hide or always-on-top state changed (`ABN_STATECHANGE`);
+ * the taskbar or another AppBar moved, which may move this one (`ABN_POSCHANGED`); the user is
+ * about to cascade, tile or minimize every window, or did (`ABN_WINDOWARRANGE`).
+ */
+export type AppBarChangeKind = "fullscreenOpen" | "fullscreenClose" | "taskbarState" | "position" | "arrangeStart" | "arrangeEnd";
 export type TaskbarProgressState = "normal" | "indeterminate" | "error" | "paused";
 export type AttentionKind = "informational" | "critical";
 export type MessageBoxKind = "none" | "info" | "warning" | "error" | "question";
@@ -996,7 +1012,8 @@ export type NativeCommand =
   /** Answers `background` once the JS heap is collected: native gives the freed pages back. */
   | { type: "releaseMemory" }
   | { type: "cancelCloseRequest" }
-  | { type: "window"; action: WindowAction }
+  /** `activate: false` (`show` only) shows the window without taking the foreground. */
+  | { type: "window"; action: WindowAction; activate?: boolean }
   | { type: "windowLevel"; level: WindowLevel }
   | { type: "windowTitle"; title: string }
   /**
@@ -1022,9 +1039,17 @@ export type NativeCommand =
   | { type: "windowBackdrop"; backdrop: WindowBackdrop; tint?: string; keepInactive?: boolean }
   /**
    * Windows: makes the window an application desktop toolbar (AppBar) docked to `edge`, `size` logical px
-   * thick, with the screen space reserved so maximized windows stop at it; `edge: null` releases it.
+   * thick, with the screen space reserved so maximized windows stop at it; `edge: null` gives the space back and
+   * releases it, unless `appBarEvents` is enabled: then it stays registered with the shell, reserving nothing.
    */
   | { type: "appBar"; edge: AppBarEdge | null; size?: number; overlap?: number }
+  /**
+   * Windows: `appBarChange` events (the shell's AppBar notifications) while `enabled`; a window that is no docked
+   * AppBar registers with the shell as one that reserves no space meanwhile.
+   */
+  | { type: "appBarEvents"; enabled: boolean }
+  /** Windows: the taskbar's auto-hide and always-on-top state, set first where given; answered by `taskbarState`. */
+  | { type: "taskbarState"; requestId: string; autoHide?: boolean; alwaysOnTop?: boolean }
   /** The monitors and the pointer's screen position; answered by `screens`. */
   | { type: "screens"; requestId: string }
   /** Shows, updates or (null) removes tray icon `id` (default `tray`); icons of other ids stay. */
@@ -1418,7 +1443,12 @@ type NativeEventBody =
   | { type: "sessionEnd"; reason: SessionEndReason }
   /** The session stopped waiting for `sessionEndReady` (its hold ran out): the app quits now. */
   | { type: "sessionEndExpired" }
-  /** The window was hidden or minimized (once per minimize; the renderer is given back only when hidden or under `lowPower`): the app collects its JS garbage, then sends `releaseMemory`. */
+  /**
+   * No window of the app can be seen any more (each hidden, minimized or never shown), and one was hidden or minimized
+   * since the last `background` (once per minimize; the renderer is given back only when hidden or under `lowPower`):
+   * the app collects its JS garbage, then sends `releaseMemory`. Hiding or minimizing a window while another still
+   * shows asks for nothing. Comes from the window that went last (the main one when the last shown window closed).
+   */
   | { type: "background" }
   /**
    * A press on tray icon `tray` (absent: `tray`). `x`, `y`: the screen point (physical px) where the system tells it
@@ -1450,8 +1480,11 @@ type NativeEventBody =
   /**
    * A context menu asked for on a node: the secondary button (`x`, `y` the pointer), or the Menu key or Shift+F10 on the
    * focused node (`x`, `y` under a text field's caret, else the node's centre) or, with nothing focused, on the text the
-   * page's selection ends in (`x`, `y` under its end), in window coordinates. `seq`: the built-in
-   * edit menu of the text field or selectable text waits for the app's `contextResult` (the node has the contextMenu bit).
+   * page's selection ends in (`x`, `y` under its end), in window coordinates. Asking for no built-in menu, it goes to the
+   * nearest node with the contextMenu bit that takes input, from the deepest node under the pointer (or the focused node,
+   * or the one an accessibility action names) out to those holding it in its layer and the active modal; else to the
+   * control under the pointer or that node. `seq`: the built-in edit menu of the text field or selectable text waits for
+   * the app's `contextResult` (the node has the contextMenu bit).
    */
   | { type: "context"; id: string; x: number; y: number; seq?: number }
   | { type: "longPress"; id: string }
@@ -1520,6 +1553,10 @@ type NativeEventBody =
    * Wayland tells no minimize, restore or move (an `error` says so when they are asked for).
    */
   | { type: "windowChange"; change: WindowChangeKind; x?: number; y?: number }
+  /** While `appBarEvents` is on (Windows): what the shell told the window's AppBar. */
+  | { type: "appBarChange"; change: AppBarChangeKind }
+  /** The taskbar's state (`supported: false` off Windows); `error` when the shell did not answer, the state then `false`. */
+  | { type: "taskbarState"; requestId: string; supported: boolean; autoHide: boolean; alwaysOnTop: boolean; error?: string }
   /** The content zoom changed (`windowZoom`, or the zoom keys with `zoomShortcuts`). */
   | { type: "zoom"; zoom: number }
   /** Files dropped from the system on the file drop target under the pointer. */

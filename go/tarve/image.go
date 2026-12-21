@@ -23,6 +23,17 @@ type ImageLoadEvent struct {
 // and fallbackSrc shown instead once a string src failed. An animated GIF, APNG or WebP plays
 // while it is on screen; paused: true holds the frame it shows.
 func Image(p Props) *VNode {
+	if fallback, ok := p["fallbackSrc"]; ok && fallback != nil {
+		return jsx(fallbackImageType, p)
+	}
+	return image(p, nil)
+}
+
+// An Image with a fallbackSrc renders where the compiler reaches it: the failure of its src
+// renders its scope again, with the fallback.
+var fallbackImageType = &controlType{render: func(p Props, at place) Child { return image(p, at.scope) }}
+
+func image(p Props, scope *renderScope) *VNode {
 	rest := Props{}
 	for k, v := range p {
 		if k != "width" && k != "height" && k != "style" && k != "fallbackSrc" {
@@ -38,6 +49,7 @@ func Image(p Props) *VNode {
 			rest["onError"] = func(failedSrc, message string) {
 				if src != "" {
 					failedImages.Store(src, true)
+					scope.requestRender()
 				}
 				if user != nil {
 					user(failedSrc, message)

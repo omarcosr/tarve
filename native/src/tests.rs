@@ -866,6 +866,137 @@ fn group_hover_focus_within_and_pointer_events_none_follow_css() {
 }
 
 #[test]
+fn group_active_styles_a_group_while_a_node_in_it_shows_active() {
+    // While a press on a node of a `group` shows (the pointer over it), what the group holds
+    // takes its `groupActive` look; `active` stays the pressed node's own.
+    let icon = node(
+        "icon",
+        "view",
+        json!({"width":20,"height":20,"background":"#000000","groupActive":{"background":"#ff0000"}}),
+        vec![],
+    );
+    let key = node(
+        "key",
+        "pressable",
+        json!({"width":40,"height":40}),
+        vec![icon],
+    );
+    let caption = node(
+        "caption",
+        "view",
+        json!({"width":40,"height":20,"background":"#000000","groupActive":{"background":"#00ff00"}}),
+        vec![],
+    );
+    let tile = node(
+        "tile",
+        "view",
+        json!({"width":200,"height":60,"direction":"row","group":true,
+            "background":"#ffffff","active":{"background":"#0000ff"}}),
+        vec![key, caption],
+    );
+    let outside = node(
+        "outside",
+        "view",
+        json!({"width":40,"height":20,"background":"#000000","groupActive":{"background":"#ff00ff"}}),
+        vec![],
+    );
+    let mut tree = Tree::new(root(vec![tile, outside]));
+    tree.compute(400.0, 400.0).unwrap();
+    let looks = |tree: &mut Tree| {
+        let mut recorder = PaintRecorder::default();
+        tree.paint(1.0, &mut recorder);
+        ["icon", "caption", "tile", "outside"].map(|id| {
+            let own = tree.entries[id].rect;
+            recorder
+                .fills
+                .iter()
+                .find(|(_, rect)| {
+                    (rect.x0 - own.x0).abs() < 0.5
+                        && (rect.y0 - own.y0).abs() < 0.5
+                        && (rect.width() - own.width()).abs() < 0.5
+                })
+                .map(|(colour, _)| colour.to_rgba8().to_u8_array())
+        })
+    };
+    let black = Some([0, 0, 0, 255]);
+    let white = Some([255, 255, 255, 255]);
+    let resting = [black, black, white, black];
+    let pressed = [Some([255, 0, 0, 255]), Some([0, 255, 0, 255]), white, black];
+    let key = tree.entries["key"].rect;
+    let tile = tree.entries["tile"].rect;
+
+    tree.pointer_move(key.center().x, key.center().y);
+    assert_eq!(looks(&mut tree), resting, "hovered, not pressed");
+    tree.pointer_down();
+    assert_eq!(looks(&mut tree), pressed);
+    tree.pointer_move(tile.x1 - 10.0, tile.center().y);
+    assert_eq!(looks(&mut tree), resting, "the pointer off the pressed key");
+    tree.pointer_move(key.center().x, key.center().y);
+    assert_eq!(looks(&mut tree), pressed, "the pointer back on it");
+    tree.pointer_up();
+    assert_eq!(looks(&mut tree), resting, "released");
+    tree.pointer_down();
+    assert_eq!(looks(&mut tree), pressed);
+    tree.cancel_press();
+    assert_eq!(looks(&mut tree), resting, "cancelled");
+}
+
+#[test]
+fn group_active_stays_in_the_layer_of_the_pressed_node() {
+    // The card holds a dropdown in a portal: a press on one of its options is in the portal's
+    // layer, as its hover is, and leaves the card's group looking as it rests.
+    let option = node(
+        "option",
+        "pressable",
+        json!({"width":80,"height":20}),
+        vec![],
+    );
+    let mut menu = node(
+        "menu",
+        "view",
+        json!({"position":"absolute","top":100,"left":0,"width":80,"height":20}),
+        vec![option],
+    );
+    menu.portal = true;
+    let key = node("key", "pressable", json!({"width":40,"height":40}), vec![]);
+    let card = node(
+        "card",
+        "view",
+        json!({"width":200,"height":60,"group":true,
+            "background":"#ffffff","groupActive":{"background":"#00ff00"}}),
+        vec![key, menu],
+    );
+    let mut tree = Tree::new(root(vec![card]));
+    tree.compute(400.0, 400.0).unwrap();
+    let look = |tree: &mut Tree| {
+        let mut recorder = PaintRecorder::default();
+        tree.paint(1.0, &mut recorder);
+        let own = tree.entries["card"].rect;
+        recorder
+            .fills
+            .iter()
+            .find(|(_, rect)| {
+                (rect.x0 - own.x0).abs() < 0.5
+                    && (rect.y0 - own.y0).abs() < 0.5
+                    && (rect.width() - own.width()).abs() < 0.5
+            })
+            .map(|(colour, _)| colour.to_rgba8().to_u8_array())
+    };
+    let key = tree.entries["key"].rect;
+    tree.pointer_move(key.center().x, key.center().y);
+    tree.pointer_down();
+    assert_eq!(look(&mut tree), Some([0, 255, 0, 255]), "a key of the card");
+    tree.pointer_up();
+
+    let option = tree.entries["option"].rect;
+    tree.pointer_move(option.center().x, option.center().y);
+    assert_eq!(tree.hovered.as_deref(), Some("option"));
+    tree.pointer_down();
+    assert_eq!(look(&mut tree), Some([255, 255, 255, 255]), "an option");
+    tree.pointer_up();
+}
+
+#[test]
 fn rotate_skew_and_origin_join_the_transform_and_align_self_reaches_taffy() {
     let rotated = node(
         "rotated",
@@ -5706,11 +5837,13 @@ fn window_icons_decode_png_and_ico_and_reject_garbage() {
     image::RgbaImage::from_pixel(300, 300, image::Rgba([10, 20, 30, 255]))
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
-    assert!(crate::runtime::window_icons(&encode(&png)).is_ok());
-    assert!(crate::runtime::window_icons(&Payload::Shared(Arc::from(&png[..]))).is_ok());
+    assert!(crate::runtime::decode_window_icon(&encode(&png)).is_ok());
+    assert!(crate::runtime::decode_window_icon(&Payload::Shared(Arc::from(&png[..]))).is_ok());
     let too_large = Payload::Shared(Arc::from(vec![0u8; 16 * 1024 * 1024 + 1]));
     assert_eq!(
-        crate::runtime::window_icons(&too_large).err().as_deref(),
+        crate::runtime::decode_window_icon(&too_large)
+            .err()
+            .as_deref(),
         Some("the icon file exceeds 16 MB")
     );
     // A one-entry .ico wrapping a 32 px PNG, as the TypeScript side writes them.
@@ -5725,9 +5858,9 @@ fn window_icons_decode_png_and_ico_and_reject_garbage() {
     ico.extend_from_slice(&(small.len() as u32).to_le_bytes());
     ico.extend_from_slice(&22u32.to_le_bytes());
     ico.extend_from_slice(&small);
-    assert!(crate::runtime::window_icons(&encode(&ico)).is_ok());
-    assert!(crate::runtime::window_icons(&encode(b"not an image")).is_err());
-    assert!(crate::runtime::window_icons(&Payload::Base64("%%%".into())).is_err());
+    assert!(crate::runtime::decode_window_icon(&encode(&ico)).is_ok());
+    assert!(crate::runtime::decode_window_icon(&encode(b"not an image")).is_err());
+    assert!(crate::runtime::decode_window_icon(&Payload::Base64("%%%".into())).is_err());
 }
 
 #[test]
@@ -6467,6 +6600,176 @@ fn a_round_button_takes_no_press_in_the_corners_of_its_box() {
         tree.pointer_target_at((clip.center().x, clip.center().y))
             .as_deref(),
         Some("photo")
+    );
+}
+
+#[test]
+fn a_press_its_active_style_shrinks_holds_and_clicks_its_resting_box() {
+    // `active` scales the key to 90 % about its centre, pulling its edges 5 px in: the press
+    // keeps the pointer, its look and its click up to the edges of the box as it rests.
+    let key = node(
+        "key",
+        "pressable",
+        json!({"width":100,"height":40,"background":"#000000",
+            "active":{"transform":{"scale":0.9},"background":"#ff0000"}}),
+        vec![],
+    );
+    let mut tree = Tree::new(root(vec![key]));
+    tree.compute(240.0, 120.0).unwrap();
+    let rest = tree.entries["key"].rect;
+    let pressed_look = |tree: &mut Tree| {
+        let mut recorder = PaintRecorder::default();
+        tree.paint(1.0, &mut recorder);
+        recorder
+            .fills
+            .iter()
+            .any(|(colour, _)| *colour == vello::peniko::Color::from_rgb8(255, 0, 0))
+    };
+    let clicked = |events: &[Event]| {
+        events
+            .iter()
+            .any(|event| event["type"] == "click" && event["id"] == "key")
+    };
+
+    tree.pointer_move(rest.center().x, rest.center().y);
+    tree.pointer_down();
+    assert!(pressed_look(&mut tree));
+    for x in [rest.x1 - 1.0, rest.x1 - 1.5, rest.x1 - 1.0] {
+        let events = tree.pointer_move(x, rest.center().y);
+        assert!(
+            !events.iter().any(|event| event["type"] == "hover"),
+            "1 px inside the resting edge, at {x}: {events:?}"
+        );
+        assert!(pressed_look(&mut tree), "the press shows at {x}");
+    }
+    let events = tree.pointer_up();
+    assert!(clicked(&events), "{events:?}");
+
+    // Pressed and released on the edge: the press shrinks the key from under the pointer.
+    tree.pointer_move(rest.x0 + 1.0, rest.y1 - 1.0);
+    tree.pointer_down();
+    let events = tree.pointer_up();
+    assert!(clicked(&events), "{events:?}");
+
+    // Past the resting edge the press lets the pointer go, and does not click.
+    tree.pointer_move(rest.center().x, rest.center().y);
+    tree.pointer_down();
+    tree.pointer_move(rest.x1 + 1.0, rest.center().y);
+    assert!(!pressed_look(&mut tree));
+    let events = tree.pointer_up();
+    assert!(!clicked(&events), "{events:?}");
+}
+
+#[test]
+fn a_press_its_hover_lifts_and_active_lowers_holds_and_clicks_the_bottom_of_its_box() {
+    // Tailwind's `hover:-translate-y-1 active:translate-y-0`: hovered, the key rises 4 px, and
+    // pressed it sits back down. A press moved into the bottom 4 px of its box keeps the pointer
+    // and clicks, however many moves it makes there.
+    let key = node(
+        "key",
+        "pressable",
+        json!({"width":100,"height":40,
+            "hover":{"transform":{"y":-4}},"active":{"transform":{"y":0}}}),
+        vec![],
+    );
+    let mut tree = Tree::new(root(vec![key]));
+    tree.compute(240.0, 120.0).unwrap();
+    let rest = tree.entries["key"].rect;
+    for moves in 1..=4 {
+        tree.pointer_move(rest.center().x, rest.center().y);
+        tree.pointer_down();
+        for step in 0..moves {
+            let y = rest.y1 - 1.0 - f64::from(step % 3);
+            let events = tree.pointer_move(rest.center().x, y);
+            assert!(
+                !events.iter().any(|event| event["type"] == "hover"),
+                "move {step} of {moves}, at {y}: {events:?}"
+            );
+        }
+        let events = tree.pointer_up();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "click" && event["id"] == "key"),
+            "after {moves} moves: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn a_press_its_group_active_style_shrinks_holds_and_clicks_its_resting_box() {
+    // The key's wrapper scales to 80 % about its centre while the key, in its group, is pressed:
+    // the press keeps the pointer, the look and the click up to the edge of the key as it rests.
+    let key = node("key", "pressable", json!({"width":100,"height":40}), vec![]);
+    let wrap = node(
+        "wrap",
+        "view",
+        json!({"width":100,"height":40,"background":"#000000",
+            "groupActive":{"transform":{"scale":0.8},"background":"#ff0000"}}),
+        vec![key],
+    );
+    let card = node(
+        "card",
+        "view",
+        json!({"group":true,"padding":20}),
+        vec![wrap],
+    );
+    let mut tree = Tree::new(root(vec![card]));
+    tree.compute(240.0, 120.0).unwrap();
+    let rest = tree.entries["key"].rect;
+    let pressed_look = |tree: &mut Tree| {
+        let mut recorder = PaintRecorder::default();
+        tree.paint(1.0, &mut recorder);
+        recorder
+            .fills
+            .iter()
+            .any(|(colour, _)| *colour == vello::peniko::Color::from_rgb8(255, 0, 0))
+    };
+
+    tree.pointer_move(rest.center().x, rest.center().y);
+    tree.pointer_down();
+    assert!(pressed_look(&mut tree));
+    let events = tree.pointer_move(rest.x1 - 1.0, rest.center().y);
+    assert!(
+        !events.iter().any(|event| event["type"] == "hover"),
+        "{events:?}"
+    );
+    assert!(pressed_look(&mut tree));
+    let events = tree.pointer_up();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "click" && event["id"] == "key"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_press_its_active_style_rounds_holds_and_clicks_the_corners_of_its_resting_box() {
+    // `active` rounds the square key into a circle: a press moved into a corner of its box keeps
+    // the pointer and clicks.
+    let key = node(
+        "key",
+        "pressable",
+        json!({"width":40,"height":40,"active":{"radius":20}}),
+        vec![],
+    );
+    let mut tree = Tree::new(root(vec![key]));
+    tree.compute(240.0, 120.0).unwrap();
+    let rest = tree.entries["key"].rect;
+    tree.pointer_move(rest.center().x, rest.center().y);
+    tree.pointer_down();
+    let events = tree.pointer_move(rest.x0 + 1.0, rest.y0 + 1.0);
+    assert!(
+        !events.iter().any(|event| event["type"] == "hover"),
+        "{events:?}"
+    );
+    let events = tree.pointer_up();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "click" && event["id"] == "key"),
+        "{events:?}"
     );
 }
 
@@ -8870,6 +9173,66 @@ fn hover_transitions_the_glass_lens_and_group_hover_transitions_too() {
 }
 
 #[test]
+fn group_active_transitions_as_a_press_shows_and_ends() {
+    // A drop in a `group` fades in while a press on the group's key shows, and out after it.
+    let drop = node(
+        "drop",
+        "view",
+        json!({
+            "width": 40, "height": 20, "opacity": 0, "groupActive": {"opacity": 1},
+            "transition": {"opacity": {"duration": 100, "easing": "linear"}}
+        }),
+        vec![],
+    );
+    let key = node(
+        "key",
+        "pressable",
+        json!({"width": 40, "height": 40}),
+        vec![],
+    );
+    let row = node(
+        "row",
+        "view",
+        json!({"width": 120, "height": 60, "direction": "row", "group": true}),
+        vec![key, drop],
+    );
+    let mut tree = Tree::new(root(vec![row]));
+    tree.compute(400.0, 400.0).unwrap();
+    let key = tree.entries["key"].rect;
+    let mut now = 0.0;
+    let mut frame = |tree: &mut Tree, ms: f64| {
+        now += ms;
+        tree.advance_motion(now);
+        tree.active_motion_count()
+    };
+    frame(&mut tree, 0.0);
+    tree.pointer_move(key.center().x, key.center().y);
+    assert_eq!(frame(&mut tree, 0.0), 0, "hovered, not pressed");
+    tree.pointer_down();
+    assert_eq!(frame(&mut tree, 0.0), 1, "pressed: the drop fades in");
+    assert_eq!(frame(&mut tree, 200.0), 0);
+    assert_eq!(frame(&mut tree, 200.0), 0, "held: it stays in");
+    tree.pointer_move(key.x1 + 40.0, key.center().y);
+    assert_eq!(
+        frame(&mut tree, 0.0),
+        1,
+        "the pointer off the key: it fades out"
+    );
+    assert_eq!(frame(&mut tree, 200.0), 0);
+    tree.pointer_move(key.center().x, key.center().y);
+    assert_eq!(frame(&mut tree, 0.0), 1, "back on the key: in again");
+    assert_eq!(frame(&mut tree, 200.0), 0);
+    tree.pointer_up();
+    assert_eq!(frame(&mut tree, 0.0), 1, "released: out");
+    assert_eq!(frame(&mut tree, 200.0), 0);
+    tree.linger_active(Some("key".to_string()));
+    assert_eq!(frame(&mut tree, 0.0), 1, "a tap's lingering press: in");
+    assert_eq!(frame(&mut tree, 200.0), 0);
+    tree.linger_active(None);
+    assert_eq!(frame(&mut tree, 0.0), 1, "the linger ended: out");
+}
+
+#[test]
 fn js_updates_transition_colours_and_motion_from_stays_numeric() {
     let card = |background: &str| {
         node(
@@ -9980,6 +10343,62 @@ fn bench_pointer_motion_tick() {
         "BENCH pointer_move_ns={} advance_motion_ns={}",
         moving.as_nanos() / 2_000,
         ticking.as_nanos() / 2_000
+    );
+}
+
+#[test]
+#[ignore]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
+fn bench_held_press_in_a_group_active_group() {
+    // A press held on a key inside a `group` of 2,000 `groupActive` dots, four levels deep:
+    // pointer moves over the key, a frame's motion tick and a paint.
+    let mut sections = Vec::new();
+    for s in 0..50 {
+        let mut rows = Vec::new();
+        for r in 0..40 {
+            rows.push(node(
+                &format!("row{s}_{r}"),
+                "view",
+                json!({"height":2,"direction":"row"}),
+                vec![node(
+                    &format!("dot{s}_{r}"),
+                    "view",
+                    json!({"width":2,"height":2,"background":"#000000",
+                        "groupActive":{"background":"#ff0000"}}),
+                    vec![],
+                )],
+            ));
+        }
+        sections.push(node(&format!("section{s}"), "view", json!({}), rows));
+    }
+    let key = node("key", "pressable", json!({"width":100,"height":40}), vec![]);
+    sections.insert(0, key);
+    let card = node("card", "view", json!({"group":true}), sections);
+    let mut tree = Tree::new(root(vec![card]));
+    tree.compute(800.0, 6000.0).unwrap();
+    let rect = tree.entries["key"].rect;
+    tree.pointer_move(rect.center().x, rect.center().y);
+    tree.pointer_down();
+    let mut moving = std::time::Duration::ZERO;
+    let mut ticking = std::time::Duration::ZERO;
+    let mut painting = std::time::Duration::ZERO;
+    for i in 0..500 {
+        let start = std::time::Instant::now();
+        tree.pointer_move(rect.x0 + 10.0 + (i % 80) as f64, rect.center().y);
+        moving += start.elapsed();
+        let start = std::time::Instant::now();
+        tree.advance_motion(i as f64);
+        ticking += start.elapsed();
+        let start = std::time::Instant::now();
+        tree.paint(1.0, &mut PaintRecorder::default());
+        painting += start.elapsed();
+    }
+    tree.pointer_up();
+    println!(
+        "BENCH pointer_move_ns={} advance_motion_ns={} paint_ns={}",
+        moving.as_nanos() / 500,
+        ticking.as_nanos() / 500,
+        painting.as_nanos() / 500
     );
 }
 

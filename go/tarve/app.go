@@ -26,7 +26,7 @@ import (
 
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
 const (
-	ProtocolVersion  = 73
+	ProtocolVersion  = 74
 	NativeABIVersion = 15
 )
 
@@ -73,6 +73,13 @@ type Options struct {
 	KeyboardEvents bool
 	// PointerEvents reports every mouse press, release and wheel turn to OnEvent as "pointer" events.
 	PointerEvents bool
+	// NoRenderAfterHandlers (renderAfterHandlers: false): an element handler, hotkey, menu, tray or
+	// notification click, thumbnail button, Escape or Back that ran no longer renders the app by
+	// itself; renders come from Update, a component's Rerender and the other triggers. An edit of
+	// a text field or value control still renders, as do a built-in control's own state (an
+	// uncontrolled Select, a Tooltip, the menu bar) and a focus a component asks for. Windows
+	// opened with OpenWindow take the opener's.
+	NoRenderAfterHandlers bool
 	// MemoryTrimDelay (Windows, opt-in) trims the working set after this long without a frame; a
 	// negative value never trims. TARVE_TRIM overrides it.
 	MemoryTrimDelay *time.Duration
@@ -277,6 +284,10 @@ type App struct {
 
 	windowChangeListeners []*func(WindowChange)
 	windowEventsSent      bool
+	// appBarChangeListeners are OnAppBarChange's; native registers the window for them while
+	// there is one (appBarEvents).
+	appBarChangeListeners []*func(AppBarChange)
+	appBarEventsSent      bool
 	// zoom is the content zoom, as zoom events report it.
 	zoom          float64
 	zoomListeners []*func(float64)
@@ -836,6 +847,19 @@ func (a *App) Update() {
 	}
 }
 
+// handlerRenders reports whether app code a native event ran (a handler, a hotkey) renders after
+// it: always, unless NoRenderAfterHandlers, under which a built-in control's own change or a
+// focus request does.
+func (a *App) handlerRenders() bool {
+	return !a.options.NoRenderAfterHandlers || a.scope.renderRequested()
+}
+
+func (a *App) handlerRan() {
+	if a.handlerRenders() {
+		a.Update()
+	}
+}
+
 // Flush renders a queued Update now instead of after the current handler (app.flush()); called
 // while the view renders, it leaves the update to render right after that render.
 func (a *App) Flush() {
@@ -1229,6 +1253,9 @@ func (a *App) finishClosed() {
 		a.toastsOff()
 	}
 	a.opens.dispose()
+	if a.host == nil {
+		appClosedInstances()
+	}
 	if a.plugins != nil {
 		a.plugins.finish()
 	}
@@ -1367,12 +1394,14 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 		a.sessionEnd(reason, expired)
 	case "windowChange", "zoom":
 		a.windowEvent(kind, ev)
+	case "appBarChange":
+		a.appBarEvent(ev)
 	case "clipboardChange":
 		a.clipboardChanged(ev)
 	case "menu":
 		id, _ := ev["id"].(string)
 		if h := a.menus.handlers[id]; h != nil && !a.ended && a.invoke("menu", id, h) {
-			a.Update()
+			a.handlerRan()
 		}
 	case "surface":
 		a.trackSurface(ev)
@@ -1416,11 +1445,11 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 			}
 		}
 		if ran {
-			a.Update()
+			a.handlerRan()
 		}
 	case "thumbnailButton":
 		if a.thumbnailButtonEvent(ev) {
-			a.Update()
+			a.handlerRan()
 		}
 	case "power", "battery", "network", "memoryPressure", "locale", "screensChange":
 		a.systemEvent(ev)
@@ -1469,12 +1498,12 @@ func (a *App) dispatchNativeEvent(ev map[string]any) {
 			}
 		}
 		if succeeded {
-			a.Update()
+			a.handlerRan()
 		}
 	case "globalHotkeyPress":
 		name, _ := ev["accelerator"].(string)
 		if h := a.global.handler(name); h != nil && a.invoke("hotkey", name, h) {
-			a.Update()
+			a.handlerRan()
 		}
 	}
 	if a.viewportEvent(kind, ev) {
@@ -1522,7 +1551,7 @@ func (a *App) closeRequest() {
 		}
 	} else if !decided && req.defaultPrevented {
 		if a.sendInternal(S{"type": "cancelCloseRequest"}) {
-			a.Update()
+			a.handlerRan()
 		}
 	} else if !decided && a.sendInternal(S{"type": "close"}) {
 		a.noteCloseSent()

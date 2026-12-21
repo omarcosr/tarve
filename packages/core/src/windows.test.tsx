@@ -38,7 +38,9 @@ describe("app.openWindow", () => {
     bridge.emit({ type: "click", id: "go", window: "settings" });
     expect(clicks).toBe(1);
     expect(seen).toEqual([]);
-    // Its commands go to it.
+    // Its commands go to it, a show that leaves the foreground alone too.
+    child.show({ activate: false });
+    expect(bridge.commands.at(-1)).toEqual({ type: "toWindow", window: "settings", command: { type: "window", action: "show", activate: false } });
     child.close();
     expect(bridge.commands.at(-1)).toEqual({ type: "toWindow", window: "settings", command: { type: "close" } });
     bridge.emit({ type: "closed", window: "settings" });

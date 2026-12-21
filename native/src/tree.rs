@@ -58,7 +58,7 @@ pub(crate) use image_frames::testing as animated_image_files;
 mod image_load;
 mod images;
 #[cfg(target_os = "windows")]
-use icon_frame::IconFrame;
+use icon_frame::IconFrames;
 #[cfg(target_os = "windows")]
 pub(crate) use icon_frame::decode_icon_frame;
 #[cfg(test)]
@@ -1046,6 +1046,8 @@ pub(crate) struct VisualState {
     disabled: bool,
     /// An ancestor marked `group` is hovered (Tailwind's `group-hover:`).
     group_hovered: bool,
+    /// The node showing `active` is an ancestor marked `group` or inside one (`group-active:`).
+    group_active: bool,
     /// The focused node is this one or a descendant (CSS `:focus-within`).
     pub(crate) focus_within: bool,
     /// The window is not the active one (`inactive` styles, inactive selections).
@@ -1215,6 +1217,17 @@ fn visual_value<'a>(node: &'a Node, key: &str, state: VisualState) -> &'a Value 
         value = candidate;
     }
 
+    if state.group_active
+        && !state.disabled
+        && let Some(candidate) = node
+            .style
+            .get_key(crate::protocol::StyleKey::GroupActive)
+            .and_then(|style| style.get(key))
+        && !candidate.is_null()
+    {
+        value = candidate;
+    }
+
     if state.inactive
         && let Some(candidate) = node
             .style
@@ -1372,6 +1385,13 @@ fn visual_state_overrides(node: &Node, key: &str, state: VisualState) -> bool {
                 .get("groupHover")
                 .and_then(|style| style.get(key))
                 .is_some_and(|value| !value.is_null()))
+        || (state.group_active
+            && !state.disabled
+            && node
+                .style
+                .get_key(crate::protocol::StyleKey::GroupActive)
+                .and_then(|style| style.get(key))
+                .is_some_and(|value| !value.is_null()))
         || (state.inactive
             && node
                 .style
@@ -1418,6 +1438,68 @@ fn visual_motion<'a>(entry: &'a Entry, key: &str, state: VisualState) -> Option<
         .filter(|track| track.state_driven || !visual_state_overrides(&entry.node, key, state))
 }
 
+/// `visual_motion` as a hit test takes it on a box a press may style: where the press's look
+/// (`active`, `groupActive`) sets `key`, `state` leaves out what the pointer turns on and off
+/// (that look, `hover`, `groupHover`) and no transition to or from them shows, so the box takes
+/// the pointer as it rests and what the press shrinks or moves keeps it.
+fn resting_motion<'a>(
+    entry: &'a Entry,
+    key: &str,
+    state: VisualState,
+) -> (VisualState, Option<&'a MotionTrack>) {
+    let press = VisualState {
+        active: true,
+        group_active: true,
+        ..VisualState::default()
+    };
+    if !visual_state_overrides(&entry.node, key, press) {
+        return (state, visual_motion(entry, key, state));
+    }
+    let rest = VisualState {
+        active: false,
+        group_active: false,
+        hovered: false,
+        group_hovered: false,
+        ..state
+    };
+    let track = entry
+        .motion(key)
+        .filter(|track| !track.state_driven && !visual_state_overrides(&entry.node, key, rest));
+    (rest, track)
+}
+
+/// The `groupActive`-styled nodes in the `group` of each node a press is on, worked out when the
+/// press begins or the tree changes (`Tree::refresh_press_groups`), not for each paint or frame.
+#[derive(Default)]
+struct PressGroups {
+    pressed: Option<PressGroup>,
+    linger: Option<PressGroup>,
+    /// Counts the changes of the two, for `Tree::sync_state_transitions` to tell a held press
+    /// from a changed one without walking their members.
+    generation: u64,
+}
+
+#[derive(PartialEq)]
+struct PressGroup {
+    /// The node the press is on: a list for another one is stale.
+    held: String,
+    /// Sorted (`holds`).
+    members: Vec<String>,
+}
+
+/// `group`'s members while the press is still on its node.
+fn press_group_for<'a>(group: Option<&'a PressGroup>, held: Option<&str>) -> &'a [String] {
+    match group {
+        Some(group) if held == Some(group.held.as_str()) => &group.members,
+        _ => &[],
+    }
+}
+
+/// Whether the sorted `ids` hold `id`.
+fn holds(ids: &[String], id: &str) -> bool {
+    ids.binary_search_by(|probe| probe.as_str().cmp(id)).is_ok()
+}
+
 fn visual_motion_number(entry: &Entry, key: &str, fallback: f32, state: VisualState) -> f32 {
     visual_motion(entry, key, state)
         .and_then(|track| track.current.first().copied())
@@ -1430,10 +1512,12 @@ fn visual_optional_number(node: &Node, key: &str, state: VisualState) -> Option<
 
 /// The box's four corner radii for `state`, following a running `radius` transition.
 fn visual_corner_radii(entry: &Entry, state: VisualState) -> [f64; 4] {
-    let animated = entry
-        .motion("radius")
-        .filter(|track| track.state_driven || !visual_state_overrides(&entry.node, "radius", state))
-        .and_then(|track| <[f32; 4]>::try_from(track.current.as_slice()).ok());
+    corner_radii_with(entry, visual_motion(entry, "radius", state), state)
+}
+
+/// The box's four corner radii for `state`, at `track`'s value while it runs.
+fn corner_radii_with(entry: &Entry, track: Option<&MotionTrack>, state: VisualState) -> [f64; 4] {
+    let animated = track.and_then(|track| <[f32; 4]>::try_from(track.current.as_slice()).ok());
     let value = visual_value(&entry.node, "radius", state);
     animated
         .or_else(|| corner_radii(value))
@@ -2270,9 +2354,9 @@ pub struct Tree {
     remote_painted: Vec<RemoteJob>,
     /// Told each remote image source a node takes up: the host readies its connection.
     remote_image_named: fn(&str),
-    /// Shell icon frames sized for how an `.exe`/`.dll`/`.lnk` image is drawn, per source.
+    /// Shell icon frames of the size an `.exe`/`.dll`/`.lnk` image is drawn at, per source.
     #[cfg(target_os = "windows")]
-    icon_frames: HashMap<String, Vec<IconFrame>>,
+    icon_frames: IconFrames,
     /// Prune generation each cached image was last shown in.
     image_last_used: HashMap<String, u64>,
     image_generation: u64,
@@ -2478,6 +2562,10 @@ pub struct Tree {
     splitter_grab: Option<(f64, f64)>,
     /// A node a tap left `:active` while it is shown (`linger_active`).
     active_linger: Option<String>,
+    press_groups: PressGroups,
+    /// The `press_groups` generation, which of its groups showed, and their members, at the last
+    /// state-transition sync.
+    synced_group_active: (u64, [bool; 2], Vec<String>),
     drag_threshold: f64,
     pub mouse: (f64, f64),
     /// Where the pointer left the window, (-1, -1) before it first did.
@@ -2989,6 +3077,7 @@ impl NodeFlags {
     const ORDERED: u32 = 1 << 27;
     /// A maximize button (`windowAction: "toggleMaximize"`, `Tree::maximize_button_rect`).
     const MAXIMIZE: u32 = 1 << 28;
+    const GROUP_ACTIVE: u32 = 1 << 29;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
@@ -3032,6 +3121,12 @@ impl NodeFlags {
                     .get_key(StyleKey::GroupHover)
                     .is_some_and(Value::is_object),
                 Self::GROUP_HOVER,
+            ),
+            (
+                node.style
+                    .get_key(StyleKey::GroupActive)
+                    .is_some_and(Value::is_object),
+                Self::GROUP_ACTIVE,
             ),
             (
                 node.pointer_handlers & pointer_handlers::PRESS != 0,
@@ -3109,6 +3204,7 @@ pub(crate) struct NodeIndex {
     double_clickers: HashSet<String>,
     wheel_reporters: HashSet<String>,
     group_hover_styled: HashSet<String>,
+    group_active_styled: HashSet<String>,
     titlebars: HashSet<String>,
     dims: HashSet<String>,
     inert: HashSet<String>,
@@ -3152,6 +3248,7 @@ impl Tree {
             (NodeFlags::SCENE, &mut index.scenes),
             (NodeFlags::REPORT_POINTER, &mut index.pointer_reporters),
             (NodeFlags::GROUP_HOVER, &mut index.group_hover_styled),
+            (NodeFlags::GROUP_ACTIVE, &mut index.group_active_styled),
             (NodeFlags::REPORT_PRESS, &mut index.press_reporters),
             (NodeFlags::DOUBLE_CLICK, &mut index.double_clickers),
             (NodeFlags::REPORT_WHEEL, &mut index.wheel_reporters),
@@ -3190,6 +3287,7 @@ impl Tree {
             | NodeFlags::SCENE
             | NodeFlags::REPORT_POINTER
             | NodeFlags::GROUP_HOVER
+            | NodeFlags::GROUP_ACTIVE
             | NodeFlags::REPORT_PRESS
             | NodeFlags::DOUBLE_CLICK
             | NodeFlags::REPORT_WHEEL
@@ -3437,6 +3535,7 @@ impl Tree {
                     index.scenes.clone(),
                     index.pointer_reporters.clone(),
                     index.group_hover_styled.clone(),
+                    index.group_active_styled.clone(),
                     index.titlebars.clone(),
                     index.press_reporters.clone(),
                     index.double_clickers.clone(),
@@ -3622,7 +3721,7 @@ impl Tree {
             remote_painted: Vec::new(),
             remote_image_named: |_| {},
             #[cfg(target_os = "windows")]
-            icon_frames: HashMap::default(),
+            icon_frames: IconFrames::default(),
             image_last_used: HashMap::default(),
             image_generation: 0,
             svgs: HashMap::default(),
@@ -3721,6 +3820,8 @@ impl Tree {
             auto_scroll_at: None,
             splitter_grab: None,
             active_linger: None,
+            press_groups: PressGroups::default(),
+            synced_group_active: (0, [true; 2], Vec::new()),
             drag_threshold: DRAG_THRESHOLD,
             mouse: (-1.0, -1.0),
             pointer_left_at: (-1.0, -1.0),
@@ -3842,6 +3943,8 @@ impl Tree {
             self.dirty.full_paint = true;
         }
         self.advance_image_animations();
+        #[cfg(target_os = "windows")]
+        self.settle_icon_frames();
     }
     pub fn advance_motion(&mut self, now_ms: f64) {
         if !now_ms.is_finite() {
@@ -4002,6 +4105,23 @@ impl Tree {
             .chain(self.focused.iter())
             .cloned()
             .collect();
+        // So does a `groupActive` one (`.group:active .x`): its members are visited when the
+        // groups that show change, not on each frame of a held press.
+        let shown = self.shown_group_members();
+        let key = (
+            self.press_groups.generation,
+            shown.map(<[String]>::is_empty),
+        );
+        let group_active_changed =
+            if (self.synced_group_active.0, self.synced_group_active.1) == key {
+                Vec::new()
+            } else {
+                let next = shown.concat();
+                let (_, _, mut previous) =
+                    std::mem::replace(&mut self.synced_group_active, (key.0, key.1, next.clone()));
+                previous.extend(next);
+                previous
+            };
         let mut current = current;
         if let Some(focused) = self.focused.clone() {
             // Delegating ancestors of the focused field change state with it.
@@ -4016,6 +4136,7 @@ impl Tree {
         let mut ids = std::mem::take(&mut self.state_candidates);
         ids.append(&mut self.visual_snapshot_ids);
         ids.extend(current.iter().cloned());
+        ids.extend(group_active_changed);
         ids.sort();
         ids.dedup();
         self.visual_snapshot_ids = current;
@@ -4177,6 +4298,8 @@ impl Tree {
             self.next_caret_blink_ms(),
             spin,
             self.next_image_frame_ms(),
+            #[cfg(target_os = "windows")]
+            self.icon_frames.next_settle_ms(),
         ]
         .into_iter()
         .flatten()
@@ -6440,7 +6563,7 @@ impl Tree {
             let own = if layout_motion {
                 self.node_transform(&ancestor.node.id, offset)
             } else {
-                self.own_transform(&ancestor.node.id, ancestor, offset)
+                self.own_transform(&ancestor.node.id, ancestor, offset, false)
             };
             if let Some(own) = own {
                 transform = own * transform;
@@ -7614,6 +7737,8 @@ impl Tree {
         self.composed_spins = std::mem::take(&mut self.composed_spins_now);
         self.spins_shown = std::mem::take(&mut self.spins_shown_now);
         self.keep_shown_animations();
+        #[cfg(target_os = "windows")]
+        self.evict_icon_frames();
         if !self.spin_images.is_empty() {
             let composed = &self.composed_spins;
             self.spin_images.retain(|id, _| composed.contains(id));
@@ -7823,6 +7948,7 @@ impl Tree {
                 .is_some_and(|focused| focused == id || self.is_descendant_of(focused, id));
         VisualState {
             group_hovered: self.group_hovered.iter().any(|hovered| hovered == id),
+            group_active: self.group_active_for(id, node),
             focus_within,
             hovered: self.hovered.as_deref() == Some(id)
                 || self.hover_styled.iter().any(|hovered| hovered == id),
@@ -8825,28 +8951,45 @@ impl Tree {
     /// The node's transform in layout space, if it is not the identity: its own, moved by a
     /// running `layout` track (`animate_layout_moves`) as a FLIP transform is.
     pub(crate) fn node_transform(&self, id: &str, offset: Vec2) -> Option<Affine> {
+        self.placed_transform(id, offset, false)
+    }
+
+    /// `node_transform` as hit tests take it: a box a press may style as it rests
+    /// (`resting_motion`).
+    fn hit_transform(&self, id: &str, offset: Vec2) -> Option<Affine> {
+        self.placed_transform(id, offset, true)
+    }
+
+    fn placed_transform(&self, id: &str, offset: Vec2, at_rest: bool) -> Option<Affine> {
         if self.animating.is_empty() && !self.transformed.contains(id) {
             return None;
         }
         let entry = self.entries.get(id)?;
-        let own = self.own_transform(id, entry, offset);
+        let own = self.own_transform(id, entry, offset, at_rest);
         match Self::layout_shift(entry) {
             Some(shift) => Some(Affine::translate(shift) * own.unwrap_or(Affine::IDENTITY)),
             None => own,
         }
     }
 
-    /// `node_transform` without a `layout` track's move.
-    fn own_transform(&self, id: &str, entry: &Entry, offset: Vec2) -> Option<Affine> {
+    /// `node_transform` without a `layout` track's move; `at_rest` as hit tests take it.
+    fn own_transform(
+        &self,
+        id: &str,
+        entry: &Entry,
+        offset: Vec2,
+        at_rest: bool,
+    ) -> Option<Affine> {
         if !self.transformed.contains(id) && entry.motion("transform").is_none() {
             return None;
         }
-        let state = self.visual_state_for(id, &entry.node);
-        let values = entry
-            .motion("transform")
-            .filter(|track| {
-                track.state_driven || !visual_state_overrides(&entry.node, "transform", state)
-            })
+        let (state, track) = if at_rest {
+            self.hit_motion(id, entry, "transform")
+        } else {
+            let state = self.visual_state_for(id, &entry.node);
+            (state, visual_motion(entry, "transform", state))
+        };
+        let values = track
             .map(|track| track.current.clone())
             .or_else(|| motion_value(&entry.node, "transform", state))
             .unwrap_or_else(|| transform_vector(None));
@@ -9759,14 +9902,33 @@ impl Tree {
                     fx *= width / f64::from(image.width);
                     fy *= height / f64::from(image.height);
                 }
-                // A shell icon drawn below its natural frame takes a frame sized for the screen.
+                // A shell icon drawn below its natural frame takes a frame of the size it is
+                // drawn at, transforms included.
                 #[cfg(target_os = "windows")]
-                let (key, image, fx, fy) = icon_frame::sized_icon(
-                    &mut self.icon_frames,
-                    &mut self.remote_requests,
-                    (node.extra().image.is_none(), &node.extra().src, scale),
-                    (key, image, fx, fy),
-                );
+                let (key, image, fx, fy) = if node.extra().image.is_none()
+                    && crate::exe_icon::is_icon_path(&node.extra().src)
+                {
+                    let [a, b, c, d, ..] = target.node_transform().as_coeffs();
+                    let (entries, animating) = (&self.entries, &self.animating);
+                    self.icon_frames.sized(
+                        &mut self.remote_requests,
+                        (id, &node.extra().src, self.motion_time_ms),
+                        (
+                            scale * (a * a + b * b).sqrt(),
+                            scale * (c * c + d * d).sqrt(),
+                        ),
+                        || {
+                            !animating.is_empty()
+                                && std::iter::successors(entries.key(id), |&key| {
+                                    entries[key].parent
+                                })
+                                .any(|key| entries[key].animates())
+                        },
+                        (key, image, fx, fy),
+                    )
+                } else {
+                    (key, image, fx, fy)
+                };
                 target.draw_image(
                     key,
                     image,
@@ -10173,7 +10335,7 @@ impl Tree {
         skip: Option<NodeKey>,
     ) -> Option<Vec<(String, bool)>> {
         let entry = self.entries.get(id)?;
-        let (mouse, clip) = match self.node_transform(id, offset) {
+        let (mouse, clip) = match self.hit_transform(id, offset) {
             Some(transform) => {
                 let inverse = transform.inverse();
                 (inverse * mouse, inverse.transform_rect_bbox(clip))
@@ -10359,7 +10521,7 @@ impl Tree {
         pass: PointerPass,
     ) -> Option<String> {
         let entry = &self.entries[id];
-        let (mouse, clip) = match self.node_transform(id, offset) {
+        let (mouse, clip) = match self.hit_transform(id, offset) {
             Some(transform) => {
                 let inverse = transform.inverse();
                 (inverse * mouse, inverse.transform_rect_bbox(clip))
@@ -10433,8 +10595,25 @@ impl Tree {
         if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Radius) {
             return true;
         }
-        let [a, b, c, d] = visual_corner_radii(entry, self.visual_state_for(id, &entry.node));
+        let (state, track) = self.hit_motion(id, entry, "radius");
+        let [a, b, c, d] = corner_radii_with(entry, track, state);
         vello::kurbo::Shape::contains(&RoundedRect::from_rect(rect, (a, b, c, d)), mouse)
+    }
+
+    /// What a hit test takes of `id`'s `key`: its state and the transition or animation showing,
+    /// at rest where a press may style it (`resting_motion`).
+    fn hit_motion<'a>(
+        &self,
+        id: &str,
+        entry: &'a Entry,
+        key: &str,
+    ) -> (VisualState, Option<&'a MotionTrack>) {
+        let state = self.visual_state_for(id, &entry.node);
+        if self.press_may_style(id, &entry.node) {
+            resting_motion(entry, key, state)
+        } else {
+            (state, visual_motion(entry, key, state))
+        }
     }
     /// With `pointerEvents: "delegate"`, presses on a node's own area go to its first
     /// enabled input or textarea, as a click on an HTML label reaches its field.
@@ -11475,6 +11654,8 @@ impl Tree {
             self.dirty.paint = true;
             self.dirty.full_paint = true;
         }
+        // The update may have moved what a pressed node's group holds.
+        self.refresh_press_groups();
         self.sync_virtual_focus();
         self.sync_focus_within();
         self.prune_edit_menu();
@@ -11875,6 +12056,7 @@ impl Tree {
             }
             let previous = self.hovered.take();
             self.invalidate_hover_paint(previous.as_slice(), next.as_slice());
+            self.invalidate_group_active(previous.as_deref(), next.as_deref());
             self.hovered = next;
         }
         let path = self.refresh_hover_chain_path();
@@ -12016,6 +12198,7 @@ impl Tree {
         self.refresh_hover_chain();
         if let Some(id) = self.hovered.take() {
             self.invalidate_hover_paint(std::slice::from_ref(&id), &[]);
+            self.invalidate_group_active(Some(&id), None);
             events.push(json_event!({"type":"hover", "id":id, "entered":false}));
         }
         events
@@ -12267,6 +12450,7 @@ impl Tree {
         self.hovered = target;
         self.refresh_hover_chain();
         self.pressed = self.hovered.clone();
+        self.refresh_press_groups();
         self.pointer_drag = self
             .pressed
             .as_deref()
@@ -12378,8 +12562,154 @@ impl Tree {
     pub(crate) fn linger_active(&mut self, id: Option<String>) {
         if self.active_linger != id {
             self.active_linger = id;
+            self.refresh_press_groups();
             self.dirty.paint = true;
             self.dirty.full_paint = true;
+        }
+    }
+
+    /// The nodes a press is on, the pointer over them or not: the pressed one and one a touch
+    /// lingers on (`linger_active`).
+    fn press_holders(&self) -> impl Iterator<Item = &str> {
+        self.pressed
+            .as_deref()
+            .into_iter()
+            .chain(self.active_linger.as_deref())
+    }
+
+    /// The outermost `group` that is or holds `held` in its layer (a portal's stops at the portal,
+    /// as its hover path does): what it holds takes `groupActive` while `held` shows `active`,
+    /// as an active descendant makes a CSS `.group:active`.
+    fn outer_group(&self, held: &str) -> Option<&str> {
+        let mut group = None;
+        let mut current = self.entries.get(held);
+        while let Some(entry) = current {
+            if entry
+                .node
+                .style
+                .get_key(crate::protocol::StyleKey::Group)
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                group = Some(entry.node.id.as_str());
+            }
+            if entry.node.portal && self.is_portal_root(&entry.node.id) {
+                break;
+            }
+            current = entry.parent.and_then(|parent| self.entries.get(parent));
+        }
+        group
+    }
+
+    /// The `groupActive`-styled nodes in `held`'s `outer_group`, sorted.
+    fn group_members(&self, held: &str) -> Vec<String> {
+        if self.index.group_active_styled.is_empty() {
+            return Vec::new();
+        }
+        let Some(group) = self.outer_group(held) else {
+            return Vec::new();
+        };
+        let mut members: Vec<String> = self
+            .index
+            .group_active_styled
+            .iter()
+            .filter(|id| self.is_descendant_of(id, group))
+            .cloned()
+            .collect();
+        members.sort_unstable();
+        members
+    }
+
+    /// Works `press_groups` out for the nodes a press is on now (`press_holders`): when a press
+    /// begins or lingers, and when an update may have changed what their groups hold.
+    fn refresh_press_groups(&mut self) {
+        let worked = |held: Option<&String>| {
+            held.map(|held| PressGroup {
+                held: held.clone(),
+                members: self.group_members(held),
+            })
+        };
+        let pressed = worked(self.pressed.as_ref());
+        let linger = worked(self.active_linger.as_ref());
+        if pressed == self.press_groups.pressed && linger == self.press_groups.linger {
+            return;
+        }
+        let previous = self.shown_group_members().concat();
+        self.press_groups = PressGroups {
+            pressed,
+            linger,
+            generation: self.press_groups.generation + 1,
+        };
+        let next = self.shown_group_members().concat();
+        if previous != next {
+            self.invalidate_hover_paint(&previous, &next);
+        }
+    }
+
+    /// The `groupActive`-styled nodes in the group of the pressed node and of the lingering one:
+    /// none for a press that `refresh_press_groups` has not seen (it ended).
+    fn press_group_members(&self) -> [&[String]; 2] {
+        [
+            press_group_for(self.press_groups.pressed.as_ref(), self.pressed.as_deref()),
+            press_group_for(
+                self.press_groups.linger.as_ref(),
+                self.active_linger.as_deref(),
+            ),
+        ]
+    }
+
+    /// Those of `press_group_members` showing `groupActive`: a press shows while the pointer is
+    /// over its node, a lingering one until the linger ends.
+    fn shown_group_members(&self) -> [&[String]; 2] {
+        let [pressed, linger] = self.press_group_members();
+        let shown = self.pressed.is_some() && self.hovered == self.pressed;
+        [if shown { pressed } else { &[] }, linger]
+    }
+
+    /// `group-active:` on `node` (`id`): it styles `groupActive` and is in a `group` with the node
+    /// showing `active`.
+    fn group_active_for(&self, id: &str, node: &Node) -> bool {
+        !self.index.group_active_styled.is_empty()
+            && node
+                .style
+                .get_key(crate::protocol::StyleKey::GroupActive)
+                .is_some_and(Value::is_object)
+            && self
+                .shown_group_members()
+                .iter()
+                .any(|members| holds(members, id))
+    }
+
+    /// Whether a press may give `node` (`id`) its look (`active`, `groupActive`), shown now or
+    /// not: hit tests take such a box as it rests (`resting_motion`).
+    fn press_may_style(&self, id: &str, node: &Node) -> bool {
+        if self.pressed.is_none() && self.active_linger.is_none() {
+            return false;
+        }
+        self.press_holders().any(|held| held == id)
+            || (node
+                .style
+                .get_key(crate::protocol::StyleKey::GroupActive)
+                .is_some()
+                && self
+                    .press_group_members()
+                    .iter()
+                    .any(|members| holds(members, id)))
+    }
+
+    /// The pointer coming onto or off the pressed node turns its `active` on or off, and the
+    /// `groupActive` of its group with it: those nodes repaint too.
+    fn invalidate_group_active(&mut self, previous: Option<&str>, next: Option<&str>) {
+        if self
+            .pressed
+            .as_deref()
+            .is_some_and(|pressed| previous == Some(pressed) || next == Some(pressed))
+        {
+            let [members, _] = self.press_group_members();
+            if !members.is_empty() {
+                let members = members.to_vec();
+                self.invalidate_hover_paint(&members, &[]);
+            }
         }
     }
     /// The primary button released: `pointerUp` for the nodes that take it, what the release
@@ -14497,7 +14827,7 @@ impl Tree {
         };
         vec![json_event!({
             "type":"context",
-            "id":id,
+            "id":self.context_menu_owner(id),
             "x":rect.center().x,
             "y":rect.center().y
         })]

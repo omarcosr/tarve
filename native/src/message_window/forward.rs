@@ -110,8 +110,8 @@ pub(super) struct Relay {
     /// Each window of the tree's class path from the top window (to find its twin).
     paths: RefCell<HashMap<usize, Vec<Vec<u16>>>>,
     top: Cell<usize>,
-    /// Window procedures of this thread running one inside another (see [`Relay::forwarded`]).
-    pub(super) depth: Cell<u32>,
+    /// Forwards under way on this thread, one inside another (see [`Relay::forwarded`]).
+    forwarding: Cell<u32>,
 }
 
 impl Relay {
@@ -149,7 +149,7 @@ impl Relay {
             keep_first: options.keep_first,
             paths: RefCell::new(HashMap::new()),
             top: Cell::new(0),
-            depth: Cell::new(0),
+            forwarding: Cell::new(0),
         })
     }
 
@@ -226,11 +226,13 @@ impl Relay {
         // While it waits, SendMessageTimeoutW runs the messages sent to this thread, so a burst
         // (every app re-adding its tray icon at once) would nest forwards ever deeper. A forward
         // made inside another one waits without running them (SMTO_BLOCK): their senders queue.
-        let flags = if self.depth.get() > 1 {
+        let forwarding = self.forwarding.get();
+        let flags = if forwarding > 0 {
             SMTO_ABORTIFHUNG | SMTO_BLOCK
         } else {
             SMTO_ABORTIFHUNG
         };
+        self.forwarding.set(forwarding + 1);
         let mut result = 0usize;
         // SAFETY: Windows marshals the message's own arguments (WM_COPYDATA across processes too).
         let sent = unsafe {
@@ -244,6 +246,7 @@ impl Relay {
                 &mut result,
             )
         };
+        self.forwarding.set(forwarding);
         Some(if sent == 0 { 0 } else { result as LRESULT })
     }
 
@@ -286,13 +289,8 @@ impl Relay {
             {
                 continue;
             }
-            let field = |at: u32| -> Option<u32> {
-                let copy = copy?;
-                (!copy.bytes.is_null() && at as usize + 4 <= copy.length as usize).then(|| {
-                    // SAFETY: inside the cbData bytes lpData points to.
-                    unsafe { ptr::read_unaligned(copy.bytes.add(at as usize).cast::<u32>()) }
-                })
-            };
+            // SAFETY: lpData points to cbData bytes.
+            let field = |at: u32| copy.and_then(|copy| unsafe { copy.u32_at(at) });
             if let Some([at, mask]) = source.when
                 && field(at).is_none_or(|value| value & mask == 0)
             {

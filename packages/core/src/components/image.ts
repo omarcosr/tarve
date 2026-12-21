@@ -3,6 +3,7 @@ import type { NativeImageSource } from "../protocol";
 import { base64, NativeBytes, rawBytePayloads } from "../bridge/bytes";
 import { jsx, type BaseProps, type VNode } from "../jsx-runtime";
 import { theme } from "../theme";
+import { currentRenderScope, requestRender } from "../render-scope";
 
 const MAX_ENCODED_IMAGE_BYTES = 64 * 1024 * 1024;
 const HTTP_IMAGE_CACHE_BYTES = 64 * 1024 * 1024;
@@ -336,8 +337,11 @@ export function clearImageSourceCache(): void {
  *
  * On Windows, `src` may also name an executable, library or shortcut (`.exe`, `.dll`, `.lnk`):
  * the image is the file's shell icon as Explorer draws it (a shortcut shows its target's icon),
- * 256 px when the file carries a jumbo icon, else 48 or 32 px. Other platforms decode those paths
- * as ordinary images, so they fail and fire `onError` (or show `fallbackSrc`).
+ * 256 px when the file carries a jumbo icon, else 48 or 32 px. Drawn smaller, it is drawn from a
+ * frame the shell renders at the size it covers rounded to whole device pixels (transforms
+ * included), asked for as it is first shown, or once its size has stopped moving (a resize, a
+ * transition) for 100 ms; meanwhile the nearest frame loaded is drawn. Other platforms decode
+ * those paths as ordinary images, so they fail and fire `onError` (or show `fallbackSrc`).
  *
  * @example
  * <Image src="C:\\Windows\\System32\\notepad.exe" width={48} height={48} />
@@ -345,12 +349,19 @@ export function clearImageSourceCache(): void {
 export function Image({ width, height, style, fallbackSrc, onError, ...props }: ImageProps): VNode {
   const failed = fallbackSrc !== undefined && typeof props.src === "string" && failedSources.has(props.src);
   const src = props.src;
+  const scope = fallbackSrc !== undefined && !failed ? currentRenderScope() : undefined;
   return jsx("image", {
     ...props,
     ...(failed ? { src: fallbackSrc } : {}),
     // With a fallback the handler always exists, so a failure re-renders with it.
-    ...(fallbackSrc !== undefined && !failed
-      ? { onError: (event: ImageErrorEvent) => { if (typeof src === "string") failedSources.add(src); onError?.(event); } }
+    ...(scope !== undefined
+      ? { onError: (event: ImageErrorEvent) => {
+          if (typeof src === "string") {
+            failedSources.add(src);
+            requestRender(scope);
+          }
+          onError?.(event);
+        } }
       : onError ? { onError } : {}),
     style: {
       width,

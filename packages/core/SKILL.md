@@ -90,6 +90,21 @@ await app.closed;
 - After a synchronous event handler (or hotkey) returns, the app renders again. Code that changes
   state **later** (after `await`, in `setTimeout`, a socket callback) must call `app.update()`, or
   keep that state in a `store()`.
+- `createApp(App, { renderAfterHandlers: false })` (also `render`, and `openWindow`, whose windows
+  take the opener's) drops that render: a handler, hotkey, menu, tray or notification click,
+  thumbnail button, Escape or Back that ran renders nothing by itself, so a hover that changes
+  nothing costs no render of the whole view. Renders come from `store()` writes, `app.update()`,
+  `rerender()` and the other triggers, once per change; signals set their nodes as always. Keep
+  state in stores and signals (or call `app.update()`): plain variables a handler changes show at
+  the next render only. A text field's or value control's edit still renders (a controlled field
+  shows what its handler kept), and so do the built-in controls' own state (an uncontrolled
+  `Select`, `Tooltip`, `<details>`, the menu bar, `DataGrid` editing, `Image` `fallbackSrc`,
+  `AnimatePresence`, `Overflow`, variable `VirtualList`) and focus a component asks for. A held
+  click or key whose handlers changed nothing is answered at once, as before. `@tarve/transitions`,
+  `@tarve/router`, `@tarve/update-ui`, `@tarve/documents` and `@tarve/svelte` render what they
+  change; `@tarve/ui-extra`'s command components (`EditableText`, `FindBar`, `GridView`,
+  `ShortcutRecorder`, `SplitButton`, `Toolbar`) keep their uncontrolled state in plain variables:
+  control their values, or leave the option on.
 - `store(obj)` returns a tracking proxy: assigning to it (also nested arrays, Maps, Sets) from
   anywhere re-renders the views that read it, batched per microtask. Mutate what `store()` returns,
   not the original object. Compare identities with `toRaw(a) === toRaw(b)`.
@@ -206,15 +221,20 @@ Main `style` keys (numbers are logical px; lengths also take `"50%"` and viewpor
   `lineClamp textTransform textDecoration textDecorationStyle textDecorationColor textDecorationThickness
   textUnderlineOffset`. A run inside text with `background` plus `padding`/`radius` gets a rounded box per
   line it wraps onto (inline code chips). `<TextArea wrap="off">` keeps lines whole and scrolls sideways.
-- States and variants: `hover focus focusVisible active disabled groupHover` (with `group: true` on an
-  ancestor) `focusWithin dark first last odd even sm md lg xl 2xl portrait landscape motionReduce`.
+- States and variants: `hover focus focusVisible active disabled groupHover groupActive` (with `group: true`
+  on an ancestor) `focusWithin dark first last odd even sm md lg xl 2xl portrait landscape motionReduce`.
 
 `Window` props: `title width height minWidth minHeight maxWidth maxHeight aspectRatio resizable maximized
 position frameless backdrop theme visible clickThrough contentProtection allWorkspaces zoom zoomShortcuts
 onCloseRequest` (call `event.preventDefault()` to cancel a close). `contentProtection` is Windows-only
 (Linux reports an `error`); `aspectRatio` and `allWorkspaces` are Windows and X11. Window state:
 `app.onWindowChange(({ change }) => …)` (minimize, restore, maximize, unmaximize, show, hide, move),
-`app.setIcon(path)`, `app.setZoom(z)`/`app.zoom()`/`app.onZoomChange`. More windows:
+`app.setIcon(path)`, `app.setZoom(z)`/`app.zoom()`/`app.onZoomChange`; `app.show({ activate: false })` shows
+(and restores) the window without taking the foreground (Windows; macOS still makes it key, X11
+activates a restored one; Go: `app.ShowWith`). Windows AppBars: `app.appBar(edge, { size,
+overlap })`, `app.onAppBarChange(({ change }) => …)` (`fullscreenOpen fullscreenClose taskbarState position
+arrangeStart arrangeEnd`; registers a window that is not docked without reserving space),
+`app.taskbarState()`/`app.setTaskbarState({ autoHide })` (Explorer's taskbar, off-thread). More windows:
 `app.openWindow(view, { child: true })`, `{ modal: true }` (blocks the first window's input until it
 closes) or `{ popup: { anchor: "tray" | { x, y, width?, height? } } }` (frameless, topmost, closes on blur).
 

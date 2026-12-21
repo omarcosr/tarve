@@ -386,6 +386,8 @@ export type IntrinsicStyle = Omit<Style, "hover" | "focus" | "focusVisible" | "a
   disabled?: IntrinsicStateStyle;
   /** While the window is not the active one (Tailwind's `inactive:`). */
   inactive?: IntrinsicStateStyle;
+  /** While a node in an ancestor marked `group` shows `active` (Tailwind's `group-active:`). */
+  groupActive?: IntrinsicStateStyle;
 };
 export type DivStyle = IntrinsicStyle;
 /** Attributes every HTML element takes. */

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { runtimeAppMetadata } from "./app-metadata";
@@ -21,6 +21,16 @@ export interface SingleInstanceOptions {
   id?: string;
   /** URL schemes whose links are picked out of the arguments (`urls`); default every `scheme://` argument. */
   schemes?: string[];
+  /**
+   * Keeps the first instance after the app closes, until `release()` or until the process exits,
+   * for an app that still has work to do then (restoring what it changed on the desktop): a
+   * launch meanwhile is not handed to the closing app, nor does it become the first instance;
+   * it waits and becomes the first instance once this process is gone, or, when that takes more
+   * than about 10 s, throws "Could not reach or become the app's first instance". The
+   * cost: the held listener keeps the process alive until `release()` or `process.exit()`, on
+   * Bun, Node.js and txiki.js alike, so such an app ends with one of them. Ignored on Android.
+   */
+  holdUntilExit?: boolean;
 }
 
 export interface SingleInstance {
@@ -33,7 +43,7 @@ export interface SingleInstance {
    * forwarded here. Typically `app.activate()` and then handle `urls`/`args`.
    */
   onSecondInstance(listener: (launch: InstanceLaunch) => void): () => void;
-  /** Stops answering later launches (they become first instances themselves). */
+  /** Stops answering later launches (they become first instances themselves), also once held (`holdUntilExit`). */
   release(): void;
 }
 
@@ -66,7 +76,7 @@ function forwardedListeners(): Set<LaunchListener> {
 
 const RELEASE_KEY = Symbol.for("tarve.singleInstanceRelease");
 
-/** The `release` of each first instance this process holds. */
+/** What each first instance this process holds does when the app closes. */
 function heldInstances(): Set<() => void> {
   const registry = globalThis as { [RELEASE_KEY]?: Set<() => void> };
   return registry[RELEASE_KEY] ??= new Set();
@@ -74,7 +84,8 @@ function heldInstances(): Set<() => void> {
 
 /**
  * Stops answering later launches: what the app does when it closes, so its listener does not
- * keep the process alive (the same in every runtime; txiki.js cannot unref a listener).
+ * keep the process alive (the same in every runtime; txiki.js cannot unref a listener). A first
+ * instance held until exit (`holdUntilExit`) turns them away instead, until `release()` or exit.
  */
 export function releaseSingleInstance(): void {
   for (const release of [...heldInstances()]) release();
@@ -137,27 +148,33 @@ export function answeredPid(answer: string): number | undefined {
 
 /**
  * Hands this launch to a running first instance: `{ pid }` once it answered (pid undefined
- * when the answer carries none), or undefined when none answers.
+ * when the answer carries none), `"declined"` when it closed the connection without an answer
+ * (held until its process exits, `holdUntilExit`), or undefined when none answers.
  */
-function forward(address: string, launch: InstanceLaunch, timeoutMs = 2000): Promise<{ pid: number | undefined } | undefined> {
+function forward(address: string, launch: InstanceLaunch, timeoutMs = 2000): Promise<{ pid: number | undefined } | "declined" | undefined> {
   return new Promise(resolve => {
     let reply = "";
     let settled = false;
-    const done = (answer?: { pid: number | undefined }) => { if (settled) return; settled = true; clearTimeout(timer); socket.destroy(); resolve(answer); };
+    let connected = false;
+    const done = (answer?: { pid: number | undefined } | "declined") => { if (settled) return; settled = true; clearTimeout(timer); socket.destroy(); resolve(answer); };
     const timer = setTimeout(() => done(), timeoutMs);
-    const socket: Socket = connect(address, () => socket.write(JSON.stringify(launch) + "\n"));
+    const socket: Socket = connect(address, () => {
+      connected = true;
+      socket.write(JSON.stringify(launch) + "\n");
+    });
     socket.setEncoding("utf8");
     socket.on("data", chunk => {
       reply += chunk;
       const line = reply.indexOf("\n");
       if (line >= 0) done({ pid: answeredPid(reply.slice(0, line)) });
     });
-    socket.on("error", () => done());
-    socket.on("close", () => done());
+    socket.on("error", () => done(connected ? "declined" : undefined));
+    socket.on("close", () => done(connected ? "declined" : undefined));
   });
 }
 
-function listen(address: string, onLaunch: (launch: InstanceLaunch) => void): Promise<Server | undefined> {
+/** `declines`: launches get no answer (a first instance held after its app closed). */
+function listen(address: string, onLaunch: (launch: InstanceLaunch) => void, declines: () => boolean): Promise<Server | undefined> {
   return new Promise(resolve => {
     const server = createServer(socket => {
       let data = "";
@@ -170,8 +187,12 @@ function listen(address: string, onLaunch: (launch: InstanceLaunch) => void): Pr
           if (data.length > 1 << 20) socket.destroy();
           return;
         }
-        // The pid first, so the launcher can let this process take the foreground.
         socket.removeAllListeners("data");
+        if (declines()) {
+          socket.destroy();
+          return;
+        }
+        // The pid first, so the launcher can let this process take the foreground.
         socket.end(`${process.pid}\n`);
         try {
           const launch = JSON.parse(data.slice(0, line)) as Partial<InstanceLaunch>;
@@ -186,12 +207,31 @@ function listen(address: string, onLaunch: (launch: InstanceLaunch) => void): Pr
 }
 
 /**
+ * Links the Unix socket bound at `bound` to `address` and gives its device and inode, or "taken"
+ * when a socket is there already (as listening there would fail); undefined when the file system
+ * makes no such link. Node.js and txiki.js unlink the path a server listens on when it closes, and
+ * by then `address` may hold the socket of another first instance.
+ */
+function claim(bound: string, address: string): { dev: number; ino: number } | "taken" | undefined {
+  try {
+    const { dev, ino } = statSync(bound);
+    linkSync(bound, address);
+    return { dev, ino };
+  } catch (error) {
+    return (error as { code?: unknown }).code === "EEXIST" ? "taken" : undefined;
+  } finally {
+    rmSync(bound, { force: true });
+  }
+}
+
+/**
  * Keeps the app to one process per user, like a desktop app: the first launch gets
  * `primary: true` and hears later ones through `onSecondInstance`; a later launch
  * hands its arguments (files, links) to the first and gets `primary: false`, and
  * should exit. Call it before `createApp`. The first instance answers until `release()`,
  * until the app (`createApp`/`render`, not a window it opened) closes, or until the process
- * exits; while it answers, it keeps the process alive.
+ * exits; while it answers, it keeps the process alive. With `holdUntilExit`, it is still held
+ * after the app closed, until `release()` or exit: launches meanwhile wait for this process to end.
  *
  * ```ts
  * const instance = await requestSingleInstance({ schemes: ["myapp"] });
@@ -220,23 +260,39 @@ export async function requestSingleInstance(options: SingleInstanceOptions = {})
   for (let attempt = 0; attempt < 2 || Date.now() < deadline; attempt++) {
     if (attempt > 1) await new Promise(resolve => setTimeout(resolve, Math.min(50 * 2 ** (attempt - 2), 800)));
     const answer = await forward(address, launch);
+    // A first instance held until its process exits: neither hand it the launch nor take its place.
+    if (answer === "declined") continue;
     if (answer) {
       if (answer.pid !== undefined) allowForeground(answer.pid);
       return { primary: false, launch, onSecondInstance: () => () => {}, release() {} };
     }
     // Nobody answered: a Unix socket left by a crashed instance is in the way.
     if (process.platform !== "win32" && existsSync(address)) rmSync(address, { force: true });
-    const server = await listen(address, deliver);
+    let declining = false;
+    const unix = process.platform !== "win32";
+    const bound = unix ? `${address}.${process.pid}` : address;
+    if (unix) rmSync(bound, { force: true });
+    let server = await listen(bound, deliver, () => declining);
+    const claimed = server && unix ? claim(bound, address) : undefined;
+    const owned = typeof claimed === "object" ? claimed : undefined;
+    if (server && unix && !owned) {
+      server.close();
+      // No hard link here: listen at the address itself, and its release removes whatever is there.
+      server = claimed === "taken" ? undefined : await listen(address, deliver, () => declining);
+    }
     if (server) {
       let released = false;
       const release = () => {
         if (released) return;
         released = true;
-        heldInstances().delete(release);
-        server.close();
-          if (process.platform !== "win32") rmSync(address, { force: true });
+        heldInstances().delete(appClosed);
+        server!.close();
+        // Only this server's socket: a launch it did not answer in time may have put its own there.
+        const now = owned && statSync(address, { throwIfNoEntry: false });
+        if (unix && (!owned || (now && now.dev === owned.dev && now.ino === owned.ino))) rmSync(address, { force: true });
       };
-      heldInstances().add(release);
+      const appClosed = options.holdUntilExit ? () => { declining = true; } : release;
+      heldInstances().add(appClosed);
       process.once("exit", release);
       return {
         primary: true,

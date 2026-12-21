@@ -485,6 +485,30 @@ pub extern "C" fn tarve_message_window_set_reply(
     }
 }
 
+/// Sets (`set` 1) or clears the LRESULT of WM_COPYDATA to `hwnd` with dwData `dw_data` whose data
+/// holds the u32 `equals` at byte `offset` (ahead of the dwData answer): 1 or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn tarve_message_window_set_copydata_reply(
+    id: u64,
+    hwnd: u64,
+    dw_data: u64,
+    offset: u32,
+    equals: u32,
+    set: u32,
+    value: i64,
+) -> i32 {
+    #[cfg(target_os = "windows")]
+    return crate::message_window::set_copydata_reply(
+        id, hwnd, dw_data, offset, equals, set, value,
+    )
+    .into();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (id, hwnd, dw_data, offset, equals, set, value);
+        0
+    }
+}
+
 /// Stops the message window's thread and waits for it (hooks, window and class released): 1, or
 /// 0 for no such window.
 #[unsafe(no_mangle)]

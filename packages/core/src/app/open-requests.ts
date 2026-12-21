@@ -34,7 +34,7 @@ export interface OpenRequests {
    * filters chose them, so no argv parsing). `initial` ones also reach listeners added later.
    */
   deliver(opened: { urls: readonly string[]; files: readonly string[] }, initial: boolean): void;
-  /** Stops listening; `appClosed` (the app itself, not a window it opened) also releases `requestSingleInstance`. */
+  /** Stops listening; `appClosed` (the app itself, not a window it opened) also runs `releaseSingleInstance`. */
   dispose(options?: { appClosed?: boolean }): void;
 }
 

@@ -6,20 +6,19 @@ type Encoding = "utf8" | "utf-8" | "base64" | "hex" | "latin1" | "binary" | "asc
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+const isUtf16le = (encoding?: Encoding) => encoding === "utf16le" || encoding === "utf-16le" || encoding === "ucs2" || encoding === "ucs-2";
+
 function encode(value: string, encoding: Encoding = "utf8"): Uint8Array {
   switch (encoding) {
     case "base64": return Uint8Array.fromBase64(value.replace(/[\s=]+$/g, "").replace(/\s/g, ""), { lastChunkHandling: "loose" });
     case "hex": return Uint8Array.fromHex(value);
     case "latin1": case "binary": case "ascii": return Uint8Array.from(value, character => character.charCodeAt(0) & 0xff);
     case "utf16le": case "utf-16le": case "ucs2": case "ucs-2": {
-      // Code units, little endian whatever the host's byte order.
-      const bytes = new Uint8Array(value.length * 2);
-      for (let index = 0; index < value.length; index++) {
-        const unit = value.charCodeAt(index);
-        bytes[index * 2] = unit & 0xff;
-        bytes[index * 2 + 1] = unit >> 8;
-      }
-      return bytes;
+      // Uint16Array writes the host's byte order, little endian on every target.
+      const length = value.length;
+      const units = new Uint16Array(length);
+      for (let index = 0; index < length; index++) units[index] = value.charCodeAt(index);
+      return new Uint8Array(units.buffer);
     }
     default: return encoder.encode(value);
   }
@@ -65,7 +64,8 @@ class BufferBytes extends Uint8Array {
   }
 
   static byteLength(value: string | ArrayBufferView | ArrayBuffer, encoding?: Encoding): number {
-    return typeof value === "string" ? encode(value, encoding).length : value.byteLength;
+    if (typeof value !== "string") return value.byteLength;
+    return isUtf16le(encoding) ? value.length * 2 : encode(value, encoding).length;
   }
 
   private static wrap(bytes: Uint8Array): BufferBytes {
@@ -90,7 +90,7 @@ class BufferBytes extends Uint8Array {
   write(value: string, offset = 0, encoding: Encoding = "utf8"): number {
     let room = this.length - offset;
     // Whole UTF-16 code units only, as Node.js writes them.
-    if (encoding === "utf16le" || encoding === "utf-16le" || encoding === "ucs2" || encoding === "ucs-2") room &= ~1;
+    if (isUtf16le(encoding)) room &= ~1;
     const bytes = encode(value, encoding).subarray(0, room);
     this.set(bytes, offset);
     return bytes.length;

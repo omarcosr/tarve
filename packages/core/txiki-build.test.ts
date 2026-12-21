@@ -9,8 +9,11 @@ import { bundleAndroidJs } from "./android-bundle";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { NODE_SHIMS, assertAvailable, bundleQuickJs, fuse, txikiPayload } from "./txiki-build";
 import { Buffer as ShimBuffer } from "./txiki/shims/buffer";
+import { withWindowsEncodings } from "./txiki/text-decoder";
+import { utf16leResults } from "./txiki-utf16le-cases";
 
 const txiki = process.env.TARVE_TXIKI ?? Bun.which("tjs");
+const node = Bun.which("node");
 
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const u32 = (bytes: Uint8Array, offset: number) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, true);
@@ -128,6 +131,23 @@ describe("node:* shims in QuickJS bundles", () => {
     }
   });
 
+  test("Android: an app asking for a single instance bundles, and is the first instance", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tarve-android-instance-"));
+    try {
+      const app = join(dir, "app.ts");
+      writeFileSync(app, [
+        `import { requestSingleInstance } from ${JSON.stringify(join(import.meta.dirname, "src/instance.ts"))};`,
+        "console.log(JSON.stringify((await requestSingleInstance()).primary));",
+      ].join("\n"));
+      const { bundle } = await bundleAndroidJs({ entrypoint: app }, {}, dir);
+      const run = join(dir, "run.mjs");
+      writeFileSync(run, `${ANDROID_HOST}\nawait import(${JSON.stringify(pathToFileURL(bundle).href)});\n`);
+      expect(await outcome([process.execPath, run])).toBe("true");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test.skipIf(!txiki)("txiki.js: node:fs works through named, namespace and default imports when an import() reaches its shim", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tarve-txiki-shims-"));
     try {
@@ -179,5 +199,44 @@ describe("txiki.js Buffer shim", () => {
     expect([...ShimBuffer.concat([ShimBuffer.from([1, 2]), new Uint8Array([3])])]).toEqual([1, 2, 3]);
     const source = new Uint8Array([0, 1, 2, 3, 4]);
     expect([...ShimBuffer.from(source.buffer, 1, 3)]).toEqual([1, 2, 3]);
+  });
+
+  const expectedUtf16le = utf16leResults(Buffer, TextDecoder);
+
+  /** txiki-utf16le-cases.ts's results for the shims inside `runtime`, and for its own Buffer when it has one. */
+  async function utf16leIn(runtime: string[]): Promise<{ shim: unknown; own?: unknown }> {
+    const dir = mkdtempSync(join(tmpdir(), "tarve-utf16le-"));
+    try {
+      const root = import.meta.dirname;
+      const entry = join(dir, "entry.ts");
+      writeFileSync(entry, [
+        `import { Buffer } from ${JSON.stringify(join(root, "txiki/shims/buffer"))};`,
+        `import { withWindowsEncodings } from ${JSON.stringify(join(root, "txiki/text-decoder"))};`,
+        `import { utf16leResults } from ${JSON.stringify(join(root, "txiki-utf16le-cases"))};`,
+        "const own = (globalThis as { Buffer?: never }).Buffer;",
+        "console.log(JSON.stringify({ shim: utf16leResults(Buffer, withWindowsEncodings(TextDecoder)), own: own && utf16leResults(own, TextDecoder) }));",
+      ].join("\n"));
+      const built = await Bun.build({ entrypoints: [entry], outdir: dir, target: "browser", format: "esm" });
+      if (!built.success) throw new AggregateError(built.logs, "The UTF-16LE check failed to bundle");
+      const printed = await outcome([...runtime, built.outputs[0]!.path]);
+      if (!printed.startsWith("{")) throw new Error(printed);
+      return JSON.parse(printed) as { shim: unknown; own?: unknown };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("utf16le Buffer and TextDecoder match Bun's", () => {
+    expect(utf16leResults(ShimBuffer, withWindowsEncodings(TextDecoder))).toEqual(expectedUtf16le);
+  });
+
+  test.skipIf(!txiki)("utf16le Buffer and TextDecoder inside txiki.js match Bun's", async () => {
+    expect((await utf16leIn([txiki!, "run"])).shim).toEqual(expectedUtf16le);
+  });
+
+  test.skipIf(!node)("utf16le Buffer and TextDecoder inside Node.js match Node's own and Bun's", async () => {
+    const { shim, own } = await utf16leIn([node!]);
+    expect(own).toEqual(expectedUtf16le);
+    expect(shim).toEqual(expectedUtf16le);
   });
 });

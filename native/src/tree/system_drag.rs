@@ -619,7 +619,15 @@ impl Tree {
             {
                 let mut shifted = crate::paint::TransformTarget::new(&mut target);
                 shifted.push_transform(Affine::translate((-rect.x0 * scale, -rect.y0 * scale)));
+                #[cfg(target_os = "windows")]
+                {
+                    self.icon_frames.apart = true;
+                }
                 self.paint(scale, &mut shifted);
+                #[cfg(target_os = "windows")]
+                {
+                    self.icon_frames.apart = false;
+                }
             }
             target.finish();
         }

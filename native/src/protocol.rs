@@ -28,7 +28,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 pub(crate) use style_validation::*;
 pub use text_hints::{SelectMode, SelectionDirection};
 
-pub const VERSION: u32 = 73;
+pub const VERSION: u32 = 74;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -2240,6 +2240,9 @@ pub enum Command {
     ReleaseMemory,
     Window {
         action: String,
+        /// `show` only: `false` shows the window without taking the foreground.
+        #[serde(default = "default_true")]
+        activate: bool,
     },
     WindowLevel {
         level: WindowLevel,
@@ -2320,6 +2323,21 @@ pub enum Command {
         size: Option<f64>,
         /// Logical px the window reaches past the reserved strip, into the screen.
         overlap: Option<f64>,
+    },
+    /// Windows: `appBarChange` events (the shell's AppBar notifications) while `enabled`; a
+    /// window that is no docked AppBar registers as one that reserves no space meanwhile.
+    AppBarEvents {
+        enabled: bool,
+    },
+    /// Windows: the taskbar's auto-hide and always-on-top state, set first where given
+    /// (`None` keeps it); answered by `taskbarState`.
+    #[serde(rename_all = "camelCase")]
+    TaskbarState {
+        request_id: String,
+        #[serde(default)]
+        auto_hide: Option<bool>,
+        #[serde(default)]
+        always_on_top: Option<bool>,
     },
     /// The monitors and the pointer position, answered by a `screens` event.
     Screens {

@@ -17,6 +17,19 @@ pub(crate) struct CopyData {
     pub bytes: *const u8,
 }
 
+impl CopyData {
+    /// The u32 at byte `offset` of the data, when the data holds one there.
+    ///
+    /// # Safety
+    /// `bytes` is null or points to `length` readable bytes.
+    pub(crate) unsafe fn u32_at(&self, offset: u32) -> Option<u32> {
+        (!self.bytes.is_null() && u64::from(offset) + 4 <= u64::from(self.length)).then(|| {
+            // SAFETY: inside the `length` bytes `bytes` points to.
+            unsafe { std::ptr::read_unaligned(self.bytes.add(offset as usize).cast::<u32>()) }
+        })
+    }
+}
+
 /// The bytes a message's lParam points to (empty for other messages).
 ///
 /// # Safety

@@ -1,7 +1,7 @@
 import { jsx, type BaseProps, type Child, type SizeEvent, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import type { ScrollInfo, VirtualListMeasurement } from "./protocol";
 import { Column, Row, Scroll } from "./components";
-import { componentPath, currentRenderScope, requestFocus } from "./render-scope";
+import { componentPath, currentRenderScope, requestFocus, requestRender } from "./render-scope";
 import { typeAheadFind, typeAheadNames } from "./typeahead";
 import { forgetHeight, itemLayout, itemToken, layoutIndex, observeLogicalKey, pruneLogicalHeights, rememberHeight, variableState, variableStore, windowedOffsets } from "./variable-list-state";
 
@@ -321,7 +321,9 @@ function variableVirtualList<T>({
     children: renderItem(items[retainedIndex]!, retainedIndex),
   }, keyForItem(items[retainedIndex]!, retainedIndex)));
 
+  const scope = currentRenderScope();
   const onVariableScroll = (next: number, nextMax: number, info: ScrollInfo) => {
+    if (next !== state.effectiveOffset || state.scrollRequest) requestRender(scope);
     state.effectiveOffset = next;
     state.lastExternalOffset = offset;
     state.followingTail = followTail && Math.abs(next - nextMax) <= 0.5;
@@ -329,10 +331,12 @@ function variableVirtualList<T>({
     onScroll(next, nextMax, info);
   };
   const onVirtualListLayout = (measurements: VirtualListMeasurement[]) => {
+    const version = state.heightsVersion;
     for (const measurement of measurements) {
       if (layoutIndex(layout, measurement.key) === undefined || !Number.isFinite(measurement.height) || measurement.height <= 0) continue;
       rememberHeight(state, measurement.key, measurement.height);
     }
+    if (state.heightsVersion !== version) requestRender(scope);
   };
   const onVirtualListScrollToItem = (index: number, itemOffset: number, smooth = false) => {
     if (!Number.isInteger(index) || index < 0 || !Number.isFinite(itemOffset)) return;
@@ -343,8 +347,10 @@ function variableVirtualList<T>({
       offset: itemOffset,
       smooth,
     };
+    requestRender(scope);
   };
   const onVirtualListFocus = (key: string | null) => {
+    if ((key ?? undefined) !== state.focusedKey) requestRender(scope);
     state.focusedKey = key ?? undefined;
     if (key === null) {
       state.retainedRow = undefined;
@@ -517,7 +523,9 @@ function windowedVariableVirtualList<T>({
     ? state.focusedKey
     : undefined;
   const retained = retainedKey === undefined ? undefined : parkedRow(state.retainedRow!.vnode);
+  const scope = currentRenderScope();
   const onVariableScroll = (next: number, nextMax: number, info: ScrollInfo) => {
+    if (next !== state.effectiveOffset || state.scrollRequest) requestRender(scope);
     state.effectiveOffset = next;
     state.lastExternalOffset = offset;
     state.followingTail = followTail && Math.abs(next - nextMax) <= 0.5;
@@ -525,12 +533,14 @@ function windowedVariableVirtualList<T>({
     onScroll(next, nextMax, info);
   };
   const onVirtualListLayout = (measurements: VirtualListMeasurement[]) => {
+    const version = state.heightsVersion;
     for (const measurement of measurements) {
       if (!keySet.has(measurement.key) || !Number.isFinite(measurement.height) || measurement.height <= 0) continue;
       const localIndex = keys.indexOf(measurement.key);
       if (localIndex < 0) continue;
       rememberHeight(state, measurement.key, measurement.height, windowStart + localIndex);
     }
+    if (state.heightsVersion !== version) requestRender(scope);
   };
   const onVirtualListScrollToItem = (index: number, itemOffset: number, smooth = false) => {
     if (!Number.isInteger(index) || index < 0 || !Number.isFinite(itemOffset)) return;
@@ -541,8 +551,10 @@ function windowedVariableVirtualList<T>({
       offset: itemOffset,
       smooth,
     };
+    requestRender(scope);
   };
   const onVirtualListFocus = (key: string | null) => {
+    if ((key ?? undefined) !== state.focusedKey) requestRender(scope);
     state.focusedKey = key ?? undefined;
     if (key === null) {
       state.retainedRow = undefined;
@@ -593,13 +605,17 @@ export function VirtualList<T>(props: WindowedVirtualListProps<T>): VNode;
 export function VirtualList<T>(props: VirtualListProps<T> | VariableVirtualListProps<T> | WindowedVirtualListProps<T>): VNode {
   if (props.height === undefined) {
     if (!props.id) throw new TypeError("VirtualList without a height needs an id to remember its measured height");
-    let heights = filledHeights.get(currentRenderScope());
-    if (!heights) filledHeights.set(currentRenderScope(), heights = new Map());
+    const scope = currentRenderScope();
+    let heights = filledHeights.get(scope);
+    if (!heights) filledHeights.set(scope, heights = new Map());
     const id = props.id;
     const store = heights;
     const onSize = props.onSize;
     const measured = { ...props, height: store.get(id) ?? FILL_ESTIMATE, onSize: (size: SizeEvent) => {
-      if (size.height > 0) store.set(id, size.height);
+      if (size.height > 0 && store.get(id) !== size.height) {
+        store.set(id, size.height);
+        requestRender(scope);
+      }
       onSize?.(size);
     } };
     filling = true;

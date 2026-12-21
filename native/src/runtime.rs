@@ -176,10 +176,12 @@ mod system_drag;
 mod system_requests;
 mod viewport;
 use os_window::{
-    os_cursor_in_client, os_cursor_over_popup, os_cursor_over_window, show_inactive,
-    show_without_activation, window_dpi_scale,
+    hide_window, os_cursor_in_client, os_cursor_over_popup, os_cursor_over_window,
+    restore_inactive, show_inactive, show_without_activation, take_in_show, window_dpi_scale,
 };
 pub(crate) use os_window::{validate_window_limits, validate_zoom};
+#[cfg(all(test, target_os = "windows"))]
+mod focus_handoff_tests;
 #[cfg(test)]
 mod os_window_tests;
 use viewport::{discard_composition, layout_viewport, request_frame, set_ime_allowed};
@@ -197,6 +199,11 @@ pub(crate) fn background_windows() -> bool {
     *FLAG.get_or_init(|| {
         std::env::var_os("TARVE_BACKGROUND").is_some_and(|v| v != "0" && !v.is_empty())
     })
+}
+/// Whether winit shows the window activating it (`with_active`). Windows: one it does not, it
+/// shows with `SW_SHOWNOACTIVATE`, which also restores a minimized or maximized window.
+fn winit_activates(activation: crate::protocol::WindowActivation) -> bool {
+    !background_windows() && activation::activates_on_show(activation)
 }
 /// Whether Linux, which draws a popup menu in its window, can show one there: refused while
 /// the window cannot be seen; else true when the window is to be raised and focused first (asked
@@ -1514,16 +1521,15 @@ fn prefer_x11_on_wsl() -> bool {
     should_force_x11_on_wsl(&kernel_release, display.as_deref())
 }
 
-pub(crate) struct WindowIcons {
-    /// Title bar icon (Windows); X11 takes the large one and scales it.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) small: winit::window::Icon,
-    /// Windows taskbar and Alt+Tab icon.
-    pub(crate) large: winit::window::Icon,
-}
+/// The longest side a window icon is kept at: X11's one icon (`_NET_WM_ICON`), which the window
+/// manager scales to every size, and what Windows sizes each DPI's icons from (`SM_CXICON` is
+/// 160 px at 500%).
+const ICON_SIDE: u32 = 256;
 
-/// Decodes the app icon (PNG, ICO, JPEG or WebP) into a title-bar and a taskbar size.
-pub(crate) fn window_icons(data: &crate::byte_handles::Payload) -> Result<WindowIcons, String> {
+/// Decodes the app icon (PNG, ICO, JPEG or WebP), its longer side at most `ICON_SIDE` px.
+pub(crate) fn decode_window_icon(
+    data: &crate::byte_handles::Payload,
+) -> Result<image::RgbaImage, String> {
     let bytes = data
         .bytes()
         .map_err(|error| format!("invalid base64: {error}"))?;
@@ -1533,29 +1539,34 @@ pub(crate) fn window_icons(data: &crate::byte_handles::Payload) -> Result<Window
     let image = image::load_from_memory(&bytes)
         .map_err(|error| error.to_string())?
         .to_rgba8();
-    let sized = |side: u32| -> Result<winit::window::Icon, String> {
-        let (width, height) = image.dimensions();
-        let scale = (side as f32 / width.max(height) as f32).min(1.0);
-        let resized = if scale < 1.0 {
-            image::imageops::resize(
-                &image,
-                ((width as f32 * scale).round() as u32).max(1),
-                ((height as f32 * scale).round() as u32).max(1),
-                image::imageops::FilterType::Lanczos3,
-            )
-        } else {
-            image.clone()
-        };
-        let (width, height) = resized.dimensions();
-        winit::window::Icon::from_rgba(resized.into_raw(), width, height)
-            .map_err(|error| error.to_string())
-    };
-    // Windows scales the title-bar icon from this to 16–32 px by DPI; 64 keeps
-    // the small sizes sharp without a 256 px icon in every window.
-    Ok(WindowIcons {
-        small: sized(64)?,
-        large: sized(256)?,
+    Ok(if image.width().max(image.height()) > ICON_SIDE {
+        scale_icon(&image, ICON_SIDE)
+    } else {
+        image
     })
+}
+
+/// `image`, its longer side scaled down to `side` px.
+pub(crate) fn scale_icon(image: &image::RgbaImage, side: u32) -> image::RgbaImage {
+    let (width, height) = image.dimensions();
+    let scale = (side as f32 / width.max(height) as f32).min(1.0);
+    if scale < 1.0 {
+        image::imageops::resize(
+            image,
+            ((width as f32 * scale).round() as u32).max(1),
+            ((height as f32 * scale).round() as u32).max(1),
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        image.clone()
+    }
+}
+
+/// `image` as a window icon.
+pub(crate) fn window_icon(image: image::RgbaImage) -> Result<winit::window::Icon, String> {
+    let (width, height) = image.dimensions();
+    winit::window::Icon::from_rgba(image.into_raw(), width, height)
+        .map_err(|error| error.to_string())
 }
 
 /// What `<surface>` elements of `window` can present through.
@@ -1752,6 +1763,11 @@ struct Host {
     /// While a window plays an animated image (Windows): what tells it when it cannot be seen.
     #[cfg(target_os = "windows")]
     occlusion: Option<crate::window_occlusion::Watch>,
+    /// The window whose `Focused(false)` waits for the next callback (`release_blur`).
+    held_blur: Option<WindowId>,
+    /// A window went out of sight while another still showed: the app collects its JS heap
+    /// once none shows (`Host::collect_when_unseen`).
+    collection_owed: bool,
 }
 
 impl Host {
@@ -2020,6 +2036,62 @@ impl Host {
                 })
             })
     }
+    /// Delivers the blur `window_event` held, naming the window of the app that took the focus.
+    fn release_blur(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(lost) = self.held_blur.take() else {
+            return;
+        };
+        let handoff = self.focus_handoff(lost);
+        let app = if self.main.owns(lost) {
+            &mut self.main
+        } else if let Some((_, app)) = self.others.iter_mut().find(|(_, app)| app.owns(lost)) {
+            app
+        } else {
+            return;
+        };
+        app.focus_handoff = handoff;
+        app.window_event(event_loop, lost, WindowEvent::Focused(false));
+    }
+    /// One full JS collection once nothing of the app can be seen: a window going out of sight
+    /// asks for it, and while another still shows, the ask waits for the last one to go (a
+    /// collection stalls the app's thread, and hiding a popup leaves the rest of the app in use).
+    /// Looked at only as a window asks or `closed` one: the window that went last tells the app
+    /// (`background`), else the main one.
+    fn collect_when_unseen(&mut self, closed: bool) {
+        let mut asking = None;
+        for (index, app) in std::iter::once(&mut self.main)
+            .chain(self.others.iter_mut().map(|(_, app)| app))
+            .enumerate()
+        {
+            if std::mem::take(&mut app.background_asked) {
+                asking.get_or_insert(index);
+            }
+        }
+        self.collection_owed |= asking.is_some();
+        if !self.collection_owed
+            || (asking.is_none() && !closed)
+            || !std::iter::once(&self.main)
+                .chain(self.others.iter().map(|(_, app)| app))
+                .all(App::unseen)
+        {
+            return;
+        }
+        self.collection_owed = false;
+        let teller = match asking {
+            Some(index) if index > 0 => &self.others[index - 1].1,
+            _ => &self.main,
+        };
+        teller.events.push(json!({"type": "background"}));
+    }
+    /// `releaseMemory`, the app's answer to `background` from whichever window told it: nothing
+    /// of the app shows, so every window gives its memory back, and the working set goes as the
+    /// app's `memoryTrimDelay` (on the main window's document) asks.
+    fn release_memory(&self) {
+        for (_, app) in &self.others {
+            app.release_window_memory();
+        }
+        self.main.release_memory();
+    }
     /// After every callback: quit or drop closed windows, then wait for the
     /// earliest wake-up any window needs.
     fn settle(&mut self, event_loop: &ActiveEventLoop) {
@@ -2039,10 +2111,12 @@ impl Host {
         if self.others.iter().any(|(_, app)| app.exit_requested) {
             self.close_owned_windows();
         }
+        let open = self.others.len();
         self.others.retain_mut(|(_, app)| {
             if !app.exit_requested {
                 return true;
             }
+            self.collection_owed |= app.background_asked;
             if let Some(message) = app.fatal.take() {
                 app.events.push(crate::protocol::fatal_error(message));
             }
@@ -2054,6 +2128,7 @@ impl Host {
             }
             false
         });
+        self.collect_when_unseen(self.others.len() < open);
         let last_closed;
         (self.windows_open, last_closed) = windows_left(
             self.windows_open,
@@ -2102,6 +2177,7 @@ impl ApplicationHandler<Command> for Host {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.release_blur(event_loop);
         if let Some(change) = crate::window_ext::screens_change(event_loop) {
             for (_, app) in &mut self.others {
                 app.events.push(change.clone());
@@ -2121,6 +2197,7 @@ impl ApplicationHandler<Command> for Host {
             "input"
         };
         profile_phase(phase, true);
+        self.release_blur(event_loop);
         // A modal window is open over this one: input stays away from it, and a press brings
         // the modal window forward.
         if os_window::reaches_content(&event) && self.blocked_by_modal(id) {
@@ -2137,13 +2214,13 @@ impl ApplicationHandler<Command> for Host {
             profile_phase(phase, false);
             return;
         }
-        if matches!(event, WindowEvent::Focused(false)) {
-            let handoff = self.focus_handoff(id);
-            if self.main.owns(id) {
-                self.main.focus_handoff = handoff;
-            } else if let Some((_, app)) = self.others.iter_mut().find(|(_, app)| app.owns(id)) {
-                app.focus_handoff = handoff;
-            }
+        // Windows: winit reports the blur as the window deactivates, before the one that takes
+        // the focus is the foreground window; it is by the next callback.
+        if cfg!(target_os = "windows") && matches!(event, WindowEvent::Focused(false)) {
+            self.held_blur = Some(id);
+            self.settle(event_loop);
+            profile_phase(phase, false);
+            return;
         }
         if self.main.owns(id) {
             self.main.window_event(event_loop, id, event);
@@ -2155,6 +2232,7 @@ impl ApplicationHandler<Command> for Host {
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         profile_phase("event", true);
+        self.release_blur(event_loop);
         match command {
             Command::OpenWindow { window, document } => self.open(event_loop, window, *document),
             // Every window's `about_to_wait`, which follows, takes the device.
@@ -2184,6 +2262,7 @@ impl ApplicationHandler<Command> for Host {
                 | Command::SystemMedia { .. }
                 | Command::Quit
                 | Command::SessionEnd { .. }) => self.main.user_event(event_loop, command),
+                Command::ReleaseMemory => self.release_memory(),
                 command => {
                     if let Some(app) = self.window_mut(&window) {
                         app.user_event(event_loop, command);
@@ -2212,6 +2291,7 @@ impl ApplicationHandler<Command> for Host {
                     app.user_event(event_loop, Command::Accessibility { event });
                 }
             }
+            Command::ReleaseMemory => self.release_memory(),
             command => self.main.user_event(event_loop, command),
         }
         // A drag out runs the system's own message loop, in which winit's never comes to
@@ -2323,10 +2403,12 @@ impl App {
             #[cfg(target_os = "windows")]
             edit_menu: edit_menu::NativeEditMenu::default(),
             parked: false,
+            winit_shown: false,
             window_closed: false,
             reopen_fullscreen: false,
             iconic: false,
             minimized_collected: false,
+            background_asked: false,
             presence: crate::power::Presence::new(),
             document,
             events,
@@ -2546,6 +2628,8 @@ pub fn run(
         windows_open: true,
         #[cfg(target_os = "windows")]
         occlusion: None,
+        held_blur: None,
+        collection_owed: false,
     };
     let ran = event_loop.run_app(&mut host);
     // The app is gone: a session's end no longer waits for it.
@@ -2598,6 +2682,10 @@ struct App {
     /// Hidden by the app (`app.hide()`, close-to-tray): no GPU device, no
     /// frames, no motion ticks until it is shown again.
     parked: bool,
+    /// winit was told the window shows (`set_visible(true)`). A show by another program
+    /// leaves its record out; there `set_visible(false)` leaves the window up, and on Windows
+    /// its next change of any other window flag hides the window.
+    winit_shown: bool,
     /// The main window closed under `keepRunning` (`close_kept`): no longer open, until
     /// `show` or `activate` opens it again; the app keeps running meanwhile.
     window_closed: bool,
@@ -2608,6 +2696,9 @@ struct App {
     iconic: bool,
     /// Minimized without `lowPower`: the JS heap was already asked to collect once.
     minimized_collected: bool,
+    /// Went out of sight since the last `Host::settle`: asks for a JS collection, which waits
+    /// until no window of the app can be seen (`Host::collect_when_unseen`).
+    background_asked: bool,
     /// Counts this window for process-wide EcoQoS (`crate::power`).
     presence: crate::power::Presence,
     /// Frames were painted since free memory was last released.
@@ -2909,6 +3000,17 @@ struct GraphicsRecovery {
     next_attempt: Instant,
     cause: String,
     last_error: Option<String>,
+}
+
+/// What shows a window again (`App::unpark`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unpark {
+    /// `show()`: activated unless the window's `activation` says otherwise.
+    Show,
+    /// `show({ activate: false })`.
+    ShowInactive,
+    /// `activate()`: restored by winit (`SW_RESTORE`), which activates any window, then focused.
+    Activate,
 }
 
 enum GraphicsState {
@@ -3621,7 +3723,12 @@ impl App {
     fn park(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(window) = &self.window {
             window.set_visible(false);
+            if !self.winit_shown {
+                // Shown by another program, and not yet taken in by `redraw_frame`.
+                hide_window(window);
+            }
         }
+        self.winit_shown = false;
         // A drawn popup menu would wait unseen for a choice: it closes with none.
         self.tree.close_popup_menu();
         if self.parked {
@@ -3637,18 +3744,34 @@ impl App {
     }
     /// Gives free allocator pages back (and, when the app opted in, the working set).
     fn release_memory(&self) {
-        self.tree.release_rich_memory();
+        self.release_window_memory();
         crate::release_free_memory();
         if self.trim_delay().is_some() {
             crate::trim_working_set();
         }
+    }
+    /// What the window holds itself (its rich-text parser states), before the free pages of
+    /// the thread go back.
+    fn release_window_memory(&self) {
+        self.tree.release_rich_memory();
         self.memory_dirty.set(false);
         self.last_memory_release.set(Instant::now());
     }
-    /// Nothing can be seen: the JS engine's heap still holds its last peak, so the app
-    /// is asked to collect it and answer with `releaseMemory`, which frees what it let go.
+    /// This window can no longer be seen: the JS engine's heap still holds its last peak, so
+    /// once no other window of the app shows either, the app is asked to collect it and answer
+    /// with `releaseMemory`, which frees what it let go (`Host::collect_when_unseen`).
     fn request_background_collection(&mut self) {
-        self.events.push(json!({"type": "background"}));
+        self.background_asked = true;
+    }
+    /// Nothing of the window can be seen: hidden (parked, never shown, gone under `keepRunning`)
+    /// or minimized.
+    fn unseen(&self) -> bool {
+        self.parked
+            || self
+                .window
+                .as_deref()
+                .is_none_or(|window| window.is_visible() == Some(false))
+            || self.minimized()
     }
     /// Gives the GPU device, swap chain, textures, scene and decoded local images back.
     fn release_graphics(&mut self) {
@@ -3683,7 +3806,7 @@ impl App {
         }
         // Restoring builds the device again (tens of ms, then the first frame);
         // only `lowPower` apps trade that for the memory. A JS collection rebuilds nothing on
-        // restore, so every app gets one per minimize.
+        // restore, so every window asks for one per minimize.
         if !self.document.low_power {
             if !self.minimized_collected {
                 self.minimized_collected = true;
@@ -3751,28 +3874,32 @@ impl App {
         self.tree.dirty.full_paint = true;
     }
     /// Shows a parked window: a new device, then the first frame painted before
-    /// the window appears, as at startup.
-    fn unpark(&mut self, event_loop: &ActiveEventLoop) {
+    /// the window appears, as at startup. Restores it if minimized.
+    fn unpark(&mut self, event_loop: &ActiveEventLoop, request: Unpark) {
         let Some(window) = self.window.clone() else {
             return;
         };
-        if self.parked {
-            self.parked = false;
-            self.restore_graphics();
-            self.advance_live_motion();
-            if matches!(self.graphics, GraphicsState::Ready(_))
-                && let Err(error) = self.prepare()
-            {
-                self.handle_render_error(event_loop, error);
+        self.resume(event_loop);
+        let minimized = window.is_minimized() == Some(true);
+        let activates = request != Unpark::ShowInactive
+            && activation::activates_on_show(self.document.window.activation);
+        if !activates {
+            // `activation` never/whileEditing or `show({ activate: false })`: shown without
+            // taking the foreground.
+            show_inactive(&window);
+            // Before `set_visible`: its `SW_SHOW` activates a minimized window, not a restored one.
+            if request != Unpark::Activate {
+                restore_inactive(&window);
             }
         }
-        let activates = activation::activates_on_show(self.document.window.activation);
-        if !activates {
-            // `activation` never/whileEditing: shown without taking the foreground.
-            show_inactive(&window);
-        }
         window.set_visible(true);
-        window.set_minimized(false);
+        self.winit_shown = true;
+        // X11's restore asks the window manager to activate the window (`_NET_ACTIVE_WINDOW`),
+        // minimized or not. On Windows `restore_inactive` has restored it by then: winit's
+        // restore only takes that in.
+        if activates || minimized {
+            window.set_minimized(false);
+        }
         if !background_windows() && activates {
             window.focus_window();
         }
@@ -3780,6 +3907,20 @@ impl App {
         self.redraw_frame(event_loop);
         self.sync_control_flow(event_loop);
         self.sync_window_changes();
+    }
+    /// Builds a parked window's renderer again and prepares its frame.
+    fn resume(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.parked {
+            return;
+        }
+        self.parked = false;
+        self.restore_graphics();
+        self.advance_live_motion();
+        if matches!(self.graphics, GraphicsState::Ready(_))
+            && let Err(error) = self.prepare()
+        {
+            self.handle_render_error(event_loop, error);
+        }
     }
     fn request_present_now(&mut self) {
         self.presentation_retry_at = None;
@@ -4419,8 +4560,8 @@ impl App {
     }
     /// `windowIcon`: the window's own icon from now on.
     fn set_window_icon(&mut self, icon: Option<crate::byte_handles::Payload>) {
-        let icons = match icon.as_ref().map(window_icons).transpose() {
-            Ok(icons) => icons,
+        let image = match icon.as_ref().map(decode_window_icon).transpose() {
+            Ok(image) => image,
             Err(message) => {
                 self.events
                     .push(crate::protocol::nonfatal_error(format!("icon: {message}")));
@@ -4428,7 +4569,7 @@ impl App {
             }
         };
         if let Some(window) = &self.window
-            && let Err(message) = os_window::set_icon(window, icons)
+            && let Err(message) = self.os.set_icon(window, image)
         {
             self.events.push(crate::protocol::nonfatal_error(message));
         }
@@ -5049,8 +5190,28 @@ impl App {
     }
     fn redraw_frame(&mut self, event_loop: &ActiveEventLoop) {
         self.frame_deferred = false;
-        if self.parked {
-            return;
+        if self.parked || !self.winit_shown {
+            let shown = self
+                .window
+                .as_ref()
+                .is_some_and(|window| window.is_visible() == Some(true));
+            if self.parked && !shown {
+                return;
+            }
+            // Shown by someone else than `unpark` (a `ShowWindow` of another thread or app):
+            // drawn again, as `show()` would, and winit told.
+            if shown {
+                let resumed = self.parked;
+                self.resume(event_loop);
+                if let Some(window) = &self.window {
+                    self.winit_shown =
+                        take_in_show(window, winit_activates(self.document.window.activation));
+                }
+                if resumed || self.winit_shown {
+                    self.keep_window_opacity();
+                    self.sync_window_changes();
+                }
+            }
         }
         if self.minimized() {
             return;
@@ -5518,11 +5679,21 @@ impl ApplicationHandler<Command> for App {
             keep_at_bottom(level == crate::protocol::WindowLevel::AlwaysOnBottom);
         }
         crate::stats::trace("resumed");
-        let icon = self.document.window_icon.as_ref().map(window_icons);
-        if let Some(Err(message)) = &icon {
-            self.events.push(error(format!("window icon: {message}")));
-        }
-        let icon = icon.and_then(Result::ok);
+        // Windows sizes the icons for the window's DPI once it exists (`WindowOs::set_icon`).
+        #[cfg(not(target_os = "windows"))]
+        let icon = match self
+            .document
+            .window_icon
+            .as_ref()
+            .map(|data| decode_window_icon(data).and_then(window_icon))
+            .transpose()
+        {
+            Ok(icon) => icon,
+            Err(message) => {
+                self.events.push(error(format!("window icon: {message}")));
+                None
+            }
+        };
         let (width, height) =
             os_window::fit_aspect(options.width, options.height, options.aspect_ratio);
         let mut attributes = Window::default_attributes()
@@ -5533,9 +5704,7 @@ impl ApplicationHandler<Command> for App {
             .with_decorations(options.decorations)
             .with_window_level(winit_window_level(level))
             .with_visible(false)
-            .with_active(
-                !background_windows() && activation::activates_on_show(options.activation),
-            );
+            .with_active(winit_activates(options.activation));
         if options.backdrop.transparent() {
             // macOS and Wayland/X11 (KDE) blur through winit; Windows in apply_window_backdrop.
             attributes = attributes
@@ -5561,19 +5730,14 @@ impl ApplicationHandler<Command> for App {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attributes = attributes.with_x11_window_type(vec![WindowType::Dialog]);
         }
-        // Windows: a small title-bar icon and a large taskbar one. Elsewhere the
-        // one window icon (X11 _NET_WM_ICON) serves every size, so it is the large one.
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attributes = attributes
-                .with_window_icon(icon.as_ref().map(|icons| icons.small.clone()))
-                .with_taskbar_icon(icon.map(|icons| icons.large))
-                .with_skip_taskbar(options.skip_taskbar);
+            attributes = attributes.with_skip_taskbar(options.skip_taskbar);
         }
         #[cfg(not(target_os = "windows"))]
         {
-            attributes = attributes.with_window_icon(icon.map(|icons| icons.large));
+            attributes = attributes.with_window_icon(icon);
         }
         // X11 WM_CLASS / Wayland app_id: matches the desktop entry's StartupWMClass.
         #[cfg(target_os = "linux")]
@@ -5616,6 +5780,13 @@ impl ApplicationHandler<Command> for App {
                         install_dpi_scaled_size(&window, self.is_main, false);
                         activation::install(&window, self.document.window.activation);
                         self.window = Some(window.clone());
+                        #[cfg(target_os = "windows")]
+                        if let Some(data) = &self.document.window_icon
+                            && let Err(message) = decode_window_icon(data)
+                                .and_then(|image| self.os.set_icon(&window, Some(image)))
+                        {
+                            self.events.push(error(format!("window icon: {message}")));
+                        }
                         #[cfg(target_os = "linux")]
                         {
                             self.tree.ime_reset_commits = on_wayland(&window);
@@ -5661,6 +5832,7 @@ impl ApplicationHandler<Command> for App {
                         // Keep the HWND hidden while WGPU, layout, text and the first scene are
                         // prepared. Making it visible immediately before the synchronous present
                         // prevents Windows from compositing an empty client area on startup.
+                        self.winit_shown = visible;
                         if visible {
                             show_without_activation(&window);
                             // Activates it (or not, for a background window) now that it shows.
@@ -5853,7 +6025,8 @@ impl ApplicationHandler<Command> for App {
             // Answered on the host's thread once the app finished (`bridge::dispatch`).
             Command::Relaunch { .. } => {}
             Command::CancelCloseRequest => self.close_request_pending = false,
-            Command::ReleaseMemory => self.release_memory(),
+            // Answered for every window by the Host (`Host::release_memory`).
+            Command::ReleaseMemory => {}
             Command::Hotkey {
                 shortcut,
                 registered,
@@ -5992,6 +6165,35 @@ impl ApplicationHandler<Command> for App {
                     self.events.push(error(format!("appBar: {message}")));
                 }
             }
+            Command::AppBarEvents { enabled } => {
+                if let Some(window) = &self.window {
+                    let events = self.events.clone();
+                    let listener = enabled.then(|| -> crate::window_ext::AppBarListener {
+                        Arc::new(move |event: serde_json::Value| events.push(event))
+                    });
+                    if let Err(message) = crate::window_ext::app_bar_events(window, listener) {
+                        self.events.push(crate::protocol::nonfatal_error(format!(
+                            "appBarEvents: {message}"
+                        )));
+                    }
+                }
+            }
+            Command::TaskbarState {
+                request_id,
+                auto_hide,
+                always_on_top,
+            } => {
+                let events = self.events.clone();
+                crate::window_ext::taskbar_state(
+                    self.window.as_deref(),
+                    auto_hide,
+                    always_on_top,
+                    move |mut answer| {
+                        answer["requestId"] = json!(request_id);
+                        events.push(answer);
+                    },
+                );
+            }
             Command::WindowLimits {
                 max_width,
                 max_height,
@@ -6038,7 +6240,7 @@ impl ApplicationHandler<Command> for App {
                 }
                 self.keep_window_opacity();
             }
-            Command::Window { action } => {
+            Command::Window { action, activate } => {
                 if self.window_closed && matches!(action.as_str(), "show" | "activate") {
                     self.reopen(event_loop);
                 }
@@ -6047,7 +6249,8 @@ impl ApplicationHandler<Command> for App {
                         // An activity cannot hide: it goes to the background, still running.
                         #[cfg(target_os = "android")]
                         "hide" | "minimize" => crate::android::move_to_back(),
-                        "show" => self.unpark(event_loop),
+                        "show" if activate => self.unpark(event_loop, Unpark::Show),
+                        "show" => self.unpark(event_loop, Unpark::ShowInactive),
                         #[cfg(not(target_os = "android"))]
                         "hide" => self.park(event_loop),
                         #[cfg(not(target_os = "android"))]
@@ -6061,7 +6264,7 @@ impl ApplicationHandler<Command> for App {
                         // Brought back for the user (a second launch, a tray click): shown,
                         // restored if minimized and focused.
                         "activate" => {
-                            self.unpark(event_loop);
+                            self.unpark(event_loop, Unpark::Activate);
                             if let Some(window) = &self.window {
                                 window.set_minimized(false);
                                 if !background_windows() {
@@ -7270,6 +7473,14 @@ impl ApplicationHandler<Command> for App {
                 // On another monitor, maybe at another refresh rate.
                 self.sync_display_rate();
                 self.sync_overlay_area();
+                #[cfg(target_os = "windows")]
+                if let Some(window) = &self.window
+                    && let Err(message) = self.os.resize_icon(window)
+                {
+                    self.events.push(crate::protocol::nonfatal_error(format!(
+                        "window icon: {message}"
+                    )));
+                }
                 // A monitor's scale changed, or the window moved to another (Windows hears of
                 // it through `WM_DPICHANGED`).
                 #[cfg(target_os = "linux")]

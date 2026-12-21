@@ -187,6 +187,15 @@ describe("system appearance", () => {
     expect(style.inactive).toEqual({ background: "#eeeeee", foreground: "#555555" });
   });
 
+  test("an element's groupActive style resolves as its other states do", () => {
+    const style = styleOf(<Window><div id="box" style={{
+      background: "var(--primary)",
+      groupActive: { backgroundColor: "#eeeeee", color: "#555555", borderColor: "var(--primary)" },
+    }} /></Window>, "box");
+    expect(style.background).not.toBe("var(--primary)");
+    expect(style.groupActive).toEqual({ background: "#eeeeee", foreground: "#555555", borderColor: style.background });
+  });
+
   test("built-in controls keep visible focus rings and borders under the system's contrast settings", () => {
     const view = <Window><Button id="save">Save</Button><Input id="name" value="" /></Window>;
     const ring = (tree: ReturnType<typeof compileTree>) => (tree.nodes.get("save")!.style.focusVisible as { outlineColor: string }).outlineColor;

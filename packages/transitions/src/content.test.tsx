@@ -10,7 +10,7 @@ let app: HeadlessApp | undefined;
 afterEach(() => { app?.bridge.emit({ type: "environment", fontScale: 1, reducedMotion: false, pointer: "fine" }); app?.close(); app = undefined; });
 
 /** A 400×200 view of the page for `state.value`, filled with its colour (a red, b blue, c green). */
-async function mount(state: Partial<ContentTransitionProps> & { value: string; rtl?: boolean }) {
+async function mount(state: Partial<ContentTransitionProps> & { value: string; rtl?: boolean }, options: { renderAfterHandlers?: boolean } = {}) {
   app = await createHeadlessApp(() => {
     const content = (
       <ContentTransition id="content" value={state.value} type={state.type} direction={state.direction} transition={state.transition ?? LINEAR} style={{ width: 400, height: 200 }}>
@@ -18,7 +18,7 @@ async function mount(state: Partial<ContentTransitionProps> & { value: string; r
       </ContentTransition>
     );
     return <Window width={400} height={200}>{state.rtl ? <Direction dir="rtl">{content}</Direction> : content}</Window>;
-  });
+  }, options);
   return app;
 }
 
@@ -109,6 +109,16 @@ describe("<ContentTransition>", () => {
       expect(at(200)).toBe(COLOURS.c);
     });
   }
+
+  test("renderAfterHandlers: false: the leaving child goes when its fade ends", async () => {
+    const state = { value: "a" };
+    await mount(state, { renderAfterHandlers: false });
+    await change(state, "b");
+    await app!.advanceMotion(250);
+    await app!.settle();
+    expect(await shown("page-a")).toBeUndefined();
+    expect(at(200)).toBe(COLOURS.b);
+  });
 
   test("the leaving child takes no input", async () => {
     const state = { value: "a" };

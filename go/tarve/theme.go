@@ -603,9 +603,9 @@ func resolveThemeStyle(style S, t *Theme) S {
 			out[k] = resolveStyleString(k, s, t)
 			continue
 		}
-		// groupHover, focusWithin and inactive are state styles too (applied while an ancestor is
-		// hovered, focus is inside or the window is not the active one).
-		if isStateKey(k) || k == "groupHover" || k == "focusWithin" || k == "inactive" {
+		// groupHover, groupActive, focusWithin and inactive are state styles too (applied while an
+		// ancestor is hovered or pressed, focus is inside or the window is not the active one).
+		if isStateKey(k) || k == "groupHover" || k == "groupActive" || k == "focusWithin" || k == "inactive" {
 			if m, ok := asMap(v); ok {
 				m = resolveCssLayers(m, t)
 				next := make(S, len(m))

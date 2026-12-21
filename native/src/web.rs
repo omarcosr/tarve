@@ -406,6 +406,12 @@ impl WebTree {
                     "error":"no system tray in a browser"
                 }));
             }
+            Command::TaskbarState { request_id, .. } => {
+                self.events.push(json_event!({
+                    "type":"taskbarState", "requestId":request_id, "supported":false,
+                    "autoHide":false, "alwaysOnTop":false, "error":"no taskbar in a browser"
+                }));
+            }
             // No system to drag out to: answered at once.
             Command::StartDrag { request_id, .. } => {
                 self.events.push(json_event!({

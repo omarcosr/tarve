@@ -55,7 +55,7 @@ function platformLimits(): string {
   return `${process.arch} is not supported`;
 }
 
-function toAddress(value: unknown): bigint {
+export function toAddress(value: unknown): bigint {
   const address = typeof value === "bigint" ? value : typeof value === "number" && Number.isSafeInteger(value) ? BigInt(value) : undefined;
   if (address === undefined || address <= 0n || address > 0xffff_ffff_ffff_ffffn) {
     throw new TypeError(`pointerFunction: ${String(value)} is not a function address (a positive integer or bigint)`);
@@ -79,9 +79,15 @@ function integer(value: unknown, name: string, index: number): bigint {
  * elsewhere what fits in registers (8 or 6 integer/pointer and 8 floating-point). A signature
  * outside that throws PluginFfiUnsupportedError here, not at the call. Variadic functions and structs
  * by value are not supported. As with any FFI, a wrong signature or a dead address crashes the process.
+ *
+ * `async: true` throws a TypeError: async calls run on a library's worker thread, so bind them with
+ * that library's `pointerFunction` (PluginLibrary.pointerFunction).
  */
-export function pointerFunction<const S extends FfiSymbol>(address: number | bigint, signature: S): PointerFunction<S> {
+export function pointerFunction<const S extends FfiSymbol & { readonly async?: false }>(address: number | bigint, signature: S): PointerFunction<S> {
   validateSymbols({ pointerFunction: signature });
+  if (signature.async) {
+    throw new TypeError("pointerFunction: async: true runs on a library's worker thread; bind it with library.pointerFunction(address, signature) on what openPluginLibrary or ctx.loadLibrary returns");
+  }
   const target = toAddress(address);
   const ffi = ownFfi();
   return callFrame(target, signature, `pointerFunction(0x${target.toString(16)})`, ffi.tarve_ffi_check, ffi.tarve_ffi_call, false)

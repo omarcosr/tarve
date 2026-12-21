@@ -78,12 +78,18 @@ describe("messageWindow", () => {
     const WM_APP = 0x8000, WM_COPYDATA = 0x4a;
     expect(() => messageWindow({ children: [{} as never], onMessage() {} })).toThrow("className");
     expect(() => messageWindow({ keyedReplies: [{ message: 1, wParam: 1, dwData: 1, value: 0 }], onMessage() {} })).toThrow("not both");
+    expect(() => messageWindow({ keyedReplies: [{ message: WM_COPYDATA, when: { offset: 4, equals: 1 }, value: 0 }], onMessage() {} })).toThrow("dwData");
+    expect(() => messageWindow({ keyedReplies: [{ message: WM_COPYDATA, dwData: 3, when: { offset: -1, equals: 1 }, value: 0 }], onMessage() {} })).toThrow("invalid reply when");
     const events: MessageWindowEvent[] = [];
     const window = messageWindow({
       className: "TarveJsTreeTray",
       messageOnly: true,
       messages: [WM_COPYDATA, WM_APP + 1],
-      keyedReplies: [{ message: WM_COPYDATA, dwData: 1, value: true }, { message: WM_APP + 2, wParam: 4, value: 3 }],
+      keyedReplies: [
+        { message: WM_COPYDATA, dwData: 1, value: true }, { message: WM_APP + 2, wParam: 4, value: 3 },
+        // Shell_NotifyIconGetRect's size request: dwData 3, dwMessage 2 at offset 4 of its data.
+        { message: WM_COPYDATA, dwData: 3, when: { offset: 4, equals: 2 }, value: 0x200030 },
+      ],
       children: [{ className: "TarveJsTreeNotify", children: [{ className: "TarveJsTreeToolbar", replies: { [WM_APP + 3]: 9 } }] }],
       onMessage(event) { events.push(event); },
     });
@@ -112,6 +118,28 @@ describe("messageWindow", () => {
       expect(events[0]).toMatchObject({ type: "message", window: { hwnd: window.hwnd, className: "TarveJsTreeTray" }, copyData: { dwData: 1n } });
       expect(events[1]).toMatchObject({ copyData: { dwData: 3n } });
       expect(events[2]).toMatchObject({ type: "message", message: WM_APP + 1, window: { hwnd: toolbar!.hwnd, className: "TarveJsTreeToolbar" } });
+      // Shell_NotifyIconGetRect: its data is a magic, then dwMessage (1: the position, 2: the size).
+      const { ptr } = await import("bun:ffi");
+      const data = new Uint8Array(8);
+      new DataView(data.buffer).setUint32(0, 0x34753423, true);
+      const getRect = (dwMessage: number, length = 8) => {
+        new DataView(data.buffer).setUint32(4, dwMessage, true);
+        const request = new Uint8Array(24);
+        const view = new DataView(request.buffer);
+        view.setBigUint64(0, 3n, true);
+        view.setUint32(8, length, true);
+        view.setBigUint64(16, BigInt(ptr(data)), true);
+        return Number(sendCopy(window.hwnd, WM_COPYDATA, 0, request));
+      };
+      window.setReply(WM_COPYDATA, 0x140010, { dwData: 3, when: { offset: 4, equals: 1 } });
+      window.setReply(WM_COPYDATA, 5, { dwData: 3 });
+      expect(getRect(1)).toBe(0x140010);
+      expect(getRect(2)).toBe(0x200030);
+      expect(getRect(9)).toBe(5);
+      expect(getRect(2, 7)).toBe(5);
+      window.setReply(WM_COPYDATA, null, { dwData: 3n, when: { offset: 4, equals: 2 } });
+      expect(getRect(2)).toBe(5);
+      expect(() => window.setReply(WM_APP + 4, 1, { dwData: 3, when: { offset: 4, equals: 2 } })).toThrow("WM_COPYDATA");
     } finally {
       window.dispose();
     }

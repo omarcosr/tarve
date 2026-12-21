@@ -35,6 +35,11 @@ function address(library: "c" | "m", name: string): bigint {
   }
 }
 
+test("pointerFunction refuses async: true instead of calling on the JavaScript thread", () => {
+  // @ts-expect-error -- async calls by address are bound through a library
+  expect(() => pointerFunction(1n, { args: ["u32"], async: true })).toThrow("library.pointerFunction(address, signature)");
+});
+
 describe.skipIf(!hasNative)("pointerFunction", () => {
   test("calls integer, 64-bit and floating-point signatures by address", () => {
     const llabs = pointerFunction(address("c", "llabs"), { args: ["i64"], returns: "i64" });

@@ -202,10 +202,15 @@ func tooltip(p Props, at place) Child {
 			fallback: S{"role": "button", "label": triggerLabel(str(p, "label"), p["trigger"])},
 			onHover: func(hovered bool) {
 				if !isControlled {
+					shown := hover.id
 					if hovered {
-						hover.id = id
+						shown = id
 					} else if hover.id == id {
-						hover.id = ""
+						shown = ""
+					}
+					if shown != hover.id {
+						hover.id = shown
+						at.scope.requestRender()
 					}
 				}
 				if onOpenChange != nil {

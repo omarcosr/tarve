@@ -149,12 +149,15 @@ function load() {
     seek: (file: unknown, position: number) => c.fseeko(file, position, 0),
     sync: (file: unknown) => c.fflush(file) === 0 ? c.fsync(c.fileno(file)) : -1,
     access: c.access,
-    // x86-64 glibc struct stat: st_mode is a u32 at 24, st_size an i64 at 48, st_mtime an i64 at 88.
+    // x86-64 glibc struct stat: st_dev and st_ino are u64s at 0 and 8, st_mode a u32 at 24, st_size an i64 at 48, st_mtime an i64 at 88.
     stat(path: string) {
       const buffer = new Uint8Array(144);
       if (c.stat(path, buffer) !== 0) return undefined;
       const view = new DataView(buffer.buffer);
-      return { mode: view.getUint32(24, true), size: Number(view.getBigInt64(48, true)), mtimeMs: Number(view.getBigInt64(88, true)) * 1000 };
+      return {
+        mode: view.getUint32(24, true), size: Number(view.getBigInt64(48, true)), mtimeMs: Number(view.getBigInt64(88, true)) * 1000,
+        dev: Number(view.getBigUint64(0, true)), ino: Number(view.getBigUint64(8, true)),
+      };
     },
     mkdir: (path: string) => c.mkdir(path, 0o777),
     remove: c.remove, rmdir: c.rmdir, rename: c.rename,
@@ -210,6 +213,9 @@ function encodingOf(options: Encoding): BufferEncoding | undefined {
 export interface Stats {
   size: number;
   mtimeMs: number;
+  /** Linux only: the C runtime on Windows has no file index. */
+  dev?: number;
+  ino?: number;
   isFile(): boolean;
   isDirectory(): boolean;
 }
@@ -220,7 +226,8 @@ export function statSync(path: string, options?: { throwIfNoEntry?: boolean }): 
     if (options?.throwIfNoEntry === false) return undefined as unknown as Stats;
     throw failure("ENOENT", "stat", path);
   }
-  return { size: stat.size, mtimeMs: stat.mtimeMs, isFile: () => (stat.mode & S_IFMT) === S_IFREG, isDirectory: () => (stat.mode & S_IFMT) === S_IFDIR };
+  const { size, mtimeMs, dev, ino } = stat as typeof stat & { dev?: number; ino?: number };
+  return { size, mtimeMs, dev, ino, isFile: () => (stat.mode & S_IFMT) === S_IFREG, isDirectory: () => (stat.mode & S_IFMT) === S_IFDIR };
 }
 
 export function existsSync(path: string): boolean {

@@ -1,12 +1,22 @@
-use super::Events;
+use super::{
+    Events,
+    wake_pipe::{create_pipe_from, pipe_name},
+};
 use std::{
     fs::OpenOptions,
-    io::Read,
-    os::windows::io::AsRawHandle,
+    io::{Read, Write},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::Arc,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+    System::Pipes::{
+        CreateNamedPipeW, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PeekNamedPipe,
+    },
+};
 
 fn available_bytes(file: &std::fs::File) -> u32 {
     let mut available = 0u32;
@@ -129,4 +139,61 @@ fn named_pipe_large_fifo_has_no_lost_wake() {
         queue.events.clear();
     }
     assert_eq!(drained, TOTAL, "every queued event must remain drainable");
+}
+
+#[test]
+fn a_wake_pipe_whose_next_names_were_taken_takes_the_first_free_one_and_accepts_a_client() {
+    // Ids the shared counter never reaches, so other tests creating pipes meanwhile cannot
+    // change which names this creation tries.
+    let first = u64::MAX - 64;
+    // Each created first by someone else: as another copy of this library would (one
+    // instance), or another process (any number).
+    let _taken: Vec<OwnedHandle> = (first..first + 16)
+        .map(|id| {
+            let name = pipe_name("events", id);
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let instances = if id % 2 == 0 {
+                1
+            } else {
+                PIPE_UNLIMITED_INSTANCES
+            };
+            // SAFETY: a NUL-terminated name; the handle is checked below.
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE,
+                    instances,
+                    64,
+                    64,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_ne!(handle, INVALID_HANDLE_VALUE, "take {name}");
+            // SAFETY: a pipe handle owned by nothing else.
+            unsafe { OwnedHandle::from_raw_handle(handle) }
+        })
+        .collect();
+    let mut ids = first..;
+    let (pipe, name) = create_pipe_from(
+        "events",
+        || ids.next().expect("id"),
+        PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+        64,
+    )
+    .expect("wake pipe beside taken names");
+    // SAFETY: a pipe handle owned by nothing else.
+    let mut server = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(pipe) });
+    assert_eq!(name, pipe_name("events", first + 16));
+    let mut client = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&name)
+        .expect("connect wake pipe client");
+    server.write_all(&[1]).expect("write wake");
+    let mut byte = [0u8; 1];
+    client.read_exact(&mut byte).expect("read wake");
+    assert_eq!(byte, [1]);
 }

@@ -105,14 +105,16 @@ pub(crate) fn set_opacity(_: &Window, opacity: f64, _: bool) -> Result<(), Strin
     Err("window opacity is not supported on this platform".into())
 }
 
-/// A window docked as an AppBar: its edge, the reserved thickness (px), how far the window reaches
-/// past that strip into the screen (`overlap` px), the stretch of the edge the window covers
-/// (`span`, set by `setBounds`; `None` is the whole edge), the monitor `setBounds` put it on (0: the
-/// window's own) and the window rectangle.
+/// A window registered as an AppBar. Docked (`docked`): its edge, the reserved thickness (px), how
+/// far the window reaches past that strip into the screen (`overlap` px), the stretch of the edge
+/// the window covers (`span`, set by `setBounds`; `None` is the whole edge), the monitor
+/// `setBounds` put it on (0: the window's own) and the window rectangle. Not docked, it reserves
+/// nothing and is registered only for the shell's notifications (`listener`).
 #[cfg(target_os = "windows")]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AppBar {
     hwnd: usize,
+    docked: bool,
     edge: AppBarEdge,
     thickness: i32,
     overlap: i32,
@@ -120,7 +122,45 @@ struct AppBar {
     monitor: usize,
     rect: [i32; 4],
     shell: Shell,
+    /// Hears the shell's notifications while the app listens (`appBarEvents`).
+    listener: Option<AppBarListener>,
 }
+
+/// What the shell told an AppBar (`ABN_*`), as an `appBarChange` event names it.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum AppBarChange {
+    /// `ABN_FULLSCREENAPP`: a full-screen app opened, or closed.
+    FullscreenOpen,
+    FullscreenClose,
+    /// `ABN_STATECHANGE`: the taskbar's auto-hide or always-on-top state changed.
+    TaskbarState,
+    /// `ABN_POSCHANGED`: the taskbar or another AppBar moved, which may move this one.
+    Position,
+    /// `ABN_WINDOWARRANGE`: the user is about to cascade, tile or minimize every window, or did.
+    ArrangeStart,
+    ArrangeEnd,
+}
+
+#[cfg(target_os = "windows")]
+impl AppBarChange {
+    /// The `appBarChange` event.
+    fn event(self) -> serde_json::Value {
+        let change = match self {
+            AppBarChange::FullscreenOpen => "fullscreenOpen",
+            AppBarChange::FullscreenClose => "fullscreenClose",
+            AppBarChange::TaskbarState => "taskbarState",
+            AppBarChange::Position => "position",
+            AppBarChange::ArrangeStart => "arrangeStart",
+            AppBarChange::ArrangeEnd => "arrangeEnd",
+        };
+        serde_json::json!({"type": "appBarChange", "change": change})
+    }
+}
+
+/// Takes an AppBar's `appBarChange` events, on the window's thread.
+pub(crate) type AppBarListener = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
 /// Sends an AppBar message to the shell: [`system_shell`] (tests pass a stand-in shell).
 #[cfg(target_os = "windows")]
 type Shell =
@@ -138,9 +178,11 @@ fn shell_refused(message: &str) -> String {
 #[cfg(target_os = "windows")]
 mod shell_tray;
 #[cfg(target_os = "windows")]
-use shell_tray::system_shell;
+use shell_tray::{system_shell, system_shell_answer};
+#[cfg(target_os = "windows")]
+mod taskbar_state;
 #[cfg(all(test, target_os = "windows"))]
-use shell_tray::{AppBarCommand, AppBarData3264, CopyData, send_to_tray};
+use shell_tray::{AppBarCommand, AppBarData3264, CopyData, answer_past, send_to_tray, tray_behind};
 
 /// Windows registered as AppBars, so they stay docked and are released when they close.
 #[cfg(target_os = "windows")]
@@ -157,7 +199,8 @@ fn app_bars() -> std::sync::MutexGuard<'static, Vec<AppBar>> {
 }
 
 /// Docks the window as an AppBar on `edge`, `size` logical px thick (Windows), reserving the
-/// space, with the window `overlap` logical px past it; `None` releases it.
+/// space, with the window `overlap` logical px past it; `None` gives the space back
+/// ([`undock_app_bar`]).
 #[cfg(target_os = "windows")]
 pub(crate) fn app_bar(
     window: &Window,
@@ -167,8 +210,7 @@ pub(crate) fn app_bar(
 ) -> Result<(), String> {
     let hwnd = hwnd(window).ok_or("no Win32 window handle")?;
     let Some(edge) = edge else {
-        release_app_bar(hwnd as usize);
-        return Ok(());
+        return undock_app_bar(hwnd as usize);
     };
     if !size.is_finite() || size <= 0.0 {
         return Err("appBar size must be a positive number".into());
@@ -188,8 +230,9 @@ fn horizontal(edge: AppBarEdge) -> bool {
 }
 
 /// Registers `hwnd` with `shell` (first time) and docks it on `edge`, `thickness` px thick and the
-/// window `overlap` px past that. A new bar the shell does not dock is unregistered again, so a
-/// failed call leaves nothing behind.
+/// window `overlap` px past that. A bar the shell does not dock goes back to how it was: a new one
+/// is unregistered again, so a failed call leaves nothing behind, and one registered only for the
+/// shell's notifications stays so.
 #[cfg(target_os = "windows")]
 fn set_app_bar(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -198,44 +241,204 @@ fn set_app_bar(
     overlap: i32,
     shell: Shell,
 ) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::{ABM_NEW, APPBARDATA, SetWindowSubclass};
-    let registered = app_bars().iter().any(|bar| bar.hwnd == hwnd as usize);
-    if !registered {
-        let mut data: APPBARDATA = unsafe { std::mem::zeroed() };
-        data.cbSize = size_of::<APPBARDATA>() as u32;
-        data.hWnd = hwnd;
-        data.uCallbackMessage = APP_BAR_MESSAGE;
-        if unsafe { shell(ABM_NEW, &mut data) } == 0 {
+    let was_docked = app_bars()
+        .iter()
+        .find(|bar| bar.hwnd == hwnd as usize)
+        .map(|bar| bar.docked);
+    if was_docked.is_none() {
+        if !register_app_bar(hwnd, shell) {
             return Err(shell_refused("ABM_NEW"));
         }
-        app_bars().push(AppBar {
-            hwnd: hwnd as usize,
-            edge,
-            thickness,
-            overlap,
-            span: None,
-            monitor: 0,
-            rect: [0; 4],
-            shell,
-        });
-        allow_shell_message(hwnd, taskbar_created());
-        unsafe { SetWindowSubclass(hwnd, Some(app_bar_proc), APP_BAR_SUBCLASS, 0) };
+        keep_app_bar(hwnd, shell, None);
     }
     if let Some(bar) = app_bars().iter_mut().find(|bar| bar.hwnd == hwnd as usize) {
         // A stretch along a top edge means nothing on a side edge.
-        if horizontal(bar.edge) != horizontal(edge) {
+        if !bar.docked || horizontal(bar.edge) != horizontal(edge) {
             bar.span = None;
         }
+        bar.docked = true;
         bar.monitor = 0;
         bar.edge = edge;
         bar.thickness = thickness;
         bar.overlap = overlap;
     }
     let docked = dock(hwnd);
-    if docked.is_err() && !registered {
-        release_app_bar(hwnd as usize);
+    if docked.is_err() && was_docked != Some(true) {
+        let _ = undock_app_bar(hwnd as usize);
     }
     docked
+}
+
+/// Registers `hwnd` with `shell` as an AppBar that reserves nothing yet (`ABM_NEW`); false when
+/// the shell did not take it.
+#[cfg(target_os = "windows")]
+fn register_app_bar(hwnd: windows_sys::Win32::Foundation::HWND, shell: Shell) -> bool {
+    use windows_sys::Win32::UI::Shell::{ABM_NEW, APPBARDATA};
+    let mut data: APPBARDATA = unsafe { std::mem::zeroed() };
+    data.cbSize = size_of::<APPBARDATA>() as u32;
+    data.hWnd = hwnd;
+    data.uCallbackMessage = APP_BAR_MESSAGE;
+    unsafe { shell(ABM_NEW, &mut data) != 0 }
+}
+
+/// Keeps `hwnd` as an AppBar of `shell`, not docked yet: [`app_bar_proc`] handles the shell's
+/// notifications and registers it again with a shell that (re)starts.
+#[cfg(target_os = "windows")]
+fn keep_app_bar(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    shell: Shell,
+    listener: Option<AppBarListener>,
+) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    app_bars().push(AppBar {
+        hwnd: hwnd as usize,
+        docked: false,
+        edge: AppBarEdge::Top,
+        thickness: 0,
+        overlap: 0,
+        span: None,
+        monitor: 0,
+        rect: [0; 4],
+        shell,
+        listener,
+    });
+    allow_shell_message(hwnd, taskbar_created());
+    allow_shell_message(hwnd, APP_BAR_MESSAGE);
+    unsafe { SetWindowSubclass(hwnd, Some(app_bar_proc), APP_BAR_SUBCLASS, 0) };
+}
+
+/// `appBarEvents`: the shell's notifications to the window's AppBar go to `listener` (`None`
+/// stops them). The shell tells only AppBars, so a window that is not one registers as an AppBar
+/// that reserves no space, unregistered again as they stop (or the window closes).
+#[cfg(target_os = "windows")]
+pub(crate) fn app_bar_events(
+    window: &Window,
+    listener: Option<AppBarListener>,
+) -> Result<(), String> {
+    let hwnd = hwnd(window).ok_or("no Win32 window handle")?;
+    set_app_bar_listener(hwnd, listener, system_shell)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn app_bar_events(_: &Window, listener: Option<AppBarListener>) -> Result<(), String> {
+    match listener {
+        None => Ok(()),
+        Some(_) => Err("AppBar notifications are supported on Windows only".into()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_app_bar_listener(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    listener: Option<AppBarListener>,
+    shell: Shell,
+) -> Result<(), String> {
+    let mut bars = app_bars();
+    if let Some(bar) = bars.iter_mut().find(|bar| bar.hwnd == hwnd as usize) {
+        let let_go = listener.is_none() && !bar.docked;
+        bar.listener = listener;
+        drop(bars);
+        if let_go {
+            release_app_bar(hwnd as usize);
+        }
+        return Ok(());
+    }
+    drop(bars);
+    let Some(listener) = listener else {
+        return Ok(());
+    };
+    // Kept without a shell too (the app started before the taskbar, Explorer restarting), so the
+    // shell's `TaskbarCreated` gets it registered.
+    let registered = register_app_bar(hwnd, shell);
+    keep_app_bar(hwnd, shell, Some(listener));
+    if registered {
+        Ok(())
+    } else {
+        Err("SHAppBarMessage(ABM_NEW) got no answer from the shell (Shell_TrayWnd): no AppBar notifications will come until it starts".into())
+    }
+}
+
+/// Gives the space the AppBar `hwnd` reserved back (`appBar(null)`; no-op for other windows): a
+/// bar the app listens to stays registered for the shell's notifications, others are released.
+#[cfg(target_os = "windows")]
+fn undock_app_bar(hwnd: usize) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{ABM_NEW, ABM_REMOVE, APPBARDATA};
+    let Some((docked, listening, shell)) = app_bars()
+        .iter()
+        .find(|bar| bar.hwnd == hwnd)
+        .map(|bar| (bar.docked, bar.listener.is_some(), bar.shell))
+    else {
+        return Ok(());
+    };
+    if !listening {
+        release_app_bar(hwnd);
+        return Ok(());
+    }
+    if !docked {
+        return Ok(());
+    }
+    if let Some(bar) = app_bars().iter_mut().find(|bar| bar.hwnd == hwnd) {
+        bar.docked = false;
+        bar.span = None;
+        bar.monitor = 0;
+        bar.rect = [0; 4];
+    }
+    // The shell gives the space back only as it lets the bar go: register it again, reserving none.
+    let mut data: APPBARDATA = unsafe { std::mem::zeroed() };
+    data.cbSize = size_of::<APPBARDATA>() as u32;
+    data.hWnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    unsafe { shell(ABM_REMOVE, &mut data) };
+    data.uCallbackMessage = APP_BAR_MESSAGE;
+    if unsafe { shell(ABM_NEW, &mut data) } == 0 {
+        return Err(
+            "SHAppBarMessage(ABM_NEW) got no answer from the shell (Shell_TrayWnd): no AppBar notifications will come until it restarts"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Answers `taskbarState` with the taskbar's auto-hide and always-on-top state, set first where
+/// `auto_hide` or `always_on_top` is given: asked of the shell's `Shell_TrayWnd` (past one the
+/// app hosts) on a thread of its own, where `answered` gets the event.
+#[cfg(target_os = "windows")]
+pub(crate) fn taskbar_state(
+    window: Option<&Window>,
+    auto_hide: Option<bool>,
+    always_on_top: Option<bool>,
+    answered: impl FnOnce(serde_json::Value) + Send + 'static,
+) {
+    let hwnd = window.and_then(hwnd).map_or(0, |hwnd| hwnd as usize);
+    taskbar_state::request(
+        system_shell_answer,
+        hwnd,
+        [auto_hide, always_on_top],
+        move |state| {
+            answered(match state {
+                Ok(state) => serde_json::json!({
+                    "type": "taskbarState", "supported": true,
+                    "autoHide": state.auto_hide, "alwaysOnTop": state.always_on_top,
+                }),
+                Err(message) => serde_json::json!({
+                    "type": "taskbarState", "supported": true,
+                    "autoHide": false, "alwaysOnTop": false, "error": message,
+                }),
+            })
+        },
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn taskbar_state(
+    _: Option<&Window>,
+    _: Option<bool>,
+    _: Option<bool>,
+    answered: impl FnOnce(serde_json::Value) + Send + 'static,
+) {
+    answered(serde_json::json!({
+        "type": "taskbarState", "supported": false, "autoHide": false, "alwaysOnTop": false,
+        "error": "the taskbar state is supported on Windows only",
+    }));
 }
 
 /// `setBounds` on a docked AppBar (`None` for other windows): the bounds (physical px, or logical
@@ -249,7 +452,10 @@ pub(crate) fn app_bar_bounds(
     physical: bool,
 ) -> Option<Result<(), String>> {
     let hwnd = hwnd(window)?;
-    if !app_bars().iter().any(|bar| bar.hwnd == hwnd as usize) {
+    if !app_bars()
+        .iter()
+        .any(|bar| bar.hwnd == hwnd as usize && bar.docked)
+    {
         return None;
     }
     let scale = if physical { 1.0 } else { window.scale_factor() };
@@ -332,8 +538,8 @@ fn dock(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
     let Some(bar) = app_bars()
         .iter()
-        .copied()
-        .find(|bar| bar.hwnd == hwnd as usize)
+        .find(|bar| bar.hwnd == hwnd as usize && bar.docked)
+        .cloned()
     else {
         return Ok(());
     };
@@ -421,7 +627,7 @@ fn bar_window(
 
 /// Keeps a docked AppBar where the shell put it: the work-area change that reserving the space
 /// starts moves windows around (this one too), and the shell asks bars to re-dock (ABN_POSCHANGED)
-/// when the taskbar or another bar moves.
+/// when the taskbar or another bar moves. The shell's notifications go to the bar's listener.
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn app_bar_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -431,13 +637,33 @@ unsafe extern "system" fn app_bar_proc(
     _: usize,
     _: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::UI::Shell::{ABN_POSCHANGED, DefSubclassProc};
+    use windows_sys::Win32::UI::Shell::{
+        ABN_FULLSCREENAPP, ABN_POSCHANGED, ABN_STATECHANGE, ABN_WINDOWARRANGE, DefSubclassProc,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IsIconic, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_WINDOWPOSCHANGING,
     };
     match message {
-        APP_BAR_MESSAGE if wparam as u32 == ABN_POSCHANGED => {
-            let _ = dock(hwnd);
+        APP_BAR_MESSAGE => {
+            let change = match wparam as u32 {
+                ABN_POSCHANGED => {
+                    let _ = dock(hwnd);
+                    AppBarChange::Position
+                }
+                ABN_STATECHANGE => AppBarChange::TaskbarState,
+                ABN_FULLSCREENAPP if lparam != 0 => AppBarChange::FullscreenOpen,
+                ABN_FULLSCREENAPP => AppBarChange::FullscreenClose,
+                ABN_WINDOWARRANGE if lparam != 0 => AppBarChange::ArrangeStart,
+                ABN_WINDOWARRANGE => AppBarChange::ArrangeEnd,
+                _ => return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) },
+            };
+            let listener = app_bars()
+                .iter()
+                .find(|bar| bar.hwnd == hwnd as usize)
+                .and_then(|bar| bar.listener.clone());
+            if let Some(listener) = listener {
+                listener(change.event());
+            }
             return 0;
         }
         WM_WINDOWPOSCHANGING if unsafe { IsIconic(hwnd) } == 0 => {

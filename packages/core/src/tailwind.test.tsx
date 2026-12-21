@@ -233,6 +233,7 @@ describe("tailwind classes", () => {
     expect(tw("group pointer-events-none group-hover:bg-red-500 focus-within:ring-2")).toEqual({
       group: true, pointerEvents: "none", groupHover: { background: "#fb2c36" }, focusWithin: { outlineWidth: 2, outlineStyle: "solid" },
     });
+    expect(tw("group-active:scale-90 group-active:opacity-50")).toEqual({ groupActive: { transform: { scale: 0.9 }, opacity: 0.5 } });
   });
 
   test("positional and responsive variants nest as wrapper styles the reconciler folds", () => {

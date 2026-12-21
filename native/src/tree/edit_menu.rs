@@ -434,10 +434,40 @@ impl Tree {
         Event::Json(event)
     }
 
-    /// The secondary button pressed: the `context` event of the node under the pointer, and the
-    /// menu of the text field or selectable text there. A press outside the field's selection
-    /// moves the caret there first (focusing the field), as in a browser; outside a static
-    /// selection it collapses the selection there.
+    /// Where the Menu key, Shift+F10 or assistive technology's context-menu action on `id` sends
+    /// its `context` event: a text field keeps it, as it asks for the field's own menu; else the
+    /// nearest of `id` and the nodes holding it with `onContextMenu`, as a secondary press on a
+    /// button reaches the card around it, or `id` when none has it. The search stays in `id`'s
+    /// layer, as the hover path does, and in the active modal.
+    pub(super) fn context_menu_owner<'a>(&'a self, id: &'a str) -> &'a str {
+        if self
+            .entries
+            .get(id)
+            .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"))
+        {
+            return id;
+        }
+        let modal = self.active_modal();
+        let mut current = self.entries.get(id);
+        while let Some(entry) = current {
+            if entry.node.pointer_handlers & pointer_handlers::CONTEXT_MENU != 0 {
+                return &entry.node.id;
+            }
+            if entry.node.portal || modal == Some(entry.node.id.as_str()) {
+                break;
+            }
+            current = entry.parent.and_then(|key| self.entries.get(key));
+        }
+        id
+    }
+
+    /// The secondary button pressed: the `context` event of the control under the pointer, and
+    /// the menu of the text field or selectable text there. Asking for no menu, the event goes to
+    /// the nearest node under the pointer with `onContextMenu` that takes input (a card's label or
+    /// padding reaches the card), else to that control. Unlike `pointerDown`, it never leaves the
+    /// active modal for a node holding it. A press outside the field's selection moves the caret
+    /// there first (focusing the field), as in a browser; outside a static selection it collapses
+    /// the selection there.
     pub fn pointer_context(&mut self) -> Vec<Event> {
         if self.edit_menu_holds_pointer() || self.popup_menu_open() || self.popup_swallow.is_some()
         {
@@ -473,7 +503,17 @@ impl Tree {
             flip_y: self.mouse.1,
             keyboard: false,
         });
-        match self.hovered.clone() {
+        let id = if request.is_some() {
+            self.hovered.clone()
+        } else {
+            let path = self.hover_path();
+            let modal = self.active_modal();
+            self.handler_targets(&path, pointer_handlers::CONTEXT_MENU)
+                .into_iter()
+                .find(|id| modal.is_none_or(|modal| self.is_descendant_of(id, modal)))
+                .or_else(|| self.hovered.clone())
+        };
+        match id {
             Some(id) => {
                 let event = self.context_event(&id, self.mouse, request);
                 events.push(event);
@@ -532,9 +572,10 @@ impl Tree {
         self.static_text_dragging = false;
     }
 
-    /// The Menu key or Shift+F10: the `context` event of the focused node at its caret (a text
-    /// field) or its centre, and the menu of a focused field; with nothing focused, the event of
-    /// the text the page's selection ends in, under its end, and that selection's menu.
+    /// The Menu key or Shift+F10: the `context` event of the focused node (or of one holding it,
+    /// `context_menu_owner`) at its caret (a text field) or its centre, and the menu of a focused
+    /// field; with nothing focused, the event of the text the page's selection ends in, under its
+    /// end, and that selection's menu.
     pub(super) fn keyboard_context(&mut self) -> Vec<Event> {
         if let Some(state) = &mut self.edit_menu {
             state.pending = None;
@@ -554,7 +595,8 @@ impl Tree {
                 flip_y,
                 keyboard: true,
             });
-            return vec![self.context_event(&id, at, request)];
+            let target = self.context_menu_owner(&id).to_owned();
+            return vec![self.context_event(&target, at, request)];
         }
         if let Some(selection) = self.static_selection.clone()
             && self.menu_target_valid(&selection.focus_id, false)

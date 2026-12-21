@@ -34,7 +34,7 @@ func hasVariants(style S) bool {
 }
 
 // logicalStates are the state styles whose logical keys resolve as the base style's do.
-var logicalStates = []string{"hover", "focus", "focusVisible", "active", "disabled", "focusWithin", "groupHover"}
+var logicalStates = []string{"hover", "focus", "focusVisible", "active", "disabled", "focusWithin", "groupHover", "groupActive"}
 
 func hasLogical(style S) bool {
 	for k := range style {

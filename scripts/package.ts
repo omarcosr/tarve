@@ -13,6 +13,7 @@ import {
 import { buildNative } from "./native";
 import { NATIVE_VARIANTS, nativeVariantPath, variantFeatures } from "../packages/core/native-features";
 import { cleanPackageOutputs } from "./package-output";
+import { storeSymbols, symbolStore } from "./native-symbols";
 
 const root = resolve(import.meta.dir, "..");
 const hostTarget = hostBuildTarget();
@@ -47,6 +48,8 @@ if (values.parts !== undefined) {
 const platformDirectory = hostConfig.nativeDirectory;
 const nativeName = hostConfig.nativeName;
 const platformOutput = join(root, "native", platformDirectory);
+// Windows builds keep each library's PDB, so crash dumps of the published runtime can be symbolized.
+const symbols = hostConfig.platform === "win32" ? symbolStore(root, platformDirectory) : undefined;
 const packageMetadata = await Bun.file(join(root, "package.json")).json() as { version?: string };
 if (typeof packageMetadata.version !== "string" || packageMetadata.version.length === 0) {
   throw new Error("Tarve package version is missing.");
@@ -67,10 +70,14 @@ if (prebuilt) {
   if (parts.includes("full")) {
     const library = await buildNative(true);
     // A whole build starts from an empty folder; a partial one (--parts) adds to what is staged.
-    if (values.parts === undefined) await rm(platformOutput, { recursive: true, force: true });
+    if (values.parts === undefined) {
+      await rm(platformOutput, { recursive: true, force: true });
+      if (symbols) await rm(symbols, { recursive: true, force: true });
+    }
     await mkdir(platformOutput, { recursive: true });
     await copyFile(library, packagedLibrary);
     await writeNativeRuntimeManifest(packagedLibrary, hostTarget, compatibility);
+    if (symbols) await storeSymbols(library, symbols);
   }
   for (const variant of NATIVE_VARIANTS) {
     if (!parts.includes(variant.name)) continue;
@@ -80,6 +87,8 @@ if (prebuilt) {
     await mkdir(dirname(destination), { recursive: true });
     await copyFile(built, destination);
     await writeNativeRuntimeManifest(destination, hostTarget, compatibility);
+    // Every variant builds into the same target directory: keep this PDB before the next build replaces it.
+    if (symbols) await storeSymbols(built, symbols);
     console.log(`Native variant ${variant.name} [${features.join(", ") || "core"}]: ${(Bun.file(destination).size / 1048576).toFixed(1)} MiB`);
   }
 }

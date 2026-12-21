@@ -1,7 +1,8 @@
 //! node:fs calls on descriptors, permissions and paths for the JS app
 //! (packages/core/android/shims/fs.ts), made as libuv makes them on Linux: open(2) with Node's
-//! numeric flags, read, write, fsync, close, chmod, chown, realpath and access. A `content://`
-//! document (the photo picker's) is no file of the app's: `access` and `realpath` take it as it is.
+//! numeric flags, read, write, fsync, close, chmod, chown, realpath, access and link. A
+//! `content://` document (the photo picker's) is no file of the app's: `access` and `realpath`
+//! take it as it is.
 
 use super::{bytes_of, errno, io_error};
 use rquickjs::{Ctx, Exception, Function, Object, TypedArray};
@@ -166,6 +167,16 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> rquickjs::Resu
             };
             result.map_err(|error| io_error(&ctx, "access", &path, error))
         })?,
+    )?;
+    host.set(
+        "link",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, existing: String, path: String| {
+                std::fs::hard_link(&existing, &path)
+                    .map_err(|error| io_error(&ctx, "link", &existing, error))
+            },
+        )?,
     )?;
     Ok(())
 }

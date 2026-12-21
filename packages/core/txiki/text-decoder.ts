@@ -25,29 +25,22 @@ function bytesOf(input: Input): Uint8Array {
 
 /** UTF-16LE code units as a string; a trailing odd byte is left out. */
 export function decodeUtf16le(bytes: Uint8Array): string {
+  const count = bytes.length >> 1;
+  // Uint16Array reads the host's byte order, little endian on every target. Its view needs an even offset, else
+  // a copy, made on a plain Uint8Array: a subclass's slice may return a view, as Node's Buffer's does.
+  const units = bytes.byteOffset & 1
+    ? new Uint16Array(new Uint8Array(bytes.buffer, bytes.byteOffset, count * 2).slice().buffer)
+    : new Uint16Array(bytes.buffer, bytes.byteOffset, count);
   let text = "";
-  const end = bytes.length & ~1;
-  for (let at = 0; at < end; at += 0x10000) {
-    const units = new Uint16Array(Math.min(end - at, 0x10000) >> 1);
-    for (let index = 0; index < units.length; index++) units[index] = bytes[at + index * 2]! | (bytes[at + index * 2 + 1]! << 8);
-    text += String.fromCharCode.apply(null, units as unknown as number[]);
-  }
+  // Chunked: QuickJS takes at most 65535 arguments, and txiki.js decodes 4096 units at a time fastest.
+  for (let at = 0; at < count; at += 4096) text += String.fromCharCode.apply(null, units.subarray(at, at + 4096) as unknown as number[]);
   return text;
 }
 
 /** Unpaired surrogates become U+FFFD, as the WHATWG decoder does (or throw when `fatal`). */
 function wellFormed(text: string, fatal: boolean): string {
-  for (let index = 0; index < text.length; index++) {
-    const unit = text.charCodeAt(index);
-    if (unit < 0xd800 || unit > 0xdfff) continue;
-    const next = text.charCodeAt(index + 1);
-    if (unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-      index++;
-      continue;
-    }
-    if (fatal) throw new TypeError("The encoded data was not valid utf-16le");
-    text = text.slice(0, index) + "\ufffd" + text.slice(index + 1);
-  }
+  if (!fatal) return text.toWellFormed();
+  if (!text.isWellFormed()) throw new TypeError("The encoded data was not valid utf-16le");
   return text;
 }
 
@@ -108,11 +101,13 @@ export function withWindowsEncodings(Native: DecoderClass): DecoderClass {
       let text = decodeUtf16le(all.subarray(0, end));
       if (!stream && end & 1) {
         if (this.fatal) throw new TypeError("The encoded data was not valid utf-16le");
-        text += "\ufffd";
+        // An unpaired high surrogate and the odd byte after it are one error to the WHATWG decoder.
+        const last = text.charCodeAt(text.length - 1);
+        text = (last >= 0xd800 && last <= 0xdbff ? text.slice(0, -1) : text) + "\ufffd";
       }
-      if (!this.started && !this.ignoreBOM && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      const bom = !this.started && !this.ignoreBOM && text.charCodeAt(0) === 0xfeff;
       this.started = stream ? this.started || text.length > 0 : false;
-      return wellFormed(text, this.fatal);
+      return wellFormed(bom ? text.slice(1) : text, this.fatal);
     }
   };
 }

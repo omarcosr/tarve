@@ -562,10 +562,15 @@ func gridWithColumnFeatures(g gridFeatures) Child {
 				if e.Over != nil {
 					over = *e.Over
 				}
+				if ui.drag != nil && ui.drag.column == column.Key && ui.drag.over == over {
+					return
+				}
 				ui.drag = &struct{ column, over string }{column.Key, over}
+				scope.requestRender()
 			}
 			hp["onDragEnd"] = func(e DragEndEvent) {
 				ui.drag = nil
+				scope.requestRender()
 				if e.Cancelled || e.Target == nil {
 					return
 				}
@@ -632,6 +637,7 @@ func gridWithColumnFeatures(g gridFeatures) Child {
 					// Focus went elsewhere: the edit ends rather than stay open in a field without it.
 					if move == "blur" {
 						ui.edit = nil
+						scope.requestRender()
 						say(err+". Edit cancelled", true)
 						return
 					}
@@ -644,6 +650,7 @@ func gridWithColumnFeatures(g gridFeatures) Child {
 				}
 			}
 			ui.edit = nil
+			scope.requestRender()
 			if g.onCommit != nil {
 				g.onCommit(DataGridCommit{Row: entry.row, Index: entry.sourceIndex, Key: entry.key, Column: column.Key, Value: edit.value})
 			}
@@ -684,6 +691,7 @@ func gridWithColumnFeatures(g gridFeatures) Child {
 	cancel := func(entry gridEntry, index int, column DataGridColumn, at int) {
 		if editOf(entry, column) != nil {
 			ui.edit = nil
+			scope.requestRender()
 			say("Edit cancelled", false)
 		}
 		focusCell(index, at)
@@ -695,6 +703,7 @@ func gridWithColumnFeatures(g gridFeatures) Child {
 				return
 			}
 			edit.value, edit.err = value, ""
+			scope.requestRender()
 		}
 		done := func(move string) { commit(entry, index, column, at, move) }
 		stop := func() { cancel(entry, index, column, at) }
@@ -989,6 +998,7 @@ func gridWithColumnFeatures(g gridFeatures) Child {
 							value = gridText(edit.value)
 						}
 						edit.value, edit.err = value+text, ""
+						scope.requestRender()
 					} else {
 						startEdit(cell.entry, cell.index, cell.column, cell.at, &text)
 					}

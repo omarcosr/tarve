@@ -37,6 +37,10 @@ let readAt = 0;
   },
   chmod: (...args: unknown[]) => { calls.push(["chmod", ...args]); },
   chown: (...args: unknown[]) => { calls.push(["chown", ...args]); },
+  link: (existing: string, path: string) => {
+    if (path === "/data/files/taken") throw new Error(`EEXIST: File exists (os error 17), link '${existing}'`);
+    calls.push(["link", existing, path]);
+  },
   access: (path: string, mode: number) => {
     calls.push(["access", path, mode]);
     if (mode & 2) throw new Error(`EACCES: Permission denied (os error 13), access '${path}'`);
@@ -436,5 +440,13 @@ describe("node:fs descriptors and permissions on Android", () => {
     expect(lastCall("access")).toEqual(["access", "/data/files/a.txt", fs.constants.F_OK]);
     expect(() => fs.accessSync("/data/files/a.txt", fs.constants.W_OK)).toThrow(expect.objectContaining({ code: "EACCES" }));
     await expect(fsPromises.access("/data/files/a.txt", fs.constants.W_OK)).rejects.toMatchObject({ code: "EACCES" });
+  });
+
+  test("linkSync makes the hard link, through named and default imports; native's error carries Node's code", () => {
+    fs.linkSync("/data/files/a.sock", "/data/files/b.sock");
+    expect(lastCall("link")).toEqual(["link", "/data/files/a.sock", "/data/files/b.sock"]);
+    fs.default.linkSync("/data/files/a.txt", "/data/files/c.txt");
+    expect(lastCall("link")).toEqual(["link", "/data/files/a.txt", "/data/files/c.txt"]);
+    expect(() => fs.linkSync("/data/files/a.sock", "/data/files/taken")).toThrow(expect.objectContaining({ code: "EEXIST" }));
   });
 });

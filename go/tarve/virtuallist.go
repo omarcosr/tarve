@@ -111,9 +111,11 @@ func virtualList(p Props, at place) Child {
 		onSize, _ := p["onSize"].(func(Size))
 		p = copyProps(p)
 		p["height"] = h
+		scope := at.scope
 		p["onSize"] = func(size Size) {
-			if size.Height > 0 {
+			if was, ok := heights[id]; size.Height > 0 && (!ok || was != size.Height) {
 				heights[id] = size.Height
+				scope.requestRender()
 			}
 			if onSize != nil {
 				onSize(size)
@@ -440,6 +442,9 @@ func variableVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 	q := listRest(p)
 	q["id"] = id
 	q["onScroll"] = func(next, nextMax float64, info ScrollInfo) {
+		if next != st.effectiveOffset || st.scrollRequest != nil {
+			scope.requestRender()
+		}
 		st.effectiveOffset = next
 		e := offset
 		st.lastExternal = &e
@@ -454,6 +459,9 @@ func variableVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 			if _, ok := unique[m.Key]; !ok || m.Height <= 0 || math.IsInf(m.Height, 0) || math.IsNaN(m.Height) {
 				continue
 			}
+			if was, ok := st.heights[m.Key]; !ok || was != m.Height {
+				scope.requestRender()
+			}
 			st.heights[m.Key] = m.Height
 		}
 	}
@@ -464,6 +472,7 @@ func variableVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 		st.followingTail = false
 		store.nextGeneration++
 		st.scrollRequest = &scrollRequest{generation: store.nextGeneration, index: index, offset: itemOffset, smooth: smooth}
+		scope.requestRender()
 	}
 	q["onVirtualListScrollToItem"] = scrollToItem
 	// An item out of view scrolls to the top, as scrollToItem does, in the render that focuses it.
@@ -475,11 +484,14 @@ func variableVirtualList(p Props, scope *renderScope, fill bool) *VNode {
 		q["onTypeAhead"] = onTypeAhead
 	}
 	q["onVirtualListFocus"] = func(key *string) {
-		if key == nil {
-			st.focusedKey = ""
-			return
+		next := ""
+		if key != nil {
+			next = *key
 		}
-		st.focusedKey = *key
+		if next != st.focusedKey {
+			st.focusedKey = next
+			scope.requestRender()
+		}
 	}
 	q["control"] = S{"role": "virtualList", "value": scroll}
 	q["virtualList"] = vl

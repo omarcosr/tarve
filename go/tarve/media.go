@@ -195,6 +195,7 @@ func controlBar(scope *renderScope, p Props, id, barID, label string, style S) *
 				next := *shownMediaState(scope, p, id)
 				next.muted, next.mutedAttribute, next.hasMuted = !muted, p["muted"] == true, true
 				states[id] = &next
+				scope.requestRender()
 				if m := ctl(); m != nil {
 					m.SetMuted(!muted)
 				}

@@ -1,31 +1,25 @@
 //! tarve_watch_process: a thread waits on a process handle and reports its exit code through a
 //! named pipe (txiki.js's `spawn` shim on Windows).
-use std::{
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use crate::bridge::wake_pipe::create_pipe;
+use std::ptr;
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_PIPE_CONNECTED, GetLastError,
-        HANDLE, INVALID_HANDLE_VALUE,
+        HANDLE,
     },
     Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_OUTBOUND, WriteFile},
     System::{
-        Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_WAIT,
-        },
+        Pipes::{ConnectNamedPipe, DisconnectNamedPipe, PIPE_TYPE_BYTE, PIPE_WAIT},
         Threading::{GetCurrentProcess, GetExitCodeProcess, INFINITE, WaitForSingleObject},
     },
 };
 
-static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
-
 pub(super) fn watch(process: u64, out: *mut u8, capacity: u32) -> Result<i32, String> {
-    let id = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
-    let name = format!(r"\\.\pipe\tarve-exit-{}-{id}", std::process::id());
+    let (pipe, name) = create_pipe("exit", PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 8)
+        .map_err(|error| format!("Could not create the exit pipe (Windows error {error})"))?;
     if name.len() > capacity as usize {
-        // Asks for room before creating anything (see `output`).
+        // Asks for room (see `output`); the next call creates a pipe of its own.
+        unsafe { CloseHandle(pipe) };
         return unsafe { super::output(name.as_bytes(), out, capacity) };
     }
     let mut own: HANDLE = ptr::null_mut();
@@ -42,31 +36,9 @@ pub(super) fn watch(process: u64, out: *mut u8, capacity: u32) -> Result<i32, St
         )
     };
     if duplicated == 0 {
-        return Err(format!(
-            "Invalid process handle (Windows error {})",
-            unsafe { GetLastError() }
-        ));
-    }
-    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    // SAFETY: a NUL-terminated name; the handle is checked below.
-    let pipe = unsafe {
-        CreateNamedPipeW(
-            wide.as_ptr(),
-            PIPE_ACCESS_OUTBOUND,
-            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            8,
-            8,
-            0,
-            ptr::null(),
-        )
-    };
-    if pipe == INVALID_HANDLE_VALUE {
         let error = unsafe { GetLastError() };
-        unsafe { CloseHandle(own) };
-        return Err(format!(
-            "Could not create the exit pipe (Windows error {error})"
-        ));
+        unsafe { CloseHandle(pipe) };
+        return Err(format!("Invalid process handle (Windows error {error})"));
     }
     let (own, pipe) = (own as usize, pipe as usize);
     let spawned = std::thread::Builder::new()

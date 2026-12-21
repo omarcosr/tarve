@@ -36,7 +36,8 @@ its components: `Window`, `TitleBar` (glass too), `View`, `Row`, `Column`, `Pres
 `TreeView`, `DataGrid`, `Portal`, `ScrollArea`, `List`, `Overflow`, `AnimatePresence`), the `glass` prop of
 `Button`, `Input`, `Switch`, `Toggle`, `ToggleGroup` and `Select`, `<canvas>` with an HTML 2D context
 (`Canvas`, `App.Canvas(id)`, `Path2D`, `ImageData`), `<surface>` (`App.Surface`) and `<scene>`; plus the
-app API of `AppHandle` (windows: `OpenWindow`, bounds, opacity, AppBar, screens, focus and full screen;
+app API of `AppHandle` (windows: `OpenWindow`, bounds, opacity, AppBar and its notifications (`OnAppBarChange`),
+the taskbar state (`TaskbarState`, `SetTaskbarState`), screens, focus and full screen;
 `RequestAnimationFrame`, `OnBack`, `Remount`, `ReportError`, `Capture`, `Stats`/`Performance`, notifications, share,
 location, biometric authentication, dictation, keep-alive, secure store, `app.Clipboard()` (text, HTML,
 images and file lists, sensitive writes and `OnChange`, as `app.clipboard` in TSX), web sign-in,
@@ -87,7 +88,9 @@ Row(Props{"gap": 10},
 modifiers), and `onWheel` takes `func(*WheelEvent)`, whose `PreventDefault()` keeps the turn from scrolling.
 `onContextMenu` takes `func(*ContextMenuEvent)` (or `func(Point)`), with `X`/`Y` in the window; it runs for a
 secondary click, and for the Menu key or Shift+F10 on the focused node (with nothing focused, on the text the
-page's selection ends in). Its `PreventDefault()` keeps the built-in
+page's selection ends in). When no edit menu is asked for, it runs on the nearest node that has one, from the
+deepest under the pointer (or the focused node) out to those holding it, without leaving a portal or the open
+modal: a secondary click on a card's label, padding or buttons reaches the card's. Its `PreventDefault()` keeps the built-in
 edit menu of a text field or selectable text (Undo, Redo, Cut, Copy, Paste, Delete, Select All) shut.
 A `draggable` node takes `onDragStart` (`func(DragPosition)`), `onDragMove` (`func(DragMoveEvent)`) and
 `onDragEnd` (`func(DragEndEvent)`), and a drop target `onDragEnter`/`onDragLeave` (`func(source string)`) and
@@ -100,6 +103,19 @@ as in TypeScript; a container's `onTypeAhead` takes `func(TypeAheadEvent)` for y
 
 Handlers, renders and `Post`ed functions run on the goroutine in `app.Run()`; network work runs in
 goroutines that `app.Post` their results back.
+
+After a handler, hotkey, menu item, tray or notification click, thumbnail button, Escape or Back ran,
+the app renders again. `Options{NoRenderAfterHandlers: true}` (TSX `renderAfterHandlers: false`;
+`OpenWindowOptions.NoRenderAfterHandlers` overrides the opener's, which a window takes) drops that
+render, so a hover that changes nothing costs no render of the whole view: the app calls `Update`
+(or a component's `Rerender`) when it changes what the view shows. A text field's or value
+control's edit still renders (a controlled field shows what its handler kept), as do the built-in
+controls' own state (an uncontrolled `Select`, `Tooltip`, the menu bar, `DataGrid` editing, `Image`
+`fallbackSrc`, `AnimatePresence`, `Overflow`, variable `VirtualList`) and a focus a component asks
+for; a held click or key whose handlers changed nothing is answered at once. In TSX,
+`@tarve/ui-extra`'s command components (`EditableText`, `FindBar`, `GridView`, `ShortcutRecorder`,
+`SplitButton`, `Toolbar`) keep their uncontrolled state in plain variables: control their values,
+or leave the option on.
 
 On Android (`tarve build <package> --target android`) the phone services follow @tarve/core:
 `app.Vibrate(200, 100, 200)`, `app.HapticFeedback("confirm")`, `app.LockOrientation("landscape")` /

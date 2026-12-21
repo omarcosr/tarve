@@ -60,9 +60,9 @@ export function noteUpdate(): void {
 
 let backgroundScheduled = false;
 /**
- * A window went to the background: a full collection while nothing can be seen takes the
+ * Nothing of the app can be seen any more (`background`): a full collection takes the
  * engine's heap down from its last peak, then `release` asks native to free those pages.
- * Windows hidden together share one collection.
+ * Several `background` events before it runs share one collection.
  */
 export function collectInBackground(release: () => void): void {
   if (backgroundScheduled) return;

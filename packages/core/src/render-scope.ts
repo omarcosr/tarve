@@ -97,7 +97,7 @@ export function componentPath(): string {
 }
 
 const FOCUS_REQUEST = Symbol("tarve.focusRequest");
-const focusRequest = (scope: object) => scopedState(FOCUS_REQUEST, () => ({ id: undefined as string | undefined }), scope);
+const focusRequest = (scope: object) => scopedState(FOCUS_REQUEST, () => ({ id: undefined as string | undefined, render: false }), scope);
 
 /**
  * A component's `app.focus`: the app rendering `scope` focuses `id` after its next commit (a
@@ -107,11 +107,27 @@ export function requestFocus(scope: object, id: string): void {
   focusRequest(scope).id = id;
 }
 
-/** The pending focus request of `scope`, now taken. */
+/**
+ * A built-in control's handler changed state of its own that its render reads (an uncontrolled
+ * Select opening): the app rendering `scope` renders again after the handler, under
+ * `renderAfterHandlers: false` too.
+ */
+export function requestRender(scope: object): void {
+  focusRequest(scope).render = true;
+}
+
+/** Whether `scope`'s next commit has something to do since its last render: a `requestRender` or a focus request. */
+export function renderRequested(scope: object): boolean {
+  const request = focusRequest(scope);
+  return request.render || request.id !== undefined;
+}
+
+/** The pending focus request of `scope`, now taken, with any `requestRender`. */
 export function takeFocusRequest(scope: object): string | undefined {
   const request = focusRequest(scope);
   const id = request.id;
   request.id = undefined;
+  request.render = false;
   return id;
 }
 

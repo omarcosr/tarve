@@ -6,14 +6,20 @@
 import { HostFfiUnavailableError, runtimeHost, type FfiBackend, type HostLibrary } from "../host/index.ts";
 import { repairAsset } from "#tarve/assets";
 import type { AsyncQueue } from "./async-call";
+import type { PointerFunction } from "./pointer";
+
+type BindPointer = (address: number | bigint, signature: FfiSymbol & { readonly async?: false }) => (...args: never[]) => unknown;
 
 /**
- * `async` symbols' queue maker, registered by ./async-call.ts (imported by @tarve/core's entry): this
- * module stays free of the threadsafe-callback and bridge modules it needs.
+ * `async` symbols' queue maker and `pointerFunction` (for PluginLibrary.pointerFunction), registered by
+ * ./async-call.ts (imported by @tarve/core's entry): this module stays free of the threadsafe-callback
+ * and bridge modules they need.
  */
 let asyncQueue: ((path: string, owner: string) => AsyncQueue) | undefined;
-export function registerAsyncCalls(create: (path: string, owner: string) => AsyncQueue): void {
+let bindPointer: BindPointer | undefined;
+export function registerAsyncCalls(create: (path: string, owner: string) => AsyncQueue, pointer: BindPointer): void {
   asyncQueue = create;
+  bindPointer = pointer;
 }
 
 export type { FfiBackend };
@@ -33,8 +39,9 @@ export interface FfiSymbol {
   /** Default: "void". */
   readonly returns?: FfiType;
   /**
-   * Runs each call on a native worker thread of the library (its async calls run in order, one at
-   * a time) and returns a Promise, so a slow call does not freeze the UI. Buffer arguments are kept
+   * Runs each call on the native worker thread of the library (its async calls run in order, one at
+   * a time) and returns a Promise, so a slow call does not freeze the UI. Each open library has a
+   * worker of its own: open it again for calls that should not wait on these. Buffer arguments are kept
    * alive until the call ends; do not change them meanwhile. i64/u64/ptr results come back as
    * BigInt. Up to 4 buffer arguments; stack arguments as `pointerFunction`.
    */
@@ -77,12 +84,28 @@ export type FfiFunctions<S extends FfiSymbols> = {
 type AsyncFunction<S extends FfiSymbol> = (...args: ArgValues<S["args"]>) => Promise<AsyncReturnValue<S["returns"]>>;
 type SyncFunction<S extends FfiSymbol> = (...args: ArgValues<S["args"]>) => ReturnValue<S["returns"]>;
 
+/** What `PluginLibrary.pointerFunction` binds: a Promise-returning function for `async: true`. */
+export type LibraryPointerFunction<S extends FfiSymbol> =
+  S extends { readonly async: true } ? AsyncFunction<S>
+    // `args` keeps this from being a weak type, which a signature without `async` would not match.
+    : S extends { readonly args: readonly FfiType[]; readonly async?: false } ? PointerFunction<S>
+    // `async` known only at run time (a `boolean`, as in a plain FfiSymbol): either.
+    : AsyncFunction<S> | PointerFunction<S>;
+
 export interface PluginLibrary<S extends FfiSymbols> {
   /** Absolute path of the opened library. */
   readonly path: string;
   /** Which FFI opened it. */
   readonly ffi: FfiBackend;
   readonly symbols: FfiFunctions<S>;
+  /**
+   * Binds the C function at `address` (a COM method from a vtable, a function GetProcAddress or
+   * dlsym found) with `signature`, as `pointerFunction` does. With `async: true` each call runs on
+   * this library's worker thread, in order with its async symbols and other async pointer
+   * functions, and returns a Promise: what needs one thread (CoInitializeEx, then the COM objects
+   * created and called there) can share it. Throws once the library is closed.
+   */
+  pointerFunction<const P extends FfiSymbol>(address: number | bigint, signature: P): LibraryPointerFunction<P>;
   /** Closes the library; the plugin host also closes it when the app closes. */
   close(): void;
 }
@@ -138,12 +161,15 @@ export function openPluginLibrary<const S extends FfiSymbols>(path: string, symb
       }
       const asyncNames = Object.keys(symbols).filter(name => symbols[name]!.async);
       let queue: AsyncQueue | undefined;
+      // Opened with the first async symbol or pointer function: one worker for all of them.
+      const openQueue = (): AsyncQueue => {
+        if (!asyncQueue) throw new Error(`${owner}: async calls need @tarve/core's entry module (plugins/async-call.ts) loaded`);
+        return queue ??= asyncQueue(path, owner);
+      };
       let bound = library.symbols;
       if (asyncNames.length) {
         try {
-          if (!asyncQueue) throw new Error(`${owner}: async symbols need @tarve/core's entry module (plugins/async-call.ts) loaded`);
-          const created = asyncQueue(path, owner);
-          queue = created;
+          const created = openQueue();
           bound = { ...library.symbols, ...Object.fromEntries(asyncNames.map(name => [name, created.bind(name, symbols[name]!)])) };
         } catch (error) {
           if (queue) queue.close(() => library.close());
@@ -156,6 +182,13 @@ export function openPluginLibrary<const S extends FfiSymbols>(path: string, symb
         path,
         ffi: ffi.backend,
         symbols: bound as FfiFunctions<S>,
+        pointerFunction<const P extends FfiSymbol>(address: number | bigint, signature: P): LibraryPointerFunction<P> {
+          if (closed) throw new Error(`${owner}: pointerFunction: ${path} is closed`);
+          validateSymbols({ pointerFunction: signature });
+          if (signature.async) return openQueue().bindAddress(address, signature) as LibraryPointerFunction<P>;
+          if (!bindPointer) throw new Error(`${owner}: pointerFunction needs @tarve/core's entry module (plugins/async-call.ts) loaded`);
+          return bindPointer(address, signature as FfiSymbol & { readonly async?: false }) as LibraryPointerFunction<P>;
+        },
         close() {
           if (closed) return;
           closed = true;

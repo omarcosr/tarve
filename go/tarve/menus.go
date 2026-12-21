@@ -383,7 +383,7 @@ func (a *App) PopupMenu(items []MenuItem, at *Point) (string, error) {
 	if handler := handlers[id]; handler != nil {
 		a.Post(func() {
 			if a.invoke("popupMenu", id, handler) {
-				a.Update()
+				a.handlerRan()
 			}
 		})
 	}

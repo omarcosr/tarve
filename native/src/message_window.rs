@@ -8,9 +8,17 @@
 //! listed in `waitReplies` and its sender waits (`SendMessage`), bounded by `replyTimeout`; else
 //! with the value the reply table holds for it (`replies`, changed from JavaScript at any time;
 //! it also answers messages JavaScript does not get); else as `DefWindowProcW` does. While it
-//! waits for JavaScript this thread pumps nothing: a sender on the JavaScript thread itself gets
-//! the table value after the timeout, never a deadlock. The window may have a parent and a tree
-//! of child windows made on its thread (message_window/tree.rs), each answering from the table.
+//! waits for JavaScript this thread still handles the messages sent to it, so a synchronous call
+//! from the JavaScript thread that reaches the tree (SetWindowPos, ShowWindow or SendMessage to one
+//! of its windows; SHAppBarMessage or Shell_NotifyIcon to a Shell_TrayWnd it hosts) returns at
+//! once. A `waitReplies` message among them waits for its own answer inside that wait, up to
+//! `MAX_WAITS` deep (past that: its table value at once), and the wait it interrupts ends after
+//! it. Posted messages wait for the answer. A `waitReplies` message JavaScript's thread sends
+//! itself gets the table value after the timeout, and so does a wait it interrupts that JavaScript
+//! had not answered yet: nothing tells this thread who sent a message (hooks run on the receiving
+//! thread; GetThreadWaitChain takes tens of milliseconds). The window may have a parent and a
+//! tree of child windows made on its thread (message_window/tree.rs), each answering from the
+//! table.
 mod forward;
 pub(crate) mod icon;
 mod payload;
@@ -25,7 +33,7 @@ use std::{
     ffi::c_void,
     ptr,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -36,7 +44,7 @@ use tree::{Classes, Replies, ReplyEntry};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-        WAIT_OBJECT_0, WPARAM,
+        WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
     },
     Storage::FileSystem::{
         FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
@@ -52,9 +60,10 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow,
         DispatchMessageW, ISMEX_NOTIFY, ISMEX_REPLIED, InSendMessageEx, MSG, MWMO_INPUTAVAILABLE,
-        MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW,
-        RegisterShellHookWindow, RegisterWindowMessageW, UnregisterClassW, WM_CLOSE, WNDCLASSEXW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_QS_SENDMESSAGE, PM_REMOVE, PeekMessageW,
+        QS_ALLINPUT, QS_SENDMESSAGE, RegisterClassExW, RegisterShellHookWindow,
+        RegisterWindowMessageW, UnregisterClassW, WM_CLOSE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     },
 };
 
@@ -74,6 +83,8 @@ const MAX_WIN_EVENTS: usize = 64;
 const MAX_MESSAGES: usize = 4096;
 const MAX_REPLY_TIMEOUT_MS: u32 = 5_000;
 const DEFAULT_REPLY_TIMEOUT_MS: u32 = 50;
+/// Answers waited for one inside another (each one's sender also waits for those inside it).
+const MAX_WAITS: usize = 4;
 /// Messages dispatched before the stop event and the watches are looked at again.
 const PUMP_BATCH: usize = 256;
 
@@ -174,15 +185,49 @@ pub(crate) struct Options {
 /// What the window's thread and JavaScript's calls share.
 struct Shared {
     replies: Mutex<Replies>,
-    answer: Mutex<Answer>,
-    answered: Condvar,
+    /// The answers waited for, one inside another: the innermost last.
+    answers: Mutex<Vec<Answer>>,
+    /// Set when one of `answers` gets its value or the window closes.
+    answered: Event,
     closing: AtomicBool,
 }
 
-#[derive(Default)]
+/// An auto-reset event: the window's thread waits on it together with the messages sent to it,
+/// which a Condvar cannot do.
+struct Event(usize);
+
+impl Event {
+    fn new() -> Result<Self, String> {
+        // SAFETY: no name, no security attributes.
+        let handle = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if handle.is_null() {
+            return Err(format!("CreateEventW failed (Windows error {})", unsafe {
+                GetLastError()
+            }));
+        }
+        Ok(Self(handle as usize))
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+
+    fn set(&self) {
+        // SAFETY: the event this owns.
+        unsafe { SetEvent(self.handle()) };
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the event this owns, closed once.
+        unsafe { CloseHandle(self.handle()) };
+    }
+}
+
 struct Answer {
-    /// The message waiting for JavaScript (0: none).
-    waiting: u64,
+    /// The message waiting for JavaScript.
+    sequence: u64,
     value: Option<isize>,
 }
 
@@ -419,17 +464,7 @@ impl Local {
         let waits = self.wait.binary_search(&message).is_ok()
             && sent != 0
             && sent & (ISMEX_NOTIFY | ISMEX_REPLIED) == 0;
-        let sequence = if waits {
-            let sequence = self.next.get() + 1;
-            self.next.set(sequence);
-            *self.shared.answer.lock().unwrap_or_else(|p| p.into_inner()) = Answer {
-                waiting: sequence,
-                value: None,
-            };
-            sequence
-        } else {
-            0
-        };
+        let sequence = if waits { self.open() } else { 0 };
         self.post(
             [
                 KIND_MESSAGE,
@@ -441,32 +476,88 @@ impl Local {
             ],
             &bytes,
         );
-        let mut answer = None;
-        if waits {
-            let deadline = Instant::now() + self.timeout;
-            let mut state = self.shared.answer.lock().unwrap_or_else(|p| p.into_inner());
-            loop {
-                if state.value.is_some() || self.shared.closing.load(Ordering::Acquire) {
-                    break;
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                state = self
-                    .shared
-                    .answered
-                    .wait_timeout(state, left)
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0;
-            }
-            answer = state.value.take();
-            state.waiting = 0;
-        }
+        let answer = if sequence != 0 { self.answer() } else { None };
         answer
             .or_else(fixed)
             .or(forwarded)
             .unwrap_or_else(|| fallback(hwnd, message, wparam, lparam))
+    }
+
+    /// A new answer to wait for, inside the ones waited for: its sequence, or 0 when there are
+    /// [`MAX_WAITS`] already.
+    fn open(&self) -> u64 {
+        let mut answers = self
+            .shared
+            .answers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if answers.len() >= MAX_WAITS {
+            return 0;
+        }
+        let sequence = self.next.get() + 1;
+        self.next.set(sequence);
+        answers.push(Answer {
+            sequence,
+            value: None,
+        });
+        sequence
+    }
+
+    /// JavaScript's answer to the message just posted (the innermost answer opened), waited for up
+    /// to `timeout`. Meanwhile the messages sent to this thread are handled (their senders, the
+    /// JavaScript thread among them, would otherwise wait for this wait), posted ones are not; one
+    /// of them waiting for its own answer returns before this wait goes on.
+    fn answer(&self) -> Option<isize> {
+        let deadline = Instant::now() + self.timeout;
+        let event = self.shared.answered.handle();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // Only the innermost wait waits; the event it takes for an outer answer is not lost,
+            // as each wait looks at its own answer before it waits again.
+            let answered = self
+                .shared
+                .answers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .last()
+                .is_some_and(|answer| answer.value.is_some());
+            if answered || left.is_zero() || self.shared.closing.load(Ordering::Acquire) {
+                break;
+            }
+            let milliseconds = left.as_micros().div_ceil(1000) as u32;
+            // SAFETY: the event this window owns.
+            let woke = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    1,
+                    &event,
+                    milliseconds,
+                    QS_SENDMESSAGE,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if woke == WAIT_OBJECT_0 + 1 {
+                // SAFETY: a zeroed MSG is valid output space; PM_QS_SENDMESSAGE only runs the
+                // messages sent to this thread, PM_NOREMOVE leaves the posted ones queued.
+                unsafe {
+                    let mut message: MSG = std::mem::zeroed();
+                    PeekMessageW(
+                        &mut message,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                        PM_NOREMOVE | PM_QS_SENDMESSAGE,
+                    );
+                }
+            } else if woke == WAIT_FAILED {
+                break;
+            }
+        }
+        let mut answers = self
+            .shared
+            .answers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        answers.pop().and_then(|answer| answer.value)
     }
 }
 
@@ -477,12 +568,9 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let handled = LOCAL.with(|local| {
-        local.get().map(|local| {
-            local.relay.depth.set(local.relay.depth.get() + 1);
-            let result = local.message(hwnd, message, wparam, lparam);
-            local.relay.depth.set(local.relay.depth.get() - 1);
-            result
-        })
+        local
+            .get()
+            .map(|local| local.message(hwnd, message, wparam, lparam))
     });
     // SAFETY: Windows' own arguments.
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, message, wparam, lparam) })
@@ -810,8 +898,8 @@ pub(crate) fn open(options: Options, callback: u64) -> Result<u64, String> {
     let id = NEXT_WINDOW.fetch_add(1, Ordering::Relaxed);
     let shared = Arc::new(Shared {
         replies: Mutex::new(Replies::default()),
-        answer: Mutex::new(Answer::default()),
-        answered: Condvar::new(),
+        answers: Mutex::new(Vec::with_capacity(MAX_WAITS)),
+        answered: Event::new()?,
         closing: AtomicBool::new(false),
     });
     // SAFETY: a manual-reset event, closed by close() (or below on failure).
@@ -880,10 +968,6 @@ pub(crate) fn info(id: u64) -> Result<String, String> {
 }
 
 /// JavaScript's answer to the waiting message `sequence`; false when it is no longer waited for.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the waiter is notified under the lock it waits with"
-)]
 pub(crate) fn reply(id: u64, sequence: u64, value: i64) -> bool {
     let Some(shared) = windows()
         .lock()
@@ -893,13 +977,18 @@ pub(crate) fn reply(id: u64, sequence: u64, value: i64) -> bool {
     else {
         return false;
     };
-    let mut answer = shared.answer.lock().unwrap_or_else(|p| p.into_inner());
-    if sequence == 0 || answer.waiting != sequence || answer.value.is_some() {
-        return false;
+    let answered = shared
+        .answers
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter_mut()
+        .find(|answer| answer.sequence == sequence && answer.value.is_none())
+        .map(|answer| answer.value = Some(value as isize))
+        .is_some();
+    if answered {
+        shared.answered.set();
     }
-    answer.value = Some(value as isize);
-    shared.answered.notify_all();
-    true
+    answered
 }
 
 /// Sets (`Some`) or clears the fixed answer to `message` sent to `hwnd` of the window's tree, for
@@ -916,7 +1005,30 @@ pub(crate) fn set_reply(
     let Ok(key) = tree::Key::of(kind, key) else {
         return false;
     };
-    let value = (set != 0).then_some(value);
+    let value = (set != 0).then_some(value as isize);
+    change_replies(id, |table| table.set(hwnd as usize, message, key, value))
+}
+
+/// Sets (`Some`) or clears the fixed answer to WM_COPYDATA sent to `hwnd` of the window's tree
+/// with dwData `data` and the u32 `equals` at byte `offset` of its data.
+pub(crate) fn set_copydata_reply(
+    id: u64,
+    hwnd: u64,
+    data: u64,
+    offset: u32,
+    equals: u32,
+    set: u32,
+    value: i64,
+) -> bool {
+    let when = tree::DataMatch { offset, equals };
+    let value = (set != 0).then_some(value as isize);
+    change_replies(id, |table| {
+        table.set_matched(hwnd as usize, data, when, value);
+    })
+}
+
+/// Runs `change` on window `id`'s reply table: false for no such window.
+fn change_replies(id: u64, change: impl FnOnce(&mut Replies)) -> bool {
     let Some(shared) = windows()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -925,13 +1037,7 @@ pub(crate) fn set_reply(
     else {
         return false;
     };
-    let mut table = shared.replies.lock().unwrap_or_else(|p| p.into_inner());
-    table.set(
-        hwnd as usize,
-        message,
-        key,
-        value.map(|value| value as isize),
-    );
+    change(&mut shared.replies.lock().unwrap_or_else(|p| p.into_inner()));
     true
 }
 
@@ -945,14 +1051,7 @@ pub(crate) fn close(id: u64) -> bool {
         return false;
     };
     window.shared.closing.store(true, Ordering::Release);
-    {
-        let _answer = window
-            .shared
-            .answer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        window.shared.answered.notify_all();
-    }
+    window.shared.answered.set();
     // SAFETY: the stop event this window owns.
     unsafe { SetEvent(window.stop as HANDLE) };
     if let Some(thread) = window.thread.take() {
@@ -962,6 +1061,8 @@ pub(crate) fn close(id: u64) -> bool {
     true
 }
 
+#[cfg(test)]
+mod bench_tests;
 #[cfg(test)]
 mod forward_tests;
 #[cfg(test)]

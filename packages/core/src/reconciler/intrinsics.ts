@@ -14,7 +14,7 @@ import { INLINE_TAG_NAMES } from "../inline-text";
 import { expandCanvas } from "../canvas";
 import { expandScene, SCENE_KINDS } from "../scene";
 import { expandAudio, expandVideo, mediaRequest, type MediaElementProps, type MediaRequest, type VideoElementProps } from "../media-element";
-import { expandHtml, expandInput, formValues, HTML_ELEMENTS, HTML_INPUT_TYPES, labelControl, storedValue, storeValue, type FormContext, type Labelable } from "../html-elements";
+import { expandHtml, expandInput, formValues, HTML_ELEMENTS, HTML_INPUT_TYPES, labelControl, storedValue, valueKeeper, type FormContext, type Labelable } from "../html-elements";
 import { currentRenderEpoch, currentRenderScope, onRenderScopeEnd, scopedState } from "../render-scope";
 import type { NativeNode } from "../protocol";
 import { accessibleProps } from "./aria";
@@ -365,6 +365,7 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
       form.values.set(name, value ?? "");
       if (required) form.required.add(name);
     }
+    const keep = valueKeeper(key);
     return expand(Select({
       ...props,
       id,
@@ -372,7 +373,7 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
       value,
       style: canonicalizeIntrinsicStyle(props.style),
       onValueChange: (next) => {
-        storeValue(key, next);
+        keep(next);
         if (form && name) form.values.set(name, next);
         onValueChange?.(next);
         onChange?.(next);

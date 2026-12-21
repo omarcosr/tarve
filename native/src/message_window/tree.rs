@@ -3,8 +3,10 @@
 //! ToolbarWindow32, ...), all answering from one reply table on that thread, without JavaScript.
 //! A table entry answers a message to one window of the tree: any of it, only the one with a
 //! given wParam, or (WM_COPYDATA) only the one whose COPYDATASTRUCT dwData matches, e.g. the
-//! tray's NIM_* (dwData 1) answered 1 while its copied payload still reaches JavaScript.
-use super::payload::WM_COPYDATA;
+//! tray's NIM_* (dwData 1) answered 1 while its copied payload still reaches JavaScript, and
+//! within that dwData only the one whose data holds a given u32 at a given offset, e.g.
+//! Shell_NotifyIconGetRect's two requests (dwData 3, dwMessage at offset 4: 1 or 2).
+use super::payload::{CopyData, WM_COPYDATA};
 use super::{MessageName, resolve, wide};
 use serde::Deserialize;
 use std::{collections::HashMap, ffi::c_void, ptr, sync::Mutex};
@@ -22,12 +24,22 @@ const MAX_REPLIES: usize = 4096;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
 /// A fixed answer: `[message, value]`, or `[message, value, kind, key]` for only wParam `key`
-/// (kind 1) or only WM_COPYDATA dwData `key` (kind 2), the key a decimal string (a u64).
+/// (kind 1) or only WM_COPYDATA dwData `key` (kind 2), the key a decimal string (a u64), or
+/// `[WM_COPYDATA, value, 2, key, offset, equals]` for only that dwData whose data holds the u32
+/// `equals` at byte `offset`.
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
 pub(crate) enum ReplyEntry {
+    Matched(MessageName, i64, u32, String, u32, u32),
     Keyed(MessageName, i64, u32, String),
     Plain(MessageName, i64),
+}
+
+/// A WM_COPYDATA answer's condition on its data: the u32 at byte `offset` is `equals`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct DataMatch {
+    pub offset: u32,
+    pub equals: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -53,6 +65,8 @@ impl Key {
 pub(crate) struct Replies {
     plain: HashMap<(usize, u32), isize>,
     keyed: HashMap<(usize, u32, Key), isize>,
+    /// WM_COPYDATA answers by (hwnd, dwData) and their data, the first set first.
+    matched: HashMap<(usize, u64), Vec<(DataMatch, isize)>>,
 }
 
 impl Replies {
@@ -72,7 +86,36 @@ impl Replies {
         }
     }
 
-    /// The answer to this message to `hwnd`: by dwData, then by wParam, then by message alone.
+    /// Sets (`Some`) or clears the answer to WM_COPYDATA sent to `hwnd` with dwData `data` and
+    /// data that matches `when`.
+    pub(crate) fn set_matched(
+        &mut self,
+        hwnd: usize,
+        data: u64,
+        when: DataMatch,
+        value: Option<isize>,
+    ) {
+        match value {
+            Some(value) => {
+                let entries = self.matched.entry((hwnd, data)).or_default();
+                match entries.iter_mut().find(|(at, _)| *at == when) {
+                    Some(entry) => entry.1 = value,
+                    None => entries.push((when, value)),
+                }
+            }
+            None => {
+                if let Some(entries) = self.matched.get_mut(&(hwnd, data)) {
+                    entries.retain(|(at, _)| *at != when);
+                    if entries.is_empty() {
+                        self.matched.remove(&(hwnd, data));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The answer to this message to `hwnd`: by dwData and data, then by dwData, then by wParam,
+    /// then by message alone.
     ///
     /// # Safety
     /// `lparam` is the message's own: a COPYDATASTRUCT valid during the call for WM_COPYDATA.
@@ -83,10 +126,19 @@ impl Replies {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.keyed.is_empty() {
+        if !self.keyed.is_empty() || !self.matched.is_empty() {
             if message == WM_COPYDATA && lparam != 0 {
-                // SAFETY: dwData is COPYDATASTRUCT's first field.
-                let data = unsafe { *(lparam as *const usize) } as u64;
+                // SAFETY: WM_COPYDATA's lParam is a COPYDATASTRUCT valid during the call.
+                let copy = unsafe { &*(lparam as *const CopyData) };
+                let data = copy.data as u64;
+                if let Some(entries) = self.matched.get(&(hwnd, data)) {
+                    for (when, value) in entries {
+                        // SAFETY: lpData points to cbData bytes.
+                        if unsafe { copy.u32_at(when.offset) } == Some(when.equals) {
+                            return Some(*value);
+                        }
+                    }
+                }
                 if let Some(value) = self.keyed.get(&(hwnd, message, Key::CopyData(data))) {
                     return Some(*value);
                 }
@@ -105,18 +157,38 @@ impl Replies {
         entries: &[ReplyEntry],
         named: &mut HashMap<String, u32>,
     ) -> Result<(), String> {
+        let key_of = |kind: u32, key: &str| {
+            let key = key
+                .parse::<u64>()
+                .map_err(|_| format!("Reply key \"{key}\" is not a u64"))?;
+            Key::of(kind, key)
+        };
         for entry in entries {
-            let (name, value, key) = match entry {
-                ReplyEntry::Plain(name, value) => (name, *value, None),
+            let (name, value, key, when) = match entry {
+                ReplyEntry::Plain(name, value) => (name, *value, None, None),
                 ReplyEntry::Keyed(name, value, kind, key) => {
-                    let key = key
-                        .parse::<u64>()
-                        .map_err(|_| format!("Reply key \"{key}\" is not a u64"))?;
-                    (name, *value, Key::of(*kind, key)?)
+                    (name, *value, key_of(*kind, key)?, None)
+                }
+                ReplyEntry::Matched(name, value, kind, key, offset, equals) => {
+                    let when = DataMatch {
+                        offset: *offset,
+                        equals: *equals,
+                    };
+                    (name, *value, key_of(*kind, key)?, Some(when))
                 }
             };
             let id = resolve(std::slice::from_ref(name), named)?[0];
-            self.set(hwnd, id, key, Some(value as isize));
+            match (key, when) {
+                (key, None) => self.set(hwnd, id, key, Some(value as isize)),
+                (Some(Key::CopyData(data)), Some(when)) if id == WM_COPYDATA => {
+                    self.set_matched(hwnd, data, when, Some(value as isize));
+                }
+                (_, Some(_)) => {
+                    return Err(
+                        "A reply matched by its data needs WM_COPYDATA and a dwData key".into(),
+                    );
+                }
+            }
         }
         Ok(())
     }

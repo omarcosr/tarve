@@ -203,6 +203,7 @@ export const STYLE_KEYS = [
   "order",
   "visibility",
   "autoFlow",
+  "groupActive",
 ] as const;
 export type StyleKey = (typeof STYLE_KEYS)[number];
 
@@ -512,6 +513,7 @@ export const STYLE_KEY_KINDS = {
   order: "number",
   visibility: "enum",
   autoFlow: "enum",
+  groupActive: "state",
 } as const;
 
 /** The accepted strings of each enum key. */

@@ -75,7 +75,28 @@ func (a *App) syncAutoFocus(requested string) {
 	}
 }
 
-func (a *App) Show()     { a.sendPublic(S{"type": "window", "action": "show"}) }
+// ShowOptions are ShowWith's options.
+type ShowOptions struct {
+	// Activate false shows the window, restoring it if minimized, without taking the
+	// foreground: the app in use keeps the keyboard and a drag in progress in another window
+	// goes on. Windows does that; on macOS showing the window still makes it the key window,
+	// and on X11 restoring a minimized window asks the window manager to activate it.
+	// Nil or true: the window activates when shown, unless its activation says otherwise.
+	Activate *bool
+}
+
+// Show shows the window and restores it if minimized (app.show in TypeScript).
+func (a *App) Show() { a.ShowWith(ShowOptions{}) }
+
+// ShowWith is Show with options (app.show(options) in TypeScript).
+func (a *App) ShowWith(options ShowOptions) {
+	command := S{"type": "window", "action": "show"}
+	if options.Activate != nil && !*options.Activate {
+		command["activate"] = false
+	}
+	a.sendPublic(command)
+}
+
 func (a *App) Hide()     { a.sendPublic(S{"type": "window", "action": "hide"}) }
 func (a *App) Minimize() { a.sendPublic(S{"type": "window", "action": "minimize"}) }
 func (a *App) Activate() { a.sendPublic(S{"type": "window", "action": "activate"}) }

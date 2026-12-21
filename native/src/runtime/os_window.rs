@@ -46,6 +46,76 @@ pub(super) fn show_inactive(window: &Window) {
 #[cfg(not(target_os = "windows"))]
 pub(super) fn show_inactive(_: &Window) {}
 
+/// Restores a minimized window without activating it (`SW_SHOWNOACTIVATE`); winit's
+/// `set_minimized(false)` activates it (`SW_RESTORE`).
+#[cfg(target_os = "windows")]
+pub(super) fn restore_inactive(window: &Window) {
+    if let Some(hwnd) = activation_hwnd(window) {
+        restore_inactive_hwnd(hwnd);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn restore_inactive_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWNOACTIVATE, ShowWindow};
+    // SAFETY: the window handle is live for the window's lifetime.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn restore_inactive(_: &Window) {}
+
+/// `ShowWindow(SW_HIDE)`: hides a window winit takes for hidden, where its `set_visible(false)`
+/// does nothing.
+#[cfg(target_os = "windows")]
+pub(super) fn hide_window(window: &Window) {
+    if let Some(hwnd) = activation_hwnd(window) {
+        // SAFETY: the window handle is live for the window's lifetime.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn hide_window(_: &Window) {}
+
+/// Tells winit a window another program showed shows (`set_visible(true)`), as it is: whether
+/// it was told. Not while that would change the window: winit shows a window that does not
+/// activate (`activates` false) with `SW_SHOWNOACTIVATE`, which restores a minimized or
+/// maximized one.
+#[cfg(target_os = "windows")]
+pub(super) fn take_in_show(window: &Window, activates: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+    let Some(hwnd) = activation_hwnd(window) else {
+        return false;
+    };
+    // SAFETY: the window handle is live for the window's lifetime.
+    let (minimized, maximized) = unsafe { (IsIconic(hwnd) != 0, IsZoomed(hwnd) != 0) };
+    if !activates && (minimized || maximized) {
+        return false;
+    }
+    // winit records a minimize only by its own call or the system menu; minimized otherwise,
+    // the styles it writes as it shows the window would drop WS_MINIMIZE and leave the window
+    // unrestorable. `set_minimized` to the state the window is in records it and changes nothing.
+    window.set_minimized(minimized);
+    window.set_visible(true);
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn take_in_show(window: &Window, _: bool) -> bool {
+    window.set_visible(true);
+    true
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn activation_hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -546,6 +616,9 @@ pub(super) struct WindowOs {
     /// X11: the window manager's state changes are watched (`watch_state`).
     #[cfg(target_os = "linux")]
     pub(super) state_watched: bool,
+    /// The window's icon as decoded, sized again for each DPI the window goes to.
+    #[cfg(target_os = "windows")]
+    icon: Option<image::RgbaImage>,
 }
 
 impl WindowOs {
@@ -565,6 +638,8 @@ impl WindowOs {
             maximize_button_read: None,
             #[cfg(target_os = "linux")]
             state_watched: false,
+            #[cfg(target_os = "windows")]
+            icon: None,
         }
     }
     /// A modal window opened over this one (`opened`) or closed; `closing`: this window is
@@ -773,21 +848,68 @@ pub(super) fn check_max_size(
     Ok(())
 }
 
-/// The window's own icon, title bar and taskbar (Windows) or `_NET_WM_ICON` (X11).
-pub(super) fn set_icon(window: &Window, icons: Option<super::WindowIcons>) -> Result<(), String> {
-    check_icon(window)?;
-    #[cfg(target_os = "windows")]
-    {
-        use winit::platform::windows::WindowExtWindows;
-        let (small, large) = icons.map(|icons| (icons.small, icons.large)).unzip();
-        window.set_window_icon(small);
-        window.set_taskbar_icon(large);
+impl WindowOs {
+    /// The window's own icon: title bar and taskbar at the window's DPI (Windows), or
+    /// `_NET_WM_ICON` (X11).
+    pub(super) fn set_icon(
+        &mut self,
+        window: &Window,
+        icon: Option<image::RgbaImage>,
+    ) -> Result<(), String> {
+        check_icon(window)?;
+        #[cfg(target_os = "windows")]
+        {
+            apply_icon(window, icon.as_ref())?;
+            self.icon = icon;
+        }
+        #[cfg(target_os = "linux")]
+        window.set_window_icon(icon.map(super::window_icon).transpose()?);
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let _ = icon;
+        Ok(())
     }
-    #[cfg(target_os = "linux")]
-    window.set_window_icon(icons.map(|icons| icons.large));
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    let _ = icons;
+
+    /// Windows: the icon sized again for the DPI the window is at now.
+    #[cfg(target_os = "windows")]
+    pub(super) fn resize_icon(&self, window: &Window) -> Result<(), String> {
+        match &self.icon {
+            Some(icon) => apply_icon(window, Some(icon)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Windows: the title bar and taskbar icons made from `icon` at the window's DPI (`icon_sides`).
+#[cfg(target_os = "windows")]
+fn apply_icon(window: &Window, icon: Option<&image::RgbaImage>) -> Result<(), String> {
+    use winit::platform::windows::WindowExtWindows;
+    let (small, large) = match icon {
+        Some(image) => {
+            let [small, large] = icon_sides(window);
+            // From the large icon, not the source: a scaling pass costs what its source does.
+            let large = super::scale_icon(image, large);
+            let small = super::scale_icon(&large, small);
+            (
+                Some(super::window_icon(small)?),
+                Some(super::window_icon(large)?),
+            )
+        }
+        None => (None, None),
+    };
+    window.set_window_icon(small);
+    window.set_taskbar_icon(large);
     Ok(())
+}
+
+/// The title bar's (`SM_CXSMICON`) and the taskbar's and Alt+Tab's (`SM_CXICON`) icon sizes at the
+/// window's DPI: DWM draws the large icon unscaled for a minimized window it has no picture of.
+#[cfg(target_os = "windows")]
+fn icon_sides(window: &Window) -> [u32; 2] {
+    use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXICON, SM_CXSMICON};
+    // winit's factor, which changes as `ScaleFactorChanged` is sent: the icons are made again then.
+    let dpi = (window.scale_factor() * 96.0).round() as u32;
+    [SM_CXSMICON, SM_CXICON].map(|metric| unsafe { GetSystemMetricsForDpi(metric, dpi) } as u32)
 }
 
 /// Whether the window can show an icon of its own: Windows and X11 can; Wayland and macOS show

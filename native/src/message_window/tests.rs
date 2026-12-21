@@ -1,6 +1,8 @@
 use super::payload::{WM_COPYDATA, WM_SETTINGCHANGE};
 use super::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SendMessageW, WM_APP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SMTO_BLOCK, SendMessageTimeoutW, SendMessageW, WM_APP,
+};
 
 type Call = (u32, [u64; threadsafe::ARGS], Vec<u8>);
 
@@ -38,6 +40,118 @@ pub(super) fn until(calls: &mut Vec<Call>, id: u32, done: impl Fn(&[&Call]) -> b
 
 pub(super) fn options(json: serde_json::Value) -> Options {
     serde_json::from_value(json).unwrap()
+}
+
+/// Sends from this thread without handling what is sent to it meanwhile, as a thread busy in a
+/// synchronous call does: the answer, or None when the window took longer than a second.
+pub(super) fn send_blocked(hwnd: usize, message: u32) -> Option<isize> {
+    let mut result = 0usize;
+    // SAFETY: a window of the test, answered on its own thread.
+    let sent =
+        unsafe { SendMessageTimeoutW(hwnd as HWND, message, 0, 0, SMTO_BLOCK, 1000, &mut result) };
+    (sent != 0).then_some(result as isize)
+}
+
+/// The sequence (non-zero: JavaScript's answer is waited for) of message `index` delivered.
+pub(super) fn waited_for(calls: &mut Vec<Call>, id: u32, index: usize) -> u64 {
+    until(calls, id, |mine| mine.len() > index);
+    let call = calls.iter().filter(|call| call.0 == id).nth(index).unwrap();
+    assert_eq!(call.1[0], KIND_MESSAGE);
+    assert_ne!(call.1[4], 0, "waited for: {call:?}");
+    call.1[4]
+}
+
+/// Sends from a thread of its own: its answer once joined.
+fn send_from_thread(hwnd: usize, message: u32, wparam: usize) -> std::thread::JoinHandle<LRESULT> {
+    // SAFETY: a window of the test, answered on its own thread.
+    std::thread::spawn(move || unsafe { SendMessageW(hwnd as HWND, message, wparam, 0) })
+}
+
+#[test]
+fn a_wait_for_javascript_still_answers_what_its_thread_sends_meanwhile() {
+    let _turn = threadsafe::test_turn();
+    let callback = threadsafe::create(8106, 0, u32::MAX, 0).unwrap();
+    let id = open(
+        options(serde_json::json!({
+            "messageOnly": true,
+            "waitReplies": [WM_APP + 2, WM_APP + 4],
+            "replyTimeout": 5000,
+            "replies": [[WM_APP + 3, 77], [WM_APP + 4, 9]],
+        })),
+        callback,
+    )
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_str(&info(id).unwrap()).unwrap();
+    let hwnd = info["hwnd"].as_str().unwrap().parse::<usize>().unwrap();
+    let mut calls = Vec::new();
+    // JavaScript answers the outer message first, then the inner one first.
+    for outer_first in [true, false] {
+        calls.clear();
+        let outer = send_from_thread(hwnd, WM_APP + 2, 1);
+        let outer_sequence = waited_for(&mut calls, 8106, 0);
+        // This thread stands in for JavaScript's, which answers only once its own call returns.
+        assert_eq!(send_blocked(hwnd, WM_APP + 3), Some(77));
+        // Another sender's message waits for its own answer inside the first one's wait.
+        let inner = send_from_thread(hwnd, WM_APP + 4, 3);
+        let inner_sequence = waited_for(&mut calls, 8106, 1);
+        let answers = [(outer_sequence, 42), (inner_sequence, 43)];
+        let order = if outer_first { [0, 1] } else { [1, 0] };
+        for index in order {
+            assert!(reply(id, answers[index].0, answers[index].1));
+        }
+        assert_eq!(inner.join().unwrap(), 43);
+        assert_eq!(outer.join().unwrap(), 42);
+    }
+    assert!(close(id));
+    threadsafe::close(callback);
+    take(&mut calls);
+}
+
+#[test]
+fn past_the_waits_it_nests_a_message_gets_its_table_value_at_once() {
+    let _turn = threadsafe::test_turn();
+    let callback = threadsafe::create(8109, 0, u32::MAX, 0).unwrap();
+    let id = open(
+        options(serde_json::json!({
+            "messageOnly": true,
+            "waitReplies": [WM_APP + 2],
+            "replyTimeout": 5000,
+            "replies": [[WM_APP + 2, 9]],
+        })),
+        callback,
+    )
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_str(&info(id).unwrap()).unwrap();
+    let hwnd = info["hwnd"].as_str().unwrap().parse::<usize>().unwrap();
+    let mut calls = Vec::new();
+    let mut waiting = Vec::new();
+    for index in 0..MAX_WAITS {
+        let sender = send_from_thread(hwnd, WM_APP + 2, index);
+        waiting.push((sender, waited_for(&mut calls, 8109, index)));
+    }
+    assert_eq!(
+        send_from_thread(hwnd, WM_APP + 2, MAX_WAITS)
+            .join()
+            .unwrap(),
+        9,
+        "the table value, while the others still wait"
+    );
+    until(&mut calls, 8109, |mine| mine.len() > MAX_WAITS);
+    let past = calls.iter().filter(|call| call.0 == 8109).nth(MAX_WAITS);
+    assert_eq!(
+        past.unwrap().1[..5],
+        [KIND_MESSAGE, u64::from(WM_APP + 2), MAX_WAITS as u64, 0, 0],
+        "delivered, not waited for"
+    );
+    for (index, (_, sequence)) in waiting.iter().enumerate() {
+        assert!(reply(id, *sequence, 50 + index as i64));
+    }
+    for (index, (sender, _)) in waiting.into_iter().enumerate() {
+        assert_eq!(sender.join().unwrap(), 50 + index as LRESULT);
+    }
+    assert!(close(id));
+    threadsafe::close(callback);
+    take(&mut calls);
 }
 
 #[test]

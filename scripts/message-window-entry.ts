@@ -69,7 +69,10 @@ if (process.platform !== "win32") {
     className: "TarveSmokeTray",
     messageOnly: true,
     messages: [WM_COPYDATA, WM_APP + 1],
-    keyedReplies: [{ message: WM_COPYDATA, dwData: 1, value: 1 }, { message: WM_APP + 2, wParam: 4, value: 3 }],
+    keyedReplies: [
+      { message: WM_COPYDATA, dwData: 1, value: 1 }, { message: WM_APP + 2, wParam: 4, value: 3 },
+      { message: WM_COPYDATA, dwData: 3, when: { offset: 4, equals: 2 }, value: 0x200030 },
+    ],
     children: [{ className: "TarveSmokeNotify", children: [{ className: "TarveSmokeToolbar", windowName: "Smoke", replies: { [WM_APP + 3]: 9 } }] }],
     onMessage(event) { treeEvents.push(event); },
   });
@@ -93,6 +96,29 @@ if (process.platform !== "win32") {
     ],
     events: treeEvents.map(event => event.type === "message" && [event.window.className, event.message, String(event.wParam), event.copyData ? "address" : String(event.lParam), event.copyData ? String(event.copyData.dwData) : null]),
   };
+  // Shell_NotifyIconGetRect's two requests, WM_COPYDATA dwData 3 both, told apart by dwMessage at
+  // offset 4 of their data (1: the position, 2: the size), which lpData addresses in native memory.
+  const kernel32 = openPluginLibrary("kernel32.dll", {
+    LocalAlloc: { args: ["u32", "u64"], returns: "ptr" },
+    LocalFree: { args: ["ptr"], returns: "ptr" },
+    RtlMoveMemory: { args: ["ptr", "buffer", "u64"] },
+  }).symbols;
+  tray.setReply(WM_COPYDATA, 0x140010, { dwData: 3, when: { offset: 4, equals: 1 } });
+  const memory = BigInt(kernel32.LocalAlloc(0, 8) as number | bigint);
+  const getRect = (dwMessage: number) => {
+    const data = new Uint8Array(8);
+    new DataView(data.buffer).setUint32(0, 0x34753423, true);
+    new DataView(data.buffer).setUint32(4, dwMessage, true);
+    kernel32.RtlMoveMemory(memory, data, 8);
+    const request = new Uint8Array(24);
+    const view = new DataView(request.buffer);
+    view.setBigUint64(0, 3n, true);
+    view.setUint32(8, data.length, true);
+    view.setBigUint64(16, memory, true);
+    return Number(sendText(tray.hwnd, WM_COPYDATA, 0, request));
+  };
+  results["getRect"] = [getRect(1), getRect(2), getRect(9)];
+  kernel32.LocalFree(memory);
   tray.dispose();
   // Message ranges with the pixels of the icon they carry (IDI_APPLICATION, a shared system icon),
   // a window kept first of its class, and DWM thumbnails and peek attributes between two of them.

@@ -3,7 +3,7 @@ import { jsx, type BaseProps, type Child, type DragEndEvent, type DragMoveEvent,
 import { Icon, Input, Pressable, Row, Text, View, Column, type IconName } from "./components";
 import { VirtualList, fixedListTypeAhead, revealFixedItem } from "./virtual-list";
 import { theme } from "./theme";
-import { componentPath, currentRenderScope, logicalArrow, renderDirection, requestFocus, scopedState } from "./render-scope";
+import { componentPath, currentRenderScope, logicalArrow, renderDirection, requestFocus, requestRender, scopedState } from "./render-scope";
 import { activeApp } from "./device";
 import { viewport } from "./viewport";
 import { textAdvance } from "./canvas";
@@ -829,9 +829,14 @@ function gridWithColumnFeatures<T>(g: GridFeatures<T>): VNode {
       } : {}),
       ...(column.reorderable ? {
         draggable: true,
-        onDragMove: ({ over: target }: DragMoveEvent) => { ui.drag = { column: column.key, over: target }; },
+        onDragMove: ({ over: target }: DragMoveEvent) => {
+          if (ui.drag?.column === column.key && ui.drag.over === target) return;
+          ui.drag = { column: column.key, over: target };
+          requestRender(scope);
+        },
         onDragEnd: ({ target, cancelled }: DragEndEvent) => {
           ui.drag = undefined;
+          requestRender(scope);
           if (cancelled || !target) return;
           const to = shown.findIndex(other => headId(other.key) === target);
           if (to >= 0) moveColumn(column, to);
@@ -874,6 +879,7 @@ function gridWithColumnFeatures<T>(g: GridFeatures<T>): VNode {
         // Focus went elsewhere: the edit ends rather than stay open in a field without it.
         if (move === "blur") {
           ui.edit = undefined;
+          requestRender(scope);
           say(`${error}. Edit cancelled`, true);
           return;
         }
@@ -883,6 +889,7 @@ function gridWithColumnFeatures<T>(g: GridFeatures<T>): VNode {
         return;
       }
       ui.edit = undefined;
+      requestRender(scope);
       g.onCommit?.({ row: entry.row, index: entry.sourceIndex, key: entry.key, column: column.key, value: edit.value });
       say(`${columnName(column)} changed to ${String(edit.value ?? "")}`);
     }
@@ -899,6 +906,7 @@ function gridWithColumnFeatures<T>(g: GridFeatures<T>): VNode {
   const cancel = (entry: GridEntry<T>, index: number, column: DataGridColumn<T>, at: number) => {
     if (editOf(entry, column)) {
       ui.edit = undefined;
+      requestRender(scope);
       say("Edit cancelled");
     }
     focusCell(index, at);
@@ -909,6 +917,7 @@ function gridWithColumnFeatures<T>(g: GridFeatures<T>): VNode {
       if (ui.edit !== edit) return;
       edit.value = value;
       edit.error = undefined;
+      requestRender(scope);
     };
     const done = (move: DataGridEditMove = "stay") => commit(entry, index, column, at, move);
     const stop = () => cancel(entry, index, column, at);
@@ -1023,6 +1032,7 @@ function gridWithColumnFeatures<T>(g: GridFeatures<T>): VNode {
           if (!edit) return startEdit(cell.entry, cell.index, cell.column, cell.at, text);
           edit.value = String(edit.value ?? "") + text;
           edit.error = undefined;
+          requestRender(scope);
           return;
         }
         fixedListTypeAhead(visible.length, names, index => cellId(visible[index]!, cell.column), list)(event);

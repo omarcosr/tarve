@@ -291,6 +291,33 @@ func TestAnElementsInactiveStyleTakesCSSNames(t *testing.T) {
 	}
 }
 
+func TestAnElementsGroupHoverAndFocusWithinStylesTakeCSSNames(t *testing.T) {
+	s := compiledStyle(func() Child {
+		return Window(Props{"title": "a"}, E("div", Props{"id": "box", "style": S{
+			"groupHover":  S{"backgroundColor": "#eeeeee", "color": "#555555"},
+			"focusWithin": S{"backgroundColor": "#dddddd", "color": "#444444"},
+		}}))
+	}, "box")
+	for state, want := range map[string][2]string{"groupHover": {"#eeeeee", "#555555"}, "focusWithin": {"#dddddd", "#444444"}} {
+		got, _ := s[state].(S)
+		if got["background"] != want[0] || got["foreground"] != want[1] || got["backgroundColor"] != nil || got["color"] != nil {
+			t.Fatalf("%s: %v", state, s[state])
+		}
+	}
+}
+
+func TestAnElementsGroupActiveStyleResolvesAsItsOtherStatesDo(t *testing.T) {
+	s := compiledStyle(func() Child {
+		return Window(Props{"title": "a"}, E("div", Props{"id": "box", "style": S{"background": "var(--primary)",
+			"groupActive": S{"backgroundColor": "#eeeeee", "color": "#555555", "borderColor": "var(--primary)"}}}))
+	}, "box")
+	active, _ := s["groupActive"].(S)
+	if active["background"] != "#eeeeee" || active["foreground"] != "#555555" || active["backgroundColor"] != nil ||
+		s["background"] == "var(--primary)" || active["borderColor"] != s["background"] {
+		t.Fatalf("groupActive: %v, background: %v", s["groupActive"], s["background"])
+	}
+}
+
 func TestSystemAppearanceListenersHearChanges(t *testing.T) {
 	askingSystem(t, map[string]any{"colorScheme": "light"})
 	var seen []SystemAppearanceInfo

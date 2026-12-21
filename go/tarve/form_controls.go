@@ -947,12 +947,13 @@ func selectControl(p Props, at place) Child {
 		return S{"left": label, "right": caret}
 	}
 	setOpen := func(next bool) {
-		if !controlled {
+		if !controlled && next != openSelects[id] {
 			if next {
 				openSelects[id] = true
 			} else {
 				delete(openSelects, id)
 			}
+			at.scope.requestRender()
 		}
 		if onOpenChange != nil {
 			onOpenChange(next)

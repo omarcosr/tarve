@@ -28,7 +28,7 @@ import { createMenuBarController, prepareMenu, toNative as toNativeMenu, withMen
 import { onToastsChange, withToasts } from "./toast";
 import { onStoreChange, trackStoreReads, type StoreReads } from "./store";
 import { AppMenuBar, isMenuRole, menuBarState } from "./menu-bar";
-import { takeFocusRequest, withRenderScope } from "./render-scope";
+import { renderRequested, takeFocusRequest, withRenderScope } from "./render-scope";
 import { abandonOwners, commitOwners, disposeOwners, ownerFailed, type LifecycleHost } from "./lifecycle";
 import { alignDelta, attachRef, detachRef, elementHandle, type ElementHandle, type ElementHost, type ScrollIntoViewOptions } from "./refs";
 import type { Handlers } from "./reconciler/handlers";
@@ -149,13 +149,13 @@ export function appFinished(app: AppHandle): Promise<void> {
 let automationClaimed = false;
 
 export type { TrayAvailability, TrayIconRect, TrayMenuItem, TrayOptions, TrayHandle, TrayPointerEvent } from "./app/tray";
-export type { AppErrorSource, AppErrorEvent, ReportErrorOptions, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, NotificationClick, TaskbarResult, MessageBoxOptions, MessageBoxResult, FocusOptions, AnnounceOptions, PopupMenuOptions } from "./app/types";
+export type { AppErrorSource, AppErrorEvent, ReportErrorOptions, AppOptions, SystemMediaSession, NotifyOptions, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, NotifyResult, NotificationPlace, NotificationClick, TaskbarResult, MessageBoxOptions, MessageBoxResult, FocusOptions, ShowOptions, AnnounceOptions, PopupMenuOptions } from "./app/types";
 export type { AppPerformance, SyncRequestStats } from "./app/performance";
 export type { QuitReason, QuitRequest, RelaunchOptions, SessionEndEvent } from "./app/quit";
-export type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
-import type { TextFieldHandle, WindowFocusChange, WindowChange } from "./app/types";
+export type { TextFieldHandle, WindowFocusChange, WindowChange, AppBarChange, TaskbarState } from "./app/types";
+import type { TextFieldHandle, WindowFocusChange, WindowChange, AppBarChange, TaskbarState } from "./app/types";
 import { createPerformanceMonitor, type AppPerformance } from "./app/performance";
-import type { AppErrorSource, AppErrorEvent, ReportErrorOptions, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, PopupMenuOptions, TaskbarResult } from "./app/types";
+import type { AppErrorSource, AppErrorEvent, ReportErrorOptions, AppOptions, SystemMediaSession, DiagnosticInput, AppJsStats, AppStats, OpenWindowOptions, AppHandle, FocusOptions, ShowOptions, DragOutData, DragOutOptions, DragOutResult, AnnounceOptions, PopupMenuOptions, TaskbarResult } from "./app/types";
 const TASKBAR_PROGRESS_STATES = ["normal", "indeterminate", "error", "paused"] as const;
 const FOCUS_NAVIGATION = new Set<string>(["up", "down", "left", "right", "next", "previous", "activate", "cancel"] satisfies FocusNavigation[]);
 /** Where the taskbar button methods do something: Windows and Linux (crate::taskbar). */
@@ -357,7 +357,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     for (const entry of ordered) {
       let taken: boolean;
       try { taken = entry.handler() === true; } catch (error) { reportError(error, { source: "event-handler", event: "back" }); taken = true; }
-      if (taken) { update(); return true; }
+      if (taken) { handlerRan(); return true; }
     }
     return false;
   }
@@ -628,7 +628,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     update: () => { if (!ended) update(); },
     openMenu: index => {
       const state = menuBarState(APP_MENU_BAR_ID, renderScope);
-      if (index === null) { state.open = null; state.sub = null; app.focus(`${APP_MENU_BAR_ID}-menu-0`); return; }
+      if (index === null) {
+        // A menu that was open closes, under `renderAfterHandlers: false` too.
+        if (state.open !== null || state.sub !== null) { state.open = null; state.sub = null; update(); }
+        app.focus(`${APP_MENU_BAR_ID}-menu-0`);
+        return;
+      }
       state.open = index;
       state.sub = null;
       // Rendered first: the focus goes to an item of the menu this opens.
@@ -668,6 +673,15 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (queued || ended || closing || !committed || !observed) return;
     queued = true;
     queueMicrotask(() => { if (queued) renderQueued(); });
+  }
+
+  const renderAfterHandlers = options.renderAfterHandlers !== false;
+  /** Whether app code a native event ran (a handler, a hotkey) renders after it (`renderAfterHandlers`). */
+  function handlerRenders(): boolean {
+    return renderAfterHandlers || renderRequested(renderScope);
+  }
+  function handlerRan(): void {
+    if (handlerRenders()) update();
   }
 
   /** The handlers holding the `ref` each node holds now, and the handle it was given (one per node while it keeps a ref). */
@@ -1163,6 +1177,21 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     windowEventsSent = wanted;
     sendInternal({ type: "windowEvents", enabled: wanted }, { source: "bridge", event: "windowEvents" });
   }
+  /** `onAppBarChange` listeners; native registers the window with the shell for them only while there are some (`appBarEvents`). */
+  const appBarChangeListeners = new Set<(change: AppBarChange) => void>();
+  let appBarEventsSent = false;
+  function syncAppBarEvents(): void {
+    const wanted = appBarChangeListeners.size > 0 && !ended;
+    if (wanted === appBarEventsSent) return;
+    appBarEventsSent = wanted;
+    sendInternal({ type: "appBarEvents", enabled: wanted }, { source: "bridge", event: "appBarEvents" });
+  }
+  async function requestTaskbarState(set: { autoHide?: boolean; alwaysOnTop?: boolean }): Promise<TaskbarState> {
+    // Native always answers: once the shell has, or each of its messages' 10 s bound passed.
+    const event = await requests.request({ type: "taskbarState", requestId: crypto.randomUUID(), ...set }, null);
+    if (event.type !== "taskbarState") throw reportError(new Error("Unexpected native response"), { source: "request", event: "taskbarState" });
+    return { supported: event.supported, autoHide: event.autoHide, alwaysOnTop: event.alwaysOnTop, ...(event.error ? { error: event.error } : {}) };
+  }
   /** The content zoom, as `zoom` events report it. */
   let zoomFactor = 1;
   const zoomListeners = new Set<(zoom: number) => void>();
@@ -1301,6 +1330,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         try { listener(change); } catch (error) { reportError(error, { source: "listener", event: "windowChange" }); }
       }
     }
+    if (event.type === "appBarChange") {
+      const change: AppBarChange = { change: event.change };
+      for (const listener of [...appBarChangeListeners]) {
+        try { listener(change); } catch (error) { reportError(error, { source: "listener", event: "appBarChange" }); }
+      }
+    }
     if (event.type === "zoom" && event.zoom !== zoomFactor) {
       zoomFactor = event.zoom;
       for (const listener of [...zoomListeners]) {
@@ -1328,7 +1363,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const own = target !== undefined && focusEscape(committed, target) ? committed.handlers.get(target)?.onEscape : undefined;
       const item = own ? [target!, own] as const : topEscape(committed);
       if (item) {
-        if (invokeHandler("escape", item[0], item[1])) update();
+        if (invokeHandler("escape", item[0], item[1])) handlerRan();
       } else runBackHandlers(true);
     }
 
@@ -1338,7 +1373,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const overlay = topEscape(committed);
       if (overlay) {
         backTaken = true;
-        if (invokeHandler("back", overlay[0], overlay[1])) update();
+        if (invokeHandler("back", overlay[0], overlay[1])) handlerRan();
       } else backTaken = runBackHandlers();
       if (backTaken) sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest:back", targetId: committed.document.root.id });
     }
@@ -1366,7 +1401,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         if (!succeeded) {
           if (!decided) sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest", targetId });
         } else if (!decided && defaultPrevented) {
-          if (sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest", targetId })) update();
+          if (sendInternal({ type: "cancelCloseRequest" }, { source: "bridge", event: "cancelCloseRequest", targetId })) handlerRan();
         } else if (!decided) {
           closeWindow();
         }
@@ -1388,12 +1423,12 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
           try { listener(click); ran = true; } catch (error) { reportError(error, { source: "listener", event: "notificationClick" }); }
         }
       }
-      if (ran) update();
+      if (ran) handlerRan();
     }
 
     if (!ended && event.type === "menu") {
       const handler = menus.handler(event.id);
-      if (handler && invokeHandler("menu", event.id, handler)) update();
+      if (handler && invokeHandler("menu", event.id, handler)) handlerRan();
     }
 
     if (!ended && event.type === "thumbnailButton") {
@@ -1402,7 +1437,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       for (const listener of thumbnails.listeners()) {
         try { listener(event.id); ran = true; } catch (error) { reportError(error, { source: "listener", event: "thumbnailButton" }); }
       }
-      if (ran) update();
+      if (ran) handlerRan();
     }
 
     if (!ended && event.type === "systemMedia" && systemMediaAction) {
@@ -1418,7 +1453,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         try { handler(); } catch (error) { reportError(error, { source: "event-handler", event: `media:${event.event}`, targetId: event.id }); }
       }
       // The position alone (a bound `time` signal) updates its nodes without a render.
-      if (handler || !quietMediaEvent(event.event, request, event.id, renderScope)) update();
+      if ((handler && handlerRenders()) || !quietMediaEvent(event.event, request, event.id, renderScope)) update();
     }
 
     if (!ended && event.type === "shortcut") {
@@ -1435,11 +1470,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
             reportError(error, { source: "hotkey", event: event.shortcut });
           }
         }
-        if (succeeded) update();
+        if (succeeded) handlerRan();
       }
     }
 
-    if (!ended && event.type === "globalHotkeyPress" && globalHotkeys.press(event)) update();
+    if (!ended && event.type === "globalHotkeyPress" && globalHotkeys.press(event)) handlerRan();
 
     requests.settle(event);
     if (!ended && (event.type === "position" || event.type === "speech")) device[event.type](event);
@@ -1502,8 +1537,9 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         if (event.type === "motionComplete") update();
         else restoreCommitted();
       }
-      // A producer's `frame` is its clock, as a frame callback is: it renders nothing by itself.
-      else if ((handled && !(event.type === "surface" && event.event === "frame")) || optimisticEdit) update();
+      // A producer's `frame` is its clock, as a frame callback is: it renders nothing by itself. An
+      // edit renders under `renderAfterHandlers: false` too: a controlled field shows what its handler kept.
+      else if ((handled && !(event.type === "surface" && event.event === "frame") && handlerRenders()) || optimisticEdit) update();
     }
   }
 
@@ -1724,7 +1760,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       childLifecycles.set(childBridge, lifecycle);
       return createApp(windowView, {
         debug: options.debug, renderer: options.renderer, componentAdapters: options.componentAdapters,
-        onError: options.onError, maxFps: options.maxFps, msaa: options.msaa, textRendering: options.textRendering, lowPower: options.lowPower, ...rest,
+        onError: options.onError, maxFps: options.maxFps, msaa: options.msaa, textRendering: options.textRendering, lowPower: options.lowPower,
+        renderAfterHandlers: options.renderAfterHandlers, ...rest,
         ...(rememberWindow ? { rememberWindow: rememberWindow === true ? id : rememberWindow } : {}),
         bridge: childBridge,
       });
@@ -1786,8 +1823,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const y = axis(position.y, "y");
       if (!ended) sendAfterRender({ type: "scrollTo", id, ...(x !== undefined ? { x } : {}), ...(y !== undefined ? { y } : {}), ...(position.smooth ? { smooth: true } : {}) });
     },
-    show(): void {
-      if (!ended) sendPublic({ type: "window", action: "show" });
+    show(options?: ShowOptions): void {
+      if (!ended) sendPublic({ type: "window", action: "show", ...(options?.activate === false ? { activate: false } : {}) });
     },
     hide(): void {
       if (!ended) sendPublic({ type: "window", action: "hide" });
@@ -1872,6 +1909,23 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (overlap !== undefined && !(typeof overlap === "number" && Number.isFinite(overlap) && overlap >= 0)) throw new RangeError("appBar overlap must be a number of 0 or more");
       if (!ended) sendPublic({ type: "appBar", edge, ...(size !== undefined ? { size } : {}), ...(overlap !== undefined ? { overlap } : {}) });
     },
+    onAppBarChange(listener: (change: AppBarChange) => void): () => void {
+      appBarChangeListeners.add(listener);
+      syncAppBarEvents();
+      return () => {
+        appBarChangeListeners.delete(listener);
+        syncAppBarEvents();
+      };
+    },
+    taskbarState(): Promise<TaskbarState> {
+      return requestTaskbarState({});
+    },
+    setTaskbarState(state: { autoHide?: boolean; alwaysOnTop?: boolean }): Promise<TaskbarState> {
+      const { autoHide, alwaysOnTop } = state;
+      if (autoHide !== undefined && typeof autoHide !== "boolean") throw new TypeError("setTaskbarState autoHide must be a boolean");
+      if (alwaysOnTop !== undefined && typeof alwaysOnTop !== "boolean") throw new TypeError("setTaskbarState alwaysOnTop must be a boolean");
+      return requestTaskbarState({ ...(autoHide !== undefined ? { autoHide } : {}), ...(alwaysOnTop !== undefined ? { alwaysOnTop } : {}) });
+    },
     setTaskbarProgress(progress: number | null, progressOptions: { state?: TaskbarProgressState } = {}): TaskbarResult {
       const { state = "normal" } = progressOptions;
       if (!(TASKBAR_PROGRESS_STATES as readonly unknown[]).includes(state)) throw new RangeError(`setTaskbarProgress state must be one of ${TASKBAR_PROGRESS_STATES.join(", ")}`);
@@ -1953,7 +2007,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (event.type !== "popupMenu") throw reportError(new Error("Unexpected native popup menu response"), { source: "request", event: "popupMenu" });
       if (event.error !== undefined) throw new Error(event.error);
       const handler = event.id === null ? undefined : handlers.get(event.id);
-      if (handler && invokeHandler("popupMenu", event.id!, handler)) update();
+      if (handler && invokeHandler("popupMenu", event.id!, handler)) handlerRan();
       return event.id;
     },
     editAction(action: EditMenuAction): void {

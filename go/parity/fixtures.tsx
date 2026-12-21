@@ -144,6 +144,7 @@ export const fixtures: Record<string, () => unknown> = {
         <View style={{ textDirection: "ltr", insetInlineStart: 3 }}><Text>ltr</Text></View>
         <Text>a <span style={{ rtl: { fontWeight: 700 }, ltr: { fontStyle: "italic" }, paddingInlineStart: 6 }}>b</span></Text>
         <View style={{ width: 10, height: 10, hover: { marginInlineEnd: 3, borderEndEndRadius: 4 } }} />
+        <View style={{ width: 10, height: 10, groupActive: { marginInlineEnd: 3, borderEndEndRadius: 4 } }} />
       </View>
       <div dir="rtl" style={{ display: "flex" }}><span>html</span></div>
       <View style={{ marginInlineStart: 5, ltr: { opacity: 0.5 } }} />

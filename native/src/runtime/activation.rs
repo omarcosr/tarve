@@ -433,6 +433,90 @@ mod tests {
         }
     }
 
+    /// `show()` of a minimized `never` window, as `unpark` does it: `SW_SHOWNA`,
+    /// `restore_inactive`, then winit's `set_visible` (`SW_SHOW` once it was hidden) and
+    /// `set_minimized(false)` (nothing left to restore).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn showing_a_minimized_never_window_does_not_activate_it() {
+        use crate::runtime::os_window::restore_inactive_hwnd;
+        use windows_sys::Win32::Foundation::HWND;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetActiveWindow() -> HWND;
+            fn SetActiveWindow(hwnd: HWND) -> HWND;
+        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsIconic, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+            SW_SHOWNA, ShowWindow, WS_OVERLAPPEDWINDOW,
+        };
+        // A window station without a display (a service's, as over ssh) activates every window
+        // minimized or restored.
+        if !crate::runtime::os_window_tests::interactive_window_station() {
+            return;
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let create = || unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                50,
+                50,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let (other, never) = (create(), create());
+        platform::install_hwnd(never, WindowActivation::Never);
+        unsafe {
+            ShowWindow(other, SW_SHOW);
+            ShowWindow(never, SW_SHOWNA);
+            ShowWindow(never, SW_MINIMIZE);
+            SetActiveWindow(other);
+            // Control: restored by winit (`SW_RESTORE`), as `show()` did, it activates.
+            ShowWindow(never, SW_SHOWNA);
+            ShowWindow(never, SW_RESTORE);
+            let restored_activates = GetActiveWindow() == never;
+
+            ShowWindow(never, SW_MINIMIZE);
+            SetActiveWindow(other);
+            ShowWindow(never, SW_SHOWNA);
+            restore_inactive_hwnd(never);
+            let minimized = (GetActiveWindow() == other, IsIconic(never) != 0);
+
+            ShowWindow(never, SW_MINIMIZE);
+            ShowWindow(never, SW_HIDE);
+            SetActiveWindow(other);
+            ShowWindow(never, SW_SHOWNA);
+            restore_inactive_hwnd(never);
+            ShowWindow(never, SW_SHOW);
+            let hidden = (GetActiveWindow() == other, IsIconic(never) != 0);
+            for hwnd in [other, never] {
+                DestroyWindow(hwnd);
+            }
+            assert!(
+                restored_activates,
+                "winit's restore activates a never window"
+            );
+            assert_eq!(
+                minimized,
+                (true, false),
+                "(still active, minimized) after minimize()"
+            );
+            assert_eq!(
+                hidden,
+                (true, false),
+                "(still active, minimized) after minimize() and hide()"
+            );
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn a_capture_taken_by_another_window_loses_the_press_and_its_own_release_does_not() {

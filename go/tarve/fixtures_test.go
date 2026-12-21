@@ -150,7 +150,8 @@ var fixtures = map[string]func() Child{
 				RadioGroup(Props{"value": "a", "orientation": "horizontal", "options": []RadioOption{{Value: "a", Label: "A"}, {Value: "b", Label: "B"}}}),
 				View(Props{"style": S{"textDirection": "ltr", "insetInlineStart": 3}}, Text(nil, "ltr")),
 				Text(nil, "a ", E("span", Props{"style": S{"rtl": S{"fontWeight": 700}, "ltr": S{"fontStyle": "italic"}, "paddingInlineStart": 6}}, "b")),
-				View(Props{"style": S{"width": 10, "height": 10, "hover": S{"marginInlineEnd": 3, "borderEndEndRadius": 4}}})),
+				View(Props{"style": S{"width": 10, "height": 10, "hover": S{"marginInlineEnd": 3, "borderEndEndRadius": 4}}}),
+				View(Props{"style": S{"width": 10, "height": 10, "groupActive": S{"marginInlineEnd": 3, "borderEndEndRadius": 4}}})),
 			E("div", Props{"dir": "rtl", "style": S{"display": "flex"}}, E("span", nil, "html")),
 			View(Props{"style": S{"marginInlineStart": 5, "ltr": S{"opacity": 0.5}}}))
 	},

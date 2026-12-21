@@ -174,14 +174,14 @@ func canonicalizeIntrinsicStyle(style S) S {
 }
 
 // intrinsicStates are the state styles an HTML element's style may give in CSS terms.
-var intrinsicStates = append(append([]string{}, stateKeys...), "inactive")
+var intrinsicStates = append(append([]string{}, stateKeys...), "groupHover", "groupActive", "focusWithin", "inactive")
 
 func hasAliases(style S) bool {
 	for k, v := range style {
 		switch k {
 		case "flexDirection", "backgroundColor", "color", "borderRadius", "alignItems", "justifyContent", "objectFit", "flexWrap", "gridAutoFlow", "dark", "contrastMore", "forcedColors", "notForcedColors":
 			return true
-		case "hover", "focus", "focusVisible", "active", "disabled", "inactive":
+		case "hover", "focus", "focusVisible", "active", "disabled", "groupHover", "groupActive", "focusWithin", "inactive":
 			if m, ok := asMap(v); ok && (m["backgroundColor"] != nil || m["color"] != nil) {
 				return true
 			}

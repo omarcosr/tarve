@@ -406,6 +406,212 @@ fn on_context_menu_of_selected_text_can_keep_the_menu_keys_menu_shut() {
     assert_eq!(enabled(&mut tree), ["copy", "selectAll"]);
 }
 
+/// A 640×480 window holding pressable "outer", with `onContextMenu`, around a view around
+/// pressable "inner" at the top left, with `onContextMenu` too when `inner_handles`.
+fn nested_pressables(inner_handles: bool) -> Tree {
+    let mut inner = node(
+        "inner",
+        "pressable",
+        json!({"width":60,"height":30}),
+        vec![],
+    );
+    if inner_handles {
+        inner.pointer_handlers = CONTEXT_MENU;
+    }
+    let slot = node(
+        "slot",
+        "view",
+        json!({"width":100,"height":50}),
+        vec![inner],
+    );
+    let mut outer = node(
+        "outer",
+        "pressable",
+        json!({"width":200,"height":80}),
+        vec![slot],
+    );
+    outer.pointer_handlers = CONTEXT_MENU;
+    let mut tree = Tree::new(root(vec![outer]));
+    tree.compute(640.0, 480.0).unwrap();
+    tree
+}
+
+#[test]
+fn a_secondary_press_reaches_the_nearest_node_holding_it_with_on_context_menu() {
+    let mut tree = nested_pressables(false);
+    assert_eq!(
+        secondary_click(&mut tree, 20.0, 15.0),
+        vec![json!({"type":"context", "id":"outer", "x":20.0, "y":15.0})]
+    );
+    assert_eq!(tree.edit_menu_snapshot(), Value::Null);
+
+    // A node's own handler wins over the ones around it.
+    let mut own = nested_pressables(true);
+    assert_eq!(
+        secondary_click(&mut own, 20.0, 15.0),
+        vec![json!({"type":"context", "id":"inner", "x":20.0, "y":15.0})]
+    );
+}
+
+#[test]
+fn a_secondary_press_on_a_label_or_the_padding_of_a_view_with_on_context_menu_reaches_it() {
+    let label: Node = serde_json::from_value(json!({
+        "id":"label", "kind":"text", "text":"Clock",
+        "style":{"fontSize":14,"width":100,"height":20}, "children":[]
+    }))
+    .unwrap();
+    let button = node(
+        "button",
+        "pressable",
+        json!({"width":100,"height":30}),
+        vec![],
+    );
+    let mut slot = node(
+        "slot",
+        "view",
+        json!({"width":200,"height":100,"padding":10}),
+        vec![label, button],
+    );
+    slot.pointer_handlers = CONTEXT_MENU;
+    let mut tree = Tree::new(root(vec![slot]));
+    tree.compute(640.0, 480.0).unwrap();
+    let slot = tree.entries["slot"].rect;
+    let points = [
+        tree.entries["label"].rect.center(),
+        (slot.x0 + 5.0, slot.y0 + 5.0).into(),
+        tree.entries["button"].rect.center(),
+    ];
+    for at in points {
+        assert_eq!(
+            secondary_click(&mut tree, at.x, at.y),
+            vec![json!({"type":"context", "id":"slot", "x":at.x, "y":at.y})],
+            "at {at:?}"
+        );
+    }
+}
+
+#[test]
+fn the_menu_key_reaches_the_nearest_node_holding_the_focused_one_with_on_context_menu() {
+    for (inner_handles, target) in [(false, "outer"), (true, "inner")] {
+        let mut tree = nested_pressables(inner_handles);
+        let _ = tree.focus("inner");
+        // At the focused node's centre, whichever node gets it.
+        let centre = tree.entries["inner"].rect.center();
+        assert_eq!(
+            tree.key("ContextMenu"),
+            vec![json!({"type":"context", "id":target, "x":centre.x, "y":centre.y})]
+        );
+    }
+}
+
+#[test]
+fn assistive_technologys_context_menu_action_reaches_the_nearest_node_with_on_context_menu() {
+    for (inner_handles, target) in [(false, "outer"), (true, "inner")] {
+        let tree = nested_pressables(inner_handles);
+        let centre = tree.entries["inner"].rect.center();
+        assert_eq!(
+            tree.accessibility_context("inner"),
+            vec![json!({"type":"context", "id":target, "x":centre.x, "y":centre.y})]
+        );
+    }
+}
+
+#[test]
+fn a_secondary_press_in_a_portal_layer_does_not_reach_the_nodes_holding_the_layer() {
+    let item = node(
+        "item",
+        "pressable",
+        json!({"width":200,"height":40}),
+        vec![],
+    );
+    let mut layer = node(
+        "layer",
+        "view",
+        json!({"position":"absolute","top":40,"left":0,"width":200,"height":40}),
+        vec![item],
+    );
+    layer.portal = true;
+    let mut trigger = node(
+        "trigger",
+        "pressable",
+        json!({"width":200,"height":30}),
+        vec![layer],
+    );
+    trigger.pointer_handlers = CONTEXT_MENU;
+    let mut tree = Tree::new(root(vec![trigger]));
+    tree.compute(640.0, 480.0).unwrap();
+    assert_eq!(
+        secondary_click(&mut tree, 20.0, 55.0),
+        vec![json!({"type":"context", "id":"item", "x":20.0, "y":55.0})]
+    );
+}
+
+#[test]
+fn a_context_menu_in_a_modal_does_not_reach_the_nodes_holding_the_modal() {
+    let button = node(
+        "button",
+        "pressable",
+        json!({"width":100,"height":30}),
+        vec![],
+    );
+    let mut dialog = node(
+        "dialog",
+        "view",
+        json!({"width":200,"height":60}),
+        vec![button],
+    );
+    dialog.modal = true;
+    let mut card = node(
+        "card",
+        "view",
+        json!({"width":300,"height":100}),
+        vec![dialog],
+    );
+    card.pointer_handlers = CONTEXT_MENU;
+    let mut tree = Tree::new(root(vec![card]));
+    tree.compute(640.0, 480.0).unwrap();
+    assert_eq!(
+        secondary_click(&mut tree, 20.0, 15.0),
+        vec![json!({"type":"context", "id":"button", "x":20.0, "y":15.0})]
+    );
+    let _ = tree.focus("button");
+    assert_eq!(tree.key("ContextMenu")[0]["id"], "button");
+    assert_eq!(tree.accessibility_context("button")[0]["id"], "button");
+}
+
+#[test]
+fn a_field_keeps_its_event_and_menu_inside_a_node_with_on_context_menu() {
+    let mut input = node(
+        "field",
+        "input",
+        json!({"width":240,"height":40,"fontSize":14,"userSelect":"text"}),
+        vec![],
+    );
+    input.extra_mut().value = Some("hello".into());
+    let mut card = node(
+        "card",
+        "pressable",
+        json!({"width":300,"height":100}),
+        vec![input],
+    );
+    card.pointer_handlers = CONTEXT_MENU;
+    let mut tree = Tree::new(root(vec![card]));
+    tree.compute(640.0, 480.0).unwrap();
+    assert_eq!(
+        secondary_click(&mut tree, 200.0, 20.0),
+        vec![json!({"type":"context", "id":"field", "x":200.0, "y":20.0})]
+    );
+    assert_eq!(tree.edit_menu_snapshot()["target"], "field");
+
+    tree.escape();
+    let events = tree.key("ContextMenu");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], "field");
+    assert!(events[0]["seq"].is_null(), "the card cannot hold its menu");
+    assert_eq!(tree.edit_menu_snapshot()["target"], "field");
+    assert_eq!(tree.accessibility_context("field")[0]["id"], "field");
+}
+
 #[test]
 fn a_diffs_select_all_is_disabled_as_ctrl_a_selects_nothing_there() {
     let mut diff = node(

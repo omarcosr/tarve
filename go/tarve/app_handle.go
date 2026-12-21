@@ -284,7 +284,9 @@ type AppBarOptions struct {
 }
 
 // AppBar docks the window to a screen edge ("top", "bottom", "left" or "right") as a Windows
-// AppBar, reserving that space; "" releases it (released on close too).
+// AppBar, reserving that space; "" gives the space back and releases the AppBar, which stays
+// registered with the shell, reserving nothing, while OnAppBarChange listeners are registered
+// (released on close too).
 func (a *App) AppBar(edge string, options ...AppBarOptions) {
 	var e any = jsonNull{}
 	switch edge {
@@ -312,6 +314,106 @@ func (a *App) AppBar(edge string, options ...AppBarOptions) {
 	if !a.ended {
 		a.sendPublic(command)
 	}
+}
+
+// AppBarChange is what the shell told the window's AppBar (OnAppBarChange): Change is
+// "fullscreenOpen" or "fullscreenClose" (a full-screen app opened or closed), "taskbarState" (the
+// taskbar's auto-hide or always-on-top state changed), "position" (the taskbar or another AppBar
+// moved; a docked bar has docked again by then), "arrangeStart" or "arrangeEnd" (the user is about
+// to cascade, tile or minimize every window, or did).
+type AppBarChange struct {
+	Change string
+}
+
+// OnAppBarChange calls listener with what the shell tells AppBars (Windows). The shell tells only
+// AppBars: while a listener is registered, a window AppBar has not docked registers as an AppBar
+// that reserves no space (AppBar("") keeps that registration), let go as the last listener goes or
+// the window closes. Without Explorer's taskbar (the app started before it, Explorer restarting) an
+// error says so, and the window registers once the taskbar starts. Elsewhere it is never called: Linux, macOS and Android report an error as a
+// listener registers. The returned func removes the listener.
+func (a *App) OnAppBarChange(listener func(AppBarChange)) func() {
+	entry := &listener
+	a.appBarChangeListeners = append(a.appBarChangeListeners, entry)
+	a.syncAppBarEvents()
+	return func() {
+		for i, l := range a.appBarChangeListeners {
+			if l == entry {
+				a.appBarChangeListeners = append(a.appBarChangeListeners[:i:i], a.appBarChangeListeners[i+1:]...)
+				a.syncAppBarEvents()
+				break
+			}
+		}
+	}
+}
+
+func (a *App) syncAppBarEvents() {
+	wanted := len(a.appBarChangeListeners) > 0 && !a.ended
+	if wanted == a.appBarEventsSent {
+		return
+	}
+	a.appBarEventsSent = wanted
+	a.sendInternal(S{"type": "appBarEvents", "enabled": wanted})
+}
+
+// appBarEvent runs the listeners of an appBarChange event.
+func (a *App) appBarEvent(ev map[string]any) {
+	change := AppBarChange{}
+	change.Change, _ = ev["change"].(string)
+	for _, l := range append([]*func(AppBarChange){}, a.appBarChangeListeners...) {
+		a.invoke("appBarChange", "", func() { (*l)(change) })
+	}
+}
+
+// TaskbarState is the taskbar's state (Windows). AlwaysOnTop is what the shell answers: since
+// Windows 7 the taskbar is always on top, and Explorer neither reports nor takes it (false).
+// Supported is false off Windows; Error says the shell did not answer (no taskbar, or Explorer
+// hung), the state then false.
+type TaskbarState struct {
+	Supported, AutoHide, AlwaysOnTop bool
+	Error                            string
+}
+
+// TaskbarStateChange is what SetTaskbarState sets; a nil field keeps its value.
+type TaskbarStateChange struct {
+	AutoHide, AlwaysOnTop *bool
+}
+
+// TaskbarState reads the taskbar's auto-hide and always-on-top state (ABM_GETSTATE) from
+// Explorer's taskbar, even when the app hosts a Shell_TrayWnd of its own. Explorer takes 90–500 ms
+// to answer while it is busy: native asks it on a thread of its own, and this blocks until it
+// answers, so call it from a goroutine.
+func (a *App) TaskbarState() (TaskbarState, error) {
+	return a.taskbarState(TaskbarStateChange{})
+}
+
+// SetTaskbarState sets the taskbar's auto-hide and always-on-top state (ABM_SETSTATE) and returns
+// the state read back, as TaskbarState reaches it; nothing is set when the taskbar already is so.
+// It changes no window's z-order. It blocks until Explorer answers: call it from a goroutine.
+func (a *App) SetTaskbarState(change TaskbarStateChange) (TaskbarState, error) {
+	return a.taskbarState(change)
+}
+
+func (a *App) taskbarState(change TaskbarStateChange) (TaskbarState, error) {
+	command := S{"type": "taskbarState"}
+	if change.AutoHide != nil {
+		command["autoHide"] = *change.AutoHide
+	}
+	if change.AlwaysOnTop != nil {
+		command["alwaysOnTop"] = *change.AlwaysOnTop
+	}
+	// Native always answers: once the shell has, or each of its messages' 10 s bound passed.
+	ev, err := a.Request(command, 0)
+	if err != nil {
+		return TaskbarState{}, err
+	}
+	if ev["type"] != "taskbarState" {
+		err := errors.New("tarve: unexpected native response")
+		a.reportError("request:taskbarState", err)
+		return TaskbarState{}, err
+	}
+	state := TaskbarState{Supported: ev["supported"] == true, AutoHide: ev["autoHide"] == true, AlwaysOnTop: ev["alwaysOnTop"] == true}
+	state.Error, _ = ev["error"].(string)
+	return state, nil
 }
 
 // Rect is a rectangle in screen px.
@@ -629,7 +731,7 @@ func (a *App) runBackHandlers(fromEscape bool) bool {
 			taken = true
 		}
 		if taken {
-			a.Update()
+			a.handlerRan()
 			return true
 		}
 	}
@@ -681,7 +783,7 @@ func (a *App) escape(ev map[string]any) {
 		return
 	}
 	if a.invoke("escape", id, a.committed.Handlers[id]["onEscape"].(func())) {
-		a.Update()
+		a.handlerRan()
 	}
 }
 
@@ -695,7 +797,7 @@ func (a *App) androidBack() bool {
 	if id := topEscape(a.committed); id != "" {
 		taken = true
 		if a.invoke("back", id, a.committed.Handlers[id]["onEscape"].(func())) {
-			a.Update()
+			a.handlerRan()
 		}
 	} else {
 		taken = a.runBackHandlers(false)
@@ -706,9 +808,9 @@ func (a *App) androidBack() bool {
 	return taken
 }
 
-// collectInBackground: the window went to the background; a full collection while nothing can be
-// seen gives the heap back to the system, then native frees its own pages (releaseMemory).
-// Windows hidden together share one collection.
+// collectInBackground: nothing of the app can be seen any more (background); a full collection
+// gives the heap back to the system, then native frees its own pages (releaseMemory).
+// Several background events before it runs share one collection.
 func (a *App) collectInBackground() {
 	loop := a.loop()
 	if loop.perf.collecting {

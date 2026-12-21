@@ -1,5 +1,5 @@
 use super::payload::{CopyData, WM_COPYDATA};
-use super::tests::{options, take, until};
+use super::tests::{options, send_blocked, take, until, waited_for};
 use super::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GWL_EXSTYLE, GetMessageW, GetWindowLongPtrW, HWND_BOTTOM, IDI_APPLICATION,
@@ -30,8 +30,12 @@ fn first(class: &str) -> usize {
 /// the place.
 const TAKE_PLACE: u32 = WM_APP + 9;
 
-/// The stand-in shell: its tray answers WM_APP + n with 100 + n (but `TAKE_PLACE`), its band with
-/// 200 + n, and WM_COPYDATA with ten times dwData.
+/// To the stand-in: sets `HELD`, answered 1 once the test clears it, at most 10 s later.
+const HOLD: u32 = WM_APP + 10;
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// The stand-in shell: its tray answers WM_APP + n with 100 + n (but `TAKE_PLACE` and `HOLD`), its
+/// band with 200 + n, and WM_COPYDATA with ten times dwData.
 unsafe extern "system" fn twin_proc(
     hwnd: HWND,
     message: u32,
@@ -77,6 +81,14 @@ unsafe extern "system" fn twin_proc(
                 0
             }
         },
+        HOLD => {
+            HELD.store(true, Ordering::SeqCst);
+            let start = Instant::now();
+            while HELD.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            1
+        }
         _ if (WM_APP..WM_APP + 16).contains(&message) => {
             (if tray { 100 } else { 200 }) + (message - WM_APP) as LRESULT
         }
@@ -266,6 +278,102 @@ fn forwards_to_the_twin_reads_icons_and_keeps_its_window_first() {
     threadsafe::close(callback);
     take(&mut calls);
     send(taker, WM_CLOSE, 0, 0);
+    // SAFETY: the stand-in's thread.
+    unsafe { PostThreadMessageW(twin_thread, WM_QUIT, 0, 0) };
+    twin.join().unwrap();
+}
+
+#[test]
+fn a_wait_for_javascript_inside_a_forward_still_answers_what_its_thread_sends_meanwhile() {
+    let _turn = threadsafe::test_turn();
+    let (twin, twin_thread, _, _) = stand_in("TarveHoldTestTray", "TarveHoldTestBand");
+    let callback = threadsafe::create(8107, 0, u32::MAX, 0).unwrap();
+    let id = open(
+        options(serde_json::json!({
+            "className": "TarveHoldTestTray",
+            "messageOnly": true,
+            "waitReplies": [WM_APP + 2],
+            "replyTimeout": 5000,
+            "replies": [[WM_APP + 3, 77]],
+            "forward": { "messages": [HOLD], "timeout": 10_000 },
+        })),
+        callback,
+    )
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_str(&info(id).unwrap()).unwrap();
+    let top = info["hwnd"].as_str().unwrap().parse::<usize>().unwrap();
+    // The window's thread forwards HOLD and handles what is sent to it while the twin holds it.
+    let forward = std::thread::spawn(move || send(top, HOLD, 0, 0));
+    for _ in 0..500 {
+        if HELD.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        HELD.load(Ordering::SeqCst),
+        "the twin got the forwarded message"
+    );
+    let sender = std::thread::spawn(move || send(top, WM_APP + 2, 0, 0));
+    let mut calls = Vec::new();
+    let sequence = waited_for(&mut calls, 8107, 0);
+    // This thread stands in for JavaScript's, which answers only once its own call returns.
+    assert_eq!(send_blocked(top, WM_APP + 3), Some(77));
+    assert!(reply(id, sequence, 42));
+    assert_eq!(sender.join().unwrap(), 42);
+    HELD.store(false, Ordering::SeqCst);
+    assert_eq!(forward.join().unwrap(), 1, "the twin's answer");
+    assert!(close(id));
+    threadsafe::close(callback);
+    take(&mut calls);
+    // SAFETY: the stand-in's thread.
+    unsafe { PostThreadMessageW(twin_thread, WM_QUIT, 0, 0) };
+    twin.join().unwrap();
+}
+
+#[test]
+fn a_forward_inside_a_wait_for_javascript_still_answers_what_its_thread_sends_meanwhile() {
+    let _turn = threadsafe::test_turn();
+    let (twin, twin_thread, _, _) = stand_in("TarveHeldTestTray", "TarveHeldTestBand");
+    let callback = threadsafe::create(8108, 0, u32::MAX, 0).unwrap();
+    let id = open(
+        options(serde_json::json!({
+            "className": "TarveHeldTestTray",
+            "messageOnly": true,
+            "waitReplies": [WM_APP + 2],
+            "replyTimeout": 5000,
+            "replies": [[WM_APP + 3, 77]],
+            "forward": { "messages": [HOLD], "timeout": 10_000 },
+        })),
+        callback,
+    )
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_str(&info(id).unwrap()).unwrap();
+    let top = info["hwnd"].as_str().unwrap().parse::<usize>().unwrap();
+    let sender = std::thread::spawn(move || send(top, WM_APP + 2, 0, 0));
+    let mut calls = Vec::new();
+    let sequence = waited_for(&mut calls, 8108, 0);
+    // The window's thread forwards HOLD inside the wait, and the twin holds it.
+    let forward = std::thread::spawn(move || send(top, HOLD, 0, 0));
+    for _ in 0..500 {
+        if HELD.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        HELD.load(Ordering::SeqCst),
+        "the twin got the forwarded message"
+    );
+    // This thread stands in for JavaScript's, which answers only once its own call returns.
+    assert_eq!(send_blocked(top, WM_APP + 3), Some(77));
+    HELD.store(false, Ordering::SeqCst);
+    assert_eq!(forward.join().unwrap(), 1, "the twin's answer");
+    assert!(reply(id, sequence, 42));
+    assert_eq!(sender.join().unwrap(), 42);
+    assert!(close(id));
+    threadsafe::close(callback);
+    take(&mut calls);
     // SAFETY: the stand-in's thread.
     unsafe { PostThreadMessageW(twin_thread, WM_QUIT, 0, 0) };
     twin.join().unwrap();

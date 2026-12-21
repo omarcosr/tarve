@@ -15,10 +15,10 @@ import { theme } from "./theme";
 import type { Style, StateStyle } from "./protocol";
 
 type Decls = Record<string, string>;
-type Variant = "base" | "hover" | "focus" | "focusVisible" | "active" | "disabled" | "groupHover" | "focusWithin" | "dark"
+type Variant = "base" | "hover" | "focus" | "focusVisible" | "active" | "disabled" | "groupHover" | "groupActive" | "focusWithin" | "dark"
   | "first" | "last" | "odd" | "even" | "sm" | "md" | "lg" | "xl" | "2xl";
 const WRAPPERS = ["dark", "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl"] as const;
-const STATES = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin"] as const;
+const STATES = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "groupActive", "focusWithin"] as const;
 /** Tailwind 4's breakpoints by their `@media (width >= Nrem)` query. */
 const BREAKPOINT_REMS: Record<string, Variant> = { "40rem": "sm", "48rem": "md", "64rem": "lg", "80rem": "xl", "96rem": "2xl" };
 type Compiled = Partial<Record<Variant, Decls>>;
@@ -90,7 +90,7 @@ const CLASSES = [
   "hover:bg-red-600", "hover:text-white", "hover:-translate-y-1", "hover:shadow-lg", "focus:ring-2", "focus-visible:ring-4",
   "active:scale-95", "active:opacity-80", "disabled:opacity-50", "disabled:cursor-not-allowed",
   "dark:text-white", "dark:bg-zinc-900", "dark:border-zinc-700", "dark:hover:bg-zinc-800",
-  "group-hover:bg-red-500", "group-hover:opacity-100", "focus-within:ring-2", "focus-within:border-blue-500",
+  "group-hover:bg-red-500", "group-hover:opacity-100", "group-active:scale-95", "group-active:bg-red-700", "focus-within:ring-2", "focus-within:border-blue-500",
   "first:mt-0", "last:mb-0", "odd:bg-slate-50", "even:bg-white", "sm:p-4", "md:flex", "lg:grid-cols-3", "xl:text-lg", "2xl:max-w-md", "md:hover:bg-red-500",
 ];
 
@@ -202,6 +202,7 @@ function parseSelector(raw: string): { className: string; variant: Variant } | u
   const rest = match[2]!.replace(/:not\([^)]*\)/g, "");
   let variant: Variant = "base";
   if (rest.includes(":is(:where(.group):hover *)")) variant = "groupHover";
+  else if (rest.includes(":is(:where(.group):active *)")) variant = "groupActive";
   else if (rest.includes(":hover")) variant = "hover";
   else if (rest.includes(":focus-visible")) variant = "focusVisible";
   else if (rest.includes(":focus-within")) variant = "focusWithin";

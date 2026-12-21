@@ -11,11 +11,31 @@ export type MessageWindowMessage = number | string;
 /** An LRESULT: booleans are 1 and 0. */
 export type MessageWindowReply = number | bigint | boolean;
 
-/** A fixed answer only to `message` with this wParam, or (WM_COPYDATA) this COPYDATASTRUCT dwData, e.g. `{ message: 0x4a, dwData: 1, value: 1 }` answers the tray's NIM_* at once. A keyed entry wins over the message's `replies` entry. */
+/**
+ * A WM_COPYDATA answer's condition on COPYDATASTRUCT's lpData: the little-endian u32 at byte
+ * `offset` equals `equals` (0 to 0xffffffff), e.g. Shell_NotifyIconGetRect's dwMessage, at offset
+ * 4 of dwData 3's data: 1 asks for the position, 2 for the size.
+ */
+export interface MessageWindowDataMatch {
+  readonly offset: number;
+  readonly equals: number;
+}
+
+/**
+ * A fixed answer only to `message` with this wParam, or (WM_COPYDATA) this COPYDATASTRUCT dwData,
+ * e.g. `{ message: 0x4a, dwData: 1, value: 1 }` answers the tray's NIM_* at once; with `when` too,
+ * only to that dwData whose data matches, ahead of the entry without `when`, which answers data
+ * that matches none (or is shorter than offset + 4). Several `when` entries for one window and
+ * dwData are tried in the order they were first set (`keyedReplies` order, then `setReply` calls;
+ * setting one again keeps its place, clearing it and setting it again moves it last), and the
+ * first that matches answers. A keyed entry wins over the message's `replies` entry.
+ */
 export interface MessageWindowKeyedReply {
   readonly message: MessageWindowMessage;
   readonly wParam?: number | bigint;
   readonly dwData?: number | bigint;
+  /** WM_COPYDATA with `dwData` only. */
+  readonly when?: MessageWindowDataMatch;
   readonly value: MessageWindowReply;
 }
 
@@ -44,11 +64,12 @@ export interface MessageWindowChildInfo extends MessageWindowTarget {
   readonly parent: bigint;
 }
 
-/** Where `setReply` puts its answer: a window of the tree (default: the top one), keyed by wParam or by WM_COPYDATA dwData. */
+/** Where `setReply` puts its answer: a window of the tree (default: the top one), keyed by wParam or by WM_COPYDATA dwData (and its data: `when`, tried in the order MessageWindowKeyedReply describes). */
 export interface MessageWindowReplyTarget {
   readonly hwnd?: bigint | number;
   readonly wParam?: number | bigint;
   readonly dwData?: number | bigint;
+  readonly when?: MessageWindowDataMatch;
 }
 
 export interface MessageWindowWinEvent {
@@ -178,16 +199,24 @@ export interface MessageWindowOptions {
   /**
    * Messages (delivered like `messages`) whose sender waits (SendMessage) for what `onMessage`
    * returns, at most `replyTimeout` ms; past that, or when `onMessage` returns undefined, the
-   * `replies` value or DefWindowProcW answers. The window's thread blocks meanwhile, so keep these
-   * few and `onMessage` quick for them; a SendMessage from the JavaScript thread itself always
-   * gets the fallback after the timeout.
+   * `replies` value or DefWindowProcW answers. Meanwhile the window's thread still answers the
+   * messages sent to its windows, so a synchronous call from the JavaScript thread that reaches
+   * the tree (SetWindowPos, ShowWindow or SendMessage to one of its windows; SHAppBarMessage or
+   * Shell_NotifyIcon to a Shell_TrayWnd it hosts) returns at once unless it is one of these
+   * messages (below); posted messages wait. One of these messages another thread or app sends
+   * meanwhile waits for its own answer inside that wait, up to 4 deep (past that it gets its
+   * fallback at once, delivered with `waiting` false), and the sender of the message it
+   * interrupted gets that answer only after it. Keep these few and `onMessage` quick for them.
+   * One the JavaScript thread sends itself cannot be answered while that thread waits for it: it
+   * gets its fallback only after the timeout (the JavaScript thread blocked meanwhile), and so
+   * does a wait it interrupted that `onMessage` had not answered yet.
    */
   readonly waitReplies?: readonly MessageWindowMessage[];
   /** Milliseconds, 0-5000. Default 50. */
   readonly replyTimeout?: number;
   /** Fixed answers, given at once on the window's thread to any message, delivered or not (keys: message numbers or registered names). Change with `setReply`. */
   readonly replies?: Readonly<Record<string, MessageWindowReply>>;
-  /** Fixed answers by (message, wParam) or by WM_COPYDATA dwData, given natively like `replies`; the message is still delivered when listed in `messages`. */
+  /** Fixed answers by (message, wParam) or by WM_COPYDATA dwData (and its data), given natively like `replies`; the message is still delivered when listed in `messages`. */
   readonly keyedReplies?: readonly MessageWindowKeyedReply[];
   /** SetWinEventHook ranges (out of context, delivered on the window's thread). */
   readonly winEvents?: readonly MessageWindowWinEvent[];
@@ -225,7 +254,7 @@ export interface MessageWindow {
   /** The shell hook's message id (0 without `shellHook`). */
   readonly shellHookMessage: number;
   readonly disposed: boolean;
-  /** Sets the fixed answer to `message` (to the top window, or `target`: a window of the tree's hwnd, or its hwnd and a wParam or dwData key); null clears it. */
+  /** Sets the fixed answer to `message` (to the top window, or `target`: a window of the tree's hwnd, or its hwnd and a wParam or dwData key, the dwData one with `when` or without); null clears it. */
   setReply(message: MessageWindowMessage, value: MessageWindowReply | null, target?: bigint | number | MessageWindowReplyTarget): void;
   /** Unhooks everything, destroys the window and stops its thread (waits for it). Calls not yet delivered are dropped. While a window is open, the process stays alive. */
   dispose(): void;
@@ -287,11 +316,22 @@ function replyKey(match: { readonly wParam?: number | bigint; readonly dwData?: 
   return [match.wParam !== undefined ? 1 : 2, BigInt(key) & U64];
 }
 
+/** A reply's data match: [offset, equals], or undefined without `when`. */
+function replyWhen(match: { readonly dwData?: number | bigint; readonly when?: MessageWindowDataMatch }, message: MessageWindowMessage): [number, number] | undefined {
+  const when = match.when;
+  if (when === undefined) return undefined;
+  if (message !== WM_COPYDATA || match.dwData === undefined) throw new TypeError("messageWindow: a reply's `when` needs WM_COPYDATA and a dwData");
+  const u32 = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+  if (!u32(when?.offset) || !u32(when?.equals)) throw new TypeError(`messageWindow: invalid reply when { offset: ${String(when?.offset)}, equals: ${String(when?.equals)} }`);
+  return [when.offset, when.equals];
+}
+
 function replyEntries(replies?: Readonly<Record<string, MessageWindowReply>>, keyed?: readonly MessageWindowKeyedReply[]): unknown[] {
   const entries: unknown[] = Object.entries(replies ?? {}).map(([key, value]) => [checkMessage(messageName(key)), Number(i64(value))]);
   for (const entry of keyed ?? []) {
     const [kind, key] = replyKey(entry);
-    entries.push(kind ? [checkMessage(entry.message), Number(i64(entry.value)), kind, String(key)] : [checkMessage(entry.message), Number(i64(entry.value))]);
+    const message = checkMessage(entry.message), value = Number(i64(entry.value)), when = replyWhen(entry, message);
+    entries.push(when ? [message, value, kind, String(key), ...when] : kind ? [message, value, kind, String(key)] : [message, value]);
   }
   return entries;
 }
@@ -519,7 +559,10 @@ export function messageWindow(options: MessageWindowOptions): MessageWindow {
       const [kind, key] = replyKey(where);
       const number = typeof message === "number" ? message : messageIds[message];
       if (number === undefined) throw new RangeError(`messageWindow: "${message}" is not one of this window's registered messages`);
-      symbols.tarve_message_window_set_reply(id, u64(hwnd), number, kind, u64(key), value === null ? 0 : 1, value === null ? 0 : i64(value));
+      const when = replyWhen(where, number);
+      const set = value === null ? 0 : 1, answer = value === null ? 0 : i64(value);
+      if (when) symbols.tarve_message_window_set_copydata_reply(id, u64(hwnd), u64(key), when[0], when[1], set, answer);
+      else symbols.tarve_message_window_set_reply(id, u64(hwnd), number, kind, u64(key), set, answer);
     },
     dispose() {
       if (disposed) return;

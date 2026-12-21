@@ -685,6 +685,71 @@ fn hover_repaints_what_inherits_it_as_painted_afresh() {
     );
 }
 
+/// A `group` tile whose caption, beside its key, takes a pressed look while the key is pressed.
+fn group_active_doc() -> Node {
+    let mut caption = node(
+        "caption",
+        "text",
+        json!({"fontSize":14,"foreground":"#202020","groupActive":{"foreground":"#c026d3"}}),
+        vec![],
+    );
+    caption.text = "Caption".into();
+    let key = node(
+        "key",
+        "pressable",
+        json!({"width":60,"height":40,"background":"#ffffff","active":{"background":"#dceaff"}}),
+        vec![],
+    );
+    let tile = node(
+        "tile",
+        "view",
+        json!({"position":"absolute","left":20,"top":20,"width":200,"height":60,
+            "direction":"row","gap":10,"group":true,"background":"#eeeeee"}),
+        vec![key, caption],
+    );
+    stage(vec![tile])
+}
+
+#[test]
+fn group_active_repaints_its_group_as_painted_afresh() {
+    #[derive(Clone, Copy)]
+    enum Pointer {
+        Move(f64, f64),
+        Down,
+        Up,
+        Cancel,
+    }
+    let steps = [
+        ("onto the key", Pointer::Move(50.0, 40.0)),
+        ("pressing the key", Pointer::Down),
+        ("off the key, still pressed", Pointer::Move(200.0, 50.0)),
+        ("back onto the key", Pointer::Move(50.0, 40.0)),
+        ("released", Pointer::Up),
+        ("pressed again", Pointer::Down),
+        ("cancelled", Pointer::Cancel),
+    ];
+    let step = |tree: &mut Tree, pointer: Pointer| {
+        let _ = match pointer {
+            Pointer::Move(x, y) => tree.pointer_move(x, y),
+            Pointer::Down => tree.pointer_down(),
+            Pointer::Up => tree.pointer_up(),
+            Pointer::Cancel => tree.cancel_press(),
+        };
+    };
+    let mut pair = Pair::new(group_active_doc);
+    for (what, pointer) in steps {
+        pair.change(|tree| step(tree, pointer));
+        pair.frame(what);
+    }
+    assert_cpu_changes_match_fresh(
+        group_active_doc(),
+        steps
+            .into_iter()
+            .map(|(_, pointer)| Box::new(move |tree: &mut Tree| step(tree, pointer)) as Change)
+            .collect(),
+    );
+}
+
 #[test]
 fn a_dotted_line_leaves_no_moved_coordinates_behind() {
     let doc = || {

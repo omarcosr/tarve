@@ -1,4 +1,4 @@
-import { View, component, renderDirection, viewport, type Child, type MotionTransition, type MotionValues, type Style, type VNode } from "@tarve/core";
+import { View, component, renderDirection, rerender, viewport, type Child, type MotionTransition, type MotionValues, type Style, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
 import { DEFAULT_TIMING, movedBy, moves, restOf, transitionSide, type TransitionAxis, type TransitionDirection, type TransitionType } from "./presets";
 import { SharedScope } from "./scope";
@@ -43,10 +43,15 @@ interface Entry {
 export const ContentTransition = component<ContentTransitionProps>(() => {
   let entries: Entry[] = [];
   let mounted = false;
+  // Under `renderAfterHandlers: false` the transition-end handler renders nothing by itself.
+  const renderAgain = rerender();
   const ended = (entry: Entry, property: string) => {
     if (entry.exit === undefined || !entry.awaited.has(property)) return;
     entry.ended.add(property);
-    if (entry.ended.size === entry.awaited.size) entries = entries.filter(other => other !== entry);
+    if (entry.ended.size === entry.awaited.size) {
+      entries = entries.filter(other => other !== entry);
+      renderAgain();
+    }
   };
   return ({ value, children, type = "crossfade", direction = "forward", axis = "horizontal", transition = DEFAULT_TIMING, id, style }) => {
     const key = String(value);

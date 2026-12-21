@@ -2,7 +2,7 @@ import type { Control, Style } from "./protocol";
 import { jsx, type BaseProps, type Child, type ElementContextMenuEvent, type TypeAheadEvent, type VNode } from "./jsx-runtime";
 import { Button, Column, Icon, Pressable, Row, Scroll, Text, Input, View, type IconName } from "./components";
 import { theme } from "./theme";
-import { currentRenderScope, renderDirection, requestFocus, scopedState } from "./render-scope";
+import { currentRenderScope, renderDirection, requestFocus, requestRender, scopedState } from "./render-scope";
 import { typeAheadMatch } from "./typeahead";
 
 const c = theme.colors;
@@ -182,7 +182,8 @@ export function Tooltip({
   contentStyle,
   style,
 }: TooltipProps): VNode {
-  const hover = scopedState(HOVERED_TOOLTIP, () => ({ id: null as string | null }));
+  const scope = currentRenderScope();
+  const hover = scopedState(HOVERED_TOOLTIP, () => ({ id: null as string | null }), scope);
   const open = controlledOpen ?? hover.id === id;
   const tooltipContent = typeof content === "string" || typeof content === "number"
     ? jsx(Text, { size: 12, color: c.background, children: content })
@@ -196,7 +197,11 @@ export function Tooltip({
         focusable: false,
         fallbackControl: { role: "button", label: triggerLabel(label, trigger) },
         onHover: (hovered: boolean) => {
-          if (controlledOpen === undefined) hover.id = hovered ? id : hover.id === id ? null : hover.id;
+          const shown = hovered ? id : hover.id === id ? null : hover.id;
+          if (controlledOpen === undefined && shown !== hover.id) {
+            hover.id = shown;
+            requestRender(scope);
+          }
           onOpenChange?.(hovered);
         },
       }),

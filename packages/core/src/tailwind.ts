@@ -670,7 +670,7 @@ export function styleWithClassName(className: string, style: Record<string, unkn
   if (!style) return compiled;
   for (const alias of Object.keys(ALIASES)) if (style[alias] !== undefined) delete compiled[ALIASES[alias]];
   const merged: Out = { ...compiled, ...style };
-  for (const state of ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "focusWithin", "inactive", "dark", "rtl", "ltr", "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "contrastMore", "forcedColors", "notForcedColors"] as const) {
+  for (const state of ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "groupActive", "focusWithin", "inactive", "dark", "rtl", "ltr", "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "contrastMore", "forcedColors", "notForcedColors"] as const) {
     if (compiled[state] && style[state]) merged[state] = { ...(compiled[state] as Out), ...(style[state] as Out) };
   }
   return merged;

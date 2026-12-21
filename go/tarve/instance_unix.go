@@ -67,13 +67,20 @@ func removeStaleInstance(address string) { os.Remove(address) }
 type unixInstanceListener struct {
 	net.Listener
 	address string
+	// socket is the file this listener made at address: a launch it did not answer in time may
+	// have put its own there since.
+	socket os.FileInfo
 }
 
 func (l unixInstanceListener) Accept() (io.ReadWriteCloser, error) { return l.Listener.Accept() }
 
 func (l unixInstanceListener) Close() error {
 	err := l.Listener.Close()
-	os.Remove(l.address)
+	if l.socket == nil {
+		os.Remove(l.address)
+	} else if now, statErr := os.Lstat(l.address); statErr == nil && os.SameFile(now, l.socket) {
+		os.Remove(l.address)
+	}
 	return err
 }
 
@@ -85,7 +92,8 @@ func instanceListen(address string) (instanceListener, error) {
 	if ul, ok := listener.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
-	return unixInstanceListener{listener, address}, nil
+	socket, _ := os.Lstat(address)
+	return unixInstanceListener{listener, address, socket}, nil
 }
 
 func allowForeground(int) {}

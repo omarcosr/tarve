@@ -147,7 +147,7 @@ impl Tree {
         region: &mut Vec<BoxRect>,
     ) {
         let entry = &self.entries[id];
-        let (space, clip) = match self.node_transform(id, offset) {
+        let (space, clip) = match self.hit_transform(id, offset) {
             Some(transform) => (
                 space * transform,
                 transform.inverse().transform_rect_bbox(clip),

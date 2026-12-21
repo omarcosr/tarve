@@ -127,7 +127,11 @@ var accessKeyPattern = regexp.MustCompile(`^[A-Z0-9]$`)
 func (a *App) openMenu(index int) {
 	state := menuBarStateIn(a.scope, appMenuBarID)
 	if index < 0 {
-		state.open, state.sub = -1, -1
+		// A menu that was open closes, under NoRenderAfterHandlers too.
+		if state.open != -1 || state.sub != -1 {
+			state.open, state.sub = -1, -1
+			a.Update()
+		}
 		a.Focus(appMenuBarID + "-menu-0")
 		return
 	}
@@ -358,7 +362,15 @@ func appMenuBar(p Props, at place) Child {
 	direction := at.direction(style["textDirection"])
 	rtl := direction == "rtl"
 	focus := focusLater(at.scope)
-	closeMenus := func() { state.open, state.sub = -1, -1 }
+	scope := at.scope
+	show := func(open, sub int) {
+		if state.open == open && state.sub == sub {
+			return
+		}
+		state.open, state.sub = open, sub
+		scope.requestRender()
+	}
+	closeMenus := func() { show(-1, -1) }
 	var tops []int
 	for i, item := range items {
 		if !item.Separator {
@@ -377,7 +389,7 @@ func appMenuBar(p Props, at place) Child {
 			focus(id + "-menu-" + idx(next))
 			return
 		}
-		state.open, state.sub = next, -1
+		show(next, -1)
 		if !focusFirst {
 			focus(id + "-menu-" + idx(next))
 			return
@@ -434,9 +446,9 @@ func appMenuBar(p Props, at place) Child {
 				"onHover": func(entered bool) {
 					if entered && !nested {
 						if submenu {
-							state.sub = index
+							show(state.open, index)
 						} else {
-							state.sub = -1
+							show(state.open, -1)
 						}
 					}
 				},
@@ -444,9 +456,9 @@ func appMenuBar(p Props, at place) Child {
 					key := logicalArrow(pressed, direction)
 					switch {
 					case key == "ArrowRight" && submenu && !nested:
-						state.sub = index
+						show(state.open, index)
 					case key == "ArrowLeft" && nested:
-						state.sub = -1
+						show(state.open, -1)
 						parts := strings.Split(path, "-")
 						focus(id + "-item-" + idx(top) + "-" + parts[len(parts)-1])
 					case key == "ArrowRight":
@@ -458,7 +470,7 @@ func appMenuBar(p Props, at place) Child {
 			if !item.Disabled {
 				press["onClick"] = func() {
 					if submenu {
-						state.sub = index
+						show(state.open, index)
 						return
 					}
 					choose(item, itemID)
@@ -559,7 +571,7 @@ func appMenuBar(p Props, at place) Child {
 		press := Props{"id": id + "-menu-" + idx(index), "rovingGroup": true, "disabled": trueOrNil(item.Disabled), "control": control,
 			"onHover": func(entered bool) {
 				if entered && state.open >= 0 && state.open != index && menu {
-					state.open, state.sub = index, -1
+					show(index, -1)
 				}
 			},
 			"onKeyDown": func(pressed string) {
@@ -587,7 +599,7 @@ func appMenuBar(p Props, at place) Child {
 				if open {
 					closeMenus()
 				} else {
-					state.open, state.sub = index, -1
+					show(index, -1)
 				}
 			}
 		}

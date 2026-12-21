@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { nativeRelativePath } from "../packages/core/targets";
+import { dirname, join, resolve } from "node:path";
+import { nativeRelativePath, targetConfig } from "../packages/core/targets";
 import { verifyHeadlessPack } from "../packages/headless/scripts/verify-pack";
+import { symbolStore, verifySymbols } from "./native-symbols";
 import { buildPluginNatives, officialPlugins } from "./plugin-natives";
 import { assertReleasePolicy } from "./release-policy";
 
@@ -112,6 +113,13 @@ try {
       throw new Error(`Packed native runtime ${relative} does not match the staged release artifact.`);
     }
   }
+  // Every Windows library in the package, the full one and each variant, has the PDB it was linked
+  // with in the symbol store release.yml attaches to the GitHub release.
+  const packedWindows = join(extraction, "package", ...dirname(windowsNativeRelative).split("/"));
+  await verifySymbols(
+    readdirSync(packedWindows, { recursive: true, encoding: "utf8" }).filter(path => path.endsWith(".dll")).map(path => join(packedWindows, path)),
+    symbolStore(root, targetConfig("windows-x64").nativeDirectory),
+  );
   const packedManifest = await Bun.file(join(extraction, "package", "package.json")).json() as { version: string };
   if (packedManifest.version !== policy.version) {
     throw new Error(`Packed version ${packedManifest.version} does not match ${policy.version}.`);

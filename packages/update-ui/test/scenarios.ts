@@ -510,6 +510,26 @@ export const scenarios: Scenario[] = [
     }),
   },
   {
+    name: "UpdateSettings in an app with renderAfterHandlers: false shows what its switch set",
+    run: () => withSetup(async ({ updater }) => {
+      const panel: AppHandle = createApp(() => jsx(Window, { width: 480, height: 320, children: jsx(UpdateSettings, { updater }) }), {
+        debug: true, bridge: new HeadlessBridge({ width: 480, height: 320 }), renderAfterHandlers: false,
+      });
+      try {
+        await panel.ready;
+        const view = new TestRenderer(panel);
+        await view.getByText("Last checked: never").waitFor();
+        await view.getById("update-settings-automatic").click();
+        await until(updater, () => !updater.settings.automaticChecks, "the switch turned off");
+        // The switch shows off: a second click turns the checks on again.
+        await view.getById("update-settings-automatic").click();
+        await until(updater, () => updater.settings.automaticChecks, "the switch turned on again");
+      } finally {
+        panel.close();
+      }
+    }),
+  },
+  {
     name: "two running instances keep what the other wrote to the settings",
     run: () => withSetup(async ({ server, clock, app, updater: a, stored, relaunched }) => {
       await server.publish({ version: "1.0.1", executable: fakeExecutable(8_000, 2) });

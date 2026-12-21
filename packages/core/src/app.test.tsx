@@ -295,6 +295,36 @@ describe("controlled native reconciliation", () => {
     app.close();
   });
 
+  test("AppBar notifications reach their listeners while there are some, and the taskbar state is asked of native", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window frameless><Text>x</Text></Window>, { bridge });
+    await app.ready;
+    bridge.commands.length = 0;
+    const heard: unknown[] = [];
+    const first = app.onAppBarChange(change => heard.push(change));
+    const second = app.onAppBarChange(() => {});
+    bridge.emit({ type: "appBarChange", change: "fullscreenOpen" });
+    bridge.emit({ type: "appBarChange", change: "taskbarState" });
+    first();
+    bridge.emit({ type: "appBarChange", change: "fullscreenClose" });
+    second();
+    expect(heard).toEqual([{ change: "fullscreenOpen" }, { change: "taskbarState" }]);
+    expect(bridge.commands).toEqual([{ type: "appBarEvents", enabled: true }, { type: "appBarEvents", enabled: false }]);
+    const read = app.taskbarState();
+    const asked = bridge.commands.at(-1) as Extract<NativeCommand, { type: "taskbarState" }>;
+    expect(asked).toEqual({ type: "taskbarState", requestId: asked.requestId });
+    bridge.emit({ type: "taskbarState", requestId: asked.requestId, supported: true, autoHide: true, alwaysOnTop: false });
+    expect(await read).toEqual({ supported: true, autoHide: true, alwaysOnTop: false });
+    const set = app.setTaskbarState({ autoHide: false });
+    const change = bridge.commands.at(-1) as Extract<NativeCommand, { type: "taskbarState" }>;
+    expect(change).toEqual({ type: "taskbarState", requestId: change.requestId, autoHide: false });
+    const error = "SHAppBarMessage(ABM_GETSTATE) got no answer from the shell (Shell_TrayWnd)";
+    bridge.emit({ type: "taskbarState", requestId: change.requestId, supported: true, autoHide: false, alwaysOnTop: false, error });
+    expect(await set).toEqual({ supported: true, autoHide: false, alwaysOnTop: false, error });
+    expect(() => app.setTaskbarState({ autoHide: "yes" as never })).toThrow(TypeError);
+    app.close();
+  });
+
   test("a Window title change reaches the running window", async () => {
     const bridge = new FakeBridge();
     let title = "First";
@@ -693,6 +723,8 @@ describe("controlled native reconciliation", () => {
     expect(bridge.commands).toEqual([{ type: "window", action: "hide" }, { type: "cancelCloseRequest" }]);
     app.show();
     expect(bridge.commands.at(-1)).toEqual({ type: "window", action: "show" });
+    app.show({ activate: false });
+    expect(bridge.commands.at(-1)).toEqual({ type: "window", action: "show", activate: false });
     app.setFullscreen(true); app.setFullscreen(false); app.toggleFullscreen(); app.setMaximized(true); app.setMaximized(false);
     expect(bridge.commands.slice(-5).map(command => (command as { action: string }).action))
       .toEqual(["fullscreen", "exitFullscreen", "toggleFullscreen", "maximize", "unmaximize"]);

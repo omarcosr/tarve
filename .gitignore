@@ -6,6 +6,7 @@ native/bin/
 native/win32-x64/
 native/linux-x64/
 native/android/
+native/symbols/
 dist/
 work/
 *.log

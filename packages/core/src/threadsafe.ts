@@ -76,6 +76,7 @@ export const SYMBOLS = {
   tarve_message_window_info: { args: ["u64", "buffer", "u32"], returns: "i32" },
   tarve_message_window_reply: { args: ["u64", "u64", "i64"], returns: "i32" },
   tarve_message_window_set_reply: { args: ["u64", "u64", "u32", "u32", "u64", "u32", "i64"], returns: "i32" },
+  tarve_message_window_set_copydata_reply: { args: ["u64", "u64", "u64", "u32", "u32", "u32", "i64"], returns: "i32" },
   tarve_message_window_close: { args: ["u64"], returns: "i32" },
 } as const;
 
@@ -94,7 +95,7 @@ let pollBuffer = new Uint8Array(64 * 1024);
 
 /**
  * The entry points bound on `platform`: messageWindow's only on Windows (stubs elsewhere), and
- * `tarve_message_window_set_reply` takes 7 integer arguments, more than x86-64 Android's host FFI
+ * its two set-reply entry points take 7 integer arguments, more than x86-64 Android's host FFI
  * passes in registers.
  */
 export function ownSymbols(platform: string = process.platform): Partial<typeof SYMBOLS> {

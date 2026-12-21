@@ -7,7 +7,8 @@ import (
 
 // OpenWindowOptions are the options of a window opened with OpenWindow: ID names it in native
 // events (unique among the app's open windows; default "window-<n>"); the rest are Options of its
-// own, the opener's Debug, Renderer, OnError, MaxFps, MSAA, TextRendering and LowPower by default.
+// own, the opener's Debug, Renderer, OnError, MaxFps, MSAA, TextRendering, LowPower and
+// NoRenderAfterHandlers by default.
 type OpenWindowOptions struct {
 	ID string
 	// RememberWindow keeps this window's bounds between runs under its ID (or Key).
@@ -24,6 +25,8 @@ type OpenWindowOptions struct {
 	KeyboardEvents bool
 	PointerEvents  bool
 	CloseBehavior  string
+	// NoRenderAfterHandlers is Options.NoRenderAfterHandlers; nil takes the opener's.
+	NoRenderAfterHandlers *bool
 }
 
 // windowBridge carries one more window of an app through the app's native host: its commands go
@@ -83,7 +86,11 @@ func (a *App) OpenWindow(view func() Child, o OpenWindowOptions) (*App, error) {
 	}
 	options := Options{Debug: a.options.Debug, Renderer: a.options.Renderer, OnError: a.options.OnError, MaxFps: a.options.MaxFps,
 		MSAA: a.options.MSAA, TextRendering: a.options.TextRendering, LowPower: a.options.LowPower,
-		KeyboardEvents: o.KeyboardEvents, PointerEvents: o.PointerEvents, CloseBehavior: o.CloseBehavior}
+		KeyboardEvents: o.KeyboardEvents, PointerEvents: o.PointerEvents, CloseBehavior: o.CloseBehavior,
+		NoRenderAfterHandlers: a.options.NoRenderAfterHandlers}
+	if o.NoRenderAfterHandlers != nil {
+		options.NoRenderAfterHandlers = *o.NoRenderAfterHandlers
+	}
 	if o.Debug != nil {
 		options.Debug = *o.Debug
 	}

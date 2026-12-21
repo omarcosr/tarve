@@ -71,6 +71,22 @@ fn window_commands_and_options_parse() {
         }
     ));
     assert!(matches!(
+        Command::from_json(br#"{"type":"appBarEvents","enabled":true}"#).unwrap(),
+        Command::AppBarEvents { enabled: true }
+    ));
+    assert!(matches!(
+        Command::from_json(br#"{"type":"taskbarState","requestId":"r","autoHide":true}"#).unwrap(),
+        Command::TaskbarState { request_id, auto_hide: Some(true), always_on_top: None } if request_id == "r"
+    ));
+    assert!(matches!(
+        Command::from_json(br#"{"type":"taskbarState","requestId":"r"}"#).unwrap(),
+        Command::TaskbarState {
+            auto_hide: None,
+            always_on_top: None,
+            ..
+        }
+    ));
+    assert!(matches!(
         Command::from_json(br##"{"type":"windowBackdrop","backdrop":"acrylic","tint":"#20202080","keepInactive":true}"##).unwrap(),
         Command::WindowBackdrop { backdrop: crate::protocol::WindowBackdrop::Acrylic, tint: Some(tint), keep_inactive: true }
             if tint == "#20202080"
