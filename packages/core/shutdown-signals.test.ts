@@ -92,6 +92,8 @@ interface Started {
   stop(signal: "terminal" | "SIGTERM" | "group SIGTERM"): void;
   running(): boolean;
   exited(): Promise<number>;
+  /** Ends it at once, with no signal to handle: on POSIX its whole process group. */
+  kill(): void;
 }
 
 /** Windows: a process group of its own, which Ctrl+Break can reach alone (Ctrl+C only reaches the whole console, this test included). */
@@ -130,6 +132,7 @@ async function startWindows(argv: string[], cwd: string, env: Record<string, str
       if (!symbols.GenerateConsoleCtrlEvent(1 /* CTRL_BREAK_EVENT */, pid)) throw new Error(`GenerateConsoleCtrlEvent failed: ${symbols.GetLastError()}`);
     },
     running: () => symbols.WaitForSingleObject(handle, 0) === WAIT_TIMEOUT,
+    kill: () => { symbols.TerminateProcess(handle, 1); },
     async exited() {
       try {
         if (symbols.WaitForSingleObject(handle, 30_000) === WAIT_TIMEOUT) {
@@ -149,17 +152,19 @@ async function startWindows(argv: string[], cwd: string, env: Record<string, str
 /** POSIX: a session (and process group) of its own, as a terminal job is. */
 function startPosix(argv: string[], cwd: string, env: Record<string, string>): Started {
   const child = Bun.spawn(argv, { cwd, env: { ...process.env, ...env }, detached: true, stdio: ["ignore", "inherit", "inherit"] });
+  const kill = () => { try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ } };
   return {
     stop: signal => process.kill(signal === "SIGTERM" ? child.pid : -child.pid, signal === "terminal" ? "SIGINT" : "SIGTERM"),
     running: () => child.exitCode === null && child.signalCode === null,
+    kill,
     async exited() {
-      const timer = setTimeout(() => process.kill(-child.pid, "SIGKILL"), 30_000);
+      const timer = setTimeout(kill, 30_000);
       try {
         return await child.exited;
       } finally {
         clearTimeout(timer);
         // An app its supervisor left behind fails the test, but does not outlive it.
-        try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ }
+        kill();
       }
     },
   };
@@ -181,7 +186,7 @@ async function exitCode(app: Started, directory: string): Promise<number> {
   }
 }
 
-/** The app's log once it holds `line`; fails when the app exits first or after 30 s. */
+/** The app's log once it holds `line`; fails, ending the app, when it exits first or after 30 s. */
 function logged(directory: string, line: string, app: Started): Promise<string[]> {
   const lines = () => readLog(directory);
   return new Promise((resolveLines, reject) => {
@@ -190,12 +195,18 @@ function logged(directory: string, line: string, app: Started): Promise<string[]
     function finish(error?: Error) {
       watcher.close();
       clearTimeout(timer);
-      if (error) reject(error);
-      else resolveLines(lines());
+      if (error) {
+        // `tarve dev` outlives an app that failed to start, waiting for a change to reload it.
+        app.kill();
+        reject(error);
+      } else resolveLines(lines());
     }
     function check() {
-      if (lines().includes(line)) finish();
-      else if (!app.running()) finish(new Error(`the app exited before "${line}": ${JSON.stringify(lines())}`));
+      const current = lines();
+      if (current.includes(line)) finish();
+      // The app's exit is its last note, written while its process (and tarve run) still runs:
+      // no file event need follow their end.
+      else if (!app.running() || current.some(entry => entry.startsWith("exit "))) finish(new Error(`the app exited before "${line}": ${JSON.stringify(current)}`));
     }
     check();
   });
