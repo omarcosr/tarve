@@ -12,6 +12,9 @@ import { INSPECTOR_CAPTURE_ID, INSPECTOR_HIGHLIGHT_ID, INSPECTOR_SELECTION_ID, I
 const work = resolve(import.meta.dir, "..", "work");
 await mkdir(work, { recursive: true });
 const settle = () => Bun.sleep(150);
+// What a screen reader reads is asked of UI Automation, which only Windows has.
+const uiAutomation = process.platform === "win32";
+if (!uiAutomation) console.log(`smoke:inspector reads what a screen reader reads through UI Automation; that check is skipped on ${process.platform}`);
 
 async function click(app: AppHandle, id: string): Promise<void> {
   const item = (await app.inspect()).nodes.find(node => node.id === id);
@@ -52,6 +55,7 @@ ConvertTo-Json -Compress -InputObject @($all | ForEach-Object { $_.Current.Name 
 async function assertUnread(app: AppHandle, labelPrefix: string): Promise<void> {
   const labels = (await app.inspect()).nodes.filter(node => node.id.startsWith(labelPrefix) && node.text).map(node => node.text!.split("\n")[0]!);
   assert(labels.length > 0, `the inspector draws labels (${labelPrefix})`);
+  if (!uiAutomation) return;
   const read = await accessibleNames(app);
   assert(read.includes("Bump"), `UI Automation reads the app's button: ${JSON.stringify(read)}`);
   assert.deepEqual(labels.filter(label => read.includes(label)), [], "assistive technology reads none of the inspector's labels");
