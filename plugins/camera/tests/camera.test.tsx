@@ -154,17 +154,17 @@ describe("@tarve/plugin-camera package", () => {
     } as unknown as PluginContext;
     const commands = (await createCameraPlugin().setup(ctx))!;
     const { session } = await commands.open({});
-    const pending = [
+    const pending = Promise.allSettled([
       commands.requestPermission(), commands.list(), commands.permission(), commands.photo(session),
       commands.startRecording(session, "clip.mp4"), commands.stopRecording(session),
-    ].map(call => rejection(call));
+    ]);
     const closed = commands.close(session);
 
     // The host closes the library once the listener settles (packages/core/src/plugins/index.ts).
     await closing();
     unloaded = true;
     answer();
-    for (const error of await Promise.all(pending)) expect(error).toMatchObject({ code: "failed", message: "camera: the app has closed" });
+    for (const result of await pending) expect(result).toMatchObject({ status: "rejected", reason: { code: "failed", message: "camera: the app has closed" } });
     await closed;
     expect(used).toEqual([]);
   });
