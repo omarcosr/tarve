@@ -42,49 +42,63 @@ for (const [runtime, flags] of [["Bun", []], ["Node.js", ["--runtime", "node"]]]
     expect({ status: result.status, stdout: result.stdout.trim(), stderr: result.status === 0 ? "" : result.stderr }).toEqual({ status: 0, stdout: `STDIN ${JSON.stringify("piped\nlines\n")}`, stderr: "" });
   }, 120_000);
 
-  // On macOS the app reads stdin in its Worker (src/host/node.ts), whose paused stdin keeps nothing
-  // alive, as the main thread's does elsewhere: neither a pipe its parent keeps open nor a terminal
-  // (`script` gives the app one) holds the app once it stopped reading.
-  test.skipIf(!darwin || needsNative || (runtime === "Node.js" && !node))(`${runtime}: an app that stops reading stdin ends while the pipe to it stays open`, async () => {
-    const run = await stdinRun(["run", "paused.ts", ...flags], false);
-    expect(run).toEqual({ ended: true, code: 0, stdout: "LINE first", stderr: "" });
-  }, 120_000);
-
-  test.skipIf(!darwin || needsNative || (runtime === "Node.js" && !node))(`${runtime}: an app that stops reading stdin on a terminal ends without waiting for a key`, async () => {
-    const run = await stdinRun(["run", "paused.ts", ...flags], true);
-    expect({ ended: run.ended, code: run.code, line: run.stdout.includes("LINE first") }).toEqual({ ended: true, code: 0, line: true });
-  }, 120_000);
+  // On macOS the app reads stdin in its Worker (src/host/node.ts), whose paused stdin keeps the app
+  // alive no more than the runtime's main thread does, the same app run directly: neither a pipe
+  // its parent keeps open nor a terminal holds it once it stopped reading.
+  for (const terminal of [false, true]) {
+    test.skipIf(!darwin || needsNative || (runtime === "Node.js" && !node))(`${runtime}: an app that stops reading stdin ends ${terminal ? "on a terminal without waiting for a key" : "while the pipe to it stays open"}, as run directly`, async () => {
+      const direct = await stdinRun([runtime === "Bun" ? process.execPath : node!, "paused.ts"], terminal);
+      const run = await stdinRun([process.execPath, cli, "run", "paused.ts", ...flags], terminal);
+      const ended = { ended: true, code: 0, line: true };
+      expect({ direct, run }).toEqual({ direct: ended, run: ended });
+    }, 150_000);
+  }
 }
 
 writeFileSync(join(directory, "paused.ts"), [
-  `import { createInterface } from "node:readline";`,
+  `import { createInterface } from "node:readline/promises";`,
   `const lines = createInterface({ input: process.stdin });`,
-  "lines.once(\"line\", line => { console.log(`LINE ${line}`); lines.close(); });",
+  "console.log(`LINE ${await lines.question(\"\")}`);",
+  "lines.close();",
 ].join("\n"));
 
 /**
- * Runs the CLI with two lines piped to it, the pipe left open, `terminal`: on macOS's `script`,
- * which hands it a terminal and the lines through it. What it printed once it ended, or 60 s
- * passed: then its process group is killed.
+ * Runs `command` from the app's directory, the lines "first" and "second" given to it on a pipe
+ * left open or, `terminal`, typed on a terminal of its own (Bun.spawn's pseudo-terminal): whether
+ * it ended before 60 s passed (then its process group is killed), its exit code, whether it
+ * printed the first line, and what it printed if it failed.
  */
-async function stdinRun(args: readonly string[], terminal: boolean) {
-  const command = [process.execPath, cli, ...args];
-  const child = Bun.spawn(terminal ? ["/usr/bin/script", "-q", "/dev/null", ...command] : command, {
-    cwd: directory, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32",
-    env: { ...process.env, TARVE_NATIVE: darwin ? nativePath() : join(directory, "none") },
-  });
-  child.stdin.write("first\nsecond\n");
-  await child.stdin.flush();
+async function stdinRun(command: readonly string[], terminal: boolean) {
+  const options = { cwd: directory, env: { ...process.env, TARVE_NATIVE: nativePath() } };
   let ended = true;
-  const timer = setTimeout(() => {
+  const kill = (pid: number) => setTimeout(() => {
     ended = false;
-    if (process.platform === "win32") child.kill("SIGKILL");
-    else process.kill(-child.pid, "SIGKILL");
+    process.kill(-pid, "SIGKILL");
   }, 60_000);
-  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  clearTimeout(timer);
-  await child.stdin.end();
-  return { ended, code, stdout: stdout.trim(), stderr: code === 0 ? "" : stderr };
+  let code: number;
+  let output = "";
+  if (terminal) {
+    const decoder = new TextDecoder();
+    // Its own session: the terminal's process group is the child's pid.
+    const child = Bun.spawn([...command], { ...options, terminal: { data: (_, data) => { output += decoder.decode(data, { stream: true }); } } });
+    const timer = kill(child.pid);
+    child.terminal!.write("first\nsecond\n");
+    // Bun reads what the terminal still holds as the child exits, before this settles.
+    code = await child.exited;
+    clearTimeout(timer);
+    child.terminal!.close();
+  } else {
+    const child = Bun.spawn([...command], { ...options, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
+    const timer = kill(child.pid);
+    child.stdin.write("first\nsecond\n");
+    await child.stdin.flush();
+    const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    clearTimeout(timer);
+    await child.stdin.end();
+    code = exitCode;
+    output = stdout + stderr;
+  }
+  return { ended, code, line: output.includes("LINE first"), ...(code === 0 ? {} : { output }) };
 }
 
 test("the Node.js executable is the one --node names, before node on PATH", () => {
