@@ -12,7 +12,7 @@ import { nativePath } from "#tarve/runtime";
 import { assertNativeAbiVersion } from "./bridge/binding";
 import { runtimeHost } from "./host";
 import type { HostThreads } from "./host/types";
-import { appsDone, whenAppsFinished } from "./app/shutdown";
+import { anyAppStarted, appsDone, whenAppsFinished } from "./app/shutdown";
 
 /** tarve_main_claim's flag: SIGINT and SIGTERM reach the app's Worker (tarve_main_signals). */
 const FORWARD_SIGNALS = 1;
@@ -28,6 +28,8 @@ interface MainThreadSymbols {
   tarve_main_signal_default(signal: number): number;
   tarve_last_error(out: Uint8Array, capacity: number): number;
 }
+
+const ENDED_WITHOUT_APP = "[tarve] The process ended because its entry module finished before an app started. On macOS a txiki.js app does not wait for work its entry leaves pending: if createApp runs in an async function, await that function at the entry's top level.";
 
 /** What `entryFinished` runs: a Worker that never ends on its own ends once no app holds it. */
 let finishEntry: (() => void) | undefined;
@@ -111,7 +113,10 @@ export async function runOnMainThread(platform: string = process.platform): Prom
       whenAppsFinished(() => { if (entryDone) end(); });
       finishEntry = () => {
         entryDone = true;
-        if (appsDone()) end();
+        if (!appsDone()) return;
+        // What the entry left pending is cut short with no other sign of it.
+        if (!anyAppStarted()) console.error(ENDED_WITHOUT_APP);
+        end();
       };
     }
     return;

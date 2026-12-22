@@ -399,16 +399,24 @@ for (const [name, source, command] of [
   }, 120_000);
 }
 
-test.skipIf(!hasNative || windows || !txiki)("txiki.js: node:child_process: a child the app starts dies on SIGTERM", async () => {
+async function txikiApp(file: string, directory: string): Promise<string[]> {
   const { buildTxiki } = await import("./txiki-build");
-  expect(await childEnd(CHILD_SIGTERM, async (file, directory) => {
-    const bundle = join(directory, "app.js");
-    process.env.TARVE_TXIKI_DEBUG = bundle;
-    try {
-      await buildTxiki({ entrypoint: file, outfile: join(directory, "child"), nativeLibrary: nativePath() });
-    } finally {
-      delete process.env.TARVE_TXIKI_DEBUG;
-    }
-    return [txiki!, "run", bundle];
-  }, { TARVE_NATIVE: nativePath() })).toBe("CHILD SIGTERM");
+  const bundle = join(directory, "app.js");
+  process.env.TARVE_TXIKI_DEBUG = bundle;
+  try {
+    await buildTxiki({ entrypoint: file, outfile: join(directory, "app"), nativeLibrary: nativePath() });
+  } finally {
+    delete process.env.TARVE_TXIKI_DEBUG;
+  }
+  return [txiki!, "run", bundle];
+}
+
+test.skipIf(!hasNative || windows || !txiki)("txiki.js: node:child_process: a child the app starts dies on SIGTERM", async () => {
+  expect(await childEnd(CHILD_SIGTERM, txikiApp, { TARVE_NATIVE: nativePath() })).toBe("CHILD SIGTERM");
+}, 120_000);
+
+// Elsewhere the process waits for the timer.
+test.skipIf(!hasNative || !darwin || !txiki)("txiki.js on macOS: a process that ends with its app still to start says so", async () => {
+  const source = "async function main() {\n  await new Promise(resolve => setTimeout(resolve, 60_000));\n  console.log(\"CHILD waited\");\n}\nvoid main();\n";
+  expect(await childEnd(source, txikiApp, { TARVE_NATIVE: nativePath() })).toContain("await that function at the entry's top level");
 }, 120_000);

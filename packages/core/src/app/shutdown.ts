@@ -60,14 +60,15 @@ function stop(events: SignalProcess, signal: string): void {
 }
 
 /**
- * How many apps run, whether a stop that quit them left the exit to the app's own listener, and
- * what runs once neither holds the process (`whenAppsFinished`): one for the process, as every copy
- * of this module shares it (the npm package's main-thread-boot.js bundles one beside index.js's).
+ * How many apps run, whether any ever started, whether a stop that quit them left the exit to the
+ * app's own listener, and what runs once neither holds the process (`whenAppsFinished`): one for
+ * the process, as every copy of this module shares it (the npm package's main-thread-boot.js
+ * bundles one beside index.js's).
  */
-interface RunningApps { count: number; held: boolean; finished?: () => void }
+interface RunningApps { count: number; started: boolean; held: boolean; finished?: () => void }
 const RUNNING_APPS = Symbol.for("tarve.runningApps");
 function runningApps(): RunningApps {
-  return ((globalThis as Record<symbol, RunningApps | undefined>)[RUNNING_APPS] ??= { count: 0, held: false });
+  return ((globalThis as Record<symbol, RunningApps | undefined>)[RUNNING_APPS] ??= { count: 0, started: false, held: false });
 }
 
 /**
@@ -86,6 +87,11 @@ export function whenAppsFinished(listener: () => void): void {
 export function appsDone(): boolean {
   const apps = runningApps();
   return apps.count === 0 && !apps.held;
+}
+
+/** Whether an app started in this process, running still or not. */
+export function anyAppStarted(): boolean {
+  return runningApps().started;
 }
 
 /** Whether a stop signal quit the apps: then the process exits as this module says, not when they closed. */
@@ -107,6 +113,7 @@ export function quitOnSignal(quit: () => boolean, finished: Promise<void>): void
   }
   running.set(quit, finished);
   runningApps().count++;
+  runningApps().started = true;
   if (quitBySignal) asked(quit);
   void finished.then(() => {
     running.delete(quit);
