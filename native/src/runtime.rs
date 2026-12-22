@@ -2452,6 +2452,8 @@ impl App {
             primary: Default::default(),
             hotkeys: hotkeys::Hotkeys::default(),
             altgr: false,
+            #[cfg(target_os = "macos")]
+            been_focused: false,
             focus_handoff: None,
             close_request_pending: false,
             event_proxy,
@@ -2813,6 +2815,10 @@ struct App {
     hotkeys: hotkeys::Hotkeys,
     /// AltGr is held: what a key types then is its own, not a shortcut's US key.
     altgr: bool,
+    /// The window has been the active one. winit on macOS reports `Focused(false)` as it makes a
+    /// window (its window_delegate.rs), which no activation preceded: nothing to deactivate.
+    #[cfg(target_os = "macos")]
+    been_focused: bool,
     /// Set by the host just before `Focused(false)`: the app's window that took the focus.
     focus_handoff: Option<activation::FocusHandoff>,
     close_request_pending: bool,
@@ -7767,6 +7773,10 @@ impl ApplicationHandler<Command> for App {
                 events = self.ime_event(ime);
             }
             WindowEvent::Focused(true) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.been_focused = true;
+                }
                 events.push(json_event!({"type":"windowFocus", "focused":true}));
                 // Whether or not its anchor was found.
                 self.os.popup_focused = self.document.window.popup.is_some();
@@ -7779,6 +7789,8 @@ impl ApplicationHandler<Command> for App {
                 crate::system_appearance::theme_changed(_theme);
                 crate::system_appearance::changed();
             }
+            #[cfg(target_os = "macos")]
+            WindowEvent::Focused(false) if !self.been_focused => {}
             WindowEvent::Focused(false) => {
                 self.altgr = false;
                 #[cfg(target_os = "windows")]

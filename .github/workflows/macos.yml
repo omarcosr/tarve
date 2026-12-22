@@ -217,11 +217,9 @@ jobs:
           TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
         run: bun test packages/core/shutdown-signals.test.ts
 
-      # Whole packages/core suite on a Mac (informational): the Combobox popup focus test
-      # (src/app/focus-native.test.ts) still fails here, its popup closed before the test reads it.
-      - name: Full packages/core tests (informational)
+      # Whole packages/core suite on a Mac; what does not apply to macOS skips and says why.
+      - name: Full packages/core tests (darwin)
         if: matrix.tests
-        continue-on-error: true
         timeout-minutes: 20
         run: bun test packages/core
 
