@@ -51,10 +51,13 @@ type NotifyResult struct{ Supported bool }
 // notifications are the onClick handlers notificationClick events run, and the desktop timers of
 // notifications shown later.
 type notifications struct {
-	clicks    map[string]func()
-	order     []string
-	last      func()
-	count     int
+	clicks map[string]func()
+	order  []string
+	last   func()
+	count  int
+	// run is part of the ids made up here: a click on a notification an ended run showed, or an
+	// alarm it armed (Android), carries that run's id into a later one, whose count starts again.
+	run       string
 	scheduled map[string]*time.Timer
 	// alarms (Android) are the alarms and proximity alerts waiting for their permission prompt, by
 	// id: the number each was armed under.
@@ -88,7 +91,10 @@ func (a *App) NotifyWith(o NotifyOptions) NotifyResult {
 	id := o.ID
 	if id == "" {
 		n.count++
-		id = "n" + strconv.Itoa(n.count)
+		if n.run == "" {
+			n.run = requestID()[:8]
+		}
+		id = "n" + strconv.Itoa(n.count) + "-" + n.run
 	}
 	show := notifyCommand(id, o)
 	n.last = o.OnClick
@@ -110,8 +116,8 @@ func (a *App) NotifyWith(o NotifyOptions) NotifyResult {
 		n.order = slices.DeleteFunc(n.order, func(other string) bool { return other == id })
 	}
 	n.unschedule(id)
-	// An alarm outlives the run that armed it, and stays armed while a permission prompt is open.
-	// An id made up here may be an earlier run's too, whose alarm this one does not replace.
+	// An alarm outlives the run that armed it, and stays armed while a permission prompt is open;
+	// ids made up here name their run, so only an id the app named can have one.
 	if androidBack && o.ID != "" && !a.ended {
 		a.sendPublic(S{"type": "scheduleNotification", "action": "cancel", "id": id})
 	}

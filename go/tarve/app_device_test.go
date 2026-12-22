@@ -48,7 +48,7 @@ func withoutRequestID(command map[string]any) map[string]any {
 	return out
 }
 
-// Notifications: a notify command as notifications.ts sends it (generated ids n1, n2…), the
+// Notifications: a notify command as notifications.ts sends it (generated ids n1-<run>, n2-<run>…), the
 // onClick a notificationClick runs once, a place unsupported on desktops, and a notification for
 // later shown by a timer unless cancelled.
 func TestNotifyCommandsClicksAndSchedules(t *testing.T) {
@@ -82,8 +82,12 @@ func TestNotifyCommandsClicksAndSchedules(t *testing.T) {
 			t.Fatalf("notify commands %v, want 3", got)
 		}
 	}
+	madeUp, _ := got[0]["id"].(string)
+	if !strings.HasPrefix(madeUp, "n1-") {
+		t.Fatalf("the id made up is %q", madeUp)
+	}
 	want := []map[string]any{
-		{"type": "notify", "title": "Hi", "body": "there", "id": "n1"},
+		{"type": "notify", "title": "Hi", "body": "there", "id": madeUp},
 		{"type": "notify", "title": "Named", "body": "", "id": "mail-1"},
 		{"type": "notify", "title": "Later", "body": "", "id": "later"},
 	}
@@ -99,7 +103,7 @@ func TestNotifyCommandsClicksAndSchedules(t *testing.T) {
 	}
 	bridge.events <- `{"type":"notificationClick","id":"mail-1"}`
 	bridge.events <- `{"type":"notificationClick","id":"mail-1"}`
-	bridge.events <- `{"type":"notificationClick","id":"n1"}`
+	bridge.events <- `{"type":"notificationClick","id":"` + madeUp + `"}`
 	for _, want := range []string{"named", "first"} {
 		select {
 		case got := <-clicked:
@@ -347,6 +351,26 @@ func TestANotificationReplacesTheScheduledOneOfItsID(t *testing.T) {
 	bridge.events <- `{"type":"notificationClick","id":"after"}`
 	if got := receive(t, clicked, "click"); got != "after" {
 		t.Fatalf("a click on the new notification ran the OnClick of the %s one", got)
+	}
+}
+
+// Ids made up in one run are not another run's: on Android a notification scheduled without an ID
+// stays armed after the app ended, and the next run's first one must not take its place.
+func TestMadeUpNotificationIDsNameTheirRun(t *testing.T) {
+	ids := map[any]bool{}
+	for range 2 {
+		notified := make(chan any, 1)
+		a, _ := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, func(c map[string]any) string {
+			if c["type"] == "notify" {
+				notified <- c["id"]
+			}
+			return ""
+		})
+		onApp(t, a, func() { a.Notify("reminder", "", nil) })
+		ids[receive(t, notified, "notification")] = true
+	}
+	if len(ids) != 2 {
+		t.Fatalf("two runs made up the same id: %v", ids)
 	}
 }
 
