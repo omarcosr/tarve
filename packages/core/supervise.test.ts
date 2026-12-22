@@ -122,3 +122,41 @@ test("tarve dev on macOS: an app that failed starts again with the next change, 
 test("tarve dev on macOS: a stop signal while a failed app waits for a change ends tarve dev as the signal says", async () => {
   expect(await devRuns(["failed"], (_change, signals) => signals.emit("SIGINT"))).toEqual({ runs: 1, code: 130 });
 });
+
+/** restartOnChange's exit code and runs, the first a run `during` is given the change and exit of, any later one ending with 0. */
+async function firstRun(during: (change: () => void, exit: (code: number) => void, failure: string) => void) {
+  let change: () => void = () => {};
+  let runs = 0;
+  const code = await restartOnChange(env => {
+    const child = Object.assign(new EventEmitter(), { kill: () => true }) as unknown as ChildProcess;
+    const exit = (code: number) => { child.emit("exit", code, null); };
+    const first = ++runs === 1;
+    queueMicrotask(() => { if (first) during(change, exit, env.TARVE_DEV_FAILURE!); else exit(0); });
+    return child;
+  }, changed => {
+    change = changed;
+    return () => {};
+  }, new EventEmitter());
+  return { runs, code };
+}
+
+test("tarve dev on macOS: a stop signal ends tarve dev though the app's cleanup throws or a change was restarting it", async () => {
+  expect(await firstRun((_change, exit, failure) => {
+    process.emit("SIGINT");
+    writeFileSync(failure, "");
+    exit(1);
+  })).toEqual({ runs: 1, code: 1 });
+  expect(await firstRun((change, exit) => {
+    change();
+    process.emit("SIGINT");
+    exit(130);
+  })).toEqual({ runs: 1, code: 130 });
+});
+
+test("tarve dev on macOS: a change restarts an app that stayed open through a stop signal", async () => {
+  expect(await firstRun((change, exit) => {
+    process.emit("SIGINT");
+    change();
+    exit(143);
+  })).toEqual({ runs: 2, code: 0 });
+});

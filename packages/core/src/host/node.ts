@@ -120,7 +120,8 @@ function nodeStdin(): NodeJS.ReadStream {
  * Bun: descriptor 0 read as Bun reads the main thread's `process.stdin`
  * (src/js/builtins/ProcessObjectInternals.ts, getStdinStream), through Bun.stdin.stream(), whose
  * reader a pause lets go of: a read left pending would keep the process alive and take the next
- * key typed for the shell. The stream never closes the descriptor, which children share.
+ * key typed for the shell. While paused, the stream reads nothing ahead either, which would take
+ * the reader again. The stream never closes the descriptor, which children share.
  */
 function bunStdin(): NodeJS.ReadStream {
   const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
@@ -131,30 +132,41 @@ function bunStdin(): NodeJS.ReadStream {
     _destroy(error: Error | null, done: (error: Error | null) => void): void;
   };
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let paused = false;
+  const wanted = () => stdin.readableFlowing || stdin.listenerCount("readable") > 0;
   stdin._read = () => {
+    if (paused && !wanted()) {
+      stdin._readableState.reading = false;
+      return;
+    }
     const current = reader ??= source.getReader();
     current.read().then(({ done, value }) => {
-      // Let go of by a pause: the next read, once it flows again, reads on.
-      if (current !== reader) return;
-      if (done) {
+      // A pause may have let go of the reader since this read settled: what it read still counts.
+      if (!done) {
+        stdin.push(value);
+        return;
+      }
+      if (current === reader) {
         reader = undefined;
         current.releaseLock();
-        stdin.push(null);
-      } else {
-        stdin.push(value);
       }
+      stdin.push(null);
     }, (error: Error) => {
+      // Let go of by a pause: the next read, once it flows again, reads on.
       if (current === reader) stdin.destroy(error);
     });
   };
   stdin._destroy = (error, done) => done(error);
   stdin.on("pause", () => process.nextTick(() => {
-    if (stdin.readableFlowing || !reader) return;
+    if (wanted()) return;
+    paused = true;
+    if (!reader) return;
     const current = reader;
     reader = undefined;
     stdin._readableState.reading = false;
     current.releaseLock();
   }));
+  stdin.on("resume", () => { paused = false; });
   return stdin;
 }
 

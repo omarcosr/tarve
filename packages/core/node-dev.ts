@@ -1,4 +1,5 @@
 import { fork, type ChildProcess, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
@@ -198,24 +199,36 @@ const ESBUILD_LOADS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".c
 /**
  * bunDevRebuilds' files Bun imports that esbuild has no loader for: one with an import attribute
  * other than JSON's (`with { type: "toml" }`), or a file of another kind (TOML, YAML, WebAssembly;
- * Bun's file loader takes the rest). Its bytes go into the output, so an edit of it restarts the
- * app as an edit of a module does. A SQLite database's do not: it is the app's data, which it
+ * Bun's file loader takes the rest). A hash of its bytes goes into the output, so an edit of it
+ * restarts the app as an edit of a module does; as a CommonJS module it has any name imported from
+ * it. A macro is a module as any other here, its own imports included. A SQLite database's do not: it is the app's data, which it
  * writes as it runs, and Bun's --hot reloads for none of those writes either.
  */
 const bunOnlyImports: Plugin = {
   name: "tarve-bun-only-imports",
   setup(build) {
-    build.onResolve({ filter: /.*/ }, args => {
+    const hashed = (path: string) => ({
+      contents: `module.exports = "${createHash("sha256").update(readFileSync(path)).digest("hex")}";`,
+      loader: "js" as const, watchFiles: [path],
+    });
+    build.onResolve({ filter: /.*/ }, async args => {
       const type = args.with.type;
+      if (type === "macro") {
+        const { path, external, errors, warnings } = await build.resolve(args.path, { importer: args.importer, resolveDir: args.resolveDir, kind: args.kind });
+        return { path, external, errors, warnings, namespace: external ? undefined : "tarve-bun-macro" };
+      }
       if (type === undefined || type === "json" || !(args.path.startsWith(".") || isAbsolute(args.path))) return undefined;
       return { path: resolve(dirname(args.importer), args.path), namespace: "tarve-bun-import", pluginData: type };
     });
     build.onLoad({ filter: /.*/, namespace: "tarve-bun-import" }, args => args.pluginData === "sqlite"
-      ? { contents: "", loader: "empty" }
-      : { contents: readFileSync(args.path), loader: "binary", watchFiles: [args.path] });
+      ? { contents: "module.exports = {};", loader: "js" }
+      : hashed(args.path));
+    build.onLoad({ filter: /.*/, namespace: "tarve-bun-macro" }, args => ({
+      contents: readFileSync(args.path), loader: "default", resolveDir: dirname(args.path), watchFiles: [args.path],
+    }));
     build.onLoad({ filter: /.*/ }, args => ESBUILD_LOADS.has(extname(args.path).toLowerCase())
       ? undefined
-      : { contents: readFileSync(args.path), loader: "binary", watchFiles: [args.path] });
+      : hashed(args.path));
   },
 };
 
