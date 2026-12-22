@@ -1894,7 +1894,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         os_window::enable_input(window, !hold.held);
         if hold.refocus && !background_windows() {
-            window.focus_window();
+            activation::focus(window);
         }
     }
     /// Whether a modal window is open over the window with `id`.
@@ -1917,7 +1917,7 @@ impl Host {
                 && app.os.owner.as_ref().is_some_and(|(key, _)| key == owner)
                 && let Some(window) = &app.window
             {
-                window.focus_window();
+                activation::focus(window);
             }
         }
     }
@@ -3901,7 +3901,7 @@ impl App {
             window.set_minimized(false);
         }
         if !background_windows() && activates {
-            window.focus_window();
+            activation::focus(&window);
         }
         self.keep_window_opacity();
         self.redraw_frame(event_loop);
@@ -4810,7 +4810,7 @@ impl App {
                 .open_popup_menu(request_id.clone(), items, commands, at)
                 .map_err(|message| (true, message))?;
             if focus && let Some(window) = &self.window {
-                window.focus_window();
+                activation::focus(window);
             }
             self.redraw();
             Ok(())
@@ -6255,7 +6255,7 @@ impl ApplicationHandler<Command> for App {
                         "hide" => self.park(event_loop),
                         #[cfg(not(target_os = "android"))]
                         "minimize" => window.set_minimized(true),
-                        "focus" if !background_windows() => window.focus_window(),
+                        "focus" if !background_windows() => activation::focus(window),
                         "maximize" => window.set_maximized(true),
                         "unmaximize" => window.set_maximized(false),
                         "fullscreen" => set_fullscreen(window, true),
@@ -6268,7 +6268,7 @@ impl ApplicationHandler<Command> for App {
                             if let Some(window) = &self.window {
                                 window.set_minimized(false);
                                 if !background_windows() {
-                                    window.focus_window();
+                                    activation::focus(window);
                                 }
                             }
                         }
@@ -6565,7 +6565,7 @@ impl ApplicationHandler<Command> for App {
                         && window.is_visible() != Some(false)
                     {
                         window.set_minimized(false);
-                        window.focus_window();
+                        activation::focus(window);
                     }
                     self.events.push(event);
                 }

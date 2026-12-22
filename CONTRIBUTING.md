@@ -1,6 +1,6 @@
 # Contributing to Tarve
 
-Building the native library requires Bun 1.4+ and Rust stable.
+Building the native library requires Bun 1.4+ and Rust stable. Running the tests requires Bun 1.5+: on Windows, `expect().rejects` hangs in earlier versions.
 
 On Windows x64, install Visual Studio Build Tools with C++ tooling and the Windows SDK and use the `x86_64-pc-windows-msvc` Rust target.
 
