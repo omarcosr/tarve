@@ -8,8 +8,13 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 - `@tarve/documents`: `writeAtomic` takes an optional `keep`, asked right before the data takes the file's place (`false` leaves the file as it is), and its promise tells whether the file was written.
 
+### Changed
+
+- `@tarve/ui-extra`: the default precision of `NumberInput` and `Stepper` takes the decimals of `min` and `max` as well as `step`'s, so a field with `min={-273.15}` and a step of 1 shows two decimals. Set `precision` to keep fewer.
+
 ### Fixed
 
+- `@tarve/ui-extra`: `NumberInput` and `Stepper` never report a value past `min` or `max`, and show the value they report; an explicit `precision` rounds the bounds inward to it. Arrows and buttons stay on the grid of steps from `min`, as HTML's `stepUp` and `stepDown` do. `RangeSlider` never reports past a `max` with more decimals than the step. Float noise in the bounds (`0.1 * 3`) no longer shows.
 - `requestSingleInstance` (Linux, macOS): two launches at once after a crashed first instance no longer both become the first instance; one could remove the socket the other had just put in the crashed one's place.
 - `app.keepAlive`: a hold released or replaced while the notification permission prompt is open no longer leaves the service on, or showing the older hold, once the prompt is answered.
 - Plugins: a call of an `async` symbol made while the last completion callback closes settles; it stayed pending forever.
@@ -29,7 +34,6 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 - A dictation stopped while Android's microphone prompt is open ends with `no-speech` and no longer turns the microphone on once the prompt is answered.
 - `onOpenUrl`, `onOpenFiles` and `onShareReceived`: a listener removed and added again in one turn hears the launch's link, files or share once, not twice.
 - `@tarve/router`: `pop(NaN)` and `forward(NaN)` move one entry; `pop(NaN)` emptied the stack.
-- `@tarve/ui-extra`: `NumberInput` and `Stepper` never report a value past `min` or `max`, and show the value they report: the default precision takes the decimals of `step`, `min` and `max`, and an explicit `precision` rounds the bounds inward to it. Arrows and buttons stay on the grid of steps from `min`, as HTML's `stepUp` and `stepDown` do. `RangeSlider` never reports past a `max` with more decimals than the step. Float noise in the bounds (`0.1 * 3`) no longer shows.
 - `@tarve/svelte`: a `MutationObserver` hears the children that `textContent`, `replaceChildren()` and `innerHTML` remove, in one record per call as in a browser.
 - `@tarve/headless`: an app closed in the turn it was created leaves the default text size, motion and pointer, instead of its own.
 - `@tarve/documents`: a quit called off after Don't Save writes the recovery files of those documents again at once, also when the answer came while one was being written or the document was edited since.
