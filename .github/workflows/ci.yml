@@ -889,6 +889,7 @@ jobs:
           path: native/debug-runtime
 
       - name: Install the debug library
+        id: library
         env:
           TARVE_NATIVE_PREBUILT: "1"
         run: bun run build:native
@@ -903,18 +904,18 @@ jobs:
         run: bun scripts/smoke-headless-runtimes.ts
 
       - name: "@tarve/ui-extra on Node.js and txiki.js"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun scripts/smoke-ui-extra-runtimes.ts
 
       - name: Router on Node.js and txiki.js
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun scripts/smoke-router-runtimes.ts
 
       # @tarve/plugin-video-render's scenarios on Node.js and txiki.js, with Media Foundation
       # (smoke:plugin:video-render without its build:native and build:wasm).
       - name: Build the video-render plugin's library
         id: video
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun run build:plugin:video-render
 
       - name: Video-render plugin on Node.js and txiki.js
@@ -922,7 +923,7 @@ jobs:
         run: bun plugins/video-render/scripts/runtimes-smoke.ts
 
       - name: "@tarve/update-ui on Node.js and txiki.js"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun scripts/smoke-update-ui-runtimes.ts
 
   # Packaging takes seconds once both runtimes exist (--prebuilt), so each group of package smokes
