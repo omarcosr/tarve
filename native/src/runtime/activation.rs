@@ -37,11 +37,12 @@ mod platform {
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetForegroundWindow, GetPropW, GetWindowLongPtrW, IsWindow, IsWindowVisible,
-        MA_NOACTIVATE, PostMessageW, RemovePropW, STYLESTRUCT, SetForegroundWindow, SetPropW,
-        SetWindowLongPtrW, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_STYLECHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_NOACTIVATE,
+        GWL_EXSTYLE, GetForegroundWindow, GetPropW, GetWindowLongPtrW, IsIconic, IsWindow,
+        IsWindowVisible, MA_NOACTIVATE, PostMessageW, RemovePropW, STYLESTRUCT,
+        SetForegroundWindow, SetPropW, SetWindowLongPtrW, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+        WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_STYLECHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WS_EX_NOACTIVATE,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -229,10 +230,31 @@ mod platform {
         }
     }
 
+    /// Whether the window shows and now has the foreground.
+    pub(super) fn take_foreground(hwnd: HWND) -> bool {
+        unsafe {
+            IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && (GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd) != 0)
+                && GetForegroundWindow() == hwnd
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn no_activate(hwnd: HWND) -> bool {
         unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 }
     }
+}
+
+/// Gives `window` the foreground. winit's `focus_window` first presses and releases Alt, which
+/// closes a popup menu opened right after: it is left for when Windows refuses the foreground
+/// without that.
+pub(super) fn focus(window: &Window) {
+    #[cfg(target_os = "windows")]
+    if platform::hwnd(window).is_some_and(platform::take_foreground) {
+        return;
+    }
+    window.focus_window();
 }
 
 /// Makes a `never`/`whileEditing` window non-activating, and watches every window's presses

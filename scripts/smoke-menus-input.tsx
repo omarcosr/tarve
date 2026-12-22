@@ -69,6 +69,7 @@ const user32 = dlopen("user32.dll", {
   FindWindowExW: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
   GetWindowThreadProcessId: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
   GetForegroundWindow: { args: [], returns: FFIType.ptr },
+  GetAsyncKeyState: { args: [FFIType.i32], returns: FFIType.i16 },
   WindowFromPoint: { args: [FFIType.i64], returns: FFIType.ptr },
   GetDpiForWindow: { args: [FFIType.ptr], returns: FFIType.u32 },
   ClientToScreen: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
@@ -162,10 +163,14 @@ const other = app.openWindow(() => <Window title="menus input other" width={200}
 await within("the other window ready", other.ready);
 const otherWindow = ownWindow(null, "menus input other");
 assert.ok(otherWindow, "the other window");
+// The low bit of GetAsyncKeyState: pressed since the last call.
+u.GetAsyncKeyState(ALT);
 other.activate();
 await until("the other window active", () => u.GetForegroundWindow() === otherWindow);
 app.activate();
 await until("the window active again", () => u.GetForegroundWindow() === main);
+await app.inspect();
+assert.equal(u.GetAsyncKeyState(ALT) & 1, 0, "activating a window presses no Alt, which would close a popup menu opened right after");
 await pointAt("pad");
 const contexts = seen.filter(entry => entry === "context").length;
 send(mouse(RIGHT_DOWN));

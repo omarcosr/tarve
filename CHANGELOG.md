@@ -12,6 +12,10 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 - Native dependencies updated within their versions: AccessKit 0.25.2, image-webp 0.2.5 (animated WebP compositing and alpha blending fixes), svgtypes 0.16.2 (SVG colours accept `hwb()`, hue angle units and the `/` alpha separator), two-face 0.5.3 (the syntaxes and themes of bat 0.27 for `<Code>` and Markdown), swash 0.2.11, lyon_tessellation 1.0.23, ksni 0.3.9, serde 1.0.230, libc 0.2.191 and others.
 - Go: purego v0.11.3.
 
+### Fixed
+
+- Windows: a popup menu opened right after its app activated a window (`activate()`, `show()`) no longer closes by itself at times. Activating a window pressed Alt behind the scenes, which the menu took as the user's; now it does so only when Windows refuses the foreground without it.
+
 ## 0.17.3 — 2026-12-22
 
 ### Fixed
