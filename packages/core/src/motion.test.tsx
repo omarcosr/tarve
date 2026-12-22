@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Window, View } from "./components";
 import { theme } from "./theme";
 import { AnimatePresence } from "./motion";
+import type { Style } from "./protocol";
 import { compileTree } from "./reconciler";
 import { diffTrees } from "./reconciler/diff";
 import { withRenderScope } from "./render-scope";
@@ -142,6 +143,26 @@ describe("AnimatePresence", () => {
     exiting.handlers.get("box")!.onMotionSettled!({ key: box.motionWait!.key });
     expect(compileTree(view(false, onEnd), false, "auto", [], scope).nodes.has("box")).toBe(false);
     expect(ended).toEqual(["opacity"]);
+  });
+
+  test("a component child that hands only onTransitionEnd and style on leaves once its properties ended", () => {
+    const scope = {};
+    const ended: string[] = [];
+    const Card = ({ style, onTransitionEnd }: { style?: Style; onTransitionEnd?: (event: { property: any }) => void }) => <View id="box" style={style} onTransitionEnd={onTransitionEnd} />;
+    const scene = (present: boolean) => (
+      <Window title="motion">
+        <AnimatePresence id="toast" present={present} exit={{ opacity: 0, width: 10 }}>
+          <Card style={{ opacity: 1, width: 40 }} onTransitionEnd={event => ended.push(event.property)} />
+        </AnimatePresence>
+      </Window>
+    );
+    compileTree(scene(true), false, "auto", [], scope);
+    const exiting = compileTree(scene(false), false, "auto", [], scope);
+    for (const [property, there] of [["opacity", true], ["width", false]] as const) {
+      exiting.handlers.get("box")!.onTransitionEnd!({ property });
+      expect(compileTree(scene(false), false, "auto", [], scope).nodes.has("box")).toBe(there);
+    }
+    expect(ended).toEqual(["opacity", "width"]);
   });
 
   test("becoming present again during an exit cancels it", () => {

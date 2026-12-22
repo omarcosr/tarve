@@ -261,10 +261,19 @@ func overflow(p Props, at place) Child {
 type presenceState struct {
 	last             *VNode
 	exiting, removed bool
-	// key is its exit's motionWait key: it tells the exit's end from an earlier one's still on its way.
-	key      int
-	wait     S
-	lastSeen int
+	wait             *exitWait
+	lastSeen         int
+}
+
+// exitWait is an exit's motionWait prop. Its key tells the exit's end from an earlier one's still
+// on its way.
+type exitWait struct {
+	key     int
+	command S
+	// heard: a native node carries it. A component child may hand only onTransitionEnd on to its
+	// node: awaited are then the exit's properties that did not end yet.
+	heard   bool
+	awaited map[string]bool
 }
 
 type presenceStore struct {
@@ -364,15 +373,35 @@ func animatePresence(p Props, at place) Child {
 			return Fragment()
 		}
 		store.exits++
-		state.key = store.exits
-		state.wait = S{"key": state.key, "properties": awaited}
+		state.wait = &exitWait{key: store.exits, command: S{"key": store.exits, "properties": awaited}, awaited: map[string]bool{}}
+		for _, property := range awaited {
+			state.wait.awaited[property] = true
+		}
 	}
 	leaving := clone(v, style, nil)
+	remove := func() {
+		state.removed, state.exiting, state.last = true, false, nil
+		at.scope.requestRender()
+	}
 	leaving.Props["motionWait"] = state.wait
 	leaving.Props["onMotionSettled"] = func(key int) {
-		if state.exiting && key == state.key {
-			state.removed, state.exiting, state.last = true, false, nil
-			at.scope.requestRender()
+		if state.exiting && key == state.wait.key {
+			remove()
+		}
+	}
+	previous := v.Props["onTransitionEnd"]
+	leaving.Props["onTransitionEnd"] = func(e TransitionEndEvent) {
+		if wait := state.wait; state.exiting && !wait.heard && wait.awaited[e.Property] {
+			delete(wait.awaited, e.Property)
+			if len(wait.awaited) == 0 {
+				remove()
+			}
+		}
+		switch f := previous.(type) {
+		case func(TransitionEndEvent):
+			f(e)
+		case func(string):
+			f(e.Property)
 		}
 	}
 	return leaving

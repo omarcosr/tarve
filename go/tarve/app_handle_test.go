@@ -978,6 +978,36 @@ func TestAnimatePresenceWaitsForTheExitThatShows(t *testing.T) {
 	}
 }
 
+// A component child that hands only onTransitionEnd and style on to its node leaves once its
+// properties ended.
+func TestAnimatePresenceOfAComponentThatHandsOnlyTransitionEndOn(t *testing.T) {
+	present := true
+	ended := make(chan string, 4)
+	card := func(p Props) Child {
+		return View(Props{"id": "box", "style": p["style"], "onTransitionEnd": p["onTransitionEnd"]})
+	}
+	a, bridge := liveApp(t, func() Child {
+		return Window(Props{"title": "t"}, E(AnimatePresence, Props{"id": "p", "present": present, "exit": S{"opacity": 0, "width": 10}},
+			E(card, Props{"style": S{"opacity": 1, "width": 40}, "onTransitionEnd": func(property string) { ended <- property }})))
+	}, Options{}, nil)
+	onApp(t, a, func() { present = false; a.Update(); a.Flush() })
+	for _, step := range []struct {
+		property string
+		there    bool
+	}{{"opacity", true}, {"width", false}} {
+		bridge.events <- `{"type":"motionComplete","id":"box","property":"` + step.property + `"}`
+		if got := receive(t, ended, "onTransitionEnd"); got != step.property {
+			t.Fatalf("heard %s, want %s", got, step.property)
+		}
+		onApp(t, a, func() {
+			a.Flush()
+			if there := a.committed.Nodes["box"] != nil; there != step.there {
+				t.Errorf("after %s ended the box is there: %v", step.property, there)
+			}
+		})
+	}
+}
+
 // The drawn menu bar and the toasts reach the Window of a view whose root is a NewComponent, a
 // Memo or a func(Props) *VNode, as for a plain component.
 func TestMenuBarAndToastsReachEveryKindOfRoot(t *testing.T) {

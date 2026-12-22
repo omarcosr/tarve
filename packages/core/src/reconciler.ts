@@ -118,7 +118,7 @@ const COPIED_PROPS = [
   "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "followTail", "maxLength", "virtualList", "disabled", "modal",
   "portal", "dismissOnOutside", "focusable", "dragRegion", "draggable", "dropTarget", "fileDropTarget", "windowAction", "inert", "disableAutoDimming",
   "inputMode", "enterKeyHint", "autoCapitalize", "autoCorrect", "spellCheck",
-  "dataDropTarget", "dropEffect", "paused", "layout", "motionWait",
+  "dataDropTarget", "dropEffect", "paused", "layout",
 ] as const;
 /** Handlers and the node flag each turns on (unless the flag is a prop given): native sends those events only to nodes with it. */
 const HANDLER_FLAGS = [
@@ -1273,6 +1273,10 @@ export function compileTree(
       node.motionFrom = typeof p.motionFrom.transform === "string"
         ? { ...p.motionFrom, transform: parseTransform(p.motionFrom.transform) }
         : { ...p.motionFrom };
+    }
+    if (p.motionWait !== undefined) {
+      p.motionWait.heard = true;
+      node.motionWait = { key: p.motionWait.key, properties: p.motionWait.properties };
     }
     if (nativeType === "input" || nativeType === "textarea") { labelableTargets.set(id, id); labelActivations.set(id, "focus"); }
     if (nodeBindings) bindings.set(id, nodeBindings);

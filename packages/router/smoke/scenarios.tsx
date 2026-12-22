@@ -437,6 +437,30 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "keep-alive with a slide transition: a popped screen it leaves out goes once its exit ends",
+    async run() {
+      const router = createStackRouter({ id: "out", keepAlive: { exclude: ["b"] }, transition: "slide", routes: { a: route("/", counter("a")), b: route("/b", counter("b")) } });
+      const app = await open(() => <RouterView router={router} />);
+      try {
+        router.attach(app);
+        router.push("b");
+        await app.settle();
+        const b = `out-screen-${router.route.key}`;
+        await app.advanceMotion(400);
+        await app.settle();
+        router.pop();
+        await app.settle();
+        await app.advanceMotion(50);
+        equal((await node(app, b)) !== undefined, true, "while its exit runs");
+        await app.advanceMotion(400);
+        await app.settle();
+        equal(await node(app, b), undefined, "once its exit ended");
+      } finally {
+        app.close();
+      }
+    },
+  },
+  {
     name: "keep-alive: onActivated and onDeactivated run as a kept screen hides and shows, also across tabs",
     async run() {
       const log: string[] = [];

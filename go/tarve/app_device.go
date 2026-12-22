@@ -110,8 +110,8 @@ func (a *App) NotifyWith(o NotifyOptions) NotifyResult {
 		n.order = slices.DeleteFunc(n.order, func(other string) bool { return other == id })
 	}
 	n.unschedule(id)
-	// An alarm outlives the run that armed it, and stays armed while a permission prompt is open;
-	// only an id the app named can have one to replace.
+	// An alarm outlives the run that armed it, and stays armed while a permission prompt is open.
+	// An id made up here may be an earlier run's too, whose alarm this one does not replace.
 	if androidBack && o.ID != "" && !a.ended {
 		a.sendPublic(S{"type": "scheduleNotification", "action": "cancel", "id": id})
 	}

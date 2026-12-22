@@ -247,7 +247,11 @@ export async function writeOwnFile(path: string, data: string | Uint8Array): Pro
   const temporary = join(dirname(path), `.${basename(path)}.${randomId()}.tmp`);
   try {
     await writeFile(temporary, data);
-    await whileHeld(() => rename(temporary, path));
+    await whileHeld(() => rename(temporary, path), async () => {
+      // A folder or a read-only file refuses the rename with the same EPERM, for good.
+      const info = await statOf(path);
+      return !info || info.isFile() && (info.mode & 0o200) !== 0;
+    });
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;

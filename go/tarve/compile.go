@@ -687,12 +687,17 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 			setField(k, v)
 		case "language", "path", "showLineNumbers", "wordDiff", "maxLines", "highlight", "oldText", "newText", "svg",
 			"collapsedPaths", "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "virtualList", "modal",
-			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "motionWait", "maxLength", "inert", "disableAutoDimming",
+			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "maxLength", "inert", "disableAutoDimming",
 			"inputMode", "enterKeyHint", "autoCapitalize", "paused", "layout":
 			setField(k, v)
 		case "autoCorrect", "spellCheck":
 			// HTML's "on"/"off" and "true"/"false" as the booleans native takes.
 			setField(k, v == true || v == "on" || v == "true")
+		case "motionWait":
+			if wait, ok := v.(*exitWait); ok {
+				wait.heard = true
+				setField(k, wait.command)
+			}
 		case "dropTarget":
 			hasDropTarget = true
 			setField(k, v)

@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openPluginLibrary } from "@tarve/core";
 import { createDocuments, FileChangedError, writeAtomic, type DocumentsOptions } from "../src/index";
+import { writeOwnFile } from "../src/files";
 import { fakeApp, tempDirectory, text } from "./helpers";
 
 const folders: { remove(): void }[] = [];
@@ -356,6 +357,25 @@ describe("document model", () => {
       }
     } finally {
       close();
+    }
+  });
+
+  test.skipIf(process.platform !== "win32")("Windows: a folder or a read-only file in the way of the package's own files fails at once", async () => {
+    const { folder } = setup();
+    const path = join(folder, "read-only.json");
+    writeFileSync(path, "old");
+    chmodSync(path, 0o444);
+    mkdirSync(join(folder, "folder.json"));
+    try {
+      for (const target of [path, join(folder, "folder.json")]) {
+        const start = performance.now();
+        await expect(writeOwnFile(target, "new")).rejects.toMatchObject({ code: "EPERM" });
+        // Held files are waited for up to 1 s.
+        expect(performance.now() - start).toBeLessThan(500);
+      }
+      expect(readdirSync(folder).filter(name => name.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      chmodSync(path, 0o666);
     }
   });
 

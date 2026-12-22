@@ -180,8 +180,8 @@ export interface BaseProps extends AriaAttributes {
   /** Animate moves to a new box between layouts with `style.transition.layout` (see `NativeNode.layout`). */
   layout?: boolean;
   onTransitionEnd?: (event: { property: MotionProperty | "layout" }) => void;
-  /** @internal See `NativeNode.motionWait`. */
-  motionWait?: { key: number; properties: string[] };
+  /** @internal See `NativeNode.motionWait`; `heard` is set once a native node carries it. */
+  motionWait?: { key: number; properties: string[]; heard?: boolean };
   /** @internal */
   onMotionSettled?: (event: { key: number }) => void;
   /** Receives non-text clipboard content (files or a bitmap) pasted while focused. */

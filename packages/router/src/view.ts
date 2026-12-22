@@ -1,4 +1,4 @@
-import { AnimatePresence, Pressable, Row, Text, View, memo, theme, type MotionTransitions, type MotionValues, type PressableProps, type Style, type VNode, type ViewProps } from "@tarve/core";
+import { AnimatePresence, Pressable, Row, Text, View, memo, theme, type MotionTransitions, type PressableProps, type Style, type VNode, type ViewProps } from "@tarve/core";
 import { Fragment, jsx, type Child } from "@tarve/core/jsx-runtime";
 import { currentScope, enterScope, leaveScope, scopePath, type RouteScope } from "./context";
 import { collides, keepAliveOf, type KeepAlive, type Screenful } from "./keep-alive";
@@ -57,9 +57,12 @@ export interface ViewState {
   diff: number;
 }
 
+/** What an AnimatePresence sets on the frame it holds, for the frame's View. */
+type HeldProps = Pick<ViewProps, "motionFrom" | "onTransitionEnd" | "motionWait" | "onMotionSettled">;
+
 function frameNode(
   id: string, style: Style, inert: boolean, scope: RouteScope, screen: Screen, screenProps: ScreenProps<any>, key?: string,
-  motionFrom?: MotionValues, onTransitionEnd?: ViewProps["onTransitionEnd"],
+  held?: HeldProps,
 ): VNode {
   const depth = { value: 0 };
   const props: ViewProps = {
@@ -72,12 +75,11 @@ function frameNode(
     ],
   };
   if (inert) props.inert = true;
-  if (motionFrom) props.motionFrom = motionFrom;
-  if (onTransitionEnd) props.onTransitionEnd = onTransitionEnd;
+  if (held) Object.assign(props, held);
   return jsx(View, props, key);
 }
 
-interface FrameProps {
+interface FrameProps extends HeldProps {
   id: string;
   style: Style;
   scope: RouteScope;
@@ -85,15 +87,12 @@ interface FrameProps {
   screenProps: ScreenProps<any>;
   /** Set on a hidden frame: it renders again only when this changes (the screens kept under it, its exit). */
   hidden: string | undefined;
-  /** Set by an AnimatePresence holding the frame, for its View. */
-  motionFrom?: MotionValues;
-  onTransitionEnd?: ViewProps["onTransitionEnd"];
 }
 
 /** Every frame of a keep-alive router: a hidden one is inert and skips rendering until it shows again. */
 const KeptFrame = memo(
-  ({ id, style, scope, screen, screenProps, hidden, motionFrom, onTransitionEnd }: FrameProps) =>
-    frameNode(id, style, hidden !== undefined, scope, screen, screenProps, undefined, motionFrom, onTransitionEnd),
+  ({ id, style, scope, screen, screenProps, hidden, motionFrom, onTransitionEnd, motionWait, onMotionSettled }: FrameProps) =>
+    frameNode(id, style, hidden !== undefined, scope, screen, screenProps, undefined, { motionFrom, onTransitionEnd, motionWait, onMotionSettled }),
   (previous, next) => previous.hidden !== undefined && previous.hidden === next.hidden,
 );
 
