@@ -30,9 +30,8 @@ interface Entry {
   rest: MotionValues;
   /** Where it goes while it leaves; undefined while it is shown. */
   exit: MotionValues | undefined;
-  /** The properties its exit moves, and those that ended. */
-  awaited: Set<string>;
-  ended: Set<string>;
+  /** Its exit's `motionWait`: the key tells its end from an earlier exit's still on its way. */
+  wait: { key: number; properties: string[] } | undefined;
 }
 
 /**
@@ -43,15 +42,13 @@ interface Entry {
 export const ContentTransition = component<ContentTransitionProps>(() => {
   let entries: Entry[] = [];
   let mounted = false;
-  // Under `renderAfterHandlers: false` the transition-end handler renders nothing by itself.
+  // Under `renderAfterHandlers: false` the `onMotionSettled` handler renders nothing by itself.
   const renderAgain = rerender();
-  const ended = (entry: Entry, property: string) => {
-    if (entry.exit === undefined || !entry.awaited.has(property)) return;
-    entry.ended.add(property);
-    if (entry.ended.size === entry.awaited.size) {
-      entries = entries.filter(other => other !== entry);
-      renderAgain();
-    }
+  let exits = 0;
+  const settled = (entry: Entry, key: number) => {
+    if (entry.exit === undefined || entry.wait?.key !== key) return;
+    entries = entries.filter(other => other !== entry);
+    renderAgain();
   };
   return ({ value, children, type = "crossfade", direction = "forward", axis = "horizontal", transition = DEFAULT_TIMING, id, style }) => {
     const key = String(value);
@@ -65,13 +62,12 @@ export const ContentTransition = component<ContentTransitionProps>(() => {
         entries = entries.filter(entry => entry !== shown);
       } else {
         shown.exit = side.exit;
-        shown.awaited = awaited;
-        shown.ended = new Set();
+        shown.wait = { key: ++exits, properties: [...awaited] };
       }
     }
     let entry = entries.find(candidate => candidate.key === key);
     if (!entry) {
-      entry = { key, child: children, enter: mounted && !still ? side.enter : undefined, rest, exit: undefined, awaited: new Set(), ended: new Set() };
+      entry = { key, child: children, enter: mounted && !still ? side.enter : undefined, rest, exit: undefined, wait: undefined };
       entries.push(entry);
     } else {
       entry.exit = undefined;
@@ -84,7 +80,7 @@ export const ContentTransition = component<ContentTransitionProps>(() => {
       const leaving = item.exit !== undefined;
       return jsx(View, {
         ...(item.enter ? { motionFrom: item.enter } : {}),
-        ...(leaving ? { inert: true, onTransitionEnd: (event: { property: string }) => ended(item, event.property) } : {}),
+        ...(leaving ? { inert: true, motionWait: item.wait, onMotionSettled: (event: { key: number }) => settled(item, event.key) } : {}),
         style: {
           gridRow: 1, gridColumn: 1, minWidth: 0, minHeight: 0, direction: "column",
           ...item.rest, ...item.exit, transition: { all: transition },

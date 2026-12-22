@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -924,6 +925,56 @@ func TestAPanickingTransitionEndStillRenders(t *testing.T) {
 	onApp(t, a, func() { gone = a.committed.Nodes["leaving"] == nil })
 	if !gone {
 		t.Fatal("the node whose onTransitionEnd panicked after removing it is still rendered")
+	}
+}
+
+// AnimatePresence keeps its child until native reports the end of the exit that shows: not the end
+// of an earlier exit, nor of the entrance before it.
+func TestAnimatePresenceWaitsForTheExitThatShows(t *testing.T) {
+	present := true
+	heard := make(chan struct{}, 4)
+	a, bridge := liveApp(t, func() Child {
+		return Window(Props{"title": "t"}, E(AnimatePresence, Props{"id": "p", "present": present, "exit": S{"opacity": 0}},
+			View(Props{"id": "box", "style": S{"opacity": 1}, "onTransitionEnd": func(string) { heard <- struct{}{} }})))
+	}, Options{}, nil)
+	show := func(shown bool) (key int) {
+		onApp(t, a, func() {
+			present = shown
+			a.Update()
+			a.Flush()
+			if wait, ok := a.committed.Nodes["box"].F["motionWait"].(S); ok {
+				if !reflect.DeepEqual(wait["properties"], []string{"opacity"}) {
+					t.Errorf("the exit waits for %v", wait["properties"])
+				}
+				key = wait["key"].(int)
+			}
+		})
+		return key
+	}
+	mounted := func() (box bool) {
+		onApp(t, a, func() { a.Flush(); box = a.committed.Nodes["box"] != nil })
+		return box
+	}
+	settled := func(key int) string {
+		return `{"type":"motionSettled","id":"box","key":` + strconv.Itoa(key) + `}`
+	}
+	first := show(false)
+	show(true)
+	second := show(false)
+	if first == second {
+		t.Fatalf("both exits have the key %d", first)
+	}
+	bridge.events <- settled(first)
+	bridge.events <- `{"type":"motionComplete","id":"box","property":"opacity"}`
+	receive(t, heard, "onTransitionEnd")
+	if !mounted() {
+		t.Fatal("the box left with the end of an earlier exit")
+	}
+	bridge.events <- settled(second)
+	for deadline := time.Now().Add(5 * time.Second); mounted(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the box stayed after its exit ended")
+		}
 	}
 }
 

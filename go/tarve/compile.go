@@ -687,7 +687,7 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 			setField(k, v)
 		case "language", "path", "showLineNumbers", "wordDiff", "maxLines", "highlight", "oldText", "newText", "svg",
 			"collapsedPaths", "value", "placeholder", "inputType", "scrollSpeed", "scrollOrientation", "virtualList", "modal",
-			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "maxLength", "inert", "disableAutoDimming",
+			"portal", "dismissOnOutside", "dragRegion", "draggable", "windowAction", "motionFrom", "motionWait", "maxLength", "inert", "disableAutoDimming",
 			"inputMode", "enterKeyHint", "autoCapitalize", "paused", "layout":
 			setField(k, v)
 		case "autoCorrect", "spellCheck":

@@ -110,6 +110,18 @@ describe("<ContentTransition>", () => {
     });
   }
 
+  test("the end of an animation before its exit, heard late, does not take the leaving child away", async () => {
+    const state: { value: string; type: "slide" } = { value: "a", type: "slide" };
+    await mount(state);
+    await change(state, "b");
+    app!.bridge.emit({ type: "motionComplete", id: parentOf("page-a")!.id, property: "transform" });
+    await app!.settle();
+    expect(await shown("page-a")).toBeDefined();
+    await app!.advanceMotion(250);
+    await app!.settle();
+    expect(await shown("page-a")).toBeUndefined();
+  });
+
   test("renderAfterHandlers: false: the leaving child goes when its fade ends", async () => {
     const state = { value: "a" };
     await mount(state, { renderAfterHandlers: false });

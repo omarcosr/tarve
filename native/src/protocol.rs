@@ -28,7 +28,7 @@ use style_table::{install_style_table, intern_style, root_then_clear};
 pub(crate) use style_validation::*;
 pub use text_hints::{SelectMode, SelectionDirection};
 
-pub const VERSION: u32 = 74;
+pub const VERSION: u32 = 75;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -641,6 +641,8 @@ pub struct NodeExtra {
     pub roving_group: String,
     pub window_action: String,
     pub motion_from: Value,
+    /// Asks for one `motionSettled` once none of `properties` runs a transition.
+    pub motion_wait: Option<Box<MotionWait>>,
     /// Takes text, URLs, files and images dragged in from other apps (`dataDrag*` events).
     pub data_drop_target: bool,
     /// What a drop on this data drop target does: `copy` (by default), `move`, `link` or `none`
@@ -659,6 +661,13 @@ pub struct NodeExtra {
     pub text_client: Option<Box<text_client::TextClient>>,
     /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
     pub unknown: [Option<Box<str>>; 3],
+}
+
+/// `key` tells one wait from the next on the same node.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct MotionWait {
+    pub key: u64,
+    pub properties: Vec<String>,
 }
 
 static NO_EXTRA: NodeExtra = NodeExtra {
@@ -693,6 +702,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     roving_group: String::new(),
     window_action: String::new(),
     motion_from: Value::Null,
+    motion_wait: None,
     data_drop_target: false,
     drop_effect: None,
     layout: false,
@@ -1182,6 +1192,8 @@ struct NodeJson {
     #[serde(default)]
     pub motion_from: Value,
     #[serde(default)]
+    pub motion_wait: Option<Box<MotionWait>>,
+    #[serde(default)]
     pub data_drop_target: bool,
     #[serde(default)]
     pub drop_effect: Option<DropEffect>,
@@ -1268,6 +1280,7 @@ impl From<NodeJson> for Node {
             roving_group: json.roving_group,
             window_action: json.window_action,
             motion_from: json.motion_from,
+            motion_wait: json.motion_wait,
             data_drop_target: json.data_drop_target,
             drop_effect: json.drop_effect,
             layout: json.layout,
@@ -1400,6 +1413,8 @@ struct NodeJsonRef<'a> {
     pointer_handlers: u8,
     window_action: &'a str,
     motion_from: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motion_wait: &'a Option<Box<MotionWait>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     data_drop_target: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1488,6 +1503,7 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
             pointer_handlers: node.pointer_handlers,
             window_action: &extra.window_action,
             motion_from: &extra.motion_from,
+            motion_wait: &extra.motion_wait,
             data_drop_target: extra.data_drop_target,
             drop_effect: extra.drop_effect,
             layout: extra.layout,

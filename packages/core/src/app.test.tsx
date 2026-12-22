@@ -380,7 +380,7 @@ describe("controlled native reconciliation", () => {
     if (exiting?.type !== "patch") throw new Error("expected exit patch");
     expect(exiting.nodes.find(node => node.id === "panel")?.style.opacity).toBe(0);
 
-    bridge.emit({ type: "motionComplete", id: "panel", property: "opacity" });
+    bridge.emit({ type: "motionSettled", id: "panel", key: exiting.nodes.find(node => node.id === "panel")!.motionWait!.key });
     await Bun.sleep(0);
     const removed = bridge.commands.at(-1);
     expect(removed?.type).toBe("mutate");
@@ -413,14 +413,17 @@ describe("controlled native reconciliation", () => {
     present = false;
     app.update();
     await Bun.sleep(0);
-    expect(bridge.commands.at(-1)?.type).toBe("patch");
+    const exiting = bridge.commands.at(-1);
+    if (exiting?.type !== "patch") throw new Error("expected exit patch");
+    const wait = exiting.nodes.find(node => node.id === "multi-panel")!.motionWait!;
+    expect([...wait.properties].sort()).toEqual(["opacity", "width"]);
     const beforeCompletion = bridge.commands.length;
 
     bridge.emit({ type: "motionComplete", id: "multi-panel", property: "opacity" });
     await Bun.sleep(0);
     expect(bridge.commands.length).toBe(beforeCompletion);
 
-    bridge.emit({ type: "motionComplete", id: "multi-panel", property: "width" });
+    bridge.emit({ type: "motionSettled", id: "multi-panel", key: wait.key });
     await Bun.sleep(0);
     const removed = bridge.commands.at(-1);
     expect(removed?.type).toBe("mutate");
@@ -483,7 +486,10 @@ describe("controlled native reconciliation", () => {
     present = false;
     app.update();
     await Bun.sleep(0);
+    const exiting = bridge.commands.at(-1);
+    if (exiting?.type !== "patch") throw new Error("expected exit patch");
     bridge.emit({ type: "motionComplete", id: "throwing-panel", property: "opacity" });
+    bridge.emit({ type: "motionSettled", id: "throwing-panel", key: exiting.nodes.find(node => node.id === "throwing-panel")!.motionWait!.key });
     await Bun.sleep(0);
 
     expect(errors.at(-1)?.source).toBe("event-handler");

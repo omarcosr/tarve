@@ -7748,6 +7748,51 @@ fn removing_a_node_cancels_its_motion_without_a_stale_completion() {
 }
 
 #[test]
+fn a_motion_wait_answers_once_for_the_exit_that_asked() {
+    let panel = |opacity: f64, key: Option<u64>| {
+        let mut panel = node(
+            "panel",
+            "view",
+            json!({"width":100,"height":40,"opacity":opacity,"transition":{"opacity":{"duration":100,"easing":"linear"}}}),
+            vec![],
+        );
+        panel.extra_mut().motion_wait = key.map(|key| {
+            Box::new(protocol::MotionWait {
+                key,
+                properties: vec!["opacity".into()],
+            })
+        });
+        panel
+    };
+    let settled = |tree: &mut Tree| -> Vec<u64> {
+        tree.take_motion_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Json(value) if value["type"] == "motionSettled" => value["key"].as_u64(),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut tree = Tree::new(root(vec![panel(0.0, None)]));
+    tree.compute(400.0, 200.0).unwrap();
+    tree.patch(vec![panel(1.0, None)]).unwrap();
+    tree.advance_motion(100.0);
+    // The entrance ended, and its `motionComplete` is still on its way, when the exit comes.
+    tree.patch(vec![panel(0.0, Some(1))]).unwrap();
+    assert_eq!(settled(&mut tree), Vec::<u64>::new());
+    tree.advance_motion(150.0);
+    tree.patch(vec![panel(1.0, None)]).unwrap();
+    tree.patch(vec![panel(0.0, Some(2))]).unwrap();
+    tree.advance_motion(400.0);
+    assert_eq!(settled(&mut tree), vec![2]);
+    tree.advance_motion(500.0);
+    assert_eq!(settled(&mut tree), Vec::<u64>::new());
+    // Nothing to run: answered with the patch.
+    tree.patch(vec![panel(0.0, Some(3))]).unwrap();
+    assert_eq!(settled(&mut tree), vec![3]);
+}
+
+#[test]
 fn a_motion_sent_back_to_where_it_shows_ends_at_the_next_frame() {
     let panel = |opacity: f64| {
         node(

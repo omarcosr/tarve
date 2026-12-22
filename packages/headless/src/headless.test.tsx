@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createApp, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, viewport, type MotionEasing, type RgbaImage, type Style, type TextSelectionRange } from "@tarve/core";
+import { AnimatePresence, Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createApp, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, viewport, type MotionEasing, type RgbaImage, type Style, type TextSelectionRange } from "@tarve/core";
 import { installClock } from "@tarve/test";
 import { HeadlessBridge, createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
@@ -1325,6 +1325,25 @@ describe("app lifecycle headless", () => {
     await app.closed;
     expect(viewport()).toMatchObject({ fontScale: 1, reducedMotion: false, pointer: "fine" });
   });
+});
+
+test("under reduced motion AnimatePresence removes its child at once", async () => {
+  let present = true;
+  const app = await createHeadlessApp(() => (
+    <Window width={100} height={40}>
+      <AnimatePresence id="presence" present={present} exit={{ opacity: 0 }}><View id="box" style={{ width: 20, height: 20 }} /></AnimatePresence>
+    </Window>
+  ), { environment: { reducedMotion: true } });
+  const shown = async () => (await app.inspect()).nodes.some(node => node.id === "box");
+  try {
+    expect(await shown()).toBe(true);
+    present = false;
+    app.update();
+    await app.settle();
+    expect(await shown()).toBe(false);
+  } finally {
+    app.close();
+  }
 });
 
 test("headless has no jump list or thumbnail toolbar: answered unsupported, no errors", async () => {
