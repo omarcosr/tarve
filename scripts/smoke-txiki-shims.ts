@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "../packages/core/build";
 import { buildNative } from "./native";
+import { removeDirectory } from "./remove-directory";
 
 const root = resolve(import.meta.dir, "..");
 await mkdir(join(root, "work"), { recursive: true });
@@ -58,7 +59,7 @@ try {
   console.log(JSON.stringify(result, null, 2));
   if (result.result !== "PASS") process.exit(1);
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await removeDirectory(directory);
   await rm(readOnly, { recursive: true, force: true });
   await rm(`${readOnly}.bin`, { force: true });
 }
