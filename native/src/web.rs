@@ -578,6 +578,7 @@ impl WebTree {
             }
             _ => {}
         }
+        self.events.extend(self.tree.take_motion_events());
         Ok(())
     }
 

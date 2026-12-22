@@ -693,6 +693,11 @@ func (c *compiler) visitNode(child *VNode, path, group string, out []*NNode) []*
 		case "autoCorrect", "spellCheck":
 			// HTML's "on"/"off" and "true"/"false" as the booleans native takes.
 			setField(k, v == true || v == "on" || v == "true")
+		case "motionWait":
+			if wait, ok := v.(*exitWait); ok {
+				wait.heard = true
+				setField(k, wait.command)
+			}
 		case "dropTarget":
 			hasDropTarget = true
 			setField(k, v)

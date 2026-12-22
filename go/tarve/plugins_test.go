@@ -1,6 +1,7 @@
 package tarve
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -98,5 +99,31 @@ func TestPluginRequestChecksTheAnswer(t *testing.T) {
 	}
 	if got, err := ctx.Request(S{"type": "ping", "case": "wrong"}); err != nil || got["type"] != "other" {
 		t.Errorf("Request without Expect = %v, %v", got, err)
+	}
+}
+
+// A command registered before its plugin's setup failed fails with the setup's error, and no
+// library loads once the app closed.
+func TestAFailedPluginsCommandsAndALibraryAfterTheAppClosed(t *testing.T) {
+	var ctx *PluginContext
+	ran := false
+	broken := DefinePlugin(Plugin{Name: "broken", Version: "1.0.0", Setup: func(c *PluginContext) (map[string]PluginCommand, error) {
+		ctx = c
+		c.RegisterCommand("go", func(...any) (any, error) { ran = true; return nil, nil })
+		return nil, errors.New("no device")
+	}})
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{Plugins: []*Plugin{broken}, OnError: func(string, error) {}}, nil)
+	onApp(t, a, func() {
+		if _, err := a.Invoke("broken.go"); err == nil || !strings.Contains(err.Error(), "plugin broken failed to set up: no device") || ran {
+			t.Errorf("broken.go: %v, ran %v", err, ran)
+		}
+	})
+	bridge.events <- `{"type":"closed"}`
+	receive(t, a.Closed(), "the app's close")
+	if library, err := ctx.LoadLibrary("plugin.lib"); err == nil {
+		library.Close()
+		t.Fatal("a library loaded after the app closed")
+	} else if !strings.Contains(err.Error(), "the app closed") {
+		t.Fatal(err)
 	}
 }

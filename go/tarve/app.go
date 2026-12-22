@@ -26,7 +26,7 @@ import (
 
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
 const (
-	ProtocolVersion  = 74
+	ProtocolVersion  = 75
 	NativeABIVersion = 16
 )
 

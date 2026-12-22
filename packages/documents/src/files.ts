@@ -6,6 +6,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { replaceFile } from "./system";
 
 const windows = process.platform === "win32";
+/** How long a write waits for a program that has the file open; those that open each new file have it for some milliseconds. */
+const BUSY_WAIT = 1_000;
 
 export function randomId(): string {
   return crypto.randomUUID().replaceAll("-", "").slice(0, 12);
@@ -142,7 +144,10 @@ async function statOf(path: string): Promise<Stats | undefined> {
  * group. A read-only file is not written (EACCES or EPERM), nor one with other hard links, which
  * would keep the old content (EMLINK): save it under another name.
  *
- * `keep` is asked right before the data takes the file's place: false leaves the file as it is.
+ * Windows replaces no file another program has open (an antivirus, an indexer): the write tries
+ * again for up to a second, and fails when that program changed the file meanwhile.
+ *
+ * `keep` is asked right before each try to put the data in the file's place: false leaves the file as it is.
  * Returns whether the file was written.
  */
 export async function writeAtomic(path: string, data: string | Uint8Array, durable: boolean, keep?: () => boolean): Promise<boolean> {
@@ -167,18 +172,45 @@ export async function writeAtomic(path: string, data: string | Uint8Array, durab
     await writeFile(temporary, data);
     if (info && !windows) await keepOwnership(temporary, info);
     if (durable) flush(temporary, "r+");
-    if (keep && !keep()) {
+    const written = await whileHeld(async () => {
+      if (keep && !keep()) return false;
+      if (info && windows) await replaceWindowsFile(target, temporary);
+      else await rename(temporary, target);
+      return true;
+    }, async () => {
+      const now = await stamp(target);
+      return !now || !!info && sameStamp(now, info);
+    });
+    if (!written) {
       await rm(temporary, { force: true });
       return false;
     }
-    if (info && windows) await replaceWindowsFile(target, temporary);
-    else await rename(temporary, target);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
   }
   if (durable && !windows) flush(directory, "r");
   return true;
+}
+
+/** Runs `replace`, on Windows again while another program has the file open and `retry` agrees. */
+async function whileHeld<T>(replace: () => Promise<T>, retry?: () => Promise<boolean>): Promise<T> {
+  const deadline = Date.now() + BUSY_WAIT;
+  for (;;) {
+    try {
+      return await replace();
+    } catch (error) {
+      if (!isHeld(error) || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1));
+      if (retry && !await retry()) throw error;
+    }
+  }
+}
+
+/** Another program has the file open; ReplaceFileW's own "access denied" (5) lasts, unlike that. */
+function isHeld(error: unknown): boolean {
+  const { code, errno } = error as { code?: unknown; errno?: unknown };
+  return windows && (code === "EBUSY" || code === "EPERM" && errno !== 5);
 }
 
 /** POSIX: the owner and group (as far as the user may give them), then the permission bits, of `info`. */
@@ -215,7 +247,11 @@ export async function writeOwnFile(path: string, data: string | Uint8Array): Pro
   const temporary = join(dirname(path), `.${basename(path)}.${randomId()}.tmp`);
   try {
     await writeFile(temporary, data);
-    await rename(temporary, path);
+    await whileHeld(() => rename(temporary, path), async () => {
+      // A folder or a read-only file refuses the rename with the same EPERM, for good.
+      const info = await statOf(path);
+      return !info || info.isFile() && (info.mode & 0o200) !== 0;
+    });
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;

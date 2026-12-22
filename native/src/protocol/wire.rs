@@ -217,6 +217,7 @@ node_props! {
     "textClient" => extra text_client,
     "reportLoad" => extra report_load,
     "frames" => extra frames,
+    "motionWait" => extra motion_wait,
 }
 
 /// Whether `bytes` is a wire frame (JSON starts with `{`).

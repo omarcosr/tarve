@@ -1559,9 +1559,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       if (event.type === "imageError" && !handled) reportError(new Error(`Image '${event.src}': ${event.message}`), { source: "native", event: "imageError", targetId: event.id });
 
       if (!succeeded) {
-        // Motion completion is a notification, not an optimistic native edit.
-        // Presence bookkeeping may already have completed before a user callback
-        // throws, so still render once to let retained exit nodes be removed.
+        // Motion completion is a notification, not an optimistic native edit: what the
+        // handler changed before it threw still renders.
         if (event.type === "motionComplete") update();
         else restoreCommitted();
       }

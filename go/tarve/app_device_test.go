@@ -48,7 +48,7 @@ func withoutRequestID(command map[string]any) map[string]any {
 	return out
 }
 
-// Notifications: a notify command as notifications.ts sends it (generated ids n1, n2…), the
+// Notifications: a notify command as notifications.ts sends it (generated ids n1-<run>, n2-<run>…), the
 // onClick a notificationClick runs once, a place unsupported on desktops, and a notification for
 // later shown by a timer unless cancelled.
 func TestNotifyCommandsClicksAndSchedules(t *testing.T) {
@@ -82,8 +82,12 @@ func TestNotifyCommandsClicksAndSchedules(t *testing.T) {
 			t.Fatalf("notify commands %v, want 3", got)
 		}
 	}
+	madeUp, _ := got[0]["id"].(string)
+	if !strings.HasPrefix(madeUp, "n1-") {
+		t.Fatalf("the id made up is %q", madeUp)
+	}
 	want := []map[string]any{
-		{"type": "notify", "title": "Hi", "body": "there", "id": "n1"},
+		{"type": "notify", "title": "Hi", "body": "there", "id": madeUp},
 		{"type": "notify", "title": "Named", "body": "", "id": "mail-1"},
 		{"type": "notify", "title": "Later", "body": "", "id": "later"},
 	}
@@ -99,7 +103,7 @@ func TestNotifyCommandsClicksAndSchedules(t *testing.T) {
 	}
 	bridge.events <- `{"type":"notificationClick","id":"mail-1"}`
 	bridge.events <- `{"type":"notificationClick","id":"mail-1"}`
-	bridge.events <- `{"type":"notificationClick","id":"n1"}`
+	bridge.events <- `{"type":"notificationClick","id":"` + madeUp + `"}`
 	for _, want := range []string{"named", "first"} {
 		select {
 		case got := <-clicked:
@@ -309,6 +313,152 @@ func TestSpeechSessionPhasesResultAndCancel(t *testing.T) {
 	}
 	if r := receive(t, canceled.Result(), "canceled result"); r != (SpeechResult{Supported: true, Code: "canceled"}) {
 		t.Fatalf("canceled result %+v", r)
+	}
+}
+
+// onAndroid takes the package's Android paths until the test ends; call it before liveApp, whose
+// app then ends first.
+func onAndroid(t *testing.T) {
+	t.Helper()
+	before := androidBack
+	androidBack = true
+	t.Cleanup(func() { androidBack = before })
+}
+
+// A notification shown now takes the place of one of its id still scheduled, and without OnClick
+// it does not keep the OnClick of the one it replaced.
+func TestANotificationReplacesTheScheduledOneOfItsID(t *testing.T) {
+	notified := make(chan any, 8)
+	answer := func(c map[string]any) string {
+		if c["type"] == "notify" {
+			notified <- c["title"]
+		}
+		return ""
+	}
+	clicked := make(chan string, 4)
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, answer)
+	onApp(t, a, func() {
+		a.NotifyWith(NotifyOptions{Title: "old", ID: "mail", At: time.Now().Add(50 * time.Millisecond), OnClick: func() { clicked <- "old" }})
+		a.NotifyWith(NotifyOptions{Title: "new", ID: "mail"})
+		a.NotifyWith(NotifyOptions{Title: "after", ID: "after", At: time.Now().Add(100 * time.Millisecond), OnClick: func() { clicked <- "after" }})
+	})
+	for _, want := range []string{"new", "after"} {
+		if got := receive(t, notified, want); got != want {
+			t.Fatalf("notified %v, want %v", got, want)
+		}
+	}
+	bridge.events <- `{"type":"notificationClick","id":"mail"}`
+	bridge.events <- `{"type":"notificationClick","id":"after"}`
+	if got := receive(t, clicked, "click"); got != "after" {
+		t.Fatalf("a click on the new notification ran the OnClick of the %s one", got)
+	}
+}
+
+// Ids made up in one run are not another run's: on Android a notification scheduled without an ID
+// stays armed after the app ended, and the next run's first one must not take its place.
+func TestMadeUpNotificationIDsNameTheirRun(t *testing.T) {
+	ids := map[any]bool{}
+	for range 2 {
+		notified := make(chan any, 1)
+		a, _ := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, func(c map[string]any) string {
+			if c["type"] == "notify" {
+				notified <- c["id"]
+			}
+			return ""
+		})
+		onApp(t, a, func() { a.Notify("reminder", "", nil) })
+		ids[receive(t, notified, "notification")] = true
+	}
+	if len(ids) != 2 {
+		t.Fatalf("two runs made up the same id: %v", ids)
+	}
+}
+
+// On Android a notification cancelled or replaced while the permission prompt is open is not armed
+// once the prompt is answered.
+func TestAnAlarmCancelledDuringThePermissionPromptIsNotArmed(t *testing.T) {
+	onAndroid(t)
+	asked := make(chan map[string]any, 8)
+	scheduled := make(chan [2]any, 8)
+	answer := func(c map[string]any) string {
+		switch c["type"] {
+		case "permissions":
+			asked <- c
+		case "scheduleNotification":
+			scheduled <- [2]any{c["action"], c["title"]}
+		}
+		return ""
+	}
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, answer)
+	later := time.Now().Add(time.Hour)
+	onApp(t, a, func() {
+		a.NotifyWith(NotifyOptions{Title: "cancelled", ID: "a", At: later})
+		a.CancelNotification("a")
+		a.NotifyWith(NotifyOptions{Title: "replaced", ID: "b", At: later})
+		a.NotifyWith(NotifyOptions{Title: "kept", ID: "b", At: later})
+	})
+	for range 3 {
+		bridge.events <- reply(receive(t, asked, "permission prompt"), map[string]any{"results": map[string]any{"POST_NOTIFICATIONS": "granted"}})
+	}
+	for {
+		if got := receive(t, scheduled, "the kept alarm"); got[0] == "set" {
+			if got[1] != "kept" {
+				t.Fatalf("armed %v", got[1])
+			}
+			break
+		}
+	}
+	onApp(t, a, func() {})
+	for len(scheduled) > 0 {
+		if got := <-scheduled; got[0] == "set" {
+			t.Fatalf("also armed %v", got[1])
+		}
+	}
+}
+
+// A dictation stopped while the microphone prompt is open: on Android it ends with "no-speech" and
+// never starts; elsewhere it starts and stops, so that native tells whether it has a recogniser.
+func TestADictationStoppedDuringThePermissionPrompt(t *testing.T) {
+	for _, android := range []bool{true, false} {
+		t.Run("android="+strconv.FormatBool(android), func(t *testing.T) {
+			if android {
+				onAndroid(t)
+			}
+			asked := make(chan map[string]any, 1)
+			speech := make(chan any, 8)
+			answer := func(c map[string]any) string {
+				switch c["type"] {
+				case "permissions":
+					asked <- c
+				case "speech":
+					speech <- c["action"]
+				}
+				return ""
+			}
+			a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, answer)
+			session := a.RecognizeSpeech(SpeechOptions{})
+			prompt := receive(t, asked, "microphone prompt")
+			onApp(t, a, session.Stop)
+			granted := reply(prompt, map[string]any{"results": map[string]any{"RECORD_AUDIO": "granted"}})
+			if !android {
+				bridge.events <- granted
+				for _, want := range []string{"start", "stop"} {
+					if got := receive(t, speech, want); got != want {
+						t.Fatalf("speech action %v, want %v", got, want)
+					}
+				}
+				return
+			}
+			if r := receive(t, session.Result(), "result"); r.Code != "no-speech" || !r.Supported {
+				t.Fatalf("result %+v", r)
+			}
+			bridge.events <- granted
+			select {
+			case got := <-speech:
+				t.Fatalf("the microphone got %v after Stop", got)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
 	}
 }
 

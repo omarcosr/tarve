@@ -45,7 +45,7 @@ describe("native TSX protocol", () => {
     present = false;
     const exiting = compileTree(scene(), false, "auto", [], scope);
     expect(exiting.nodes.get("motion-panel")?.style.opacity).toBe(0);
-    exiting.handlers.get("motion-panel")?.onTransitionEnd?.({ property: "opacity" });
+    exiting.handlers.get("motion-panel")?.onMotionSettled?.({ key: exiting.nodes.get("motion-panel")!.motionWait!.key });
 
     const removed = compileTree(scene(), false, "auto", [], scope);
     expect(removed.nodes.has("motion-panel")).toBe(false);

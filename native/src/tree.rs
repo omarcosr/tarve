@@ -2386,6 +2386,8 @@ pub struct Tree {
     pointer_capture: Option<String>,
     pending_interaction_events: Vec<Event>,
     pending_motion_events: Vec<Event>,
+    /// Nodes with a `motionWait` not answered yet.
+    motion_waits: HashSet<String>,
     /// The node a filtered subtree is being rasterized for (painted unfiltered inside).
     filtering: Option<String>,
     /// Filtered subtrees as drawn last: pixel hash and image (same image, no upload).
@@ -3739,6 +3741,7 @@ impl Tree {
             pointer_capture: None,
             pending_interaction_events: Vec::new(),
             pending_motion_events: Vec::new(),
+            motion_waits: HashSet::default(),
             filtering: None,
             filter_images: HashMap::default(),
             motion_time_ms: 0.0,
@@ -4239,7 +4242,34 @@ impl Tree {
             )
             .min_by(f64::total_cmp)
     }
+    /// Answers each `motionWait` whose properties are all at rest: they arrived, or nothing
+    /// ran at all (reduced motion).
+    fn settle_motion_waits(&mut self) {
+        if self.motion_waits.is_empty() {
+            return;
+        }
+        let entries = &self.entries;
+        let events = &mut self.pending_motion_events;
+        self.motion_waits.retain(|id| {
+            let Some(entry) = entries.get(id) else {
+                return false;
+            };
+            let Some(wait) = entry.node.extra().motion_wait.as_deref() else {
+                return false;
+            };
+            let running = wait.properties.iter().any(|property| {
+                entry
+                    .motion(property)
+                    .is_some_and(|track| track.repeat.is_none())
+            });
+            if !running {
+                events.push(json_event!({"type":"motionSettled", "id":id, "key":wait.key}));
+            }
+            running
+        });
+    }
     pub fn take_motion_events(&mut self) -> Vec<Event> {
+        self.settle_motion_waits();
         std::mem::take(&mut self.pending_motion_events)
     }
     pub fn motion_time_ms(&self) -> f64 {
@@ -4773,6 +4803,13 @@ impl Tree {
                 .map_or(0.0, |control| control.value.max(0.0))
         });
         let motions = motion_tracks_for_node(&node, previous.as_ref(), self.motion_time_ms);
+        if let Some(wait) = &node.extra().motion_wait
+            && previous
+                .as_ref()
+                .is_none_or(|entry| entry.node.extra().motion_wait.as_ref() != Some(wait))
+        {
+            self.motion_waits.insert(node.id.clone());
+        }
         let last_state = previous.as_ref().map_or_else(
             || VisualState {
                 disabled: node.disabled,

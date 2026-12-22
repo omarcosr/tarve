@@ -1,6 +1,6 @@
 /** Renderer-independent, versioned messages crossing the C ABI as UTF-8 JSON. */
 export const NATIVE_ABI_VERSION = 16;
-export const PROTOCOL_VERSION = 74;
+export const PROTOCOL_VERSION = 75;
 /** Bits of `NativeNode.pointerHandlers`. */
 export const POINTER_HANDLERS = { press: 1, doubleClick: 2, wheel: 4, contextMenu: 8 } as const;
 export * from "./values";
@@ -598,6 +598,8 @@ export interface NativeNode {
   windowAction?: "minimize" | "toggleMaximize" | "toggleFullscreen" | "close";
   /** Optional initial numeric values used only when the native node is first mounted. */
   motionFrom?: MotionValues;
+  /** Asks for one `motionSettled` with this `key` once none of `properties` runs a transition, at once when none does (reduced motion). */
+  motionWait?: { key: number; properties: string[] };
   /**
    * Animate moves between layouts (FLIP, natively): when a layout puts the node in another box
    * (siblings inserted or removed, a keyed reorder, a size change) it is laid out there at once
@@ -1632,6 +1634,7 @@ type NativeEventBody =
   | { type: "stats"; requestId: string; stats: NativeStats }
   | { type: "captured"; requestId: string; path: string; error?: string }
   | { type: "motionComplete"; id: string; property: MotionProperty }
+  | { type: "motionSettled"; id: string; key: number }
   | { type: "motionAdvanced"; requestId: string; milliseconds: number; activeMotions: number; error?: string }
   | { type: "fileDialog"; requestId: string; paths: string[]; error?: string }
   /** The button pressed (its index; the cancel button's, or -1, when dismissed) and the checkbox's state; `supported: false` where there is no message box. */

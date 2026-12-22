@@ -290,8 +290,12 @@ func (c *PluginContext) ResolveLibrary(source any) (string, error) {
 	return path, nil
 }
 
-// LoadLibrary opens the plugin's native library (ResolveLibrary names it).
+// LoadLibrary opens the plugin's native library (ResolveLibrary names it). It fails once the app closed.
 func (c *PluginContext) LoadLibrary(source any) (*PluginLibrary, error) {
+	// The host closes the plugins' libraries once, after the app closed: a later one would stay open.
+	if c.host.closes {
+		return nil, fmt.Errorf("tarve: plugin %s: the app closed; no library loads after that", c.Name)
+	}
 	path, err := c.ResolveLibrary(source)
 	if err != nil {
 		return nil, err
@@ -456,16 +460,17 @@ func (h *pluginHost) event(channel string, data []byte) {
 
 func (h *pluginHost) invoke(command string, args []any) (any, error) {
 	entry := h.commands[command]
+	namespace := command
+	if i := strings.LastIndex(command, "."); i >= 0 {
+		namespace = command[:i]
+	}
+	// A command registered before its plugin's setup failed does not run either.
+	for _, p := range h.plugins {
+		if p.Namespace == namespace && h.failures[p.Name] != nil {
+			return nil, fmt.Errorf("tarve: plugin %s failed to set up: %w", p.Name, h.failures[p.Name])
+		}
+	}
 	if entry == nil {
-		namespace := command
-		if i := strings.LastIndex(command, "."); i >= 0 {
-			namespace = command[:i]
-		}
-		for _, p := range h.plugins {
-			if p.Namespace == namespace && h.failures[p.Name] != nil {
-				return nil, fmt.Errorf("tarve: plugin %s failed to set up: %w", p.Name, h.failures[p.Name])
-			}
-		}
 		if len(h.commands) > 0 {
 			keys := make([]string, 0, len(h.commands))
 			for k := range h.commands {

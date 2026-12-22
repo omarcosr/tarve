@@ -157,6 +157,10 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 		case func(string):
 			run(kind, func() { f(property) })
 		}
+	case "motionSettled":
+		if f, ok := h("onMotionSettled").(func(int)); ok {
+			run(kind, func() { f(int(fnum(ev["key"]))) })
+		}
 	case "pointerMove":
 		if f, ok := h("onPointerMove").(func(Point)); ok {
 			run(kind, func() { f(Point{fnum(ev["x"]), fnum(ev["y"])}) })
@@ -291,7 +295,7 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 	switch {
 	case !succeeded && kind == "motionComplete":
 		// A notification, not a native edit to undo: what the handler changed before it panicked
-		// (an AnimatePresence exit finished) still renders.
+		// still renders.
 		a.Update()
 	case !succeeded:
 		a.restoreCommitted()

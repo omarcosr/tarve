@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -924,6 +925,86 @@ func TestAPanickingTransitionEndStillRenders(t *testing.T) {
 	onApp(t, a, func() { gone = a.committed.Nodes["leaving"] == nil })
 	if !gone {
 		t.Fatal("the node whose onTransitionEnd panicked after removing it is still rendered")
+	}
+}
+
+// AnimatePresence keeps its child until native reports the end of the exit that shows: not the end
+// of an earlier exit, nor of the entrance before it.
+func TestAnimatePresenceWaitsForTheExitThatShows(t *testing.T) {
+	present := true
+	heard := make(chan struct{}, 4)
+	a, bridge := liveApp(t, func() Child {
+		return Window(Props{"title": "t"}, E(AnimatePresence, Props{"id": "p", "present": present, "exit": S{"opacity": 0}},
+			View(Props{"id": "box", "style": S{"opacity": 1}, "onTransitionEnd": func(string) { heard <- struct{}{} }})))
+	}, Options{}, nil)
+	show := func(shown bool) (key int) {
+		onApp(t, a, func() {
+			present = shown
+			a.Update()
+			a.Flush()
+			if wait, ok := a.committed.Nodes["box"].F["motionWait"].(S); ok {
+				if !reflect.DeepEqual(wait["properties"], []string{"opacity"}) {
+					t.Errorf("the exit waits for %v", wait["properties"])
+				}
+				key = wait["key"].(int)
+			}
+		})
+		return key
+	}
+	mounted := func() (box bool) {
+		onApp(t, a, func() { a.Flush(); box = a.committed.Nodes["box"] != nil })
+		return box
+	}
+	settled := func(key int) string {
+		return `{"type":"motionSettled","id":"box","key":` + strconv.Itoa(key) + `}`
+	}
+	first := show(false)
+	show(true)
+	second := show(false)
+	if first == second {
+		t.Fatalf("both exits have the key %d", first)
+	}
+	bridge.events <- settled(first)
+	bridge.events <- `{"type":"motionComplete","id":"box","property":"opacity"}`
+	receive(t, heard, "onTransitionEnd")
+	if !mounted() {
+		t.Fatal("the box left with the end of an earlier exit")
+	}
+	bridge.events <- settled(second)
+	for deadline := time.Now().Add(5 * time.Second); mounted(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the box stayed after its exit ended")
+		}
+	}
+}
+
+// A component child that hands only onTransitionEnd and style on to its node leaves once its
+// properties ended.
+func TestAnimatePresenceOfAComponentThatHandsOnlyTransitionEndOn(t *testing.T) {
+	present := true
+	ended := make(chan string, 4)
+	card := func(p Props) Child {
+		return View(Props{"id": "box", "style": p["style"], "onTransitionEnd": p["onTransitionEnd"]})
+	}
+	a, bridge := liveApp(t, func() Child {
+		return Window(Props{"title": "t"}, E(AnimatePresence, Props{"id": "p", "present": present, "exit": S{"opacity": 0, "width": 10}},
+			E(card, Props{"style": S{"opacity": 1, "width": 40}, "onTransitionEnd": func(property string) { ended <- property }})))
+	}, Options{}, nil)
+	onApp(t, a, func() { present = false; a.Update(); a.Flush() })
+	for _, step := range []struct {
+		property string
+		there    bool
+	}{{"opacity", true}, {"width", false}} {
+		bridge.events <- `{"type":"motionComplete","id":"box","property":"` + step.property + `"}`
+		if got := receive(t, ended, "onTransitionEnd"); got != step.property {
+			t.Fatalf("heard %s, want %s", got, step.property)
+		}
+		onApp(t, a, func() {
+			a.Flush()
+			if there := a.committed.Nodes["box"] != nil; there != step.there {
+				t.Errorf("after %s ended the box is there: %v", step.property, there)
+			}
+		})
 	}
 }
 

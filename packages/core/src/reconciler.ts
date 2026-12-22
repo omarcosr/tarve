@@ -1274,6 +1274,10 @@ export function compileTree(
         ? { ...p.motionFrom, transform: parseTransform(p.motionFrom.transform) }
         : { ...p.motionFrom };
     }
+    if (p.motionWait !== undefined) {
+      p.motionWait.heard = true;
+      node.motionWait = { key: p.motionWait.key, properties: p.motionWait.properties };
+    }
     if (nativeType === "input" || nativeType === "textarea") { labelableTargets.set(id, id); labelActivations.set(id, "focus"); }
     if (nodeBindings) bindings.set(id, nodeBindings);
     // A node of a reused memo entry is in `nodes` only: a repeat of its id leaves the size unchanged.

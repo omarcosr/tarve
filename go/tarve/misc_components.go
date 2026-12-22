@@ -259,15 +259,27 @@ func overflow(p Props, at place) Child {
 
 // presenceState is an AnimatePresence boundary's state, kept per render scope by id.
 type presenceState struct {
-	last               *VNode
-	exiting, removed   bool
-	awaited, completed map[string]bool
-	lastSeen           int
+	last             *VNode
+	exiting, removed bool
+	wait             *exitWait
+	lastSeen         int
+}
+
+// exitWait is an exit's motionWait prop. Its key tells the exit's end from an earlier one's still
+// on its way.
+type exitWait struct {
+	key     int
+	command S
+	// heard: a native node carries it. A component child may hand only onTransitionEnd on to its
+	// node: awaited are then the exit's properties that did not end yet.
+	heard   bool
+	awaited map[string]bool
 }
 
 type presenceStore struct {
 	states    map[string]*presenceState
 	lastSweep int
+	exits     int
 }
 
 var presenceProperties = []string{"width", "height", "top", "right", "bottom", "left", "opacity", "radius"}
@@ -322,18 +334,15 @@ func animatePresence(p Props, at place) Child {
 	}
 	state := store.states[id]
 	if state == nil {
-		state = &presenceState{awaited: map[string]bool{}, completed: map[string]bool{}}
+		state = &presenceState{}
 		store.states[id] = state
 	}
 	state.lastSeen = epoch
-	clone := func(v *VNode, style S, motionFrom any, onTransitionEnd any) *VNode {
+	clone := func(v *VNode, style S, motionFrom any) *VNode {
 		q := copyProps(v.Props)
 		q["style"] = style
 		if motionFrom != nil {
 			q["motionFrom"] = motionFrom
-		}
-		if onTransitionEnd != nil {
-			q["onTransitionEnd"] = onTransitionEnd
 		}
 		return &VNode{Type: v.Type, Props: q, Key: v.Key, native: v.native, intrinsic: v.intrinsic}
 	}
@@ -345,13 +354,11 @@ func animatePresence(p Props, at place) Child {
 	}
 	if present {
 		state.last, state.exiting, state.removed = child, false, false
-		clear(state.awaited)
-		clear(state.completed)
 		var from any = child.Props["motionFrom"]
 		if enter != nil {
 			from = enter
 		}
-		return clone(child, withTransition(merge(styleOf(child.Props))), from, child.Props["onTransitionEnd"])
+		return clone(child, withTransition(merge(styleOf(child.Props))), from)
 	}
 	v := state.last
 	if v == nil || state.removed {
@@ -359,21 +366,35 @@ func animatePresence(p Props, at place) Child {
 	}
 	style := withTransition(merge(styleOf(v.Props), exit))
 	if !state.exiting {
-		state.awaited = exitingProperties(v, style, exit)
-		clear(state.completed)
+		awaited := exitingProperties(v, style, exit)
 		state.exiting = true
-		if len(state.awaited) == 0 {
+		if len(awaited) == 0 {
 			state.removed, state.last = true, nil
 			return Fragment()
 		}
+		store.exits++
+		state.wait = &exitWait{key: store.exits, command: S{"key": store.exits, "properties": awaited}, awaited: map[string]bool{}}
+		for _, property := range awaited {
+			state.wait.awaited[property] = true
+		}
+	}
+	leaving := clone(v, style, nil)
+	remove := func() {
+		state.removed, state.exiting, state.last = true, false, nil
+		at.scope.requestRender()
+	}
+	leaving.Props["motionWait"] = state.wait
+	leaving.Props["onMotionSettled"] = func(key int) {
+		if state.exiting && key == state.wait.key {
+			remove()
+		}
 	}
 	previous := v.Props["onTransitionEnd"]
-	onTransitionEnd := func(e TransitionEndEvent) {
-		if state.exiting && state.awaited[e.Property] {
-			state.completed[e.Property] = true
-			if len(state.completed) == len(state.awaited) {
-				state.removed, state.exiting, state.last = true, false, nil
-				at.scope.requestRender()
+	leaving.Props["onTransitionEnd"] = func(e TransitionEndEvent) {
+		if wait := state.wait; state.exiting && !wait.heard && wait.awaited[e.Property] {
+			delete(wait.awaited, e.Property)
+			if len(wait.awaited) == 0 {
+				remove()
 			}
 		}
 		switch f := previous.(type) {
@@ -383,11 +404,11 @@ func animatePresence(p Props, at place) Child {
 			f(e.Property)
 		}
 	}
-	return clone(v, style, nil, onTransitionEnd)
+	return leaving
 }
 
-func exitingProperties(v *VNode, style, exit S) map[string]bool {
-	awaited := map[string]bool{}
+func exitingProperties(v *VNode, style, exit S) []string {
+	var awaited []string
 	own := styleOf(v.Props)
 	for _, property := range presenceProperties {
 		target, ok := num(exit[property])
@@ -415,7 +436,7 @@ func exitingProperties(v *VNode, style, exit S) map[string]bool {
 			delay = d
 		}
 		if finite(duration) && duration > 0 && finite(delay) && delay >= 0 {
-			awaited[property] = true
+			awaited = append(awaited, property)
 		}
 	}
 	if transform, ok := exit["transform"]; ok && transform != nil {
@@ -427,7 +448,7 @@ func exitingProperties(v *VNode, style, exit S) map[string]bool {
 				duration = d
 			}
 			if finite(duration) && duration > 0 {
-				awaited["transform"] = true
+				awaited = append(awaited, "transform")
 			}
 		}
 	}

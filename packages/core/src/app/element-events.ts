@@ -239,6 +239,7 @@ export function createElementDispatcher(invoke: InvokeHandler, handlersOf: (id: 
       case "imageError": run("imageError", handlers?.onError as never, { src: event.src, message: event.message }); break;
       case "imageLoad": run("imageLoad", handlers?.onLoad as never, { src: event.src, width: event.width, height: event.height }); break;
       case "motionComplete": run("motionComplete", handlers?.onTransitionEnd as never, { property: event.property }); break;
+      case "motionSettled": run("motionSettled", handlers?.onMotionSettled as never, { key: event.key }); break;
       case "accessibleAction": if (handlers?.onAccessibleAction) run("accessibleAction", handlers.onAccessibleAction as never,
         event.value === undefined ? { node: event.node, action: event.action } : { node: event.node, action: event.action, value: event.value }); break;
     }

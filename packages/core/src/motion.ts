@@ -22,8 +22,10 @@ interface PresenceState {
   lastVNode?: VNode;
   exiting: boolean;
   removed: boolean;
-  awaited: Set<MotionProperty>;
-  completed: Set<MotionProperty>;
+  /** Its exit's `motionWait`: the key tells its end from an earlier exit's still on its way. */
+  wait?: { key: number; properties: MotionProperty[]; heard?: boolean };
+  /** The exit's properties that ended, for a child that does not hand `motionWait` on to its node. */
+  ended: Set<MotionProperty>;
   lastSeenEpoch: number;
 }
 
@@ -32,6 +34,7 @@ interface PresenceStore {
   lastSweepEpoch: number;
 }
 
+let exits = 0;
 const stores = new WeakMap<object, PresenceStore>();
 const properties: readonly NumericMotionProperty[] = [
   "width", "height", "top", "right", "bottom", "left", "opacity", "radius",
@@ -62,8 +65,7 @@ function stateFor(store: PresenceStore, id: string): PresenceState {
   const state: PresenceState = {
     exiting: false,
     removed: false,
-    awaited: new Set(),
-    completed: new Set(),
+    ended: new Set(),
     lastSeenEpoch: epoch,
   };
   store.states.set(id, state);
@@ -108,7 +110,7 @@ function cloneWithMotion(
   vnode: VNode,
   style: Style,
   motionFrom: MotionValues | undefined,
-  onTransitionEnd?: (event: { property: MotionProperty }) => void,
+  exit?: Pick<VNode["props"], "motionWait" | "onMotionSettled" | "onTransitionEnd">,
 ): VNode {
   return {
     ...vnode,
@@ -116,7 +118,7 @@ function cloneWithMotion(
       ...vnode.props,
       style,
       ...(motionFrom ? { motionFrom } : {}),
-      ...(onTransitionEnd ? { onTransitionEnd } : {}),
+      ...exit,
     },
   };
 }
@@ -145,13 +147,12 @@ export function AnimatePresence({
     state.lastVNode = children;
     state.exiting = false;
     state.removed = false;
-    state.awaited.clear();
-    state.completed.clear();
+    state.wait = undefined;
     const style: Style = {
       ...(children.props.style ?? {}),
       ...(transition ? { transition } : {}),
     };
-    return cloneWithMotion(children, style, enter ?? children.props.motionFrom, children.props.onTransitionEnd);
+    return cloneWithMotion(children, style, enter ?? children.props.motionFrom);
   }
 
   const vnode = state.lastVNode;
@@ -163,29 +164,36 @@ export function AnimatePresence({
     ...(transition ? { transition } : {}),
   };
   if (!state.exiting) {
-    state.awaited = exitingProperties(vnode, style, exit);
-    state.completed.clear();
+    const awaited = exitingProperties(vnode, style, exit);
+    state.wait = { key: ++exits, properties: [...awaited] };
+    state.ended.clear();
     state.exiting = true;
-    if (state.awaited.size === 0) {
+    if (awaited.size === 0) {
       state.removed = true;
       state.lastVNode = undefined;
       return jsx(Fragment, {});
     }
   }
 
-  const previous = vnode.props.onTransitionEnd as ((event: { property: MotionProperty }) => void) | undefined;
   const scope = currentRenderScope();
+  const remove = () => {
+    state.removed = true;
+    state.exiting = false;
+    state.lastVNode = undefined;
+    requestRender(scope);
+  };
+  const onMotionSettled = (event: { key: number }) => {
+    if (state.exiting && event.key === state.wait?.key) remove();
+  };
+  const previous = vnode.props.onTransitionEnd as ((event: { property: MotionProperty }) => void) | undefined;
   const onTransitionEnd = (event: { property: MotionProperty }) => {
-    if (state.exiting && state.awaited.has(event.property)) {
-      state.completed.add(event.property);
-      if (state.completed.size === state.awaited.size) {
-        state.removed = true;
-        state.exiting = false;
-        state.lastVNode = undefined;
-        requestRender(scope);
-      }
+    const wait = state.wait;
+    // A component child may hand only `onTransitionEnd` on to its node.
+    if (state.exiting && wait && !wait.heard && wait.properties.includes(event.property)) {
+      state.ended.add(event.property);
+      if (state.ended.size === wait.properties.length) remove();
     }
     previous?.(event);
   };
-  return cloneWithMotion(vnode, style, undefined, onTransitionEnd);
+  return cloneWithMotion(vnode, style, undefined, { motionWait: state.wait, onMotionSettled, onTransitionEnd: onTransitionEnd as VNode["props"]["onTransitionEnd"] });
 }

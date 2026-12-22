@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Window, View } from "./components";
 import { theme } from "./theme";
 import { AnimatePresence } from "./motion";
+import type { Style } from "./protocol";
 import { compileTree } from "./reconciler";
 import { diffTrees } from "./reconciler/diff";
 import { withRenderScope } from "./render-scope";
@@ -121,11 +122,13 @@ describe("AnimatePresence", () => {
     expect(entered.motionFrom).toEqual({ opacity: 0, transform: { y: 12 } });
     const exiting = compileTree(slide(false), false, "auto", [], scope);
     expect(exiting.nodes.get("card")?.style.transform).toEqual({ y: -8 });
-    exiting.handlers.get("card")!.onTransitionEnd!({ property: "transform" });
+    const wait = exiting.nodes.get("card")!.motionWait!;
+    expect(wait.properties).toEqual(["transform"]);
+    exiting.handlers.get("card")!.onMotionSettled!({ key: wait.key });
     expect(compileTree(slide(false), false, "auto", [], scope).nodes.has("card")).toBe(false);
   });
 
-  test("an absent child is kept with its exit targets until every awaited property completes", () => {
+  test("an absent child is kept with its exit targets until native reports its exit ended", () => {
     const scope = {};
     const ended: string[] = [];
     const onEnd = (event: { property: string }) => { ended.push(event.property); };
@@ -134,24 +137,45 @@ describe("AnimatePresence", () => {
     const box = exiting.nodes.get("box")!;
     expect(box.style.opacity).toBe(0);
     expect(box.style.transition).toEqual({ opacity: { duration: 100 } });
-    // A property that was not animated does not remove the node.
-    exiting.handlers.get("box")!.onTransitionEnd!({ property: "width" });
-    expect(compileTree(view(false, onEnd), false, "auto", [], scope).nodes.has("box")).toBe(true);
+    // The end of an entrance is the child's own business: it does not remove the node.
     exiting.handlers.get("box")!.onTransitionEnd!({ property: "opacity" });
+    expect(compileTree(view(false, onEnd), false, "auto", [], scope).nodes.has("box")).toBe(true);
+    exiting.handlers.get("box")!.onMotionSettled!({ key: box.motionWait!.key });
     expect(compileTree(view(false, onEnd), false, "auto", [], scope).nodes.has("box")).toBe(false);
-    // The child's own handler still ran for both.
-    expect(ended).toEqual(["width", "opacity"]);
+    expect(ended).toEqual(["opacity"]);
+  });
+
+  test("a component child that hands only onTransitionEnd and style on leaves once its properties ended", () => {
+    const scope = {};
+    const ended: string[] = [];
+    const Card = ({ style, onTransitionEnd }: { style?: Style; onTransitionEnd?: (event: { property: any }) => void }) => <View id="box" style={style} onTransitionEnd={onTransitionEnd} />;
+    const scene = (present: boolean) => (
+      <Window title="motion">
+        <AnimatePresence id="toast" present={present} exit={{ opacity: 0, width: 10 }}>
+          <Card style={{ opacity: 1, width: 40 }} onTransitionEnd={event => ended.push(event.property)} />
+        </AnimatePresence>
+      </Window>
+    );
+    compileTree(scene(true), false, "auto", [], scope);
+    const exiting = compileTree(scene(false), false, "auto", [], scope);
+    for (const [property, there] of [["opacity", true], ["width", false]] as const) {
+      exiting.handlers.get("box")!.onTransitionEnd!({ property });
+      expect(compileTree(scene(false), false, "auto", [], scope).nodes.has("box")).toBe(there);
+    }
+    expect(ended).toEqual(["opacity", "width"]);
   });
 
   test("becoming present again during an exit cancels it", () => {
     const scope = {};
     compileTree(view(true), false, "auto", [], scope);
-    compileTree(view(false), false, "auto", [], scope);
+    const stale = compileTree(view(false), false, "auto", [], scope).nodes.get("box")!.motionWait!.key;
     const back = compileTree(view(true), false, "auto", [], scope);
     expect(back.nodes.get("box")!.style.opacity).toBe(1);
     // Completing the stale exit no longer removes anything.
     const again = compileTree(view(false), false, "auto", [], scope);
     expect(again.nodes.get("box")!.style.opacity).toBe(0);
+    again.handlers.get("box")!.onMotionSettled!({ key: stale });
+    expect(compileTree(view(false), false, "auto", [], scope).nodes.has("box")).toBe(true);
   });
 
   test("removes at once when nothing needs animating", () => {

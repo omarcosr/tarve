@@ -25,7 +25,7 @@ func sceneKind(kind string) int8 {
 
 var handlerProps = set("onClick", "onMarkdownLink", "onToggleFile", "onShowMore", "onLineClick", "onHighlight", "onContextMenu", "onOutsideClick", "onChange", "onSubmit",
 	"onPaste", "onValueChange", "onScroll", "onScrollPosition", "onVirtualListLayout", "onVirtualListScrollToItem", "onVirtualListFocus", "onEscape", "onKeyDown", "onBlur", "onFocus",
-	"onFocusEnter", "onFocusLeave", "onTypeAhead", "onCloseRequest", "onTransitionEnd", "onDragStart", "onDragMove", "onDragEnd", "onDragEnter", "onDragLeave", "onDrop", "onFileDragEnter", "onFileDragLeave", "onFileDrop", "onDataDragEnter", "onDataDragOver", "onDataDragLeave", "onDataDrop",
+	"onFocusEnter", "onFocusLeave", "onTypeAhead", "onCloseRequest", "onTransitionEnd", "onMotionSettled", "onDragStart", "onDragMove", "onDragEnd", "onDragEnter", "onDragLeave", "onDrop", "onFileDragEnter", "onFileDragLeave", "onFileDrop", "onDataDragEnter", "onDataDragOver", "onDataDragLeave", "onDataDrop",
 	"onSize", "onPointerMove", "onPointerLeave", "onHover", "onError", "onLoad", "onPointerDown", "onPointerUp", "onPointerCancel", "onDoubleClick", "onWheel",
 	"onSelectionChange", "onPasteText", "onAccessibleAction", "onLongPress", "onPinch", "onSurface", "onSceneLoad", "onSceneError",
 	"onTextInput", "onComposition", "onTextCommand", "onTextKey")

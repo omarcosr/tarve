@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { openPluginLibrary } from "@tarve/core";
 import { createDocuments, FileChangedError, writeAtomic, type DocumentsOptions } from "../src/index";
+import { writeOwnFile } from "../src/files";
 import { fakeApp, tempDirectory, text } from "./helpers";
 
 const folders: { remove(): void }[] = [];
@@ -321,6 +323,60 @@ describe("document model", () => {
     expect([readFileSync(path, "utf8"), readdirSync(folder)]).toEqual(["old", beside]);
     expect(await writeAtomic(path, "new", true, () => true)).toBe(true);
     expect(readFileSync(path, "utf8")).toBe("new");
+  });
+
+  test.skipIf(process.platform !== "win32")("Windows: a save waits for a program that has the file open, and fails when it changed the file", async () => {
+    const { folder } = setup();
+    const path = join(folder, "held.txt");
+    const { symbols, close } = openPluginLibrary("kernel32.dll", {
+      CreateFileW: { args: ["buffer", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "u64" },
+      CloseHandle: { args: ["u64"], returns: "i32" },
+    } as const, "test");
+    // Open for reading, shared for reading and writing but not for deleting, as many programs open files.
+    const hold = () => symbols.CreateFileW(new Uint8Array(Buffer.from(`${path}\0`, "utf16le")), 0x80000000, 3, null, 3, 0, null);
+    try {
+      for (const changed of [false, true]) {
+        writeFileSync(path, "old");
+        const beside = readdirSync(folder);
+        const handle = hold();
+        let tries = 0;
+        const saving = writeAtomic(path, "new", true, () => {
+          if (++tries === 2) {
+            if (changed) writeFileSync(path, "theirs, longer");
+            else symbols.CloseHandle(handle);
+          }
+          return true;
+        });
+        if (changed) {
+          await expect(saving).rejects.toMatchObject({ syscall: "replace" });
+          symbols.CloseHandle(handle);
+        } else {
+          expect(await saving).toBe(true);
+        }
+        expect([readFileSync(path, "utf8"), readdirSync(folder)]).toEqual([changed ? "theirs, longer" : "new", beside]);
+      }
+    } finally {
+      close();
+    }
+  });
+
+  test.skipIf(process.platform !== "win32")("Windows: a folder or a read-only file in the way of the package's own files fails at once", async () => {
+    const { folder } = setup();
+    const path = join(folder, "read-only.json");
+    writeFileSync(path, "old");
+    chmodSync(path, 0o444);
+    mkdirSync(join(folder, "folder.json"));
+    try {
+      for (const target of [path, join(folder, "folder.json")]) {
+        const start = performance.now();
+        await expect(writeOwnFile(target, "new")).rejects.toMatchObject({ code: "EPERM" });
+        // Held files are waited for up to 1 s.
+        expect(performance.now() - start).toBeLessThan(500);
+      }
+      expect(readdirSync(folder).filter(name => name.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      chmodSync(path, 0o666);
+    }
   });
 
   test.skipIf(process.platform !== "win32")("Windows: a saved file keeps its attributes (hidden) and creation time", async () => {

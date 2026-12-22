@@ -7196,6 +7196,10 @@ impl ApplicationHandler<Command> for App {
         }
         let interaction_events = self.tree.take_interaction_events();
         self.emit(interaction_events);
+        if update_command {
+            // A `motionWait` nothing runs for (reduced motion) is answered now: no frame may follow.
+            self.emit_motion_events();
+        }
         if accessibility_changed {
             // Tree updates (an animation sets thousands of nodes every frame) reach assistive
             // technology at most every ACCESSIBILITY_INTERVAL, with the state they left; focus,
