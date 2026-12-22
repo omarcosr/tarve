@@ -569,6 +569,16 @@ impl Scenes {
         })
     }
 
+    /// Whether a scene's last frame left pipelines or files on the way.
+    #[cfg(test)]
+    fn waiting(&self) -> bool {
+        self.slots.values().any(|slot| {
+            !slot.empty
+                && slot.failed.is_none()
+                && slot.world.as_ref().is_some_and(world::World::waiting)
+        })
+    }
+
     fn world(&mut self, scene: &str) -> Option<&mut world::World> {
         self.slots.get_mut(scene)?.world.as_mut()
     }
