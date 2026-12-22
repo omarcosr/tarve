@@ -3,7 +3,7 @@
 // and their build refuses unguarded uses of it (txiki-build.ts assertAvailable).
 import { createRequire } from "node:module";
 import { bunDefinitions } from "./ffi-types.ts";
-import { nodeFsBlockingFd } from "./node.ts";
+import { nodeFsBlockingFd, nodeThreads } from "./node.ts";
 import type { HostLibrary, RuntimeHost } from "./types.ts";
 
 /** The parts of the Bun global the host uses. */
@@ -37,5 +37,6 @@ export function createBunHost(bun: BunGlobal, version: string | undefined): Runt
     zstdDecompressSync: bytes => bun.zstdDecompressSync(bytes),
     pacedGc: gc,
     fullGc: () => () => gc(true),
+    threads: nodeThreads(() => bun.main, true),
   };
 }

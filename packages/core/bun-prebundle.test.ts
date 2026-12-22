@@ -26,6 +26,17 @@ test.skipIf(!updateBootModules(process.platform).length)("only an app that uses 
   expect(await run("confirms", `import { confirmUpdate } from ${updates};\nconsole.log(process.env.TARVE_UPDATE_TRIAL ?? "gone");\nif (process.argv.includes("--confirm")) confirmUpdate();`)).toBe("gone");
 }, 60_000);
 
+test("boot modules run before the app's entry, which the bundle still holds", async () => {
+  const boot = join(root, "boot.ts");
+  writeFileSync(boot, `await Promise.resolve();\nconsole.log("boot");`);
+  const entry = join(root, "booted.ts");
+  writeFileSync(entry, `console.log("app");`);
+  const bundle = await prebundleForBun({ entry, appEntrypoint: entry, directory: join(root, "booted"), define: {}, boot: [boot] });
+  const result = spawnSync(process.execPath, [bundle], { encoding: "utf8" });
+  expect(result.stderr).toBe("");
+  expect(result.stdout.trim().split(/\r?\n/)).toEqual(["boot", "app"]);
+}, 60_000);
+
 test("an app's bundle holds no devtools code, and the inspector still loads when the app asks for it", async () => {
   // The bundle's one import left to the executable's build: no native library runs here.
   writeFileSync(join(root, "package.json"), JSON.stringify({ imports: { "#tarve/runtime": "./runtime.js" } }));

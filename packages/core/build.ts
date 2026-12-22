@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import { nativePath } from "#tarve/runtime";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
 import { prebundleForBun, updateBootModules } from "./bun-prebundle";
+import { mainThreadBoot } from "./framework-plugins";
 import { windowsVersionText } from "./windows-version";
-import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
+import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, targetConfig, type BuildTarget } from "./targets";
 import { bundleExecutableName, macAppPath, macosConfig, writeMacAppBundle, type MacosConfig } from "./macos-bundle";
 import type { NativeFeature } from "./native-features";
 import { pluginNativesForBuild, pluginNativeRuntimeLines } from "./plugins-build";
@@ -131,10 +132,6 @@ export async function build(options: BuildOptions): Promise<string> {
   const packHost = options.updateKey
     ? await (await import("./pack-build")).hostPackConfig(options, options.runtime ?? "bun", trimmed.features)
     : undefined;
-  const requested = options.target ?? hostBuildTarget();
-  if (requested && isBuildTarget(requested) && isMacTarget(requested) && options.runtime && options.runtime !== "bun") {
-    throw new Error(`--runtime ${options.runtime} cannot build a macOS app yet; use --runtime bun.`);
-  }
   if (options.runtime === "txiki") {
     const { buildTxiki } = await import("./txiki-build");
     return buildTxiki(options, packHost);
@@ -217,6 +214,7 @@ export async function build(options: BuildOptions): Promise<string> {
     const bundle = await prebundleForBun({
       entry: packHost ? (await import("./pack-build")).writeHostEntry(packDirectory, entrypoint, packHost) : entrypoint,
       appEntrypoint: entrypoint, directory: packDirectory, define, compileJsx: options.compileJsx, updateBoot: updateBootModules(config.platform),
+      boot: mac ? [mainThreadBoot()] : undefined,
     });
     const trim = options.trim === true && bunBuildSupports("--trim");
     const aot = options.aot === true && bunBuildSupports("--aot");

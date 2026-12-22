@@ -260,7 +260,7 @@ fn main() {
             });
             while runtime.is_job_pending() {
                 worked = true;
-                let _ = runtime.execute_pending_job();
+                let _ = context.with(|ctx| ctx.drain_jobs());
             }
             if !worked {
                 std::thread::sleep(Duration::from_millis(2));

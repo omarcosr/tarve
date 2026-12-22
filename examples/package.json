@@ -100,7 +100,7 @@
     "lucide-react": "^1.47.0"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "typescript": "^7.0.2"
   },
   "tarve": {

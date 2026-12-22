@@ -57,6 +57,8 @@ const rtl = { textDirection: "rtl" } as const;
 const root = resolve(import.meta.dirname, "../../..");
 // Unit-test jobs run before `build:native`; the tests through native need the built library.
 const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+/** An app file on its own; on macOS through tarve run, which gives its window the main thread (src/main-thread.ts). */
+const appCommand = (file: string) => process.platform === "darwin" ? [process.execPath, resolve(import.meta.dirname, "../cli.ts"), "run", file] : [process.execPath, file];
 
 /** Runs `body` (which sets `result` and `renderer`) on the real native library in a child process, one native app per process, and answers `result`. */
 async function natively(name: string, body: string): Promise<unknown> {
@@ -74,7 +76,7 @@ renderer.close();
 await renderer.app.closed;
 process.exit(0);
 `);
-    const child = Bun.spawn([process.execPath, file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(appCommand(file), { cwd: root, stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 30_000);
     const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     clearTimeout(timer);

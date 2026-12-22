@@ -9,6 +9,8 @@ import { nativePath } from "./bridge/runtime";
 const root = resolve(import.meta.dirname, "../../..");
 // Unit-test jobs run before `build:native`; this test needs the built library.
 const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+/** An app file on its own; on macOS through tarve run, which gives its window the main thread (src/main-thread.ts). */
+const appCommand = (file: string) => process.platform === "darwin" ? [process.execPath, resolve(import.meta.dirname, "../cli.ts"), "run", file] : [process.execPath, file];
 
 const entry = (core: string) => `import { Calendar, Column, DataGrid, Text, VirtualList, Window, createTestRenderer, viewport } from "${core}/index.ts";
 import { jsx } from "${core}/jsx-runtime.ts";
@@ -274,7 +276,7 @@ test.skipIf(!hasNative)("DataGrid's column features under native input, layout a
   try {
     const file = join(directory, "data-grid-native.ts");
     writeFileSync(file, entry(resolve(import.meta.dirname).replaceAll("\\", "/")));
-    const child = Bun.spawn([process.execPath, file], { cwd: root, stdout: "pipe", stderr: "pipe", env: { ...process.env, TARVE_FONT_SCALE: "1.5" } });
+    const child = Bun.spawn(appCommand(file), { cwd: root, stdout: "pipe", stderr: "pipe", env: { ...process.env, TARVE_FONT_SCALE: "1.5" } });
     const timer = setTimeout(() => child.kill(), 60_000);
     const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     clearTimeout(timer);

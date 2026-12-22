@@ -1,34 +1,44 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-/** What tarve.dev's playground hands `createApp` in place of the native window. */
+/**
+ * Loads core.mjs beside it with no `process`, runs an app on what tarve.dev's playground hands
+ * `createApp` in place of the native window, and prints what went wrong. It runs in a process of
+ * its own: what else runs in the test process needs `process` meanwhile (the esbuild service
+ * other tests started writes to it every second).
+ */
+const probe = (builtins: string[]) => `${builtins.map(id => `await import(${JSON.stringify(id)});`).join("\n")}
 class RecordingBridge {
-  document: unknown;
-  private onEvent?: (event: { type: string }) => void;
-  start(document: unknown, onEvent: (event: { type: string }) => void): void {
+  start(document, onEvent) {
     this.document = document;
     this.onEvent = onEvent;
     queueMicrotask(() => onEvent({ type: "ready" }));
   }
-  send(command: { type: string }): void {
+  send(command) {
     if (command.type === "close") queueMicrotask(() => this.onEvent?.({ type: "closed" }));
   }
-  join(): void {}
+  join() {}
 }
-
-const describe = (error: unknown): string => (error instanceof Error && error.stack) || String(error);
-
-async function withoutProcess<T>(run: () => Promise<T>): Promise<T> {
-  const host = Object.getOwnPropertyDescriptor(globalThis, "process")!;
-  delete (globalThis as { process?: unknown }).process;
-  try {
-    return await run();
-  } finally {
-    Object.defineProperty(globalThis, "process", host);
-  }
+const describe = error => (error instanceof Error && error.stack) || String(error);
+const errors = [];
+const bridge = new RecordingBridge();
+const host = Object.getOwnPropertyDescriptor(globalThis, "process");
+delete globalThis.process;
+try {
+  const { createApp, Column, Window } = await import("./core.mjs");
+  const view = () => ({ type: Window, props: { title: "Example", children: { type: Column, props: { flex: 1 } } } });
+  const app = createApp(view, { bridge, renderer: "cpu", onError: event => errors.push(describe(event.error)) });
+  await app.ready;
+  app.close();
+} catch (error) {
+  errors.push(describe(error));
+} finally {
+  Object.defineProperty(globalThis, "process", host);
 }
+console.log(JSON.stringify({ errors, document: bridge.document !== undefined }));
+`;
 
 // tarve.dev's playground runs core in the browser, which has no `process`: reading it while a
 // module loads or an app starts stops every live example there, though everything under Bun passes.
@@ -39,7 +49,6 @@ test("core loads and runs an app where there is no process", async () => {
     if (/\.test\.tsx?$/.test(file)) continue;
     for (const [, id] of readFileSync(join(import.meta.dir, file), "utf8").matchAll(/from\s+"((?:node|bun):[^"]+)"/g)) builtins.add(id!);
   }
-  for (const id of builtins) await import(id);
   const out = mkdtempSync(join(tmpdir(), "tarve-no-process-"));
   try {
     const result = await Bun.build({
@@ -52,21 +61,12 @@ test("core loads and runs an app where there is no process", async () => {
       throw: false,
     });
     expect(result.logs.filter(log => log.level === "error").map(log => log.message)).toEqual([]);
-    const errors: string[] = [];
-    const bridge = new RecordingBridge();
-    await withoutProcess(async () => {
-      try {
-        const { createApp, Column, Window } = await import(join(out, "core.mjs"));
-        const view = () => ({ type: Window, props: { title: "Example", children: { type: Column, props: { flex: 1 } } } });
-        const app = createApp(view, { bridge, renderer: "cpu", onError: (event: { error: unknown }) => errors.push(describe(event.error)) });
-        await app.ready;
-        app.close();
-      } catch (error) {
-        errors.push(describe(error));
-      }
-    });
-    expect(errors).toEqual([]);
-    expect(bridge.document).toBeDefined();
+    const file = join(out, "probe.mjs");
+    writeFileSync(file, probe([...builtins]));
+    const run = Bun.spawnSync([process.execPath, file], { cwd: out });
+    const stderr = run.stderr.toString();
+    expect(run.exitCode, stderr).toBe(0);
+    expect(JSON.parse(run.stdout.toString()), stderr).toEqual({ errors: [], document: true });
   } finally {
     rmSync(out, { recursive: true, force: true });
   }

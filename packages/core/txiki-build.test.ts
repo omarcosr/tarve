@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { release, tmpdir, totalmem, type } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { bundleAndroidJs } from "./android-bundle";
+import { nativePath } from "./src/bridge/runtime";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { NODE_SHIMS, assertAvailable, bundleQuickJs, fuse, txikiPayload } from "./txiki-build";
 import { Buffer as ShimBuffer } from "./txiki/shims/buffer";
@@ -14,6 +15,8 @@ import { utf16leResults } from "./txiki-utf16le-cases";
 
 const txiki = process.env.TARVE_TXIKI ?? Bun.which("tjs");
 const node = Bun.which("node");
+// Unit-test jobs run before `build:native`; the executables need the built library.
+const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
 
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const u32 = (bytes: Uint8Array, offset: number) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, true);
@@ -93,6 +96,21 @@ function fsImportApps(dir: string, names: readonly string[], sibling: string, us
   }));
 }
 
+/** `app` bundled for this host's txiki.js, next to it. */
+async function txikiBundle(app: string): Promise<string> {
+  const root = import.meta.dirname;
+  const config = targetConfig(hostBuildTarget()!);
+  const { bundle } = await bundleQuickJs({ entrypoint: app }, {
+    label: "txiki.js",
+    prelude: join(root, "txiki/prelude.ts"),
+    runtimeModule: join(root, "txiki/runtime.ts"),
+    shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
+    tjs: "external",
+    define: { TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform), TARVE_TXIKI_ARCH: JSON.stringify(process.arch === "arm64" ? "arm64" : "x64"), TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName) },
+  }, dirname(app));
+  return bundle;
+}
+
 /** What the app printed, else the error it threw. */
 async function outcome(command: string[]): Promise<string> {
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
@@ -151,26 +169,52 @@ describe("node:* shims in QuickJS bundles", () => {
   test.skipIf(!txiki)("txiki.js: node:fs works through named, namespace and default imports when an import() reaches its shim", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tarve-txiki-shims-"));
     try {
-      const root = import.meta.dirname;
-      const config = targetConfig(hostBuildTarget()!);
       // node:os imports the fs shim.
       const apps = fsImportApps(dir, ["WriteStream", "constants", "createWriteStream"], "node:os", (fs, folder) => [
         `const stream = ${fs}createWriteStream(${JSON.stringify(join(folder, "out.txt"))});`,
         `console.log(JSON.stringify([stream instanceof ${fs}WriteStream, ${fs}constants.F_OK]));`,
         "stream.end();",
       ]);
-      const outcomes = await Promise.all(Object.entries(apps).map(async ([form, app]) => {
-        const { bundle } = await bundleQuickJs({ entrypoint: app }, {
-          label: "txiki.js",
-          prelude: join(root, "txiki/prelude.ts"),
-          runtimeModule: join(root, "txiki/runtime.ts"),
-          shims: Object.fromEntries(Object.entries(NODE_SHIMS).map(([name, file]) => [name, join(root, "txiki/shims", `${file}.ts`)])),
-          tjs: "external",
-          define: { TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform), TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName) },
-        }, dirname(app));
-        return [form, await outcome([txiki!, "run", bundle])];
-      }));
+      const outcomes = await Promise.all(Object.entries(apps).map(async ([form, app]) => [form, await outcome([txiki!, "run", await txikiBundle(app)])]));
       expect(Object.fromEntries(outcomes)).toEqual({ named: "[true,0]", namespace: "[true,0]", default: "[true,0]" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!txiki)("txiki.js: node:os names this OS and reads its memory and kernel release as Bun's node:os does", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tarve-txiki-os-"));
+    try {
+      const app = join(dir, "app.ts");
+      writeFileSync(app, `import os from "node:os";\nconsole.log(JSON.stringify({ type: os.type(), release: os.release(), totalmem: os.totalmem(), freemem: os.freemem() }));\n`);
+      const shim = JSON.parse(await outcome([txiki!, "run", await txikiBundle(app)])) as { type: string; release: string; totalmem: number; freemem: number };
+      expect({ ...shim, freemem: shim.freemem > 0 && shim.freemem <= shim.totalmem }).toEqual({ type: type(), release: release(), totalmem: totalmem(), freemem: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!txiki)("txiki.js: node:fs writes, stats, lists and reads back a file through this OS's C runtime", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tarve-txiki-fs-"));
+    try {
+      const data = join(dir, "data");
+      mkdirSync(join(data, "inner"), { recursive: true });
+      const file = join(data, "notes.txt");
+      const content = "héllo ✓";
+      const app = join(dir, "app.ts");
+      writeFileSync(app, [
+        `import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";`,
+        `const [data, file] = ${JSON.stringify([data, file])};`,
+        `writeFileSync(file, ${JSON.stringify(content)});`,
+        "const stat = statSync(file);",
+        "const entries = readdirSync(data, { withFileTypes: true }).map(entry => [entry.name, entry.isDirectory()]).sort();",
+        `const read = readFileSync(file, "utf8");`,
+        "unlinkSync(file);",
+        "console.log(JSON.stringify({ size: stat.size, file: stat.isFile(), folder: statSync(data).isDirectory(), recent: Math.abs(Date.now() - stat.mtimeMs) < 60_000, entries, read, gone: !existsSync(file) }));",
+      ].join("\n"));
+      expect(JSON.parse(await outcome([txiki!, "run", await txikiBundle(app)]))).toEqual({
+        size: Buffer.byteLength(content), file: true, folder: true, recent: true, entries: [["inner", true], ["notes.txt", false]], read: content, gone: true,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -240,3 +284,65 @@ describe("txiki.js Buffer shim", () => {
     expect(shim).toEqual(expectedUtf16le);
   });
 });
+
+/** @tarve/core as the npm package lays it out (scripts/package.ts): each entry a bundle of its own, txiki.js's sources beside them. */
+async function stagedCore(directory: string): Promise<void> {
+  const root = resolve(import.meta.dirname, "../..");
+  for (const [entry, naming] of [
+    ["packages/core/src/index.ts", "index.js"],
+    ["packages/core/src/jsx-runtime.ts", "jsx-runtime.js"],
+    ["packages/core/src/bridge/runtime.ts", "runtime.js"],
+    ["packages/core/src/embedded-assets.ts", "embedded-assets.js"],
+    ["packages/core/build.ts", "build.js"],
+    ["packages/core/main-thread-boot.ts", "main-thread-boot.js"],
+  ] as const) {
+    const result = await Bun.build({
+      entrypoints: [join(root, entry)], outdir: join(directory, "dist/npm"), naming, target: "bun",
+      external: ["#tarve/runtime", "#tarve/assets", "esbuild", "resedit", "typescript", "typescript/*"],
+    });
+    if (!result.success) throw new AggregateError(result.logs, `Could not stage ${entry}`);
+  }
+  cpSync(join(root, "packages/core/txiki"), join(directory, "dist/npm/txiki"), { recursive: true });
+  writeFileSync(join(directory, "package.json"), JSON.stringify({
+    name: "@tarve/core", type: "module",
+    exports: { ".": "./dist/npm/index.js", "./jsx-runtime": "./dist/npm/jsx-runtime.js", "./build": "./dist/npm/build.js" },
+    imports: { "#tarve/runtime": "./dist/npm/runtime.js", "#tarve/assets": "./dist/npm/embedded-assets.js" },
+  }));
+}
+
+// On macOS a txiki.js app runs in a Worker that lives until closed (src/main-thread.ts): it must
+// end as the process does elsewhere, with main-thread-boot.js and index.js each holding their own
+// copy of the core's modules, as in the npm package.
+test.skipIf(!txiki || !hasNative)("txiki.js, built from @tarve/core as npm ships it, ends once its entry ran and its app closed", async () => {
+  const work = join(resolve(import.meta.dirname, "../.."), "work");
+  mkdirSync(work, { recursive: true });
+  const directory = mkdtempSync(join(work, "txiki-package-"));
+  try {
+    await stagedCore(directory);
+    const { build } = await import(pathToFileURL(join(directory, "dist/npm/build.js")).href) as typeof import("./build");
+    const apps = {
+      // An entry that starts no app, as a --help path does.
+      entry: `import { createApp } from "@tarve/core";\nconsole.log(typeof createApp);\n`,
+      closes: [
+        `import { createApp, Text, Window } from "@tarve/core";`,
+        `import { jsx } from "@tarve/core/jsx-runtime";`,
+        `const app = createApp(() => jsx(Window, { width: 200, height: 100, children: jsx(Text, { children: "closes" }) }), { headless: true, renderer: "cpu" });`,
+        "await app.ready;",
+        "app.close();",
+      ].join("\n"),
+    };
+    const exits: Record<string, number | string> = {};
+    for (const [name, source] of Object.entries(apps)) {
+      writeFileSync(join(directory, `${name}.ts`), source);
+      const outfile = await build({ entrypoint: join(directory, `${name}.ts`), runtime: "txiki", outfile: join(directory, `${name}${targetConfig(hostBuildTarget()!).executableSuffix}`), nativeLibrary: nativePath() });
+      const child = Bun.spawn([outfile], { stdout: "ignore", stderr: "inherit" });
+      const timer = setTimeout(() => child.kill(), 60_000);
+      const code = await child.exited;
+      clearTimeout(timer);
+      exits[name] = child.signalCode ? `still running after 60 s (${child.signalCode})` : code;
+    }
+    expect(exits).toEqual({ entry: 0, closes: 0 });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 300_000);

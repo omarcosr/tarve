@@ -25,7 +25,13 @@ function runApp(outfile: string, env?: NodeJS.ProcessEnv): string {
   return result.stdout;
 }
 
-test.skipIf(!supported)("Node SEA runs the same native TSX app without Bun", async () => {
+test("a Node.js single executable for macOS is refused before anything builds", async () => {
+  const entrypoint = resolve(import.meta.dirname, "../../examples/node-smoke/node-smoke.tsx");
+  await expect(buildNode({ entrypoint, target: "darwin-arm64" })).rejects.toThrow("--runtime node cannot build a macOS app yet");
+});
+
+const darwin = process.platform === "darwin";
+test.skipIf(!supported || darwin)(`Node SEA runs the same native TSX app without Bun${darwin ? " (skipped: buildNode refuses macOS, the test above)" : ""}`, async () => {
   let library: string;
   try { library = nativePath(); } catch { return; }
   if (!existsSync(library)) return;

@@ -86,6 +86,8 @@ mod input_scope;
 mod jump_list;
 #[cfg(any(target_os = "windows", target_os = "android", test))]
 mod keyboard_hints;
+#[cfg(any(target_os = "android", target_os = "macos"))]
+mod main_thread;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media;
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "media")))]

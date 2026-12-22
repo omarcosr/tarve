@@ -6,8 +6,9 @@ name: macOS
 #
 # Runs only for changes to what it builds and tests: the native crate and what it compiles in or
 # reads (headless fonts, tests/fixtures), @tarve/core and the packages it or the example apps
-# load (protocol, react-icons, svelte's build plugin), the scripts, the examples and the root
-# build files. The release does not use this workflow (release.yml waits on ci.yml).
+# load (protocol, react-icons, svelte's build plugin), the Go host (its window smoke), the
+# scripts, the examples and the root build files. The release does not use this workflow
+# (release.yml waits on ci.yml).
 on:
   push:
     branches: ["main", "master"]
@@ -15,6 +16,7 @@ on:
       - "native/**"
       - ".cargo/**"
       - "packages/core/**"
+      - "go/**"
       - "packages/protocol/**"
       - "packages/react-icons/**"
       - "packages/svelte/**"
@@ -55,7 +57,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -93,15 +95,16 @@ jobs:
             tests: true
           # The Intel macos-13 image is retired (its jobs stayed queued and the run never
           # finished): macos-15-intel is the Intel image now (reports/gap/macos-ci.md).
-          # Intel builds and checks its dylib and .app and runs the darwin TypeScript tests: clippy,
-          # the native tests and the smokes run on arm64 for darwin, and on the Windows/Linux x64
-          # CI for x86_64.
+          # Intel builds and checks its dylib and .app, runs the darwin TypeScript tests and the
+          # window smokes: clippy and the native tests run on arm64 for darwin, and on the
+          # Windows/Linux x64 CI for x86_64.
           - os: macos-15-intel
             arch: x64
             target: darwin-x64
             tests: false
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # arm64 spends ~45 min building and testing before the window smokes and the main-thread test.
+    timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       APP_NAME: TarveBasic
@@ -115,7 +118,28 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Install txiki.js
+        run: |
+          arch=$([ "$(uname -m)" = arm64 ] && echo arm64 || echo x86_64)
+          curl -fsSL -o "$RUNNER_TEMP/txiki.zip" "https://github.com/saghul/txiki.js/releases/download/v26.11.0/txiki-macos-$arch.zip"
+          ditto -x -k "$RUNNER_TEMP/txiki.zip" "$RUNNER_TEMP/txiki"
+          tjs=$(find "$RUNNER_TEMP/txiki" -name tjs -type f | head -n 1)
+          chmod +x "$tjs"
+          "$tjs" --version
+          echo "TARVE_TXIKI=$tjs" >> "$GITHUB_ENV"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -156,6 +180,7 @@ jobs:
       # scripts/package.ts --native-only -> scripts/native.ts buildNative(): release
       # libtarve_native.dylib + runtime.json in native/darwin-<arch>/.
       - name: Build native dylib
+        id: dylib
         run: bun scripts/package.ts --native-only --no-variants
 
       - name: Check the dylib
@@ -178,15 +203,28 @@ jobs:
           packages/core/updates.test.ts
           packages/core/src/macho.test.ts
           packages/core/src/bridge/runtime.test.ts
+          packages/core/txiki-build.test.ts
+          packages/core/cli-app-arguments.test.ts
+          packages/core/node-dev.test.ts
+          packages/core/node-build.test.ts
+          packages/core/src/plugins/ffi.test.ts
 
-      # Whole packages/core suite on a Mac: some tests still assume win32/linux hosts.
-      - name: Full packages/core tests (informational)
+      # Ctrl+C and SIGTERM reach the app's Worker and quit it as on Windows and Linux, also while
+      # its cleanup runs after the window closed (src/main-thread.ts, native/src/bridge/main_loop.rs).
+      - name: Stop signals (darwin)
+        timeout-minutes: 15
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+        run: bun test packages/core/shutdown-signals.test.ts
+
+      # Whole packages/core suite on a Mac; what does not apply to macOS skips and says why.
+      - name: Full packages/core tests (darwin)
         if: matrix.tests
-        continue-on-error: true
         timeout-minutes: 20
         run: bun test packages/core
 
       - name: Build example .app
+        id: app
         run: >-
           bun packages/core/cli.ts build examples/basic/basic.tsx
           --target ${{ matrix.target }}
@@ -224,42 +262,123 @@ jobs:
             native/${{ matrix.target }}/libtarve_native.dylib
             native/${{ matrix.target }}/runtime.json
 
-      # OPTIONAL SMOKE (does not fail the job): hosted runners have a logged-in GUI session but
-      # a virtual GPU; a crash here is a signal to investigate, not yet a gate.
-      - name: "[optional smoke] launch the .app for 8 s"
-        if: matrix.tests
-        continue-on-error: true
-        timeout-minutes: 3
+      # Window smokes: the window runs on the process main thread and the app beside it (a Worker
+      # for JS, goroutines for Go). Each must show an on-screen window its process owns, then quit
+      # cleanly on SIGTERM (scripts/macos-window-smoke.sh): a JS app through its quit flow, which
+      # exits with 128 + 15 as after any stop signal; a Go app's Run returns and main ends with 0.
+      # Each smoke runs once what it needs is built, whichever smoke failed before it.
+      - name: "Window smoke: the .app"
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          TARVE_TRACE: "1"
         run: |
           app="dist/macos/$APP_NAME.app"
           exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
-          mkdir -p work
-          "$app/Contents/MacOS/$exe" > work/macos-app.log 2>&1 &
-          pid=$!
-          sleep 8
-          screencapture -x work/macos-app-${{ matrix.arch }}.png || true
-          if kill -0 "$pid" 2>/dev/null; then
-            echo "app alive after 8 s"
-            kill "$pid"; wait "$pid" 2>/dev/null || true
-          else
-            wait "$pid"; code=$?
-            cat work/macos-app.log
-            echo "::error::app exited early with code $code"
-            exit 1
-          fi
-          cat work/macos-app.log
+          bash scripts/macos-window-smoke.sh app-${{ matrix.arch }} 143 "$app/Contents/MacOS/$exe"
 
-      # scripts/smoke.ts: real window, Vello frame, layout and synthetic input via the debug channel.
-      - name: "[optional smoke] bun run smoke"
-        if: matrix.tests
-        continue-on-error: true
+      - name: "Window smoke: tarve run (Bun)"
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+          TARVE_TRACE: "1"
+        run: bash scripts/macos-window-smoke.sh bun-run-${{ matrix.arch }} 143 bun packages/core/cli.ts run examples/basic/basic.tsx
+
+      # Run directly, the app has no Worker and the main thread runs no window loop: it must fail
+      # at once, saying to start it with tarve run.
+      - name: "bun app.tsx fails fast"
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 2
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+        run: |
+          mkdir -p work
+          if bun examples/basic/basic.tsx > work/direct-bun.log 2>&1; then code=0; else code=$?; fi
+          cat work/direct-bun.log
+          [ "$code" != 0 ] || { echo "::error::bun examples/basic/basic.tsx exited with 0"; exit 1; }
+          grep -q "tarve run" work/direct-bun.log || { echo "::error::its error does not point to tarve run"; exit 1; }
+
+      - name: "Window smoke: tarve run --runtime node"
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+          TARVE_TRACE: "1"
+        run: bash scripts/macos-window-smoke.sh node-run-${{ matrix.arch }} 143 bun packages/core/cli.ts run examples/basic/basic.tsx --runtime node
+
+      - name: "Window smoke: a txiki.js executable"
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
         timeout-minutes: 10
         env:
+          TARVE_TRACE: "1"
+        run: |
+          bun packages/core/cli.ts build examples/basic/basic.tsx --runtime txiki --target ${{ matrix.target }} --native-features all --outfile dist/macos/BasicTxiki
+          bash scripts/macos-window-smoke.sh txiki-${{ matrix.arch }} 143 dist/macos/BasicTxiki
+
+      - name: "Window smoke: a Go app"
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+          TARVE_TRACE: "1"
+        run: |
+          (cd go && go build -o ../dist/macos/GoCounter ./examples/counter)
+          bash scripts/macos-window-smoke.sh go-${{ matrix.arch }} 0 dist/macos/GoCounter
+
+      # go/tarve/main_darwin_test.go: a request the main goroutine makes before Run fails at once
+      # (native's loop needs its thread), and one another goroutine makes then is answered by Run;
+      # a child the app starts while Run holds the main thread dies on SIGTERM.
+      - name: "Go: main-thread tests"
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: go
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+        run: go test ./tarve -run '^(TestRequestsBeforeRunOnMacOS|TestChildDiesOnSIGTERMOnMacOS)$' -count=1 -v
+
+      # scripts/smoke.ts: real window, Vello frame, layout and synthetic input via the debug channel.
+      - name: Smoke (basic example, synthetic input)
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
           TARVE_SMOKE_OS_INPUT: "0"
-        run: bun run smoke
+          TARVE_TRACE: "1"
+        run: |
+          bun run setup:examples
+          bun --preload ./packages/core/main-thread-boot.ts scripts/smoke.ts
+
+      # An idle window draws nothing and its process spends next to no CPU: no polling anywhere,
+      # the main thread's loop included.
+      - name: Smoke (idle)
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+        run: bun scripts/smoke-idle.tsx
+
+      # The basic example under Node.js (tarve run) and as a txiki.js executable must match Bun's
+      # node tree and captures.
+      - name: Runtime parity (Node.js, txiki.js)
+        if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
+          RUNTIME_PARITY_VARIANTS: node-run,txiki
+        run: bun scripts/smoke-runtime-parity.ts basic
+
+      # tests/main_thread.rs owns main(): a window on the process main thread, from first frame
+      # to a clean quit of the loop (its watchdog fails it after 60 s with every thread's stack).
+      - name: Main-thread window test (darwin)
+        if: ${{ !cancelled() && matrix.tests }}
+        timeout-minutes: 15
+        env:
+          TARVE_TRACE: "1"
+        run: cargo test --manifest-path native/Cargo.toml --locked --test main_thread
 
       - name: Upload smoke output
-        if: always() && matrix.tests
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-macos-${{ matrix.arch }}-smoke-${{ github.run_id }}
@@ -320,7 +439,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile

@@ -6,7 +6,7 @@ import { EventEmitter } from "./events";
 
 export { spawnSync };
 
-declare const TARVE_TXIKI_PLATFORM: "win32" | "linux";
+declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | "darwin";
 
 type Stdio = "pipe" | "ignore" | "inherit";
 

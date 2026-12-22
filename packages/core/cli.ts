@@ -4,10 +4,10 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { resolveAppMetadata, runtimeMetadata } from "./package-metadata";
 import { build, smolExecArgv } from "./build";
-import { devNode, nodeExecutable, runNode } from "./node-dev";
-import { runRelaunched, superviseStop } from "./supervise";
+import { bunDevRebuilds, devNode, nodeExecutable, runNode } from "./node-dev";
+import { restartOnChange, runRelaunched, superviseStop } from "./supervise";
 import { selectRuntime } from "./runtime-select";
-import { frameworkPreloads } from "./framework-plugins";
+import { frameworkPreloads, mainThreadPreloads } from "./framework-plugins";
 import { generateUpdateKeys, release } from "./updates-build";
 import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, isMacTarget, targetConfig, type BuildTarget } from "./targets";
 import { ANDROID_TARGETS, isAndroidTarget } from "./android-build";
@@ -32,7 +32,8 @@ function usage(target?: BuildTarget): string {
     "       tarve doctor [app.tsx] [--target windows-x64,linux-x64,android]",
     "",
     "  run      run the app; what follows -- goes to the app (its process.argv), not to tarve",
-    "  dev      run with hot reload into the same window (--inspect: open the visual inspector window; -- as run);",
+    "  dev      run with hot reload into the same window (macOS: an edit restarts the app; --inspect: open the visual",
+    "           inspector window; -- as run);",
     "           --target android*: install a dev APK once, then push the rebundled JS on every save and restart the app",
     "  build    compile a standalone executable (a .app bundle for darwin-* targets)",
     "  snapshot run the app, play --script once the first frame is drawn, save the last frame as a PNG",
@@ -279,7 +280,7 @@ async function main(): Promise<number> {
     Object.assign(process.env, snapshot.env);
     const code = runtime === "node"
       ? await runNode(entrypoint, values.smol ? smolExecArgv("node") : [], [], node)
-      : await forward(process.execPath, [...(values.smol ? smolExecArgv("bun") : []), ...frameworkPreloads(resolve(entrypoint)), resolve(entrypoint)], bunRunEnv());
+      : await forward(process.execPath, [...(values.smol ? smolExecArgv("bun") : []), ...mainThreadPreloads(), ...frameworkPreloads(resolve(entrypoint)), resolve(entrypoint)], bunRunEnv());
     if (code === 0 && existsSync(snapshot.outfile)) console.log(`snapshot: ${snapshot.outfile}`);
     return code;
   }
@@ -290,9 +291,20 @@ async function main(): Promise<number> {
   const app = resolve(entrypoint);
   const smol = values.smol ? smolExecArgv("bun") : [];
   const env = bunRunEnv();
+  const preloads = [...mainThreadPreloads(), ...frameworkPreloads(app)];
+  if (command === "dev" && process.platform === "darwin") {
+    // The app runs in a Worker (src/main-thread.ts), which --hot cannot reach: an edit of a module
+    // it imports restarts it.
+    const rebuilds = await bunDevRebuilds(app);
+    try {
+      return await runRelaunched(env => restartOnChange(dev => spawn(process.execPath, [...smol, ...preloads, app, ...appArgs], { stdio: "inherit", env: { ...env, ...dev } }), rebuilds.changes), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" });
+    } finally {
+      await rebuilds.dispose();
+    }
+  }
   return command === "dev"
-    ? runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), "--hot", app, ...appArgs], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
-    : runRelaunched(env => forward(process.execPath, [...smol, ...frameworkPreloads(app), app, ...appArgs], env), env);
+    ? runRelaunched(env => forward(process.execPath, [...smol, ...preloads, "--hot", app, ...appArgs], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
+    : runRelaunched(env => forward(process.execPath, [...smol, ...preloads, app, ...appArgs], env), env);
 }
 
 /**

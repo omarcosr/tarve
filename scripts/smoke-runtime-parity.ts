@@ -7,12 +7,14 @@
  * (scripts/runtime-parity-scenarios.ts: router, deep links, device APIs, a native plugin,
  * the inspector) drive their feature instead and their `result` must match Bun's too.
  *
- *   bun run smoke:runtime-parity [example|scenario ...]     (RUNTIME_PARITY_VARIANTS=node,txiki,txiki-c)
+ *   bun run smoke:runtime-parity [example|scenario ...]     (RUNTIME_PARITY_VARIANTS=node,txiki,txiki-c;
+ *                                                            node-run: `tarve run --runtime node`, for macOS)
  *   RUNTIME_PARITY_SHARD=2/3 bun run smoke:runtime-parity   (every 3rd view from the 2nd: CI splits the run)
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { readPngRgba } from "../packages/core/src/index";
+import { mainThreadPreloads } from "../packages/core/framework-plugins";
 import { PROLOGUE, SCENARIOS, viewEntry, type Scenario } from "./runtime-parity-scenarios";
 
 const root = resolve(import.meta.dir, "..");
@@ -29,6 +31,8 @@ if (shardSpec && (!shard || Number(shard[1]) < 1 || Number(shard[1]) > Number(sh
 const views = shard ? listed.filter((_, index) => index % Number(shard[2]) === Number(shard[1]) - 1) : listed;
 if (views.length === 0) throw new Error(`RUNTIME_PARITY_SHARD ${shardSpec} selects no view`);
 const variants = (process.env.RUNTIME_PARITY_VARIANTS ?? "node,node-c,txiki,txiki-c,bun-c").split(",");
+/** The variant run by `tarve run --runtime node` instead of an executable: macOS, where Node.js builds none. */
+const NODE_RUN = "node-run";
 const out = join(root, "work/runtime-parity");
 const scenarioOf = (view: string): Scenario => SCENARIOS[view] ?? { source: viewEntry(view) };
 const entryDirectories = [...new Set(views.map(view => join(examples, scenarioOf(view).dir ?? "_runtime-parity")))];
@@ -80,7 +84,7 @@ try {
     writeFileSync(join(examples, source), PROLOGUE + scenario.source);
     const args = scenario.args ?? [];
     const env = scenario.env ?? {};
-    const bun = await run(["bun", source, ...args, join(out, view + "-bun")], env);
+    const bun = await run(["bun", ...mainThreadPreloads(), source, ...args, join(out, view + "-bun")], env);
     let reference = report(view + "-bun");
     if (!reference?.stages) { failures.push(`${view} bun: ${reference?.crash ?? bun.stderr}`); continue; }
     if (reference.errors.length) failures.push(`${view} bun reported errors: ${reference.errors.join("; ")}`);
@@ -113,6 +117,7 @@ try {
     let compared = 0;
     // The builds are independent: run them together, then the executables one at a time.
     const builds = await Promise.all(variants.map(async variant => {
+      if (variant === NODE_RUN) return { code: 0, output: "" };
       const [runtime, compiled] = variant.split("-");
       const child = Bun.spawn(["bun", cli, "build", source, "--outfile", join(out, `${view}-${variant}.exe`), "--runtime", runtime!, ...(compiled ? ["--compile-jsx"] : [])], { cwd: examples, stdout: "pipe", stderr: "pipe", env: { ...process.env, TARVE_NATIVE_FEATURES: process.env.TARVE_NATIVE_FEATURES ?? "all" } });
       const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -127,7 +132,8 @@ try {
       let problems: string[] = [];
       let crashed = "";
       for (let attempt = 0; attempt < 2; attempt++) {
-        const result = await run([executable, ...args, join(out, `${view}-${variant}`)], env);
+        const app = variant === NODE_RUN ? ["bun", cli, "run", source, "--runtime", "node", "--"] : [executable];
+        const result = await run([...app, ...args, join(out, `${view}-${variant}`)], env);
         const got = report(`${view}-${variant}`);
         if (!got?.stages) { crashed = got?.crash ?? result.stderr; break; }
         problems = await compare(variant, got);
@@ -141,7 +147,7 @@ try {
     // odd one (a caret mid-blink at a capture): take a second Bun reference and compare
     // the captures the variants already made against it.
     if (compared > 1 && mismatched.size === compared) {
-      await run(["bun", source, ...args, join(out, view + "-bun")], env);
+      await run(["bun", ...mainThreadPreloads(), source, ...args, join(out, view + "-bun")], env);
       const again = report(view + "-bun");
       if (again?.stages) {
         reference = again;
