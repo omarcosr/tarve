@@ -66,7 +66,7 @@ jobs:
           # Each runtime comes in one artifact per part of ci.yml's native matrix (keep in sync).
           live=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name')
           for name in tarve-ci-linux-x64-native tarve-ci-windows-x64-native tarve-ci-windows-x64-symbols; do
-            for part in full core rich media rich-media; do
+            for part in full core-media rich-rich-media; do
               if ! grep -qx "$name-$part" <<< "$live"; then
                 echo "::error::CI run $id has no live $name-$part artifact (expired after 14 days?). Re-run CI for $GITHUB_SHA, then re-run this release."
                 exit 1
@@ -390,18 +390,33 @@ jobs:
     name: Publish npm packages
     needs: windows-x64-release
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    # Downloading and publishing take under 15 minutes; scripts/npm-publish.ts then waits up to 30
+    # more for npm to show every version.
+    timeout-minutes: 45
     environment: npm
     permissions:
       contents: read
       id-token: write
 
     steps:
+      # The publish script only: what this job publishes is the verified tarballs, not the sources.
+      - name: Checkout the publish script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-publish.ts
+          sparse-checkout-cone-mode: false
+
       - name: Setup Node for npm
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
 
       - name: Download verified release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -409,6 +424,9 @@ jobs:
           name: tarve-${{ github.ref_name }}-windows-x64
           path: release
 
+      # The packages release:build verified, in its manifest's order: each package after the Tarve
+      # packages it depends or peers on (@tarve/android-runtime, then @tarve/core). A re-run skips
+      # the versions npm shows.
       - name: Publish verified tarballs
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -419,35 +437,7 @@ jobs:
             echo "::error::NPM_TOKEN secret is not configured for the npm environment." >&2
             exit 1
           fi
-          version="${TAG#v}"
-          dist_tag=latest
-          case "${version}" in *-*) dist_tag=next ;; esac
-          # The packages release:build verified, in its manifest's order: each package after the
-          # Tarve packages it depends or peers on (@tarve/android-runtime, then @tarve/core).
-          pairs="$(node -e 'for (const artifact of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).artifacts) if (artifact.package) console.log(`${artifact.package}:${artifact.file}`)' release/dist/release-manifest.json)"
-          if [ -z "${pairs}" ]; then
-            echo "::error::release/dist/release-manifest.json lists no packages." >&2
-            exit 1
-          fi
-          for pair in ${pairs}; do
-            name="${pair%%:*}"
-            tarball="release/dist/${pair#*:}"
-            if [ ! -f "${tarball}" ]; then
-              echo "::error::Expected ${tarball}; found: $(find release -name '*.tgz')" >&2
-              exit 1
-            fi
-            packed="$(tar -xOzf "${tarball}" package/package.json | node -p 'const p=JSON.parse(require("fs").readFileSync(0)); p.name+"@"+p.version')"
-            if [ "${packed}" != "${name}@${version}" ]; then
-              echo "::error::${tarball} contains ${packed}, expected ${name}@${version}." >&2
-              exit 1
-            fi
-            # Re-runs after a partial publish skip versions that already exist.
-            if npm view "${name}@${version}" version >/dev/null 2>&1; then
-              echo "${name}@${version} is already published; skipping."
-              continue
-            fi
-            npm publish "${tarball}" --access public --provenance --tag "${dist_tag}"
-          done
+          bun scripts/npm-publish.ts --manifest release/dist/release-manifest.json --tag "${TAG}"
 
   # The site lives in omarcosr/tarve-website (docs/repo-layout.md); its deploy.yml builds it
   # against this tag. Starting it needs a WEBSITE_DISPATCH_TOKEN secret (fine-grained token with

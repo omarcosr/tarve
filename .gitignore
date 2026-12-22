@@ -3,6 +3,7 @@ native/target/
 native/target-*/
 native/bin-features/
 native/bin/
+native/debug-runtime/
 native/win32-x64/
 native/linux-x64/
 native/android/

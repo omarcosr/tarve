@@ -5,11 +5,14 @@ import { basename, dirname, parse, resolve, join } from "node:path";
 import { build } from "../packages/core/build";
 import { BUILD_TARGETS, hostBuildTarget, isBuildTarget, targetConfig, type BuildTarget } from "../packages/core/targets";
 import { parseArgs } from "node:util";
-import { buildNative } from "./native";
+import { writeNativeRuntimeManifest } from "../packages/core/native-runtime";
+import { buildNative, checkoutCompatibility, stagedDebugLibrary } from "./native";
 
 const root = resolve(import.meta.dir, "..");
 const { values } = parseArgs({ args: process.argv.slice(2), options: {
   exe: { type: "boolean" }, release: { type: "boolean" },
+  // Also leave the debug library where TARVE_NATIVE_PREBUILT=1 finds it (CI builds it once per OS).
+  stage: { type: "boolean" },
   entry: { type: "string" },
   outfile: { type: "string" },
   target: { type: "string" },
@@ -17,6 +20,7 @@ const { values } = parseArgs({ args: process.argv.slice(2), options: {
 } });
 const executable = values.exe;
 const release = !!(executable || values.release);
+if (values.stage && release) throw new Error("--stage stages the debug library; release runtimes are staged by `bun run package:native`.");
 if (values.target !== undefined && !isBuildTarget(values.target)) {
   throw new Error(`Unsupported target: ${values.target}. Expected ${BUILD_TARGETS.join(" or ")}.`);
 }
@@ -56,6 +60,12 @@ if (!release) {
   await writeFile(temporary, JSON.stringify({ target: hostTarget, library }));
   await rename(temporary, join(directory, "current.json"));
   await pruneDevelopmentLibraries(directory, parse(name), library);
+  if (values.stage) {
+    const staged = stagedDebugLibrary(hostTarget!);
+    await mkdir(dirname(staged), { recursive: true });
+    await copyFile(nativeArtifact, staged);
+    await writeNativeRuntimeManifest(staged, hostTarget!, await checkoutCompatibility());
+  }
 } else if (executable) {
   await mkdir(join(root, "dist"), { recursive: true });
   const metadata = await Bun.file(join(root, "package.json")).json();

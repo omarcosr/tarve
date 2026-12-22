@@ -1,0 +1,46 @@
+name: Actions upkeep
+
+# After each run of the workflows below (scripts/actions-upkeep.ts):
+# - one that failed only because GitHub had no machine for some jobs (its macOS on ARM machines run
+#   out for hours) runs those jobs again; one with a failure of its own does not;
+# - a push to main leaves the caches of its lockfiles beside those they replace, which together pass
+#   the repository's 10 GB: GitHub then evicts caches still in use, and their jobs build from nothing.
+# It runs main's copy of the script, never a pull request's.
+on:
+  workflow_run:
+    workflows: [CI, macOS, Android, Perf]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  upkeep:
+    name: Upkeep
+    if: github.event.workflow_run.conclusion != 'success' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Re-run jobs that got no machine
+        if: github.event.workflow_run.conclusion != 'success'
+        run: bun scripts/actions-upkeep.ts retry ${{ github.event.workflow_run.id }}
+
+      - name: Delete replaced caches
+        if: ${{ !cancelled() && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' }}
+        run: bun scripts/actions-upkeep.ts prune
