@@ -24,6 +24,8 @@ afterAll(() => { for (const directory of directories) rmSync(directory, { recurs
 /**
  * A first instance held until exit whose app (hidden, CPU renderer) closes, then exits once its
  * directory holds `exit`; with TARVE_TEST_LAUNCH it only asks and exits. Each notes in `instance.log`.
+ * The entry itself waits for `exit`: on macOS a txiki.js app's process ends once its entry finished
+ * and no app holds it (src/main-thread.ts), with a timer still pending.
  */
 const HELD_APP = `import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,7 +43,8 @@ await app.ready;
 app.close();
 await app.closed;
 note("closed");
-setInterval(() => { if (existsSync(join(process.cwd(), "exit"))) process.exit(0); }, 20);
+await new Promise<void>(resolve => setInterval(() => { if (existsSync(join(process.cwd(), "exit"))) resolve(); }, 20));
+process.exit(0);
 `;
 
 function readLog(directory: string): string[] {

@@ -217,9 +217,8 @@ jobs:
           TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
         run: bun test packages/core/shutdown-signals.test.ts
 
-      # Whole packages/core suite on a Mac (informational): tests that run a native app inside
-      # `bun test` itself, whose main thread the test runner holds, and the update watchdog's
-      # (flock and setsid, absent on macOS) still fail here.
+      # Whole packages/core suite on a Mac (informational): the Combobox popup focus test
+      # (src/app/focus-native.test.ts) still fails here, its popup closed before the test reads it.
       - name: Full packages/core tests (informational)
         if: matrix.tests
         continue-on-error: true

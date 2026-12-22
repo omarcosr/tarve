@@ -18,11 +18,13 @@ let query = "";
 let value: string | undefined;
 const renderer = await createTestRenderer(() => jsx(Window, { width: 400, height: 300, children: jsx(Combobox, {
   id: "fruit", open, query, value, options: [{ value: "a", label: "Apple" }, { value: "b", label: "Banana" }],
-  onOpenChange: (next: boolean) => { open = next; },
+  // What closed the popup, for a failure's message.
+  onOpenChange: (next: boolean) => { console.error("open " + next); open = next; },
   onQueryChange: (next: string) => { query = next; },
   onValueChange: (next: string) => { value = next; },
 }) }), { headless: true, renderer: "cpu" });
 const app = renderer.app;
+app.onFocusChange(windowFocused => console.error("window focused " + windowFocused));
 const focused = async () => (await renderer.inspect()).focused;
 const pressAt = (x: number, y: number) => {
   app.debug({ type: "input", action: "move", x, y });
