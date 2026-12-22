@@ -571,6 +571,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "TARVE_TXIKI=$tjs" >> $env:GITHUB_ENV
 
+      # The runner's pointer rests in the middle of the screen, where windows open: the node under
+      # it shows hovered in some captures and not in others.
+      - name: Park the pointer in the screen corner
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          [System.Windows.Forms.Cursor]::Position = [System.Drawing.Point]::new($screen.Right - 1, $screen.Bottom - 1)
+
       # The environment scripts/verify.ts gives its steps.
       - name: Smoke
         env:
