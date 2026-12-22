@@ -49,7 +49,7 @@ diffy = "=0.5.2"
 taffy = { version = "=0.14.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "parse"] }
 serde = { version = "1", features = ["derive"] }
 # Glyph rasterization: D3D11 atlas and blurred text shadows on every platform.
-swash = { version = "=0.2.10", default-features = false, features = ["std", "render"] }
+swash = { version = "=0.2.11", default-features = false, features = ["std", "render"] }
 serde_json = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "ico", "gif"] }
 # Animated GIF and WebP frames (src/tree/image_frames.rs): the decoders image's own frame
@@ -74,7 +74,7 @@ svgtypes = "0.16.1"
 memchr = "2.7"
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
-bytemuck = "=1.25.0"
+bytemuck = "=1.25.2"
 lru.workspace = true
 rustc-hash = { version = "2", optional = true }
 # Synchronous zlib and gzip (crates/tarve-zlib): node:zlib's *Sync calls on txiki.js and Android,
@@ -82,7 +82,7 @@ rustc-hash = { version = "2", optional = true }
 tarve-zlib.workspace = true
 # <Code>, <Diff> and Markdown highlighting; its grammars come with the "syntax" feature.
 tarve-syntax.workspace = true
-rquickjs = { version = "0.14", default-features = false, optional = true }
+rquickjs = { version = "0.15", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 winit = "0.30.12"
@@ -97,7 +97,9 @@ tarve-stretch = { workspace = true, optional = true }
 # proxies system settings and PAC scripts name. 3.5.2: a proxy URL's credentials are percent-decoded.
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "socks-proxy"], optional = true }
 # The TLS link of the HTTP connections (src/net/tls.rs): the rustls and roots ureq already builds.
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+# =0.23.47: 0.23.48 deprecates *ring*'s provider (no post-quantum key exchange) and has its clients
+# key-share P-384 instead of X25519, a slower handshake; ureq 3.6 needs 0.23.48.
+rustls = { version = "=0.23.47", default-features = false, features = ["std", "ring", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
 # <scene>: Bevy's renderer, PBR, glTF, animation and mesh picking; no windowing, input, audio, UI or text.
 bevy = { version = "=0.20.1", default-features = false, optional = true, features = [
@@ -129,14 +131,14 @@ ndk-context = "0.1"
 ndk = "0.9"
 # The JS app's engine: QuickJS-ng, the engine of txiki.js (src/android/qjs.rs).
 # disable-assertions: NDEBUG, so the interpreter's hot paths skip QuickJS's internal asserts.
-rquickjs = { version = "0.14", default-features = false, features = ["disable-assertions"] }
+rquickjs = { version = "0.15", default-features = false, features = ["disable-assertions"] }
 # node:crypto createHash for the QuickJS app; the WebSocket handshake's accept key (src/websocket.rs).
 sha1 = "0.10"
 # node:fs descriptors and access checks for the QuickJS app (src/android/qjs/posix.rs); in the tree
 # already (winit, ndk).
 libc = "0.2"
 # The JS app's `wss:` WebSockets (src/websocket.rs): the rustls and roots ureq already builds.
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
 sha2 = "0.10"
 # crypto.subtle (Ed25519 verify, AES-GCM): the ring rustls already builds (src/android/qjs/subtle.rs).
@@ -144,7 +146,7 @@ ring = "0.17"
 md-5 = "0.10"
 # TalkBack: AccessKit's Android provider injected into the NativeActivity view (src/accessibility/android.rs).
 # serde: the update sends only the nodes whose serialized form changed (src/accessibility/node_hash.rs).
-accesskit = { version = "=0.25.0", features = ["serde"] }
+accesskit = { version = "=0.25.2", features = ["serde"] }
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
 accesskit_android = { version = "=0.8.0", features = ["embedded-dex"] }
 # The CPU renderer rasterizes on every core: a phone's single core cannot fill a 1080 px wide
@@ -167,9 +169,9 @@ windows-numerics = "=0.3.1"
 # IAsyncOperation and the share UI's IIterable<IStorageItem> (src/device.rs).
 windows-future = "=0.3.2"
 windows-collections = "=0.3.2"
-accesskit = { version = "=0.25.0", features = ["serde"] }
+accesskit = { version = "=0.25.2", features = ["serde"] }
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
-lyon_tessellation = "=1.0.22"
+lyon_tessellation = "=1.0.23"
 rfd = { version = "=0.17.2", default-features = false, features = ["common-controls-v6"] }
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Foundation", "Media", "Media_Control", "Win32_Media_MediaFoundation", "Win32_Graphics_DirectComposition", "Storage_Streams", "Win32_System_WinRT", "Win32_System_WinRT_Composition", "System", "UI", "UI_Composition", "UI_Composition_Desktop", "Foundation_Numerics", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_Storage_EnhancedStorage", "UI_Notifications", "Win32_UI_Notifications", "Data_Xml_Dom", "ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation_Collections", "Security_Credentials_UI", "Storage", "Networking_Connectivity", "ApplicationModel"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_ApplicationInstallationAndServicing", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_Packaging_Appx", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
@@ -188,7 +190,7 @@ objc2-app-kit = { version = "0.2.2", features = ["NSResponder", "NSScreen", "NSV
 # VoiceOver: AccessKit's NSAccessibility adapter (accesskit_macos), subclassing winit's view.
 # Unpatched, unlike Windows' and AT-SPI's: it exposes no set size, and it passes focus
 # asked of a disabled node on to the app.
-accesskit = { version = "=0.25.0", features = ["serde"] }
+accesskit = { version = "=0.25.2", features = ["serde"] }
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
 # The main thread's loop (src/bridge/main_loop.rs): pthread_main_np, and the kqueue that forwards
 # SIGINT and SIGTERM to the app; in the tree already (winit).
@@ -204,7 +206,7 @@ rcgen = "0.14"
 # src/websocket.rs, an Android module, runs its tests on every desktop.
 [dev-dependencies]
 sha1 = "0.10"
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 webpki-roots = "1"
 
 # tests/softbuffer_dc_thread.rs lists the process's threads.
@@ -219,12 +221,12 @@ futures-lite = "2.6"
 x11rb = { version = "0.13.2", default-features = false, features = ["xtest"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-accesskit = { version = "=0.25.0", features = ["serde"] }
+accesskit = { version = "=0.25.2", features = ["serde"] }
 # AT-SPI over D-Bus (pure Rust zbus); no system libraries required.
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06", "accesskit_unix", "async-io"] }
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "pollster"] }
 # System tray (StatusNotifierItem + dbusmenu) over the same zbus/async-io stack.
-ksni = { version = "=0.3.6", default-features = false, features = ["blocking", "async-io"] }
+ksni = { version = "=0.3.9", default-features = false, features = ["blocking", "async-io"] }
 # EWMH window state (below, skip taskbar, sticky) for desktop widgets, the X11 global hotkey
 # grabs (src/global_hotkeys/x11.rs), clipboard change notifications (XFixes) and RandR's monitor
 # changes (src/system_state/linux.rs); winit already links it with XFixes and RandR.
@@ -310,7 +312,7 @@ lru = { version = "0.18.5", default-features = false }
 miniz_oxide = "0.8"
 rodio = { version = "=0.22.2", default-features = false }
 syntect = { version = "=5.3.0", default-features = false }
-two-face = { version = "=0.5.2", default-features = false }
+two-face = { version = "=0.5.3", default-features = false }
 
 # Upstream accesskit_windows 0.35.0 does not expose AccessKit Invalid through
 # UIA_IsDataValidForFormPropertyId, so keep the Windows provider patch local. It and
@@ -326,7 +328,7 @@ taffy = { path = "vendor/taffy" }
 # Parley 0.13 with one fix: a selection's geometry covers the line of its last byte, which its end
 # caret can show a line before in bidi text (vendor/parley/src/editing/selection.rs, "Tarve patch").
 parley = { path = "vendor/parley" }
-# rquickjs-sys 0.14 (QuickJS-ng 0.16) with pregenerated bindings for Android (aarch64, x86_64): the same
+# rquickjs-sys 0.15 (QuickJS-ng 0.18) with pregenerated bindings for Android (aarch64, x86_64): the same
 # LP64 layout as the Linux GNU bindings they are copied from (src/bindings/*-linux-android.rs).
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
 # android-activity 0.6.1 with one change: NativeActivity hover events (TalkBack's touch

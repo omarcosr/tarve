@@ -183,7 +183,7 @@ pub(super) fn run(launch: &Launch) -> Result<i32, String> {
             emit_stop(&context);
             exited!();
         }
-        run_jobs(&runtime);
+        run_jobs(&context);
         exited!();
         deliver_fetches(&context);
         exited!();
@@ -191,7 +191,7 @@ pub(super) fn run(launch: &Launch) -> Result<i32, String> {
         exited!();
         watch::deliver(&context);
         exited!();
-        run_jobs(&runtime);
+        run_jobs(&context);
         exited!();
         let mut next = tick(&context, true);
         // Timers ran jobs (an `await` resuming); a timer one of them set must be in the wait
@@ -199,7 +199,7 @@ pub(super) fn run(launch: &Launch) -> Result<i32, String> {
         // pass, after native events: rerunning them here starves events under load.
         while runtime.is_job_pending() {
             exited!();
-            run_jobs(&runtime);
+            run_jobs(&context);
             exited!();
             next = tick(&context, false);
         }
@@ -263,19 +263,19 @@ pub(super) fn run(launch: &Launch) -> Result<i32, String> {
     }))
 }
 
-fn run_jobs(runtime: &Runtime) {
-    loop {
-        if exit_code().is_some() {
-            return;
+fn run_jobs(context: &Context) {
+    context.with(|ctx| {
+        // A drain stops at a job that throws (process.exit's unwinding among them).
+        while exit_code().is_none() {
+            let Err(error) = ctx.drain_jobs() else {
+                return;
+            };
+            match error.into_value(&ctx) {
+                Ok(value) => log(LOG_ERROR, &describe(&ctx, value)),
+                Err(error) => log(LOG_ERROR, &error.to_string()),
+            }
         }
-        match runtime.execute_pending_job() {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => error
-                .0
-                .with(|ctx| log(LOG_ERROR, &describe(&ctx, ctx.catch()))),
-        }
-    }
+    });
 }
 
 fn describe(_ctx: &Ctx, value: Value) -> String {

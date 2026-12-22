@@ -166,6 +166,15 @@ other.activate();
 await until("the other window active", () => u.GetForegroundWindow() === otherWindow);
 app.activate();
 await until("the window active again", () => u.GetForegroundWindow() === main);
+// A popup menu asked for right as its window is activated stays open until an item is chosen.
+other.activate();
+await until("the other window active", () => u.GetForegroundWindow() === otherWindow);
+app.activate();
+const afterActivate = app.popupMenu(items, { x: 300, y: 150 });
+await menuOpen("the popup menu right after activating its window");
+menuKeys(DOWN, ENTER);
+assert.equal(await within("the item chosen right after activating the window", afterActivate), "one");
+await menuClosed();
 await pointAt("pad");
 const contexts = seen.filter(entry => entry === "context").length;
 send(mouse(RIGHT_DOWN));
