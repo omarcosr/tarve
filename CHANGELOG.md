@@ -18,6 +18,27 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 - `@tarve/mcp`: starts and restarts asked for at once share one app process; a second one was started and left running after the session ended.
 - `@tarve/plugin-camera`: a call other than `open()` and `close()` still under way as the app closes rejects with `failed`, instead of reading its result from the closed library.
 - `@tarve/plugin-audio-capture`: `open()` rejects with `closed` once the app has closed; on Android, one waiting for the microphone permission meanwhile opened a stream nothing closed.
+- `app.layout()`, `layoutAsync()`, `scrollIntoView()`, `textSelection()`, a text field's `selection()` and `getImageData()` see a `store()` or signal change made just before them. Called while the view renders, they no longer render inside that render.
+- `app.focus()`, a text field's selection and the other calls aimed at a node reach one that a `store()` write just before them adds, and reach the native side in the order made.
+- A failure the window survives as it starts (a window icon that does not decode, a Windows app identity that cannot be registered) no longer rejects `app.ready` and stops `store()` changes from rendering; `onError` still hears it.
+- A click or key whose handler calls `app.flush()` or `app.layout()` sends no extra empty update, which could end the next input's hold early.
+- Signals: a subscriber that throws no longer stops the later subscribers, signals or effects of a write or `batch`; the error is rethrown after they ran.
+- `threadsafeCallback`: calls queued before a callback closes itself run in call order also when more are queued than one read takes; newer calls could run first.
+- Plugins: once the app closed, no `onReady` listener runs and `ctx.loadLibrary` throws; a library loaded then stayed open. A command registered before its plugin's setup failed rejects with the setup's error instead of running.
+- `notify()` shown now replaces a notification of the same `id` that is still scheduled, on Android also one scheduled by an earlier run; without `onClick`, it no longer runs the `onClick` of the one it replaces. `cancelNotification(id)` while Android's permission prompt is open stops the notification from being scheduled.
+- A dictation stopped while Android's microphone prompt is open ends with `no-speech` and no longer turns the microphone on once the prompt is answered.
+- `onOpenUrl`, `onOpenFiles` and `onShareReceived`: a listener removed and added again in one turn hears the launch's link, files or share once, not twice.
+- `@tarve/router`: `pop(NaN)` and `forward(NaN)` move one entry; `pop(NaN)` emptied the stack.
+- `@tarve/ui-extra`: `NumberInput` and `Stepper` never report a value past `min` or `max`, and show the value they report: the default precision takes the decimals of `step`, `min` and `max`, and an explicit `precision` rounds the bounds inward to it. Arrows and buttons stay on the grid of steps from `min`, as HTML's `stepUp` and `stepDown` do. `RangeSlider` never reports past a `max` with more decimals than the step. Float noise in the bounds (`0.1 * 3`) no longer shows.
+- `@tarve/svelte`: a `MutationObserver` hears the children that `textContent`, `replaceChildren()` and `innerHTML` remove, in one record per call as in a browser.
+- `@tarve/headless`: an app closed in the turn it was created leaves the default text size, motion and pointer, instead of its own.
+- `@tarve/documents`: a quit called off after Don't Save writes the recovery files of those documents again at once, also when the answer came while one was being written or the document was edited since.
+- `@tarve/update-ui`: Check for Updates shows its result when the "updated" notice appears while the check runs; Install right after Cancel no longer loses its download to the cancelled one's cleanup; two running copies of an app keep each other's settings changes (through an `update-ui.json.lock` beside the settings), and a save on Windows no longer fails while another copy reads the file.
+- `@tarve/plugin-background-tasks`: after a process ended while breaking a task's stale lock, three processes taking it at once could leave two holding it; they now take turns through `lockFile`.
+- `@tarve/plugin-push`: `register()` and `unregister()` take effect in the order called, each sent once the one before it answered; called without waiting, they could leave `token()` undefined after `register()`, or the device registered after `unregister()`.
+- `@tarve/plugin-sensors`: readings that came before `subscribe` resolved reach the listener before any later ones, and an error it throws on them goes to `onError`.
+- `@tarve/plugin-gamepad`: a listener subscribed from inside another one hears each newly connected controller once, not twice.
+- `@tarve/plugin-lottie`: a player reversed during its last frame no longer asks for a frame callback that draws nothing, and `seek`, `setSpeed`, `setDirection`, `setSegment`, `pause` and hiding go on from where playback really was when a callback is late. `onLoop` and `onComplete` may then fire inside those calls.
 
 ## 0.17.3 — 2026-12-22
 

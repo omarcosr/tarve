@@ -496,6 +496,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
       if (options.language !== undefined && (typeof options.language !== "string" || !options.language.trim())) throw new TypeError("recognizeSpeech language must be a BCP 47 tag");
       const sessionId = crypto.randomUUID();
       let started = false;
+      let stopped = false;
       let finished = false;
       let finish!: (result: SpeechResult) => void;
       const result = new Promise<SpeechResult>(resolve => {
@@ -515,11 +516,17 @@ export function createDeviceRequests({ request, permissions, send, report, secur
         }
         started = true;
         send({ type: "speech", action: "start", sessionId, ...options.language ? { language: options.language } : {}, partialResults: !!options.onPartial });
+        if (stopped) send({ type: "speech", action: "stop", sessionId });
       }).catch((error: unknown) => finish({ supported: true, code: "unavailable", error: error instanceof Error ? error.message : String(error) }));
       return {
         result,
         stop() {
-          if (!finished && started) send({ type: "speech", action: "stop", sessionId });
+          if (finished) return;
+          if (started) send({ type: "speech", action: "stop", sessionId });
+          // Android's start turns the microphone on; elsewhere only the answer to a start tells
+          // whether there is a recogniser (none, or TARVE_DEVICE=fake's), so it goes out with the stop.
+          else if (process.platform === "android") finish({ supported: true, code: "no-speech", error: "Stopped before the microphone started" });
+          else stopped = true;
         },
         cancel() {
           if (finished) return;

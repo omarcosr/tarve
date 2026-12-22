@@ -55,6 +55,7 @@ export function createSensorsPlugin({ background = "pause" }: SensorsOptions = {
         events: (channel, listener) => ctx.events(channel).on(listener),
         requestPermissions: names => ctx.app.requestPermissions(names),
         onLifecycleChange: listener => ctx.app.onLifecycleChange(listener),
+        report: error => ctx.app.reportError(error, { source: "listener", event: "event:sensors.readings" }),
       }, background);
       // Before the plugin host closes the library: every sensor and thread stops first.
       ctx.onClosed(() => sensors.close());

@@ -17,10 +17,18 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-/** Decimal places of `step` (0.25 → 2, 1e-3 → 3). */
-export function decimals(step: number): number {
-  if (!Number.isFinite(step) || Number.isInteger(step)) return 0;
-  const text = String(step);
+/**
+ * `value` without binary fraction noise: at 15 significant digits, as many as a double keeps (0.1 * 3 → 0.3).
+ * Integers carry none, and at 15 digits a long one would change (Number.MAX_VALUE → Infinity).
+ */
+export function exact(value: number): number {
+  return Number.isInteger(value) ? value : Number(value.toPrecision(15));
+}
+
+/** Decimal places of `value` without binary fraction noise (0.25 → 2, 1e-3 → 3, 0.1 * 3 → 1). */
+export function decimals(value: number): number {
+  if (!Number.isFinite(value) || Number.isInteger(value)) return 0;
+  const text = String(exact(value));
   const exponent = /e-(\d+)$/.exec(text);
   if (exponent) return Number(exponent[1]) + (text.split("e")[0]!.split(".")[1]?.length ?? 0);
   return text.split(".")[1]?.length ?? 0;

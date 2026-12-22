@@ -768,6 +768,117 @@ describe("controlled native reconciliation", () => {
     app.close();
   });
 
+  test("a notification shown now replaces the one its id has scheduled, on desktops and Android", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    app.notify({ id: "r", title: "Later", at: Date.now() });
+    app.notify({ id: "r", title: "Now" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(bridge.commands.flatMap(command => command.type === "notify" ? [command.title] : [])).toEqual(["Now"]);
+
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "android", configurable: true });
+    try {
+      const alarm = (id: string) => bridge.commands.findLast(command => command.type === "scheduleNotification" && command.id === id) as { action: string } | undefined;
+      const answer = async () => {
+        const asked = bridge.commands.findLast(command => command.type === "permissions") as { requestId: string };
+        bridge.emit({ type: "permissions", requestId: asked.requestId, results: { POST_NOTIFICATIONS: "granted" } });
+        await new Promise(resolve => setTimeout(resolve, 0));
+      };
+      // Replaced while the permission prompt is open, and once the alarm is armed.
+      app.notify({ id: "a", title: "Later", at: Date.now() + 60_000 });
+      app.notify({ id: "a", title: "Now" });
+      await answer();
+      expect(alarm("a")?.action).not.toBe("set");
+      app.notify({ id: "b", title: "Later", at: Date.now() + 60_000 });
+      await answer();
+      expect(alarm("b")?.action).toBe("set");
+      app.notify({ id: "b", title: "Now" });
+      expect(alarm("b")?.action).toBe("cancel");
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    }
+    app.close();
+  });
+
+  test("an Android notification cancelled while the permission prompt is open is never armed", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "android", configurable: true });
+    try {
+      app.notify({ id: "c", title: "Later", at: Date.now() + 60_000 });
+      app.cancelNotification("c");
+      const asked = bridge.commands.findLast(command => command.type === "permissions") as { requestId: string };
+      bridge.emit({ type: "permissions", requestId: asked.requestId, results: { POST_NOTIFICATIONS: "granted" } });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const alarm = bridge.commands.findLast(command => command.type === "scheduleNotification") as { action: string };
+      expect(alarm.action).toBe("cancel");
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    }
+    app.close();
+  });
+
+  test("an Android notification shown now cancels the alarm an earlier run armed for its id", async () => {
+    // Alarms are kept on the device (TarveScheduledNotifications) and fire after the run that armed them.
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "android", configurable: true });
+    try {
+      app.notify({ id: "daily", title: "Now" });
+      const sent = bridge.commands.flatMap(command => (command.type === "scheduleNotification" || command.type === "notify") && command.id === "daily" ? [command.type === "notify" ? "notify" : command.action] : []);
+      expect(sent).toEqual(["cancel", "notify"]);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    }
+    app.close();
+  });
+
+  test("an armed Android alarm replaced by a place or another time is cancelled while the permission prompt is open", async () => {
+    for (const replacement of [{ place: { latitude: 1, longitude: 2 } }, { at: Date.now() + 120_000 }]) {
+      const bridge = new FakeBridge();
+      const app = createApp(() => <Window />, { bridge });
+      await app.ready;
+      const platform = process.platform;
+      Object.defineProperty(process, "platform", { value: "android", configurable: true });
+      try {
+        const alarm = () => bridge.commands.findLast(command => command.type === "scheduleNotification" && command.id === "p") as { action: string; title?: string };
+        const answer = async () => {
+          const asked = bridge.commands.findLast(command => command.type === "permissions") as { requestId: string };
+          bridge.emit({ type: "permissions", requestId: asked.requestId, results: { POST_NOTIFICATIONS: "granted" } });
+          await new Promise(resolve => setTimeout(resolve, 0));
+        };
+        app.notify({ id: "p", title: "Time", at: Date.now() + 60_000 });
+        await answer();
+        expect(alarm()).toMatchObject({ action: "set", title: "Time" });
+        app.notify({ id: "p", title: "Replaced", ...replacement });
+        expect(alarm().action).toBe("cancel");
+        await answer();
+        expect(alarm()).toMatchObject({ action: "set", title: "Replaced" });
+      } finally {
+        Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      }
+      app.close();
+    }
+  });
+
+  test("a click on a notification replaced by one without onClick runs neither onClick", async () => {
+    const bridge = new FakeBridge();
+    const app = createApp(() => <Window />, { bridge });
+    await app.ready;
+    let clicked = 0;
+    app.notify({ id: "x", title: "First", onClick: () => clicked++ });
+    app.notify({ id: "x", title: "Second" });
+    bridge.emit({ type: "notificationClick", id: "x" });
+    expect(clicked).toBe(0);
+    app.close();
+  });
+
   test("system media state and hardware actions round-trip through the bridge", async () => {
     const bridge = new FakeBridge();
     const app = createApp(() => <Window />, { bridge });

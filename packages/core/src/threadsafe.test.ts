@@ -83,6 +83,24 @@ describe.skipIf(!hasNative)("threadsafeCallback", () => {
     expect(calls).toBe(0);
   });
 
+  test("a callback that closes itself still runs the calls queued before, in call order", async () => {
+    // More calls than one poll of the queue takes (64 KiB of 56-byte records).
+    const CALLS = 3000;
+    const ran: number[] = [];
+    let allRan!: () => void;
+    const finished = new Promise<void>(resolve => { allRan = resolve; });
+    const callback = threadsafeCallback((n: number) => {
+      ran.push(n);
+      if (n === 1) callback.close();
+      if (ran.length === CALLS) allRan();
+    }, { args: ["u32"] });
+    const call = pointerFunction(callback.pointer, { args: ["u32"], returns: "i32" });
+    for (let n = 1; n <= CALLS; n++) call(n);
+    await finished;
+    expect(callback.closed).toBe(true);
+    expect(ran).toEqual(Array.from({ length: CALLS }, (_, index) => index + 1));
+  });
+
   test("refuses what it cannot record", () => {
     expect(() => threadsafeCallback(() => {}, { args: Array(7).fill("u32") })).toThrow(RangeError);
     expect(() => threadsafeCallback(() => {}, { args: ["f64" as never] })).toThrow(TypeError);

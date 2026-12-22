@@ -115,6 +115,51 @@ describe("@tarve/plugin-push with a fake service", () => {
     expect(await client.token()).toBeUndefined();
   });
 
+  test("register right after unregister, not waiting for it: token() is the registration's", async () => {
+    const { client } = start();
+    await client.register({ firebase: GOOGLE_SERVICES });
+    const unregistering = client.unregister();
+    const registering = client.register({ firebase: GOOGLE_SERVICES });
+    expect(await unregistering).toEqual({ supported: true });
+    // The fake gives each registration after an unregister the next token.
+    expect(await registering).toEqual({ supported: true, service: "fcm", token: "fake-token-2" });
+    expect(await client.token()).toBe("fake-token-2");
+  });
+
+  test("register and unregister called at once take effect in call order, though the service answers the last sent first", async () => {
+    // A service that carries out each command as it answers it, the last sent first (FCM's getToken and deleteToken run at once).
+    const service = createFakePushTransport();
+    const sent: TransportCommand[] = [];
+    let heard = () => {};
+    const { app, client } = start({}, { transport: { ...service, send(command) { sent.push(command); heard(); } } });
+    await app.ready;
+    const answer = async (count: number) => {
+      for (let answered = 0; answered < count; answered++) {
+        while (!sent.length) await new Promise<void>(done => { heard = done; });
+        service.send(sent.pop()!);
+      }
+    };
+    const registering = client.register({ firebase: GOOGLE_SERVICES });
+    const unregistering = client.unregister();
+    await answer(2);
+    expect(await registering).toEqual({ supported: true, service: "fcm", token: "fake-token-1" });
+    expect(await unregistering).toEqual({ supported: true });
+    expect({ service: service.token, token: await client.token() }).toEqual({ service: undefined, token: undefined });
+    const unregisteringAgain = client.unregister();
+    const registeringAgain = client.register({ firebase: GOOGLE_SERVICES });
+    await answer(2);
+    expect(await unregisteringAgain).toEqual({ supported: true });
+    expect(await registeringAgain).toEqual({ supported: true, service: "fcm", token: "fake-token-2" });
+    expect({ service: service.token, token: await client.token() }).toEqual({ service: "fake-token-2", token: "fake-token-2" });
+    // A failed one does not hold up the next.
+    service.failNextRegister("SERVICE_NOT_AVAILABLE");
+    const failing = client.register({ firebase: GOOGLE_SERVICES });
+    const after = client.register({ firebase: GOOGLE_SERVICES });
+    await answer(2);
+    await expect(failing).rejects.toThrow("push: SERVICE_NOT_AVAILABLE");
+    expect(await after).toEqual({ supported: true, service: "fcm", token: "fake-token-2" });
+  });
+
   test("a message while the window is active reaches onMessage only", async () => {
     const { app, client, transport, emit, notified } = start();
     await app.ready;

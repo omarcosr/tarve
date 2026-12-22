@@ -1,6 +1,6 @@
 import { View, component, createRef, logicalArrow, renderDirection, store, theme, type ElementPointerEvent, type Style, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
-import { FOCUS_RING, RANGE_ACTIONS, TARGET, TOUCH_TARGET, clamp, controlled, decimals, rangeAction, roundTo } from "./shared";
+import { FOCUS_RING, RANGE_ACTIONS, TARGET, TOUCH_TARGET, clamp, controlled, decimals, exact, rangeAction, roundTo } from "./shared";
 
 const c = theme.colors;
 
@@ -44,13 +44,14 @@ interface RangeState {
  * other, stepped by the keyboard or by a screen reader's increment, decrement and set value.
  */
 export const RangeSlider = component<RangeSliderProps>(initial => {
-  const min = initial.min ?? 0, max = initial.max ?? 100;
+  const min = exact(initial.min ?? 0), max = exact(initial.max ?? 100);
   const state = store<RangeState>({ own: [...(initial.defaultValue ?? [min, max])] as RangeValue, width: 0, dragging: undefined, tied: undefined });
   const root = createRef();
   const thumbs = [createRef(), createRef()] as const;
 
   return props => {
-    const { id, min = 0, max = 100, step = 1, minDistance = 0, label, formatValue, disabled, onValueChange, onValueCommit, style } = props;
+    const { id, step = 1, minDistance = 0, label, formatValue, disabled, onValueChange, onValueCommit, style } = props;
+    const min = exact(props.min ?? 0), max = exact(props.max ?? 100);
     if (![min, max, step, minDistance].every(Number.isFinite) || max <= min || step <= 0 || minDistance < 0) {
       throw new RangeError("RangeSlider requires finite values, max > min, step > 0 and minDistance ≥ 0");
     }
@@ -59,7 +60,7 @@ export const RangeSlider = component<RangeSliderProps>(initial => {
     const direction = renderDirection(style?.textDirection);
     const labels = props.thumbLabels ?? [label ? `${label} minimum` : "Minimum", label ? `${label} maximum` : "Maximum"];
     const big = Math.max(step, Math.round((max - min) / 10 / step) * step);
-    const places = Math.max(decimals(step), decimals(min), decimals(minDistance));
+    const places = Math.max(decimals(step), decimals(min), decimals(max), decimals(minDistance));
     const gridPoint = (index: number) => roundTo(min + index * step, places);
     const tolerance = step * 1e-9;
 

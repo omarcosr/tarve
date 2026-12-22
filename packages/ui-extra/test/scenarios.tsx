@@ -140,6 +140,35 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "RangeSlider: a max with more decimals than the step is never rounded past, and bounds carry no binary fraction noise",
+    async run() {
+      let pair: RangeValue = [10, 10.55];
+      const view = await render(() => (
+        <RangeSlider id="x" label="Max" max={10.55} minDistance={0.3} value={pair} onValueChange={next => { pair = next; }} />
+      ));
+      await fireEvent.key("ArrowRight", view.getByTestId("x-end"));
+      equal(pair, [10, 10.55], "the end thumb stays at max");
+
+      let noisy: RangeValue = [0, 0.1 * 7];
+      const noise = await render(() => (
+        <RangeSlider id="z" label="Noise" max={0.1 * 7} step={0.1} value={noisy} onValueChange={next => { noisy = next; }} />
+      ));
+      const end = noise.getByTestId("z-end");
+      await fireEvent.key("ArrowLeft", end);
+      equal([noisy, valueNow(end)], [[0, 0.6], 0.6], "a max of 0.1 * 7: a step down to 0.6, without noise");
+
+      const reported: RangeValue[] = [];
+      const bounds = await render(
+        <RangeSlider id="b" label="Bounds" min={0.1 * 3} max={0.1 * 7} step={0.1} onValueChange={next => reported.push(next)} />,
+      );
+      const low = bounds.getByTestId("b-start"), high = bounds.getByTestId("b-end");
+      equal([valueNow(low), low.node.aria?.valueMin, valueNow(high), high.node.aria?.valueMax], [0.3, 0.3, 0.7, 0.7],
+        "uncontrolled, min 0.1 * 3 and max 0.1 * 7: the thumbs start at and are bounded by 0.3 and 0.7");
+      await fireEvent.key("ArrowRight", low);
+      equal(reported, [[0.4, 0.7]], "a step up reports both without noise");
+    },
+  },
+  {
     name: "RangeSlider: themed by the window's theme, light or dark",
     async run() {
       const light = await render(<RangeSlider id="t" label="Theme" />, { theme: lightTheme });
@@ -219,6 +248,56 @@ export const scenarios: Scenario[] = [
       ));
       await fireEvent.key("ArrowLeft", rtl.getByRole("spinbutton", { name: "Count" }));
       equal(mirrored, 3, "right to left, + is on the left: ArrowLeft steps up");
+    },
+  },
+  {
+    name: "NumberInput and Stepper: within bounds with more decimals than the step, shown as reported; steps keep to the grid from min",
+    async run() {
+      const values: (number | null)[] = [];
+      const view = await render(<NumberInput id="n" label="Amount" locale="en-US" min={0} max={9.5} defaultValue={9} onValueChange={next => values.push(next)} />);
+      const field = view.getByRole("spinbutton", { name: "Amount" });
+      await fireEvent.type(field, "100{Enter}", { clear: true });
+      equal([values, field.value, field.node.aria?.valueMax], [[9.5], "9.5", 9.5], "typed past max: max, shown as reported");
+      await fireEvent.type(field, "9{Enter}", { clear: true });
+      await fireEvent.key("ArrowUp", field);
+      equal([values, field.value], [[9.5, 9], "9.0"], "a step up from 9 would pass max: none is taken");
+
+      const whole: (number | null)[] = [];
+      const rounded = await render(<NumberInput id="w" label="Whole" locale="en-US" max={9.5} precision={0} onValueChange={next => whole.push(next)} />);
+      const wholeField = rounded.getByRole("spinbutton", { name: "Whole" });
+      await fireEvent.type(wholeField, "100{Enter}", { clear: true });
+      equal([whole, wholeField.value, wholeField.node.aria?.valueMax], [[9], "9", 9], "with precision 0, max 9.5 is 9");
+
+      const tiny: (number | null)[] = [];
+      const epsilon = await render(<NumberInput id="e" label="Tiny" locale="en-US" min={Number.EPSILON} onValueChange={next => tiny.push(next)} />);
+      const tinyField = epsilon.getByRole("spinbutton", { name: "Tiny" });
+      await fireEvent.type(tinyField, "0{Enter}", { clear: true });
+      equal([tiny[0]! >= Number.EPSILON, Number(tinyField.value) === tiny[0]], [true, true], "a min with more decimals than Intl writes: kept, shown as reported");
+
+      let bounded = 0;
+      const stepper = await render(() => (
+        <Stepper id="s" label="Bounded" locale="en-US" value={bounded} min={0} max={9.5} onValueChange={next => { bounded = next; }} />
+      ));
+      await ask(stepper, "s", "setValue", 100);
+      equal([bounded, stepper.getByTestId("s").node.aria?.valueText], [9.5, "9.5"], "a value set is kept within max");
+
+      let grid = 0.25;
+      const quarters = await render(() => (
+        <Stepper id="g" label="Grid" locale="en-US" value={grid} min={0.25} step={0.5} onValueChange={next => { grid = next; }} />
+      ));
+      const spin = quarters.getByRole("spinbutton", { name: "Grid" });
+      await fireEvent.key("ArrowUp", spin);
+      await fireEvent.key("ArrowUp", spin);
+      equal([grid, spin.node.aria?.valueText], [1.25, "1.25"], "0.25, 0.75, 1.25");
+
+      let noisy = 0.1 * 3;
+      const noise = await render(() => (
+        <Stepper id="z" label="Noise" locale="en-US" value={noisy} min={0.1 * 3} max={0.1 * 7} step={0.1} onValueChange={next => { noisy = next; }} />
+      ));
+      const z = noise.getByRole("spinbutton", { name: "Noise" });
+      equal([z.node.aria?.valueText, z.node.aria?.valueMin, z.node.aria?.valueMax], ["0.3", 0.3, 0.7], "bounds 0.1 * 3 and 0.1 * 7, without their noise");
+      await fireEvent.key("End", z);
+      equal([noisy, z.node.aria?.valueText], [0.7, "0.7"], "End: max, without noise");
     },
   },
   {

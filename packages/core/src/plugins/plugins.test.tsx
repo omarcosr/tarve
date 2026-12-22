@@ -214,6 +214,53 @@ describe("plugin lifecycle and commands", () => {
     expect(errors.map(event => [event.source, event.event, event.error.message])).toEqual([["plugin", "broken:setup", "no device"]]);
   });
 
+  test("a command registered before its setup failed rejects with that failure instead of running", async () => {
+    let ran = false;
+    const broken = definePlugin({
+      name: "half",
+      version: "1.0.0",
+      setup(ctx) {
+        ctx.registerCommand("open", () => { ran = true; });
+        throw new Error("no device");
+      },
+    });
+    const app = createApp(View, { bridge: new FakeBridge(), plugins: [broken], onError: () => {} });
+    await expect(app.invoke("half.open")).rejects.toThrow("Plugin half failed to set up: no device");
+    expect(ran).toBe(false);
+  });
+
+  test("once the app closed, no ready listener runs and no library loads", async () => {
+    let closeApp!: () => void;
+    const fakeApp = { ready: Promise.resolve(), closed: new Promise<void>(resolve => { closeApp = resolve; }) } as never;
+    let firstStarted!: () => void, resumeFirst!: () => void;
+    const started = new Promise<void>(resolve => { firstStarted = resolve; });
+    const resume = new Promise<void>(resolve => { resumeFirst = resolve; });
+    const log: string[] = [];
+    const plugin = definePlugin({
+      name: "late",
+      version: "1.0.0",
+      setup(ctx) {
+        ctx.onReady(async () => {
+          firstStarted();
+          await resume;
+          ctx.loadLibrary("late.bin", { f: { args: [] } });
+          log.push("late library loaded");
+        });
+        ctx.onReady(() => { log.push("second ready listener ran"); });
+      },
+    });
+    const reports: string[] = [];
+    const host = createPluginHost([plugin], { app: fakeApp, request: () => Promise.reject(new Error("no")), report: (error, event) => reports.push(`${event}: ${(error as Error).message}`) });
+    await started;
+    closeApp();
+    await host.closed;
+    resumeFirst();
+    // Every microtask the ready listeners queue runs before a timer.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(log).toEqual([]);
+    expect(reports).toEqual(["ready: Plugin late: the app closed; no library loads after that"]);
+  });
+
   test("ctx.request goes through the app's request channel and checks the answer type", async () => {
     let captured!: PluginContext;
     const plugin = definePlugin({ name: "req", version: "1.0.0", setup(ctx) { captured = ctx; } });

@@ -39,8 +39,9 @@ export interface OpenRequests {
 }
 
 export function createOpenRequests(options: OpenRequestsOptions): OpenRequests {
-  const urlListeners = new Set<OpenUrlListener>();
-  const fileListeners = new Set<OpenFilesListener>();
+  // Each listener's latest subscription: only its replay of the initial launch runs.
+  const urlListeners = new Map<OpenUrlListener, object>();
+  const fileListeners = new Map<OpenFilesListener, object>();
   // No `process` in a browser (the WebAssembly playground): nothing was opened with the app.
   const host = (globalThis as { process?: NodeJS.Process }).process;
   const initial = options.launch ?? { args: host?.argv?.slice(2) ?? [], cwd: host?.cwd?.() ?? "" };
@@ -68,18 +69,20 @@ export function createOpenRequests(options: OpenRequestsOptions): OpenRequests {
   };
   const requests: OpenRequests = {
     onOpenUrl(listener) {
-      urlListeners.add(listener);
+      const subscription = {};
+      urlListeners.set(listener, subscription);
       follow();
       replay((opened, event) => {
-        for (const url of opened.urls) if (urlListeners.has(listener)) call(() => listener(url, event));
+        for (const url of opened.urls) if (urlListeners.get(listener) === subscription) call(() => listener(url, event));
       });
       return () => { urlListeners.delete(listener); };
     },
     onOpenFiles(listener) {
-      fileListeners.add(listener);
+      const subscription = {};
+      fileListeners.set(listener, subscription);
       follow();
       replay((opened, event) => {
-        if (opened.files.length && fileListeners.has(listener)) call(() => listener(opened.files, event));
+        if (opened.files.length && fileListeners.get(listener) === subscription) call(() => listener(opened.files, event));
       });
       return () => { fileListeners.delete(listener); };
     },
@@ -87,8 +90,8 @@ export function createOpenRequests(options: OpenRequestsOptions): OpenRequests {
       if (disposed) return;
       const opened = parse(launch);
       const event: OpenEvent = { initial: isInitial, args: [...launch.args], cwd: launch.cwd };
-      for (const url of opened.urls) for (const listener of [...urlListeners]) call(() => listener(url, event));
-      if (opened.files.length) for (const listener of [...fileListeners]) call(() => listener([...opened.files], event));
+      for (const url of opened.urls) for (const listener of [...urlListeners.keys()]) call(() => listener(url, event));
+      if (opened.files.length) for (const listener of [...fileListeners.keys()]) call(() => listener([...opened.files], event));
     },
     deliver(opened, isInitial) {
       if (disposed || (!opened.urls.length && !opened.files.length)) return;
@@ -97,8 +100,8 @@ export function createOpenRequests(options: OpenRequestsOptions): OpenRequests {
         delivered.files.push(...opened.files);
       }
       const event: OpenEvent = { initial: isInitial, args: [...opened.urls, ...opened.files], cwd: initial.cwd };
-      for (const url of opened.urls) for (const listener of [...urlListeners]) call(() => listener(url, event));
-      if (opened.files.length) for (const listener of [...fileListeners]) call(() => listener([...opened.files], event));
+      for (const url of opened.urls) for (const listener of [...urlListeners.keys()]) call(() => listener(url, event));
+      if (opened.files.length) for (const listener of [...fileListeners.keys()]) call(() => listener([...opened.files], event));
     },
     dispose(disposal) {
       disposed = true;

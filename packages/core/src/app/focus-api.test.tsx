@@ -7,6 +7,7 @@ import { Input, Pressable, Text, TextArea, View, Window } from "../components";
 import { Surface } from "../surface";
 import { compileTree } from "../reconciler";
 import { Combobox } from "../popups";
+import { store } from "../store";
 
 class FocusBridge implements NativeBridge {
   commands: NativeCommand[] = [];
@@ -38,6 +39,94 @@ test("app.navigateFocus sends its action and refuses one the protocol has not", 
   expect(() => app.navigateFocus("sideways" as never)).toThrow("unknown action sideways");
   await tick();
   expect(bridge.commands.filter(command => command.type === "navigateFocus")).toEqual([{ type: "navigateFocus", action: "down" }, { type: "navigateFocus", action: "activate" }]);
+  app.close();
+});
+
+// A store write queues its render only once the store notifies, so the focus went out before
+// the field it adds and native, which had no such node, ignored it.
+test("app.focus right after the store write that adds a field reaches the field", async () => {
+  const state = store({ editing: false });
+  const nodes = new Set<string>();
+  const collect = (value: unknown): void => {
+    if (Array.isArray(value)) { for (const item of value) collect(item); return; }
+    if (!value || typeof value !== "object") return;
+    const node = value as { id?: unknown; kind?: unknown };
+    if (typeof node.id === "string" && typeof node.kind === "string") nodes.add(node.id);
+    for (const item of Object.values(value)) collect(item);
+  };
+  const focused: boolean[] = [];
+  const bridge = new class extends FocusBridge {
+    override start(document: SceneDocument, onEvent: (event: NativeEvent) => void): void {
+      collect(document.root);
+      super.start(document, onEvent);
+    }
+    override send(command: NativeCommand): void {
+      super.send(command);
+      if (command.type === "focus") focused.push(nodes.has(command.id));
+      else collect(JSON.parse(JSON.stringify(command)));
+    }
+  }();
+  const app = createApp(() => (
+    <Window>
+      <Pressable id="edit" onClick={() => { state.editing = true; app.focus("name"); }}><Text>Edit</Text></Pressable>
+      {state.editing ? <Input id="name" /> : null}
+    </Window>
+  ), { bridge });
+  await app.ready;
+  bridge.emit({ type: "click", id: "edit" });
+  await tick();
+  expect(focused).toEqual([true]);
+  app.close();
+});
+
+/** Native as the calls reach it, in order: focus, selections, typed text and the scroll a focus makes. */
+class OrderedNative extends FocusBridge {
+  focused: string | undefined;
+  readonly selections = new Map<string, { start: number; end: number }>();
+  readonly typed: [string | undefined, string][] = [];
+  override send(command: NativeCommand): void {
+    super.send(command);
+    if (command.type === "focus") this.focused = command.id;
+    else if (command.type === "setSelection") this.selections.set(command.id, { start: command.start, end: command.end });
+    else if (command.type === "input" && command.action === "text") this.typed.push([this.focused, command.text ?? ""]);
+  }
+  requestSync(command: NativeCommand & { requestId: string }): NativeEvent | undefined {
+    if (command.type === "selection") {
+      const range = this.selections.get(command.id ?? "") ?? { start: 0, end: 0 };
+      return { type: "selection", requestId: command.requestId, target: command.id ?? null, anchor: range.start, focus: range.end, ...range };
+    }
+    // Focusing "far" scrolls the list to show it.
+    if (command.type === "layout") {
+      return { type: "layout", requestId: command.requestId, boxes: { list: { x: 0, y: 0, width: 100, height: 50, borderWidth: 100, borderHeight: 50, scrollX: 0, scrollY: this.focused === "far" ? 200 : 0 } } };
+    }
+    return undefined;
+  }
+}
+
+// After an unrelated store write, a selection or focus waited for the write's render while a read
+// or a typed key made after it went out at once: native answered, and typed, as before them.
+test("selection, focus, typed text and layout after a store write reach native in the order made", async () => {
+  const state = store({ saved: 0 });
+  const bridge = new OrderedNative();
+  const app = createApp(() => (
+    <Window>
+      <Text>{`saved ${state.saved}`}</Text>
+      <Input id="field" />
+      <View id="list" style={{ height: 50 }}><Input id="far" /></View>
+    </Window>
+  ), { bridge, debug: true });
+  await app.ready;
+  state.saved = 1;
+  const field = app.textField("field");
+  field.setSelectionRange(1, 3);
+  const selected = field.selection();
+  state.saved = 2;
+  app.focus("field");
+  app.debug({ type: "input", action: "text", text: "a" });
+  state.saved = 3;
+  app.focus("far");
+  const scrolled = app.layout(["list"])?.list?.scrollY;
+  expect({ selected, typed: bridge.typed, scrolled }).toEqual({ selected: { start: 1, end: 3, direction: "none" }, typed: [["field", "a"]], scrolled: 200 });
   app.close();
 });
 

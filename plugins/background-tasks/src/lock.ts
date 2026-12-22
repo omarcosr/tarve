@@ -10,6 +10,7 @@
 // break lock; then two processes can hold it. On Windows an owner is its pid and program file name
 // (windows.ts): a later process of that program given an ended owner's pid keeps its lock alive,
 // so others fail after TIMEOUT_MS.
+import { lockFile, type FileLock } from "@tarve/core";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -126,6 +127,16 @@ function remove(path: string, seen: Seen): boolean {
   return false;
 }
 
+/** `lockFile(path)`, or undefined while another holds it or (see `busy`) is deleting it. */
+function osLock(path: string): FileLock | undefined {
+  try {
+    return lockFile(path);
+  } catch (error) {
+    if (busy(error)) return undefined;
+    throw error;
+  }
+}
+
 /**
  * Removes the lock `seen` stale at `lock`, holding its break lock (`<lock>.break`, made as a lock
  * is), so no two processes break it at once: a stale lock stays as it is until the process holding
@@ -134,20 +145,29 @@ function remove(path: string, seen: Seen): boolean {
  * not the one seen stale.
  */
 export async function breakStale(lock: string, seen: Seen, me: string, wait: Wait = systemWait): Promise<boolean> {
-  const breaking = `${lock}.break`;
-  if (create(breaking, me) !== true) {
-    // Breaking takes no time: a break lock this old is of a process that ended breaking.
-    const breaker = look(breaking);
-    if (typeof breaker === "object" && wait.now() - breaker.mtimeMs > UNWRITTEN_MS) remove(breaking, breaker);
-    return false;
-  }
+  // Breakers take turns through an OS lock: a break lock left by a process that ended can only be
+  // removed by path, which moves whatever file is there by then, so two may not remove it at once.
+  // The break lock stays for processes of earlier versions, which take no turn.
+  const turn = osLock(`${lock}.turn`);
+  if (!turn) return false;
   try {
-    const current = look(lock);
-    if (current === undefined) return true;
-    if (!same(current, seen)) return false;
-    return remove(lock, seen);
+    const breaking = `${lock}.break`;
+    if (create(breaking, me) !== true) {
+      // Breaking takes no time: a break lock this old is of a process that ended breaking.
+      const breaker = look(breaking);
+      if (typeof breaker === "object" && wait.now() - breaker.mtimeMs > UNWRITTEN_MS) remove(breaking, breaker);
+      return false;
+    }
+    try {
+      const current = look(lock);
+      if (current === undefined) return true;
+      if (!same(current, seen)) return false;
+      return remove(lock, seen);
+    } finally {
+      await release(breaking, me, wait);
+    }
   } finally {
-    await release(breaking, me, wait);
+    turn.remove();
   }
 }
 

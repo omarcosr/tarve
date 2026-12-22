@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { documentInstance as document, parseHtml, TEvent, type TElement, type TText } from "./dom";
+import { documentInstance as document, parseHtml, TEvent, TMutationObserver, type TElement, type TNode, type TText } from "./dom";
 import { utf16Offset } from "./editable";
 
 test("utf16Offset maps a UTF-8 offset past a lone surrogate to the character after it", () => {
@@ -26,6 +26,35 @@ describe("Svelte DOM shim", () => {
     a.remove();
     expect(parent.lastChild).toBe(b);
     expect(b.nextSibling).toBeNull();
+  });
+
+  test("a MutationObserver hears textContent, replaceChildren and innerHTML swap the children, in one record per call", () => {
+    const parent = document.createElement("div");
+    const [a, b, c, d] = ["a", "b", "i", "p"].map(tag => document.createElement(tag)) as [TElement, TElement, TElement, TElement];
+    parent.append(a, b);
+    const observer = new TMutationObserver(() => {});
+    observer.observe(parent, { childList: true, subtree: true });
+    const names = (nodes: unknown) => (nodes as TNode[]).map(node => node.nodeName.toLowerCase());
+    const records = () => observer.takeRecords().map(record => ({ added: names(record.addedNodes), removed: names(record.removedNodes) }));
+    try {
+      parent.textContent = "";
+      expect(records()).toEqual([{ added: [], removed: ["a", "b"] }]);
+      parent.append(a, b);
+      observer.takeRecords();
+      parent.replaceChildren(c, d);
+      expect(records()).toEqual([{ added: ["i", "p"], removed: ["a", "b"] }]);
+      parent.textContent = "x";
+      expect(records()).toEqual([{ added: ["#text"], removed: ["i", "p"] }]);
+      parent.innerHTML = "<b><i></i></b>";
+      expect(records()).toEqual([{ added: ["b"], removed: ["#text"] }]);
+      expect(parent.innerHTML).toBe("<b><i></i></b>");
+      parent.innerHTML = "";
+      expect(records()).toEqual([{ added: [], removed: ["b"] }]);
+      parent.innerHTML = "";
+      expect(records()).toEqual([]);
+    } finally {
+      observer.disconnect();
+    }
   });
 
   test("a change bumps the element and every ancestor once per render", () => {

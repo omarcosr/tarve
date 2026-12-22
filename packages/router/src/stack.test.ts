@@ -70,6 +70,20 @@ describe("createStackRouter", () => {
     expect(last.removed.map(entry => entry.path)).toEqual(["/users/42"]);
   });
 
+  test("pop and forward move one entry for a count that is NaN, never the root", () => {
+    const router = createStackRouter({ routes });
+    router.push("user", { id: "1" });
+    router.push("user", { id: "2" });
+    expect(router.pop(NaN)).toBe(true);
+    expect(router.stack.map(entry => entry.path)).toEqual(["/", "/users/1"]);
+    expect(router.forward(NaN)).toBe(true);
+    expect(router.stack.map(entry => entry.path)).toEqual(["/", "/users/1", "/users/2"]);
+    expect(router.forward(NaN)).toBe(false);
+    router.popToRoot();
+    expect(router.pop(NaN)).toBe(false);
+    expect(router.route.path).toBe("/");
+  });
+
   test("navigate matches paths with params and query; the catch-all comes last", () => {
     const router = createStackRouter({ routes });
     const user = router.navigate("/users/42?tab=posts");

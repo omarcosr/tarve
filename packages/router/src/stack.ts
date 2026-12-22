@@ -136,6 +136,11 @@ function sameEntry(a: Route, name: string, path: string): boolean {
   return a.name === name && a.path === path;
 }
 
+/** Entries a `pop` or `forward` moves: whole ones, at least one (`Math.max(1, NaN)` would be NaN). */
+function wholeCount(count: number): number {
+  return count >= 1 ? Math.floor(count) : 1;
+}
+
 /** Internal: what a stack shares with the router owning it (a tab router's stacks share its). */
 export interface StackHost {
   navigations: Navigations;
@@ -469,7 +474,7 @@ export function createStackRouter<const R extends RouteMap>(options: StackRouter
       return open("replace", name, stringParams(args[0] as Record<string, unknown>), args[1]) as never;
     },
     pop(count = 1) {
-      const kept = Math.max(1, entries.length - Math.max(1, Math.floor(count)));
+      const kept = Math.max(1, entries.length - wholeCount(count));
       if (kept >= entries.length) return false;
       start("pop", "back", entries[kept - 1]!, applies.pop, kept);
       return true;
@@ -478,7 +483,7 @@ export function createStackRouter<const R extends RouteMap>(options: StackRouter
       return router.pop(entries.length - 1);
     },
     forward(count = 1) {
-      const moved = Math.min(ahead.length, Math.max(1, Math.floor(count)));
+      const moved = Math.min(ahead.length, wholeCount(count));
       if (moved === 0) return false;
       start("forward", "forward", ahead[moved - 1]!, applies.forward, moved);
       return true;

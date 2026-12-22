@@ -167,3 +167,22 @@ test("a held input answered by an update gets no empty patch after it", async ()
   expect(bridge.sent).not.toContainEqual(EMPTY_PATCH);
   app.close();
 });
+
+// The answer counted the updates sent from after the handlers ran, so the one `app.flush()` sent
+// in the handler did not count and an empty patch followed it, which could end a later input's hold.
+test("a held input whose handler renders at once with app.flush() gets no empty patch after it", async () => {
+  let count = 0;
+  const bridge = new RecordingBridge();
+  const app = createApp(() => (
+    <Window>
+      <Button id="add" onClick={() => { count++; app.update(); app.flush(); }}>{String(count)}</Button>
+    </Window>
+  ), { bridge });
+  await app.ready;
+  bridge.sent.length = 0;
+  bridge.emitHeld({ type: "click", id: "add" });
+  await Bun.sleep(0);
+  expect(JSON.stringify(bridge.sent)).toContain('"1"');
+  expect(bridge.sent).not.toContainEqual(EMPTY_PATCH);
+  app.close();
+});

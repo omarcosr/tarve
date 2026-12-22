@@ -172,6 +172,22 @@ describe("effect", () => {
     stop();
   });
 
+  test("a write whose subscriber throws still tells the later ones and runs the effects it changed, then throws the first error, alone or in a batch", () => {
+    for (const batched of [false, true]) {
+      const count = signal(0), other = signal(0);
+      const seen = { before: -1, after: -1, other: -1 };
+      const heard: string[] = [];
+      const stops = [effect(() => { seen.before = count.value; })];
+      count.subscribe(() => { throw new Error("first failed"); });
+      count.subscribe(() => { heard.push("later"); throw new Error("later failed"); });
+      stops.push(effect(() => { seen.after = count.value; }), effect(() => { seen.other = other.value; }));
+      expect(() => batched ? batch(() => { count.value = 1; other.value = 1; }) : count.value = 1).toThrow("first failed");
+      expect(heard).toEqual(["later"]);
+      expect(seen).toEqual({ before: 1, after: 1, other: batched ? 1 : 0 });
+      for (const stop of stops) stop();
+    }
+  });
+
   test("untrack and peek read without depending", () => {
     const tracked = signal(1);
     const quiet = signal(1);

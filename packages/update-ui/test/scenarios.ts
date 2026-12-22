@@ -216,6 +216,47 @@ export const scenarios: Scenario[] = [
     }),
   },
   {
+    name: "Install right after Cancel gets the update, though the cancelled download ends later and removes its file",
+    run: () => {
+      const file = FakeUpdateServer.fileOf("1.0.1");
+      let serve: typeof fetch | undefined;
+      let endFirst!: () => void;
+      const firstEnds = new Promise<void>(resolve => { endFirst = resolve; });
+      let first = true;
+      // The first download had every byte when Cancel came: its body ends as a whole one does, whatever its signal, once the test says.
+      const fetchOf = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (!first || !String(input).endsWith(file)) return serve!(input, init);
+        first = false;
+        const response = await serve!(input, { ...init, signal: undefined });
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { controller.enqueue(bytes); },
+          async pull(controller) {
+            await firstEnds;
+            controller.close();
+          },
+        }), { headers: response.headers });
+      }) as typeof fetch;
+      return withSetup(async ({ server, clock, app, updater }) => {
+        serve = server.fetch;
+        const build = fakeExecutable(100_000, 3);
+        await server.publish({ version: "1.0.1", executable: build });
+        await start({ app, clock });
+        await until(updater, phase("available"), "the offer");
+        const cancelled = updater.install();
+        await until(updater, state => state.phase === "downloading" && state.received === build.length, "every byte of the first download");
+        updater.cancel();
+        const second = updater.install();
+        // The cancelled download ends at the worst time: once the new one got its file, when it could get it meanwhile.
+        if (server.requests.filter(name => name === file).length > 1) await until(updater, phase("ready"), "the new download");
+        endFirst();
+        await Promise.all([cancelled, second]);
+        const state = updater.state;
+        ok(state.phase === "ready" && existsSync(state.file) && same(read(state.file), build), `the new download is ready with its file: ${state.phase === "error" ? state.error.message : state.phase}`);
+      }, { fetch: fetchOf });
+    },
+  },
+  {
     name: "Cancel stops a check, and the next automatic check comes an interval later",
     run: () => withSetup(async ({ server, clock, app, updater, stored }) => {
       await server.publish({ version: "1.0.1", executable: fakeExecutable(8_000, 2) });
@@ -262,6 +303,22 @@ export const scenarios: Scenario[] = [
       equal([updater.state.phase, server.requests.length, app.windows.length], ["available", 2, 2], "one more request, one more window");
       await (await windowOf(app, 2)).getByText("Demo 1.0.1 is now available. You have 1.0.0.").waitFor();
     }, {}, { lastCheck: Date.UTC(2026, 11, 1) }),
+  },
+  {
+    name: "Check for Updates shows its result after the launch's updated notice came during the check",
+    run: () => withSetup(async ({ server, clock, app, updater }) => {
+      await server.publish({ version: "1.0.0", executable: fakeExecutable(4_096, 1) });
+      const release = server.hold("latest.json", 0);
+      app.firstFrame();
+      await app.ready;
+      const checking = updater.checkForUpdates();
+      clock.advance(STARTUP);
+      equal(updater.state.phase, "updated", "the launch's notice");
+      release();
+      await checking;
+      equal(updater.state, { phase: "upToDate", version: "1.0.0" }, "the check's result");
+      await (await windowOf(app, 1)).getByText("You're up to date!").waitFor();
+    }, {}, { pending: { from: "0.9.0", to: "1.0.0" }, lastCheck: Date.UTC(2026, 11, 1) }),
   },
   {
     name: "Skip This Version and Remind Me Later quiet automatic checks of that version, not Check for Updates",

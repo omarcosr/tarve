@@ -95,7 +95,7 @@ impl App {
         let layout_events = self.tree.take_layout_events();
         self.emit(layout_events);
         for message in self.tree.warnings.drain(..) {
-            self.events.push(error(message));
+            self.events.push(nonfatal_error(message));
         }
         // What landed with that layout is in this update.
         self.tree.take_rich_landed();

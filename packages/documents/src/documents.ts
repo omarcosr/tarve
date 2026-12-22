@@ -1030,7 +1030,11 @@ class DocumentsManager<T> implements Documents<T> {
   /** A quit that did not happen: the documents it was told not to save are unsaved again, their recovery files written at once. */
   async #keep(docs: readonly DocumentImpl<T>[]): Promise<void> {
     await Promise.all(docs.map(async doc => {
-      if (!this.#discarded.delete(doc) || doc.closed || !doc.dirty) return;
+      // An edit made since took the answer back already, but not the deletion of its copy.
+      this.#discarded.delete(doc);
+      if (doc.closed || !doc.dirty) return;
+      // One under way may have let go of the copy as Don't Save asked: a new one, after it, writes it again.
+      this.#autosaving.delete(doc);
       await this.#autosaveNow(doc).catch(error => this.#report(error, { action: "autosave", document: doc }));
     }));
   }

@@ -82,7 +82,14 @@ export class Signal<T> {
           pending.push(this);
         }
       } else {
-        this.notify();
+        try {
+          this.notify();
+        } catch (error) {
+          // As after a batch, the effects the listeners queued run first. Not `finally`: on V8 and
+          // QuickJS that costs every write.
+          if (effectQueue.length !== 0) flushEffects();
+          throw error;
+        }
         if (effectQueue.length !== 0) flushEffects();
       }
     },
@@ -128,20 +135,35 @@ export class Signal<T> {
     else if (this.#listener === listener) this.#listener = undefined;
   }
 
-  /** @internal */
+  /** @internal Calls every listener, even past one that throws, then throws the first error. */
   notify(): void {
     this.#queued = false;
-    if (this.#listeners) for (const listener of this.#listeners) listener(this as Signal<unknown>);
-    else this.#listener?.(this as Signal<unknown>);
+    if (this.#listeners) {
+      let failed = false;
+      let first: unknown;
+      for (const listener of this.#listeners) {
+        try {
+          listener(this as Signal<unknown>);
+        } catch (error) {
+          if (!failed) { failed = true; first = error; }
+        }
+      }
+      if (failed) throw first;
+    } else this.#listener?.(this as Signal<unknown>);
   }
 
-  /** @internal Notifies `changed` in order; a listener that throws leaves the rest unqueued. */
+  /** @internal Notifies `changed` in order, each even past one that throws, then throws the first error. */
   static notifyAll(changed: Signal<unknown>[]): void {
     let index = 0;
     try {
       for (; index < changed.length; index++) changed[index]!.notify();
-    } finally {
-      for (index++; index < changed.length; index++) changed[index]!.#queued = false;
+    } catch (error) {
+      for (index++; index < changed.length; index++) {
+        try {
+          changed[index]!.notify();
+        } catch {}
+      }
+      throw error;
     }
   }
 

@@ -147,6 +147,7 @@ export class LottiePlayer {
   }
 
   pause(): void {
+    this.#settle();
     this.#wanted = false;
     this.#last = undefined;
     if (!this.#dirty) this.#unschedule();
@@ -163,6 +164,7 @@ export class LottiePlayer {
   /** Shows `frame` (clamped into the segment); playing continues from it. */
   seek(frame: number): void {
     if (!Number.isFinite(frame)) throw new RangeError(`@tarve/plugin-lottie: seek takes a frame number (got ${frame})`);
+    this.#settle();
     this.#completed = false;
     this.#show(Math.min(this.#lastFrame(), Math.max(this.#range[0], frame)));
   }
@@ -175,12 +177,16 @@ export class LottiePlayer {
   }
 
   setSpeed(speed: number): void {
-    this.#speed = checkSpeed(speed);
+    const checked = checkSpeed(speed);
+    this.#settle();
+    this.#speed = checked;
     this.#retime();
   }
 
   setDirection(direction: LottieDirection): void {
-    this.#direction = checkDirection(direction);
+    const checked = checkDirection(direction);
+    this.#settle();
+    this.#direction = checked;
     this.#retime();
   }
 
@@ -191,11 +197,15 @@ export class LottiePlayer {
   /** Plays within `segment` from now on (`null`: the whole animation), from its start if the frame is outside it. */
   setSegment(segment: LottieSegment | null): void {
     const range = segment == null ? [this.#info.first, this.#info.end] as const : this.#resolveSegment(segment);
+    this.#settle();
     this.#range = range;
     this.#completed = false;
     this.#loops = 0;
     if (this.#frame < range[0] || this.#frame > this.#lastFrame()) this.#show(this.#startFrame());
     else if (this.#reducedMotion) this.#showReducedMotionFrame();
+    // The callback waiting was timed by the old bounds, which may have held the frame shown.
+    else if (this.#shown() !== this.#drawn) this.#retime();
+    else this.#schedule();
   }
 
   setReducedMotionFrame(frame: number | string | undefined): void {
@@ -207,6 +217,7 @@ export class LottiePlayer {
   /** The system asks for no animation: playback holds the reduced-motion frame until it no longer does. */
   setReducedMotion(reduced: boolean): void {
     if (reduced === this.#reducedMotion) return;
+    if (reduced) this.#settle();
     this.#reducedMotion = reduced;
     this.#last = undefined;
     if (reduced && this.#wanted) this.#showReducedMotionFrame();
@@ -216,6 +227,7 @@ export class LottiePlayer {
   /** Whether it is shown: hidden, it asks for no frames and its playback holds. */
   setActive(active: boolean): void {
     if (active === this.#active) return;
+    if (!active) this.#settle();
     this.#active = active;
     this.#last = undefined;
     if (active) this.#schedule();
@@ -275,6 +287,8 @@ export class LottiePlayer {
   #show(frame: number): void {
     this.#frame = frame;
     this.#dirty = true;
+    // Playing goes on from `frame` from now, not from the last callback.
+    if (this.#last !== undefined) this.#last = this.#clock.now();
     this.#schedule();
   }
 
@@ -290,7 +304,10 @@ export class LottiePlayer {
 
   /** Milliseconds until playback reaches the next frame shown, rounded up to a microsecond. */
   #untilNextFrame(): number {
-    const frames = this.#direction > 0 ? Math.floor(this.#frame) + 1 - this.#frame : this.#frame - Math.ceil(this.#frame) + 1;
+    // Past a bound of the segment the frame shown is held at that bound, as `#shown` clamps it.
+    const frames = this.#direction > 0
+      ? Math.floor(Math.max(this.#frame, this.#range[0])) + 1 - this.#frame
+      : this.#frame - Math.ceil(Math.min(this.#frame, this.#lastFrame())) + 1;
     return Math.ceil((frames / (this.#info.fps * this.#speed)) * 1_000_000) / 1000;
   }
 
@@ -315,6 +332,17 @@ export class LottiePlayer {
     this.#clock.cancel();
   }
 
+  /** Moves the frame on to now at the rate playback had since the last callback, before it changes. */
+  #settle(): void {
+    if (this.#last === undefined || !this.#advancing()) return;
+    const shown = this.#shown(), now = this.#clock.now(), elapsed = now - this.#last;
+    this.#last = now;
+    const completed = this.#advance(elapsed);
+    // Its callback was late: what it would have drawn is drawn at once.
+    if (completed || this.#shown() !== shown) this.invalidate();
+    if (completed) this.#hooks.complete?.();
+  }
+
   /** The rate changed: the callback waiting was timed by the old one. */
   #retime(): void {
     if (this.#requested && !this.#dirty && this.#advancing()) this.#request(0);
@@ -324,8 +352,10 @@ export class LottiePlayer {
     this.#requested = false;
     let completed = false;
     if (this.#advancing()) {
-      if (this.#last !== undefined) completed = this.#advance(time - this.#last);
+      const last = this.#last;
+      // First: a loop hook that changes the rate counts the time from here.
       this.#last = time;
+      if (last !== undefined) completed = this.#advance(time - last);
     }
     const shown = this.#shown();
     if (this.#dirty || shown !== this.#drawn) {

@@ -75,7 +75,8 @@ export interface PluginContext {
    * Opens the plugin's native library with the runtime's FFI (bun:ffi, node:ffi on Node.js
    * 26.10+, tjs:ffi on txiki.js) and binds `symbols`. Without `source` the library comes from
    * the executable (`tarve build` embeds it) or package.json `tarve.native`. Relative paths
-   * resolve against the plugin's package. Throws PluginFfiUnsupportedError on a runtime with no FFI.
+   * resolve against the plugin's package. Throws PluginFfiUnsupportedError on a runtime with no FFI,
+   * and an Error once the app closed.
    */
   loadLibrary<const S extends FfiSymbols>(symbols: S): PluginLibrary<S>;
   loadLibrary<const S extends FfiSymbols>(source: NativeLibrarySource | undefined, symbols: S): PluginLibrary<S>;
@@ -291,7 +292,7 @@ export function createPluginHost(plugins: readonly TarvePlugin[], options: Plugi
       },
       onReady(listener) {
         readyListeners.add(listener);
-        if (readyFired) queueMicrotask(() => { if (readyListeners.has(listener)) void call(listener, `${plugin.name}:ready`); });
+        if (readyFired) queueMicrotask(() => { if (!closedFired && readyListeners.has(listener)) void call(listener, `${plugin.name}:ready`); });
         return () => { readyListeners.delete(listener); };
       },
       onClosed(listener) {
@@ -310,6 +311,8 @@ export function createPluginHost(plugins: readonly TarvePlugin[], options: Plugi
         return event as never;
       },
       loadLibrary<const S extends FfiSymbols>(first: NativeLibrarySource | undefined | S, second?: S): PluginLibrary<S> {
+        // The host closes the plugins' libraries once, after the app closed: a later one would stay open.
+        if (closedFired) throw new Error(`Plugin ${plugin.name}: the app closed; no library loads after that`);
         const [source, symbols] = second === undefined ? [undefined, first as S] : [first as NativeLibrarySource | undefined, second];
         const library = openPluginLibrary(resolveLibrary(source), symbols, `Plugin ${plugin.name}`);
         libraries.add(library as unknown as PluginLibrary<FfiSymbols>);
@@ -354,7 +357,11 @@ export function createPluginHost(plugins: readonly TarvePlugin[], options: Plugi
   void Promise.all([app.ready, ready]).then(async () => {
     if (closedFired) return;
     readyFired = true;
-    for (const listener of [...readyListeners]) await call(listener, "ready");
+    for (const listener of [...readyListeners]) {
+      // The app can close while a listener awaits: the ones after it no longer run.
+      if (closedFired) break;
+      await call(listener, "ready");
+    }
   }, () => { /* The window failed to open: app.ready reports it. */ });
 
   const closed = (options.closed ?? app.closed).then(async () => {
@@ -381,13 +388,11 @@ export function createPluginHost(plugins: readonly TarvePlugin[], options: Plugi
         await ready;
         entry = commands.get(command);
       }
-      if (!entry) {
-        const namespace = command.includes(".") ? command.slice(0, command.lastIndexOf(".")) : command;
-        const owner = plugins.find(plugin => plugin.namespace === namespace);
-        const failure = owner && setupFailures.get(owner.name);
-        if (failure) throw new Error(`Plugin ${owner.name} failed to set up: ${failure.message}`, { cause: failure });
-        throw new Error(`Unknown plugin command: ${command}${commands.size ? ` (registered: ${[...commands.keys()].join(", ")})` : ""}`);
-      }
+      // A command registered before its plugin's setup failed does not run either.
+      const owner = entry?.plugin ?? plugins.find(plugin => plugin.namespace === (command.includes(".") ? command.slice(0, command.lastIndexOf(".")) : command))?.name;
+      const failure = owner === undefined ? undefined : setupFailures.get(owner);
+      if (failure) throw new Error(`Plugin ${owner} failed to set up: ${failure.message}`, { cause: failure });
+      if (!entry) throw new Error(`Unknown plugin command: ${command}${commands.size ? ` (registered: ${[...commands.keys()].join(", ")})` : ""}`);
       return await (entry.handler as (...args: unknown[]) => unknown)(...args);
     },
     commands: () => [...commands.keys()],

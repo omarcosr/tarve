@@ -185,6 +185,8 @@ export function createPushPlugin(options: PushPluginOptions = {}) {
               throw new Error(`push: ${event.message}`);
             }
             if (event.type === "registered") setToken(event.token, false);
+            // In the order of the answers: a register sent after an unregister can answer before unregister's caller resumes.
+            else if (event.type === "unregistered") token = unheardToken = undefined;
             return;
           }
           case "token":
@@ -232,18 +234,36 @@ export function createPushPlugin(options: PushPluginOptions = {}) {
         });
       }
 
+      // One request at a time, each sent once the one before it answered: the services answer them
+      // out of order (Android runs FCM's getToken and deleteToken at once).
+      const waiting: (() => void)[] = [];
+      let sending = false;
       const request = (command: { op: "register"; firebase?: ReturnType<typeof firebaseWire> } | { op: "unregister" }): Promise<TransportEvent> => {
-        if (closed) return Promise.reject(new Error("push: the app closed"));
-        const id = ++seq;
-        return new Promise((resolve, reject) => {
-          pending.set(id, { resolve, reject });
-          try {
-            transport.send({ ...command, seq: id });
-          } catch (error) {
-            pending.delete(id);
-            reject(error instanceof Error ? error : new Error(String(error)));
+        const answer = new Promise<TransportEvent>((resolve, reject) => {
+          const send = () => {
+            if (closed) return reject(new Error("push: the app closed"));
+            const id = ++seq;
+            pending.set(id, { resolve, reject });
+            try {
+              transport.send({ ...command, seq: id });
+            } catch (error) {
+              pending.delete(id);
+              reject(error instanceof Error ? error : new Error(String(error)));
+            }
+          };
+          if (sending) waiting.push(send);
+          else {
+            sending = true;
+            send();
           }
         });
+        const next = () => {
+          const send = waiting.shift();
+          if (send) send();
+          else sending = false;
+        };
+        answer.then(next, next);
+        return answer;
       };
 
       return {
@@ -272,8 +292,6 @@ export function createPushPlugin(options: PushPluginOptions = {}) {
         async unregister(): Promise<PushUnregistration> {
           if (!support.supported) return { supported: false, reason: support.reason };
           await request({ op: "unregister" });
-          token = undefined;
-          unheardToken = undefined;
           return { supported: true };
         },
         /** The token of the last registration or refresh, if registered. */

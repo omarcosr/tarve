@@ -43,6 +43,9 @@ if ((result.timeout as { error?: string }).error === "no fix within 0 ms") {
   const canceled = recognizeSpeech();
   canceled.cancel();
   result.speechCanceled = await canceled.result;
+  const stopped = recognizeSpeech();
+  stopped.stop();
+  result.speechStopped = await stopped.result;
 }
 console.log("RESULT " + JSON.stringify(result));
 app.close();
@@ -89,6 +92,8 @@ test.skipIf(!hasNative)("TARVE_DEVICE=fake answers every device request determin
       speech: { supported: true, text: "comprar pão amanhã" },
       speechEvents: ["ready", 0.5, "comprar", "comprar pão", "comprar pão amanhã", "end"],
       speechCanceled: { supported: true, code: "canceled" },
+      // Stopped before the permission answer: the fake recogniser still answers what it heard.
+      speechStopped: { supported: true, text: "comprar pão amanhã" },
     });
   } finally {
     rmSync(directory, { recursive: true, force: true });
