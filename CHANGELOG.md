@@ -10,7 +10,7 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 ### Changed
 
-- `@tarve/ui-extra`: the default precision of `NumberInput` and `Stepper` takes the decimals of `min` and `max` as well as `step`'s, so a field with `min={-273.15}` and a step of 1 shows two decimals. Set `precision` to keep fewer.
+- `@tarve/ui-extra`: the default precision of `NumberInput` and `Stepper` takes the decimals of `min` and `max` as well as `step`'s, so a field with `min={-273.15}` and a step of 1 shows and reports two decimals (a typed 20.4 stays 20.4, where it was rounded to 20). Set `precision` to keep fewer.
 
 ### Fixed
 
