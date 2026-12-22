@@ -312,6 +312,132 @@ func TestSpeechSessionPhasesResultAndCancel(t *testing.T) {
 	}
 }
 
+// onAndroid takes the package's Android paths until the test ends; call it before liveApp, whose
+// app then ends first.
+func onAndroid(t *testing.T) {
+	t.Helper()
+	before := androidBack
+	androidBack = true
+	t.Cleanup(func() { androidBack = before })
+}
+
+// A notification shown now takes the place of one of its id still scheduled, and without OnClick
+// it does not keep the OnClick of the one it replaced.
+func TestANotificationReplacesTheScheduledOneOfItsID(t *testing.T) {
+	notified := make(chan any, 8)
+	answer := func(c map[string]any) string {
+		if c["type"] == "notify" {
+			notified <- c["title"]
+		}
+		return ""
+	}
+	clicked := make(chan string, 4)
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, answer)
+	onApp(t, a, func() {
+		a.NotifyWith(NotifyOptions{Title: "old", ID: "mail", At: time.Now().Add(50 * time.Millisecond), OnClick: func() { clicked <- "old" }})
+		a.NotifyWith(NotifyOptions{Title: "new", ID: "mail"})
+		a.NotifyWith(NotifyOptions{Title: "after", ID: "after", At: time.Now().Add(100 * time.Millisecond), OnClick: func() { clicked <- "after" }})
+	})
+	for _, want := range []string{"new", "after"} {
+		if got := receive(t, notified, want); got != want {
+			t.Fatalf("notified %v, want %v", got, want)
+		}
+	}
+	bridge.events <- `{"type":"notificationClick","id":"mail"}`
+	bridge.events <- `{"type":"notificationClick","id":"after"}`
+	if got := receive(t, clicked, "click"); got != "after" {
+		t.Fatalf("a click on the new notification ran the OnClick of the %s one", got)
+	}
+}
+
+// On Android a notification cancelled or replaced while the permission prompt is open is not armed
+// once the prompt is answered.
+func TestAnAlarmCancelledDuringThePermissionPromptIsNotArmed(t *testing.T) {
+	onAndroid(t)
+	asked := make(chan map[string]any, 8)
+	scheduled := make(chan [2]any, 8)
+	answer := func(c map[string]any) string {
+		switch c["type"] {
+		case "permissions":
+			asked <- c
+		case "scheduleNotification":
+			scheduled <- [2]any{c["action"], c["title"]}
+		}
+		return ""
+	}
+	a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, answer)
+	later := time.Now().Add(time.Hour)
+	onApp(t, a, func() {
+		a.NotifyWith(NotifyOptions{Title: "cancelled", ID: "a", At: later})
+		a.CancelNotification("a")
+		a.NotifyWith(NotifyOptions{Title: "replaced", ID: "b", At: later})
+		a.NotifyWith(NotifyOptions{Title: "kept", ID: "b", At: later})
+	})
+	for range 3 {
+		bridge.events <- reply(receive(t, asked, "permission prompt"), map[string]any{"results": map[string]any{"POST_NOTIFICATIONS": "granted"}})
+	}
+	for {
+		if got := receive(t, scheduled, "the kept alarm"); got[0] == "set" {
+			if got[1] != "kept" {
+				t.Fatalf("armed %v", got[1])
+			}
+			break
+		}
+	}
+	onApp(t, a, func() {})
+	for len(scheduled) > 0 {
+		if got := <-scheduled; got[0] == "set" {
+			t.Fatalf("also armed %v", got[1])
+		}
+	}
+}
+
+// A dictation stopped while the microphone prompt is open: on Android it ends with "no-speech" and
+// never starts; elsewhere it starts and stops, so that native tells whether it has a recogniser.
+func TestADictationStoppedDuringThePermissionPrompt(t *testing.T) {
+	for _, android := range []bool{true, false} {
+		t.Run("android="+strconv.FormatBool(android), func(t *testing.T) {
+			if android {
+				onAndroid(t)
+			}
+			asked := make(chan map[string]any, 1)
+			speech := make(chan any, 8)
+			answer := func(c map[string]any) string {
+				switch c["type"] {
+				case "permissions":
+					asked <- c
+				case "speech":
+					speech <- c["action"]
+				}
+				return ""
+			}
+			a, bridge := liveApp(t, func() Child { return Window(Props{"title": "t"}) }, Options{}, answer)
+			session := a.RecognizeSpeech(SpeechOptions{})
+			prompt := receive(t, asked, "microphone prompt")
+			onApp(t, a, session.Stop)
+			granted := reply(prompt, map[string]any{"results": map[string]any{"RECORD_AUDIO": "granted"}})
+			if !android {
+				bridge.events <- granted
+				for _, want := range []string{"start", "stop"} {
+					if got := receive(t, speech, want); got != want {
+						t.Fatalf("speech action %v, want %v", got, want)
+					}
+				}
+				return
+			}
+			if r := receive(t, session.Result(), "result"); r.Code != "no-speech" || !r.Supported {
+				t.Fatalf("result %+v", r)
+			}
+			bridge.events <- granted
+			select {
+			case got := <-speech:
+				t.Fatalf("the microphone got %v after Stop", got)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+}
+
 // SecureStore seals through native and keeps the sealed bytes under the config directory; Open
 // hands them back to native, Delete forgets both, and a bad alias fails before native is asked.
 func TestSecureStoreSealsOpensAndDeletes(t *testing.T) {

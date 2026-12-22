@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,10 @@ type notifications struct {
 	last      func()
 	count     int
 	scheduled map[string]*time.Timer
+	// alarms (Android) are the alarms and proximity alerts waiting for their permission prompt, by
+	// id: the number each was armed under.
+	alarms map[string]int
+	armed  int
 }
 
 // Notify shows a system notification now: NotifyWith(NotifyOptions{Title, Body, OnClick}).
@@ -100,16 +105,21 @@ func (a *App) NotifyWith(o NotifyOptions) NotifyResult {
 			delete(n.clicks, n.order[0])
 			n.order = n.order[1:]
 		}
+	} else if n.clicks[id] != nil {
+		delete(n.clicks, id)
+		n.order = slices.DeleteFunc(n.order, func(other string) bool { return other == id })
+	}
+	n.unschedule(id)
+	// An alarm outlives the run that armed it, and stays armed while a permission prompt is open;
+	// only an id the app named can have one to replace.
+	if androidBack && o.ID != "" && !a.ended {
+		a.sendPublic(S{"type": "scheduleNotification", "action": "cancel", "id": id})
 	}
 	if o.At.IsZero() && o.Place == nil {
 		if !a.ended {
 			a.sendPublic(show)
 		}
 		return NotifyResult{Supported: true}
-	}
-	if t := n.scheduled[id]; t != nil {
-		t.Stop()
-		delete(n.scheduled, id)
 	}
 	if androidBack {
 		command := S{"type": "scheduleNotification", "action": "set", "id": id, "title": o.Title, "body": o.Body}
@@ -121,10 +131,21 @@ func (a *App) NotifyWith(o NotifyOptions) NotifyResult {
 			command["place"] = S{"latitude": p.Latitude, "longitude": p.Longitude, "radius": p.Radius, "leave": p.Leave}
 			names = append(names, "ACCESS_FINE_LOCATION", "ACCESS_BACKGROUND_LOCATION")
 		}
-		// Ask first; the alarm or proximity alert is armed either way and shows once allowed.
+		if n.alarms == nil {
+			n.alarms = map[string]int{}
+		}
+		n.armed++
+		armed := n.armed
+		n.alarms[id] = armed
+		// Ask first; the alarm or proximity alert is armed either way and shows once allowed,
+		// unless a later notification or cancel of the id came while the prompt was open.
 		go func() {
 			a.permissions("request", names)
 			a.Post(func() {
+				if n.alarms[id] != armed {
+					return
+				}
+				delete(n.alarms, id)
 				if !a.ended {
 					a.sendPublic(command)
 				}
@@ -189,14 +210,20 @@ func notifyCommand(id string, o NotifyOptions) S {
 // CancelNotification drops a notification NotifyWith armed (At or Place) that has not shown yet.
 func (a *App) CancelNotification(id string) {
 	n := &a.notes
-	if t := n.scheduled[id]; t != nil {
-		t.Stop()
-		delete(n.scheduled, id)
-	}
+	n.unschedule(id)
 	delete(n.clicks, id)
 	if androidBack && !a.ended {
 		a.sendPublic(S{"type": "scheduleNotification", "action": "cancel", "id": id})
 	}
+}
+
+// unschedule drops what notification id waits for: its desktop timer, or its Android alarm's prompt.
+func (n *notifications) unschedule(id string) {
+	if t := n.scheduled[id]; t != nil {
+		t.Stop()
+		delete(n.scheduled, id)
+	}
+	delete(n.alarms, id)
 }
 
 // click is the handler a notificationClick runs (forgotten once taken); a click without an id
@@ -508,6 +535,7 @@ type SpeechSession struct {
 	result   chan SpeechResult
 	mu       sync.Mutex
 	started  bool
+	stopped  bool
 	finished bool
 }
 
@@ -529,12 +557,20 @@ func (s *SpeechSession) finish(r SpeechResult) {
 	s.result <- r
 }
 
-// Stop ends listening; the result follows.
+// Stop ends listening; the result follows (with Code "no-speech" when Android's microphone prompt
+// is still open: the microphone then stays off).
 func (s *SpeechSession) Stop() {
 	s.mu.Lock()
 	send := !s.finished && s.started
+	// Android's start turns the microphone on; elsewhere only the answer to a start tells whether
+	// there is a recogniser, so it goes out with the stop.
+	unstarted := !s.finished && !s.started
+	s.stopped = s.stopped || unstarted
 	s.mu.Unlock()
-	if send && !s.app.ended {
+	switch {
+	case unstarted && androidBack:
+		s.finish(SpeechResult{Supported: true, Code: "no-speech", Error: "Stopped before the microphone started"})
+	case send && !s.app.ended:
 		s.app.sendPublic(S{"type": "speech", "action": "stop", "sessionId": s.id})
 	}
 }
@@ -586,6 +622,7 @@ func (a *App) RecognizeSpeech(o SpeechOptions) *SpeechSession {
 				return
 			}
 			s.started = true
+			stopped := s.stopped
 			s.mu.Unlock()
 			command := S{"type": "speech", "action": "start", "sessionId": s.id, "partialResults": o.OnPartial != nil}
 			if o.Language != "" {
@@ -593,6 +630,9 @@ func (a *App) RecognizeSpeech(o SpeechOptions) *SpeechSession {
 			}
 			if !a.ended {
 				a.sendPublic(command)
+				if stopped {
+					a.sendPublic(S{"type": "speech", "action": "stop", "sessionId": s.id})
+				}
 			}
 		})
 	}()
