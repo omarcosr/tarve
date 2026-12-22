@@ -304,7 +304,7 @@ async function stagedCore(directory: string): Promise<void> {
   }
   cpSync(join(root, "packages/core/txiki"), join(directory, "dist/npm/txiki"), { recursive: true });
   writeFileSync(join(directory, "package.json"), JSON.stringify({
-    name: "@tarve/core", type: "module",
+    name: "@tarve/core", version: "0.0.0", type: "module",
     exports: { ".": "./dist/npm/index.js", "./jsx-runtime": "./dist/npm/jsx-runtime.js", "./build": "./dist/npm/build.js" },
     imports: { "#tarve/runtime": "./dist/npm/runtime.js", "#tarve/assets": "./dist/npm/embedded-assets.js" },
   }));
