@@ -1,0 +1,47 @@
+name: Actions upkeep
+
+# Every half hour (scripts/actions-upkeep.ts):
+# - a run of the last day that failed only because GitHub had no machine for some jobs (its macOS on
+#   ARM machines run out for hours) runs those jobs again; one with a failure of its own does not.
+#   On a schedule, as GitHub starts no workflow for the end of a run a workflow's token re-ran;
+# - the caches main's newer lockfiles replaced go: together they pass the repository's 10 GB, and
+#   GitHub then evicts caches still in use, whose jobs build from nothing.
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: tarve-actions-upkeep
+
+jobs:
+  upkeep:
+    name: Upkeep
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Re-run jobs that got no machine
+        run: bun scripts/actions-upkeep.ts retry
+
+      - name: Delete replaced caches
+        if: ${{ !cancelled() }}
+        run: bun scripts/actions-upkeep.ts prune

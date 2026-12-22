@@ -3,6 +3,8 @@ version: 2
 # .cargo/config.toml) and Bun (`minimumReleaseAge` in bunfig.toml and examples/bunfig.toml), which
 # would refuse newer ones.
 # Security updates are not delayed.
+# No automatic rebases: each one runs every workflow again (some 35 jobs) while nobody is merging
+# the pull request. Comment `@dependabot rebase` when one is about to be merged.
 updates:
   # Workflow actions are pinned to commit SHAs, so something has to bump them.
   - package-ecosystem: github-actions
@@ -11,6 +13,7 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    rebase-strategy: disabled
     commit-message:
       prefix: ci
     groups:
@@ -24,6 +27,7 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    rebase-strategy: disabled
     commit-message:
       prefix: chore(deps)
     groups:
@@ -45,6 +49,17 @@ updates:
       - dependency-name: wasm-bindgen
       - dependency-name: js-sys
       - dependency-name: web-sys
+      # Cargo.lock holds one version of each, shared with crates that pin it: windows, wgpu-hal,
+      # fontique and the vendored accesskit_windows, and winit, arboard and softbuffer for x11rb.
+      # Bumped alone it never resolves: upgraded by hand with them.
+      - dependency-name: windows
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: windows-core
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: windows-future
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: x11rb
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: bun
     directories: [/, /examples]
@@ -53,6 +68,7 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    rebase-strategy: disabled
     commit-message:
       prefix: chore(deps)
     groups:

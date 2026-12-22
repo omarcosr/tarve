@@ -1,6 +1,7 @@
 import { join, resolve } from "node:path";
-import { hostBuildTarget, targetConfig } from "../packages/core/targets";
+import { hostBuildTarget, targetConfig, type BuildTarget } from "../packages/core/targets";
 import { nativeReleaseProfile } from "../packages/core/native-features";
+import { assertNativeRuntimeCompatible, createNativeCompatibilityManifest } from "../packages/core/native-runtime";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -16,6 +17,30 @@ function linuxNativePrerequisiteError(missing: string[]): Error {
   ].join("\n"));
 }
 
+/** Where `bun scripts/build.ts --stage` leaves the debug library and its manifest for other CI jobs. */
+export function stagedDebugLibrary(target: BuildTarget): string {
+  const config = targetConfig(target);
+  return join(root, "native/debug-runtime", config.nativeDirectory, config.nativeName);
+}
+
+export async function checkoutCompatibility() {
+  const { version } = await Bun.file(join(root, "package.json")).json() as { version: string };
+  return createNativeCompatibilityManifest(root, version);
+}
+
+/**
+ * TARVE_NATIVE_PREBUILT=1: the full library another CI job built (native/<platform> for release,
+ * native/debug-runtime/<platform> for debug), refused unless it matches this checkout.
+ */
+async function prebuiltNative(target: BuildTarget, release: boolean): Promise<string> {
+  const config = targetConfig(target);
+  const library = release ? join(root, "native", config.nativeDirectory, config.nativeName) : stagedDebugLibrary(target);
+  await assertNativeRuntimeCompatible(library, target, await checkoutCompatibility()).catch((error: Error) => {
+    throw new Error(`TARVE_NATIVE_PREBUILT=1 needs the ${release ? "release" : "debug"} library built from this checkout: ${error.message}`);
+  });
+  return library;
+}
+
 /**
  * `features`: build with only these optional native features (native/Cargo.toml) instead of the
  * defaults, into a separate target directory so the full library stays incremental.
@@ -23,6 +48,7 @@ function linuxNativePrerequisiteError(missing: string[]): Error {
 export async function buildNative(release: boolean, features?: readonly string[]): Promise<string> {
   const target = hostBuildTarget();
   if (!target) throw new Error(`Unsupported native platform: ${process.platform}-${process.arch}`);
+  if (!features && process.env.TARVE_NATIVE_PREBUILT === "1") return prebuiltNative(target, release);
   const config = targetConfig(target);
   const cargoExecutable = Bun.which("cargo");
   if (config.platform === "linux") {

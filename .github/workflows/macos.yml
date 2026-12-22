@@ -106,6 +106,8 @@ jobs:
     # arm64 spends ~45 min building and testing before the window smokes and the main-thread test.
     timeout-minutes: 90
     env:
+      # No debug info, for a smaller cache: the repository's are capped.
+      CARGO_PROFILE_DEV_DEBUG: "0"
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       APP_NAME: TarveBasic
 

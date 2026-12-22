@@ -3,11 +3,12 @@
 // embeds the plugin's library in each), and checks that each prints what the fake sensors define.
 //   bun plugins/sensors/scripts/runtime-smoke.ts        (bun run smoke:plugin-sensors)
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { build } from "../../../packages/core/build";
 import { buildNative } from "../../../scripts/native";
+import { removeDirectory } from "../../../scripts/remove-directory";
 import { EXPECTED, runFakeApp } from "../test/expected";
 
 const root = resolve(import.meta.dir, "../../..");
@@ -30,7 +31,7 @@ try {
     if (!isDeepStrictEqual(report, EXPECTED)) failures.push(`${runtime}: ${JSON.stringify(report)}`);
   }
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await removeDirectory(directory);
 }
 if (failures.length) {
   console.error(`@tarve/plugin-sensors differs from the fake sensors' definition:\n${failures.join("\n")}\nexpected: ${JSON.stringify(EXPECTED)}`);
