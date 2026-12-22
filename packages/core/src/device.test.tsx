@@ -152,6 +152,33 @@ describe("device services", () => {
     app.close();
   });
 
+  test("keepAlive holds changed while the notification permission is asked for leave the service as the holds left are", async () => {
+    for (const [change, expected] of [
+      [(first: ReturnType<typeof keepAlive>) => void first.release(), { active: false, title: "" }],
+      [() => void keepAlive({ title: "Second" }), { active: true, title: "Second" }],
+    ] as const) {
+      const bridge = new DeviceBridge();
+      let asked: Extract<NativeCommand, { type: "permissions" }> | undefined;
+      const send = bridge.send.bind(bridge);
+      bridge.send = command => {
+        if (command.type === "permissions") {
+          asked = command;
+          return;
+        }
+        send(command);
+        if (command.type === "keepAlive") queueMicrotask(() => bridge.emit({ type: "keepAlive", requestId: command.requestId, supported: true }));
+      };
+      const app = createApp(() => <Window />, { bridge });
+      await app.ready;
+      change(keepAlive({ title: "First" }));
+      await tick();
+      bridge.emit({ type: "permissions", requestId: asked!.requestId, results: { POST_NOTIFICATIONS: "granted" } });
+      await tick();
+      expect(bridge.last("keepAlive")).toMatchObject(expected);
+      app.close();
+    }
+  });
+
   test("clipboard reads and writes text, and rejects when the system clipboard is out of reach", async () => {
     const bridge = new DeviceBridge();
     const app = createApp(() => <Window />, { bridge });

@@ -32,6 +32,8 @@ const TEST_SYMBOLS = {
 export interface FakeHostOptions extends AudioCapturePluginOptions {
   target?: PluginTarget;
   permissions?: { check: string; request: string };
+  /** Runs before the app answers a permission check. */
+  beforeCheck?(): Promise<void>;
 }
 
 export interface FakeHost {
@@ -83,7 +85,10 @@ export async function fakeHost(options: FakeHostOptions = {}): Promise<FakeHost>
     closed,
     onOpenUrl: () => () => {},
     onOpenFiles: () => () => {},
-    checkPermissions: async (names: readonly string[]) => states(names, permissions.check),
+    checkPermissions: async (names: readonly string[]) => {
+      await options.beforeCheck?.();
+      return states(names, permissions.check);
+    },
     requestPermissions: async (names: readonly string[]) => { asked.push([...names]); return states(names, permissions.request); },
   };
   const plugin = createAudioCapture({ ...options, library });

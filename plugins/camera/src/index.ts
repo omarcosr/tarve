@@ -182,12 +182,19 @@ function commands(ctx: PluginContext, fake: boolean) {
     if (code === -1) throw new CameraError("notFound", `camera session ${session} is closed`);
     return code === 0;
   };
-  const close = async (session: number) => {
+  const stop = async (session: number): Promise<number | undefined> => {
     open.delete(session);
     previews.delete(session);
-    if (library) takeResult(library, await library.symbols.camera_close(session));
+    return library && await library.symbols.camera_close(session);
   };
   let closed = false;
+  const appClosed = () => new CameraError("failed", "camera: the app has closed");
+  /** The result handle a call gave. The app may have closed since, and the library with it: nothing to read then. */
+  const answered = async (call: Promise<number>): Promise<number> => {
+    const handle = await call;
+    if (closed) throw appClosed();
+    return handle;
+  };
   const opening = new Set<Promise<unknown>>();
   // Android: the camera stops while the app is not active and comes back when it is. One change at
   // a time, in order. `onLifecycleChange` is optional in the type for cores that predate it.
@@ -214,36 +221,40 @@ function commands(ctx: PluginContext, fake: boolean) {
     });
   };
   // Capture threads present into the app's surfaces and run code of the library: both end before
-  // it closes. Cameras still opening close once open.
+  // it closes. Cameras still opening close once open; no other call is waited for, since each runs
+  // after the ones before it and one may be a permission prompt nobody answers.
   ctx.onClosed(async () => {
     closed = true;
     following?.();
     await Promise.allSettled([...opening]);
     await lifecycle;
-    await Promise.all([...open].map(close));
+    await Promise.all([...open].map(async session => {
+      const handle = await stop(session);
+      if (handle !== undefined) takeResult(library!, handle);
+    }));
   });
 
   return {
     /** The cameras, their formats, and which stack found them. */
     list: async (): Promise<CameraList> => {
       const lib = native();
-      return takeJson<CameraList>(lib, await lib.symbols.camera_list());
+      return takeJson<CameraList>(lib, await answered(lib.symbols.camera_list()));
     },
     /** Camera access as it stands, without asking. */
     permission: async (): Promise<PermissionState> => {
       if (android) return (await ctx.app.checkPermissions(["CAMERA"])).CAMERA ?? "denied";
       const lib = native();
-      return takeJson<{ state: PermissionState }>(lib, await lib.symbols.camera_permission(0)).state;
+      return takeJson<{ state: PermissionState }>(lib, await answered(lib.symbols.camera_permission(0))).state;
     },
     /** Asks for camera access where the platform has a prompt (Android, the Linux portal). */
     requestPermission: async (): Promise<PermissionState> => {
       if (android) return (await ctx.app.requestPermissions(["CAMERA"])).CAMERA ?? "denied";
       const lib = native();
-      return takeJson<{ state: PermissionState }>(lib, await lib.symbols.camera_permission(1)).state;
+      return takeJson<{ state: PermissionState }>(lib, await answered(lib.symbols.camera_permission(1))).state;
     },
     /** Starts a camera in the format closest to the preferences. */
     open: (options: CameraOpenOptions = {}): Promise<CameraSession> => {
-      if (closed) return Promise.reject(new CameraError("failed", "camera: the app has closed"));
+      if (closed) return Promise.reject(appClosed());
       const opened = (async () => {
         const lib = native();
         const request = encoder.encode(JSON.stringify(options));
@@ -296,7 +307,7 @@ function commands(ctx: PluginContext, fake: boolean) {
       const quality = Math.min(100, Math.max(1, Math.round(options.quality ?? 92)));
       const timeout = integer(options.timeoutMs ?? DEFAULT_PHOTO_TIMEOUT_MS, "timeoutMs");
       const lib = native();
-      return takeResult(lib, await lib.symbols.camera_photo(integer(session, "session"), format === "png" ? 1 : 0, quality, options.mirror ? 1 : 0, timeout));
+      return takeResult(lib, await answered(lib.symbols.camera_photo(integer(session, "session"), format === "png" ? 1 : 0, quality, options.mirror ? 1 : 0, timeout)));
     },
     /** Records the session to an H.264 MP4 at `path` (Windows, Android); `unsupported` elsewhere. */
     startRecording: async (session: number, path: string, options: CameraRecordOptions = {}): Promise<void> => {
@@ -304,18 +315,24 @@ function commands(ctx: PluginContext, fake: boolean) {
       const lib = native();
       const bytes = encoder.encode(path);
       // 0: the library scales its default to the frame's area.
-      takeResult(lib, await lib.symbols.camera_record_start(integer(session, "session"), bytes, bytes.byteLength, integer(options.bitrate ?? 0, "bitrate")));
+      takeResult(lib, await answered(lib.symbols.camera_record_start(integer(session, "session"), bytes, bytes.byteLength, integer(options.bitrate ?? 0, "bitrate"))));
     },
     stopRecording: async (session: number): Promise<CameraRecording> => {
       const lib = native();
-      return takeJson<CameraRecording>(lib, await lib.symbols.camera_record_stop(integer(session, "session")));
+      return takeJson<CameraRecording>(lib, await answered(lib.symbols.camera_record_stop(integer(session, "session"))));
     },
     stats: (session: number): CameraStats => {
       if (native().symbols.camera_stats(integer(session, "session"), statsBytes) !== 0) throw new CameraError("notFound", `camera session ${session} is closed`);
       return { frames: stats[0]!, presented: stats[1]!, failed: stats[2]!, uptimeMs: stats[3]!, idleMs: stats[4]!, ended: stats[5] === 1 };
     },
     /** Stops the camera (a recording is finished first). */
-    close: (session: number): Promise<void> => close(integer(session, "session")),
+    close: async (session: number): Promise<void> => {
+      integer(session, "session");
+      // The app closes its cameras as it closes.
+      if (closed) return;
+      const handle = await stop(session);
+      if (handle !== undefined && !closed) takeResult(library!, handle);
+    },
     /** Camera events (`ended`, `previewError`, `recordError`, Android's `paused` and `resumed`); returns the listener's removal. */
     onEvent: (listener: (event: CameraEvent) => void): (() => void) => {
       if (typeof listener !== "function") throw new TypeError("camera: onEvent needs a function");

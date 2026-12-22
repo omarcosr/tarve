@@ -409,7 +409,9 @@ export function createAudioCapture(options: AudioCapturePluginOptions = {}) {
         return lib();
       };
 
+      let appClosed = false;
       ctx.onClosed(() => {
+        appClosed = true;
         for (const entry of [...streams.values()]) {
           entry.closed = true;
           library?.symbols.ac_close(entry.id);
@@ -448,6 +450,8 @@ export function createAudioCapture(options: AudioCapturePluginOptions = {}) {
             if (state === "prompt") state = (await ctx.app.requestPermissions([RECORD_AUDIO]))[RECORD_AUDIO] ?? "denied";
             if (state !== "granted") throw new AudioCaptureError("denied", "Microphone permission denied: the user did not allow RECORD_AUDIO");
           }
+          // The app may close while the permission is asked for: nothing would close a stream opened after that.
+          if (appClosed) throw new AudioCaptureError("closed", "The app has closed");
           const format = openOptions.format ?? "f32";
           if (format !== "f32" && format !== "i16") throw new AudioCaptureError("format", `format must be "f32" or "i16", not ${String(format)}`);
           const count = (name: "sampleRate" | "channels" | "bufferFrames" | "queueFrames") => {

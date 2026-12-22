@@ -257,6 +257,79 @@ describe("autosave", () => {
     expect([readFileSync(path, "utf8"), doc.content, doc.dirty]).toEqual(["on disk", "on disk", false]);
   });
 
+  test.skipIf(!nativeBuilt).each(["discard", "cancel"] as const)("a question opened while an in-place autosave is under way leaves the file as it was until the answer (%s)", async answer => {
+    let writing!: () => void;
+    const started = new Promise<void>(resolve => { writing = resolve; });
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    let reply!: (answer: "discard" | "cancel") => void;
+    let slow = true;
+    const { docs, clock, autosaved, saved, recoveryFiles, folder } = setup({
+      autosave: { delay: 100, mode: "in-place" },
+      write: async content => {
+        if (slow) {
+          slow = false;
+          writing();
+          await released;
+        }
+        return content;
+      },
+      confirmClose: () => new Promise(resolve => { reply = resolve; }),
+    });
+    const path = join(folder, "doc.txt");
+    writeFileSync(path, "on disk");
+    const doc = (await docs.open(path))!;
+    doc.edit("edited");
+    const copied = autosaved();
+    clock.advance(100);
+    await started;
+    const closing = doc.close();
+    release();
+    // The changes go to the recovery file meanwhile.
+    await copied;
+    expect([saved[0]!.mode, readFileSync(path, "utf8"), recoveryFiles().length]).toEqual(["recovery", "on disk", 1]);
+    reply(answer);
+    expect(await closing).toBe(answer === "discard");
+    if (answer === "discard") {
+      expect([readFileSync(path, "utf8"), clock.pending, recoveryFiles()]).toEqual(["on disk", 0, []]);
+      return;
+    }
+    // Kept open: the file gets the changes `delay` after the answer.
+    const written = autosaved();
+    clock.advance(100);
+    await written;
+    expect([readFileSync(path, "utf8"), doc.dirty]).toEqual(["edited", false]);
+  });
+
+  test.skipIf(!nativeBuilt).each(["answered Don't Save", "without asking"])("a document closed without saving while an in-place autosave is under way leaves its file as it was (%s)", async how => {
+    let writing!: () => void;
+    const started = new Promise<void>(resolve => { writing = resolve; });
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const { docs, clock, recoveryFiles, folder } = setup({
+      autosave: { delay: 100, mode: "in-place" },
+      write: async content => {
+        writing();
+        await released;
+        return content;
+      },
+      confirmClose: () => "discard",
+    });
+    const path = join(folder, "doc.txt");
+    writeFileSync(path, "on disk");
+    const doc = (await docs.open(path))!;
+    doc.edit("edited");
+    clock.advance(100);
+    await started;
+    const gone = new Promise<void>(resolve => { doc.subscribe(() => { if (doc.closed) resolve(); }); });
+    const closing = doc.close(how === "without asking" ? { prompt: false } : {});
+    // The document is closed before the autosave's write goes on.
+    await gone;
+    release();
+    expect(await closing).toBe(true);
+    expect([readFileSync(path, "utf8"), recoveryFiles()]).toEqual(["on disk", []]);
+  });
+
   test("a revert that fails leaves the changes it would have dropped to the next autosave", async () => {
     let unreadable = false;
     const { docs, clock, autosaved, folder } = setup({

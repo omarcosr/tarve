@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import { chmodSync, existsSync, linkSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, rmSync, statSync, type Stats } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { runtimeAppMetadata } from "./app-metadata";
 import { urlsOf } from "./associations";
 import { openLibrary } from "./bridge/binding";
+import { lockFile } from "./file-lock";
 import { nativePath } from "#tarve/runtime";
 
 /** How the app was launched: its arguments, working directory and the URLs among them. */
@@ -225,6 +226,23 @@ function claim(bound: string, address: string): { dev: number; ino: number } | "
 }
 
 /**
+ * Removes the Unix socket at `address` if it is still `tried`, the one that did not answer. One
+ * launch at a time does this (while another does, it stays), so none removes the socket of a
+ * launch that took the place of the one it tried.
+ */
+function removeUnanswered(address: string, tried: Stats): void {
+  const lock = lockFile(`${address}.lock`);
+  if (!lock) return;
+  try {
+    // A new socket can get the inode of the one removed, but not its time.
+    const now = statSync(address, { throwIfNoEntry: false });
+    if (now && now.dev === tried.dev && now.ino === tried.ino && now.mtimeMs === tried.mtimeMs) rmSync(address, { force: true });
+  } finally {
+    lock.remove();
+  }
+}
+
+/**
  * Keeps the app to one process per user, like a desktop app: the first launch gets
  * `primary: true` and hears later ones through `onSecondInstance`; a later launch
  * hands its arguments (files, links) to the first and gets `primary: false`, and
@@ -259,17 +277,18 @@ export async function requestSingleInstance(options: SingleInstanceOptions = {})
   const deadline = Date.now() + 10_000;
   for (let attempt = 0; attempt < 2 || Date.now() < deadline; attempt++) {
     if (attempt > 1) await new Promise(resolve => setTimeout(resolve, Math.min(50 * 2 ** (attempt - 2), 800)));
+    const unix = process.platform !== "win32";
+    const tried = unix ? statSync(address, { throwIfNoEntry: false }) : undefined;
     const answer = await forward(address, launch);
+    // Nobody answered: a Unix socket left by a crashed instance is in the way.
+    if (!answer && tried) removeUnanswered(address, tried);
     // A first instance held until its process exits: neither hand it the launch nor take its place.
     if (answer === "declined") continue;
     if (answer) {
       if (answer.pid !== undefined) allowForeground(answer.pid);
       return { primary: false, launch, onSecondInstance: () => () => {}, release() {} };
     }
-    // Nobody answered: a Unix socket left by a crashed instance is in the way.
-    if (process.platform !== "win32" && existsSync(address)) rmSync(address, { force: true });
     let declining = false;
-    const unix = process.platform !== "win32";
     const bound = unix ? `${address}.${process.pid}` : address;
     if (unix) rmSync(bound, { force: true });
     let server = await listen(bound, deliver, () => declining);

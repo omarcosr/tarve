@@ -2,6 +2,8 @@ import { afterAll, describe, expect, mock, test } from "bun:test";
 import type { Subprocess } from "bun";
 import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import * as net from "node:net";
+import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { createApp } from "./app";
 import type { NativeBridge } from "./bridge";
@@ -129,6 +131,51 @@ describe("single instance", () => {
     expect(later.primary).toBe(false);
     second.release();
   });
+
+  test.skipIf(process.platform === "win32" || !hasNative)("two launches that find a crashed instance's socket: the later one leaves the socket of the one that took its place", async () => {
+    const id = `tarve-test-${process.pid}-${Math.random()}`;
+    const address = instanceAddress(id);
+    // A socket nobody listens on any more, as a killed first instance leaves it.
+    const crashed = createServer();
+    await new Promise<void>(done => crashed.listen(`${address}.crashed`, done));
+    fs.linkSync(`${address}.crashed`, address);
+    await new Promise(done => crashed.close(done));
+    mkdirSync(work, { recursive: true });
+    const directory = mkdtempSync(join(work, "instance-"));
+    directories.push(directory);
+    const taken = join(directory, "taken");
+    const app = join(directory, "app.ts");
+    writeFileSync(app, `import { writeFileSync } from "node:fs";
+import { requestSingleInstance } from "${import.meta.dirname}/instance.ts";
+const { primary } = await requestSingleInstance({ id: ${JSON.stringify(id)} });
+writeFileSync(${JSON.stringify(taken)}, String(primary));
+`);
+    const real = { ...net };
+    let other: Subprocess | undefined;
+    // This launch finds nobody at the socket in the way: the other one takes its place before it goes on.
+    mock.module("node:net", () => ({
+      ...real,
+      connect(...args: Parameters<typeof net.connect>) {
+        const socket = real.connect(...args);
+        socket.prependOnceListener("error", () => {
+          if (other) return;
+          other = Bun.spawn([process.execPath, app], { env: { ...process.env, TARVE_NATIVE: nativePath() }, stdio: ["ignore", "inherit", "inherit"] });
+          for (const deadline = Date.now() + 20_000; !existsSync(taken) && Date.now() < deadline;) Bun.sleepSync(5);
+        });
+        return socket;
+      },
+    }));
+    try {
+      const later = await requestSingleInstance({ id });
+      later.release();
+      expect({ other: readFileSync(taken, "utf8"), later: later.primary }).toEqual({ other: "true", later: false });
+    } finally {
+      mock.module("node:net", () => real);
+      other?.kill();
+      await other?.exited;
+      rmSync(address, { force: true });
+    }
+  }, 40_000);
 
   test.skipIf(process.platform === "win32")("where the file system makes no hard link, the first instance still takes later launches", async () => {
     const real = { ...fs };

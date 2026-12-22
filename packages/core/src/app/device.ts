@@ -227,12 +227,13 @@ export function createDeviceRequests({ request, permissions, send, report, secur
   const holds = new Map<object, KeepAliveOptions>();
   let asked = false;
   async function syncKeepAlive(): Promise<KeepAliveResult> {
-    const shown = [...holds.values()].at(-1);
     // Android 13+ shows the notification only with POST_NOTIFICATIONS; the service runs either way.
-    if (shown && !asked) {
+    if (holds.size && !asked) {
       asked = true;
       await permissions("request", ["POST_NOTIFICATIONS"]).catch(() => undefined);
     }
+    // Read once the prompt is answered: holds come, change and go while it is open.
+    const shown = [...holds.values()].at(-1);
     const command = { type: "keepAlive", requestId: crypto.randomUUID(), active: !!shown, title: shown?.title ?? "", text: shown?.text ?? "" } as const;
     const event = result<Extract<NativeEvent, { type: "keepAlive" }>>(await request(command, 10_000), "keepAlive");
     return { supported: event.supported, ...event.error ? { error: event.error } : {} };

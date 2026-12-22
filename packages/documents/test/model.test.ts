@@ -310,6 +310,19 @@ describe("document model", () => {
     expect([lstatSync(join(folder, "link.txt")).isSymbolicLink(), readFileSync(target, "utf8")]).toEqual([true, "new"]);
   });
 
+  test("writeAtomic asks `keep` once the data is ready: false leaves the file as it was and nothing beside it", async () => {
+    const { folder } = setup();
+    const path = join(folder, "kept.txt");
+    writeFileSync(path, "old");
+    const beside = readdirSync(folder);
+    let ready: string[] = [];
+    expect(await writeAtomic(path, "new", true, () => { ready = readdirSync(folder); return false; })).toBe(false);
+    expect(ready.length).toBe(beside.length + 1);
+    expect([readFileSync(path, "utf8"), readdirSync(folder)]).toEqual(["old", beside]);
+    expect(await writeAtomic(path, "new", true, () => true)).toBe(true);
+    expect(readFileSync(path, "utf8")).toBe("new");
+  });
+
   test.skipIf(process.platform !== "win32")("Windows: a saved file keeps its attributes (hidden) and creation time", async () => {
     const { folder } = setup();
     const path = join(folder, "hidden.txt");

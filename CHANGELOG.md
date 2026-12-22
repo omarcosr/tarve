@@ -2,6 +2,23 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte`, `@tarve/mcp` and the official plugins (`@tarve/plugin-*`) are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
+## Unreleased
+
+### Added
+
+- `@tarve/documents`: `writeAtomic` takes an optional `keep`, asked right before the data takes the file's place (`false` leaves the file as it is), and its promise tells whether the file was written.
+
+### Fixed
+
+- `requestSingleInstance` (Linux, macOS): two launches at once after a crashed first instance no longer both become the first instance; one could remove the socket the other had just put in the crashed one's place.
+- `app.keepAlive`: a hold released or replaced while the notification permission prompt is open no longer leaves the service on, or showing the older hold, once the prompt is answered.
+- Plugins: a call of an `async` symbol made while the last completion callback closes settles; it stayed pending forever.
+- txiki.js: `fetch` rejects a chunked body whose connection closes before its last chunk, instead of giving the part received as the whole.
+- `@tarve/documents`: an in-place autosave already under way as a question about the document opens (Close, Revert, quitting) no longer writes the file before the answer, nor after Don't Save or `close({ prompt: false })`; the changes go to the recovery file meanwhile.
+- `@tarve/mcp`: starts and restarts asked for at once share one app process; a second one was started and left running after the session ended.
+- `@tarve/plugin-camera`: a call other than `open()` and `close()` still under way as the app closes rejects with `failed`, instead of reading its result from the closed library.
+- `@tarve/plugin-audio-capture`: `open()` rejects with `closed` once the app has closed; on Android, one waiting for the microphone permission meanwhile opened a stream nothing closed.
+
 ## 0.17.3 — 2026-12-22
 
 ### Fixed
