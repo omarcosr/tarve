@@ -14,7 +14,7 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 ### Fixed
 
-- Windows: a popup menu opened right after its app activated a window (`activate()`, `show()`) no longer closes by itself at times. Activating a window pressed Alt behind the scenes, which the menu took as the user's; now it does so only when Windows refuses the foreground without it.
+- Windows: a popup menu opened right after its app activated a window (`activate()`, `show()`) no longer closes by itself. Activating a window pressed Alt behind the scenes, which the menu took as the user's; now it does so only when Windows refuses the foreground without it.
 
 ## 0.17.3 — 2026-12-22
 
