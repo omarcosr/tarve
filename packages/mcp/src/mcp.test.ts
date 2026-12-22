@@ -118,4 +118,22 @@ function describe_app(): void {
     expect(status.pid).not.toBe(before);
     expect(text(await call("inspect_tree"))).toContain("Count: 0");
   });
+
+  test("reloads asked for at once restart the app once, for both", async () => {
+    const { starts } = session.status();
+    const results = await Promise.all([call("reload"), call("reload")]);
+    expect(results.map(result => result.isError)).toEqual([undefined, undefined]);
+    const { pid } = session.status();
+    expect(results.map(result => JSON.parse(text(result)))).toMatchObject([{ connected: true, pid }, { connected: true, pid }]);
+    expect(session.status().starts).toBe(starts + 1);
+  });
 }
+
+test("a session that ends while the app restarts starts no other", async () => {
+  const session = new AppSession({ command: process.execPath, args: [fileURLToPath(new URL("./fixtures/fake-app.mjs", import.meta.url))] }, { connectTimeoutMs: 10_000 });
+  await session.start();
+  const restarted = session.restart().then(() => "started", (error: Error) => error.message);
+  await session.dispose();
+  expect(await restarted).toBe("The session has ended");
+  expect(session.status()).toMatchObject({ running: false, starts: 1 });
+});

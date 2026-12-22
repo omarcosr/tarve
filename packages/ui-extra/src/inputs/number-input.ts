@@ -1,7 +1,7 @@
 import { Icon, Input, Pressable, Row, Text, View, component, logicalArrow, renderDirection, store, theme, type Style, type VNode } from "@tarve/core";
 import { jsx } from "@tarve/core/jsx-runtime";
 import { formatLocaleNumber, parseLocaleNumber } from "./locale";
-import { FOCUS_RING, RANGE_ACTIONS, TARGET, TOUCH_TARGET, clamp, controlled, decimals, rangeAction, roundTo } from "./shared";
+import { FOCUS_RING, RANGE_ACTIONS, TARGET, TOUCH_TARGET, clamp, controlled, decimals, exact, rangeAction, roundTo } from "./shared";
 
 const c = theme.colors;
 
@@ -9,28 +9,44 @@ interface NumberRules { min?: number; max?: number; step: number; precision: num
 
 function rules(props: { min?: number; max?: number; step?: number; precision?: number }, component: string): NumberRules {
   const { min, max, step = 1 } = props;
-  const precision = props.precision ?? decimals(step);
+  // The grid runs from min (0.25 + 0.5 is no 0.8) and stops at max: values on it are shown as they are.
+  // A bound with more decimals than Intl writes (Number.EPSILON) is rounded inward instead.
+  const precision = props.precision ?? Math.max(decimals(step), Math.min(20, Math.max(decimals(min ?? 0), decimals(max ?? 0))));
   if (!Number.isFinite(step) || step <= 0 || (min !== undefined && !Number.isFinite(min)) || (max !== undefined && !Number.isFinite(max))
     || (min !== undefined && max !== undefined && max < min) || !Number.isInteger(precision) || precision < 0 || precision > 20) {
     throw new RangeError(`${component} requires step > 0, finite min ≤ max and a precision of 0–20`);
   }
-  return { min, max, step, precision };
+  return { min: inward(min, precision, 1), max: inward(max, precision, -1), step, precision };
+}
+
+/** `bound` at `precision` decimals, rounded toward the inside (`toward` 1 for a min, -1 for a max) unless only noise lies past it. */
+function inward(bound: number | undefined, precision: number, toward: 1 | -1): number | undefined {
+  if (bound === undefined) return undefined;
+  const near = roundTo(bound, precision);
+  return (near - bound) * toward >= 0 || exact(near) === exact(bound) ? near : roundTo(near + toward * 10 ** -precision, precision);
 }
 
 /** `value` rounded to `precision` as Intl writes it, and kept within min/max. */
 function settle(value: number, { min, max, precision }: NumberRules): number {
-  return roundTo(clamp(value, min ?? -Infinity, max ?? Infinity), precision);
+  return clamp(roundTo(value, precision), min ?? -Infinity, max ?? Infinity);
 }
 
-/** `from` moved `steps` steps along the step grid from `min` (0 without one), as a native spin button does. */
-function stepFrom(from: number | null, steps: number, r: NumberRules): number {
+/**
+ * `from` moved `steps` steps along the step grid from `min` (0 without one), as HTML's stepUp/stepDown
+ * do: the grid points within min/max only, and none where the bounds would turn the step back.
+ */
+function stepFrom(from: number | null, steps: number, r: NumberRules): number | undefined {
   const base = r.min ?? 0;
-  if (from === null) return settle(steps > 0 ? base : r.max ?? base, r);
-  const index = (from - base) / r.step;
-  // Off the grid, the first step lands on it (HTML's stepUp/stepDown).
-  const onGrid = Math.abs(index - Math.round(index)) < 1e-9;
-  const target = onGrid ? Math.round(index) + steps : steps > 0 ? Math.floor(index) + steps : Math.ceil(index) + steps;
-  return settle(base + target * r.step, r);
+  const last = r.max === undefined ? Infinity : Math.floor((r.max - base) / r.step + 1e-9);
+  let target = steps > 0 || r.max === undefined ? 0 : last;
+  if (from !== null) {
+    const index = (from - base) / r.step;
+    // Off the grid, the first step lands on it.
+    const onGrid = Math.abs(index - Math.round(index)) < 1e-9;
+    target = onGrid ? Math.round(index) + steps : steps > 0 ? Math.floor(index) + steps : Math.ceil(index) + steps;
+  }
+  const next = settle(base + clamp(target, r.min === undefined ? -Infinity : 0, last) * r.step, r);
+  return from !== null && (steps > 0 ? next < from : next > from) ? undefined : next;
 }
 
 function pageSteps(r: NumberRules): number {
@@ -63,7 +79,7 @@ export interface NumberInputProps {
   min?: number;
   max?: number;
   step?: number;
-  /** Decimals shown and kept; the step's without it. */
+  /** Decimals shown and kept, min and max rounded inward to them; the most of the step's, min's and max's without it. */
   precision?: number;
   /** BCP 47 tag the value is written and read in ("de-DE" takes "1.234,5"); the runtime's default without it. */
   locale?: string;
@@ -117,7 +133,8 @@ export const NumberInput = component<NumberInputProps>(initial => {
     };
     const step = (steps: number) => {
       if (disabled || readOnly) return;
-      change(stepFrom(current(), steps, r));
+      const next = stepFrom(current(), steps, r);
+      if (next !== undefined) change(next);
     };
     const invalid = state.draft !== undefined && state.draft.trim() !== "" && parseLocaleNumber(state.draft, locale) === undefined;
     const field = jsx(Input, {
@@ -202,7 +219,10 @@ export const Stepper = component<StepperProps>(initial => {
       state.own = next;
       onValueChange?.(next);
     };
-    const step = (steps: number) => set(stepFrom(value, steps, r));
+    const step = (steps: number) => {
+      const next = stepFrom(value, steps, r);
+      if (next !== undefined) set(next);
+    };
     const [decrease, increase] = props.stepLabels ?? ["Decrease", "Increase"];
     return jsx(Row, {
       gap: 4,

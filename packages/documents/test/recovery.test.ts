@@ -166,6 +166,80 @@ describe.skipIf(!nativeBuilt)("crash recovery", () => {
     expect((await run(state).docs.recoverable()).map(item => item.content)).toEqual(["wanted after all"]);
   });
 
+  for (const mode of ["recovery", "in-place"] as const) {
+    test(`${mode}: Don't Save while quitting writes the recovery file, then a quit another handler cancels: the file is written again, its own file left as it was`, async () => {
+      const root = folder();
+      const state = join(root, "state");
+      const path = join(root, "draft.txt");
+      writeFileSync(path, "saved text");
+      let writing!: () => void;
+      const written = new Promise<void>(resolve => { writing = resolve; });
+      const app = fakeApp();
+      const session = run(state, { autosave: { delay: 1000, mode }, write: content => { writing(); return content; } });
+      session.docs.attach(app.handle);
+      const doc = (await session.docs.open(path))!;
+      doc.edit("wanted after all");
+      let cancel!: () => void;
+      const cancelled = new Promise<void>(resolve => { cancel = resolve; });
+      app.handle.onQuitRequest(request => {
+        if (app.quitRequests.length !== 2) return;
+        request.preventDefault();
+        cancel();
+      });
+      // Answered while quitting's autosave writes the recovery file.
+      app.answers.messageBox.push(() => written.then(() => 1));
+      expect(app.handle.quit()).toBe(false);
+      await cancelled;
+      // Joins the autosave the cancelled quit asked for.
+      await session.docs.flush();
+      expect(readFileSync(path, "utf8")).toBe("saved text");
+      crash(session);
+      expect((await run(state).docs.recoverable()).map(item => item.content)).toEqual(["wanted after all"]);
+    });
+
+    for (const edited of [false, true]) {
+      test(`${mode}: Cancel on a later document after a Don't Save that let go of its recovery file${edited ? ", then an edit of it" : ""}: the file is written again at once, the files left as they were`, async () => {
+        const root = folder();
+        const state = join(root, "state");
+        const paths = [join(root, "one.txt"), join(root, "two.txt")] as const;
+        for (const path of paths) writeFileSync(path, "saved text");
+        let writing!: () => void;
+        const written = new Promise<void>(resolve => { writing = resolve; });
+        const app = fakeApp();
+        const session = run(state, { autosave: { delay: 1000, mode }, write: content => { if (content === "one") writing(); return content; } });
+        session.docs.attach(app.handle);
+        const one = (await session.docs.open(paths[0]))!;
+        const two = (await session.docs.open(paths[1]))!;
+        one.edit("one");
+        two.edit("two");
+        let cancel!: () => void;
+        const cancelled = new Promise<void>(resolve => { cancel = resolve; });
+        app.answers.messageBox.push(
+          // Answered while quitting's autosave writes its recovery file, which that autosave then deletes.
+          () => written.then(() => 1),
+          async () => {
+            // Joins that write, then the deletion it queues.
+            await session.docs.recoverable();
+            await nextTurn();
+            await session.docs.recoverable();
+            if (edited) one.edit("one more");
+            cancel();
+            return 2;
+          },
+        );
+        app.handle.quit();
+        await cancelled;
+        await nextTurn();
+        // Joins the recovery files the cancelled quit writes, writing none itself.
+        await session.docs.recoverable();
+        expect(app.closed).toBe(false);
+        for (const path of paths) expect(readFileSync(path, "utf8")).toBe("saved text");
+        crash(session);
+        expect((await run(state).docs.recoverable()).map(item => item.content).sort()).toEqual([edited ? "one more" : "one", "two"]);
+      });
+    }
+  }
+
   test("after a quit cancelled past a Don't Save, the session's end and the app's close keep both documents", async () => {
     const state = join(folder(), "state");
     const app = fakeApp();

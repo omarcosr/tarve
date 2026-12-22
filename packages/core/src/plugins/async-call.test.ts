@@ -3,7 +3,7 @@ import { openPluginLibrary, PluginFfiUnsupportedError, type FfiSymbol, type FfiT
 import { asyncCallbackOpen, asyncQueue } from "./async-call";
 import { pointerFunction, type PointerReturnValue } from "./pointer";
 import { nativePath } from "../bridge/runtime";
-import { threadsafeNative } from "../threadsafe";
+import { threadsafeCallback, threadsafeNative } from "../threadsafe";
 
 // Async symbols call through tarve_native, as pointerFunction does (see pointer.test.ts).
 const hasNative = (() => { try { nativePath(); return true; } catch { return false; } })();
@@ -194,6 +194,27 @@ describe.skipIf(!hasNative)("async plugin symbols", () => {
     expect(await lib.symbols.strlen(text("ok"))).toBe(2n);
     await tick();
     expect(asyncCallbackOpen()).toBe(false);
+    lib.close();
+  });
+
+  test("a call made by a callback that runs as the idle completion callback closes still settles", async () => {
+    const lib = openPluginLibrary(crt, { strlen: { args: ["buffer"], returns: "u64", async: true } });
+    let made: Promise<unknown> | undefined;
+    const notify = threadsafeCallback(() => { made ??= lib.symbols.strlen(text("late")); });
+    const ring = pointerFunction(notify.pointer, { args: [], returns: "i32" });
+    const native = threadsafeNative() as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const close = native.tarve_threadsafe_close!;
+    // Native code calls `notify` as the idle completion callback closes: that close runs it.
+    native.tarve_threadsafe_close = pointer => { ring(); return close(pointer); };
+    try {
+      expect(await lib.symbols.strlen(text("ok"))).toBe(2n);
+      while (asyncCallbackOpen() && !made) await tick();
+    } finally {
+      native.tarve_threadsafe_close = close;
+    }
+    expect(made).toBeDefined();
+    expect(await Promise.race([made, new Promise(resolve => setTimeout(resolve, 2000, "never settled"))])).toBe(4n);
+    notify.close();
     lib.close();
   });
 

@@ -367,8 +367,11 @@ export class GamepadHub {
     }
     this.slots.sort((a, b) => a.index - b.index);
     if (events.some(event => event.type !== "input")) this.syncDpadKeys();
+    // Those subscribing from a listener heard this frame's pads as they are now, from subscribe.
+    let subscribers: Subscriber[] | undefined;
     for (const event of events) {
-      for (const subscriber of [...this.subscribers]) {
+      for (const subscriber of subscribers ??= [...this.subscribers]) {
+        if (!this.subscribers.has(subscriber)) continue;
         const gamepad = this.snapshot(event.slot, subscriber.options);
         if (event.type !== "input") {
           this.deliver(subscriber, { type: event.type, gamepad });

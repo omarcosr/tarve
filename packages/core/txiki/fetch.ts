@@ -153,7 +153,9 @@ async function request(url: URL, method: string, headers: Headers, body: Uint8Ar
           if (finished) { controller.close(); return; }
           if (chunked) {
             if (chunkLeft === 0) {
-              const size = parseInt((await race(reader.line())) ?? "0", 16);
+              const line = await race(reader.line());
+              if (line === undefined) throw new TypeError("fetch failed: connection closed before the last chunk");
+              const size = parseInt(line, 16);
               if (!size) { finish(); controller.close(); return; }
               chunkLeft = size;
             }

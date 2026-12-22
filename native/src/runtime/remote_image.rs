@@ -36,7 +36,7 @@ impl App {
         let events = self.tree.take_layout_events();
         self.emit(events);
         for message in self.tree.warnings.drain(..) {
-            self.events.push(error(message));
+            self.events.push(nonfatal_error(message));
         }
         if self.tree.dirty.paint {
             self.redraw();

@@ -26,7 +26,7 @@ import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationComm
 import { createTrayController, type TrayHandle, type TrayOptions } from "./app/tray";
 import { createMenuBarController, prepareMenu, toNative as toNativeMenu, withMenuBar, type MenuBarItem, type MenuBarOptions } from "./app/menu-bar";
 import { onToastsChange, withToasts } from "./toast";
-import { onStoreChange, trackStoreReads, type StoreReads } from "./store";
+import { flushStoreChanges, onStoreChange, storeChangesPending, trackStoreReads, type StoreReads } from "./store";
 import { AppMenuBar, isMenuRole, menuBarState } from "./menu-bar";
 import { renderRequested, takeFocusRequest, withRenderScope } from "./render-scope";
 import { abandonOwners, commitOwners, disposeOwners, ownerFailed, type LifecycleHost } from "./lifecycle";
@@ -389,6 +389,10 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** The window's content size, from the root's size reports; breakpoint styles read it. */
   let viewport: { width: number; height: number } | undefined;
   let queued = false;
+  /** The view is compiling for a render. */
+  let compiling = false;
+  /** Commands `sendAfterRender` holds, in the order made, for the render or signal flush pending when they were made. */
+  let waiting: NativeCommand[] | undefined;
   /** Update commands sent by renders and signal flushes: an update answers a held input. */
   let updatesSent = 0;
   /** Promises returned by the handlers of the held event being dispatched (`answerHeldInput`). */
@@ -752,7 +756,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** Each scroll area around node `id`, innermost first, scrolls as far as it takes to show it. */
   function scrollIntoView(id: string, options: ScrollIntoViewOptions = {}): void {
     if (ended || closing) return;
-    if (queued) renderQueued();
+    renderPending();
     const root = committed?.document.root;
     const areas = root && scrollAreasAround(root, id);
     if (!areas?.length) return;
@@ -886,6 +890,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       flushSignalValues();
     } finally {
       answerHeld();
+      sendWaiting();
     }
   }
 
@@ -1013,6 +1018,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       renderQueuedUpdate();
     } finally {
       answerHeld();
+      sendWaiting();
     }
   }
 
@@ -1027,7 +1033,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
 
     let next: CompiledTree;
     try {
-      next = jsStats.render.time(compileView);
+      compiling = true;
+      try { next = jsStats.render.time(compileView); } finally { compiling = false; }
       if (committed.document.window.decorations !== next.document.window.decorations) {
         throw new Error("Adding or removing TitleBar after the native window has been created is not supported. Recreate the Window instead.");
       }
@@ -1085,18 +1092,39 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     syncBindings(next);
     syncMedia(requestedFocus);
     jsStats.update.push(performance.now() - updateStarted);
+    // Before the instances mount: what their onMount sends comes after.
+    sendWaiting();
     commitLifecycle(next.refs);
     noteUpdate();
   }
 
   /**
-   * Sends a command that targets nodes after the render already queued by
-   * `update()`: `update(); focus("new-field")` must find the field it adds.
+   * Sends a command that targets nodes after what the changes made so far send (`update()`, a
+   * store write, signals): `state.editing = true; focus("new-field")` must find the field it adds.
    */
   function sendAfterRender(command: NativeCommand): void {
-    if (!queued) { sendPublic(command); return; }
-    // The render's microtask was queued first, so this one runs after it.
-    queueMicrotask(() => { if (!ended) sendPublic(command); });
+    // A store write queues its render only once the store notifies.
+    if (storeChangesPending) flushStoreChanges();
+    if (waiting === undefined && !queued && !signalFlushQueued) { sendPublic(command); return; }
+    (waiting ??= []).push(command);
+  }
+
+  /** Sends the commands `sendAfterRender` holds once nothing sent before them is left to send. */
+  function sendWaiting(): void {
+    if (waiting === undefined || queued || signalFlushQueued) return;
+    const commands = waiting;
+    waiting = undefined;
+    for (const command of commands) sendInternal(command, { source: "bridge", event: command.type });
+  }
+
+  /** Sends what the changes and calls made so far send now, for a read of native state that must find it. */
+  function renderPending(): void {
+    // Read while the view compiles, native's state is the one before this render: none runs inside it.
+    if (compiling) return;
+    if (storeChangesPending) flushStoreChanges();
+    if (signalFlushQueued) flushSignals();
+    if (queued) renderQueued();
+    sendWaiting();
   }
 
   async function flushQueuedUpdate(): Promise<void> {
@@ -1253,7 +1281,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** `getImageData`: the canvas's calls so far go first, then native answers with its pixels. */
   function readCanvas(id: string, x: number, y: number, width: number, height: number): Uint8Array {
     if (ended || closing || !bridge.requestSync) throw new Error("getImageData needs a running app whose bridge answers synchronously");
-    if (queued) renderQueued();
+    renderPending();
     commitCanvas(id);
     const event = perf.sync(() => bridge.requestSync!({ type: "canvasRead", requestId: crypto.randomUUID(), id, x, y, width, height }, started ? 1000 : 5000));
     if (event?.type !== "canvasPixels") throw new Error(`getImageData: canvas "${id}" did not answer`);
@@ -1577,6 +1605,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     }
     perf.count(event.type);
     const held = event.held === true;
+    // A handler's `app.flush()` or `app.layout()` sends the update that answers its input.
+    const sentBefore = updatesSent;
     if (held) heldPromises = [];
     try {
       dispatchNativeEvent(event);
@@ -1594,7 +1624,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     if (held) {
       const promises = heldPromises!;
       heldPromises = undefined;
-      answerHeldInput(promises, event.heldAt);
+      answerHeldInput(promises, event.heldAt, sentBefore);
     }
   }
 
@@ -1608,11 +1638,11 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
    * A newer held input replaces this one's answer, and one past native's hold is not sent:
    * it would end a later input's hold early.
    */
-  function answerHeldInput(promises: PromiseLike<unknown>[], heldAt: number | undefined): void {
+  function answerHeldInput(promises: PromiseLike<unknown>[], heldAt: number | undefined, sent: number): void {
     const now = performance.now();
     const age = heldAt === undefined ? 0 : Math.max(0, Date.now() - heldAt);
     const answer = {
-      sent: updatesSent, running: promises.length, expires: now + HELD_ANSWER_MS,
+      sent, running: promises.length, expires: now + HELD_ANSWER_MS,
       waitsUntil: now + Math.max(0, HELD_PROMISE_MS - age),
     };
     heldAnswer = answer;
@@ -1651,7 +1681,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
   /** `app.layoutAsync`; with `detail` (the inspector's), each box also carries what its overlays draw. */
   async function requestLayout(ids: string[], detail?: boolean): Promise<Record<string, LayoutBox> | undefined> {
     if (ended || closing) return undefined;
-    if (queued) renderQueued();
+    renderPending();
     try {
       const event = await requests.request({ type: "layout", ids, requestId: crypto.randomUUID(), ...(detail ? { detail } : {}) });
       return event.type === "layout" ? event.boxes : undefined;
@@ -1678,7 +1708,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     layout(ids: string[]): Record<string, LayoutBox> | undefined {
       if (ended || closing || !bridge.requestSync) return undefined;
-      if (queued) renderQueued();
+      renderPending();
       try {
         // Startup can wait for the window and graphics device to come up.
         const event = perf.sync(() => bridge.requestSync!({ type: "layout", ids, requestId: crypto.randomUUID() }, started ? 1000 : 5000));
@@ -1691,6 +1721,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     layoutAsync: requestLayout,
     textSelection(): { id: string; anchor: number; focus: number } | undefined {
       if (ended || closing || !bridge.requestSync) return undefined;
+      renderPending();
       try {
         const event = perf.sync(() => bridge.requestSync!({ type: "selection", requestId: crypto.randomUUID() }, 1000));
         return event?.type === "selection" && event.target !== null ? { id: event.target, anchor: event.anchor, focus: event.focus } : undefined;
@@ -1704,7 +1735,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
       const selection = (): TextSelectionRange | null => {
         if (ended || closing || !bridge.requestSync) return null;
         // A field an update just added or changed is native's only once that update is sent.
-        if (queued) renderQueued();
+        renderPending();
         try {
           const event = perf.sync(() => bridge.requestSync!({ type: "selection", id, requestId: crypto.randomUUID() }, 1000));
           return event?.type === "selection" && event.start !== undefined && event.end !== undefined
@@ -2189,6 +2220,8 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
     },
     debug(command: DiagnosticInput): void {
       if (!options.debug) throw new Error("Enable debug to use diagnostic input/resize");
+      // `focus(id)` then typed text must type into that node.
+      if (waiting) renderPending();
       sendPublic(command);
     },
     remount(nextView: () => VNode): void {

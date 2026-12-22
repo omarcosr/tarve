@@ -30,6 +30,8 @@ export interface SensorsHost {
   requestPermissions(names: readonly string[]): Promise<Record<string, PermissionState>>;
   /** `app.onLifecycleChange`: the app's lifecycle right after the call, then each change. */
   onLifecycleChange(listener: (state: AppLifecycleState) => void): () => void;
+  /** A listener threw outside a library event (`app.reportError`). */
+  report(error: unknown): void;
 }
 
 /** The plugin's options (`createSensorsPlugin`). */
@@ -59,6 +61,8 @@ interface Entry {
   readonly listener: (readings: readonly SensorReadings[SensorKind][]) => void;
   readonly onError: ((error: Error) => void) | undefined;
   active: boolean;
+  /** Batches that came before subscribe answered, until handed over. */
+  held: Batch[] | undefined;
 }
 
 type Batch = ReturnType<typeof decodeBatch>[number];
@@ -80,6 +84,18 @@ export function createSensors(host: SensorsHost, background: NonNullable<Sensors
     entry.listener(readings);
   };
 
+  /** Hands over `entry`'s held batches, each as `onReadings` does; the first error, after all. */
+  const deliverHeld = (entry: Entry): unknown => {
+    const held = entry.held!;
+    entry.held = undefined;
+    let failure: unknown;
+    for (const batch of held) {
+      if (!entry.active) break;
+      try { deliver(entry, batch); } catch (error) { failure ??= error; }
+    }
+    return failure;
+  };
+
   const onReadings = (data: Uint8Array) => {
     let failure: unknown;
     for (const batch of decodeBatch(data)) {
@@ -87,6 +103,12 @@ export function createSensors(host: SensorsHost, background: NonNullable<Sensors
       if (!entry) {
         if (batch.id > lastId) early.set(batch.id, [...early.get(batch.id) ?? [], batch]);
         continue;
+      }
+      // Events come after the caller's code that awaited subscribe, as the timer does.
+      if (entry.held) {
+        const failed = deliverHeld(entry);
+        failure ??= failed;
+        if (!entry.active) continue;
       }
       // One listener's error does not cost the others their readings.
       try { deliver(entry, batch); } catch (error) { failure ??= error; }
@@ -178,7 +200,7 @@ export function createSensors(host: SensorsHost, background: NonNullable<Sensors
       if (typeof answer === "string") throw new SensorError(kind, answer);
       const id = answer;
       lastId = Math.max(lastId, id);
-      const entry: Entry = { kind, listener: listener as Entry["listener"], onError: errorListener, active: true };
+      const entry: Entry = { kind, listener: listener as Entry["listener"], onError: errorListener, active: true, held: undefined };
       if (closed) {
         void lib.unsubscribe(id).catch(() => undefined);
         throw new Error("@tarve/plugin-sensors: the app has closed");
@@ -193,8 +215,15 @@ export function createSensors(host: SensorsHost, background: NonNullable<Sensors
       entries.set(id, entry);
       const waiting = early.get(id);
       early.delete(id);
-      // Readings that came before the id: once the caller has its subscription, like any later batch.
-      if (waiting) setTimeout(() => { if (entry.active) for (const batch of waiting) deliver(entry, batch); }, 0);
+      // Readings that came before the id: once the caller has its subscription, or with the next batch.
+      if (waiting) {
+        entry.held = waiting;
+        setTimeout(() => {
+          if (!entry.held) return;
+          const failure = deliverHeld(entry);
+          if (failure !== undefined) host.report(failure);
+        }, 0);
+      }
       return {
         kind,
         get active() { return entry.active; },

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { Gate, THRESHOLDS, median, medianRange, regressed, settledVerdict, type Cell, type Problem, type Row } from "./bench-gate";
+import { Gate, THRESHOLDS, balancedMedian, firstSide, medianRange, regressed, settledVerdict, type Cell, type Positions, type Problem, type Row } from "./bench-gate";
 
 describe("medianRange", () => {
   test("bounds the median of the remaining rounds by the seen order statistics", () => {
@@ -22,37 +22,46 @@ function random(seed: number): () => number {
   return () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
 }
 
+/** `side`'s values of rounds 1, 2, …, by its position in each round. */
+const positions = (side: "base" | "head", values: number[]): Positions => ({
+  first: values.filter((_, index) => firstSide(index + 1) === side),
+  second: values.filter((_, index) => firstSide(index + 1) !== side),
+});
+
 describe("settledVerdict", () => {
   test("a settled verdict is the one every completion of the rounds gives", () => {
     const next = random(7);
     const threshold = { key: "x", label: "x", unit: "", percent: 10, least: 2 };
     // Few distinct values, so ties and exact threshold hits happen; completions include the extremes.
     const value = () => [0, 9, 10, 11, 12, 13, 20, 1000][Math.floor(next() * 8)]!;
+    const verdictOf = (base: number[], head: number[]) => regressed(balancedMedian(positions("base", base)), balancedMedian(positions("head", head)), threshold);
     let settled = 0;
     for (let trial = 0; trial < 4000; trial++) {
-      const rounds = [5, 6, 7, 9][trial % 4]!;
+      const rounds = [2, 5, 6, 7, 9][trial % 5]!;
       const seen = 1 + Math.floor(next() * rounds);
       const base = Array.from({ length: seen }, value), head = Array.from({ length: seen }, value);
-      const verdict = settledVerdict(base, head, rounds, threshold);
-      if (seen === rounds) expect(verdict).toBe(regressed(median(base), median(head), threshold));
+      const verdict = settledVerdict(positions("base", base), positions("head", head), rounds, threshold);
+      if (seen === rounds) expect(verdict).toBe(verdictOf(base, head));
       if (verdict === undefined) continue;
       settled++;
       const fill = (values: number[], next: () => number) => [...values, ...Array.from({ length: rounds - seen }, next)];
       for (const [low, high] of [[0, 1e9], [1e9, 0]] as const) {
-        expect(regressed(median(fill(base, () => low)), median(fill(head, () => high)), threshold)).toBe(verdict);
+        expect(verdictOf(fill(base, () => low), fill(head, () => high))).toBe(verdict);
       }
       for (let completion = 0; completion < 20; completion++) {
-        expect(regressed(median(fill(base, value)), median(fill(head, value)), threshold)).toBe(verdict);
+        expect(verdictOf(fill(base, value), fill(head, value))).toBe(verdict);
       }
     }
     expect(settled).toBeGreaterThan(1000);
   });
 
   test("any increase of a zero-tolerance metric is a regression", () => {
-    const threads = THRESHOLDS.find(threshold => threshold.key === "threads")!;
-    expect(settledVerdict([24, 24, 24, 24, 24], [24, 24, 24, 24, 24], 9, threads)).toBe(false);
-    expect(settledVerdict([24, 24, 24, 24, 24], [25, 25, 25, 25, 25], 9, threads)).toBe(true);
-    expect(settledVerdict([24, 24, 24, 24], [24, 24, 24, 24], 9, threads)).toBeUndefined();
+    const frames = THRESHOLDS.find(threshold => threshold.key === "idleFrames")!;
+    const six = (value: number) => Array.from({ length: 6 }, () => value);
+    expect(settledVerdict(positions("base", six(0)), positions("head", six(0)), 9, frames)).toBe(false);
+    expect(settledVerdict(positions("base", six(0)), positions("head", six(1)), 9, frames)).toBe(true);
+    // After 5 of 9 rounds the PR has run second only twice of 4: its median there is still open.
+    expect(settledVerdict(positions("base", six(0).slice(1)), positions("head", six(0).slice(1)), 9, frames)).toBeUndefined();
   });
 });
 
@@ -132,8 +141,28 @@ describe("Gate", () => {
     expect(settling.used.get("fixed · cpu")).toBeLessThan(9);
   });
 
-  test("ROUNDS must be a positive integer", () => {
-    for (const rounds of [0, -1, 2.5, Number.NaN]) expect(() => new Gate(cells, names, rounds)).toThrow("ROUNDS must be a positive integer");
+  test("ROUNDS must be an integer of at least 2", () => {
+    for (const rounds of [0, 1, -1, 2.5, Number.NaN]) expect(() => new Gate(cells, names, rounds)).toThrow("ROUNDS must be an integer of at least 2");
+  });
+
+  /** The problems of a 9-round gate whose runs measure `firstFrameMs(side, ran first in its round)` and 1 for every other metric. */
+  function firstFrameProblems(firstFrameMs: (side: "base" | "head", first: boolean) => number): string[] {
+    const gate = new Gate(cells, names, 9);
+    for (let index = 0; index <= 9; index++) {
+      const rows = (["base", "head"] as const).map((side): Row => ({ ...row(names[side]), firstFrameMs: firstFrameMs(side, firstSide(index) === side) }));
+      gate.add(index, gate.active(index), rows);
+      gate.addProbes(index, gate.probed(index), rows.filter(row => row.exe === names.head));
+    }
+    return gate.report().problems.map(problem => problem.text);
+  }
+
+  test("the run that comes first in a round being slower fails neither build", () => {
+    // CI, fixed scene: a first frame of about 390 ms as the first run of a round, 300 ms as the second, on both builds.
+    expect(firstFrameProblems((_, first) => first ? 390 : 300)).toEqual([]);
+  });
+
+  test("a PR slower in both positions still fails", () => {
+    expect(firstFrameProblems((side, first) => (first ? 390 : 300) * (side === "head" ? 1.2 : 1))).toEqual([expect.stringContaining("first frame")]);
   });
 });
 
@@ -159,7 +188,7 @@ describe("thresholds", () => {
       ["minWsMb", "working set (minimized)", 170, 180],
       ["gpuMb", "GPU memory", 55, 66],
       ["minThreads", "threads (minimized)", 43, 45],
-      ["handles", "handles", 402, 406],
+      ["handles", "handles", 402, 407],
     ];
     for (const [key, label, base, head] of changes) {
       expect(regressions([cell("components")], { [key]: base }, { [key]: head })).toEqual([`components · auto: ${label}`]);
@@ -170,7 +199,7 @@ describe("thresholds", () => {
   test("a scene's own thresholds apply to that scene only", () => {
     // Above the defaults, within the images and vlist-100k thresholds.
     const base = { wsPeakMb: 200, minPrivateMb: 300, idleCpuPct: 0.34, minCpuPct: 0.34, busyCpuPct: 30 };
-    const head = { wsPeakMb: 210, minPrivateMb: 310, idleCpuPct: 2.04, minCpuPct: 2.04, busyCpuPct: 38 };
+    const head = { wsPeakMb: 210, minPrivateMb: 315, idleCpuPct: 2.04, minCpuPct: 2.04, busyCpuPct: 38 };
     expect(regressions([cell("images"), cell("vlist-100k"), cell("components")], base, head)).toEqual([
       "components · auto: busy CPU (scroll + hover)", "components · auto: idle CPU", "components · auto: minimized CPU",
       "components · auto: peak working set", "components · auto: private memory (minimized)",

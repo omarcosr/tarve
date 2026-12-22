@@ -59,6 +59,8 @@ function changed(target: object, key: PropertyKey, keysToo = false): void {
 }
 
 function flush(): void {
+  // Already run by `flushStoreChanges`.
+  if (!scheduled) return;
   scheduled = false;
   const all = overflow;
   let devRan = false;
@@ -117,6 +119,13 @@ export function onStoreChange(listener: () => void, reads?: StoreReads, dev = fa
   if (dev) devListeners++;
   return () => { if (listeners.delete(entry) && dev) devListeners--; };
 }
+
+/** Notifies the listeners now of the changes still waiting for their microtask: `app.layout()` measures what a write just before it shows. */
+export function flushStoreChanges(): void {
+  flush();
+}
+/** Whether changes wait for their notification: read before `flushStoreChanges()`, it costs a hot caller less than the call. */
+export { scheduled as storeChangesPending };
 
 /** Runs `read` recording the store data it reads into `reads` (added to what earlier calls recorded). */
 export function trackStoreReads<T>(reads: StoreReads, read: () => T): T {

@@ -84,6 +84,9 @@ export class AppSession {
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
   private connected: Promise<void> | undefined;
+  /** The start or restart under way until its process is spawned: callers meanwhile share it, so only one app starts. */
+  private launching: Promise<void> | undefined;
+  private disposed = false;
   private connectWaiter: { resolve(): void; reject(error: Error): void } | undefined;
   private readonly eventLog: Ring<AppEvent>;
   private readonly logLog: Ring<LogLine>;
@@ -190,9 +193,24 @@ export class AppSession {
   }
 
   /** Starts the app (when it is not running) and resolves once it has connected. */
-  async start(): Promise<void> {
-    if (this.connected && this.status().running) return this.connected;
-    await this.listen();
+  start(): Promise<void> {
+    if (!this.launching && this.connected && this.status().running) return this.connected;
+    return this.launching ??= this.spawnApp(false);
+  }
+
+  /** Spawns the app, `stopFirst` once the running one stopped; resolves once it has connected. */
+  private async spawnApp(stopFirst: boolean): Promise<void> {
+    try {
+      if (stopFirst) await this.stop();
+      await this.listen();
+      if (this.disposed) throw new Error("The session has ended");
+      return this.spawnProcess();
+    } finally {
+      this.launching = undefined;
+    }
+  }
+
+  private spawnProcess(): Promise<void> {
     this.starts++;
     this.exitCode = undefined;
     const { command, args, cwd, env } = this.launch;
@@ -273,14 +291,13 @@ export class AppSession {
     }
   }
 
-  async restart(): Promise<void> {
-    await this.stop();
-    this.connected = undefined;
-    return this.start();
+  restart(): Promise<void> {
+    return this.launching ??= this.spawnApp(true);
   }
 
   /** Stops the app and removes the socket and screenshots. */
   async dispose(): Promise<void> {
+    this.disposed = true;
     await this.stop();
     this.socket?.destroy();
     await new Promise<void>(resolve => this.server ? this.server.close(() => resolve()) : resolve());

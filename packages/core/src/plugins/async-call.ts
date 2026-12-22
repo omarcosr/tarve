@@ -41,8 +41,11 @@ function releaseWhenIdle(): void {
   if (pending.size) return;
   setTimeout(() => {
     if (pending.size || !completion) return;
-    completion.close();
+    const idle = completion;
+    // Forgotten first: closing runs the calls queued for other callbacks, and an async call one of
+    // them makes needs a callback that stays open for its answer.
     completion = undefined;
+    idle.close();
   }, 0);
 }
 

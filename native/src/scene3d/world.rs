@@ -2253,6 +2253,12 @@ impl World {
         std::mem::take(&mut self.events)
     }
 
+    /// Whether its last frame left pipelines or files on the way.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> bool {
+        self.busy
+    }
+
     /// The Bevy world (tests).
     #[cfg(test)]
     pub(crate) fn bevy_world(&mut self) -> &mut bevy::prelude::World {

@@ -158,6 +158,80 @@ describe("LottiePlayer", () => {
     expect(back.drawn.at(-1)).toBe(0);
   });
 
+  test("reversed between the segment's last frame and its end, or forward again before its start, each callback draws the next frame", () => {
+    const back = setup();
+    back.player.play();
+    back.player.seek(58);
+    back.clock.advance();
+    // The callback for frame 59 comes half a frame late: frame 59.5, which still shows 59.
+    back.clock.skip(50);
+    back.clock.advance();
+    expect(back.drawn.at(-1)).toBe(59);
+    back.player.setDirection(-1);
+    back.clock.advance();
+    const backCalls = back.clock.calls;
+    back.clock.advance(2100);
+    // One callback per frame drawn, 58 down to 0, and the one that completes on frame 0.
+    expect(back.drawn.slice(back.drawn.indexOf(59) + 1)).toEqual(Array.from({ length: 59 }, (_, index) => 58 - index));
+    expect(back.clock.calls - backCalls).toBe(60);
+    expect(back.completed()).toBe(1);
+    expect(back.player.frame).toBe(0);
+
+    const forward = setup({ direction: -1 });
+    forward.player.play();
+    forward.player.seek(1);
+    forward.clock.advance();
+    // Frame -0.5, which still shows 0.
+    forward.clock.skip(50);
+    forward.clock.advance();
+    expect(forward.drawn.at(-1)).toBe(0);
+    forward.player.setDirection(1);
+    forward.clock.advance();
+    const forwardCalls = forward.clock.calls;
+    forward.clock.advance(2100);
+    expect(forward.drawn.slice(forward.drawn.lastIndexOf(0) + 1)).toEqual(Array.from({ length: 59 }, (_, index) => index + 1));
+    expect(forward.clock.calls - forwardCalls).toBe(60);
+    expect(forward.completed()).toBe(1);
+    expect(forward.player.frame).toBe(59);
+  });
+
+  test("a seek or a speed change while playing goes on from where playback was at that moment", () => {
+    const { clock, player } = setup();
+    player.play();
+    player.seek(58);
+    clock.advance();
+    clock.skip(50);
+    clock.advance();
+    player.setDirection(-1);
+    clock.advance();
+    // Frame 59.5 backwards: 59 shows until frame 58, 50 ms away, with no callback before.
+    clock.skip(40);
+    player.seek(30);
+    clock.advance();
+    expect(player.frame).toBe(30);
+    clock.skip(20);
+    player.setSpeed(2);
+    clock.advance();
+    // 20 ms at 30 frames a second, back from 30.
+    expect(player.frame).toBeCloseTo(29.4, 6);
+  });
+
+  test("a seek while the callback is late keeps the loops played before it", () => {
+    const { clock, player, loops, completed } = setup({ loop: 2 });
+    player.play();
+    clock.advance(100);
+    // The window covered: 4.6 s pass with no callback, past the end twice.
+    clock.skip(4500);
+    player.seek(10);
+    clock.advance(1600);
+    expect(loops).toEqual([2]);
+    expect(completed()).toBe(0);
+    // The last play, from frame 10: 50 frames.
+    clock.advance(100);
+    expect(completed()).toBe(1);
+    expect(player.frame).toBe(59);
+  });
+
   test("a segment by frames or by marker bounds playback, progress and seeking", () => {
     const { clock, player, drawn, completed } = setup({ segment: "outro" });
     clock.advance();

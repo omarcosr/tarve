@@ -12,6 +12,7 @@ import { nativePath } from "../packages/core/src/bridge/runtime";
 import { runNode } from "../packages/core/node-dev";
 import { buildTxiki } from "../packages/core/txiki-build";
 import { scenarios } from "../packages/update-ui/test/scenarios";
+import { removeDirectory } from "./remove-directory";
 
 const root = resolve(import.meta.dirname, "..");
 const tests = join(root, "packages/update-ui/test");
@@ -40,7 +41,7 @@ try {
     for (const result of report.results) if (result.error) failures.push(`txiki.js: "${result.name}": ${result.error}`);
   }
 } finally {
-  rmSync(work, { recursive: true, force: true });
+  await removeDirectory(work);
 }
 
 if (failures.length) {

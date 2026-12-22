@@ -23,7 +23,8 @@ export interface ShareReceiver {
 }
 
 export function createShareReceiver(report: (error: unknown) => void): ShareReceiver {
-  const listeners = new Set<ShareReceivedListener>();
+  // Each listener's latest subscription: only its replay of the launch's shares runs.
+  const listeners = new Map<ShareReceivedListener, object>();
   /** The launch's shares, replayed to listeners added after they came. */
   const launched: SharedContent[] = [];
   let disposed = false;
@@ -33,10 +34,11 @@ export function createShareReceiver(report: (error: unknown) => void): ShareRece
   return {
     onShareReceived(listener) {
       if (typeof listener !== "function") throw new TypeError("onShareReceived: listener must be a function");
-      listeners.add(listener);
+      const subscription = {};
+      listeners.set(listener, subscription);
       const replay = [...launched];
       queueMicrotask(() => {
-        for (const content of replay) if (!disposed && listeners.has(listener)) call(listener, content, true);
+        for (const content of replay) if (!disposed && listeners.get(listener) === subscription) call(listener, content, true);
       });
       return () => { listeners.delete(listener); };
     },
@@ -47,7 +49,7 @@ export function createShareReceiver(report: (error: unknown) => void): ShareRece
         ...event.text !== undefined ? { text: event.text } : {}, ...event.subject !== undefined ? { subject: event.subject } : {},
       };
       if (event.initial) launched.push(content);
-      for (const listener of [...listeners]) call(listener, content, event.initial);
+      for (const listener of [...listeners.keys()]) call(listener, content, event.initial);
     },
     dispose() {
       disposed = true;

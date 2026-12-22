@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { nativePath } from "../packages/core/src/bridge/runtime";
 import { runNode } from "../packages/core/node-dev";
 import { buildTxiki } from "../packages/core/txiki-build";
+import { removeDirectory } from "./remove-directory";
 
 const root = resolve(import.meta.dirname, "..");
 const tests = join(root, "packages/ui-extra/test");
@@ -46,7 +47,7 @@ try {
     }
   }
 } finally {
-  rmSync(work, { recursive: true, force: true });
+  await removeDirectory(work);
 }
 
 if (failures.length > 0) {

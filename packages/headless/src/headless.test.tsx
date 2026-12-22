@@ -3,9 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, type MotionEasing, type RgbaImage, type Style, type TextSelectionRange } from "@tarve/core";
+import { Button, Card, Code, Column, Image, Input, Markdown, OffscreenCanvas, Pressable, Row, Spinner, Svg, Text, View, Window, createApp, createImageBitmap, darkTheme, lightTheme, memo, readPngRgba, signal, store, viewport, type MotionEasing, type RgbaImage, type Style, type TextSelectionRange } from "@tarve/core";
 import { installClock } from "@tarve/test";
-import { createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
+import { HeadlessBridge, createHeadlessApp, createHeadlessTestRenderer, loadHeadlessRuntime, matchImageSnapshot, renderToPng, renderToRgba } from "./index";
 
 const snapshots = resolve(import.meta.dirname, "../__snapshots__");
 
@@ -1315,6 +1315,15 @@ describe("app lifecycle headless", () => {
     await app.bridge.endSession("logoff");
     expect(saved).toEqual(["logoff"]);
     await app.closed;
+  });
+
+  test("an app closed in the turn it was created leaves core the default environment", async () => {
+    await loadHeadlessRuntime();
+    const bridge = new HeadlessBridge({ environment: { fontScale: 2, reducedMotion: true, pointer: "coarse" } });
+    const app = createApp(() => <Window width={120} height={60}><Text>brief</Text></Window>, { bridge });
+    app.close();
+    await app.closed;
+    expect(viewport()).toMatchObject({ fontScale: 1, reducedMotion: false, pointer: "fine" });
   });
 });
 

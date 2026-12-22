@@ -51,6 +51,7 @@ function harness(script: Script = {}) {
   const lifecycleListeners = new Set<(state: AppLifecycleState) => void>();
   let lifecycle = script.lifecycle ?? "active";
   const calls: string[] = [];
+  const reports: unknown[] = [];
   const answers = [...script.answers ?? []];
   let opens = 0;
   const native: SensorsNative = {
@@ -85,10 +86,11 @@ function harness(script: Script = {}) {
       queueMicrotask(() => { if (lifecycleListeners.has(listener)) listener(lifecycle); });
       return () => { lifecycleListeners.delete(listener); };
     },
+    report(error) { reports.push(error); },
   };
   const sensors = createSensors(host, script.background);
   return {
-    sensors, calls,
+    sensors, calls, reports,
     opens: () => opens,
     emit: (channel: string, data: Uint8Array) => listeners.get(channel)!(data),
     listening: () => [...listeners.keys()],
@@ -185,6 +187,65 @@ describe("@tarve/plugin-sensors over its native library", () => {
     expect(subscription.active).toBe(false);
     emit("sensors.readings", batch([3, [[2, 20]]]));
     expect(seen).toEqual([10]);
+  });
+
+  test("a batch that comes after subscribe resolved waits for the ones that came before it", async () => {
+    const { sensors, emit } = harness({ answers: [3] });
+    const seen: number[] = [];
+    const pending = sensors.subscribe("light", readings => { seen.push(...readings.map(reading => reading.illuminance)); });
+    emit("sensors.readings", batch([3, [[1, 10]]]));
+    await pending;
+    emit("sensors.readings", batch([3, [[2, 20]]]));
+    // Timers of one delay run in the order set: this one after the plugin's.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(seen).toEqual([10, 20]);
+    emit("sensors.readings", batch([3, [[3, 30]]]));
+    expect(seen).toEqual([10, 20, 30]);
+  });
+
+  test("readings held for subscribe's answer still reach a listener unsubscribed before the next timer, if a batch came after them", async () => {
+    const { sensors, emit } = harness({ answers: [3] });
+    const seen: number[] = [];
+    const pending = sensors.subscribe("light", readings => { seen.push(...readings.map(reading => reading.illuminance)); });
+    emit("sensors.readings", batch([3, [[1, 10]]]));
+    const subscription = await pending;
+    emit("sensors.readings", batch([3, [[2, 20]]]));
+    await subscription.unsubscribe();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(seen).toEqual([10, 20]);
+  });
+
+  test("a listener throwing on a held batch is reported like any other, and the batches after it still arrive", async () => {
+    const { sensors, emit } = harness({ answers: [3] });
+    const seen: number[] = [];
+    const pending = sensors.subscribe("light", readings => {
+      const value = readings[0]!.illuminance;
+      seen.push(value);
+      if (value === 10) throw new Error("listener failed on 10");
+    });
+    emit("sensors.readings", batch([3, [[1, 10]]]));
+    await pending;
+    expect(() => emit("sensors.readings", batch([3, [[2, 20]]]))).toThrow("listener failed on 10");
+    expect(seen).toEqual([10, 20]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    emit("sensors.readings", batch([3, [[3, 30]]]));
+    expect(seen).toEqual([10, 20, 30]);
+  });
+
+  test("a listener throwing on a held batch handed over by itself is reported, and the held batches after it still arrive", async () => {
+    const { sensors, emit, reports } = harness({ answers: [3] });
+    const seen: number[] = [];
+    const pending = sensors.subscribe("light", readings => {
+      const value = readings[0]!.illuminance;
+      seen.push(value);
+      if (value === 10) throw new Error("listener failed on 10");
+    });
+    emit("sensors.readings", batch([3, [[1, 10]]]));
+    emit("sensors.readings", batch([3, [[2, 20]]]));
+    await pending;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(seen).toEqual([10, 20]);
+    expect(reports.map(error => (error as Error).message)).toEqual(["listener failed on 10"]);
   });
 
   test("a sensor that fails before subscribe answered rejects it with the reason", async () => {

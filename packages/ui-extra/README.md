@@ -65,12 +65,13 @@ step) and `onValueCommit` (a key, or the end of a press or drag).
 ### NumberInput and Stepper
 
 `value`/`defaultValue` (`null` is an empty field), `min`, `max`, `step` (1), `precision` (the
-step's decimals), `locale`, `useGrouping`, `label`, `stepper` (the buttons, default true),
+most decimals of `step`, `min` and `max`, binary fraction noise such as `0.1 * 3`'s aside), `locale`, `useGrouping`, `label`, `stepper` (the buttons, default true),
 `stepLabels`. Text is read and written in `locale` (`"de-DE"` reads `1.234,5`, French takes a plain
 space for its narrow one; the locale's own digits too), rounded to `precision` and kept within
-`min`/`max`; text that is no number (group separators where the locale groups no digits, as
+`min`/`max` (themselves rounded inward to `precision`: `max={9.5}` with `precision={0}` is 9); text that is no number (group separators where the locale groups no digits, as
 `1.5` in German, included) is marked invalid and goes back to the value. Steps land on the `step`
-grid from `min`. `Stepper` takes `formatValue` for what it shows and reads ("3 tickets").
+grid from `min` and, as HTML's `stepUp`/`stepDown`, stay within `min`/`max` (from 9 under a `max`
+of 9.5 with step 1, a step up is none). `Stepper` takes `formatValue` for what it shows and reads ("3 tickets").
 
 ### TokenField
 

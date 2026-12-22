@@ -616,7 +616,8 @@ impl WebTree {
         let layout_events = self.tree.take_layout_events();
         self.events.extend(layout_events);
         for message in self.tree.warnings.drain(..) {
-            self.events.push(crate::protocol::error(message).into());
+            self.events
+                .push(crate::protocol::nonfatal_error(message).into());
         }
         if self.painted && !self.tree.dirty.paint {
             return Ok(false);

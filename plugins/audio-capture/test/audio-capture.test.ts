@@ -366,6 +366,27 @@ describe("@tarve/plugin-audio-capture", () => {
     expect(error.message).toContain("RECORD_AUDIO");
   });
 
+  test("Android: an app that closes while the permission is checked opens no stream", async () => {
+    const library = hostLibrary();
+    const probe = openPluginLibrary(library, { ac_test_open_streams: { args: [], returns: "i32" } }, "audio capture probe");
+    try {
+      const before = probe.symbols.ac_test_open_streams();
+      let answer!: () => void;
+      const answered = new Promise<void>(resolve => { answer = resolve; });
+      const host = await open({ target: "android-arm64", library, beforeCheck: () => answered });
+      // The library is loaded, so its close leaves this open behind.
+      await host.client.backend();
+      const opening = host.client.open().catch(error => error);
+      await host.close();
+      current = undefined;
+      answer();
+      expect(await opening).toMatchObject({ name: "AudioCaptureError", code: "closed" });
+      expect(probe.symbols.ac_test_open_streams()).toBe(before);
+    } finally {
+      probe.close();
+    }
+  });
+
   test("macOS answers `unsupported`", async () => {
     const { client } = await open({ target: "darwin-arm64" });
     const error = (await client.devices().catch(error => error)) as AudioCaptureError;

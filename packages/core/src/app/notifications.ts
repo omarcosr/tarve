@@ -57,6 +57,8 @@ export function createNotifications({ send, permissions }: NotificationsOptions)
   // them, Windows its toasts) starts a later run, whose count starts again, with that id.
   const run = crypto.randomUUID().slice(0, 8);
   const scheduled = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Android: the alarms and proximity alerts waiting for their permission prompt, by id. */
+  const alarms = new Map<string, object>();
   let clickListeners: ((click: NotificationClick) => void)[] = [];
 
   return {
@@ -76,18 +78,31 @@ export function createNotifications({ send, permissions }: NotificationsOptions)
         clicks.set(id, onClick);
         // Unclicked notifications are dismissed eventually: keep the newest 100 handlers.
         if (clicks.size > 100) clicks.delete(clicks.keys().next().value!);
+      } else {
+        clicks.delete(id);
       }
+      clearTimeout(scheduled.get(id));
+      scheduled.delete(id);
+      alarms.delete(id);
+      // An alarm outlives the run that armed it, and stays armed while a permission prompt is
+      // open; automatic ids name their run, so only an id the app named can have one.
+      if (process.platform === "android" && name !== undefined) send({ type: "scheduleNotification", action: "cancel", id });
       if (when === undefined && !place) {
         send(command);
         return { supported: true };
       }
-      clearTimeout(scheduled.get(id));
-      scheduled.delete(id);
       if (process.platform === "android") {
         const command: NativeCommand = { type: "scheduleNotification", action: "set", id, title, body, ...when !== undefined ? { at: when } : {}, ...place ? { place: { latitude: place.latitude, longitude: place.longitude, radius, leave: !!place.leave } } : {} };
         const names = place ? ["POST_NOTIFICATIONS", "ACCESS_FINE_LOCATION", "ACCESS_BACKGROUND_LOCATION"] : ["POST_NOTIFICATIONS"];
-        // Ask first; the alarm or proximity alert is armed either way and shows once allowed.
-        void permissions("request", names).catch(() => undefined).then(() => send(command));
+        const alarm = {};
+        alarms.set(id, alarm);
+        // Ask first; the alarm or proximity alert is armed either way and shows once allowed,
+        // unless a later notify or cancel of the id came while the prompt was open.
+        void permissions("request", names).catch(() => undefined).then(() => {
+          if (alarms.get(id) !== alarm) return;
+          alarms.delete(id);
+          send(command);
+        });
         return { supported: true };
       }
       if (place) return { supported: false };
@@ -107,6 +122,7 @@ export function createNotifications({ send, permissions }: NotificationsOptions)
     cancel(id) {
       clearTimeout(scheduled.get(id));
       scheduled.delete(id);
+      alarms.delete(id);
       clicks.delete(id);
       if (process.platform === "android") send({ type: "scheduleNotification", action: "cancel", id });
     },

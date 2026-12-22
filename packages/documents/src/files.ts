@@ -141,8 +141,11 @@ async function statOf(path: string): Promise<Stats | undefined> {
  * (ReplaceFileW); elsewhere its permission bits and, where the user may set them, its owner and
  * group. A read-only file is not written (EACCES or EPERM), nor one with other hard links, which
  * would keep the old content (EMLINK): save it under another name.
+ *
+ * `keep` is asked right before the data takes the file's place: false leaves the file as it is.
+ * Returns whether the file was written.
  */
-export async function writeAtomic(path: string, data: string | Uint8Array, durable: boolean): Promise<void> {
+export async function writeAtomic(path: string, data: string | Uint8Array, durable: boolean, keep?: () => boolean): Promise<boolean> {
   const full = absolute(path);
   let target = full;
   try {
@@ -164,6 +167,10 @@ export async function writeAtomic(path: string, data: string | Uint8Array, durab
     await writeFile(temporary, data);
     if (info && !windows) await keepOwnership(temporary, info);
     if (durable) flush(temporary, "r+");
+    if (keep && !keep()) {
+      await rm(temporary, { force: true });
+      return false;
+    }
     if (info && windows) await replaceWindowsFile(target, temporary);
     else await rename(temporary, target);
   } catch (error) {
@@ -171,6 +178,7 @@ export async function writeAtomic(path: string, data: string | Uint8Array, durab
     throw error;
   }
   if (durable && !windows) flush(directory, "r");
+  return true;
 }
 
 /** POSIX: the owner and group (as far as the user may give them), then the permission bits, of `info`. */

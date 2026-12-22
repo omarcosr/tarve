@@ -3,6 +3,7 @@ use crate::{
     event::{Event, Frequent, Keys, PointerExtra, json_event},
     protocol::{
         Command, Document, FileDialogOptions, Node, WindowPosition, WindowPositionPreset, error,
+        nonfatal_error,
     },
     renderer::{
         CaptureError, Graphics, GraphicsFaultKind, PresentResult, RenderError, RendererBackend,
@@ -2553,7 +2554,7 @@ pub fn prepare(mut document: Document, events: Arc<Events>) -> Result<Prepared, 
             None => crate::smtc::set_process_app_id(&crate::smtc::default_app_id(&document.launch)),
         };
         if let Err(message) = registered {
-            events.push(crate::protocol::error(format!("app identity: {message}")));
+            events.push(nonfatal_error(format!("app identity: {message}")));
         }
     }
     let mut builder = EventLoop::<Command>::with_user_event();
@@ -2611,7 +2612,7 @@ pub fn prepare(mut document: Document, events: Arc<Events>) -> Result<Prepared, 
         )
         .and_then(|app_id| crate::notification::listen_for_clicks(&app_id, event_proxy.clone()));
         if let Err(message) = listening {
-            events.push(crate::protocol::error(message));
+            events.push(nonfatal_error(message));
         }
     }
     #[cfg(target_os = "android")]
@@ -2622,9 +2623,7 @@ pub fn prepare(mut document: Document, events: Arc<Events>) -> Result<Prepared, 
             Ok(bytes) => {
                 crate::text::app_fonts::register(bytes);
             }
-            Err(error) => events.push(crate::protocol::error(format!(
-                "font: invalid base64: {error}"
-            ))),
+            Err(error) => events.push(nonfatal_error(format!("font: invalid base64: {error}"))),
         }
     }
     Ok(Prepared {
@@ -3290,7 +3289,7 @@ impl App {
                 crate::desktop_widget::attach(window, widget.columns, widget.rows, anchor, aim)
             {
                 self.events
-                    .push(error(format!("desktop widget: {message}")));
+                    .push(nonfatal_error(format!("desktop widget: {message}")));
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -5023,7 +5022,7 @@ impl App {
                 self.frame_stats.gpu.push(ms);
             }
             if let Some(message) = graphics.take_popup_error() {
-                self.events.push(error(message));
+                self.events.push(nonfatal_error(message));
             }
         }
         if result == PresentResult::Presented
@@ -5217,7 +5216,7 @@ impl App {
         }
         self.request_images();
         for message in self.tree.warnings.drain(..) {
-            self.events.push(error(message));
+            self.events.push(nonfatal_error(message));
         }
         // This layout, or the window's first one (before it had a window to hand it to).
         #[cfg(target_os = "windows")]
@@ -5742,7 +5741,8 @@ impl ApplicationHandler<Command> for App {
         {
             Ok(icon) => icon,
             Err(message) => {
-                self.events.push(error(format!("window icon: {message}")));
+                self.events
+                    .push(nonfatal_error(format!("window icon: {message}")));
                 None
             }
         };
@@ -5837,7 +5837,8 @@ impl ApplicationHandler<Command> for App {
                             && let Err(message) = decode_window_icon(data)
                                 .and_then(|image| self.os.set_icon(&window, Some(image)))
                         {
-                            self.events.push(error(format!("window icon: {message}")));
+                            self.events
+                                .push(nonfatal_error(format!("window icon: {message}")));
                         }
                         #[cfg(target_os = "linux")]
                         {
@@ -5855,7 +5856,7 @@ impl ApplicationHandler<Command> for App {
                                 crate::window_ext::set_opacity(&window, opacity, false)
                         {
                             self.events
-                                .push(error(format!("window opacity: {message}")));
+                                .push(nonfatal_error(format!("window opacity: {message}")));
                         }
                         self.apply_window_features(&window);
                         if !self.taskbar.is_default() {
@@ -5879,7 +5880,8 @@ impl ApplicationHandler<Command> for App {
                             &window,
                             &crate::x11_state::states_for(&self.document.window),
                         ) {
-                            self.events.push(error(format!("window state: {message}")));
+                            self.events
+                                .push(nonfatal_error(format!("window state: {message}")));
                         }
                         // Keep the HWND hidden while WGPU, layout, text and the first scene are
                         // prepared. Making it visible immediately before the synchronous present

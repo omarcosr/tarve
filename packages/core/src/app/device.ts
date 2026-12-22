@@ -227,12 +227,13 @@ export function createDeviceRequests({ request, permissions, send, report, secur
   const holds = new Map<object, KeepAliveOptions>();
   let asked = false;
   async function syncKeepAlive(): Promise<KeepAliveResult> {
-    const shown = [...holds.values()].at(-1);
     // Android 13+ shows the notification only with POST_NOTIFICATIONS; the service runs either way.
-    if (shown && !asked) {
+    if (holds.size && !asked) {
       asked = true;
       await permissions("request", ["POST_NOTIFICATIONS"]).catch(() => undefined);
     }
+    // Read once the prompt is answered: holds come, change and go while it is open.
+    const shown = [...holds.values()].at(-1);
     const command = { type: "keepAlive", requestId: crypto.randomUUID(), active: !!shown, title: shown?.title ?? "", text: shown?.text ?? "" } as const;
     const event = result<Extract<NativeEvent, { type: "keepAlive" }>>(await request(command, 10_000), "keepAlive");
     return { supported: event.supported, ...event.error ? { error: event.error } : {} };
@@ -495,6 +496,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
       if (options.language !== undefined && (typeof options.language !== "string" || !options.language.trim())) throw new TypeError("recognizeSpeech language must be a BCP 47 tag");
       const sessionId = crypto.randomUUID();
       let started = false;
+      let stopped = false;
       let finished = false;
       let finish!: (result: SpeechResult) => void;
       const result = new Promise<SpeechResult>(resolve => {
@@ -514,11 +516,17 @@ export function createDeviceRequests({ request, permissions, send, report, secur
         }
         started = true;
         send({ type: "speech", action: "start", sessionId, ...options.language ? { language: options.language } : {}, partialResults: !!options.onPartial });
+        if (stopped) send({ type: "speech", action: "stop", sessionId });
       }).catch((error: unknown) => finish({ supported: true, code: "unavailable", error: error instanceof Error ? error.message : String(error) }));
       return {
         result,
         stop() {
-          if (!finished && started) send({ type: "speech", action: "stop", sessionId });
+          if (finished) return;
+          if (started) send({ type: "speech", action: "stop", sessionId });
+          // Android's start turns the microphone on; elsewhere only the answer to a start tells
+          // whether there is a recogniser (none, or TARVE_DEVICE=fake's), so it goes out with the stop.
+          else if (typeof process !== "undefined" && process.platform === "android") finish({ supported: true, code: "no-speech", error: "Stopped before the microphone started" });
+          else stopped = true;
         },
         cancel() {
           if (finished) return;

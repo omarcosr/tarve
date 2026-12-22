@@ -4,7 +4,7 @@ import {
   appConfigDirectory, canInstallUpdate, checkForUpdate, confirmUpdate, downloadUpdate, installUpdate, runtimeAppMetadata,
   type AppHandle, type DownloadUpdateOptions, type InstallUpdateOptions, type OpenWindowOptions, type ThemeChoice, type Update,
 } from "@tarve/core";
-import { DAY, HOUR, readSettings, writeSettings, type PendingInstall, type StoredSettings } from "./settings";
+import { DAY, HOUR, changeSettings, readSettings, type PendingInstall, type StoredSettings } from "./settings";
 import { updateWindow } from "./view";
 
 /** The longest delay setTimeout takes; a later check is reached in steps. */
@@ -198,8 +198,12 @@ class UpdateController implements Updater {
   /** The app closed. */
   #ended = false;
   #checkController: AbortController | undefined;
+  /** The user asked for the running check and kept its window: its result shows, whatever the window showed meanwhile. */
+  #checkByUser = false;
   #checking: Promise<void> | undefined;
   #downloadController: AbortController | undefined;
+  /** Settles once the last download ended: every download of a version writes one file, which a cancelled one removes as it ends. */
+  #downloadEnded: Promise<void> = Promise.resolve();
   #relaunching = false;
   /** Removes the quit handler, held only while an update is ready. */
   #unquit: (() => void) | undefined;
@@ -294,6 +298,7 @@ class UpdateController implements Updater {
     const state = this.#state;
     switch (state.phase) {
       case "checking":
+        this.#checkByUser = true;
         if (!state.userInitiated) this.#set({ phase: "checking", userInitiated: true });
         this.#openWindow();
         return this.#checking ?? Promise.resolve();
@@ -317,6 +322,13 @@ class UpdateController implements Updater {
     const controller = new AbortController();
     this.#downloadController = controller;
     this.#set({ phase: "downloading", update, received: 0, total: update.size });
+    const download = this.#downloadEnded.then(() => this.#download(update, controller));
+    this.#downloadEnded = download.catch(() => {});
+    return download;
+  }
+
+  async #download(update: Update, controller: AbortController): Promise<void> {
+    if (this.#downloadController !== controller) return;
     let percent = 0;
     let file: string;
     try {
@@ -473,19 +485,26 @@ class UpdateController implements Updater {
     return this.#stored ?? this.#read();
   }
 
+  #path(): string {
+    return this.#settingsPath ??= this.#options.settingsFile ?? join(appConfigDirectory(), "update-ui.json");
+  }
+
   /** The settings file as it is now: another running instance of the app may have changed it. */
   #read(): StoredSettings {
-    this.#settingsPath ??= this.#options.settingsFile ?? join(appConfigDirectory(), "update-ui.json");
-    return this.#stored = readSettings(this.#settingsPath);
+    return this.#stored = readSettings(this.#path());
   }
 
   /** Changes the settings as the file has them now, so what another instance wrote stays. */
   #save(change: (stored: StoredSettings) => StoredSettings): void {
-    const settings = change(this.#read());
-    this.#stored = settings;
+    let changed = false;
     try {
-      writeSettings(this.#settingsPath!, settings);
+      changeSettings(this.#path(), stored => {
+        changed = true;
+        return this.#stored = change(stored);
+      });
     } catch (error) {
+      // Not written, the change holds in memory.
+      if (!changed) this.#stored = change(this.#read());
       this.#report(error, "update-ui:saveSettings");
     }
   }
@@ -591,6 +610,7 @@ class UpdateController implements Updater {
     this.#abortCheck();
     const controller = new AbortController();
     this.#checkController = controller;
+    this.#checkByUser = userInitiated;
     this.#set({ phase: "checking", userInitiated });
     return this.#checking = this.#runCheck(controller);
   }
@@ -609,7 +629,7 @@ class UpdateController implements Updater {
       const offline = error instanceof UpdateServerUnreachableError;
       if (offline) this.#retryAt = this.#clock.now() + Math.min(this.settings.checkInterval, HOUR);
       else this.#checked();
-      this.#set(this.#userCheck() ? { phase: "error", stage: "check", error: toError(error), offline } : IDLE);
+      this.#set(this.#checkByUser ? { phase: "error", stage: "check", error: toError(error), offline } : IDLE);
       this.#schedule();
       return;
     }
@@ -617,7 +637,7 @@ class UpdateController implements Updater {
     this.#checkController = undefined;
     // Re-reads the settings file: an automatic check honours what another instance changed while it ran.
     this.#checked();
-    const user = this.#userCheck();
+    const user = this.#checkByUser;
     if (!update) {
       this.#set(user ? { phase: "upToDate", version: this.currentVersion ?? "" } : IDLE);
     } else if (!user && (!this.settings.automaticChecks || this.#postponed(update.version))) {
@@ -627,10 +647,6 @@ class UpdateController implements Updater {
       this.#openWindow();
     }
     this.#schedule();
-  }
-
-  #userCheck(): boolean {
-    return this.#state.phase === "checking" && this.#state.userInitiated;
   }
 
   /** A check finished (offline ones do not count): the next automatic one is an interval away. */
@@ -726,6 +742,7 @@ class UpdateController implements Updater {
   /** The window went away: as Sparkle, a closed offer is "remind me later"; a check, download or install goes on. */
   #windowClosed(): void {
     const state = this.#state;
+    this.#checkByUser = false;
     switch (state.phase) {
       case "available":
         this.remindLater();

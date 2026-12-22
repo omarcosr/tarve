@@ -240,6 +240,20 @@ describe("GamepadHub", () => {
     expect(hub.gamepads()).toEqual([]);
   });
 
+  test("a listener subscribed while a frame tells of new pads hears each one connect once", () => {
+    const { native, frames, hub } = setup();
+    native.pads = [standardPad(1), standardPad(2)];
+    const late: string[] = [];
+    let subscribed = false;
+    hub.subscribe(() => {
+      if (subscribed) return;
+      subscribed = true;
+      hub.subscribe(event => late.push(`${event.type} ${event.gamepad.index}`));
+    });
+    frames.run(1);
+    expect(late).toEqual(["connected 0", "connected 1"]);
+  });
+
   test("a throwing listener is reported and the others still hear the event", () => {
     const { native, frames, hub, errors } = setup();
     native.pads = [standardPad(1)];

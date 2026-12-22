@@ -31,8 +31,9 @@ export function keyGesture(key: string): SelectionGesture | undefined {
 /**
  * The selection after `gesture` on `target`: `order` holds the items that can be selected, as
  * shown. Keys come in that order, then the selected ones it does not show (filtered out), which
- * only a toggle, an added range or select all keeps. A range runs from `anchor`, else from the
- * first selected item; a press or toggle moves the anchor to its item.
+ * only a toggle, an added range or select all keeps. A range runs from `anchor` while `order`
+ * shows it, else from the first selected item shown, else from `target`. The anchor returned is
+ * the item of a press or toggle, else the item a range runs from: a hidden anchor moves to it.
  */
 export function nextSelection<K>(order: readonly K[], selected: readonly K[], anchor: K | undefined, target: K, gesture: SelectionGesture): { keys: K[]; anchor: K } {
   const chosen = new Set(gesture === "replace" || gesture === "extend" ? [] : selected);
@@ -56,8 +57,8 @@ export function nextSelection<K>(order: readonly K[], selected: readonly K[], an
 const SELECTION_ANCHORS = Symbol("tarve.selectionAnchors");
 
 /**
- * A multiselectable collection's anchor, kept per render scope under the collection's id: the
- * item its last press or toggle was on.
+ * A multiselectable collection's anchor, kept per render scope under the collection's id: the one
+ * {@link nextSelection} returned last.
  */
 export function selectionAnchors(): Map<string, unknown> {
   return scopedState(SELECTION_ANCHORS, () => new Map<string, unknown>());

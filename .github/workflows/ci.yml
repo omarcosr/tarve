@@ -28,23 +28,88 @@ permissions:
   contents: read
 
 jobs:
+  # What a mistake fails in seconds or a couple of minutes, before the jobs that take the account's
+  # runners for half an hour: a Cargo.lock that does not match, formatting, licences, types, versions.
+  triage:
+    name: Triage
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt
+
+      - name: Check locked Rust dependency graphs
+        run: |
+          for manifest in native/Cargo.toml plugins/*/native/Cargo.toml; do
+            echo "$manifest"
+            cargo metadata --manifest-path "$manifest" --locked --format-version 1 > /dev/null
+          done
+
+      - name: Rust formatting
+        run: |
+          cargo fmt --manifest-path native/Cargo.toml -- --check
+          cargo fmt --manifest-path plugins/sensors/native/Cargo.toml -- --check
+          cargo fmt --manifest-path plugins/lottie/native/Cargo.toml -- --check
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny
+
+      # Licence allowlist, crates.io as the only source, no version wildcards (deny.toml).
+      - name: Rust licences, sources and wildcards
+        run: cargo deny --manifest-path native/Cargo.toml --config deny.toml --workspace --locked check licenses bans sources
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install example dependencies
+        run: bun run install:examples
+
+      - name: Typecheck and policy tests
+        run: |
+          bun run check
+          bun run release:policy
+          bun run test:package-clean
+          bun run test:release-policy
+
+  # The full library and its four trimmed variants are fat-LTO builds. The full one takes the longest,
+  # so the variants build two to a job beside it; the package jobs merge the outputs. The variants all
+  # build into target-variants, so they share rich-media's cache, whose features cover theirs: the
+  # repository's cache space is capped (10 GB).
   linux-x64-native:
     name: Linux x64 native runtime (${{ matrix.part }})
+    needs: triage
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each, one
-    # job each so the package jobs wait for one build; the package jobs merge their outputs.
-    # The repository's cache space is capped (10 GB): the trimmed variants all build into
-    # target-variants, so they share rich-media's cache, whose features cover theirs.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - { part: full, parts: "full", cache: full, save: true }
-          - { part: core, parts: "core", cache: rich-media, save: false }
-          - { part: rich, parts: "rich", cache: rich-media, save: false }
-          - { part: media, parts: "media", cache: rich-media, save: false }
-          - { part: rich-media, parts: "rich-media", cache: rich-media, save: true }
+          - { part: core-media, parts: "core,media", cache: rich-media, save: false }
+          - { part: rich-rich-media, parts: "rich,rich-media", cache: rich-media, save: true }
 
     steps:
       - name: Checkout
@@ -96,7 +161,7 @@ jobs:
       - name: Size budget
         run: bun scripts/size-budget.ts --native "${{ matrix.parts }}"
 
-      # Only this job's parts are in native/linux-x64; the package jobs merge the five artifacts.
+      # Only this job's parts are in native/linux-x64; the package jobs merge the three artifacts.
       - name: Upload Linux runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -106,25 +171,19 @@ jobs:
           retention-days: 14
           path: native/linux-x64/
 
-  # The Windows runtime (fat LTO, plus its trimmed variants) builds beside the Linux one, so the
-  # package job starts once both are ready instead of building it after waiting for Linux.
+  # The Windows runtime, as the Linux one above.
   windows-x64-native:
     name: Windows x64 native runtime (${{ matrix.part }})
+    needs: triage
     runs-on: windows-2025
-    timeout-minutes: 30
-    # The full library and its four trimmed variants are five fat-LTO builds of ~3 min each, one
-    # job each so the package jobs wait for one build; the package jobs merge their outputs.
-    # The repository's cache space is capped (10 GB): the trimmed variants all build into
-    # target-variants, so they share rich-media's cache, whose features cover theirs.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - { part: full, parts: "full", cache: full, save: true }
-          - { part: core, parts: "core", cache: rich-media, save: false }
-          - { part: rich, parts: "rich", cache: rich-media, save: false }
-          - { part: media, parts: "media", cache: rich-media, save: false }
-          - { part: rich-media, parts: "rich-media", cache: rich-media, save: true }
+          - { part: core-media, parts: "core,media", cache: rich-media, save: false }
+          - { part: rich-rich-media, parts: "rich,rich-media", cache: rich-media, save: true }
 
     steps:
       - name: Checkout
@@ -136,13 +195,6 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -172,7 +224,7 @@ jobs:
       - name: Native imports
         run: bun scripts/native-imports.ts --native "${{ matrix.parts }}"
 
-      # Only this job's parts are in native/win32-x64; the package jobs merge the five artifacts.
+      # Only this job's parts are in native/win32-x64; the package jobs merge the three artifacts.
       - name: Upload Windows runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -194,8 +246,274 @@ jobs:
           retention-days: 14
           path: native/symbols/win32-x64/
 
+  # The debug library every smoke, parity and plugin job runs against, built once per OS: with
+  # TARVE_NATIVE_PREBUILT=1 their `build:native` takes this one, refused unless it matches their
+  # checkout (scripts/native.ts).
+  linux-x64-debug:
+    name: Linux x64 debug library
+    needs: triage
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    # No debug info, for a smaller cache: the repository's are capped. The jobs that share this
+    # cache need the same value.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          prefix-key: v1-rust
+          shared-key: linux-x64
+          save-if: false
+
+      # Cached .deb contents (no apt-get update on a hit): the mirror alone took up to 3 min.
+      - name: Install Linux native dependencies
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        with:
+          packages: build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev
+          version: linux-x64-native-2
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build the debug library
+        run: bun scripts/build.ts --stage
+
+      - name: Upload the debug library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          if-no-files-found: error
+          # As long as the runtimes' artifacts: failed jobs re-run days later still need it.
+          retention-days: 14
+          path: native/debug-runtime/
+
+  windows-x64-debug:
+    name: Windows x64 debug library
+    needs: triage
+    runs-on: windows-2025
+    timeout-minutes: 45
+    # No debug info, for a smaller cache: the repository's are capped. The jobs that share this
+    # cache need the same value.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          prefix-key: v1-rust
+          shared-key: windows-x64
+          save-if: false
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build the debug library
+        run: bun scripts/build.ts --stage
+
+      - name: Upload the debug library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          if-no-files-found: error
+          # As long as the runtimes' artifacts: failed jobs re-run days later still need it.
+          retention-days: 14
+          path: native/debug-runtime/
+
+  # Everything that compiles the native crate's tests or its lint, in one build per OS: clippy, the unit
+  # tests, the 3D scene tests (each makes GPU devices and Bevy apps on these runners' software GPUs,
+  # WARP and lavapipe) and, on Linux, the X11 and desktop portal tests. Saves the cache the
+  # debug library's jobs restore.
+  native-tests:
+    name: ${{ matrix.title }} native tests
+    needs: triage
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, title: "Windows x64", cache: windows-x64 }
+          - { os: ubuntu-26.04, title: "Linux x64", cache: linux-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    # No debug info, for a smaller cache: the repository's are capped. The jobs that share this
+    # cache need the same value.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Cache Bun packages
+        if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          prefix-key: v1-rust
+          shared-key: ${{ matrix.cache }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Install Linux native and virtual display dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers xvfb dbus python3-dbus python3-gi fonts-liberation
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Lint the Lottie plugin
+        if: runner.os == 'Linux'
+        run: bun run lint:plugin:lottie
+
+      # With no GPU here the Vello GPU tests render on WARP, and the WARP built into this
+      # image (10.0.26100) crashes in Vello's coarse shader. D3D12 loads d3d10warp.dll from the
+      # test executable's directory first, so a newer one goes next to each native test binary;
+      # WARP 1.0.23 accepts that location only with Developer Mode on, as this image has it.
+      - name: Install WARP next to the native tests
+        id: warp
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $package = "$env:RUNNER_TEMP\warp.zip"
+          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/1.0.23 -OutFile $package
+          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
+          if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "unexpected WARP package hash $hash" }
+          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\warp"
+          $warp = "$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll"
+          $built = cargo test --manifest-path native/Cargo.toml --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
+          if (-not $tests) { throw "no native test executables" }
+          foreach ($test in $tests) { Copy-Item $warp (Split-Path $test) -Force; "WARP -> $(Split-Path $test)" }
+
+      - name: Native unit tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bun run test:native
+
+      # The environment scripts/verify.ts gives its steps.
+      - name: Native unit tests
+        if: ${{ !cancelled() && steps.warp.outcome == 'success' }}
+        env:
+          TARVE_BACKGROUND: "0"
+          TARVE_GPU_DAMAGE_CHECK: "1"
+          TARVE_REDUCED_MOTION: "0"
+          TARVE_SMOKE_FORCED_WGPU: "0"
+        run: bun run test:native
+
+      # Beside that WARP, DXC for the 3D scenes: this
+      # image has no dxcompiler.dll on its PATH, and without it wgpu compiles every new Bevy app's
+      # shaders with FXC, unoptimized in a test build, about 40 s per app on WARP. DXC 1.9 or
+      # newer: this WARP refuses the pipelines of DXC 1.8.2505 (E_INVALIDARG).
+      - name: Install DXC next to the native tests
+        id: dxc
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $package = "$env:RUNNER_TEMP\dxc.zip"
+          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/1.9.2609.5 -OutFile $package
+          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
+          if ($hash -ne '73CFA082245918C2CC1EC6740250EB7377E83A757B3B3A3E16E0D71535BFBFC3') { throw "unexpected DXC package hash $hash" }
+          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\dxc"
+          $dxc = "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxil.dll"
+          $built = cargo test --manifest-path native/Cargo.toml --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
+          if (-not $tests) { throw "no native test executables" }
+          foreach ($test in $tests) { Copy-Item $dxc (Split-Path $test) -Force; "DXC -> $(Split-Path $test)" }
+
+      # Not auto: a DXC that fails to load leaves the tests without D3D12 rather than with FXC.
+      - name: 3D scene tests
+        if: ${{ !cancelled() && (runner.os == 'Linux' || (steps.warp.outcome == 'success' && steps.dxc.outcome == 'success')) }}
+        env:
+          WGPU_DX12_COMPILER: dxc
+        run: bun run test:scene3d
+
+      # The app's X11 clipboard with other X clients: one pasting each write, and a clipboard
+      # manager the app's exit hands writes to.
+      - name: X11 clipboard tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: xvfb-run -a cargo test --manifest-path native/Cargo.toml --lib runtime::clipboard::tests::x11 -- --ignored
+
+      # Real X11 global hotkey grabs on an Xvfb server of their own, pressed through XTEST.
+      - name: X11 global hotkey tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bash scripts/test-linux-hotkeys.sh
+
+      # The appearance settings and Wayland global hotkeys against fake XDG desktop portals, on a
+      # private session bus of their own.
+      - name: XDG desktop portal tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bash scripts/test-linux-portal.sh
+
   linux-x64:
     name: Linux x64 gate
+    needs: [triage, linux-x64-debug]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
 
@@ -226,16 +544,6 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: native
-          prefix-key: v1-rust
-          shared-key: linux-x64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
 
       # rpm, rpmlint and osslsigncode: the RPM and Authenticode signing tests run against the real tools.
       - name: Install Linux native and virtual display dependencies
@@ -247,30 +555,20 @@ jobs:
       - name: Install example dependencies
         run: bun run install:examples
 
-      - name: Check locked Rust dependency graph
-        run: cargo check --manifest-path native/Cargo.toml --locked
+      - name: Unit tests
+        run: bun run test:ts
 
-      - name: Rust formatting
-        run: cargo fmt --manifest-path native/Cargo.toml -- --check && cargo fmt --manifest-path plugins/sensors/native/Cargo.toml -- --check
-
-      - name: Typecheck, lint and unit tests
-        run: |
-          bun run check
-          bun run lint
-          bun run test
-          bun run test:package-clean
-          bun run test:release-policy
-
-      # Its tests run with the other plugins' (the plugins job).
-      - name: Lottie plugin (formatting, lint)
-        run: |
-          cargo fmt --manifest-path plugins/lottie/native/Cargo.toml -- --check
-          bun run lint:plugin:lottie
+      - name: Download the debug library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          path: native/debug-runtime
 
       # Real-window smokes on a virtual X display. OS keystroke injection is
       # Windows-only, so the editor smoke uses the debug input channel here.
       - name: Real-window smoke tests
         env:
+          TARVE_NATIVE_PREBUILT: "1"
           TARVE_SMOKE_OS_INPUT: "0"
         run: |
           for step in smoke smoke:controls smoke:virtual-list smoke:rich-content smoke:motion smoke:editor smoke:steady-frames smoke:idle smoke:devtools smoke:text smoke:html smoke:media smoke:remote-image smoke:hidden smoke:glass test:css-layout test:canvas; do
@@ -279,32 +577,19 @@ jobs:
             echo "::endgroup::"
           done
 
-      # The app's X11 clipboard with other X clients: one pasting each write, and a clipboard
-      # manager the app's exit hands writes to.
-      - name: X11 clipboard tests
-        run: xvfb-run -a cargo test --manifest-path native/Cargo.toml --lib runtime::clipboard::tests::x11 -- --ignored
-
-      # A real StatusNotifierItem + dbusmenu on a private session bus, driven the way
-      # a panel host drives it, with a fake notification server that clicks.
-      # Tests that need the native library the smokes above built (they skip without it).
+      # Tests that need the native library the smokes above installed (they skip without it).
       - name: Node runtime, hot-reload, pointerFunction, file lock and document recovery tests
         run: xvfb-run -a -s "-screen 0 1280x800x24" bun test packages/core/node-build.test.ts packages/core/node-dev.test.ts packages/core/src/plugins/pointer.test.ts packages/core/src/canvas.test.tsx packages/core/src/bridge/remote.test.ts packages/core/src/file-lock.test.ts packages/documents/test/app.test.ts packages/documents/test/autosave.test.ts packages/documents/test/recovery.test.ts
 
+      # A real StatusNotifierItem + dbusmenu on a private session bus, driven the way
+      # a panel host drives it, with a fake notification server that clicks.
       - name: Tray and notification smoke
         env:
+          TARVE_NATIVE_PREBUILT: "1"
           TARVE_SMOKE_NOTIFY: "1"
         run: |
           dbus-run-session -- bash -c 'python3 scripts/fake-notification-server.py & sleep 1; xvfb-run -a -s "-screen 0 1280x800x24" bun run smoke:tray'
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bun run smoke:menus
-
-      # Real X11 global hotkey grabs on an Xvfb server of their own, pressed through XTEST.
-      - name: X11 global hotkey tests
-        run: bash scripts/test-linux-hotkeys.sh
-
-      # The appearance settings and Wayland global hotkeys against fake XDG desktop portals, on a
-      # private session bus of their own.
-      - name: XDG desktop portal tests
-        run: bash scripts/test-linux-portal.sh
 
       - name: Upload smoke captures
         if: always()
@@ -317,8 +602,9 @@ jobs:
 
   windows-x64:
     name: Windows x64 release gate
+    needs: [triage, windows-x64-debug]
     runs-on: windows-2025
-    timeout-minutes: 75
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -331,13 +617,6 @@ jobs:
         with:
           bun-version: "1.5.0"
 
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -347,45 +626,15 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: native
-          prefix-key: v1-rust
-          shared-key: windows-x64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
 
-      - name: Check locked Rust dependency graph
-        run: cargo check --manifest-path native/Cargo.toml --locked
-
-      - name: Rust formatting
-        run: cargo fmt --manifest-path native/Cargo.toml -- --check && cargo fmt --manifest-path plugins/sensors/native/Cargo.toml -- --check
-
-      # With no GPU here the Vello GPU tests render on WARP, and the WARP built into this
-      # image (10.0.26100) crashes in Vello's coarse shader. D3D12 loads d3d10warp.dll from the
-      # test executable's directory first, so a newer one goes next to each native test binary;
-      # WARP 1.0.23 accepts that location only with Developer Mode on, as this image has it.
-      - name: Install WARP next to the native tests
-        shell: pwsh
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $package = "$env:RUNNER_TEMP\warp.zip"
-          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/1.0.23 -OutFile $package
-          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
-          if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "unexpected WARP package hash $hash" }
-          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\warp"
-          $warp = "$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll"
-          $built = cargo test --manifest-path native/Cargo.toml --no-run --message-format=json
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
-          if (-not $tests) { throw "no native test executables" }
-          foreach ($test in $tests) { Copy-Item $warp (Split-Path $test) -Force; "WARP -> $(Split-Path $test)" }
+      - name: Download the debug library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          path: native/debug-runtime
 
       # The gate's unit tests (bun run test) include windows-sign.test.ts, whose signtool and makeappx
       # tests skip without the Windows SDK: fail here instead, so they run.
@@ -393,20 +642,21 @@ jobs:
         run: bun -e "const { findSignTool } = await import('./packages/core/windows-sign.ts'); const { findMakeAppx } = await import('./packages/core/package-installer.ts'); const tools = [findSignTool(), findMakeAppx()]; console.log(tools.join('\n')); if (!/signtool\.exe$/i.test(tools[0] ?? '') || !tools[1]) process.exit(1);"
 
       # Packaging needs the Linux runtime; it runs in windows-x64-package so this
-      # gate does not wait for the Linux build.
+      # gate does not wait for the Linux build. native-tests runs lint, test:native and test:scene3d.
       - name: Full release gate
         env:
+          TARVE_NATIVE_PREBUILT: "1"
           TARVE_SMOKE_FORCED_WGPU: "0"
           # smoke:runtime-parity, smoke:txiki-shims, smoke:plugin-sensors, smoke:headless-runtimes,
-          # smoke:ui-extra-runtimes and test:plugins run beside this job (windows-x64-runtimes,
-          # windows-x64-headless-runtimes, plugins), the last three on the wasm job's WebAssembly runtime.
-          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:ui-extra-runtimes,smoke:runtime-parity,smoke:txiki-shims,smoke:plugin-sensors,test:scene3d,test:plugins
+          # smoke:ui-extra-runtimes and test:plugins run beside this job (windows-x64-parity,
+          # windows-x64-executables, windows-x64-headless-runtimes, plugins).
+          TARVE_VERIFY_SKIP: pack,smoke:package,smoke:exe,smoke:node-cli-package,smoke:headless-runtimes,smoke:ui-extra-runtimes,smoke:runtime-parity,smoke:txiki-shims,smoke:plugin-sensors,lint,test:native,test:scene3d,test:plugins
           # No one works on the runner: windows may take the foreground, so the
           # accessibility smoke (keyboard focus) runs too.
           TARVE_BACKGROUND: "0"
         run: bun run release:check
 
-      # Tests that need the native library the release gate built (they skip without it).
+      # Tests that need the native library the release gate installed (they skip without it).
       - name: Node runtime, hot-reload, pointerFunction, window, wake pipe, file lock and document recovery tests
         env:
           TARVE_SMOKE_FORCED_WGPU: "0"
@@ -423,99 +673,17 @@ jobs:
             work/*.png
           retention-days: 14
 
-  # The 3D scene tests (bun run test:scene3d), which the gates leave out: each makes GPU devices
-  # and Bevy apps on these runners' software GPUs (WARP, lavapipe).
-  scene3d:
-    name: ${{ matrix.title }} 3D scene tests
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-2025, title: "Windows x64", cache: windows-x64 }
-          - { os: ubuntu-26.04, title: "Linux x64", cache: linux-x64 }
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.5.0"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.100.1"
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: native
-          prefix-key: v1-rust
-          shared-key: ${{ matrix.cache }}
-          save-if: false
-
-      - name: Install Linux native and GPU dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev mesa-vulkan-drivers
-
-      # The newer WARP next to the test binary, as in the release gate (see there), and DXC: this
-      # image has no dxcompiler.dll on its PATH, and without it wgpu compiles every new Bevy app's
-      # shaders with FXC, unoptimized in a test build, about 40 s per app on WARP. DXC 1.9 or
-      # newer: this WARP refuses the pipelines of DXC 1.8.2505 (E_INVALIDARG).
-      - name: Install WARP and DXC next to the native tests
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $package = "$env:RUNNER_TEMP\warp.zip"
-          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/1.0.23 -OutFile $package
-          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
-          if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "unexpected WARP package hash $hash" }
-          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\warp"
-          $warp = "$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll"
-          $package = "$env:RUNNER_TEMP\dxc.zip"
-          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/1.9.2609.5 -OutFile $package
-          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
-          if ($hash -ne '73CFA082245918C2CC1EC6740250EB7377E83A757B3B3A3E16E0D71535BFBFC3') { throw "unexpected DXC package hash $hash" }
-          Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\dxc"
-          $dxc = "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxil.dll"
-          $built = cargo test --manifest-path native/Cargo.toml --lib --no-run --message-format=json
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
-          if (-not $tests) { throw "no native test executables" }
-          foreach ($test in $tests) { Copy-Item (@($warp) + $dxc) (Split-Path $test) -Force; "WARP and DXC -> $(Split-Path $test)" }
-
-      - name: 3D scene tests
-        # Not auto: a DXC that fails to load leaves the tests without D3D12 rather than with FXC.
-        env:
-          WGPU_DX12_COMPILER: dxc
-        run: bun run test:scene3d
-
-  # The release gate's longest steps, each in a job of its own beside it: the same app under every
-  # runtime (Bun, Node SEA, txiki.js) and the node:* shims inside a txiki.js executable.
-  windows-x64-runtimes:
-    name: Windows x64 ${{ matrix.title }}
+  # The same app under every runtime (Bun, Node SEA, txiki.js), beside the release gate. The parity views
+  # run one after another, so three jobs take a third of them each (RUNTIME_PARITY_SHARD).
+  windows-x64-parity:
+    name: Windows x64 runtime parity ${{ matrix.shard }}
+    needs: [triage, windows-x64-debug]
     runs-on: windows-2025
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # The release gate saves windows-x64: it builds the same debug library. The parity views
-          # run one after another, so three jobs take a third of them each (RUNTIME_PARITY_SHARD).
-          - { smoke: "smoke:runtime-parity", title: runtime parity 1/3, shard: "1/3", cache: windows-x64, save: false, profile: "" }
-          - { smoke: "smoke:runtime-parity", title: runtime parity 2/3, shard: "2/3", cache: windows-x64, save: false, profile: "" }
-          - { smoke: "smoke:runtime-parity", title: runtime parity 3/3, shard: "3/3", cache: windows-x64, save: false, profile: "" }
-          # The shims do not depend on how the library is optimized: thin LTO halves its build.
-          - { smoke: "smoke:txiki-shims", title: txiki.js shims, shard: "", cache: windows-x64-txiki, save: true, profile: release-dev }
-          # @tarve/plugin-sensors' fake sensors on Bun and as Node.js and txiki.js executables.
-          - { smoke: "smoke:plugin-sensors", title: plugin-sensors runtimes, shard: "", cache: windows-x64-txiki, save: false, profile: release-dev }
+        shard: ["1/3", "2/3", "3/3"]
 
     steps:
       - name: Checkout
@@ -527,13 +695,6 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -544,15 +705,6 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: native
-          prefix-key: v1-rust
-          shared-key: ${{ matrix.cache }}
-          save-if: ${{ matrix.save && github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -571,6 +723,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "TARVE_TXIKI=$tjs" >> $env:GITHUB_ENV
 
+      - name: Download the debug library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          path: native/debug-runtime
+
       # The runner's pointer rests in the middle of the screen, where windows open: the node under
       # it shows hovered in some captures and not in others.
       - name: Park the pointer in the screen corner
@@ -587,12 +745,12 @@ jobs:
           TARVE_GPU_DAMAGE_CHECK: "1"
           TARVE_REDUCED_MOTION: "0"
           TARVE_SMOKE_FORCED_WGPU: "0"
-          TARVE_NATIVE_PROFILE: ${{ matrix.profile }}
+          TARVE_NATIVE_PREBUILT: "1"
           RUNTIME_PARITY_SHARD: ${{ matrix.shard }}
-        run: bun run ${{ matrix.smoke }}
+        run: bun run smoke:runtime-parity
 
       - name: Upload runtime parity captures
-        if: failure() && matrix.smoke == 'smoke:runtime-parity'
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarve-runtime-parity-${{ github.run_id }}-${{ strategy.job-index }}
@@ -600,11 +758,11 @@ jobs:
           path: work/runtime-parity/*.png
           retention-days: 14
 
-  # Node.js and txiki.js run every @tarve/headless and @tarve/router scenario on the WebAssembly the
-  # wasm job built (smoke:headless-runtimes and smoke:router-runtimes without their build:wasm).
-  windows-x64-headless-runtimes:
-    name: Windows x64 headless runtimes
-    needs: wasm
+  # The node:* shims inside a txiki.js executable, and @tarve/plugin-sensors' fake sensors on Bun and as
+  # Node.js and txiki.js executables: both embed the release library windows-x64-native built.
+  windows-x64-executables:
+    name: Windows x64 txiki.js shims and plugin-sensors runtimes
+    needs: [triage, windows-x64-native]
     runs-on: windows-2025
     timeout-minutes: 45
 
@@ -619,13 +777,6 @@ jobs:
         with:
           bun-version: "1.5.0"
 
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -636,14 +787,77 @@ jobs:
         with:
           toolchain: "1.100.1"
 
-      # The release gate saves windows-x64: it builds the same debug library.
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install example dependencies
+        run: bun run install:examples
+
+      - name: Install txiki.js
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest https://github.com/saghul/txiki.js/releases/download/v26.11.0/txiki-windows-x86_64.zip -OutFile "$env:RUNNER_TEMP\txiki.zip"
+          Expand-Archive "$env:RUNNER_TEMP\txiki.zip" -DestinationPath "$env:RUNNER_TEMP\txiki"
+          $tjs = "$env:RUNNER_TEMP\txiki\txiki-windows-x86_64\tjs.exe"
+          & $tjs --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "TARVE_TXIKI=$tjs" >> $env:GITHUB_ENV
+
+      - name: Download Windows native runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          workspaces: native
-          prefix-key: v1-rust
-          shared-key: windows-x64
-          save-if: false
+          name: tarve-ci-windows-x64-native-full
+          path: native/win32-x64
+
+      # The environment scripts/verify.ts gives its steps.
+      - name: txiki.js shims
+        env:
+          TARVE_BACKGROUND: "0"
+          TARVE_GPU_DAMAGE_CHECK: "1"
+          TARVE_REDUCED_MOTION: "0"
+          TARVE_SMOKE_FORCED_WGPU: "0"
+          TARVE_NATIVE_PREBUILT: "1"
+        run: bun run smoke:txiki-shims
+
+      - name: plugin-sensors on every runtime
+        if: ${{ !cancelled() }}
+        env:
+          TARVE_BACKGROUND: "0"
+          TARVE_GPU_DAMAGE_CHECK: "1"
+          TARVE_REDUCED_MOTION: "0"
+          TARVE_SMOKE_FORCED_WGPU: "0"
+          TARVE_NATIVE_PREBUILT: "1"
+        run: bun run smoke:plugin-sensors
+
+  # Node.js and txiki.js run every @tarve/headless and @tarve/router scenario on the WebAssembly the
+  # wasm job built (smoke:headless-runtimes and smoke:router-runtimes without their build:wasm).
+  windows-x64-headless-runtimes:
+    name: Windows x64 headless runtimes
+    needs: [wasm, windows-x64-debug]
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.13.1"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -668,7 +882,16 @@ jobs:
           name: tarve-headless-wasm
           path: packages/headless/wasm
 
-      - name: Build the native library
+      - name: Download the debug library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          path: native/debug-runtime
+
+      - name: Install the debug library
+        id: library
+        env:
+          TARVE_NATIVE_PREBUILT: "1"
         run: bun run build:native
 
       # The environment scripts/verify.ts gives its steps.
@@ -681,24 +904,30 @@ jobs:
         run: bun scripts/smoke-headless-runtimes.ts
 
       - name: "@tarve/ui-extra on Node.js and txiki.js"
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun scripts/smoke-ui-extra-runtimes.ts
 
       - name: Router on Node.js and txiki.js
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun scripts/smoke-router-runtimes.ts
 
       # @tarve/plugin-video-render's scenarios on Node.js and txiki.js, with Media Foundation
       # (smoke:plugin:video-render without its build:native and build:wasm).
       - name: Build the video-render plugin's library
+        id: video
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun run build:plugin:video-render
 
       - name: Video-render plugin on Node.js and txiki.js
+        if: ${{ !cancelled() && steps.video.outcome == 'success' }}
         run: bun plugins/video-render/scripts/runtimes-smoke.ts
 
       - name: "@tarve/update-ui on Node.js and txiki.js"
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
         run: bun scripts/smoke-update-ui-runtimes.ts
 
-  # Packaging takes seconds once both runtimes exist (--prebuilt), so each group of package
-  # smokes packages on its own and they run side by side.
+  # Packaging takes seconds once both runtimes exist (--prebuilt), so each group of package smokes
+  # packages on its own and they run side by side.
   windows-x64-package:
     name: Package (${{ matrix.group }})
     needs: [linux-x64-native, windows-x64-native]
@@ -707,7 +936,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [install, executable, node-cli]
+        group: [install, node-cli]
 
     steps:
       - name: Checkout
@@ -720,13 +949,6 @@ jobs:
         with:
           bun-version: "1.5.0"
 
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -738,6 +960,7 @@ jobs:
           toolchain: "1.100.1"
 
       - name: Cache Cargo
+        if: matrix.group == 'node-cli'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -801,7 +1024,7 @@ jobs:
 
       # TARVE_NATIVE_PREBUILT: the runtime windows-x64-native built, checked against this checkout.
       - name: Standalone executable smoke
-        if: matrix.group == 'executable'
+        if: matrix.group == 'install'
         env:
           TARVE_NATIVE_PREBUILT: "1"
         run: bun run smoke:exe
@@ -819,6 +1042,7 @@ jobs:
   # Windows headless runtimes run this same build.
   wasm:
     name: WebAssembly build
+    needs: triage
     runs-on: windows-2025
     timeout-minutes: 30
 
@@ -832,13 +1056,6 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -857,7 +1074,9 @@ jobs:
 
       # Must match the wasm-bindgen crate version in native/Cargo.lock.
       - name: Install wasm-bindgen
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@0.2.129
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -870,81 +1089,23 @@ jobs:
         with:
           name: tarve-headless-wasm
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
           path: packages/headless/wasm/
 
-  # @tarve/headless renders with the WebAssembly build: no window, GPU or native library. Running
-  # it on every OS (macOS on ARM included) checks that the stored image snapshots are byte-identical
+  # @tarve/headless renders with the WebAssembly build: no window, GPU or native library. Running it on
+  # every OS (macOS on ARM in macos-headless) checks that the stored image snapshots are byte-identical
   # everywhere, which is the package's promise.
-  headless:
-    name: Headless (${{ matrix.os }})
-    needs: wasm
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-26.04, windows-2025, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.5.0"
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      - name: Install JS dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Download the WebAssembly runtime
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: tarve-headless-wasm
-          path: packages/headless/wasm
-
-      - name: Headless tests and image snapshots
-        run: bun run test:headless
-
-      - name: Router tests
-        run: bun run test:router
-
-      - name: Verify the packed package
-        if: matrix.os == 'ubuntu-26.04'
-        run: bun packages/headless/scripts/verify-pack.ts
-
-      - name: Upload snapshot differences
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tarve-headless-snapshots-${{ matrix.os }}-${{ github.run_id }}
-          if-no-files-found: ignore
-          path: packages/headless/__snapshots__/*.actual.png
-          retention-days: 14
-
-  # The official plugins (plugins/*): bun run test:plugins builds each one's library for this OS,
-  # then runs its native and Bun tests, against Tarve's native library and the WebAssembly runtime
-  # the wasm job built. Linux: on a virtual X display (lottie's scenarios show a window), with
-  # D-Bus (sensors' fake iio-sensor-proxy), GStreamer and ffmpeg (video-render's encoders).
+  # Then the official plugins (plugins/*): bun run test:plugins builds each one's library for this OS and
+  # runs its native and Bun tests, against Tarve's native library and the WebAssembly runtime the wasm
+  # job built. Linux: on a virtual X display (lottie's scenarios show a window), with D-Bus (sensors'
+  # fake iio-sensor-proxy), GStreamer and ffmpeg (video-render's encoders).
   plugins:
-    name: Plugins (${{ matrix.os }})
-    needs: wasm
+    name: Headless and plugins (${{ matrix.os }})
+    needs: [wasm, linux-x64-debug, windows-x64-debug]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-26.04, cache: linux-x64 }
-          - { os: windows-2025, cache: windows-x64 }
+        os: [ubuntu-26.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
 
@@ -960,6 +1121,7 @@ jobs:
           bun-version: "1.5.0"
 
       - name: Cache Bun packages
+        if: runner.os == 'Linux'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
@@ -970,15 +1132,16 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
+          components: clippy
 
-      # The gates save these: they build the same debug library.
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: native
+          workspaces: plugins/video-render/native
           prefix-key: v1-rust
-          shared-key: ${{ matrix.cache }}
-          save-if: false
+          shared-key: video-render-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       # The OS encoders video-render's scenarios use on Linux (openh264 in -bad, x264 in -ugly), and ffmpeg.
       - name: Install Linux native, virtual display, D-Bus and media dependencies
@@ -994,16 +1157,50 @@ jobs:
           name: tarve-headless-wasm
           path: packages/headless/wasm
 
-      - name: Build the native library
+      - name: Download the debug library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          path: native/debug-runtime
+
+      - name: Headless tests and image snapshots
+        run: bun run test:headless
+
+      - name: Router tests
+        if: ${{ !cancelled() }}
+        run: bun run test:router
+
+      - name: Verify the packed package
+        if: runner.os == 'Linux'
+        run: bun packages/headless/scripts/verify-pack.ts
+
+      - name: Upload snapshot differences
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-headless-snapshots-${{ matrix.os }}-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: packages/headless/__snapshots__/*.actual.png
+          retention-days: 14
+
+      - name: Lint the video-render plugin
+        if: ${{ !cancelled() }}
+        run: bun run lint:plugin:video-render
+
+      - name: Install the debug library
+        id: library
+        if: ${{ !cancelled() }}
+        env:
+          TARVE_NATIVE_PREBUILT: "1"
         run: bun run build:native
 
       - name: Plugin tests
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.library.outcome == 'success' }}
         run: xvfb-run -a -s "-screen 0 1920x1080x24" bun run test:plugins
 
       # The environment the Windows gate gives scripts/verify.ts's steps.
       - name: Plugin tests
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.library.outcome == 'success' }}
         env:
           TARVE_BACKGROUND: "0"
           TARVE_GPU_DAMAGE_CHECK: "1"
@@ -1011,18 +1208,13 @@ jobs:
           TARVE_SMOKE_FORCED_WGPU: "0"
         run: bun run test:plugins
 
-  # @tarve/plugin-video-render's native crate lint on each OS. Its tests and Bun scenarios run with
-  # the other plugins' (the plugins job); macOS renders no video: there the scenarios check that
-  # every way in answers unsupported. Node.js and txiki.js run the scenarios in
-  # windows-x64-headless-runtimes.
-  plugin-video-render:
-    name: Video-render plugin (${{ matrix.os }})
+  # The headless snapshots on macOS on ARM, and @tarve/plugin-video-render's lint, tests and scenarios
+  # there: macOS renders no video, so they check that every way in answers unsupported. One job, as
+  # GitHub often has no such machine to give; actions-upkeep.yml runs it again when it got none.
+  macos-headless:
+    name: Headless and video-render plugin (macos-26)
     needs: wasm
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-26.04, windows-2025, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-26
     timeout-minutes: 30
 
     steps:
@@ -1067,12 +1259,29 @@ jobs:
           name: tarve-headless-wasm
           path: packages/headless/wasm
 
-      - name: Lint the native crate
+      - name: Headless tests and image snapshots
+        run: bun run test:headless
+
+      - name: Router tests
+        if: ${{ !cancelled() }}
+        run: bun run test:router
+
+      - name: Upload snapshot differences
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-headless-snapshots-macos-26-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: packages/headless/__snapshots__/*.actual.png
+          retention-days: 14
+
+      - name: Lint the video-render plugin
+        if: ${{ !cancelled() }}
         run: bun run lint:plugin:video-render
 
       # No library is built for macOS: the crate's tests, and the scenarios' unsupported answers.
       - name: Native crate tests and unsupported answers
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() }}
         run: |
           cargo test --release --manifest-path plugins/video-render/native/Cargo.toml
           bun test plugins/video-render
@@ -1107,17 +1316,13 @@ jobs:
         with:
           toolchain: "1.100.1"
 
-      - name: Install cargo-audit and cargo-deny
+      - name: Install cargo-audit
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-audit,cargo-deny
+          tool: cargo-audit
 
       - name: Audit Rust dependencies
         run: cargo audit --file native/Cargo.lock
-
-      # Licence allowlist, crates.io as the only source, no version wildcards (deny.toml).
-      - name: Rust licences, sources and wildcards
-        run: cargo deny --manifest-path native/Cargo.toml --config deny.toml --workspace --locked check licenses bans sources
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile

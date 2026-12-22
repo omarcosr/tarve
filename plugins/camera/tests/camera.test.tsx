@@ -114,6 +114,60 @@ describe("@tarve/plugin-camera package", () => {
     expect(pauses).toEqual([[1, 1], [1, 0], [1, 1], [2, 1], [1, 0], [2, 0]]);
     expect(listeners.size).toBe(0);
   });
+
+  test("an app that closes while calls are under way waits for none behind a permission prompt, and none reads the closed library", async () => {
+    const encoder = new TextEncoder();
+    const results = new Map<number, Uint8Array>();
+    let handles = 0;
+    const result = (value: unknown) => { results.set(++handles, encoder.encode(JSON.stringify(value))); return handles; };
+    let unloaded = false;
+    const used: string[] = [];
+    let answer!: () => void;
+    const prompt = new Promise<void>(resolve => { answer = resolve; });
+    // As the library's worker runs them: one at a time, in order (native/src/bridge/entry_points.rs).
+    let worker: Promise<unknown> = Promise.resolve();
+    const queued = (value: unknown, until?: Promise<void>) => () => {
+      const call = worker.then(() => until).then(() => result(value));
+      worker = call;
+      return call;
+    };
+    const symbols = {
+      camera_abi_version: () => CAMERA_ABI_VERSION,
+      camera_init: () => 0,
+      camera_open: queued({ session: 1 }),
+      camera_close: queued({}),
+      camera_list: queued({ backend: "fake", recording: false, devices: [] }),
+      camera_photo: queued("picture"),
+      camera_record_start: queued({}),
+      camera_record_stop: queued({}),
+      camera_permission: queued({ state: "granted" }, prompt),
+      camera_result_size: (handle: number) => { if (unloaded) used.push("size"); return BigInt(results.get(handle)!.byteLength); },
+      camera_result_take: (handle: number, bytes: Uint8Array) => { if (unloaded) used.push("take"); bytes.set(results.get(handle)!); return BigInt(bytes.byteLength); },
+    };
+    let closing!: () => Promise<void>;
+    const ctx = {
+      name: "@tarve/plugin-camera", target: "linux-x64", app: {},
+      loadLibrary: () => ({ symbols, close() {} }),
+      emitAddress: () => 0n,
+      events: () => ({ on: () => () => {} }),
+      onClosed: (hook: () => Promise<void>) => { closing = hook; return () => {}; },
+    } as unknown as PluginContext;
+    const commands = (await createCameraPlugin().setup(ctx))!;
+    const { session } = await commands.open({});
+    const pending = Promise.allSettled([
+      commands.requestPermission(), commands.list(), commands.permission(), commands.photo(session),
+      commands.startRecording(session, "clip.mp4"), commands.stopRecording(session),
+    ]);
+    const closed = commands.close(session);
+
+    // The host closes the library once the listener settles (packages/core/src/plugins/index.ts).
+    await closing();
+    unloaded = true;
+    answer();
+    for (const result of await pending) expect(result).toMatchObject({ status: "rejected", reason: { code: "failed", message: "camera: the app has closed" } });
+    await closed;
+    expect(used).toEqual([]);
+  });
 });
 
 describe.if(!!library)("@tarve/plugin-camera over the fake cameras", () => {

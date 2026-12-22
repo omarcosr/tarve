@@ -351,8 +351,9 @@ export class HeadlessBridge implements NativeBridge {
     queueMicrotask(() => {
       this.flush();
       // A window reports the system's environment as it opens, and that it is the active one
-      // (the tree starts so: `setWindowFocused` changes it).
-      this.onEvent?.(this.environment());
+      // (the tree starts so: `setWindowFocused` changes it). Closed already, it has none: core
+      // was given the defaults (or the last running app's) back as it closed.
+      if (!this.closed) this.onEvent?.(this.environment());
       this.onEvent?.({ type: "windowFocus", focused: true });
       this.onEvent?.({ type: "ready" });
     });

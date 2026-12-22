@@ -72,6 +72,8 @@ export function restyleAll(root: TNode): void {
 type MutationRecordInit = { type: "childList" | "attributes" | "characterData"; target: TNode; addedNodes?: TNode[]; removedNodes?: TNode[]; attributeName?: string; oldValue?: string | null; previousSibling?: TNode | null; nextSibling?: TNode | null };
 type Registration = { observer: TMutationObserver; options: { childList?: boolean; attributes?: boolean; characterData?: boolean; subtree?: boolean; attributeFilter?: string[]; attributeOldValue?: boolean; characterDataOldValue?: boolean } };
 let observed = 0;
+/** The node whose children `replaceChildren` is replacing: its inserts go into one record, as the DOM's. */
+let replacing: TNode | null = null;
 const pendingObservers = new Set<TMutationObserver>();
 
 /** Queues a record for every observer of `target` (or of an ancestor, with `subtree`). */
@@ -343,9 +345,12 @@ export class TNode extends TEventTarget {
     return out;
   }
   set textContent(value: string | null) {
+    const removedNodes = observed ? this.childNodes : undefined;
     while (this._first) this._unlink(this._first);
-    if (value) this._link(documentInstance.createTextNode(String(value)), null);
+    const text = value ? documentInstance.createTextNode(String(value)) : null;
+    if (text) this._link(text, null);
     touch(this);
+    if (removedNodes && (text || removedNodes.length)) notify({ type: "childList", target: this, addedNodes: text ? [text] : [], removedNodes });
   }
   get nodeValue(): string | null { return null; }
   set nodeValue(_value: string | null) {}
@@ -414,11 +419,11 @@ export class TNode extends TEventTarget {
       const [previousSibling, nextSibling] = [node._prev, node._next];
       previous._unlink(node);
       touch(previous);
-      if (observed) notify({ type: "childList", target: previous, removedNodes: [node], previousSibling, nextSibling });
+      if (observed && previous !== replacing) notify({ type: "childList", target: previous, removedNodes: [node], previousSibling, nextSibling });
     }
     this._link(node, before);
     touch(this);
-    if (observed) notify({ type: "childList", target: this, addedNodes: [node], previousSibling: node._prev, nextSibling: before });
+    if (observed && this !== replacing) notify({ type: "childList", target: this, addedNodes: [node], previousSibling: node._prev, nextSibling: before });
     if (styleDependencies.ancestors) restyleAncestors(this);
     if (node.nodeType === ELEMENT_NODE && (styleDependencies.descendants || styleDependencies.siblings)) {
       // Its ancestors (or siblings) changed: what component CSS matched may differ.
@@ -468,9 +473,15 @@ export class TNode extends TEventTarget {
     for (const node of nodes) parent.insertBefore(asNode(node), next);
   }
   replaceChildren(...nodes: (TNode | string)[]): void {
+    const removedNodes = observed ? this.childNodes : undefined;
     while (this._first) this._unlink(this._first);
     touch(this);
-    this.append(...nodes);
+    if (!removedNodes) return this.append(...nodes);
+    replacing = this;
+    // A node that is not one (`null`) throws: later inserts here must still be heard.
+    try { this.append(...nodes); } finally { replacing = null; }
+    const addedNodes = this.childNodes;
+    if (addedNodes.length || removedNodes.length) notify({ type: "childList", target: this, addedNodes, removedNodes });
   }
   cloneNode(deep = false): TNode {
     const copy = this._cloneSelf();
@@ -724,8 +735,15 @@ export class TElement extends TNode {
   get firstElementChild(): TElement | null { return this.children[0] ?? null; }
   get innerHTML(): string { return this.childNodes.map(serialize).join(""); }
   set innerHTML(html: string) {
-    while (this._first) this._unlink(this._first);
     const target = this.localName === "template" ? (this as unknown as TTemplateElement).content : this;
+    if (observed && target === this) {
+      // Parsed apart, as a browser does: observers hear one swap, not each node the parser adds.
+      const fragment = new TDocumentFragment();
+      parseHtml(String(html ?? ""), fragment, this.namespaceURI);
+      this.replaceChildren(fragment);
+      return;
+    }
+    while (this._first) this._unlink(this._first);
     parseHtml(String(html ?? ""), target, this.namespaceURI);
     touch(this);
   }

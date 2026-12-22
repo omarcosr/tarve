@@ -4,7 +4,7 @@ import type { AppLifecycleState, NativeCommand, NativeEvent, PermissionState, Sc
 import { createApp } from "./app";
 import type { NativeBridge } from "./bridge";
 import { View, Window } from "./components";
-import { activeApp, authenticate, clipboard, getCurrentPosition, hapticFeedback, keepAlive, lockOrientation, moveToBackground, onShareReceived, pickMedia, readContent, secureStore, setSystemBars, share, unlockOrientation, vibrate, watchPosition, type SharedContent } from "./device";
+import { activeApp, authenticate, clipboard, getCurrentPosition, hapticFeedback, keepAlive, lockOrientation, moveToBackground, onShareReceived, pickMedia, readContent, secureStore, setSystemBars, share, unlockOrientation, vibrate, watchPosition, type SharedContent, type SpeechResult } from "./device";
 import type { OpenEvent } from "./app/open-requests";
 import { NativeBytes, rawBytePayloads } from "./bridge/bytes";
 import { viewport } from "./viewport";
@@ -150,6 +150,74 @@ describe("device services", () => {
     expect(await sealed).toMatchObject({ supported: false });
     expect(() => app.secureStore.has("bad alias!")).toThrow(TypeError);
     app.close();
+  });
+
+  test("keepAlive holds changed while the notification permission is asked for leave the service as the holds left are", async () => {
+    for (const [change, expected] of [
+      [(first: ReturnType<typeof keepAlive>) => void first.release(), { active: false, title: "" }],
+      [() => void keepAlive({ title: "Second" }), { active: true, title: "Second" }],
+    ] as const) {
+      const bridge = new DeviceBridge();
+      let asked: Extract<NativeCommand, { type: "permissions" }> | undefined;
+      const send = bridge.send.bind(bridge);
+      bridge.send = command => {
+        if (command.type === "permissions") {
+          asked = command;
+          return;
+        }
+        send(command);
+        if (command.type === "keepAlive") queueMicrotask(() => bridge.emit({ type: "keepAlive", requestId: command.requestId, supported: true }));
+      };
+      const app = createApp(() => <Window />, { bridge });
+      await app.ready;
+      change(keepAlive({ title: "First" }));
+      await tick();
+      bridge.emit({ type: "permissions", requestId: asked!.requestId, results: { POST_NOTIFICATIONS: "granted" } });
+      await tick();
+      expect(bridge.last("keepAlive")).toMatchObject(expected);
+      app.close();
+    }
+  });
+
+  test("dictation stopped while the microphone permission is asked for: Android ends it without the microphone, desktops answer as their recogniser does", async () => {
+    // How native answers (native/src/device/speech.rs, fake.rs): a desktop's start says unsupported;
+    // the fake recogniser's stop of a started session answers what it heard.
+    for (const [platform, provider, expected] of [
+      ["android", "system", { supported: true, code: "no-speech" }],
+      ["linux", "system", { supported: false, code: "unsupported" }],
+      ["linux", "fake", { supported: true, text: "comprar pão amanhã" }],
+    ] as const) {
+      const bridge = new DeviceBridge();
+      let asked: Extract<NativeCommand, { type: "permissions" }> | undefined;
+      let listening = false;
+      const send = bridge.send.bind(bridge);
+      bridge.send = command => {
+        if (command.type === "permissions") asked = command;
+        else send(command);
+        if (command.type !== "speech") return;
+        const answer = (event: Omit<Extract<NativeEvent, { type: "speech" }>, "type" | "sessionId">) => queueMicrotask(() => bridge.emit({ type: "speech", sessionId: command.sessionId, ...event }));
+        if (provider === "system" && command.action === "start") answer({ phase: "result", supported: false, code: "unsupported", error: "speech recognition is not available on this platform" });
+        if (provider === "fake" && command.action === "start") listening = true;
+        if (provider === "fake" && command.action === "stop" && listening) answer({ phase: "result", supported: true, text: "comprar pão amanhã" });
+      };
+      const app = createApp(() => <Window />, { bridge });
+      await app.ready;
+      const host = process.platform;
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      try {
+        const session = app.recognizeSpeech();
+        await tick();
+        session.stop();
+        bridge.emit({ type: "permissions", requestId: asked!.requestId, results: { RECORD_AUDIO: "granted" } });
+        await tick();
+        if (platform === "android") expect(bridge.commands.filter(command => command.type === "speech")).toEqual([]);
+        const { supported, text, code } = await session.result;
+        expect<SpeechResult>({ supported, text, code }).toEqual(expected);
+      } finally {
+        Object.defineProperty(process, "platform", { value: host, configurable: true });
+      }
+      app.close();
+    }
   });
 
   test("clipboard reads and writes text, and rejects when the system clipboard is out of reach", async () => {
@@ -491,6 +559,27 @@ describe("device services", () => {
     expect(early.map(([url, event]) => [url, event.initial])).toEqual([["myapp://first", true], ["myapp://second", false]]);
     expect(late).toEqual(["myapp://first", "myapp://second"]);
     expect(files).toEqual([["/data/cache/opened/1/a.note"]]);
+    app.close();
+  });
+
+  test("a listener removed and added again in one turn hears the launch's link, files and share once", async () => {
+    const bridge = new DeviceBridge();
+    const app = createApp(() => <Window />, { bridge, protocols: ["myapp"], fileTypes: [{ ext: "note", name: "Note" }] });
+    await app.ready;
+    bridge.emit({ type: "open", urls: ["myapp://first"], files: ["/data/cache/opened/1/a.note"], initial: true });
+    bridge.emit({ type: "shareReceived", mimeType: "text/plain", text: "hi", files: [], initial: true });
+    const heard: string[] = [];
+    const url = (link: string) => heard.push(link);
+    const files = (paths: string[]) => heard.push(...paths);
+    const shared = (content: SharedContent) => heard.push(content.text!);
+    app.onOpenUrl(url)();
+    app.onOpenFiles(files)();
+    app.onShareReceived(shared)();
+    app.onOpenUrl(url);
+    app.onOpenFiles(files);
+    app.onShareReceived(shared);
+    await tick();
+    expect(heard.sort()).toEqual(["/data/cache/opened/1/a.note", "hi", "myapp://first"]);
     app.close();
   });
 });

@@ -92,6 +92,9 @@ let socket: Socket | undefined;
 /** The one pending reconnect after the wake pipe failed (see listen); cleared once nothing is open. */
 let reconnect: ReturnType<typeof setTimeout> | undefined;
 let pollBuffer = new Uint8Array(64 * 1024);
+let draining = false;
+/** Callbacks closed by a call the running drain made: it still runs their queued calls, then forgets them. */
+let closedWhileDraining: number[] = [];
 
 /**
  * The entry points bound on `platform`: messageWindow's only on Windows (stubs elsewhere), and
@@ -164,43 +167,54 @@ function stopListening(): void {
 /** Runs the queued calls of open callbacks, in order. */
 function drain(): void {
   if (!library) return;
-  for (;;) {
-    const length = native().tarve_threadsafe_poll(pollBuffer, pollBuffer.length);
-    if (length === 0) break;
-    if (length < -1) {
-      pollBuffer = new Uint8Array(-length);
-      continue;
-    }
-    if (length < 0) throw new Error(`threadsafeCallback: ${lastError()}`);
-    const view = new DataView(pollBuffer.buffer, 0, length);
-    // Copied bytes are sliced out before the buffer is reused by the next poll.
-    const calls: [Open, unknown[]][] = [];
-    for (let at = 0; at < length;) {
-      const id = view.getUint32(at, true);
-      const lengthField = view.getUint32(at + 4, true);
-      const tagged = lengthField >= TAGGED;
-      const copiedLength = tagged ? lengthField - TAGGED : lengthField;
-      const start = at + RECORD_HEADER, end = start + copiedLength;
-      const target = open.get(id);
-      if (target) {
-        const copied = copiedLength && !tagged ? pollBuffer.slice(start, end) : null;
-        calls.push([target, target.decode(view, at + 8, copied, tagged ? segmentValues(pollBuffer, start, end) : null)]);
-      } else if (tagged) {
-        // Nobody takes this call: release the interfaces it kept.
-        for (const object of heldObjects(pollBuffer, start, end)) releaseCom(object);
+  draining = true;
+  try {
+    for (;;) {
+      const length = native().tarve_threadsafe_poll(pollBuffer, pollBuffer.length);
+      if (length === 0) break;
+      if (length < -1) {
+        pollBuffer = new Uint8Array(-length);
+        continue;
       }
-      at += RECORD_HEADER + copiedLength;
-    }
-    for (const [target, args] of calls) {
-      try {
-        target.run(...args);
-      } catch (error) {
-        console.error("[tarve] threadsafeCallback", error);
+      if (length < 0) throw new Error(`threadsafeCallback: ${lastError()}`);
+      const view = new DataView(pollBuffer.buffer, 0, length);
+      // Copied bytes are sliced out before the buffer is reused by the next poll.
+      const calls: [Open, unknown[]][] = [];
+      for (let at = 0; at < length;) {
+        const id = view.getUint32(at, true);
+        const lengthField = view.getUint32(at + 4, true);
+        const tagged = lengthField >= TAGGED;
+        const copiedLength = tagged ? lengthField - TAGGED : lengthField;
+        const start = at + RECORD_HEADER, end = start + copiedLength;
+        const target = open.get(id);
+        if (target) {
+          const copied = copiedLength && !tagged ? pollBuffer.slice(start, end) : null;
+          calls.push([target, target.decode(view, at + 8, copied, tagged ? segmentValues(pollBuffer, start, end) : null)]);
+        } else if (tagged) {
+          // Nobody takes this call: release the interfaces it kept.
+          for (const object of heldObjects(pollBuffer, start, end)) releaseCom(object);
+        }
+        at += RECORD_HEADER + copiedLength;
+      }
+      for (const [target, args] of calls) {
+        try {
+          target.run(...args);
+        } catch (error) {
+          console.error("[tarve] threadsafeCallback", error);
+        }
       }
     }
+  } finally {
+    draining = false;
   }
   const dropped = Number(native().tarve_threadsafe_dropped());
   if (dropped) console.warn(`[tarve] threadsafeCallback: ${dropped} call(s) dropped while the JavaScript thread was busy`);
+  if (closedWhileDraining.length) {
+    const closed = closedWhileDraining;
+    closedWhileDraining = [];
+    for (const id of closed) open.delete(id);
+    stopListening();
+  }
 }
 
 /** The low `bits` of `value`, unsigned (BigInt.asUintN, which QuickJS gets wrong for negative values). */
@@ -333,7 +347,13 @@ function openCallback(
       if (closed) return;
       closed = true;
       symbols.tarve_threadsafe_close(pointer);
-      // Calls already queued for it still run, as they happened before the close.
+      // Calls already queued for it still run, as they happened before the close. A call being
+      // drained that closes it leaves them to that drain: polling here would run newer calls
+      // before the ones the drain already took.
+      if (draining) {
+        closedWhileDraining.push(id);
+        return;
+      }
       drain();
       open.delete(id);
       stopListening();

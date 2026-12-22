@@ -818,7 +818,7 @@ class DocumentsManager<T> implements Documents<T> {
   /**
    * In `doc`'s queue: writes what it holds as the write starts to `full`, and returns that
    * version. Writes nothing when `check` finds the file changed since it was last read or written
-   * ("changed"), or when `keep`, asked before the file is touched, says no ("dropped"). An edit
+   * ("changed"), or when `keep`, asked until the file is replaced, says no ("dropped"). An edit
    * made meanwhile is autosaved next.
    */
   async #write(doc: DocumentImpl<T>, full: string, key: string, check: boolean, keep?: () => boolean): Promise<number | "changed" | "dropped"> {
@@ -831,7 +831,7 @@ class DocumentsManager<T> implements Documents<T> {
     }
     const data = await this.options.write(content);
     if (keep && !keep()) return "dropped";
-    await writeAtomic(full, data, true);
+    if (!await writeAtomic(full, data, true, keep)) return "dropped";
     const disk = await stamp(full);
     if (doc.closed) return version;
     doc.saved(revision, full, key, disk);
@@ -1030,7 +1030,11 @@ class DocumentsManager<T> implements Documents<T> {
   /** A quit that did not happen: the documents it was told not to save are unsaved again, their recovery files written at once. */
   async #keep(docs: readonly DocumentImpl<T>[]): Promise<void> {
     await Promise.all(docs.map(async doc => {
-      if (!this.#discarded.delete(doc) || doc.closed || !doc.dirty) return;
+      // An edit made since took the answer back already, but not the deletion of its copy.
+      this.#discarded.delete(doc);
+      if (doc.closed || !doc.dirty) return;
+      // One under way may have let go of the copy as Don't Save asked: a new one, after it, writes it again.
+      this.#autosaving.delete(doc);
       await this.#autosaveNow(doc).catch(error => this.#report(error, { action: "autosave", document: doc }));
     }));
   }
@@ -1141,11 +1145,15 @@ class DocumentsManager<T> implements Documents<T> {
       const version = doc.version;
       const reverts = doc.reverts;
       try {
-        // A revert asked for meanwhile reads the file as it was.
-        const written = await this.#write(doc, path, doc.key ?? await fileKey(path), true, () => doc.reverts === reverts);
-        if (written === "dropped") return undefined;
+        // A revert asked for meanwhile reads the file as it was, and a question opened meanwhile
+        // (or answered Don't Save by now) leaves it as it was.
+        const written = await this.#write(doc, path, doc.key ?? await fileKey(path), true, () => doc.reverts === reverts && !this.#asked(doc) && this.#needsAnswer(doc));
         if (written === "changed") throw new FileChangedError(path);
-        return { mode: "in-place", version: written };
+        if (written !== "dropped") return { mode: "in-place", version: written };
+        if (doc.reverts !== reverts || !this.#needsAnswer(doc)) return undefined;
+        // The recovery file keeps the changes, its file waits for the answer, which may have come by now.
+        this.#held.add(doc);
+        this.#resume(doc);
       } catch (error) {
         // Not written (read-only, changed by another program, out of reach): the recovery file keeps the changes.
         this.#tried.set(doc, version);
@@ -1232,7 +1240,8 @@ class DocumentsManager<T> implements Documents<T> {
     doc.closed = true;
     this.#docs = this.#docs.filter(other => other !== doc);
     if (this.#active === doc) this.#active = this.#docs.at(-1);
-    this.#discarded.delete(doc);
+    // Let go: an autosave still under way leaves the file as it was.
+    if (dropCopy) this.#discarded.set(doc, doc.version);
     this.#tried.delete(doc);
     this.#held.delete(doc);
     const window = doc.window;
@@ -1246,6 +1255,7 @@ class DocumentsManager<T> implements Documents<T> {
     // The writes under way finish first, then its copy goes.
     await doc.serial(async () => {
       if (this.#copied.delete(doc)) await this.#recovery!.remove(doc.id).catch(error => this.#report(error, { action: "close", document: doc }));
+      this.#discarded.delete(doc);
     });
   }
 
