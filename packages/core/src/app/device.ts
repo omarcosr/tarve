@@ -525,7 +525,7 @@ export function createDeviceRequests({ request, permissions, send, report, secur
           if (started) send({ type: "speech", action: "stop", sessionId });
           // Android's start turns the microphone on; elsewhere only the answer to a start tells
           // whether there is a recogniser (none, or TARVE_DEVICE=fake's), so it goes out with the stop.
-          else if (process.platform === "android") finish({ supported: true, code: "no-speech", error: "Stopped before the microphone started" });
+          else if (typeof process !== "undefined" && process.platform === "android") finish({ supported: true, code: "no-speech", error: "Stopped before the microphone started" });
           else stopped = true;
         },
         cancel() {

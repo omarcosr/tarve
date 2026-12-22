@@ -142,7 +142,10 @@ function Send-Key {
 $bunCommand = Get-Command bun.exe -ErrorAction SilentlyContinue
 if (-not $bunCommand) { $bunCommand = Get-Command bun -ErrorAction Stop }
 $entry = Join-Path $Root "scripts\ui-extra-accessibility-app.tsx"
-$nativeDll = Join-Path $Root "native\target\debug\tarve_native.dll"
+$nativeBin = Join-Path $Root "native\bin"
+$nativeCurrent = Join-Path $nativeBin "current.json"
+Assert-True (Test-Path -LiteralPath $nativeCurrent -PathType Leaf) "no debug native library in '$nativeBin'; run 'bun run build:native' first"
+$nativeDll = Join-Path $nativeBin (Get-Content -Raw -LiteralPath $nativeCurrent | ConvertFrom-Json).library
 Assert-True (Test-Path -LiteralPath $nativeDll -PathType Leaf) "debug native DLL not found at '$nativeDll'; run 'bun run build:native' first"
 $previousNative = $env:TARVE_NATIVE
 $process = $null

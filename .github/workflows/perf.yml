@@ -9,7 +9,9 @@ name: Perf
 #   halves the native build; published libraries keep fat LTO (scripts/package.ts).
 # - Hosted runners have no GPU, so the CPU renderer is measured (RENDERERS=cpu in bench-gate.ts).
 # - A metric regresses only when the PR is worse by more than both a relative and an absolute
-#   threshold (THRESHOLDS in scripts/bench-gate.ts, with the A/A noise they were set from).
+#   threshold (THRESHOLDS in scripts/bench-gate.ts, with the A/A noise they were set from). The run
+#   that comes first in a round is slower, so each build counts the mean of its median as the first
+#   and as the second run of a round, never the median of all its rounds.
 # - Base and PR builds that are the same apart from what every build changes (link time, file
 #   name; scripts/bench-identity.ts) are not measured: no number can differ. An A/A run measures.
 # - Each scene runs on its own runner (base and PR interleaved, its own warm-up round), and a
@@ -86,13 +88,6 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -174,7 +169,7 @@ jobs:
     needs: identity
     if: github.event_name != 'push' && needs.identity.outputs.same != 'true'
     runs-on: windows-2025
-    # 10 rounds of 2 runs take about 9 minutes.
+    # 10 rounds of 2 runs take about 9 minutes; a scene settles after 7 measured rounds on average.
     timeout-minutes: 30
     strategy:
       fail-fast: false

@@ -31,6 +31,7 @@ try {
   const view = () => ({ type: Window, props: { title: "Example", children: { type: Column, props: { flex: 1 } } } });
   const app = createApp(view, { bridge, renderer: "cpu", onError: event => errors.push(describe(event.error)) });
   await app.ready;
+  app.recognizeSpeech().stop();
   app.close();
 } catch (error) {
   errors.push(describe(error));

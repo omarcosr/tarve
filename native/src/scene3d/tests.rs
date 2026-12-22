@@ -30,8 +30,34 @@ fn box_scene() -> Value {
     ])
 }
 
-/// Syncs until nothing moves or waits (pipelines compile synchronously in tests): a scene
-/// that keeps rendering fails here instead of hanging.
+/// The frames a scene may take to settle. Those that wait for pipelines or files do not count:
+/// Bevy loads its shaders on its own threads, so how many pass meanwhile is the machine's speed.
+struct Frames {
+    drawn: usize,
+    deadline: Instant,
+}
+
+impl Frames {
+    fn new() -> Self {
+        Self {
+            drawn: 0,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        }
+    }
+
+    /// Counts a frame just rendered; false once the scene took more than one that settles does.
+    fn allow(&mut self, waiting: bool) -> bool {
+        if waiting {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        } else {
+            self.drawn += 1;
+        }
+        self.drawn < 12 && Instant::now() < self.deadline
+    }
+}
+
+/// Syncs until nothing moves or waits: a scene that keeps rendering fails here instead of
+/// hanging.
 fn settle(scenes: &mut Scenes, tree: &mut Tree) -> Vec<Value> {
     settle_on(scenes, tree, None)
 }
@@ -43,13 +69,18 @@ fn settle_on(
     mut graphics: Option<&mut dyn Compositor>,
 ) -> Vec<Value> {
     let mut events = Vec::new();
-    for _ in 0..12 {
+    let mut frames = Frames::new();
+    loop {
         events.extend(scenes.sync(tree, graphics.as_deref_mut(), 1.0));
         if !scenes.animating() {
             return events;
         }
+        let waiting = scenes.waiting();
+        assert!(
+            frames.allow(waiting),
+            "the scene kept rendering (waiting: {waiting}): {events:?}"
+        );
     }
-    panic!("the scene kept rendering: {events:?}");
 }
 
 fn pixel(image: &ImageData, x: u32, y: u32) -> [u8; 4] {
@@ -133,13 +164,7 @@ fn a_scene_renders_on_a_device_made_as_vellos_is() {
     let mut world = world::World::new(&vello_like_gpu(), &Fault::default());
     world.sync(&tree, "scene");
     world.resize((96, 64));
-    for _ in 0..12 {
-        if !world.wants_render() {
-            break;
-        }
-        world.render();
-    }
-    assert!(!world.wants_render(), "the scene settles");
+    render_still(&mut world);
     assert!(world.take_events().is_empty());
     let image = world.read_pixels().unwrap();
     assert_eq!((image.width, image.height), (96, 64));
@@ -164,12 +189,7 @@ fn a_scene_with_bloom_renders_without_a_gpu_error_on_a_device_made_as_vellos_is(
     let mut world = world::World::new(&vello_like_gpu(), &fault);
     world.sync(&tree, "scene");
     world.resize((96, 64));
-    for _ in 0..12 {
-        if !world.wants_render() {
-            break;
-        }
-        world.render();
-    }
+    render_still(&mut world);
     assert_eq!(fault.cause(), None, "no GPU error");
     assert_box_drawn(&world.read_pixels().unwrap());
 }
@@ -194,12 +214,7 @@ fn vello_draws_the_scene_texture_in_its_frame_cut_to_the_box() {
     let mut world = world::World::new(&gpu, &Fault::default());
     world.sync(&tree, "scene");
     world.resize((64, 64));
-    for _ in 0..12 {
-        if !world.wants_render() {
-            break;
-        }
-        world.render();
-    }
+    render_still(&mut world);
     let image = world::texture_image(world.size());
     tree.set_scene_frame("scene", Some(image.clone()));
     let mut scene = vello::Scene::new();
@@ -1663,16 +1678,7 @@ fn removing_a_compute_pass_stops_it_and_removing_a_texture_frees_it() {
     assert_eq!(floats(&world.read_buffer("cells"))[0], 3.0);
 
     world.sync(&scene(false), "scene");
-    for _ in 0..12 {
-        if !world.wants_render() {
-            break;
-        }
-        world.render();
-    }
-    assert!(
-        !world.wants_render(),
-        "without compute the scene stops rendering"
-    );
+    render_still(&mut world);
     world.read_pixels().unwrap();
     assert_eq!(
         floats(&world.read_buffer("cells"))[0],
@@ -2057,13 +2063,16 @@ fn render_until_loaded(world: &mut world::World) -> Vec<Value> {
 
 /// Renders `world` until it wants no frame: one that keeps rendering fails here.
 fn render_still(world: &mut world::World) {
-    for _ in 0..12 {
-        if !world.wants_render() {
-            return;
-        }
+    let mut frames = Frames::new();
+    while world.wants_render() {
         world.render();
+        let waiting = world.waiting();
+        assert!(
+            frames.allow(waiting) || !world.wants_render(),
+            "the scene kept rendering (waiting: {waiting}): {:?}",
+            world.take_events()
+        );
     }
-    panic!("the scene kept rendering: {:?}", world.take_events());
 }
 
 #[test]
