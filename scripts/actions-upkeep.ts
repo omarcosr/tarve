@@ -89,14 +89,19 @@ if (import.meta.main) {
   if (positionals.length === 1 && command === "retry") {
     const since = new Date(Date.now() - 24 * 3600_000).toISOString().slice(0, 19);
     for (const run of retryCandidates(pages<Run>(`${api}/runs?per_page=100&created=${encodeURIComponent(`>=${since}Z`)}`, "workflow_runs"))) {
-      const jobs = pages<Job>(`${api}/runs/${run.id}/jobs?per_page=100`, "jobs");
-      const messages = (job: Job) => (JSON.parse(gh("api", `repos/${repository}/check-runs/${job.id}/annotations`)) as { message: string }[]).map(annotation => annotation.message);
-      if (!onlyLackedRunners(jobs, messages)) continue;
-      const what = `${run.name} ${run.id} (${run.head_branch}), attempt ${run.run_attempt}: no machine for ${unfinished(jobs).map(job => job.name).join(", ")}`;
-      if (run.run_attempt >= MAX_ATTEMPTS) console.log(`::warning::${what}. Re-run it by hand.`);
-      else {
-        console.log(`${what}. Re-running.`);
-        if (!values["dry-run"]) gh("api", "--method", "POST", `${api}/runs/${run.id}/rerun-failed-jobs`);
+      // One run GitHub refuses to list or re-run leaves the others their turn.
+      try {
+        const jobs = pages<Job>(`${api}/runs/${run.id}/jobs?per_page=100`, "jobs");
+        const messages = (job: Job) => (JSON.parse(gh("api", `repos/${repository}/check-runs/${job.id}/annotations`)) as { message: string }[]).map(annotation => annotation.message);
+        if (!onlyLackedRunners(jobs, messages)) continue;
+        const what = `${run.name} ${run.id} (${run.head_branch}), attempt ${run.run_attempt}: no machine for ${unfinished(jobs).map(job => job.name).join(", ")}`;
+        if (run.run_attempt >= MAX_ATTEMPTS) console.log(`::warning::${what}. Re-run it by hand.`);
+        else {
+          console.log(`${what}. Re-running.`);
+          if (!values["dry-run"]) gh("api", "--method", "POST", `${api}/runs/${run.id}/rerun-failed-jobs`);
+        }
+      } catch (error) {
+        console.log(`::warning::${run.name} ${run.id} (${run.head_branch}): ${error instanceof Error ? error.message : error}`);
       }
     }
   } else if (positionals.length === 1 && command === "prune") {

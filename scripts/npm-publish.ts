@@ -33,6 +33,10 @@ const tlogConflict = (stderr: string) =>
 const staged = (stderr: string, version: string) =>
   /^npm error code E409$/m.test(stderr) && stderr.includes(`Cannot publish over previously staged version "${version}"`);
 
+// Its answer once the version is there: npm can start showing one between `npm view` and a publish.
+const alreadyPublished = (stderr: string, version: string) =>
+  /^npm error code E403$/m.test(stderr) && stderr.includes(`You cannot publish over the previously published versions: ${version}.`);
+
 async function shows(io: PublishIO, id: string, version: string): Promise<boolean> {
   const result = await io.npm(["view", id, "version"], false);
   if (result.code === 0 && result.stdout.trim() === version) return true;
@@ -56,6 +60,10 @@ async function publish(io: PublishIO, id: string, version: string, tarball: stri
     if (result.code === 0) return;
     if (staged(result.stderr, version)) {
       io.log(`${id} was already uploaded and npm is still processing it.\n`);
+      return;
+    }
+    if (alreadyPublished(result.stderr, version)) {
+      io.log(`${id} was already published.\n`);
       return;
     }
     if (!tlogConflict(result.stderr)) throw new Error(`npm publish ${id} failed (exit ${result.code}); its output is above.`);

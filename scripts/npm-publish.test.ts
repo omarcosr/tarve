@@ -41,7 +41,7 @@ const publishedError = (name: string, version: string) =>
   `npm error code E403\nnpm error 403 403 Forbidden - PUT https://registry.npmjs.org/${name.replace("/", "%2f")} - You cannot publish over the previously published versions: ${version}.\n`;
 const notFound = (id: string) => `npm error code E404\nnpm error 404 No match found for version ${id.slice(id.lastIndexOf("@") + 1)}\n`;
 
-type Outcome = "ok" | "tlog" | "tlog-uploaded" | { code: number; stderr: string };
+type Outcome = "ok" | "tlog" | "tlog-uploaded" | "shown-meanwhile" | { code: number; stderr: string };
 
 /**
  * npm talking to a registry that shows a version `processing` ms after accepting it, on a clock
@@ -64,6 +64,10 @@ function fakeNpm(version: string, { outcomes = {}, processing = {}, shownAt = {}
     if (at !== undefined) return { code: 1, stdout: "", stderr: at > clock ? stagedError(name, version) : publishedError(name, version) };
     const outcome = outcomes[name]?.shift() ?? "ok";
     if (outcome === "tlog-uploaded") shows.set(name, clock);
+    if (outcome === "shown-meanwhile") {
+      shows.set(name, clock);
+      return { code: 1, stdout: "", stderr: publishedError(name, version) };
+    }
     if (outcome === "tlog" || outcome === "tlog-uploaded") return { code: 1, stdout: "", stderr: TLOG };
     if (outcome !== "ok") return { code: outcome.code, stdout: "", stderr: outcome.stderr };
     shows.set(name, clock + (processing[name] ?? 0));
@@ -126,6 +130,12 @@ describe("npm publish", () => {
     const npm = fakeNpm("1.2.3", { outcomes: { "@tarve/core": ["tlog-uploaded"] } });
     await publishRelease({ manifest: release("1.2.3"), tag: "v1.2.3" }, npm.io);
     expect(npm.published()).toEqual(names);
+  });
+
+  test("a version npm starts to show just before it is published again counts as published", async () => {
+    const npm = fakeNpm("1.2.3", { outcomes: { "@tarve/core": ["tlog", "shown-meanwhile"] } });
+    await publishRelease({ manifest: release("1.2.3"), tag: "v1.2.3" }, npm.io);
+    expect(npm.published()).toEqual(["@tarve/android-runtime", "@tarve/core", "@tarve/core", "@tarve/test"]);
   });
 
   test("TLOG_CREATE_ENTRY_ERROR fails once its attempts run out, before any dependent is published", async () => {

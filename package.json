@@ -150,7 +150,7 @@
     "smoke:camera": "bun run build:native && bun run build:camera && bun plugins/camera/tests/preview.tsx && bun plugins/camera/tests/preview.tsx --gpu",
     "test:plugins": "bun scripts/test-plugins.ts",
     "test:package-clean": "bun test scripts/package-output.test.ts",
-    "test:release-policy": "bun test scripts/version-policy.test.ts scripts/release-policy.test.ts scripts/native-symbols.test.ts scripts/npm-tarball-limit.test.ts scripts/publish-order.test.ts scripts/npm-publish.test.ts scripts/actions-upkeep.test.ts",
+    "test:release-policy": "bun test scripts/version-policy.test.ts scripts/release-policy.test.ts scripts/native-symbols.test.ts scripts/npm-tarball-limit.test.ts scripts/publish-order.test.ts scripts/npm-publish.test.ts scripts/actions-upkeep.test.ts scripts/bench-gate.test.ts",
     "test:visual": "bun run setup:examples && bun scripts/visual-regression.tsx",
     "test:smoke": "bun scripts/test-runner.ts",
     "test:smoke:list": "bun scripts/test-runner.ts --list",

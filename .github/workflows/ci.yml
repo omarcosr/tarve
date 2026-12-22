@@ -254,6 +254,10 @@ jobs:
     needs: triage
     runs-on: ubuntu-26.04
     timeout-minutes: 45
+    # No debug info, for a smaller cache: the repository's are capped. The jobs that share this
+    # cache need the same value.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout
@@ -313,6 +317,10 @@ jobs:
     needs: triage
     runs-on: windows-2025
     timeout-minutes: 45
+    # No debug info, for a smaller cache: the repository's are capped. The jobs that share this
+    # cache need the same value.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout
@@ -368,6 +376,10 @@ jobs:
           - { os: ubuntu-26.04, title: "Linux x64", cache: linux-x64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
+    # No debug info, for a smaller cache: the repository's are capped. The jobs that share this
+    # cache need the same value.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout
@@ -422,6 +434,7 @@ jobs:
       # test executable's directory first, so a newer one goes next to each native test binary;
       # WARP 1.0.23 accepts that location only with Developer Mode on, as this image has it.
       - name: Install WARP next to the native tests
+        id: warp
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
@@ -444,7 +457,7 @@ jobs:
 
       # The environment scripts/verify.ts gives its steps.
       - name: Native unit tests
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.warp.outcome == 'success' }}
         env:
           TARVE_BACKGROUND: "0"
           TARVE_GPU_DAMAGE_CHECK: "1"
@@ -457,6 +470,7 @@ jobs:
       # shaders with FXC, unoptimized in a test build, about 40 s per app on WARP. DXC 1.9 or
       # newer: this WARP refuses the pipelines of DXC 1.8.2505 (E_INVALIDARG).
       - name: Install DXC next to the native tests
+        id: dxc
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
@@ -475,7 +489,7 @@ jobs:
 
       # Not auto: a DXC that fails to load leaves the tests without D3D12 rather than with FXC.
       - name: 3D scene tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (runner.os == 'Linux' || (steps.warp.outcome == 'success' && steps.dxc.outcome == 'success')) }}
         env:
           WGPU_DX12_COMPILER: dxc
         run: bun run test:scene3d
@@ -889,20 +903,26 @@ jobs:
         run: bun scripts/smoke-headless-runtimes.ts
 
       - name: "@tarve/ui-extra on Node.js and txiki.js"
+        if: ${{ !cancelled() }}
         run: bun scripts/smoke-ui-extra-runtimes.ts
 
       - name: Router on Node.js and txiki.js
+        if: ${{ !cancelled() }}
         run: bun scripts/smoke-router-runtimes.ts
 
       # @tarve/plugin-video-render's scenarios on Node.js and txiki.js, with Media Foundation
       # (smoke:plugin:video-render without its build:native and build:wasm).
       - name: Build the video-render plugin's library
+        id: video
+        if: ${{ !cancelled() }}
         run: bun run build:plugin:video-render
 
       - name: Video-render plugin on Node.js and txiki.js
+        if: ${{ !cancelled() && steps.video.outcome == 'success' }}
         run: bun plugins/video-render/scripts/runtimes-smoke.ts
 
       - name: "@tarve/update-ui on Node.js and txiki.js"
+        if: ${{ !cancelled() }}
         run: bun scripts/smoke-update-ui-runtimes.ts
 
   # Packaging takes seconds once both runtimes exist (--prebuilt), so each group of package smokes
@@ -1068,7 +1088,7 @@ jobs:
         with:
           name: tarve-headless-wasm
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
           path: packages/headless/wasm/
 
   # @tarve/headless renders with the WebAssembly build: no window, GPU or native library. Running it on
@@ -1167,18 +1187,19 @@ jobs:
         run: bun run lint:plugin:video-render
 
       - name: Install the debug library
+        id: library
         if: ${{ !cancelled() }}
         env:
           TARVE_NATIVE_PREBUILT: "1"
         run: bun run build:native
 
       - name: Plugin tests
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.library.outcome == 'success' }}
         run: xvfb-run -a -s "-screen 0 1920x1080x24" bun run test:plugins
 
       # The environment the Windows gate gives scripts/verify.ts's steps.
       - name: Plugin tests
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.library.outcome == 'success' }}
         env:
           TARVE_BACKGROUND: "0"
           TARVE_GPU_DAMAGE_CHECK: "1"
